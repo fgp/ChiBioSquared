@@ -81,7 +81,7 @@ fault injection, `RUST_LOG` at the default `info`). Its log
 
 | Where | What it logs | Rate | Bounded? |
 |---|---|---|---|
-| `chibio-control` `coordinator/mod.rs:951` `committing records: {e}` | an error on every pass of the coordinator loop while commits fail (e.g. disk full) | ~4 000 lines/s (the "2 lines per 0.5 ms" finding) | **No.** Fixed on `claude/product-findings-b0cf77` (74fe0e0: retried at the flush interval), **not yet on master** |
+| `chibio-control` `coordinator/mod.rs:951` `committing records: {e}` | an error on every pass of the coordinator loop while commits fail (e.g. disk full) | ~4 000 lines/s (the "2 lines per 0.5 ms" finding) | was **no**; fixed on master by 74fe0e0 (retried at the flush interval) |
 | `chibio-hal-core` `lib.rs:433` `bus unusable` | one `warn` per failed operation while the multiplexer is broken | about as fast as clients send requests: 1 560/day in sim-day | yes, by the request rate; the reactors fault and pause |
 | `chibio-hal-core` `ops.rs:932` `safety pass failed (will retry)` | one per safety pass per slot | about 1 900/day in sim-day | yes, by the pass interval |
 | `chibio-control` `adapters/mod.rs` `adapter HAL operation failed` | one per failed renew/acquire/output | hundreds per day | yes |
@@ -115,7 +115,7 @@ WAL is bounded by the checkpoint every 900 s.
 
 | # | Change | Where | Permission? |
 |---|---|---|---|
-| 1 | **Merge 74fe0e0** (a failing commit is retried at the flush interval, not on every loop pass). This removes the one unbounded hot loop. | code, branch `claude/product-findings-b0cf77` | no (coordinator's merge) |
+| 1 | **Merge 74fe0e0** (done: on master since 2026-12-14; a failing commit is retried at the flush interval, not on every loop pass). This removes the one unbounded hot loop. | code, branch `claude/product-findings-b0cf77` | no (coordinator's merge) |
 | 2 | **Cap the size of the flash logs.** In `/etc/logrotate.d/rsyslog` add `maxsize 20M` to both stanzas. Also add a timer drop-in `/etc/systemd/system/logrotate.timer.d/hourly.conf` (`[Timer]` `OnCalendar=` then `OnCalendar=hourly`) so the size is checked every hour. Bound: about 20 MB plus the rotated, compressed copies per file. The worst-case flood is then cut within an hour (about 200 MB). With #3, within 20 MB. | `/etc` | **yes**, two changes |
 | 3 | **Per-unit log rate limit** in our own units: `LogRateLimitIntervalSec=60s`, `LogRateLimitBurst=1000` (systemd ≥ 240; the device has 241). journald drops the excess and logs `Suppressed N messages`, so rsyslog never sees it. Average cap: 17 lines/s, about 10 MB/h per file. The real peak in sim-day was 475 lines/min, so normal fault storms pass. With #2, flash use is bounded. | `deploy/chibio-control.service`, `deploy/chibio-web.service` (installed copies in `/etc/systemd/system/chibio-*.service`) | no (our unit files) |
 | 4 | **Stop writing our lines twice.** Add `/etc/rsyslog.d/10-chibio.conf`: `if $programname startswith 'chibio-' then { action(type="omfile" file="/var/log/chibio.log") stop }`. Then add a logrotate stanza for `/var/log/chibio.log` (`daily`, `rotate 14`, `maxsize 20M`, `compress`). This halves the flash writes for our lines and gives one file to read for the stack's history. | `/etc` | **yes** |
