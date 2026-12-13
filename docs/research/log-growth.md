@@ -14,8 +14,6 @@ rsyslog 8.1901) and the code at 3cf636c. Nothing on the device was changed.
 - **A healthy stack logs very little.** A fault-heavy simulated day with
   8 reactors logged 9 100 lines (1.5 MB). Today the biggest writer to
   `/var/log` is the agents' ssh logins, not our stack.
-- **The experiment data grows far faster than the logs:** about 7 MB per
-  reactor per day. Nothing prunes it.
 
 ## 1. journald
 
@@ -107,24 +105,11 @@ script that logs on every cycle.
   only, but nothing cleans it up.
 - **nginx** logs are empty (not in use).
 
-## 5. The data itself
+## 5. The experiment data (out of scope)
 
-Measured on the running sim-day: `experiment.sqlite` is 49.7 MB plus a 6.2 MB
-WAL after 24.2 h with 8 reactors, so about **7 MB per reactor per day**. This
-is under fault injection, which adds events; the bulk is samples
-(`records` + `sample_values`, one row per variable per sample, `STRICT`,
-`WITHOUT ROWID`).
-- The WAL stays bounded: a checkpoint every 900 s
-  (`StorageConfig::wal_checkpoint_interval_s`).
-- `checkpoints` holds one row per device, overwritten in place.
-- **Nothing prunes `records`/`sample_values`.** The only way to free space is
-  deleting a whole past experiment (`delete_experiment`).
-
-For scale: 3 reactors for 14 days is about **300 MB** of data per
-experiment, so about four such experiments fill the free 1.2 GB. A healthy
-stack's logs for the same run, even written twice by rsyslog, come to well
-under 10 MB. **Disk space is a data question first.** The logs matter only for
-floods.
+The SQLite data (about 7 MB per reactor per day, measured on sim-day) is not
+covered here: the user frees space by deleting old experiments in the UI. Its
+WAL is bounded by the checkpoint every 900 s.
 
 ## Proposals, ranked by value
 
@@ -138,7 +123,6 @@ floods.
 | 6 | **Log repeated HAL errors once per streak.** `bus unusable` (`hal-core/src/lib.rs:433`): `warn` only when `bus_unusable_since` was unset, `debug` after that. Similarly, `safety pass failed` only on the first failure per slot. About 3 500 fewer lines per fault-heavy day. Not done here: it is the HAL's area and a matter of taste, not a flood. | code | no |
 | 7 | **Rate-limit script logs in the runtime.** A user script that calls `log_warn` on every cycle writes one journal line and one SQLite event per cycle. The runtime could pass on at most N messages per script per minute, as the std scripts already do by hand. | code (`runtime/engine.rs`) | no; behaviour visible to scripts, so a design decision |
 | 8 | Optional: a **persistent, capped journal** in place of rsyslog: create `/var/log/journal`, add a drop-in with `SystemMaxUse=32M`, `SystemKeepFree=200M`, `MaxRetentionSec=1month`, and drop rsyslog's duplicate. This gives `journalctl` history across reboots, with a hard size cap. It is about the same amount of flash writes as #4. Pick #4 or #8, not both. | `/etc`, `/var/log/journal` | **yes** |
-| 9 | Not about logs, but bigger: **data growth** of about 7 MB per reactor per day, never pruned. Show free disk space in the web UI and warn before a run starts with little space left; also clean up `/root/chibio/dev/*/report` on the device. | docs/todos.md candidate | no |
 
 Smallest set that makes the flash bounded: **#1 + #3** (no permission
 needed) **+ #2** (two changes in `/etc`).
