@@ -146,6 +146,19 @@ release that follows can be cut off by SIGKILL; the outputs then go off by
 lease expiry (<= 30 s) instead of at once.
 (Concurrency fix review M3, re-checked, 2026-12-09.)
 
+### On a very slow bus the stirrer can be on during a spectrum shot
+With 1.5 s per bus transfer (testkit `faults.rs`, `b7_slow_bus_1_5_s`,
+T1), about one run in three has a spectrum shot with the stirrer at 1.0
+(the first spin-up step) or 0.5 (invariant V4), around the end of the
+slow-bus fault. The chemostat sets the stirrer to 0 and the OD script
+measures after the 5 s settle; the adapters apply the stirrer change
+asynchronously and the HAL's measurement job does not touch the stirrer,
+so when the adapters' writes lag by tens of seconds (and leases lapse and
+are re-taken, which re-runs the spin-up) a stirrer write can land on
+either side of the measurement. Root cause not confirmed. At 50 ms and
+200 ms per transfer the test passes. (Found while fixing F-SLOW,
+2026-12-13.)
+
 ### Join time of a long run is unknown, and the socket is bound after it
 `open_existing` reads every record of the run page by page to rebuild the
 1000-record tail (`crates/chibio-control/src/coordinator/mod.rs:1066-1086`;

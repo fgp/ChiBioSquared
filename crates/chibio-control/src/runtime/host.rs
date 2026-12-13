@@ -129,6 +129,13 @@ enum Phase {
     /// Waiting for a timer due at this time (`None`: for an event, a resume
     /// or a stop): must wake within `Limits::stall` after it.
     Waiting(Option<chibio_clock::MonoTime>),
+    /// Starting a committed run's timed actions: waiting for the HAL (and
+    /// for the adapters' step lock, held across their own HAL calls). Not a
+    /// stall: a slow bus queues the call behind measurements, and the HAL's
+    /// own deadlines bound it (the RPC deadline, the executor's stuck
+    /// limit), so the thread comes back (docs/controlscripts.md, "A wedged
+    /// script").
+    Hal,
     /// The thread ended.
     Ended,
 }
@@ -1588,7 +1595,9 @@ fn run_handler(
     });
     let ok = res.is_ok();
     if ok && !effects.actions.is_empty() {
+        slot.set_phase(Phase::Hal, monitor);
         start_actions(env, slot, all, effects.actions);
+        slot.set_phase(Phase::Busy(env.clock.now()), monitor);
     }
     if ok && !self_deactivate {
         for req in effects.measurements {
@@ -1665,7 +1674,7 @@ fn monitor_thread(
             }
             let phase = *lock(&s.phase);
             let why = match phase {
-                Phase::Waiting(None) => None,
+                Phase::Waiting(None) | Phase::Hal => None,
                 Phase::Ended => Some("the script thread ended unexpectedly".to_string()),
                 Phase::Busy(t) | Phase::Waiting(Some(t)) if now < t + stall => {
                     consider(t + stall);

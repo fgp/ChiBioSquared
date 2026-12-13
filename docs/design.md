@@ -939,7 +939,7 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | operations of one handler run | 1 000 000 | the run fails |
 | call depth, string, array and map sizes, size of the private memory | 32; 64 KiB; 10 000; 256 KiB | the run fails |
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
-| a script thread without progress | 30 s (`Limits::stall`) | the script is wedged: the process saves and restarts |
+| a script thread without progress (waiting for the HAL to start a run's timed actions does not count) | 30 s (`Limits::stall`) | the script is wedged: the process saves and restarts |
 
 A failed run is only a diagnostic: `script_error` and an alert are written,
 the status shows "last run failed" until the next successful run, and the

@@ -354,7 +354,7 @@ scenarios! {
         outage_noise(faulty("b7-slow-200ms", eng(FaultKind::Slow { delay: secs(0.2) }), 2.0)),
         2.0, 5.0);
 
-    #[ignore = "finding F-SLOW: with 1.5 s per transfer the in-process rig exits with status 70 (a script made no progress for 30 s: the wedge restart, docs/controlscripts.md 7)"]
+    #[ignore = "finding V4 on a very slow bus: in about one run in three the stirrer is on during a spectrum shot (docs/openissues.md, \"On a very slow bus the stirrer can be on during a spectrum shot\"). The exit with status 70 (F-SLOW) is fixed: runtime test a_run_waiting_for_the_hal_to_start_a_pump_is_not_wedged"]
     b7_slow_bus_1_5_s => recovers_within(
         outage_noise(faulty("b7-slow-1.5s", eng(FaultKind::Slow { delay: secs(1.5) }), 2.0)),
         2.0, 5.0);

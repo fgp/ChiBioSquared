@@ -106,6 +106,8 @@ struct State {
     spectrum_fn: SpectrumFn,
     /// Completions `wait_events` hands out (see `push_completion`).
     events: Vec<ActionCompletion>,
+    /// How long `run_pump` takes on the clock (a slow bus; see `set_pump_delay`).
+    pump_delay: Duration,
 }
 
 /// A recording `Reactor` with error injection.
@@ -139,6 +141,7 @@ impl MockReactor {
                 },
                 spectrum_fn: Box::new(|r| vec![1000; r.bands.len()]),
                 events: Vec::new(),
+                pump_delay: Duration::ZERO,
             }),
             clock: Default::default(),
             completed: Signal::new(),
@@ -161,6 +164,11 @@ impl MockReactor {
             .entry(op)
             .or_default()
             .push_back(err);
+    }
+    /// Every later `run_pump` takes `d` on the clock set with `set_clock`
+    /// before it returns (queued behind slow bus traffic).
+    pub fn set_pump_delay(&self, d: Duration) {
+        self.st.lock().unwrap().pump_delay = d;
     }
     pub fn set_boot_epoch(&self, e: u64) {
         self.st.lock().unwrap().boot_epoch = e;
@@ -324,6 +332,10 @@ impl Reactor for MockReactor {
         duration: Duration,
         tag: Option<ActionTag>,
     ) -> HalResult<()> {
+        let delay = self.st.lock().unwrap().pump_delay;
+        if let (false, Some(c)) = (delay.is_zero(), self.clock.get()) {
+            c.sleep(delay);
+        }
         let g = self.enter(
             "run_pump",
             Call::RunPump {

@@ -929,7 +929,10 @@ export it checks, and `deactivate()`); the runtime may later give scripts
 more power over their own activation.
 
 **A wedged script.** A script thread that makes no progress for 30 s (in a
-run that hangs in a native call, or late for a timer) is *wedged*. Its
+run that hangs in a native call, or late for a timer) is *wedged*. Starting
+a run's timed actions (`pump_run`, `pulse`, after the run) does not count:
+it waits for the HAL, which a slow bus can delay beyond 30 s (the call
+queues behind measurements), and the HAL's deadlines bound that wait. Its
 outputs are no longer renewed by the adapters (as if its owner were
 unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot
 be recovered in this process (a thread cannot be killed), so the reactor

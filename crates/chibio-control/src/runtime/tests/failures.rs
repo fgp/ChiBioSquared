@@ -254,3 +254,31 @@ fn a_timed_action_that_fails_to_start_stops_the_later_ones_of_its_run() {
     assert!(logs.iter().any(|m| m.contains("pump_run on pump2") && m.contains("rejected for the test")), "{logs:?}");
     assert!(logs.iter().any(|m| m.contains("pump_run on pump1: not started, because pump2 failed to start")), "{logs:?}");
 }
+
+/// Finding F-SLOW (testkit `b7_slow_bus_1_5_s`): on a slow bus a run's
+/// `pump_run` waits for the HAL longer than the stall limit (it queues behind
+/// measurements). That is not a wedge: the HAL's deadlines bound the wait, and
+/// the thread comes back (docs/controlscripts.md, "A wedged script"). The
+/// script is neither reported wedged nor marked unhealthy, and the pump starts.
+#[test]
+fn a_run_waiting_for_the_hal_to_start_a_pump_is_not_wedged() {
+    let h = harness();
+    h.reactor.set_pump_delay(Duration::from_secs(45));
+    h.run(&[(
+        "c",
+        r#"own(["pump2"]); declare_event("waste"); on(after(1.0), "start"); on(event("c.waste"), "waste");
+           state.waste = 0;
+           fn start(info) { pump_run("pump2", 5.0, #{ done: "waste" }); }
+           fn waste(info) { state.waste += 1; }"#,
+    )]);
+    for _ in 0..12 {
+        h.adv(5.0);
+        assert!(h.healthy("c"), "unhealthy at t={}", h.now());
+    }
+    assert!(h.wedged.lock().unwrap().is_empty(), "{:?}", h.wedged.lock().unwrap());
+    assert!(h.errors("c").is_empty(), "{:?}", h.errors("c"));
+    assert!(h.reactor.calls().iter().any(|c| matches!(c, Call::RunPump { pump: PumpId::P2, .. })));
+    // A script that computes for longer than the stall limit is still wedged
+    // (`script_thread_stalled_outside_a_handler_is_wedged`): only the wait for
+    // the HAL is exempt.
+}
