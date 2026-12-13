@@ -117,7 +117,10 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A log line that cannot be written is lost, not reported with `eprintln!`
+    // (which panics when stderr fails too).
     tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
