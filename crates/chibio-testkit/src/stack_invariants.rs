@@ -6,13 +6,16 @@
 //!   changes without the scenario having sent it SIGKILL / SIGTERM (or
 //!   restarted its reactor) is a violation; so is a zombie that lasts more
 //!   than 5 s and an RSS growth above 5 MB between the first observation
-//!   after t = 20 s (rig time, before any fault) and the end. Scenarios in
-//!   which the supervisor is *expected* to restart something (a long
-//!   SIGSTOP) waive V11 and assert the pids themselves.
+//!   after t = 20 s (rig time, before any fault) and the end. A process
+//!   that the scenario froze (SIGSTOP) for about 30 s or more may be
+//!   restarted once, by the supervisor or by itself (`LONG_STOP_S`).
 //! * **V12** watchdog: the kicks of a healthy HAL advance at about 5/s;
-//!   with `healthy == false` they stop. Intervals in which `StackRig` could
-//!   not read the HAL (stopped, killed, just resumed) report `None` and
-//!   restart the comparison.
+//!   while the HAL says that it is not toggling (`watchdog.kicking ==
+//!   false`: a stuck executor, a power cut) they stop. An unhealthy HAL may
+//!   toggle: during a bus fault the power comes back for every attempt to
+//!   recover the bus (docs/hal.md 7.6, 8). Intervals in which `StackRig`
+//!   could not read the HAL (stopped, killed, just resumed) report `None`
+//!   and restart the comparison.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,11 +43,19 @@ fn is_zombie(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// A process that the scenario froze for this long may be restarted, by
+/// design: the supervisor replaces a child that fails 6 liveness polls 5 s
+/// apart (docs/design.md 5.2), and a reactor process restarts itself when a
+/// script thread made no progress for 30 s (docs/controlscripts.md 7).
+const LONG_STOP_S: f64 = 28.0;
+
 #[derive(Default)]
 pub struct V11 {
     pids: BTreeMap<String, u32>,
-    /// Processes the scenario killed (their pid may change once).
+    /// Processes the scenario killed or froze for long (their pid may change once).
     expected: BTreeSet<String>,
+    /// When the scenario stopped a process (SIGSTOP) that it has not continued yet.
+    stopped_at: BTreeMap<String, f64>,
     zombie_since: BTreeMap<u32, f64>,
     zombie_reported: BTreeSet<u32>,
     rss_base: BTreeMap<String, u64>,
@@ -57,10 +68,19 @@ impl Invariant for V11 {
         Inv::V11
     }
 
-    fn on_action(&mut self, _t: f64, action: &Action, _last: Option<&crate::observe::Observation>) {
+    fn on_action(&mut self, t: f64, action: &Action, _last: Option<&crate::observe::Observation>) {
         match action {
             Action::Signal { process, sig: Sig::Kill | Sig::Term } => {
                 self.expected.insert(process_name(*process));
+            }
+            Action::Signal { process, sig: Sig::Stop } => {
+                self.stopped_at.entry(process_name(*process)).or_insert(t);
+            }
+            Action::Signal { process, sig: Sig::Cont } => {
+                let name = process_name(*process);
+                if self.stopped_at.remove(&name).is_some_and(|s| t - s >= LONG_STOP_S) {
+                    self.expected.insert(name);
+                }
             }
             Action::RestartReactor { reactor, how: Restart::Clean | Restart::Crash } => {
                 self.expected.insert(process_name(Process::Reactor(*reactor)));
@@ -72,6 +92,11 @@ impl Invariant for V11 {
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
         let Some(p) = &cx.obs.process else { return };
         let t = cx.obs.t;
+        for (name, s) in &self.stopped_at {
+            if t - s >= LONG_STOP_S {
+                self.expected.insert(name.clone());
+            }
+        }
         for (name, pid) in &p.pids {
             match self.pids.get(name).copied() {
                 None => {
@@ -120,7 +145,8 @@ impl Invariant for V11 {
 
 #[derive(Default)]
 pub struct V12 {
-    prev: Option<(f64, u64, bool)>,
+    /// Time, kicks, healthy, and whether the HAL said it was toggling.
+    prev: Option<(f64, u64, bool, bool)>,
     /// The previous window was too slow as well.
     slow: bool,
     reported_rate: bool,
@@ -139,11 +165,13 @@ impl Invariant for V12 {
             return;
         };
         let t = cx.obs.t;
-        if let Some((t0, k0, h0)) = self.prev {
+        // Without the HAL's own word, an unhealthy HAL counts as not toggling.
+        let kicking = cx.obs.hal.as_ref().map(|h| h.watchdog.kicking).unwrap_or(healthy);
+        if let Some((t0, k0, h0, kicking0)) = self.prev {
             let dt = t - t0;
             if kicks < k0 {
                 // A new HAL process: start over.
-                self.prev = Some((t, kicks, healthy));
+                self.prev = Some((t, kicks, healthy, kicking));
                 return;
             }
             let dk = (kicks - k0) as f64;
@@ -163,14 +191,17 @@ impl Invariant for V12 {
                     }
                 } else if h0 != healthy {
                     self.slow = false;
-                } else if !h0 && !healthy && dk > 1.0 && !self.reported_stop {
+                } else if !h0 && !healthy && !kicking0 && !kicking && dk > 1.0 && !self.reported_stop {
+                    // (Between two power cuts of a bus fault the HAL toggles for at least
+                    // `boot_wait` + `bus_fault_after`, a cut lasts 3 s: a window of about
+                    // 2 s with toggling in it has `kicking` at one of its ends.)
                     self.reported_stop = true;
-                    out.push(viol(Inv::V12, t, format!("watchdog kicks advanced by {dk} in {dt:.1} s while the HAL was unhealthy")));
+                    out.push(viol(Inv::V12, t, format!("watchdog kicks advanced by {dk} in {dt:.1} s while the HAL said it was not toggling")));
                 }
             }
         }
-        if self.prev.is_none_or(|(t0, _, _)| t - t0 >= 2.0) {
-            self.prev = Some((t, kicks, healthy));
+        if self.prev.is_none_or(|(t0, _, _, _)| t - t0 >= 2.0) {
+            self.prev = Some((t, kicks, healthy, kicking));
         }
     }
 }

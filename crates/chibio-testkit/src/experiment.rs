@@ -193,7 +193,8 @@ pub fn judge(r: usize, all: &[Sample], duration_s: f64, faults: bool) -> (String
 
     // With faults: a reactor that is not reachable for a few minutes grows, and a pump that
     // runs when its reactor (or the HAL) stops answering keeps pumping, 4 ml/s.
-    want("lowest OD", min, if faults { 0.15 } else { 0.35 }, 0.50);
+    // (A zigzag turns at 0.46; a full dose of 5 ml into 20 ml from there leaves 0.37.)
+    want("lowest OD", min, if faults { 0.15 } else if zigzags(r) { 0.30 } else { 0.35 }, 0.50);
     want("highest OD", max, 0.50, 0.85);
     // The end, or the end of every hour, has to look as if there had been no faults.
     let ends = judged_until(duration_s);
@@ -206,8 +207,10 @@ pub fn judge(r: usize, all: &[Sample], duration_s: f64, faults: bool) -> (String
         want(&format!("lowest temperature{when}"), cold, 36.0, 38.0);
         want(&format!("highest temperature{when}"), warm, 36.0, 38.0);
         if zigzags(r) {
-            want(&format!("lowest OD at the end{when}"), end_min, 0.36, 0.46);
-            want(&format!("highest OD at the end{when}"), end_max, 0.54, 0.68);
+            // A zigzag takes about as long as the judged window: it need not hold a
+            // whole one (their number is judged below).
+            want(&format!("lowest OD at the end{when}"), end_min, 0.33, 0.50);
+            want(&format!("highest OD at the end{when}"), end_max, 0.50, 0.70);
         } else {
             want(&format!("lowest OD at the end{when}"), end_min, 0.45, 0.55);
             want(&format!("highest OD at the end{when}"), end_max, 0.45, 0.55);

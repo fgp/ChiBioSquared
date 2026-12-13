@@ -483,13 +483,8 @@ pub fn scenario(cfg: &ChaosConfig) -> Scenario {
         .run_for(Duration::from_secs_f64(cfg.hours * 3600.0))
         .allow(log_errors(""))
         .allow(allow_event("script_error"))
-        // V2 is inherently violated for up to TTL + seconds when a device
-        // faults with the heater on (docs/FAULT-TEST-PLAN.md, W1/R2).
-        .waive(Inv::V2)
-        // V3: a failed pump-stop write leaves the pump on for 1-2 s more than
-        // commanded (finding F-PUMPSTOP, reported); V13: faults on one slot
-        // legitimately disturb its neighbours on the shared bus.
-        .waive(Inv::V3)
+        // V13: faults on one slot legitimately disturb its neighbours on the
+        // shared bus (the controlled power cycle, docs/hal.md 7.5).
         .waive(Inv::V13)
         // pump1 stays in [0, 5] ml/min (the turbidostat's limit, and the generator's).
         .bound("chemostat.pump1_rate", 0.0, 5.0)

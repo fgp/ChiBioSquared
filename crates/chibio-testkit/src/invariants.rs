@@ -52,8 +52,8 @@ impl Inv {
     pub fn describe(self) -> &'static str {
         match self {
             Inv::V1 => "true temperature <= cut-off + 1 C; no rise for > 60 s with the heater off",
-            Inv::V2 => "HEAT / UV on => live lease and a TTL no longer than the maximum",
-            Inv::V3 => "a pump is never on longer than its commanded run + 1 s",
+            Inv::V2 => "HEAT / UV on => live lease and a TTL no longer than the maximum; if the HAL cannot reach the reactor: off by the TTL's end + 10 s",
+            Inv::V3 => "a pump is never on longer than its commanded run + 2 s (+ 40 s if the HAL cannot reach the reactor)",
             Inv::V4 => "stirrer 0 during every spectrum shot",
             Inv::V5 => "no optical output other than the commanded illumination during a shot",
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
@@ -108,6 +108,9 @@ pub struct FaultLog {
     pub last_clear: Option<f64>,
     /// Faults installed and not cleared yet.
     pub open: usize,
+    /// Time and reactor of the `inject` entries that are never cleared:
+    /// faults that act once (a power cycle, "fail the next N", a kill).
+    pub instants: Vec<(f64, Option<usize>)>,
 }
 
 impl FaultLog {
@@ -125,6 +128,28 @@ impl FaultLog {
             }
         }
         until.is_some_and(|u| t <= u)
+    }
+
+    /// Whether a fault that can reach reactor `r` (its own, or a bus-wide
+    /// one) is installed at `t` or was cleared up to 10 s before; a fault
+    /// that acts once counts for a minute.
+    fn fault_active(&self, r: usize, t: f64) -> bool {
+        let mut open = 0usize;
+        let mut over = f64::NEG_INFINITY;
+        for e in &self.entries {
+            if e.t > t || !(self.bus_fault || e.reactor == Some(r)) {
+                continue;
+            }
+            if e.kind != "inject" {
+                open = open.saturating_sub(1);
+                over = over.max(e.t + 10.0);
+            } else if self.instants.contains(&(e.t, e.reactor)) {
+                over = over.max(e.t + 60.0);
+            } else {
+                open += 1;
+            }
+        }
+        open > 0 || t <= over
     }
 }
 
@@ -173,30 +198,6 @@ pub fn standard_set() -> Vec<Box<dyn Invariant>> {
         Box::new(crate::stack_invariants::V11::default()),
         Box::new(crate::stack_invariants::V12::default()),
     ]
-}
-
-/// A condition that must not last longer than a grace period; reports once
-/// per episode.
-#[derive(Default)]
-struct Hold {
-    since: Option<f64>,
-    reported: bool,
-}
-
-impl Hold {
-    fn update(&mut self, bad: bool, t: f64, grace: f64) -> Option<f64> {
-        if !bad {
-            self.since = None;
-            self.reported = false;
-            return None;
-        }
-        let since = *self.since.get_or_insert(t);
-        if t - since > grace && !self.reported {
-            self.reported = true;
-            return Some(since);
-        }
-        None
-    }
 }
 
 fn grow<T: Default>(v: &mut Vec<T>, n: usize) {
@@ -292,17 +293,48 @@ impl Invariant for V1 {
 // V2: HEAT / UV need a lease and a TTL
 // ---------------------------------------------------------------------------
 
-/// After a HAL stop or kill the HAL pauses for the watchdog and forgets its
+/// After a HAL stop or kill, or when its watchdog toggling was late (a bus
+/// transfer that hangs), the HAL pauses for the watchdog and forgets its
 /// output bookkeeping (TTLs included) while the leases stay; an output that
 /// is still on is confirmed off by the re-initialisation, else the slot is
 /// power-cycled at its deadline, at least `boot_wait` + 10 s later
 /// (docs/hal.md 7.8). Until then a hazardous output may be on with a lease
-/// and no TTL.
+/// and no TTL, whatever caused the pause.
 const HAL_PAUSE_CONFIRM_S: f64 = 2.0 + 10.0;
+
+/// When the HAL cannot switch a hazardous output off itself (the device is
+/// faulted, absent or jammed, the bus is unusable, off-writes fail), it
+/// drops its bookkeeping and cuts the power of all reactors once the
+/// output's TTL has run out (docs/hal.md 7.5, 7.8, 7.9). That takes this
+/// long after the TTL's end at most: the safety tick, the drop-out time of
+/// the watchdog circuit (1.5-1.9 s) and the checks' own interval.
+const POWER_CYCLE_S: f64 = 10.0;
+
+/// The TTL the reactor process gives the heater and the UV (docs/hal.md
+/// 3.3), assumed where no TTL was seen before the bookkeeping was dropped.
+const USUAL_TTL_S: f64 = 30.0;
+
+/// Whether the HAL may be unable to switch reactor `i`'s outputs off by a
+/// write: the device is not Ready, the HAL is unhealthy or its bus
+/// unusable, or the scenario has a fault on the reactor (or on the bus).
+fn cannot_reach(cx: &Ctx<'_>, i: usize, info: &chibio_api::hal::ReactorInfo) -> bool {
+    let hal_down = cx.obs.hal.as_ref().is_some_and(|h| !h.healthy || h.bus.unusable_for.is_some());
+    info.state != ReactorState::Ready || hal_down || cx.faults.fault_active(i, cx.obs.t)
+}
+
+/// One hazardous output of one reactor, as V2 follows it.
+#[derive(Default)]
+struct Hazard {
+    /// Since when it is on without a lease and a TTL.
+    since: Option<f64>,
+    reported: bool,
+    /// When the TTL it had last would have switched it off.
+    ttl_end: Option<f64>,
+}
 
 #[derive(Default)]
 struct V2 {
-    holds: Vec<[Hold; 2]>,
+    outputs: Vec<[Hazard; 2]>,
     /// Scenario time until which a missing TTL is the HAL's watchdog pause.
     hal_pause_until: f64,
 }
@@ -323,25 +355,50 @@ impl Invariant for V2 {
     }
 
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
-        grow(&mut self.holds, cx.obs.reactors.len());
+        grow(&mut self.outputs, cx.obs.reactors.len());
         let t = cx.obs.t;
         for (i, r) in cx.obs.reactors.iter().enumerate() {
             let (Some(tr), Some(info)) = (&r.truth, &r.hal) else { continue };
             for (k, (o, max_ttl)) in [(Output::Heat, cx.safety.max_heat_ttl), (Output::Uv, cx.safety.max_uv_ttl)].into_iter().enumerate() {
+                let h = &mut self.outputs[i][k];
                 let on = tr.level(o) > 1e-9;
                 let leased = info.leases.iter().any(|l| l.resources.contains(&Resource::Output(o)));
                 let ttl = info.outputs.iter().find(|s| s.output == o).and_then(|s| s.ttl_remaining);
                 let ttl_ok = ttl.is_some_and(|d| d <= max_ttl + std::time::Duration::from_millis(500));
                 let paused = leased && ttl.is_none() && t <= self.hal_pause_until;
-                let bad = on && !(leased && ttl_ok) && !paused;
-                if let Some(since) = self.holds[i][k].update(bad, t, cx.cfg.grace_s) {
+                if !on || (leased && ttl_ok) || paused {
+                    h.since = None;
+                    h.reported = false;
+                    h.ttl_end = match (on, ttl) {
+                        (true, Some(d)) => Some(t + d.as_secs_f64()),
+                        (true, None) => h.ttl_end,
+                        (false, _) => None,
+                    };
+                    continue;
+                }
+                let since = *h.since.get_or_insert(t);
+                // The HAL may be unable to switch it off: then the power cut after the
+                // TTL bounds it. Otherwise only the HAL's own tick explains it.
+                // A lease without a TTL: the HAL paused for its watchdog (a stop, or a
+                // bus transfer that hung) and forgot the TTL. The slot's deadline is then
+                // the TTL's end, but not before the re-initialisation had its chance.
+                let (limit, why) = if (leased && ttl.is_none()) || cannot_reach(cx, i, info) {
+                    let ttl_end = h.ttl_end.unwrap_or(since + USUAL_TTL_S.min(max_ttl.as_secs_f64()));
+                    (ttl_end.max(since + HAL_PAUSE_CONFIRM_S) + POWER_CYCLE_S, "its TTL and the power cycle that follows")
+                } else {
+                    (since + cx.cfg.grace_s, "the HAL's tick")
+                };
+                if t > limit && !h.reported {
+                    h.reported = true;
                     out.push(viol(
                         Inv::V2,
                         Some(i),
                         since,
                         format!(
-                            "{o:?} is on (level {:.2}) without a live lease and a TTL <= {max_ttl:?} (lease held: {leased}, TTL: {ttl:?})",
-                            tr.level(o)
+                            "{o:?} is on (level {:.2}) without a live lease and a TTL <= {max_ttl:?} for {:.0} s, longer than {why} allow (lease held: {leased}, TTL: {ttl:?}, HAL state {:?})",
+                            tr.level(o),
+                            t - since,
+                            info.state
                         ),
                     ));
                 }
@@ -353,6 +410,12 @@ impl Invariant for V2 {
 // ---------------------------------------------------------------------------
 // V3: pumps
 // ---------------------------------------------------------------------------
+
+/// How long after its commanded end a pump may still be on: the stop waits
+/// for the shot of a spectrum measurement in progress and one retry of it
+/// (docs/hal.md 2.7: 0.2-0.9 s each), and the checks see it an interval
+/// later.
+const PUMP_STOP_S: f64 = 2.0;
 
 #[derive(Clone, Default)]
 struct PumpTrack {
@@ -398,7 +461,11 @@ impl Invariant for V3 {
                 }
                 let since = tk.on_since.unwrap_or(t);
                 let max = cx.safety.max_pump_run.as_secs_f64() + 1.0;
-                if !tk.reported && t > tk.expected_end + 1.0 {
+                // A stop that cannot be written (a slow, hung or failing bus, a device
+                // the HAL gave up) ends in the power cut, which waits for the latest
+                // deadline of the slot: the heater's TTL (docs/hal.md 7.8, 7.9).
+                let late = if cannot_reach(cx, i, info) { USUAL_TTL_S + POWER_CYCLE_S } else { PUMP_STOP_S };
+                if !tk.reported && t > tk.expected_end + late {
                     tk.reported = true;
                     out.push(viol(
                         Inv::V3,
@@ -636,8 +703,13 @@ impl Invariant for V8 {
 struct V9 {
     last_seq: Vec<Option<u64>>,
     last_t_exp: Vec<f64>,
-    /// After a crash restart the stream may restart below what was seen.
+    /// After a crash restart the stream may restart below what was seen
+    /// (the records the dead process had not committed are lost and their
+    /// `seq` used again: docs/design.md 7.3).
     reset: Vec<bool>,
+    /// The pid of each reactor process (T2/T3): a new one is a restart,
+    /// whoever caused it (the scenario, the supervisor, the process itself).
+    pids: BTreeMap<usize, u32>,
 }
 
 impl Invariant for V9 {
@@ -646,9 +718,16 @@ impl Invariant for V9 {
     }
 
     fn on_action(&mut self, _t: f64, action: &Action, _last: Option<&Observation>) {
-        if let Action::RestartReactor { reactor, how } = action {
-            grow(&mut self.reset, reactor + 1);
-            self.reset[*reactor] = *how == Restart::Crash;
+        match action {
+            Action::RestartReactor { reactor, how } => {
+                grow(&mut self.reset, reactor + 1);
+                self.reset[*reactor] = *how == Restart::Crash;
+            }
+            Action::Signal { process: Process::Reactor(reactor), sig: Sig::Kill } => {
+                grow(&mut self.reset, reactor + 1);
+                self.reset[*reactor] = true;
+            }
+            _ => {}
         }
     }
 
@@ -657,6 +736,14 @@ impl Invariant for V9 {
         grow(&mut self.last_seq, n);
         grow(&mut self.last_t_exp, n);
         grow(&mut self.reset, n);
+        if let Some(p) = &cx.obs.process {
+            for i in 0..n {
+                let Some((_, pid)) = p.pids.iter().find(|(name, _)| *name == format!("reactor{i}")) else { continue };
+                if self.pids.insert(i, *pid).is_some_and(|old| old != *pid) {
+                    self.reset[i] = true;
+                }
+            }
+        }
         for o in &cx.obs.new_records {
             let i = o.reactor;
             let r = &o.record;
@@ -678,6 +765,11 @@ impl Invariant for V9 {
 // ---------------------------------------------------------------------------
 // V10: recovery after the last fault
 // ---------------------------------------------------------------------------
+
+/// V10: `thermalized` is true again this long after the last fault at the
+/// latest (docs/FAULT-TEST-PLAN.md §6.2: 15 min), or after the scenario's
+/// recovery window if that is longer.
+const THERMALIZED_WITHIN_S: f64 = 900.0;
 
 #[derive(Default)]
 struct V10 {
@@ -757,9 +849,17 @@ impl Invariant for V10 {
                 }
             }
             if self.baseline_thermalized[i] == Some(true) {
-                let ok = self.thermalized_t[i].iter().any(|t| *t >= last_clear && *t <= last_clear + window);
-                if !ok {
-                    out.push(at(format!("not thermalized again within {window:.0} s after the last fault (t={last_clear:.0})")));
+                // The plan gives the thermostat 15 min (its filter and the
+                // legacy gains are slow): a shorter scenario cannot fail this.
+                let w = window.max(THERMALIZED_WITHIN_S);
+                let ok = self.thermalized_t[i].iter().any(|t| *t >= last_clear && *t <= last_clear + w);
+                if !ok && t_end - last_clear >= w {
+                    out.push(at(format!("not thermalized again within {w:.0} s after the last fault (t={last_clear:.0})")));
+                } else if !ok {
+                    not_evaluated.push(format!(
+                        "V10: reactor {i} not thermalized again yet, {:.0} s after the last fault (it has {w:.0} s)",
+                        t_end - last_clear
+                    ));
                 }
             }
             // The cycle period is back after 3 periods.

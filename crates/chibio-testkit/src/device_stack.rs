@@ -162,6 +162,9 @@ impl Checker {
         if sig != Sig::Stop {
             self.faults.last_clear = Some(t);
         }
+        if !matches!(sig, Sig::Stop | Sig::Cont) {
+            self.faults.instants.push((t, a.reactor()));
+        }
         self.faults.entries.push(FaultLogEntry { t, reactor: a.reactor(), what: format!("{sig:?} {process:?}"), kind });
     }
 

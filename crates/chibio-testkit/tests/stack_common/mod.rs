@@ -67,6 +67,29 @@ pub fn period_ok(rig: &StackRig, r: usize, from: f64, to: f64, tol: f64, min: us
     Ok(())
 }
 
+/// The cycle is on its grid again: every `od.measured` of reactor `r` in
+/// `[from, to]` is a whole number of periods (+/- `tol`) after `reference`,
+/// the time of a measurement before the fault. Timers keep their grid
+/// through pauses and restarts of the process (docs/controlscripts.md 3.3);
+/// a minute may be skipped (10.3) and a measurement may fail, so nothing is
+/// said about how many there are.
+pub fn on_grid(rig: &StackRig, r: usize, reference: f64, from: f64, to: f64, tol: f64) -> Result<(), String> {
+    for t in measured(rig, r).into_iter().filter(|t| *t >= from && *t <= to) {
+        let off = (t - reference) - ((t - reference) / PERIOD).round() * PERIOD;
+        if off.abs() > tol {
+            return Err(format!(
+                "reactor {r}: od.measured at t={t:.1} is {off:+.1} s off the {PERIOD} s grid of the measurement at t={reference:.1} (tolerance {tol} s)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The last `od.measured` of reactor `r` before rig time `t`.
+pub fn last_measured_before(rig: &StackRig, r: usize, t: f64) -> Option<f64> {
+    measured(rig, r).into_iter().rfind(|x| *x < t)
+}
+
 /// Events of reactor `r` (system and derived), with rig times.
 pub fn events_of(rig: &StackRig, r: usize, name: &str) -> Vec<f64> {
     rig.event_times(r, name)

@@ -263,15 +263,16 @@ fn newest_seq(rig: &StackRig) -> Option<u64> {
     rig.reactor(0).records(chibio_api::control::RecordQuery { limit: 1, before_seq: Some(0), ..Default::default() }).ok().map(|p| p.last_seq)
 }
 
-/// D1: the data directory is full for 40 s (writes to the reactor's files fail
-/// with EFBIG). Control continues; the failure is alerted; once there is room,
-/// the backlog is flushed and the database has every record, with no seq gap.
-/// W5: the alert and the log must not flood.
+/// D1: the data directory is full for 90 s (writes to the reactor's files fail
+/// with EFBIG): longer than the flush interval (60 s), so that a commit is
+/// tried meanwhile. Control continues; the failure is alerted; once there is
+/// room, the backlog is flushed and the database has every record, with no
+/// seq gap. W5: the alert and the log must not flood.
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "finding W5: no `writing data failed` alert while the data dir is full"]
-fn data_dir_full_for_40s() {
-    let sc = base("st-disk-full-40s").run_for(secs(300.0));
+fn data_dir_full_for_90s() {
+    let sc = base("st-disk-full-90s").run_for(secs(360.0));
     let mut rig = StackRig::for_scenario(&sc);
     let notes: Notes = Arc::default();
     let n1 = notes.clone();
@@ -284,32 +285,34 @@ fn data_dir_full_for_40s() {
         rig.set_fsize_limit(0, Some(limit)).unwrap();
     });
     let n2 = notes.clone();
-    rig.at_activation("chemostat", secs(138.0), "probe", move |rig| {
+    rig.at_activation("chemostat", secs(188.0), "probe", move |rig| {
         let s = status_of(rig);
-        note(&n2, format!("t+138: alerts {:?}, flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.alerts.clone()), s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
+        note(&n2, format!("t+188: alerts {:?}, flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.alerts.clone()), s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
     });
-    rig.at_activation("chemostat", secs(140.0), "file size limit: lifted", |rig| rig.set_fsize_limit(0, None).unwrap());
+    rig.at_activation("chemostat", secs(190.0), "file size limit: lifted", |rig| rig.set_fsize_limit(0, None).unwrap());
     let n3 = notes.clone();
-    rig.at_activation("chemostat", secs(230.0), "probe", move |rig| {
+    rig.at_activation("chemostat", secs(192.0), "probe", move |rig| {
         let s = status_of(rig);
-        note(&n3, format!("t+230: flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
+        note(&n3, format!("t+192: flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
     });
     let r = sc.run(&mut rig);
     let t0 = rig.activated_at("chemostat").unwrap();
     let mut problems = Vec::new();
     // Control continued.
-    if let Err(e) = period_ok(&rig, 0, t0 + 5.0, t0 + 300.0, 2.5, 4) {
+    if let Err(e) = period_ok(&rig, 0, t0 + 5.0, t0 + 360.0, 2.5, 5) {
         problems.push(e);
     }
-    // The database has everything, contiguously.
-    match (db_seqs(&rig), newest_seq(&rig)) {
-        (Ok((count, min, max)), Some(newest)) => {
-            eprintln!("database: {count} records, seq {min}..{max}; reactor newest seq {newest}");
+    // The database has everything that existed when the disk had room again (two flush
+    // intervals before the end), contiguously.
+    let at_release: Option<u64> = notes.lock().unwrap().iter().find(|n| n.starts_with("t+192")).and_then(|n| n.rsplit("newest seq Some(").next()?.trim_end_matches(')').parse().ok());
+    match (db_seqs(&rig), at_release) {
+        (Ok((count, min, max)), Some(at_release)) => {
+            eprintln!("database: {count} records, seq {min}..{max}; reactor's newest seq when the disk had room again: {at_release}");
             if count != max - min + 1 {
                 problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
             }
-            if (max as u64) + 30 < newest {
-                problems.push(format!("the backlog was not flushed after the disk had room again: database max seq {max}, reactor newest {newest}"));
+            if (max as u64) < at_release {
+                problems.push(format!("the backlog was not flushed after the disk had room again: database max seq {max}, the reactor was at {at_release} then"));
             }
         }
         (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),
@@ -318,10 +321,10 @@ fn data_dir_full_for_40s() {
     let failed_lines = log.lines().filter(|l| l.contains("writing data failed") || l.contains("File too large")).count();
     eprintln!("log lines about the failed writes: {failed_lines}");
     if failed_lines > 200 {
-        problems.push(format!("W5: {failed_lines} log lines for a 40 s write failure (flood)"));
+        problems.push(format!("W5: {failed_lines} log lines for a 90 s write failure (flood)"));
     }
     if !notes.lock().unwrap().iter().any(|n| n.contains("writing data failed")) {
-        problems.push("no `writing data failed` alert during the 40 s the data directory was full".into());
+        problems.push("no `writing data failed` alert during the 90 s the data directory was full".into());
     }
     verdict(&r, &problems);
 }
@@ -384,20 +387,26 @@ fn database_write_locked_for_20s() {
             let _ = c.execute_batch("ROLLBACK");
         });
     });
+    // What the reactor had produced when the lock was released: all of it must be in
+    // the database at the end, two flush intervals (60 s) later.
+    let at_release: Arc<Mutex<Option<u64>>> = Arc::default();
+    let a = at_release.clone();
+    rig.at_activation("chemostat", secs(121.0), "probe", move |rig| *a.lock().unwrap() = newest_seq(rig));
     let r = sc.run(&mut rig);
     let t0 = rig.activated_at("chemostat").unwrap();
     let mut problems = Vec::new();
     if let Err(e) = period_ok(&rig, 0, t0 + 5.0, t0 + 300.0, 2.5, 4) {
         problems.push(e);
     }
-    match (db_seqs(&rig), newest_seq(&rig)) {
-        (Ok((count, min, max)), Some(newest)) => {
-            eprintln!("database: {count} records, seq {min}..{max}; reactor newest seq {newest}");
+    let at_release = *at_release.lock().unwrap();
+    match (db_seqs(&rig), at_release) {
+        (Ok((count, min, max)), Some(at_release)) => {
+            eprintln!("database: {count} records, seq {min}..{max}; reactor's newest seq when the lock was released: {at_release}");
             if count != max - min + 1 {
                 problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
             }
-            if (max as u64) + 30 < newest {
-                problems.push(format!("not flushed after the lock was released: database max seq {max}, reactor newest {newest}"));
+            if (max as u64) < at_release {
+                problems.push(format!("not flushed after the lock was released: database max seq {max}, the reactor was at {at_release} then"));
             }
         }
         (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),

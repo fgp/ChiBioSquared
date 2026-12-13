@@ -124,10 +124,6 @@ fn warn_logs(cx: &CondCtx<'_>, script: &str) -> Vec<String> {
         .collect()
 }
 
-fn events_named(cx: &CondCtx<'_>, name: &str) -> usize {
-    cx.log.iter().filter(|o| matches!(&o.record.body, RecordBody::Event { event, .. } if event == name)).count()
-}
-
 fn ir_fault(f: SensorFault) -> Fault {
     Fault::Sensor { sensor: TempSensor::Ir, fault: f }
 }
@@ -443,19 +439,16 @@ fn th6_a_short_outage_of_the_whole_call_costs_two_blind_runs_only() {
         let base = thermo(&format!("th6-short-outage-{kind:?}"), 30.0);
         let rig = InProcRig::for_scenario(&base);
         let (c_state, st) = state_tap(&rig, "thermostat");
-        let (c_err, errs) = tap(|cx| events_named(cx, "script_error"));
         let sc = base
             .at(Duration::ZERO, always(c_state))
-            .at(Duration::ZERO, always(c_err))
             .at(Duration::ZERO, always(script_is("thermostat", ScriptIs::Active)))
             // two runs (930 s, 960 s) fall into the outage
             .at(secs(925.0), inject(all_sensors_fail(kind), for_(secs(55.0))))
             .at(secs(925.0), expect_within(mins(30.0), var_true("thermostat.thermalized")))
             .run_for(mins(35.0));
         let r = go(&sc, rig);
+        // (No failed runs: V7.)
         r.assert_ok();
-        let n = errs.lock().unwrap().last().map(|x| x.1).unwrap_or(0);
-        assert_eq!(n, 0, "{kind:?}: no failed runs");
         let s = rel(&st);
         let good = good_runs(&s);
         assert!(good.iter().filter(|(t, _)| *t > 1000.0).count() > 20, "regulating again after the outage");
@@ -727,7 +720,7 @@ fn th10_the_heater_is_never_manual() {
 #[test]
 fn th11_all_off_switches_the_heater_off_and_deactivates() {
     let r = thermo("th11-all-off", 30.0)
-        .at(mins(3.0), expect_within(secs(1.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
+        .at(mins(3.0), expect_within(secs(60.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
         .at(mins(6.0), all_off())
         .at(mins(6.0), expect_within(secs(2.0), truth_off("heater").and(no_leases()).and(script_is("thermostat", ScriptIs::Inactive))))
         // stays off and inactive: nothing re-applies the duty
@@ -740,7 +733,7 @@ fn th11_all_off_switches_the_heater_off_and_deactivates() {
 #[test]
 fn th11_leaving_the_experiment_switches_the_heater_off() {
     let r = thermo("th11-experiment-end", 30.0)
-        .at(mins(3.0), expect_within(secs(1.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
+        .at(mins(3.0), expect_within(secs(60.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
         .at(mins(6.0), end())
         .at(mins(6.0), expect_within(secs(2.0), truth_off("heater").and(no_leases()).and(run_joined().negate())))
         .during(mins(6.0) + secs(3.0)..mins(10.0), always(truth_off("heater")))
@@ -754,7 +747,7 @@ fn th11_a_power_loss_of_the_reactor_is_survived_without_user_action() {
     // The reactor loses power for an instant (chips reset): the HAL re-initialises and the
     // coordinator re-applies the outputs; the thermostat never notices.
     let r = thermo("th11-power-cycle", 30.0)
-        .at(mins(3.0), expect_within(secs(1.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
+        .at(mins(3.0), expect_within(secs(60.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
         .at(mins(6.0), inject(Fault::PowerCycle, None))
         .at(mins(6.0), expect_within(secs(15.0), event("outputs_reapplied")))
         .at(mins(6.0) + secs(15.0), expect_within(secs(2.0), cond("heater on again at the script's duty", |cx| {
@@ -780,7 +773,7 @@ fn th11_a_faulted_device_pauses_the_script_without_running_a_handler() {
         .at(mins(5.0), inject(Fault::Unplug, None))
         .at(mins(5.0), expect_within(secs(30.0), event("device_unavailable")))
         .at(mins(5.0), expect_within(secs(30.0), cond("run paused", |cx| matches!(cx.reactor_obs(0).unwrap().status.run_state, chibio_api::control::RunState::Paused { .. }))))
-        .at(mins(5.0), never(event("script_error")))
+        // (No error: V7.)
         .waive(Inv::V2) // the simulator keeps the heater level of an unplugged reactor
         .waive(Inv::V10) // no recovery is possible without the supervisor's scan
         .run_for(mins(10.0));

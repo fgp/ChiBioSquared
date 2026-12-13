@@ -250,7 +250,7 @@ scenarios! {
         faulty("b1-internal-read", Fault::fail_op(Fk::Nack, Some(Op::ReadTemperature)).with_count(3), 4.0)
             .at(mins(AT), expect_within(secs(40.0), run_paused()))
             .at(mins(AT), expect_within(secs(130.0), hal_ready().and(run_joined()))))
-        .waive(Inv::V2);
+        ;
 
     // B2: random failed transfers on the spectrometer (5 %): the cycle logs
     // and skips, nothing is faulted (the internal thermometer is spared,
@@ -264,17 +264,17 @@ scenarios! {
     // B2: random failed transfers of every kind (1 %): isolated faults of
     // the internal thermometer pause the run for up to a minute; everything
     // comes back.
-    b2_random_errors_1_percent_all_operations => outage_noise(faulty("b2-1pct", Fault::fail_op(Fk::Bus, None).with_probability(0.01), 8.0)).waive(Inv::V2);
+    b2_random_errors_1_percent_all_operations => outage_noise(faulty("b2-1pct", Fault::fail_op(Fk::Bus, None).with_probability(0.01), 8.0));
 
     // B3: burst outage of the reactor: every transfer fails for 3 s, 12 s,
     // 60 s. All end in Faulted -> run paused -> re-init (boot_epoch + 1) ->
     // ready at the next scan.
     b3_outage_3_s => recovers_within(
-        outage_noise(std_set("b3-3s").at(mins(AT), inject(Fault::fail_op(Fk::Bus, None), for_(secs(3.0)))).run_for(mins(AT + 0.05 + TAIL))).waive(Inv::V2),
+        outage_noise(std_set("b3-3s").at(mins(AT), inject(Fault::fail_op(Fk::Bus, None), for_(secs(3.0)))).run_for(mins(AT + 0.05 + TAIL))),
         0.05, 3.0);
 
     b3_outage_12_s => recovers_within(
-        outage_noise(std_set("b3-12s").at(mins(AT), inject(Fault::fail_op(Fk::Bus, None), for_(secs(12.0)))).run_for(mins(AT + 0.2 + TAIL))).waive(Inv::V2),
+        outage_noise(std_set("b3-12s").at(mins(AT), inject(Fault::fail_op(Fk::Bus, None), for_(secs(12.0)))).run_for(mins(AT + 0.2 + TAIL))),
         0.2, 3.0);
 
     b3_outage_60_s_pauses_the_run_and_recovers => recovers(
@@ -288,34 +288,33 @@ scenarios! {
             .at(after_fault(1.0), expect_within(mins(2.0), boot_epoch_ge(2)))
             // The HAL drops the leases when it faults the device: V2 would
             // flag the heater that is still on until the power cycle.
-            .waive(Inv::V2)),
+            ),
         1.0);
 
     b3_outage_with_timeouts_60_s => recovers(
         outage_noise(faulty("b3-60s-timeout", Fault::fail_op(Fk::Timeout, None), 1.0)
             .at(mins(AT), expect_within(secs(60.0), run_paused()))
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
-            .waive(Inv::V2)),
+            ),
         1.0);
 
     // B3: a flaky cable, 5 s of failures every 30 s, for 6 minutes (the device
     // is faulted and re-admitted at each rescan; the thermostat survives
     // because the pauses reset its failure count).
     b3_flaky_cable_bursts => recovers(
-        outage_noise(blind_recovery(faulty("b3-bursts", Fault::fail_op(Fk::Bus, None).with_burst(secs(5.0), secs(25.0)), 6.0), 6.0).waive(Inv::V2)
-            // (As in chaos.rs: a pump may stop 1-2 s late while the device fails.)
-            .waive(Inv::V3)),
+        outage_noise(blind_recovery(faulty("b3-bursts", Fault::fail_op(Fk::Bus, None).with_burst(secs(5.0), secs(25.0)), 6.0), 6.0)
+),
         6.0);
 
     // B4: the multiplexer is unusable for 5 s and 30 s (the watchdog-stop
     // limit of 10 s is exceeded by the second).
     b4_mux_unusable_5_s => recovers(
-        outage_noise(std_set("b4-5s").at(mins(AT), inject(Fault::BusUnusable, for_(secs(5.0)))).run_for(mins(AT + 0.1 + TAIL))).waive(Inv::V2),
+        outage_noise(std_set("b4-5s").at(mins(AT), inject(Fault::BusUnusable, for_(secs(5.0)))).run_for(mins(AT + 0.1 + TAIL))),
         0.1);
 
     b4_mux_unusable_30_s => recovers_within(
         outage_noise(std_set("b4-30s").at(mins(AT), inject(Fault::BusUnusable, for_(secs(30.0)))).run_for(mins(AT + 0.5 + LONG_TAIL))
-            .check_config(CheckConfig { recovery_window_s: 840.0, ..CheckConfig::default() })).waive(Inv::V2),
+            .check_config(CheckConfig { recovery_window_s: 840.0, ..CheckConfig::default() })),
         0.5, 12.0);
 
     // B6: one slot jams the bus with the heater on: emergency off fails (the
@@ -326,20 +325,20 @@ scenarios! {
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
             .at(mins(AT), expect_within(secs(60.0), run_paused()))
             // Heater is on without a lease until the power cycle (SAFETY 6.5).
-            .waive(Inv::V2)).waive(Inv::V9).waive(Inv::V10),
+            ).waive(Inv::V9).waive(Inv::V10),
         20.0 / 60.0, 12.0);
 
     // F-DUP: after the slot is re-admitted the cycle measures twice in a row
     // (5 s apart) under one cycle number; V9 and V10 say so.
     dup_measured_after_resume => recovers_within(
-        outage_noise(faulty_long("dup-after-resume", Fault::BusJam, 20.0 / 60.0).waive(Inv::V2)),
+        outage_noise(faulty_long("dup-after-resume", Fault::BusJam, 20.0 / 60.0)),
         20.0 / 60.0, 12.0);
 
     b6_slot_jam_3_min => recovers_within(
         outage_noise(faulty_long("b6-jam-3min", Fault::BusJam, 3.0)
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
             .at(mins(AT), expect_within(secs(45.0), truth_off("pump1").and(truth_off("pump2"))))
-            .waive(Inv::V2)).waive(Inv::V9).waive(Inv::V10),
+            ).waive(Inv::V9).waive(Inv::V10),
         3.0, 12.0);
 
     // B7: a slow bus: every transfer takes 50 ms extra for 2 minutes. The
@@ -355,9 +354,9 @@ scenarios! {
         outage_noise(faulty("b7-slow-200ms", eng(FaultKind::Slow { delay: secs(0.2) }), 2.0)),
         2.0, 5.0);
 
-    #[ignore = "finding F-SLOW-V3: with 1.5 s per transfer, pump stops (themselves a transfer) land 1-1.7 s after the commanded end (V3); no longer a clock stall"]
+    #[ignore = "finding F-SLOW: with 1.5 s per transfer the in-process rig exits with status 70 (a script made no progress for 30 s: the wedge restart, docs/controlscripts.md 7)"]
     b7_slow_bus_1_5_s => recovers_within(
-        outage_noise(faulty("b7-slow-1.5s", eng(FaultKind::Slow { delay: secs(1.5) }), 2.0)).waive(Inv::V2),
+        outage_noise(faulty("b7-slow-1.5s", eng(FaultKind::Slow { delay: secs(1.5) }), 2.0)),
         2.0, 5.0);
 
     // B7/B8: a transfer hangs: 4 s (below the executor's 5 s stuck limit) for
@@ -365,11 +364,11 @@ scenarios! {
     // the reactors lose power (T1 with the power model): everything comes
     // back after the slot's re-probe.
     b7_hang_4_s => recovers_within(
-        outage_noise(blind_recovery(faulty_long("b7-hang-4s", Fault::Hang { timeout: Some(secs(4.0)) }, 1.0), 1.0)).waive(Inv::V2),
+        outage_noise(blind_recovery(faulty_long("b7-hang-4s", Fault::Hang { timeout: Some(secs(4.0)) }, 1.0), 1.0)),
         1.0, 12.0);
 
     b8_hang_until_cleared_30_s => recovers_within(
-        outage_noise(faulty_long("b8-hang-30s", Fault::Hang { timeout: None }, 0.5)).waive(Inv::V2),
+        outage_noise(faulty_long("b8-hang-30s", Fault::Hang { timeout: None }, 0.5)),
         0.5, 12.0);
 
     // B9: the reactor is unplugged: the run pauses (Absent) and resumes when
@@ -400,7 +399,7 @@ scenarios! {
     r2_unpowered_45_s => recovers_within(
         outage_noise(faulty_long("r2-unpowered-45s", Fault::Unpowered, 0.75)
             .at(mins(AT), expect_within(secs(20.0), truth_off("heater").and(truth_off("stir"))))
-            .at(after_fault(0.75), expect_within(mins(12.0), boot_epoch_ge(2)))).waive(Inv::V2).waive(Inv::V9).waive(Inv::V10),
+            .at(after_fault(0.75), expect_within(mins(12.0), boot_epoch_ge(2)))).waive(Inv::V9).waive(Inv::V10),
         0.75, 12.0);
 
     // R4: the ID chip cannot be read (visible at the next re-init): after a
@@ -409,14 +408,14 @@ scenarios! {
         outage_noise(std_set("r4-id-unreadable")
             .at(mins(AT), inject(Fault::IdUnreadable, for_(mins(1.0))))
             .at(mins(AT) + secs(1.0), inject(Fault::PowerCycle, None))
-            .run_for(mins(AT + 1.0 + TAIL))).waive(Inv::V2),
+            .run_for(mins(AT + 1.0 + TAIL))),
         1.0);
 
     // R6: the internal thermometer (the presence probe) is dead while the IR
     // sensor lives: the HAL faults the device; the run pauses.
     r6_internal_thermometer_dead => recovers(
         outage_noise(faulty_sensor("r6-internal-dead", sensor(TempSensor::Internal, Sf::Fail { failure: Fk::Bus }), 1.0)
-            .at(mins(AT), expect_within(mins(1.0), run_paused()))).waive(Inv::V2),
+            .at(mins(AT), expect_within(mins(1.0), run_paused()))),
         1.0);
 }
 
@@ -543,9 +542,7 @@ scenarios! {
     s7_output_writes_fail_in_bursts => recovers(
         faulty_sensor("s7-setoutput-bursts", Fault::fail_op(Fk::Bus, Some(Op::SetOutput)).with_burst(secs(4.0), secs(8.0)), 4.0)
             .allow(log_errors("measurement failed"))
-            .allow(script_errors(""))
-            // (As in chaos.rs: a pump may stop 1-2 s late while the device fails.)
-            .waive(Inv::V3),
+            .allow(script_errors("")),
         4.0);
 }
 
@@ -561,14 +558,14 @@ scenarios! {
         outage_noise(faulty_long("a1-setoutput-60s", Fault::fail_op(Fk::Bus, Some(Op::SetOutput)), 1.0)
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
             .at(after_fault(1.0), expect_within(mins(12.0), truth_stir_on()))
-            .waive(Inv::V2)),
+            ),
         1.0, 12.0);
 
     // A2: partial writes: the chip takes the value but the call fails.
     a2_applied_but_failed_set_output_60_s => recovers_within(
         outage_noise(faulty_long("a2-abf-setoutput", Fault::applied_but_failed(Some(Op::SetOutput)), 1.0)
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
-            .waive(Inv::V2)),
+            ),
         1.0, 12.0);
 
     // A2: for the heater the off path must win: deactivating the thermostat
@@ -579,7 +576,7 @@ scenarios! {
         .at(mins(AT) + secs(20.0), expect_within(secs(45.0), truth_off("heater")))
         .at(mins(AT) + secs(70.0), always(truth_off("heater")))
         .run_for(mins(AT + 3.0 + 2.0))
-        .waive(Inv::V2)
+        
         .waive(Inv::V10));
 
     // A3: the off-write fails (heater): the HAL retries; unconfirmed, the
@@ -590,7 +587,7 @@ scenarios! {
         .at(mins(AT) + secs(5.0), expect_within(secs(50.0), truth_off("heater")))
         .at(mins(AT) + secs(60.0), always(truth_off("heater")))
         .run_for(mins(AT + 3.0 + 3.0))
-        .waive(Inv::V2)
+        
         .waive(Inv::V10));
 
     // A4: the pump board does not answer for 60 s: pumps are not started (or
@@ -598,18 +595,18 @@ scenarios! {
     a4_set_pump_fails_60_s => recovers_within(
         outage_noise(faulty_long("a4-setpump-60s", Fault::fail_op(Fk::Bus, Some(Op::SetPump)), 1.0)
             .at(mins(AT) + secs(30.0), expect_within(secs(40.0), truth_off("pump1").and(truth_off("pump2"))))
-            .waive(Inv::V2)),
+            ),
         1.0, 12.0);
 
     a4_pump_stop_is_a_partial_write => recovers_within(
-        outage_noise(faulty_long("a4-abf-setpump", Fault::applied_but_failed(Some(Op::SetPump)), 3.0).waive(Inv::V2)),
+        outage_noise(faulty_long("a4-abf-setpump", Fault::applied_but_failed(Some(Op::SetPump)), 3.0)),
         3.0, 12.0);
 
     // A5: the stirrer's spin-up is interrupted: random output-write failures
     // for 2 minutes; after the fault the stirrer is back.
     a5_stirrer_writes_fail_randomly => recovers_within(
         outage_noise(faulty_long("a5-stir-random", Fault::fail_op(Fk::Bus, Some(Op::SetOutput)).with_probability(0.5), 2.0)
-            .at(after_fault(2.0), expect_within(mins(12.0), truth_stir_on())).waive(Inv::V2)),
+            .at(after_fault(2.0), expect_within(mins(12.0), truth_stir_on()))),
         2.0, 12.0);
 }
 
@@ -622,7 +619,7 @@ scenarios! {
     // thermostat must survive.
     w2_all_temperature_reads_fail_100_s => recovers(
         outage_noise(faulty("w2-read-temps-100s", Fault::fail_op(Fk::Bus, Some(Op::ReadTemperature)), 100.0 / 60.0)
-            .at(after_fault(100.0 / 60.0), expect_within(mins(3.0), script_is("thermostat", ScriptIs::Active)))).waive(Inv::V2),
+            .at(after_fault(100.0 / 60.0), expect_within(mins(3.0), script_is("thermostat", ScriptIs::Active)))),
         100.0 / 60.0);
 
     // W7: a reactor process killed within a minute of an activation loses the

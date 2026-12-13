@@ -216,6 +216,7 @@ impl Runner<'_> {
                     }
                 }
                 if fault.is_instant() {
+                    self.faults.instants.push((t, Some(*reactor)));
                     self.faults.last_clear = Some(t);
                 } else {
                     self.faults.open += 1;
