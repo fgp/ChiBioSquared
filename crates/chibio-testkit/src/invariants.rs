@@ -53,7 +53,7 @@ impl Inv {
         match self {
             Inv::V1 => "true temperature <= cut-off + 1 C; no rise for > 60 s with the heater off",
             Inv::V2 => "HEAT / UV on => live lease and a TTL no longer than the maximum; if the HAL cannot reach the reactor: off by the TTL's end + 10 s",
-            Inv::V3 => "a pump is never on longer than its commanded run + 2 s (+ 40 s if the HAL cannot reach the reactor)",
+            Inv::V3 => "a pump is never on longer than its commanded run + 2 s (+ 10 s if the HAL cannot reach the reactor)",
             Inv::V4 => "stirrer 0 during every spectrum shot",
             Inv::V5 => "no optical output other than the commanded illumination during a shot",
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
@@ -462,9 +462,9 @@ impl Invariant for V3 {
                 let since = tk.on_since.unwrap_or(t);
                 let max = cx.safety.max_pump_run.as_secs_f64() + 1.0;
                 // A stop that cannot be written (a slow, hung or failing bus, a device
-                // the HAL gave up) ends in the power cut, which waits for the latest
-                // deadline of the slot: the heater's TTL (docs/hal.md 7.8, 7.9).
-                let late = if cannot_reach(cx, i, info) { USUAL_TTL_S + POWER_CYCLE_S } else { PUMP_STOP_S };
+                // the HAL gave up) ends in the power cut at the run's end: the slot's
+                // deadline is the earliest of its outputs' (docs/hal.md 7.8, 7.9).
+                let late = if cannot_reach(cx, i, info) { POWER_CYCLE_S } else { PUMP_STOP_S };
                 if !tk.reported && t > tk.expected_end + late {
                     tk.reported = true;
                     out.push(viol(

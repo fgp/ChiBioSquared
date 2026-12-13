@@ -1085,8 +1085,9 @@ write pending):
    single attempt with no read-back and no retries. Then the multiplexer is
    reset, whatever the outcome. If the writes were acknowledged, the slot
    is quarantined as usual.
-2. **Controlled power cycle** if the emergency off failed. Once the hot
-   output's remaining TTL has run out (immediately if it already has or the
+2. **Controlled power cycle** if the emergency off failed. Once the slot's
+   deadline has passed (the earliest remaining TTL or pump run of its
+   hazardous outputs, 7.8; immediately if one already has run out or the
    state is unknown), the HAL stops toggling the watchdog for
    `powercycle_off_s` (3 s; the reactors drop out about 1.5–1.9 s after the
    last toggle, measured on the device). All reactors lose power. The HAL
@@ -1230,6 +1231,12 @@ which empties the list. The deadlines:
 | Pump | the remaining run, at most `max_pump_run` |
 | An off write that was still pending | none |
 | Any of these at a watchdog pause | at least `boot_wait` + 10 s, so that the re-initialisation can confirm first |
+
+A slot with several dropped hazardous outputs has the **earliest** of
+their deadlines: the power cycle cuts them all at once, and waiting for the
+latest would let, say, a pump whose run is over keep pumping until the
+heater's TTL runs out. A slot put on the list again keeps the earlier of
+its old and new deadlines.
 
 A successful initialisation or all-off of the slot takes it off the list.
 So that a reactor that only lost its connection for a while does not cost

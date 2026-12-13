@@ -230,12 +230,20 @@ impl Device {
     }
 
     /// Whether a hazardous output (HEAT, UV or a pump) may be on in the
-    /// hardware, and if so how long it would have stayed on anyway: the
-    /// remaining TTL or pump run (capped by `cfg`); zero for a pending
-    /// safe-off write. Used whenever the bookkeeping is about to be dropped
-    /// without a confirmed off (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
+    /// hardware, and if so how long until the first of them would have gone
+    /// off anyway: the earliest of the remaining TTLs and pump runs (each
+    /// capped by `cfg`); zero for a pending safe-off write. Used whenever
+    /// the bookkeeping is about to be dropped without a confirmed off
+    /// (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
     pub fn hazard(&self, now: MonoTime, cfg: &chibio_api::safety::SafetyConfig) -> Option<Duration> {
-        hazard_of(&self.outputs, &self.pumps, &self.dirty, now, cfg)
+        hazard_of(&self.outputs, &self.pumps, &self.dirty, now, cfg, false)
+    }
+
+    /// Like [`hazard`](Self::hazard), for the pumps only (running, or with a
+    /// pending stop): what the emergency off of a jammed slot cannot reach
+    /// (docs/hal.md 7.5).
+    pub fn pump_hazard(&self, now: MonoTime, cfg: &chibio_api::safety::SafetyConfig) -> Option<Duration> {
+        hazard_of(&self.outputs, &self.pumps, &self.dirty, now, cfg, true)
     }
 }
 
@@ -255,7 +263,7 @@ pub(crate) struct Dropped {
 impl Dropped {
     /// See [`Device::hazard`].
     pub fn hazard(&self, now: MonoTime, cfg: &chibio_api::safety::SafetyConfig) -> Option<Duration> {
-        hazard_of(&self.outputs, &self.pumps, &self.dirty, now, cfg)
+        hazard_of(&self.outputs, &self.pumps, &self.dirty, now, cfg, false)
     }
 
     /// The outputs are known to be off, or another path is responsible for
@@ -263,17 +271,27 @@ impl Dropped {
     pub fn handled(self) {}
 }
 
+/// The slot's deadline is the *earliest* of its hazardous outputs'
+/// deadlines (docs/hal.md 7.8): the power cycle cuts all of them at once,
+/// and waiting for the latest would let e.g. a pump run on until the
+/// heater's TTL is over.
 fn hazard_of(
     outputs: &BTreeMap<Output, OutState>,
     pumps: &BTreeMap<PumpId, PumpState>,
     dirty: &BTreeSet<Resource>,
     now: MonoTime,
     cfg: &chibio_api::safety::SafetyConfig,
+    pumps_only: bool,
 ) -> Option<Duration> {
     {
         let mut grace: Option<Duration> = None;
-        let mut add = |left: Duration| grace = Some(grace.map_or(left, |g: Duration| g.max(left)));
-        for (o, cap) in [(Output::Heat, cfg.max_heat_ttl), (Output::Uv, cfg.max_uv_ttl)] {
+        let mut add = |left: Duration| grace = Some(grace.map_or(left, |g: Duration| g.min(left)));
+        let heat_uv: &[(Output, Duration)] = if pumps_only {
+            &[]
+        } else {
+            &[(Output::Heat, cfg.max_heat_ttl), (Output::Uv, cfg.max_uv_ttl)]
+        };
+        for &(o, cap) in heat_uv {
             match outputs.get(&o) {
                 // A pulse is bounded by its own deadline, but never by more
                 // than the output's TTL cap (what a lease-bound
@@ -744,10 +762,9 @@ impl State {
                 }
                 // The emergency off writes only the reactor's PWM chip, not
                 // the pump board: a running pump needs a confirmed all-off
-                // (a later successful re-probe and init) or a power cycle.
-                if !d.pumps.is_empty() || d.dirty.iter().any(|r| matches!(r, Resource::Pump(_))) {
-                    pumps = grace;
-                }
+                // (a later successful re-probe and init) or a power cycle
+                // when its run would have ended.
+                pumps = d.pump_hazard(now, cfg);
             }
         }
         if let Some(g) = pumps {
@@ -835,5 +852,56 @@ impl State {
 
     pub fn infos(&self, now: MonoTime) -> Vec<ReactorInfo> {
         self.devices.values().map(|d| d.info(now)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chibio_api::safety::SafetyConfig;
+
+    fn s(x: u64) -> Duration {
+        Duration::from_secs(x)
+    }
+
+    fn heat(ttl: MonoTime) -> BTreeMap<Output, OutState> {
+        [(Output::Heat, OutState { level: 0.5, ttl: Some(ttl), spinup: None, pulse: None })].into()
+    }
+
+    fn pump(until: MonoTime) -> BTreeMap<PumpId, PumpState> {
+        [(PumpId::P1, PumpState { dir: Direction::Forward, until, tagged: None })].into()
+    }
+
+    /// A pump whose run ends long before the heater's TTL is cut when its
+    /// run would have ended, not when the TTL runs out (docs/hal.md 7.8).
+    #[test]
+    fn the_slot_deadline_is_the_earliest_of_its_outputs() {
+        let cfg = SafetyConfig::default();
+        let now = MonoTime::ZERO + s(100);
+        let none = BTreeSet::new();
+        let g = hazard_of(&heat(now + s(27)), &pump(now + s(4)), &none, now, &cfg, false);
+        assert_eq!(g, Some(s(4)));
+        let g = hazard_of(&heat(now + s(3)), &pump(now + s(20)), &none, now, &cfg, false);
+        assert_eq!(g, Some(s(3)));
+        // A pending stop write of a pump (its run is over): at once.
+        let dirty: BTreeSet<_> = [Resource::Pump(PumpId::P1)].into();
+        let g = hazard_of(&heat(now + s(27)), &BTreeMap::new(), &dirty, now, &cfg, false);
+        assert_eq!(g, Some(Duration::ZERO));
+        // Only the heater: its TTL.
+        let g = hazard_of(&heat(now + s(27)), &BTreeMap::new(), &none, now, &cfg, false);
+        assert_eq!(g, Some(s(27)));
+        assert_eq!(hazard_of(&BTreeMap::new(), &BTreeMap::new(), &none, now, &cfg, false), None);
+    }
+
+    /// For a jammed slot whose emergency off reached the PWM chip, only the
+    /// pumps count.
+    #[test]
+    fn the_pump_hazard_ignores_heat_and_uv() {
+        let cfg = SafetyConfig::default();
+        let now = MonoTime::ZERO + s(100);
+        let none = BTreeSet::new();
+        let g = hazard_of(&heat(now + s(3)), &pump(now + s(20)), &none, now, &cfg, true);
+        assert_eq!(g, Some(s(20)));
+        assert_eq!(hazard_of(&heat(now + s(3)), &BTreeMap::new(), &none, now, &cfg, true), None);
     }
 }
