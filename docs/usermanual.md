@@ -940,15 +940,18 @@ control stack: supervisor, HAL and reactors), `journalctl -u chibio-web`.
 The journal is the only log store, kept on the flash so that it survives a
 reboot or power cut, with a fixed size cap of 32 MB: journald deletes the
 oldest logs to stay within it, so the logs cannot fill the flash. That holds
-weeks of normal operation. rsyslog is disabled; there are no text log files
-in `/var/log`.
+weeks of normal operation. rsyslog is not installed; there are no text log
+files in `/var/log`. Programs that log through syslog (`/dev/log`) write
+into the journal (`journalctl -t sshd`, `journalctl -k` for the kernel).
 
 Setup (once, as root; outside `/root/chibio`):
 1. Copy `deploy/journald-chibio.conf` to
    `/etc/systemd/journald.conf.d/chibio.conf`.
 2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
 3. `systemctl restart systemd-journald`
-4. `systemctl disable --now rsyslog`
+4. `systemctl disable --now rsyslog`, then `apt-get purge rsyslog`, and
+   delete its old files in `/var/log` (`syslog*`, `daemon.log*`,
+   `messages*`, `kern.log*`, `auth.log*`, `debug*`)
 
 Each unit also has a log rate limit (`LogRateLimitIntervalSec`,
 `LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald

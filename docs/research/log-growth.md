@@ -147,8 +147,10 @@ old experiments are deleted in the UI.
   `LogRateLimitBurst=1000`.
 - On the device: `/var/log/journal` created, journald restarted and the RAM
   journal flushed to it (journald reports "max 32.0M"), rsyslog disabled
-  and stopped. The rsyslog files in `/var/log` (about 21 MB) are left as they
-  are; they no longer grow. The new unit files are installed (daemon-reload;
+  and stopped; then, on the user's request, its files in `/var/log` deleted
+  (21 MB → 6 MB, mostly the journal) and the package purged. `/dev/log`
+  belongs to journald, so syslog callers (sshd, cron, `logger`) log into the
+  journal (checked with `logger`). The new unit files are installed (daemon-reload;
   `systemctl show` reports the limits). The units were not running, so the
   rate limit has not been seen working yet.
 - Setup steps: docs/usermanual.md, section 8.3.
