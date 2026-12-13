@@ -933,31 +933,42 @@ control unit stops its children in order (reactors write a final checkpoint,
 then the HAL switches everything off); allow up to two minutes. Software is
 updated only between experiments.
 
-### 8.3 Logs
+### 8.3 Logs: a capped journal instead of rsyslog
 
 The services log to journald: `journalctl -u chibio-control` (the whole
 control stack: supervisor, HAL and reactors), `journalctl -u chibio-web`.
-The journal is the only log store, kept on the flash so that it survives a
-reboot or power cut, with a fixed size cap of 32 MB: journald deletes the
-oldest logs to stay within it, so the logs cannot fill the flash. That holds
-weeks of normal operation. rsyslog is not installed; there are no text log
-files in `/var/log`. Programs that log through syslog (`/dev/log`) write
-into the journal (`journalctl -t sshd`, `journalctl -k` for the kernel).
+Each unit has a log rate limit (`LogRateLimitIntervalSec`,
+`LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
+drops lines and logs how many it dropped. This needs no setup.
 
-Setup (once, as root; outside `/root/chibio`):
+*Optional.* The Chi.Bio software works with the logging setup the system
+comes with; nothing below is required. On a stock Debian image, though,
+rsyslog copies every log line to text files in `/var/log` on the flash,
+rotated by date only, with no size cap: a fault that logs in a loop could
+fill the flash within hours. If nothing on the controller needs those text
+files (no tool reads them; the logs are read with `journalctl`), we
+recommend replacing rsyslog with a capped journal.
+
+*Recommendation:* keep the journal on the flash with a fixed size cap of
+32 MB, and remove rsyslog. journald deletes the oldest logs to stay within
+the cap, so the logs cannot fill the flash; the cap holds weeks of normal
+operation, and the logs survive a reboot or power cut. Programs that log
+through syslog (`/dev/log`) still do: their lines go into the journal
+(`journalctl -t sshd`, `journalctl -k` for the kernel). Setup (once, as
+root; outside `/root/chibio`):
 1. Copy `deploy/journald-chibio.conf` to
    `/etc/systemd/journald.conf.d/chibio.conf`.
 2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
 3. `systemctl restart systemd-journald`
 4. `systemctl disable --now rsyslog`, then `apt-get purge rsyslog`, and
    delete its old files in `/var/log` (`syslog*`, `daemon.log*`,
-   `messages*`, `kern.log*`, `auth.log*`, `debug*`)
+   `messages*`, `kern.log*`, `auth.log*`, `debug*`).
 
-Each unit also has a log rate limit (`LogRateLimitIntervalSec`,
-`LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
-drops lines and logs how many it dropped, so a fault that logs in a loop
-cannot push the older logs out. The size cap itself is global and cannot be
-set in a unit file.
+The size cap is a setting of journald as a whole and cannot be set in a
+unit file; that is why it is a separate file.
+
+*Not applied by default.* These are system settings outside `/root/chibio`;
+the Chi.Bio software does not change them.
 
 ## 9. Troubleshooting
 
