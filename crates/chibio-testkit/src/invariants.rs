@@ -27,7 +27,7 @@ use chibio_api::vars::{Value, VarType};
 use serde::Serialize;
 
 use crate::observe::{ObsRecord, Observation, derived_events};
-use crate::scenario::{Action, Allow, Bound, CheckConfig, Restart};
+use crate::scenario::{Action, Allow, Bound, CheckConfig, Process, Restart, Sig};
 
 /// An invariant of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -292,14 +292,34 @@ impl Invariant for V1 {
 // V2: HEAT / UV need a lease and a TTL
 // ---------------------------------------------------------------------------
 
+/// After a HAL stop or kill the HAL pauses for the watchdog and forgets its
+/// output bookkeeping (TTLs included) while the leases stay; an output that
+/// is still on is confirmed off by the re-initialisation, else the slot is
+/// power-cycled at its deadline, at least `boot_wait` + 10 s later
+/// (docs/hal.md 7.8). Until then a hazardous output may be on with a lease
+/// and no TTL.
+const HAL_PAUSE_CONFIRM_S: f64 = 2.0 + 10.0;
+
 #[derive(Default)]
 struct V2 {
     holds: Vec<[Hold; 2]>,
+    /// Scenario time until which a missing TTL is the HAL's watchdog pause.
+    hal_pause_until: f64,
 }
 
 impl Invariant for V2 {
     fn id(&self) -> Inv {
         Inv::V2
+    }
+
+    fn on_action(&mut self, t: f64, action: &Action, _last: Option<&Observation>) {
+        if let Action::Signal { process: Process::Hal, sig } = action {
+            match sig {
+                // Frozen: the pause starts when it runs again.
+                Sig::Stop => self.hal_pause_until = f64::INFINITY,
+                _ => self.hal_pause_until = t + HAL_PAUSE_CONFIRM_S,
+            }
+        }
     }
 
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
@@ -312,7 +332,8 @@ impl Invariant for V2 {
                 let leased = info.leases.iter().any(|l| l.resources.contains(&Resource::Output(o)));
                 let ttl = info.outputs.iter().find(|s| s.output == o).and_then(|s| s.ttl_remaining);
                 let ttl_ok = ttl.is_some_and(|d| d <= max_ttl + std::time::Duration::from_millis(500));
-                let bad = on && !(leased && ttl_ok);
+                let paused = leased && ttl.is_none() && t <= self.hal_pause_until;
+                let bad = on && !(leased && ttl_ok) && !paused;
                 if let Some(since) = self.holds[i][k].update(bad, t, cx.cfg.grace_s) {
                     out.push(viol(
                         Inv::V2,

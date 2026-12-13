@@ -1152,9 +1152,13 @@ impl Rig for StackRig {
                     reachable = true;
                     let c = &mut self.caches[i];
                     if c.pid != pid {
-                        // A new process: its stream continues after what was committed.
+                        // A new process: its stream continues after what the
+                        // old one had saved (records it had not saved are lost
+                        // and their seq numbers reused). The old process's
+                        // saved position, not the new one's: the new process
+                        // may already have saved its first records (`resume`).
                         if c.pid.is_some() {
-                            c.last_seq = c.last_seq.min(s.last_flushed_seq);
+                            c.last_seq = c.last_seq.min(c.status.last_flushed_seq);
                         }
                         c.pid = pid;
                     }

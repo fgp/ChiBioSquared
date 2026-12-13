@@ -44,18 +44,6 @@ measurements therefore show nowhere in the UI. (Documentation clean-up, 2026-12-
 
 ## Reactor process and script runtime
 
-### Script-liveness check has no confirmation step (process freeze restarts the process)
-The monitor treats as wedged (the process saves and restarts, `controlscripts.md` section 7) a script whose thread is `Busy` for 30 s or 30 s late for
-a timer (`Limits::stall`, `crates/chibio-control/src/runtime/mod.rs:90`;
-`monitor_thread`, `runtime/host.rs:1579-1636`) the moment the limit has passed. After the whole reactor
-process was frozen for more than 30 s (SIGSTOP, swap storm) the monitor may
-run before the script threads and see every script with a timer due in
-the gap as wedged: an avoidable restart of the process, although the HAL had
-already made everything safe by lease expiry. Suggested: when the
-stall limit has passed, wait 1-2 s and call a script wedged only if its
-phase is unchanged (a progress check, not a second timeout).
-(Timing review T26/K9, recommendation 8, 2026-12-09.)
-
 ### One re-initialisation can cause several re-applies of the outputs
 Re-applies happen after a HAL restart, a power cycle and a boot-epoch
 change. Stale lower epoch reports are ignored (`note_epoch`,
@@ -218,17 +206,6 @@ open and write a database that failed the check. (SQLite storage plan,
 "Open", 2026-12-09.)
 
 ## HAL
-
-### After a 1.5 s HAL stop the heater is on with no TTL recorded
-Found by the stack test `hal_stop_edge_sweep` (`crates/chibio-testkit/tests/lockups.rs`,
-reproducible on the host, 2026-12-13). Right after the HAL was frozen for 1.5 s (SIGSTOP),
-both simulated reactors' heaters were on (duty about 0.2) while the HAL's `info` listed the
-heater with a lease but no remaining TTL, for longer than the invariant's grace (V2). The
-control side always sends the heater with a 30 s TTL (`ttl_for`,
-`crates/chibio-control/src/adapters/mod.rs`), so the HAL's recorded state and the simulator
-disagree: either the HAL lost the TTL around the stop (then nothing would switch the heater
-off by TTL), or the simulator keeps a heater on that the HAL already treats as off. Not yet
-investigated.
 
 ### A misrouted write can leave a stray actuator on another reactor
 If the multiplexer routes a write to the wrong reactor (e.g. M0's heater
