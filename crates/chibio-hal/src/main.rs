@@ -10,6 +10,7 @@
 //! every case the watchdog then stops toggling and the reactors lose power
 //! (the documented safe state).
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -102,7 +103,11 @@ fn install_panic_hook() {
         tracing::error!(thread = %name, "panic: {info}");
         default(info);
         if name.starts_with("hal-") {
-            eprintln!("chibio-hal: panic in HAL thread {name}: aborting (the watchdog stops, reactors lose power)");
+            // (Not `eprintln!`, which panics if stderr cannot be written.)
+            let _ = writeln!(
+                std::io::stderr(),
+                "chibio-hal: panic in HAL thread {name}: aborting (the watchdog stops, reactors lose power)"
+            );
             std::process::abort();
         }
     }));
@@ -111,7 +116,15 @@ fn install_panic_hook() {
 fn init_logging(level: &str) {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new(level)).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).init();
+    // A log line that cannot be written is lost, not reported with
+    // `eprintln!`: that panics when stderr fails too, and a panic in a HAL
+    // thread aborts the process (the reactors lose power).
+    tracing_subscriber::fmt()
+        .log_internal_errors(false)
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
 }
 
 /// Blocks until SIGTERM/SIGINT.
