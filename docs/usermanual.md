@@ -930,9 +930,31 @@ The control stack and the web service are the systemd units
 `/etc/systemd/system/`). The control unit stops the legacy service
 `chibio-legacy.service` when it starts, and the other way round. Stopping the
 control unit stops its children in order (reactors write a final checkpoint,
-then the HAL switches everything off); allow up to two minutes. Logs are in
-journald (`journalctl -u chibio-control`, `-u chibio-web`). Software is
+then the HAL switches everything off); allow up to two minutes. Software is
 updated only between experiments.
+
+### 8.3 Logs
+
+The services log to journald: `journalctl -u chibio-control` (the whole
+control stack: supervisor, HAL and reactors), `journalctl -u chibio-web`.
+The journal is the only log store, kept on the flash so that it survives a
+reboot or power cut, with a fixed size cap of 32 MB: journald deletes the
+oldest logs to stay within it, so the logs cannot fill the flash. That holds
+weeks of normal operation. rsyslog is disabled; there are no text log files
+in `/var/log`.
+
+Setup (once, as root; outside `/root/chibio`):
+1. Copy `deploy/journald-chibio.conf` to
+   `/etc/systemd/journald.conf.d/chibio.conf`.
+2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
+3. `systemctl restart systemd-journald`
+4. `systemctl disable --now rsyslog`
+
+Each unit also has a log rate limit (`LogRateLimitIntervalSec`,
+`LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
+drops lines and logs how many it dropped, so a fault that logs in a loop
+cannot push the older logs out. The size cap itself is global and cannot be
+set in a unit file.
 
 ## 9. Troubleshooting
 

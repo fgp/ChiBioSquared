@@ -26,6 +26,12 @@ KillMode=process
 KillSignal=SIGTERM
 # Reactors get 45 s for their final checkpoint, the HAL 30 s for all-off.
 TimeoutStopSec=120
+# Log rate limit (journald drops the excess and logs how many it dropped):
+# a bug that logs in a loop cannot push the older logs out of the journal's
+# size cap (deploy/journald-chibio.conf). Fault storms peak at about 500
+# lines a minute with eight reactors.
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=1000
 Restart=always
 RestartSec=2
 

@@ -131,3 +131,24 @@ needed) **+ #2** (two changes in `/etc`).
 
 None. The only hot loop (the commit retry) is already fixed on another branch
 (#1). The other candidates (#6, #7) are judgement calls, not clear-cut fixes.
+
+## Decision and what was applied (2026-12-14)
+
+The user chose a persistent, capped journal and no rsyslog (#8, in place of
+#2 and #4), plus the unit rate limit (#3). The SQLite data is out of scope:
+old experiments are deleted in the UI.
+
+- `deploy/journald-chibio.conf` (installed as
+  `/etc/systemd/journald.conf.d/chibio.conf`): `Storage=persistent`,
+  `SystemMaxUse=32M`, `SystemKeepFree=200M`, `ForwardToSyslog=no`. The cap
+  cannot live in our unit files: journald settings are global, and per-unit
+  journals (`LogNamespace=`) need systemd 245 (the device has 241).
+- `deploy/chibio-{control,web}.service`: `LogRateLimitIntervalSec=60s`,
+  `LogRateLimitBurst=1000`.
+- On the device: `/var/log/journal` created, journald restarted and the RAM
+  journal flushed to it (journald reports "max 32.0M"), rsyslog disabled
+  and stopped. The rsyslog files in `/var/log` (about 21 MB) are left as they
+  are; they no longer grow. The new unit files are installed (daemon-reload;
+  `systemctl show` reports the limits). The units were not running, so the
+  rate limit has not been seen working yet.
+- Setup steps: docs/usermanual.md, section 8.3.
