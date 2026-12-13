@@ -356,3 +356,46 @@ fn cycle_without_od_calibration_is_refused_at_join() {
     cfg = inline(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
     c.join(cfg).unwrap();
 }
+
+/// Commits that keep failing (a full disk; here a trigger that refuses every
+/// record) are retried at the flush interval, not in a busy loop, with one
+/// alert for the episode; control goes on; once commits work again the
+/// backlog is written without a gap (docs/design.md 7.3; finding W5,
+/// testkit `data_dir_full_for_90s`).
+#[test]
+fn failing_commits_are_retried_at_the_flush_interval_with_one_alert() {
+    use std::sync::atomic::Ordering;
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    rig.start(&c, &[("ticker", "export(\"n\", #{ default: 0, record: true }); on(every(2.0), \"tick\"); fn tick(info) { ticker.n += 1; }")]);
+    rig.run_for(61.0);
+    let db = db_rw(&rig);
+    db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'database or disk is full (test)'); END;")
+        .unwrap();
+    let tried0 = c.inner.sink.commits_tried.load(Ordering::SeqCst);
+    let ticks = |c: &Coordinator| c.store().get("ticker.n").unwrap().as_f64().unwrap() as i64;
+    let n0 = ticks(&c);
+    rig.run_for(300.0);
+    let tried = c.inner.sink.commits_tried.load(Ordering::SeqCst) - tried0;
+    // One commit per flush interval (60 s), give or take the first one.
+    assert!((4..=7).contains(&tried), "{tried} commits in 300 s");
+    let alerts: Vec<String> = c.status().unwrap().alerts.into_iter().filter(|a| a.starts_with(crate::coordinator::sink::WRITE_FAILED_ALERT)).collect();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(ticks(&c) >= n0 + 140, "control went on: {} -> {}", n0, ticks(&c));
+    assert!(c.inner.sink.failing());
+    // Room again: the next periodic commit writes the backlog.
+    db.execute_batch("DROP TRIGGER full;").unwrap();
+    let at_release = c.inner.sink.last_seq();
+    rig.run_for(61.0);
+    assert!(!c.inner.sink.failing());
+    let recs = db_records(&rig);
+    assert_contiguous(&recs);
+    assert!(recs.last().unwrap().seq >= at_release, "backlog not written");
+    // A new episode alerts again.
+    db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'full again (test)'); END;")
+        .unwrap();
+    rig.run_for(61.0);
+    let alerts = c.status().unwrap().alerts.into_iter().filter(|a| a.starts_with(crate::coordinator::sink::WRITE_FAILED_ALERT)).count();
+    assert_eq!(alerts, 2);
+    rig.stop(&c);
+}

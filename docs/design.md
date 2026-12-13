@@ -997,7 +997,7 @@ The reactor keeps its last 20 alerts in memory and reports them in
 `status` for the user interface. An alert is raised when the heater
 becomes locked by the interlock, when the run is paused, when a script run
 fails, when a run cannot be resumed, and when
-writing data fails. The heater-lock alert disappears when the heater
+writing data starts to fail. The heater-lock alert disappears when the heater
 unlocks; the others stay until newer ones push them out. Alerts are a convenience for display; the authoritative
 trace of the same events is in the records (`script_error`,
 `device_unavailable`, `heater_locked`, …).
@@ -1209,7 +1209,11 @@ possible outside the software, by raising the ext4 commit interval and the
 dirty page expiry (docs/usermanual.md, "System setup notes").
 
 A commit that keeps failing (disk full, lock timeout) is reported as an
-alert and retried at every flush; the run is not paused.
+alert, once per episode (until a commit succeeds again), and retried at
+every flush: a failed attempt also starts the next flush interval, so the
+retries come every 60 s, each with one error line in the log. The run is
+not paused. A log line that cannot be written is dropped; it never stops
+the process.
 
 ### 7.4 Run configuration
 

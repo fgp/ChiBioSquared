@@ -37,6 +37,9 @@ pub const TAIL_LEN: usize = 1000;
 /// Alerts kept for the UI banner.
 pub const MAX_ALERTS: usize = 20;
 
+/// The alert of an episode of failing commits (records and checkpoints).
+pub const WRITE_FAILED_ALERT: &str = "writing data failed";
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -103,8 +106,17 @@ pub struct DataSink {
     dirty: AtomicBool,
     flushed: AtomicU64,
     alerts: Mutex<VecDeque<String>>,
+    /// When the last commit was tried (successful or not): the next periodic
+    /// one is due `flush_interval` later, so a commit that keeps failing is
+    /// retried at that pace, not at once (docs/design.md 7.3).
     last_flush: Mutex<MonoTime>,
     flush_interval: Duration,
+    /// Commits fail: an episode that started with the alert and ends with
+    /// the next successful commit.
+    failing: AtomicBool,
+    /// Commits tried (tests).
+    #[cfg(test)]
+    pub(crate) commits_tried: AtomicU64,
 }
 
 impl DataSink {
@@ -123,6 +135,9 @@ impl DataSink {
             dirty: AtomicBool::new(false),
             flushed: AtomicU64::new(0),
             alerts: Mutex::new(VecDeque::new()),
+            failing: AtomicBool::new(false),
+            #[cfg(test)]
+            commits_tried: AtomicU64::new(0),
         })
     }
 
@@ -399,14 +414,23 @@ impl DataSink {
             records: &batch,
             checkpoint: checkpoint.as_ref(),
         });
+        *lock(&self.last_flush) = self.clock.now();
+        #[cfg(test)]
+        self.commits_tried.fetch_add(1, Ordering::SeqCst);
         match res {
             Ok(rep) => {
-                *lock(&self.last_flush) = self.clock.now();
                 self.flushed.store(rep.last_seq, Ordering::SeqCst);
+                if self.failing.swap(false, Ordering::SeqCst) {
+                    tracing::info!("writing data works again");
+                }
                 Ok(rep)
             }
             Err(e) => {
                 self.requeue(batch.into_iter());
+                if !self.failing.swap(true, Ordering::SeqCst) {
+                    // Once per episode: every retry logs its own error line.
+                    self.alert(format!("{WRITE_FAILED_ALERT}: {e}"));
+                }
                 Err(e)
             }
         }
@@ -467,8 +491,13 @@ impl DataSink {
         }
     }
 
+    /// Whether the last commit failed (retries wait for the flush interval).
+    pub fn failing(&self) -> bool {
+        self.failing.load(Ordering::SeqCst)
+    }
+
     /// When the next periodic commit is due (`flush_interval` after the last
-    /// commit), whether or not records are waiting.
+    /// commit or attempt), whether or not records are waiting.
     pub fn flush_due_at(&self) -> MonoTime {
         lock(&self.last_flush).saturating_add(self.flush_interval)
     }

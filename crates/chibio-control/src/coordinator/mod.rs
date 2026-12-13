@@ -939,7 +939,9 @@ impl Inner {
         let now = self.clock.now();
         let mut next = None;
         if self.sink.is_dirty() && life.run.is_some() {
-            let due_at = life.run.as_ref().and_then(|r| r.last_ckpt_mono).map(|_| self.sink.flush_due_at());
+            // While commits fail, a retry waits for the flush interval too.
+            let due_at = (life.run.as_ref().is_some_and(|r| r.last_ckpt_mono.is_some()) || self.sink.failing())
+                .then(|| self.sink.flush_due_at());
             match due_at {
                 Some(t) if t > now => next = Some(t),
                 _ => {
@@ -1707,8 +1709,8 @@ impl Inner {
                 Ok(())
             }
             Err(e) => {
+                // (The sink raised the alert, once per episode.)
                 tracing::error!("writing a checkpoint: {e}");
-                self.sink.alert(format!("writing data failed: {e}"));
                 if was_dirty || payload.is_some() {
                     self.sink.mark_dirty();
                 }

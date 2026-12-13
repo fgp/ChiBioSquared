@@ -14,6 +14,7 @@
 //!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
 //!   and exits 1 without the final checkpoint.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -78,7 +79,8 @@ fn install_panic_hook() {
         tracing::error!(thread = %name, "panic: {info}");
         default(info);
         if name == "coordinator" || name == "adapters" {
-            eprintln!("chibio-reactor: panic in thread {name}: aborting");
+            // (Not `eprintln!`, which panics if stderr cannot be written.)
+            let _ = writeln!(std::io::stderr(), "chibio-reactor: panic in thread {name}: aborting");
             std::process::abort();
         }
     }));
@@ -86,7 +88,11 @@ fn install_panic_hook() {
 
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
+    // A log line that cannot be written (stdout on a full disk) is lost, not
+    // reported with `eprintln!`: that panics when stderr fails too, and a
+    // panic in the coordinator thread aborts the process.
     tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
