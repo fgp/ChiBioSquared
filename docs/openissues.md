@@ -170,9 +170,13 @@ it runs `housekeeping` again at once: `persist` (`mod.rs:912-920,
 error and adding the alert "writing data failed". With an error that fails
 fast (disk full, read-only file system) this is a busy loop: one core at
 100 %, a flood of log lines (which are themselves flash writes), and the
-alert list (20 entries, `sink.rs:550-556`) holds nothing else. Found by
-reading; not reproduced. Fix: retry with a back-off and raise the alert
-once per condition.
+alert list (20 entries, `sink.rs:550-556`) holds nothing else. Reproduced
+on the simulator stack (`stack_faults.rs`, `data_dir_full_for_90s`,
+2026-12-13): from the first flush with the data directory full, two error
+lines every 0.5 ms; after about a second the reactor process is killed by
+signal 6 (probably the failed write of a log line) and respawned, so the
+alert is gone. Fix: retry with a back-off and raise the alert once per
+condition.
 (UI backend review, minor 11, 2026-12-10; extended 2026-12-10.)
 
 ### Unflushed records are unbounded; the memory tail is not

@@ -270,7 +270,7 @@ fn newest_seq(rig: &StackRig) -> Option<u64> {
 /// seq gap. W5: the alert and the log must not flood.
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "finding W5: no `writing data failed` alert while the data dir is full"]
+#[ignore = "finding W5: the failing commit is retried in a busy loop that floods the log; the reactor process then aborts (signal 6) and is respawned, the alert is lost (docs/openissues.md, Storage)"]
 fn data_dir_full_for_90s() {
     let sc = base("st-disk-full-90s").run_for(secs(360.0));
     let mut rig = StackRig::for_scenario(&sc);
