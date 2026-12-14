@@ -361,3 +361,30 @@ after the 5 s wiggle; later 3 still cycles, freed after the 9 s one. Run 12:
 three single still cycles, each freed by the 1 s wiggle. Run 13: 2 still
 cycles, freed after the 5 s wiggle. All armed normally afterwards
 (`detectable` ≥ 99 on M4).
+
+## Run 16: cap 4.7, `armed` over 3 cycles, long run (from 00:57 JST, 2026-12-15)
+
+Stirring 0.9 (10 s on, 10 s off), water, `od` uncalibrated. Warm-up done
+at 01:07 on all four reactors (`armed` 0.9998, no errors). First 1.5 h
+(`monitor/monstats.py`, per-phase details with `monitor/timeline.py`):
+
+| Reactor | Wiggles after arming | Wiggle time | Stuck mode |
+|---|---|---|---|
+| M0 | 0 | 0 s/h | 0 |
+| M3 | 1 (1.7 s) | 1 s/h | 0 |
+| M4 | 14 (median 1.7 s, max 6.0 s) | 27 s/h | 2× |
+| M7 | 0 | 0 s/h | 0 |
+
+- **M4 sticks for real every 10–30 min.** Every still-looking phase of
+  M4 had both kinds agreeing (OD about +40, LED +2·10⁴ to +1.3·10⁵ nats):
+  a bar that doesn't turn, not a noisy turning phase. A single 1.65 s
+  wiggle freed it in 7 of 11 episodes.
+- **Stuck mode started on its own twice** (3 still cycles: wiggles 1.65
+  and 5.5 s, or 1.65, 2.2 and 6.0 s when the bar turned once in between):
+  - t = 1775 s: freed by the first 3 s round;
+  - t = 3853 s: freed by the fourth round, 47 s after stuck mode began.
+- **M3's first still phase** (t = 3480 s): all 8 readings still, both kinds
+  agreeing (OD +16.5, LED +56); the 1.65 s wiggle freed it.
+- **Which kind decides:** the LED decides every phase on its own on all
+  four reactors. The OD alone decides on M3, M4 and M7 too, but carries no
+  information on M0 (Λ_OD = 0 in all 256 turning phases).
