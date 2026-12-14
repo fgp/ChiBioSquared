@@ -212,3 +212,9 @@ mutagenic.
 observations with the legacy software). So a test that leaves the stirrer
 off is a faithful stand-in for a stuck bar; the motor running under it
 changes nothing the optics see.
+
+**Stirring level for stuck-prone experiments: 0.9** (user, 2026-12-14).
+Vigorous stirring has no downside; a turbulent vortex probably aerates
+better. At 0.9 with 20 ml the vortex reaches the optics on all four
+reactors (LED C on M0, M3, M7; the OD spread on M4), so the monitor has
+something to learn; at the default 0.5 it has nothing.
