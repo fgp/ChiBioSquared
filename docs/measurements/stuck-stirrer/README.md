@@ -232,3 +232,38 @@ It would avoid the restarts, presumably when bars get stuck. Open: the
 lowest level at which the bar reliably keeps turning (the user checks on
 M7), since the HAL spins up only from 0, and a bar that stopped at the low
 level would get 0.9 without a spin-up.
+
+## A real stuck bar: M4 (2026-12-14)
+
+**Run 4 already shows it.** The LED C ratio ln(stirred/settled) at 0.8–1.0
+is ≈ 2.1 while M4's bar turns and 0.00 while it is stuck. M4 got stuck and
+came free by itself (at the next start with the spin-up) several times:
+stuck in cycles 53–55, 86–88, 97, 119–120 and 130, and for good from cycle
+143 (level 1.0, about 18:35 JST) on. M7 had one stuck cycle (153, at 0.9);
+M0 and M3 none.
+
+**Consequence for the monitor.** M4 was stuck during both monitor runs at
+0.9, from the start. The monitor learned the stuck bar as "turning": its
+"spread only" signal on M4 was noise, and the faked-stuck test on M4 ran
+against an already stuck bar. Learning from observation cannot know a bar
+that is stuck while it learns; it then says "cannot tell" at best (as in
+run 2, detectability 0.06). That is a limit to state, not to fix by a
+fixed threshold (the media differ).
+
+**Freeing it** (`monitor/unstick.rhai`, 20:41 JST): baseline with the
+stirrer off, then attempts, each followed by a check (8 s at 0.9, 4 OD
+readings; freed if the mean drops by 20 % or the spread grows 5×):
+
+| Attempt | Check: OD mean / sd | Turns |
+|---|---|---|
+| baseline (off) | 23 330 / 77 | |
+| none (just 0.9) | 23 522 / 127 | no |
+| spin-up (1.0 for 4 s from rest), 3 × | 23 541–23 545 / 120–129 | no |
+| pulses 1.0, 2 s on / 2 s off, 20 s | 23 442 / 156 | no |
+| pulses 1 s, 20 s | 23 376 / 115 | no |
+| pulses 0.5 s, 20 s | 23 335 / 81 | no |
+| **pulses 0.25 s, 20 s** | **1 205 / 696** | **yes** |
+
+One case only; whether the fast train or the accumulated shaking freed it
+is open. Every pulse starts from 0, so the HAL's spin-up begins at each
+and is cut short by the off.
