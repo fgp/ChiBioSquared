@@ -41,7 +41,7 @@ Running averages with weight $\alpha_t = 1/\min(n_t, \tau)$, $\tau = 50$ cycles:
 * $\pi \in [0.02, 0.9]$, the share of turning cycles that look stuck.
 
 **Warm-up:** the first $W = 20$ cycles are taken to be turning; then
-$\mu_f = \operatorname{median}(x_f)$ and $v_f = (1.4826 \cdot \operatorname{MAD}(x_f))^2$.
+$\mu_f = \mathrm{median}(x_f)$ and $v_f = (1.4826 \cdot \mathrm{MAD}(x_f))^2$.
 
 ### Scoring: one variance for both states
 
@@ -58,7 +58,7 @@ The log-likelihood ratio stuck : turning of feature $f$, and of the cycle:
 $$
 \lambda_f = \ln\frac{\mathcal N(x_f; 0, V_f)}{\mathcal N(x_f; \mu_f, V_f)} = \frac{\mu_f(\mu_f - 2x_f)}{2V_f},
 \qquad
-\Lambda = \operatorname{clip}_{\pm C}\Big(\sum_f \operatorname{clip}_{\pm C}(\lambda_f)\Big), \quad C = 4 .
+\Lambda = \mathrm{clip}_{\pm C}\Big(\sum_f \mathrm{clip}_{\pm C}(\lambda_f)\Big), \quad C = 4 .
 $$
 
 The turning model is a mixture: with probability $\pi$ a turning cycle looks
@@ -74,10 +74,10 @@ $$
 $$
 p^-_t = p_{t-1}(1-\delta) + (1-p_{t-1})\,\varepsilon,
 \qquad
-\operatorname{logit} p_t = \operatorname{logit} p^-_t + L_t .
+\mathrm{logit}\, p_t = \mathrm{logit}\, p^-_t + L_t .
 $$
 
-The output is $\texttt{stirring\_stuck} = p_t$; the status says stuck when $p_t > 0.9$.
+The output `stirring_stuck` is $p_t$; the status says stuck when $p_t > 0.9$.
 
 ### Learning the turning model
 
@@ -91,7 +91,7 @@ a_t = \frac{1 - p_t}{\tau}, \qquad
 $$
 
 $$
-d = \operatorname{clip}_{\pm 3\sqrt{V_f}}(x_f - \mu_f), \qquad
+d = \mathrm{clip}_{\pm 3\sqrt{V_f}}(x_f - \mu_f), \qquad
 \mu_f \leftarrow \mu_f + a'_t d, \qquad
 v_f \leftarrow (1 - a'_t)(v_f + a'_t d^2), \qquad a'_t = a_t (1 - r_t).
 $$
@@ -160,8 +160,8 @@ After the mixture that is about $3$ nats per stuck cycle (now $0.7$).
 **Guards.** (1) $\lambda_f$ and $\Lambda$ are clipped at $\pm 4$. (2) The
 mixture caps a cycle at $-\ln\pi \approx 3$ nats ($\pi = 0.05$). (3) Between
 turning cycles $p$ falls back to about $\varepsilon$, so
-$\operatorname{logit} p^- \approx \ln\varepsilon \approx -11.5$; reaching
-$p = 0.9$ ($\operatorname{logit} = 2.2$) takes about $14$ nats, i.e. at least
+$\mathrm{logit}\, p^- \approx \ln\varepsilon \approx -11.5$; reaching
+$p = 0.9$ ($\mathrm{logit}\, = 2.2$) takes about $14$ nats, i.e. at least
 5 stuck-looking cycles in a row.
 
 **New risk.** A turning cycle with $|x_c|$ within a few $\sqrt{V^0_c}$ of $0$
