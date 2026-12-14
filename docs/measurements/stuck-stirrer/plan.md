@@ -3,6 +3,23 @@
 Measurements and results are in [README.md](README.md). This file is the
 plan for what is left, and the ways to free a stuck bar with their risks.
 
+## Before merging into master (user, 2026-12-15)
+
+- **Remove the extra logging.** The version on master must not inflate the
+  recorded data: drop the analysis-only `record(..)`s of
+  `std/stirring_monitor.rhai` (every single reading: `kind`, `d`, `raw`,
+  `t_read`; per phase: `reads`, `first_o`, `first_c`, `sum`, `n_o`, `n_c`,
+  `lam_o`, `lam_c`, the model parameters `mu_*`, `w*`, `c*`). Keep at most
+  what a user needs: the exports (`stirring_stuck`, `armed`, `detectable`,
+  `status`) and one record per wiggle or stuck-mode round. Also check how
+  often the exports are written: on the device the monitor recorded
+  `stirring_stuck`/`armed`/`detectable` several times a second during
+  pulses; write them only when they change, or once per phase.
+- **Revert `.github/workflows/ci.yml`** (CI is off for this branch) and fix
+  the clippy warning in the monitor tests (`nextgen.rs:825`).
+- The measurement scripts under `monitor/` stay in `docs/measurements/`; the
+  test chemostat is not part of `scripts/std`.
+
 ## What exists (branch `stirring-monitor`)
 
 - `chemostat` emits the condition `chemostat.stirring` while the stirrer
