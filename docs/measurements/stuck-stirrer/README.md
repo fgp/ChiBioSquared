@@ -422,3 +422,24 @@ ever frees a bar this stuck. PWM frequency changes (the user's last
 resort) are not tried: the HAL forbids them, and they need the user's OK.
 Stuck mode has no end and no alert beyond its status: an open question for
 the final version (an alert after some minutes?).
+
+## Run 17: pulse sweep frees the hard-stuck M4 (05:28 JST, 2026-12-15)
+
+Run 16 ended at 05:28 with M4 still stuck (since 03:24, about 2 h). Run 17
+has the same set-up, plus `monitor/sweep.rhai` on M4 (chemostat, `od` and
+monitor inactive there): 1000 trains of 2 s at level 1.0, on = off, half-period
+log-uniform from 0.02 s to 1 s; every 25 trains a check (6 s at 0.9, 4 OD
+readings; turning if the mean drops below 0.8 × the reading with the stirrer
+off, 22 763).
+
+- Trains 0–249 (half-period 0.020–0.053 s): every check still (≈ 23 300).
+- **Trains 250–274 (half-period 0.053–0.060 s, i.e. 8.3–9.4 Hz, 50 s in all)
+  freed it:** the check at 05:40:04 read 11 578 ± 6516, a turning bar.
+
+So a regular train of ≈ 0.055 s pulses held for tens of seconds freed a bar
+that stuck mode's random 3 s trains (which include 0.05 s pulses, but only
+briefly and mixed with others) had not freed in 2 h. It agrees with the
+earlier episodes, where 0.05 s pulses freed M4 most often. One success only:
+it may also have been the cumulative shaking. M4 rejoined the long run at
+05:40 (chemostat, `od`, monitor). The PWM-frequency sweep
+(`chibio-hal-diag pwm-sweep`) waits for the next hard-stuck bar.
