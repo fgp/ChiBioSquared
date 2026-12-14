@@ -1,8 +1,10 @@
 // std/chemostat.rhai: moves the liquid: stirs it, and once per cycle pumps.
 //
-// Every cycle (`cycle` minutes), while the stirrer still runs, other scripts may measure
-// the stirred culture (they hold `chemostat.stirring`). Then the stirrer stops. Once the
-// culture has settled, other scripts may measure (they hold `chemostat.settled`). Then waste is pumped out, the
+// 5 s after the stirrer started (again), when it stirs steadily, the script emits the
+// condition `chemostat.stirring`: other scripts may measure the stirred culture (they
+// hold it). Every cycle (`cycle` minutes) the stirrer stops, once nobody holds
+// `stirring` any more. Once the culture has settled, other scripts may measure (they
+// hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
 //
 // The pump rates may be set by the user or by another script. If the waste pump
@@ -18,16 +20,19 @@ export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
-declare_condition("stirring");           // stirred: measure now (before the stirrer stops)
+declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
 declare_event("pumped_out");             // the waste pump is done (its `done` event)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
 const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
+const STEADY = 5.0;                      // s after a start: the spin-up (at most 3 s) is over
 
 state.minutes = 1000;                    // since the last cycle started
 state.cycles = 0;
+state.stirring = false;                  // the stirrer is meant to run
+state.stop = false;                      // the cycle wants to stop the stirrer, but `stirring` is held
 state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
 
@@ -39,19 +44,22 @@ on(event("chemostat.pumped_out"), "handle_pumped_out");
 
 fn handle_tick(info) {
     state.minutes += 1;
-    if is_held("stirring") || is_held("settled") { return; }   // somebody is still measuring: skip this minute
+    if state.stop || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
         if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
         return;
     }
     state.minutes = 0;
-    if hw.stir.level > 0.0 { emit("stirring"); } else { stop(); }
+    if is_held("stirring") { state.stop = true; } else { stop(); }
 }
 
-// Nobody measures the stirred culture any more.
-fn handle_stirred(info) { stop(); }
+// Nobody measures the stirred culture any more: stop now if the cycle wants to.
+fn handle_stirred(info) {
+    if state.stop { state.stop = false; stop(); }
+}
 
 fn stop() {
+    state.stirring = false;
     hw.stir.level = 0.0;
     on(after(5.0), "handle_settled");
 }
@@ -85,4 +93,12 @@ fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chem
 
 fn handle_pumped_out(info) { stir(); }
 
-fn stir() { hw.stir.level = chemostat.stir_level; }
+fn stir() {
+    if !state.stirring && chemostat.stir_level > 0.0 { on(after(STEADY), "handle_steady"); }
+    state.stirring = chemostat.stir_level > 0.0;
+    hw.stir.level = chemostat.stir_level;
+}
+
+fn handle_steady(info) {
+    if state.stirring { emit("stirring"); }
+}

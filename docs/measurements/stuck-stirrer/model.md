@@ -169,3 +169,48 @@ now gives the full $\approx 3$ nats (today a small fraction). The false-alarm
 rate then depends on how often such cycles come 5 in a row, and on $\pi$
 learning them. The replay of runs 3, 4 and 6 must show this before the
 device.
+
+## 3. Implemented: single readings, a sequential test per cycle
+
+Sections 1 and 2 describe per-cycle features. The monitor now works on single
+readings instead (user's design, 2026-12-14). The chemostat emits the
+condition `chemostat.stirring` 5 s after each start of the stirrer; the
+monitor holds it (the stirrer does not stop meanwhile) and takes single
+readings, OD and LED C in turn, 0.5 s apart.
+
+For a reading $r_i$ of kind $k \in \{o, c\}$, against the settled reference
+$\bar r_k$ of the previous cycle (the mean of `od`'s 4 settled readings, or
+the settled LED C reading; one dark reading per cycle):
+
+$$
+d_i = \ln r_i - \ln \bar r_k,
+\qquad
+\text{stuck: } d_i \sim \mathcal N(0, V^0_k),
+\qquad
+\text{turning: } d_i \sim \mathcal N(\mu_k, V^1_k).
+$$
+
+* $V^0_k = \max(w_k + \Delta_k,\; (F^0_k)^2)$, learned from the settled readings
+  (also while stuck): $w_o$ the variance of one settled OD reading
+  ($(\texttt{od.spread}/\texttt{od.raw})^2$), $w_c = 0$, and $\Delta_k$ the mean of
+  $(\ln \bar r_{k,t} - \ln \bar r_{k,t-1})^2$, the change between cycles.
+  $F^0_o = 0.003$, $F^0_c = 0.005$.
+* $\mu_k$, $V^1_k = \max(v_k, (F^1_k)^2, V^0_k)$ are learned from the readings of
+  turning cycles (weight $(1-p)(1-r)/100$ per reading); the warm-up (20 cycles
+  of 4 readings) starts them at the median and MAD.
+* A reading tells only if $|\mu_k| \ge \sqrt{V^1_k}$ or $V^1_k \ge 4 V^0_k$; then
+
+$$
+\lambda_i = \frac12 \ln\frac{V^1_k}{V^0_k} - \frac{d_i^2}{2V^0_k} + \frac{(d_i - \mu_k)^2}{2V^1_k},
+\quad \text{clipped to } \pm 4,
+$$
+
+  else $\lambda_i = 0$.
+* **Sequential stop:** after each reading $S = \sum_i \lambda_i$; the monitor
+  stops measuring and releases `stirring` as soon as $S \le -4$ (the readings
+  are $e^4 \approx 55$ times more likely stirred than still), else after 8
+  readings.
+* The cycle's evidence $\Lambda = \mathrm{clip}_{\pm 4}(S)$ goes through the
+  $\pi$ mixture and the forward filter of section 1 unchanged.
+* $D = \min\big(\sum_k K_k,\; -\ln\pi\big)$ with $K_k$ the KL divergence of
+  section 2 per reading; "cannot tell" when $D < 0.3$.

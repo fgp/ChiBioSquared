@@ -1555,10 +1555,10 @@ and `thermalized` after about 12 to 13 minutes (the new rule applied to the reco
 
 ### 10.3 `chemostat`
 
-Moves the liquid. Every `cycle` minutes, while the stirrer still runs, the
-script emits the condition `chemostat.stirring` (if the stirrer runs at all);
-scripts that measure the stirred culture hold it. When nobody holds it any
-more, the stirrer stops; 5 s later the script emits
+Moves the liquid. 5 s after the stirrer started (again), when it stirs
+steadily, the script emits the condition `chemostat.stirring`; scripts that
+measure the stirred culture hold it, and the stirrer does not stop while it is
+held. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
 pumps start: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
 for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
@@ -1711,43 +1711,50 @@ in the script; for other channels, copy and edit it.
 
 ### 10.7a `stirring_monitor`
 
-Watches for a stuck stir bar (not in the standard set yet). Every cycle,
-while the culture is stirred (it holds `chemostat.stirring`), it takes 4 OD
-readings and the scatter of LED C (500 nm, at 0.1, band `CLEAR`, gain 9,
-minus a dark reading); once the culture has settled (it holds
-`chemostat.settled`) the scatter again, and it takes `od.raw` and
-`od.spread` from `od`'s measurement. LED C was chosen because it emits nothing
-below 460 nm. While `od` does not measure (not calibrated) it uses the scatter
-alone.
+Watches for a stuck stir bar (not in the standard set yet). A stuck bar does
+not move at all, so while it should stir the culture is as still as after the
+stop. The monitor compares single readings taken while the chemostat stirs
+with the settled culture:
 
-It learns how the stirred culture differs from the settled one, because that
-depends on the medium, the volume and the stirring level: at many levels the
-vortex does not reach the optics, and a stuck bar cannot be told apart
-([measurements/stuck-stirrer/](measurements/stuck-stirrer/README.md)). The
-learner is a two-state forward filter (turning, stuck) over two log ratios
-stirred/settled, of the relative OD spread and of the scatter:
+* **Settled** (it holds `chemostat.settled`): one dark reading and one of
+  LED C (500 nm, at 0.1, band `CLEAR`, gain 9, minus the dark), and `od.raw`,
+  `od.spread` from `od`'s measurement. They are the reference for the next
+  stirring phase. LED C was chosen because it emits nothing below 460 nm.
+* **Stirring** (it holds `chemostat.stirring`, so the stirrer does not stop
+  meanwhile): single readings, one OD reading and one LED C reading in turn,
+  0.5 s apart. Each gives evidence stuck : turning; as soon as the sum shows
+  the stirred culture clearly (−4 nats), it stops measuring for this cycle,
+  else after 8 readings. A turning bar costs a few readings (seconds), a stuck
+  one 8 (about 12 s; in a one-minute cycle within the normal stirring).
 
-* the first 20 cycles after an activation without a model, a change of the
-  stirring level or a press of Relearn only learn: the bar must turn then;
-* a stuck stirred measurement is taken to be another settled one: its noise
-  is learned from consecutive settled measurements;
-* the evidence per cycle is the shift of the mean only (one variance for both
-  states), clipped at 4 nats; a learned share of turning cycles that look
-  stuck keeps an intermittent vortex from alarming;
-* the belief starts at 0.001; per cycle the bar sticks with probability
-  10⁻⁵ and comes free with 0.01; the model of the turning bar is learned
-  (forgetting over 50 cycles) less the more the bar is believed stuck.
+It learns what stirred readings look like, because that depends on the
+medium, the volume and the stirring level: at many levels the vortex does not
+reach the optics, and a stuck bar cannot be told apart
+([measurements/stuck-stirrer/](measurements/stuck-stirrer/README.md); the
+model in [model.md](measurements/stuck-stirrer/model.md)). Per kind of
+reading (OD, LED C), with d = ln(reading) − ln(settled reference):
+
+* stuck: d ~ N(0, V⁰), V⁰ the scatter of one still reading plus the drift
+  between cycles, learned from the settled readings (also while stuck);
+* turning: d ~ N(μ, V¹), V¹ ≥ V⁰, learned from the stirred readings, less the
+  more the bar is believed stuck (forgetting over 100 readings); the first 20
+  cycles after an activation without a model, a change of the stirring level
+  or a press of Relearn only learn (4 readings each): the bar must turn then;
+* a reading counts only if μ is at least √V¹ from 0 or V¹ ≥ 4 V⁰; each one
+  and the cycle's sum are clipped at 4 nats;
+* a learned share of turning cycles that look stuck keeps an intermittent
+  vortex from alarming; the belief starts at 0.001; per cycle the bar sticks
+  with probability 10⁻⁵ and comes free with 0.01 (a two-state forward filter).
 
 | Variable | Kind | Meaning |
 |---|---|---|
 | `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
-| `detectable` | output, recorded | what one stuck cycle tells, in nats; below about 0.3 the monitor is nearly blind |
+| `detectable` | output, recorded | what one stuck reading of each kind tells, in nats; below about 0.3 the monitor is nearly blind |
 | `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |
 | `relearn` | event | forget the model |
 
-While it runs, the stirrer runs about 6 s longer per cycle (the stirred
-measurement). The dark reading is taken with whatever light is on; with an
-LED kept on by another script the scatter is wrong.
+The dark reading is taken with whatever light is on; with an LED kept on by
+another script the scatter is wrong.
 
 ### 10.8 `legacy_control`
 
