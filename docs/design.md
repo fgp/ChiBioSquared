@@ -112,10 +112,10 @@ one arrow for it.
 
 | Process | Started by | Count | Responsibility |
 |---|---|---|---|
-| `chibio-supervisor` | systemd (`chibio-control.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
+| `chibio-supervisor` | systemd (`chibiosq.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
 | `chibio-hal` | supervisor | 1 | The only process that touches I2C and GPIO. Offers coarse, atomic operations per reactor. Enforces leases, TTLs, the thermal interlock and the actuator envelope. Detects faults per reactor. Toggles the watchdog. Holds no control loops |
 | `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime, recording and checkpoints. Serves `ReactorControl` |
-| `chibio-web` | systemd (`chibio-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
+| `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of all three services; runs scripts on the built-in simulator (`script test`); offline CSV export and checkpoint dump |
 | browser | the user | any number | The web app: displays what the backend exports, sends commands |
 
@@ -2145,7 +2145,7 @@ configuration are the defaults unless noted.
 | respawn back-off | 1 s doubling to `--max-backoff` 60 s; reset after 60 s uptime | `children.rs` `Backoff` | |
 | `--rescan-interval` | 60 s | `main.rs` | periodic scan |
 | clock trust loop / commit-time scan | 2 s / 60 s | `supervisor.rs` `time_loop` | |
-| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibio-control.service` | systemd |
+| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibiosq.service` | systemd |
 | `POLL_INTERVAL` / `REFRESH` | 1 s / 10 s | `chibio-web/src/stream.rs` | poller; forced re-send |
 | `KEEPALIVE_INTERVAL` | 3 s | `chibio-web/src/manual.rs` | manual session renewal |
 | `GUARDS` / `MAX_FAN_OUT` / `URGENT_GUARDS` / `ACQUIRE_TIMEOUT` | 10 / 3 / 1 / 5 s | `chibio-web/src/backend.rs` | in-flight limit per connection |

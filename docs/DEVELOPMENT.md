@@ -42,7 +42,7 @@ scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
 web/                    browser app (index.html, app/, vendor/), embedded
                         into chibio-web at build time
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
-                        systemd units chibio-control.service, chibio-web.service
+                        systemd units chibiosq.service, chibiosq-web.service
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 tools/validation/       scripts for on-device measurements
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
@@ -264,7 +264,7 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   supervisor finds them by their sockets (`SO_PEERCRED` for the HAL, `ping`
   for reactors) and adopts them instead of spawning new ones; it watches
   adopted processes through `/proc/<pid>/stat`. The systemd unit
-  (`deploy/chibio-control.service`) therefore uses `KillMode=process` (the supervisor stops its children
+  (`deploy/chibiosq.service`) therefore uses `KillMode=process` (the supervisor stops its children
   itself on SIGTERM).
 * **SIGTERM/SIGINT:** reactors get SIGTERM (final checkpoint, runs resume
   later; 45 s, then SIGKILL), then the HAL (all-off, watchdog stop; 30 s),

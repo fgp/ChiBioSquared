@@ -111,7 +111,7 @@ Several agents may use the device at the same time.
   it is held. Pure test binaries (FakeBus, serde, logic) need no lock.
 - **Only one stack drives the bus.** Never run the legacy `chibio-legacy` service, a
   `chibio-hal`, or a hardware test concurrently. Check before you start:
-  `systemctl is-active chibio-legacy chibio-control; pgrep -a 'chibio-|app.py|gunicorn'`.
+  `systemctl is-active chibio-legacy chibiosq; pgrep -a 'chibio-|app.py|gunicorn'`.
 - **Your directory:** `/root/chibio/dev/<your-branch>/`. Its reports and data go
   to the dev machine (§6a). Use `/tmp` for small throwaway files (it is on the
   flash). Don't change the deployed files in `/root/chibio` unless your task
@@ -124,7 +124,9 @@ Several agents may use the device at the same time.
 - `systemctl stop|start|status chibio-legacy` (the legacy service). It is
   disabled, so it normally isn't running; **if it is, stop it at the start of
   your work and leave it stopped.** Don't enable it without asking.
-- Unit files named `chibio-*.service` (except `chibio-legacy.service`) in `/etc/systemd/system/`,
+- Unit files named `chibiosq*.service` (`chibiosq.service`, `chibiosq-web.service`;
+  until 2026-12-14 `chibio-control.service`, `chibio-web.service`; not the
+  legacy `chibio-legacy.service`, which keeps its name) in `/etc/systemd/system/`,
   `systemctl daemon-reload`, and starting/stopping/restarting those units.
 - Rebooting — allowed, but **avoid it** (see §8).
 - The system clock (`date -s`, `clock_settime`, stopping/starting
@@ -137,7 +139,7 @@ Several agents may use the device at the same time.
 - On the local machine: Rust tooling and crates as needed.
 
 ### Needs the user's explicit permission, every time
-Any change outside `/root/chibio`, `/tmp` and the `chibio-*` unit files:
+Any change outside `/root/chibio`, `/tmp` and the `chibiosq*` unit files:
 packages, other systemd units, the rest of `/etc`, users, network settings,
 system-wide pip, and disabling/enabling the legacy `chibio-legacy.service`. Ask;
 don't invent workarounds. Each approval covers only that one change.
@@ -211,9 +213,9 @@ ssh chibio 'systemctl stop chibio-legacy; D=/root/chibio/dev/<branch>; \
 Or the HAL alone: `chibio-hal --backend real --socket-dir /tmp/chibio`, with
 `chibio-hal-client` / `chibioctl hal …` against it. Keep socket paths short.
 
-**As services:** `deploy/chibio-control.service` (supervisor, sockets in
+**As services:** `deploy/chibiosq.service` (supervisor, sockets in
 `/run/chibio`, binaries from `/root/chibio/bin`,
-`Conflicts=chibio-legacy.service`) and `deploy/chibio-web.service`. They
+`Conflicts=chibio-legacy.service`) and `deploy/chibiosq-web.service`. They
 are installed but **disabled**; enabling them is cutover (docs/todos.md) and needs
 permission. Both read `/etc/default/chibiosq` (example:
 `deploy/chibiosq.default`; usermanual §8.4), which on this device sets
@@ -228,9 +230,9 @@ outside `/root/chibio`, so other changes to it need permission). Change the
 data directory only when no experiment is current. `chibioctl` doesn't read
 the file: its offline commands need `--data-dir /root/chibio/data`.
 ```bash
-scp deploy/chibio-*.service chibio:/etc/systemd/system/ && ssh chibio systemctl daemon-reload
-ssh chibio 'systemctl start chibio-control chibio-web'
-ssh chibio 'journalctl -u chibio-control -u chibio-web -f'
+scp deploy/chibiosq*.service chibio:/etc/systemd/system/ && ssh chibio systemctl daemon-reload
+ssh chibio 'systemctl start chibiosq chibiosq-web'
+ssh chibio 'journalctl -u chibiosq -u chibiosq-web -f'
 ```
 
 **Typical exercise** (thermostat only, no pumping; see `chibioctl --help`):

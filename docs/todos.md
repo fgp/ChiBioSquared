@@ -10,7 +10,7 @@ from the text; those need the user's sign-off (CLAUDE.md).
 ### Cutover: retire the legacy stack on the device
 Partly done. The legacy service was renamed to `chibio-legacy.service` and
 disabled on 2026-12-10, so the device boots with neither stack running;
-`deploy/chibio-control.service` and `deploy/chibio-web.service` are
+`deploy/chibiosq.service` and `deploy/chibiosq-web.service` are
 installed there but disabled. Left to do, each step with the user's
 permission: enable the two units, test the rollback (disable the new units,
 enable the old one), update `/root/chibio` from `legacy` to `master`.

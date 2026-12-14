@@ -1,4 +1,4 @@
-//! `chibio-supervisor` — the main process of `chibio-control.service`
+//! `chibio-supervisor` — the main process of `chibiosq.service`
 //! (docs/design.md, "Supervisor"). It does no hardware work itself.
 //!
 //! Start-up: clock trust → current experiment (pointer repaired before any

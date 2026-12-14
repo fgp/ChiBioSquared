@@ -7,7 +7,7 @@
 [Unit]
 Description=Chi.Bio web service
 Conflicts=chibio-legacy.service
-After=network.target chibio-control.service chibio-legacy.service
+After=network.target chibiosq.service chibio-legacy.service
 
 [Service]
 Type=simple

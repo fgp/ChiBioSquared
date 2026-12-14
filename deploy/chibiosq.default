@@ -1,11 +1,11 @@
-# Chi.Bio OS: configuration of the systemd units chibio-control.service and
-# chibio-web.service, installed as /etc/default/chibiosq. The file is
+# Chi.Bio OS: configuration of the systemd units chibiosq.service and
+# chibiosq-web.service, installed as /etc/default/chibiosq. The file is
 # optional; a setting left out (or commented out) keeps the default shown
 # here, which the unit files set. After a change, restart the unit that
 # reads the setting:
 #
-#   systemctl restart chibio-web       # CHIBIO_LISTEN
-#   systemctl restart chibio-control   # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR
+#   systemctl restart chibiosq-web     # CHIBIO_LISTEN
+#   systemctl restart chibiosq         # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR
 #                                      # (only between experiments)
 #
 # Format: systemd EnvironmentFile, one NAME=value per line, no spaces around

@@ -27,7 +27,7 @@ and follow it. The non-negotiable core, in case you read nothing else:
   `legacy`); stirring 0.5 in tests with the legacy spin-up; never change PWM
   frequencies; pumps only a few seconds (tubing unconnected).
 - **Permissions:** nothing outside `/root/chibio`, `/tmp` and
-  `/etc/systemd/system/chibio-*.service` without the user's explicit,
+  `/etc/systemd/system/chibiosq*.service` without the user's explicit,
   per-change permission. Never touch `/root/chibio.old*`.
 - **Hardware lock:** anything touching I2C/GPIO holds `/tmp/chibio-hw.lock`;
   only one stack drives the bus at a time.

@@ -151,7 +151,7 @@ itself. The web service can be restarted without affecting running
 experiments.
 
 The control stack and the web service are two systemd units,
-`chibio-control.service` and `chibio-web.service`. Both start at boot.
+`chibiosq.service` and `chibiosq-web.service`. Both start at boot.
 
 ### 2.2 The top bar and navigation
 
@@ -939,7 +939,7 @@ example `/sys/block/mmcblk1/stat`, field 7: sectors written).
 ### 8.2 Services
 
 The control stack and the web service are the systemd units
-`chibio-control.service` and `chibio-web.service` (installed in
+`chibiosq.service` and `chibiosq-web.service` (installed in
 `/etc/systemd/system/`). The control unit stops the legacy service
 `chibio-legacy.service` when it starts, and the other way round. Stopping the
 control unit stops its children in order (reactors write a final checkpoint,
@@ -949,8 +949,8 @@ system script directory) are in section 8.4.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
-The services log to journald: `journalctl -u chibio-control` (the whole
-control stack: supervisor, HAL and reactors), `journalctl -u chibio-web`.
+The services log to journald: `journalctl -u chibiosq` (the whole
+control stack: supervisor, HAL and reactors), `journalctl -u chibiosq-web`.
 Each unit has a log rate limit (`LogRateLimitIntervalSec`,
 `LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
 drops lines and logs how many it dropped. This needs no setup.
@@ -1000,13 +1000,13 @@ For example, to serve the web interface on port 80:
 
 ```sh
 echo 'CHIBIO_LISTEN=0.0.0.0:80' >> /etc/default/chibiosq
-systemctl restart chibio-web
+systemctl restart chibiosq-web
 ```
 
 The file has one `NAME=value` per line, without spaces around `=`; lines
 starting with `#` are comments. A changed setting takes effect when the unit
-that reads it restarts: `chibio-web` for the port (possible during an
-experiment), `chibio-control` for the directories. Change the data
+that reads it restarts: `chibiosq-web` for the port (possible during an
+experiment), `chibiosq` for the directories. Change the data
 directory only when no experiment is current: the control stack looks for
 the current experiment there and does not find the old one. `chibioctl`
 does not read this file; its commands that read the data directory directly
@@ -1017,9 +1017,9 @@ does not read this file; its commands that read the data directory directly
 
 | Symptom | Cause and remedy |
 |---|---|
-| Page does not load | The web service is down or the address is wrong: `systemctl status chibio-web`; the port is 5000 unless `/etc/default/chibiosq` sets another (section 8.4). |
-| "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibio-control`; wait a minute. Running experiments resume by themselves. |
-| "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibio-control`. |
+| Page does not load | The web service is down or the address is wrong: `systemctl status chibiosq-web`; the port is 5000 unless `/etc/default/chibiosq` sets another (section 8.4). |
+| "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibiosq`; wait a minute. Running experiments resume by themselves. |
+| "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibiosq`. |
 | "No reactors found" | Plug a reactor in and press **Rescan slots** (System page, up to 35 s). Check the slot table: "unidentified" means the board's ID cannot be read. |
 | Reactor `faulted` | Fix the cause (moisture, connector). It comes back by itself within a minute (after repeated jams up to five); **Reset fault** tries at once. |
 | Reactor `absent` / `paused` | It is unplugged or lost power. Reconnect; it resumes by itself. |
