@@ -535,6 +535,11 @@ steps run late as usual.
   `released` event was still queued, is dropped; the handler sees that
   nobody holds it any more (`std/chemostat.rhai`: `state.stop` and
   `stirring`; the level from `stir_override`'s current value).
+  This works because the runtime drops before the handler's `is_held` sees
+  the conditions, and a release takes the condition out of `is_held` and
+  queues its `released` event in one step: a release whose event was
+  dropped is not held any more for the handler, and one that comes later
+  is handled after it.
 * Conditions and their holds are left alone: their release, if it has not
   happened yet, is still reported. If the sequence emits a condition, the
   handler must therefore check that it is not held any more, usually by
