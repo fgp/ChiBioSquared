@@ -218,3 +218,9 @@ Vigorous stirring has no downside; a turbulent vortex probably aerates
 better. At 0.9 with 20 ml the vortex reaches the optics on all four
 reactors (LED C on M0, M3, M7; the OD spread on M4), so the monitor has
 something to learn; at the default 0.5 it has nothing.
+The only reason to stir lower is chaotic behaviour at high levels, e.g.
+the bar lifting off the floor; the vortex is then certainly huge (user).
+Such a bar gives very variable stirred readings, which the monitor must
+not mistake for a stuck one (its share `pi` of turning cycles that look
+stuck covers occasional ones). Run 3 (full vials) showed stirred readings
+smoother than settled at 0.8–1.0 on M0 and M3: not explained yet.
