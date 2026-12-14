@@ -71,6 +71,8 @@ persist.model = #{};                     // empty: nothing learned yet
 state.phase = "";                        // "stirring", "settled" or ""
 state.gen = 0;                           // counts stirring phases (stale one-shots are ignored)
 state.busy = false;                      // a stirring reading is in progress
+state.sent = 0;                          // stirring readings asked for, and answered: a reading
+state.recv = 0;                          //   from an earlier phase (chemostat restarted) is dropped
 state.next = "o";                        // the kind of the next reading
 state.reads = [];                        // this phase's readings: [kind, d]
 state.tries = 0;                         // readings asked for this phase
@@ -101,6 +103,7 @@ fn handle_read(info, gen) {
 
 fn read() {
     state.busy = true;
+    state.sent += 1;
     state.tries += 1;
     if state.next == "o" {
         measure(#{ od: 1 }, "handle_reading");
@@ -110,6 +113,8 @@ fn read() {
 }
 
 fn handle_reading(info, result) {
+    state.recv += 1;
+    if state.recv != state.sent { return; }                 // from an earlier phase
     state.busy = false;
     let kind = state.next;
     state.next = if kind == "o" { "c" } else { "o" };

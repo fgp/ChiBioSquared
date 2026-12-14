@@ -1,9 +1,11 @@
-// Tries to free a stuck stir bar (docs/measurements/stuck-stirrer/), in a
-// random order (to compare the attempts: which one frees the bar when it is
-// tried first), all at the normal PWM frequency, levels in [0, 1]:
-//   1. legacy spin-up from standstill (the HAL's: 1.0 for 1.5 s, ...), repeated;
-//   2. trains of pulses at 1.0, from slow (2 s on, 2 s off) to fast (0.05 s);
-//   3. irregular pulses at 1.0 (on and off 0.05 to 1 s, pseudo-random).
+// Tries to free a stuck stir bar (docs/measurements/stuck-stirrer/), all at the
+// normal PWM frequency, levels in [0, 1]. Version 2: steady drives never freed
+// M4 (restart at 0.9: 0 of 4; 4 s spin-ups: 0 of 4), every pulse train tried
+// first did (3 of 3). So it now looks for the shortest train that works:
+//   1. short trains (SHORT_S) of pulses at 1.0, 2 s, 0.5 s, 0.1 s, 0.05 s on and
+//      off, and irregular (on and off 0.05 to 1 s, pseudo-random), in a random
+//      order (which frees the bar when it is tried first);
+//   2. if none did, the same as long trains (TRAIN_S), again in a random order.
 // After each attempt it checks whether the bar turns: stirring at `check_level`
 // for CHECK_S, 4 OD readings; the bar turns if their mean dropped by more than
 // `drop` against the baseline taken with the stirrer off at the start, or their
@@ -20,7 +22,8 @@ export("freed", #{ default: false, label: "Freed", group: "Unstick" });
 
 const SETTLE_S = 5.0;
 const CHECK_S = 8.0;                     // spin-up (3 s) and some steady stirring
-const TRAIN_S = 20.0;                    // length of a pulse train
+const TRAIN_S = 20.0;                    // length of a long pulse train
+const SHORT_S = 4.0;                     // length of a short pulse train
 
 state.base = #{};                        // mean and sd with the stirrer off
 state.attempts = [];                     // what is left to try
@@ -34,7 +37,7 @@ fn handle_start(info) {
     hw.stir.level = 0.0;
     unstick.freed = false;
     state.seed = (now() * 1000.0).to_int() % 2147483648;
-    state.attempts = shuffle(plan());
+    state.attempts = shuffle(plan(SHORT_S, "short")) + shuffle(plan(TRAIN_S, "long"));
     let order = [];
     for a in state.attempts { order.push(a.name); }
     record(#{ step: "order", after: order.reduce(|acc, n| if acc == "" { n } else { acc + ", " + n }, "") });
@@ -105,12 +108,11 @@ fn run_segment() {
 
 fn handle_attempt_done(info) { check(state.name); }
 
-// The attempts, gentle first.
-fn plan() {
+// The attempts: trains `len` seconds long.
+fn plan(len, label) {
     let p = [];
-    for k in 1..=3 { p.push(#{ name: `spin-up ${k}`, kind: "spinup" }); }
-    for t in [2.0, 1.0, 0.5, 0.25, 0.1, 0.05] { p.push(#{ name: `pulses ${t} s`, kind: "train", t: t }); }
-    for k in 1..=3 { p.push(#{ name: `irregular ${k}`, kind: "random" }); }
+    for t in [2.0, 0.5, 0.1, 0.05] { p.push(#{ name: `${label} pulses ${t} s`, kind: "train", t: t, len: len }); }
+    p.push(#{ name: `${label} irregular`, kind: "random", len: len });
     p
 }
 
@@ -134,11 +136,11 @@ fn segments(a) {
         segs.push([1.0, 4.0]);           // the HAL spins up from 0 (1.0, 0.5, 0.7, then 1.0)
         segs.push([0.0, 3.0]);
     } else if a.kind == "train" {
-        let n = (TRAIN_S / (2.0 * a.t)).to_int();
+        let n = max(1, (a.len / (2.0 * a.t)).to_int());
         for k in 0..n { segs.push([1.0, a.t]); segs.push([0.0, a.t]); }
     } else {
         let total = 0.0;
-        while total < TRAIN_S {
+        while total < a.len {
             let on_s = 0.05 + 0.95 * rnd();
             let off_s = 0.05 + 0.95 * rnd();
             segs.push([1.0, on_s]);
