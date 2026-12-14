@@ -786,6 +786,7 @@ fn stirring_monitor_wiggles_then_frees() {
     assert!(wiggles[0].2 >= 1.0 && wiggles[0].2 < 2.0, "first wiggle {}", wiggles[0].2);
     assert!(wiggles.windows(2).all(|w| w[1].2 > w[0].2), "effort does not grow: {wiggles:?}");
     assert!(wiggles.iter().all(|w| w.2 <= 9.0 && !w.3.is_empty() && w.3.len() <= 3), "{wiggles:?}");
+    assert!(wiggles.iter().flat_map(|w| w.3.iter()).all(|d| (0.0495..=0.1005).contains(d)), "on-times: {wiggles:?}");
 
     // Stuck mode: a sweep from 0.02 s, 30 trains of 1 s per round, going on
     // where the last round stopped.

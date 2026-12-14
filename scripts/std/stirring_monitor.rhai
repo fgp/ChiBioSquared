@@ -85,10 +85,12 @@ const SHAKE_MAX = 9.0;                   // s (at most 3 trains of 3 s)
 const P_STUCK = 0.9;
 const FREE_READS = 4;
 const FREE_S = 40.0;                     // s of a stirring phase spent freeing
-// Pulse trains: at most TRAIN s each, pulse time (on, then off) log-uniform
-// between ON_MIN and the effort / 5 (wiggles; stuck mode sweeps instead, above).
+// Wiggle trains: at most TRAIN s each, pulse time (on, then off) log-uniform
+// between ON_MIN and ON_MAX (stuck mode sweeps instead, above). Longer pulses
+// freed M4 less often (runs 11-21: 18/18 below 0.1 s, 20/34 at 0.1-0.5 s).
 const TRAIN = 3.0;
 const ON_MIN = 0.05;
+const ON_MAX = 0.1;                      // user: as the sweep
 const SWEEP_FROM = 0.02;                 // s: shortest half-period
 const SWEEP_TO = 0.1;                    // s: longest (user; most releases followed pulses of 0.05-0.1 s)
 const SWEEP_N = 180;                     // half-periods per pass (0.9 % apart): 3 min of pulses
@@ -139,11 +141,10 @@ fn handle_stirring(info) {
     } else if state.wiggle > 0.0 {
         let s = state.wiggle;
         state.wiggle = 0.0;
-        let hi = max(ON_MIN, s / 5.0);
         let trains = [];
         let left = s;
         while left > 0.01 {
-            let t = train(hi, min(TRAIN, left));
+            let t = train(min(TRAIN, left));
             trains.push(t);
             left -= max(min(TRAIN, left), 2.0 * t[0] * t[1]);
         }
@@ -177,10 +178,11 @@ fn free_round() {
     pulse_trains("free", SWEEP_EACH_S * SWEEP_STEPS.to_float(), trains);
 }
 
-// A train of about `len` s, pulse time log-uniform in [ON_MIN, hi]: [on_s, pulses].
-fn train(hi, len) {
-    let d = ON_MIN * (max(hi, ON_MIN) / ON_MIN) ** rnd();
-    [d, max(1, (len / (2.0 * d) + 0.5).to_int())]
+// A train of at most `len` s, pulse time log-uniform in [ON_MIN, ON_MAX]:
+// [on_s, pulses] (the pulses rounded down, user).
+fn train(len) {
+    let d = ON_MIN * (ON_MAX / ON_MIN) ** rnd();
+    [d, max(1, (len / (2.0 * d)).to_int())]
 }
 
 fn pulse_trains(why, s, trains) {

@@ -406,12 +406,15 @@ needs a phase that really looked still.
 
 At the next stirring start the monitor holds `stirring` and runs the wiggle
 as trains of at most `TRAIN` = 3 s (so at most 3 trains): each train has one
-on-time drawn log-uniformly between `ON_MIN` = 0.05 s and
-$\max(0.05, s/5)$, pulses at 1.0 with off = on, and as many pulses as fit
-the train's length (at least one). Then the override goes back to −1, and
-after `VORTEX_S` = 4 s the readings of section 3 follow. The on-times are
-random because nothing showed one rate to free every bar; short pulses are
-the most likely, longer ones come with more effort.
+on-time drawn log-uniformly between `ON_MIN` = 0.05 s and `ON_MAX` = 0.1 s,
+pulses at 1.0 with off = on, and as many whole pulses as fit the train's
+length (rounded down, so a wiggle never runs past its effort). Then the
+override goes back to −1, and after `VORTEX_S` = 4 s the readings of
+section 3 follow. The effort sets only how long a wiggle lasts, not its
+pulses. The range is the stuck-mode sweep's upper part: on M4 (runs 11–21),
+one-train wiggles with on-times below 0.1 s freed the bar 18 times out of 18,
+those at 0.1–0.5 s 20 times out of 34; no pulse longer than 0.5 s did
+better.
 
 A false wiggle costs a second or two of pulses. On the device M4 was freed
 by a single 1.65 s wiggle in 7 of 11 episodes (run 16), without ever
@@ -566,7 +569,7 @@ catch; that would explain why short trains work. Not verified.
 | `SHAKE_MIN`, `SHAKE_MAX` | 1 s, 9 s | wiggle effort range |
 | `SHAKE_STEP` | 4 s | wiggle growth per still warm-up phase (1, 5, 9 s) |
 | `TRAIN` | 3 s | longest wiggle train (so at most 3) |
-| `ON_MIN` | 0.05 s | shortest wiggle on-time; 0.05 s freed M4 most often |
+| `ON_MIN`, `ON_MAX` | 0.05 s, 0.1 s | wiggle on-times; short pulses freed M4 most often (18/18 below 0.1 s) |
 | `P_STUCK` | 0.9 | stuck mode above this |
 | `FREE_READS` | 4 | readings per stuck-mode check |
 | `FREE_S` | 40 s | rounds start while the phase is younger than this |

@@ -469,3 +469,19 @@ from run 18 on): "inching" (1.0 for 0.05 / 0.03 / 0.08 s, then 0.7 s off, for
 30 s each) and "lock" (off 15 s, then 10 × 1.0 for 0.4 s and 5 s off). A
 slow restart (a short kick, then a low level) cannot be done through the
 HAL, whose spin-up runs 1.5 s at 1.0 on any start from standstill.
+
+## Wiggle on-times (2026-12-15)
+
+M4's wiggles in runs 11–21, by effort and longest on-time, counted as freed
+when the next phase showed a vortex (`monitor/wigeff.py`):
+
+| Effort | all on-times < 0.1 s | longest 0.1–0.5 s | longest ≥ 0.5 s |
+|---|---|---|---|
+| < 3 s (one train) | 18/18 | 20/34 | — |
+| 3–7 s | 2/2 | 4/7 | 6/10 |
+| ≥ 7 s | — | — | 5/5 |
+
+The on-time is random, so within one effort this is a small randomized
+comparison: short pulses did better (18/18 by chance would be about 0.4 %).
+From run 22 wiggle on-times are log-uniform in 0.05–0.1 s whatever the
+effort, and a train has as many whole pulses as fit (rounded down; user).
