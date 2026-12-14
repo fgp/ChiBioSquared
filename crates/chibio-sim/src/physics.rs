@@ -84,7 +84,8 @@ pub struct PhysicsParams {
     /// Counts of a populated LED at level 1 in its main band (gain 1, 255
     /// steps, blank). The LEDs shine across the vial, at right angles to the
     /// sensor, which sees only their scatter: on the device LED C at 0.1 and
-    /// gain index 10 gives 4000 to 8000 counts in CLEAR in water
+    /// gain index 10 gives 4000 to 8000 counts in CLEAR in water, LED G
+    /// about 8000 in nm583
     /// (docs/measurements/stuck-stirrer/, run 4).
     pub led_full_scale_counts: f64,
     /// Fluorescence counts per OD unit at full excitation (gain 1, 255 steps).
@@ -133,7 +134,7 @@ impl Default for PhysicsParams {
             od0_counts: 40_000.0,
             laser_a: 0.226,
             laser_b: 1.833,
-            led_full_scale_counts: 110.0,
+            led_full_scale_counts: 150.0,
             fluor_counts_per_od: 800.0,
             dark_counts: 4.0,
             count_noise_rel: 0.003,
@@ -527,6 +528,8 @@ mod tests {
         s.set_level(Output::Laser650, 1.0);
         let e = s.expected_counts(&p, LedVersion::V1, &shot);
         assert!((e[0] - p.od0_counts).abs() / p.od0_counts < 0.01, "{e:?}");
+        // The LEDs only by their scatter: much weaker, read at a high gain.
+        let shot = SpectrumShot { gain: 10, ..shot };
         s.switch_off();
         s.set_level(Output::Led(Led::G), 0.1);
         assert!(s.expected_counts(&p, LedVersion::V1, &shot)[1] > 1000.0);
