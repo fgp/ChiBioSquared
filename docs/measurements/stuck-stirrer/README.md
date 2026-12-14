@@ -341,3 +341,14 @@ pulses come out at 48–56 ms; the first segment of a wiggle is 20–25 ms
 short; outliers +78 ms and +155 ms (one each). Not included: the HAL's own
 latency to the I2C write. The extra thread costs nothing that matters for
 pulses of 50 ms or more.
+
+**Run 13 (from 00:22 JST 2026-12-15): stuck mode on the hardware.** Same set-up
+as run 12 (od uncalibrated), with the tick/override fixes. All four armed after
+the warm-up (`detectable` 19 M0, 37 M3, ≥ 99 M4/M7). M7 faked stuck from 00:32
+(`chemostat.fake_stuck`): wiggles of 1.1, 4.4 and 7.6 s as the belief rose
+(0.0006, 0.03, 0.62), stuck mode at 00:34:47 (belief 0.99), 6 freeing rounds
+within 72 s; `fake_stuck` off at 00:35:49, the next round saw the vortex and
+the monitor was watching again at 00:36:19. The same as in the simulator.
+M7's stirred LED C readings saturate (65535 at gain index 10; side plates off):
+still far from the settled ones, so detection is unaffected. Statistics per
+reactor: `monitor/fetchdb.sh <dir>` then `monitor/monstats.py <dir>/experiment.sqlite`.
