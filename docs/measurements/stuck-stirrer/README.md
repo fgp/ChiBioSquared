@@ -60,7 +60,7 @@ Open: a run with more readings per measurement (8–16, which needs longer
 phases), a run with a stir bar known to be stuck, and runs in medium and in
 culture.
 
-## Run 3: level sweep, water, 2026-12-14 (in progress)
+## Run 3: level sweep, water, 2026-12-14
 
 * Experiment `2026-12-14T05-40-26_stir-sweep-15x11-water-2026-12-14`,
   [`stir_toggle.rhai`](stir_toggle.rhai) with `sweep` on: levels 0.05, 0.1,
@@ -93,3 +93,58 @@ Observations by the user during the run:
   against settled 25 088 (SD 296): −24 %. At 0.05–0.7, stirred and settled
   were alike in M7 (cycles 1–8). The user said "the level that just ran";
   from the timing and the data that is 0.8, not 0.9.
+
+### Results, M0, M3, M4
+
+Data: [`stir-sweep-water-2026-12-14.csv`](stir-sweep-water-2026-12-14.csv)
+(all 165 cycles of M0, M3, M4; M7 follows separately). All measurements
+took 4.53–4.72 s; no script errors. "SD" is the standard deviation of the 4
+readings of one measurement, in raw counts; medians over the cycles.
+
+| Level | M0 SD stirred / settled | M3 SD stirred / settled | M4 stuck (c ≤ 92) | M4 free (c ≥ 95) |
+|---|---|---|---|---|
+| 0.05 | 95 / 89 | 66 / 69 | 81 / 71 | 40 / 44 |
+| 0.1 | 71 / 84 | 75 / 51 | 71 / 51 | 53 / 70 |
+| 0.2 | 81 / 91 | 56 / 68 | 86 / 83 | 55 / 69 |
+| 0.3 | 65 / 60 | 41 / 74 | 74 / 71 | 81 / 80 |
+| 0.4 | 68 / 107 | 74 / 95 | 93 / 76 | 201 / 45 |
+| 0.5 | 101 / 90 | 141 / 97 | 87 / 86 | 368 / 37 |
+| 0.6 | 100 / 71 | 253 / 38 | 83 / 83 | 403 / 65 |
+| 0.7 | 120 / 76 | 163 / 100 | 67 / 74 | 668 / 62 |
+| 0.8 | 58 / 55 | 148 / 42 | 87 / 77 | 32 / 69 |
+| 0.9 | 56 / 91 | 26 / 37 | 75 / 75 | 28 / 55 |
+| 1.0 | 59 / 76 | 15 / 52 | 67 / 72 | 30 / 45 |
+
+How often one stirred measurement has an SD above 200 (a stuck bar never
+did: 0 of 92 stuck M4 measurements at any level; its maximum was 177):
+
+| Level | M0 | M3 | M4 free |
+|---|---|---|---|
+| 0.5 | 4/15 | 3/15 | 4/6 |
+| 0.6 | 7/15 | 10/15 | 6/7 |
+| 0.7 | 4/15 | 7/15 | 7/7 |
+
+Findings:
+
+1. **A turning bar makes the stirred readings scatter, but only in a band
+   of levels, about 0.4–0.7** (0.6 is the best single level on all three).
+   Below 0.4 the vortex does not reach the beam (M7 shows the same, with
+   the band starting higher, at 0.8). At 0.8–1.0 the stirred readings are
+   *smoother* than the settled ones, on M0, M3 and free M4: either the bar
+   loses the magnet at high speed, or the vortex becomes steady. Not seen
+   directly.
+2. **A stuck bar gives no scatter at any level**: stirred and settled are
+   alike, SD 36–177.
+3. **One measurement is not enough.** At 0.6, a turning bar exceeds SD 200
+   in 47 % (M0), 67 % (M3) and 86 % (M4) of the measurements. A detector
+   needs several: if the checks are independent, "no exceedance in 5
+   checks" misses a turning bar on M0 with probability 0.53^5 ≈ 4 %, in 8
+   checks ≈ 0.6 % (a false "stuck" alarm). More readings per measurement
+   may separate better; not tested.
+4. **The mean is not a usable signal.** Stirred minus settled is within
+   ±0.7 % at most levels, with changing sign; only free M4 at 0.6–0.7
+   reaches about +2 %.
+5. Limits: water only; one stuck bar (M4), one run; M0 is the weakest of
+   the turning reactors, and its hit rate varies between rounds. The SD
+   threshold is in raw counts and depends on the light level (M0, M4 read
+   ~22 000, M3 ~15 000); a relative threshold (SD / mean) is probably better.
