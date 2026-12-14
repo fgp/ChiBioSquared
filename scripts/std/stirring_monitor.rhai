@@ -428,7 +428,7 @@ fn wiggle(s) { state.wiggle = clamp(s, SHAKE_MIN, SHAKE_MAX); }
 // readings (half of each kind), through the clip by Gauss-Hermite (5 points);
 // the sum over ARMED_CYCLES cycles, taken as normal, must lift the belief from
 // about EPS (where turning keeps it) to 0.9.
-const ARMED_CYCLES = 4;                  // the least possible (3, by CLIP) and one more
+const ARMED_CYCLES = 3;                  // the least possible (by CLIP): armed < 1 = not always that fast
 const GH_X = [0.0, 1.3556262, -1.3556262, 2.8569700, -2.8569700];
 const GH_W = [0.5333333, 0.2220759, 0.2220759, 0.0112574, 0.0112574];
 fn armed(m) {
