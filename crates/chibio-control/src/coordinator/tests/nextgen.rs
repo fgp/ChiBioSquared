@@ -761,7 +761,7 @@ fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, Vec<f64>)> 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
 /// the first still cycle, at most 9 s in at most 3 trains of 3 s) while the
 /// belief is uncertain, then stuck mode: rounds of a sweep (10 trains of 2 s,
-/// half-period rising by 2 % per train from 0.02 s, on across rounds); once the
+/// half-period rising by 2 % per train from 0.02 s to 0.1 s, on across rounds); once the
 /// bar is free, the first round that shows the vortex ends
 /// stuck mode, and no pulses follow. The override is back at -1 afterwards.
 #[test]
@@ -791,7 +791,8 @@ fn stirring_monitor_wiggles_then_frees() {
     // where the last round stopped.
     let frees: Vec<_> = pulses.iter().skip(wiggles.len()).collect();
     assert!(frees.len() >= 3 && frees.iter().all(|p| p.1 == "free" && p.2 == 20.0 && p.3.len() == 10), "{frees:?}");
-    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).collect();
+    // (the first pass: 0.02 s up to 0.1 s, then it starts over)
+    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).take(80).collect();
     assert!((hs[0] - 0.02).abs() < 1e-3, "the sweep starts at {}", hs[0]);
     // (recorded to the ms)
     let expect = 0.02 * 1.02f64.powi(hs.len() as i32 - 1);
