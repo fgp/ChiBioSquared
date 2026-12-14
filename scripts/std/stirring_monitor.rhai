@@ -13,7 +13,7 @@
 //   OD and LED C in turn. After each, the evidence stuck : turning of all of the
 //   phase's readings so far (`lam`: they share one error of the phase, and each
 //   has its own scatter); measuring stops once MIN_READS are taken and they show
-//   the stirred culture clearly (-CLIP), else after MAX_READS. A turning bar
+//   the stirred culture clearly (-STOP), else after MAX_READS. A turning bar
 //   costs MIN_READS readings, a stuck one MAX_READS.
 //
 // The evidence of a cycle feeds a two-state forward filter, turning or stuck.
@@ -60,8 +60,10 @@ const WARM = 20;                         // cycles that only learn: the bar is a
 const TAU = 50;                          // cycles: forgetting of the settled statistics
 const EPS = 0.00001;                     // P(turning -> stuck) per cycle; sets the false-alarm rate
 const DELTA = 0.01;                      // P(stuck -> turning) per cycle
-const CLIP = 4.0;                        // nats: cap of a cycle's evidence (4 still cycles to p > 0.9),
-                                         //   and the stop of a phase's readings
+const CLIP = 4.7;                        // nats: cap of a cycle's evidence: 3 still cycles in a row
+                                         //   lift the belief from about EPS to 0.93, 2 to 0.11
+const STOP = 4.0;                        // nats: a phase's readings stop (and a stuck-mode round
+                                         //   ends stuck mode) once they show the vortex this clearly
 const WINS = 3.0;                        // learning winsorises at 3 SD
 const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log); c covers the
                                          // offset of about +0.002 seen between two LED shots
@@ -242,7 +244,7 @@ fn handle_reading(info, result) {
             state.sum = lam(m);
             // Clearly stirred: in stuck mode at once (the vortex is back), else once
             // the readings the model learns from are taken.
-            if state.sum <= -CLIP && (m.stuck || state.reads.len() >= MIN_READS) { state.done = true; }
+            if state.sum <= -STOP && (m.stuck || state.reads.len() >= MIN_READS) { state.done = true; }
         } else if state.reads.len() >= MIN_READS {
             state.done = true;
         }
@@ -426,7 +428,7 @@ fn wiggle(s) { state.wiggle = clamp(s, SHAKE_MIN, SHAKE_MAX); }
 // readings (half of each kind), through the clip by Gauss-Hermite (5 points);
 // the sum over ARMED_CYCLES cycles, taken as normal, must lift the belief from
 // about EPS (where turning keeps it) to 0.9.
-const ARMED_CYCLES = 10;
+const ARMED_CYCLES = 4;                  // the least possible (3, by CLIP) and one more
 const GH_X = [0.0, 1.3556262, -1.3556262, 2.8569700, -2.8569700];
 const GH_W = [0.5333333, 0.2220759, 0.2220759, 0.0112574, 0.0112574];
 fn armed(m) {
@@ -461,7 +463,7 @@ fn judge() {
 
     // Stuck mode: a round that shows the vortex ends it; nothing is learned.
     if m.stuck {
-        if state.sum <= -CLIP {
+        if state.sum <= -STOP {
             m.stuck = false;
             m.p = P_SHAKE;
             stirring_monitor.status = "watching (the bar was freed)";

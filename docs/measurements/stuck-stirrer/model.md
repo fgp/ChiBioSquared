@@ -279,7 +279,7 @@ $$\Lambda = \sum_k \ell(\cdot; 0, W_0, C_0) - \ell(\cdot; \mu_k, W_1, C_1)$$
   $W_0 = C_0$ for LED C (one settled shot per cycle); $W_1 = \max(w_1, W_0)$,
   $C_1 = \max(c_1, C_0)$.
 * A phase stops once at least 4 readings (2 per kind) are taken and
-  $\Lambda \le -4$, else at 8. The cycle's evidence $L = \mathrm{clip}_{\pm 4}(\Lambda)$
+  $\Lambda \le -4$, else at 8. The cycle's evidence $L = \mathrm{clip}_{\pm 4.7}(\Lambda)$ (4.7 since 2026-12-15: 3 still cycles to $p > 0.9$; the stop of the readings stays at 4)
   feeds the filter as before; $\pi$, the per-reading clips and the "tells"
   gate are gone. A stuck-mode round stops at $\Lambda \le -4$ from its first
   reading on.
