@@ -156,8 +156,8 @@ fn handle_relearn(info) {
 }
 
 fn new_model(level) {
-    let m = #{ level: level, n: 0, n0: 0, p: EPS / (EPS + DELTA), pi: PI0, mu: #{}, v: #{}, v0: #{}, prev: #{} };
-    for f in FEATURES { m.mu[f] = 0.0; m.v[f] = 0.0; m.v0[f] = 0.0; m.prev[f] = (); }
+    let m = #{ level: level, n: 0, n0: 0, p: EPS / (EPS + DELTA), pi: PI0, mu: #{}, v: #{}, v0: #{}, prev: #{}, warm: #{} };
+    for f in FEATURES { m.mu[f] = 0.0; m.v[f] = 0.0; m.v0[f] = 0.0; m.prev[f] = (); m.warm[f] = []; }
     m
 }
 
@@ -195,14 +195,26 @@ fn learn(c) {
     let V = #{};                         // one variance for both models
     for f in FEATURES { V[f] = max(max(m.v[f], m.v0[f]), FLOOR[f] * FLOOR[f]); }
 
-    // 2. Warm-up: learn only.
+    // 2. Warm-up: collect only. At its end the model of the turning bar starts
+    //    at the median and the median absolute deviation: a few odd cycles (on the
+    //    device, at the start) must not make it so wide that it cannot tell.
     if m.n <= WARM {
-        let a = 1.0 / m.n;
         for f in FEATURES {
-            if f in x { let r = step(m.mu[f], m.v[f], x[f], a, V[f], m.n > 5); m.mu[f] = r[0]; m.v[f] = r[1]; }
+            if f in x { m.warm[f].push(x[f]); }
+        }
+        if m.n == WARM {
+            for f in FEATURES {
+                if m.warm[f].len() > 0 {
+                    let mm = median_mad(m.warm[f]);
+                    m.mu[f] = mm[0];
+                    m.v[f] = (1.4826 * mm[1]) ** 2;
+                }
+                m.warm[f] = [];
+            }
         }
         persist.model = m;
         stirring_monitor.status = `learning: ${m.n} of ${WARM} cycles`;
+        record(#{ led_on: c.led_on, led_off: c.led_off, x_s: if "s" in x { x.s } else { 0.0 }, x_c: x.c });
         return;
     }
 
@@ -236,10 +248,21 @@ fn learn(c) {
     persist.model = m;
     stirring_monitor.stirring_stuck = m.p;
     stirring_monitor.detectable = det;
-    stirring_monitor.status = if det < 0.3 { "cannot tell a stuck bar at this stirring level" }
-                              else if m.p > 0.9 { "the stir bar is stuck" } else { "watching" };
+    stirring_monitor.status = if m.p > 0.9 { "the stir bar is stuck" }
+                              else if det < 0.3 { "cannot tell a stuck bar at this stirring level" } else { "watching" };
     record(#{ led_on: c.led_on, led_off: c.led_off, x_s: if "s" in x { x.s } else { 0.0 }, x_c: x.c, mu_s: m.mu.s, mu_c: m.mu.c,
               v_s: V.s, v_c: V.c, pi: m.pi, evidence: L });
+}
+
+// The median of `xs` and their median absolute deviation.
+fn median_mad(xs) {
+    let s = xs;
+    s.sort();
+    let med = s[s.len() / 2];
+    let d = [];
+    for x in xs { d.push((x - med).abs()); }
+    d.sort();
+    [med, d[d.len() / 2]]
 }
 
 // A running mean `mu` and variance `v` with weight `a`, the step winsorised at
