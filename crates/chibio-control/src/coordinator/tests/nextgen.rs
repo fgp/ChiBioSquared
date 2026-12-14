@@ -312,7 +312,7 @@ fn nextgen_chemostat_no_medium_without_a_reading() {
 }
 
 /// The calibration, once the button is pressed: waits for the temperature, then for the readings to settle. Until then
-/// there is no OD and no pumping.
+/// there is no OD and no pumping, but the raw readings are published.
 #[test]
 fn nextgen_od_calibrates_first() {
     let r = Run::uncalibrated(CHEMOSTAT, 0.0, 4.0);
@@ -320,6 +320,9 @@ fn nextgen_od_calibrates_first() {
     let status = || r.c.store().get("od.status").unwrap().to_string();
     r.rig.run_for(120.0);
     assert!(status().contains("not calibrated"), "{}", status());
+    // The raw readings are published before the calibration; the OD is not.
+    assert!(r.var("od.raw") > 0.0 && r.var("od.spread") >= 0.0, "raw {}", r.var("od.raw"));
+    assert_eq!(r.var("od.value"), 0.0);
     r.calibrate();
     let mut minutes = 0;
     while !r.is("thermostat.thermalized") {

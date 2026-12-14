@@ -253,3 +253,52 @@ $$
   then $p := 5\cdot10^{-4}$. Nothing is learned from the stuck rounds. The
   monitor drives the pulses itself through `chemostat.stir_override`, while it
   holds `stirring`; the chemostat only applies the override. The cycle's stop, settled measurement and pumping go on as usual.
+
+## 4. Implemented (2026-12-15): the readings of a phase scored together
+
+Replaces the per-reading scoring of §3. Proposal and validation on run 10:
+the model agent's `design.md` and `results.md` (scratchpad `model2/`); the
+user asked for nothing more than a correct account of the readings taken one
+at a time, also in the freeing rounds.
+
+For the $n$ readings of kind $k$ in one stirring phase, with a common error
+$c$ of the phase and a scatter $e_i$ of each reading:
+
+$$\text{still: } d_i = c + e_i,\quad c \sim N(0, C_0),\ e_i \sim N(0, W_0) \qquad
+\text{turning: } d_i = \mu + c + e_i,\quad c \sim N(0, C_1),\ e_i \sim N(0, W_1)$$
+
+With $m = s/n$ and $SS = \max(q - n m^2, 0)$ from the running count $n$, sum
+$s$ and sum of squares $q$:
+
+$$\ell(n,s,q;\mu,W,C) = -\tfrac12\Big[(n-1)\ln W + \ln(W + nC) + \frac{SS}{W} + \frac{n(m-\mu)^2}{W+nC}\Big]$$
+
+$$\Lambda = \sum_k \ell(\cdot; 0, W_0, C_0) - \ell(\cdot; \mu_k, W_1, C_1)$$
+
+* $C_0 = \max(dv, F^2)$ (change of the settled reference between cycles),
+  $W_0 = \max(w, F^2)$ for OD ($w$: $(\mathrm{od.spread}/\mathrm{od.raw})^2$),
+  $W_0 = C_0$ for LED C (one settled shot per cycle); $W_1 = \max(w_1, W_0)$,
+  $C_1 = \max(c_1, C_0)$.
+* A phase stops once at least 4 readings (2 per kind) are taken and
+  $\Lambda \le -4$, else at 8. The cycle's evidence $L = \mathrm{clip}_{\pm 4}(\Lambda)$
+  feeds the filter as before; $\pi$, the per-reading clips and the "tells"
+  gate are gone. A stuck-mode round stops at $\Lambda \le -4$ from its first
+  reading on.
+* Learning from the first 4 readings, $a = (1-p)/50$ if $L < 0$, else 0; per
+  kind $m$ their mean, $s_2 = (d_1-d_2)^2/2$:
+  $\delta = \mathrm{clip}(m - \mu, \pm 3\sqrt{C_1 + W_1/n})$,
+  $\mu \mathrel{+}= a\delta$, $c_1 \mathrel{+}= a(\delta^2 - w_1/n - c_1)$,
+  $w_1 \mathrel{+}= a(\min(s_2, 9W_1) - w_1)$. Warm-up end: $\mu = \mathrm{median}(m)$,
+  $w_1 = \mathrm{median}(s_2)/0.455$, $c_1 = \max((1.4826\,\mathrm{MAD}(m))^2 - w_1/2, 0)$.
+* Wiggle only after a cycle with $L > 0$ and $5\cdot10^{-4} \le p \le 0.9$:
+  $1 + 8\,(\mathrm{logit}\,p - \mathrm{logit}\,5\cdot10^{-4})/(\mathrm{logit}\,0.9 - \mathrm{logit}\,5\cdot10^{-4})$
+  seconds. A new model starts at $p = \varepsilon$: without evidence the filter
+  relaxes to $\varepsilon/(\varepsilon+\delta) = 10^{-3}$, above the wiggle threshold.
+* `detectable` and `armed` from the mean and variance of a stuck phase's
+  $\Lambda$ with 4 readings per kind (closed form, `stuck_moments`).
+
+Run 10 (agent): the settled OD reference moves 1–3.5 % between cycles while
+still readings within a phase agree to 0.1–0.4 %, so the common error matters;
+0 of 211 turning cycles had evidence > 0; M3's OD alone misses the vortex for
+a whole phase in 12 of 74 cycles, the LED settles it; simulated stuck bars are
+believed after 4 cycles. Not validated: no real episode past $p = 0.9$, and
+the 4-reading minimum on live data.

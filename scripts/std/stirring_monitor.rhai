@@ -10,10 +10,11 @@
 //   stirring phase, and they tell how much still readings scatter.
 // * Stirring (the chemostat stirs steadily and emits `chemostat.stirring`; the
 //   monitor holds it, so the stirrer does not stop meanwhile): single readings,
-//   OD and LED C in turn. Each gives evidence stuck : turning (see `evidence`);
-//   measuring stops as soon as the readings show the stirred culture clearly
-//   (the sum reaches -CLIP), else after MAX_READS. A turning bar costs a few
-//   readings, a stuck one MAX_READS.
+//   OD and LED C in turn. After each, the evidence stuck : turning of all of the
+//   phase's readings so far (`lam`: they share one error of the phase, and each
+//   has its own scatter); measuring stops once MIN_READS are taken and they show
+//   the stirred culture clearly (-CLIP), else after MAX_READS. A turning bar
+//   costs MIN_READS readings, a stuck one MAX_READS.
 //
 // The evidence of a cycle feeds a two-state forward filter, turning or stuck.
 // The model of the stirred readings is learned per reactor and stirring level;
@@ -42,7 +43,7 @@ const LED = "LEDC";
 const LED_LEVEL = 0.1;                   // legacy default level of the LEDs
 const LED_GAIN = 9;                      // 256x: in water about 3000 counts settled, room for the vortex's rise
 const GAP_S = 0.5;                       // between readings: room for other scripts' measurements
-const WARM_READS = 4;                    // readings per stirring phase during the warm-up
+const MIN_READS = 4;                     // per stirring phase (2 OD, 2 LED): the model learns from these
 const MAX_READS = 8;                     // at most, per stirring phase (a stuck bar gets all)
 const HOLD_S = 30.0;                     // the longest we hold `chemostat.stirring`
 const VORTEX_S = 4.0;                    // after a pulse train: until the vortex is back (spin-up 1.5 s)
@@ -57,17 +58,13 @@ on(event("stirring_monitor.relearn"), "handle_relearn");
 const KINDS = ["o", "c"];
 const WARM = 20;                         // cycles that only learn: the bar is assumed to turn
 const TAU = 50;                          // cycles: forgetting of the settled statistics
-const TAU_R = 100;                       // readings: forgetting of the model of stirred readings
 const EPS = 0.00001;                     // P(turning -> stuck) per cycle; sets the false-alarm rate
 const DELTA = 0.01;                      // P(stuck -> turning) per cycle
-const CLIP = 4.0;                        // nats: cap of the evidence, per reading and per cycle
+const CLIP = 4.0;                        // nats: cap of a cycle's evidence (4 still cycles to p > 0.9),
+                                         //   and the stop of a phase's readings
 const WINS = 3.0;                        // learning winsorises at 3 SD
-const PI0 = 0.01;                        // the share of turning cycles that look stuck: start
-const PI_MIN = 0.002;                    //   (up to 8 readings: a turning bar rarely looks still in all)
-const PI_MAX = 0.9;
 const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log); c covers the
                                          // offset of about +0.002 seen between two LED shots
-const FLOOR1 = #{ o: 0.003, c: 0.003 };  // the least SD of a stirred reading (log)
 // Wiggling: as soon as the bar may be stuck, the next stirring phase begins with
 // pulse trains (through `chemostat.stir_override`) of about `wiggle` seconds; the effort grows
 // with the belief. A turning bar keeps the belief near 1e-7.
@@ -88,8 +85,6 @@ const ON_MIN = 0.05;
 const FREE_ON_MAX = 2.0;
 const VISIBLE = 5.0;                     // warm-up: a cycle counts only if a reading is this many
                                          //   still SDs from the settled one (the bar may be stuck)
-const SHIFT = 1.0;                       // a stirred reading tells only if its mean is this many SD
-const WIDE = 4.0;                        //   away from the still one, or its variance this many times larger
 
 persist.model = #{};                     // empty: nothing learned yet
 
@@ -102,7 +97,10 @@ state.next = "o";                        // the kind of the next reading
 state.reads = [];                        // this phase's readings: [kind, d]
 state.tries = 0;                         // readings asked for this phase
 state.t0 = 0.0;                          // when `stirring` came
-state.sum = 0.0;                         // their evidence
+state.sum = 0.0;                         // their evidence (lam)
+state.n = #{ o: 0, c: 0 };               // per kind: count, sum and sum of squares of d
+state.s = #{ o: 0.0, c: 0.0 };
+state.q = #{ o: 0.0, c: 0.0 };
 state.done = false;                      // enough readings this phase
 state.settled = #{};                     // this cycle's settled readings
 state.wiggle = 0.0;                      // s of pulse trains at the next stirring phase
@@ -117,9 +115,7 @@ fn handle_stirring(info) {
     state.gen += 1;
     state.t0 = now();
     state.phase = "stirring";
-    state.reads = [];
-    state.tries = 0;
-    state.sum = 0.0;
+    reset_reads();
     state.done = persist.model.len() == 0 || !("ref" in persist.model) || persist.model.ref.len() < 2;   // no reference yet
     state.next = "o";
     state.busy = false;
@@ -145,12 +141,19 @@ fn handle_stirring(info) {
     }
 }
 
-// ---- pulse trains (through chemostat.stir_override, while we hold `stirring`)
-
-fn free_round() {
+fn reset_reads() {
     state.reads = [];
     state.tries = 0;
     state.sum = 0.0;
+    state.n = #{ o: 0, c: 0 };
+    state.s = #{ o: 0.0, c: 0.0 };
+    state.q = #{ o: 0.0, c: 0.0 };
+}
+
+// ---- pulse trains (through chemostat.stir_override, while we hold `stirring`)
+
+fn free_round() {
+    reset_reads();
     state.next = if rnd() < 0.5 { "o" } else { "c" };
     state.done = false;
     pulse_trains("free", TRAIN, [train(FREE_ON_MAX, TRAIN)]);
@@ -232,10 +235,15 @@ fn handle_reading(info, result) {
         let d = r.ln() - m.ref[kind];
         state.reads.push([kind, d]);
         record(#{ kind: kind, d: d, raw: r, t_read: now() - state.t0 });
+        state.n[kind] += 1;
+        state.s[kind] += d;
+        state.q[kind] += d * d;
         if m.n >= WARM {
-            state.sum += evidence(m, kind, d);
-            if state.sum <= -CLIP { state.done = true; }     // clearly stirred
-        } else if state.reads.len() >= WARM_READS {
+            state.sum = lam(m);
+            // Clearly stirred: in stuck mode at once (the vortex is back), else once
+            // the readings the model learns from are taken.
+            if state.sum <= -CLIP && (m.stuck || state.reads.len() >= MIN_READS) { state.done = true; }
+        } else if state.reads.len() >= MIN_READS {
             state.done = true;
         }
     }
@@ -315,14 +323,15 @@ fn handle_relearn(info) {
 }
 
 fn new_model(level) {
-    let m = #{ level: level, n: 0, n0: 0, still: 0, stuck: false, p: EPS / (EPS + DELTA), pi: PI0, dark: 0.0,
-               ref: #{}, w: #{}, dv: #{}, v0: #{}, mu: #{}, v: #{}, warm: #{} };
-    for k in KINDS { m.w[k] = 0.0; m.dv[k] = 0.0; m.v0[k] = FLOOR0[k] * FLOOR0[k]; m.mu[k] = 0.0; m.v[k] = 0.0; m.warm[k] = []; }
+    let m = #{ level: level, n: 0, n0: 0, still: 0, stuck: false, p: EPS, dark: 0.0, L: 0.0,
+               ref: #{}, w: #{}, dv: #{}, mu: #{}, w1: #{}, c1: #{}, warm: #{} };
+    for k in KINDS { m.w[k] = 0.0; m.dv[k] = 0.0; m.mu[k] = 0.0; m.w1[k] = 0.0; m.c1[k] = 0.0; m.warm[k] = []; }
     m
 }
 
 // The settled readings of a cycle: the reference for the next stirring phase,
-// and the scatter of still readings (V0).
+// the scatter of a still reading (w, OD only: od.spread) and the change of the
+// reference between cycles (dv).
 fn settle() {
     let st = state.settled;
     state.settled = #{};
@@ -344,88 +353,83 @@ fn settle() {
             m.dv[k] += a * (d2 - m.dv[k]);
         }
         m.w[k] += a * (w[k] - m.w[k]);
-        // A stirred reading against the reference of the previous cycle, if the bar is stuck.
-        m.v0[k] = max(m.w[k] + m.dv[k], FLOOR0[k] * FLOOR0[k]);
     }
     m.ref = ref;
     m.dark = st.dark;
     persist.model = m;
 }
 
-// The variances of a still and of a stirred reading of kind `k`, and whether
-// the stirred ones differ enough to tell.
+// The variances of kind `k`: W, the scatter of one reading, and C, the error
+// common to a phase's readings, for still (0) and turning (1). Still: the
+// settled reference's change between cycles (dv); LED C has one settled shot
+// per cycle, so its own scatter is not seen apart from dv.
 fn vars(m, k) {
-    let V0 = m.v0[k];
-    let V1 = max(max(m.v[k], FLOOR1[k] * FLOOR1[k]), V0);
-    let tells = m.mu[k].abs() >= SHIFT * V1.sqrt() || V1 >= WIDE * V0;
-    [V0, V1, tells]
+    let F2 = FLOOR0[k] * FLOOR0[k];
+    let C0 = max(m.dv[k], F2);
+    let W0 = if k == "o" { max(m.w.o, F2) } else { C0 };
+    #{ W0: W0, C0: C0, W1: max(m.w1[k], W0), C1: max(m.c1[k], C0) }
 }
 
-// Evidence stuck : turning of one reading, d = ln(reading) - ln(reference):
-// stuck N(0, V0), turning N(mu, V1).
-fn evidence(m, k, d) {
-    let vv = vars(m, k);
-    if !vv[2] { return 0.0; }
-    let V0 = vv[0];
-    let V1 = vv[1];
-    let mu = m.mu[k];
-    clamp(0.5 * (V1 / V0).ln() - d * d / (2.0 * V0) + (d - mu) * (d - mu) / (2.0 * V1), -CLIP, CLIP)
+// The log-likelihood of n readings with sum s and sum of squares q: d = mu + c + e,
+// c ~ N(0, C) common to them, e ~ N(0, W) each (without the 2 pi terms).
+fn ll(n, s, q, mu, W, C) {
+    let mm = s / n;
+    let SS = max(q - n * mm * mm, 0.0);
+    -0.5 * ((n - 1.0) * W.ln() + (W + n * C).ln() + SS / W + n * (mm - mu) * (mm - mu) / (W + n * C))
 }
 
-// The expected evidence of one stuck reading of kind `k` (the KL divergence).
-fn expected(m, k) {
-    let vv = vars(m, k);
-    if !vv[2] { return 0.0; }
-    let mu = m.mu[k];
-    min(0.5 * ((vv[1] / vv[0]).ln() + vv[0] / vv[1] + mu * mu / vv[1] - 1.0), CLIP)
+// The evidence stuck : turning of the phase's readings so far.
+fn lam(m) {
+    let L = 0.0;
+    for k in KINDS {
+        let n = state.n[k].to_float();
+        if n < 1.0 { continue; }
+        let v = vars(m, k);
+        L += ll(n, state.s[k], state.q[k], 0.0, v.W0, v.C0) - ll(n, state.s[k], state.q[k], m.mu[k], v.W1, v.C1);
+    }
+    L
+}
+
+// The mean M and variance V of a stuck phase's evidence with n readings of each
+// kind (the model taken as true).
+fn stuck_moments(m, n) {
+    let M = 0.0;
+    let V = 0.0;
+    for k in KINDS {
+        let v = vars(m, k);
+        let S0 = v.W0 + n * v.C0;
+        let S1 = v.W1 + n * v.C1;
+        let g = 1.0 - v.W0 / v.W1;
+        let mu = m.mu[k];
+        let a = -0.5 + S0 / (2.0 * S1);
+        let b = -mu * (n * S0).sqrt() / S1;
+        let c = n * mu * mu / (2.0 * S1);
+        M += 0.5 * ((n - 1.0) * (v.W1 / v.W0).ln() + (S1 / S0).ln()) - g * (n - 1.0) / 2.0 + a + c;
+        V += g * g * (n - 1.0) / 2.0 + 2.0 * a * a + b * b;
+    }
+    [M, V]
 }
 
 // Wiggle the bar for about `s` seconds at the next stirring phase.
 fn wiggle(s) { state.wiggle = clamp(s, SHAKE_MIN, SHAKE_MAX); }
 
 // `armed`: the chance that a bar stuck from now on is believed stuck (p > 0.9)
-// within ARMED_CYCLES cycles. One stuck cycle's evidence S is the sum of
-// MAX_READS readings (half of each kind); under "stuck" a reading's evidence is
-// clip(c + a z^2 + b z) with z ~ N(0, 1): its mean and variance by
-// Gauss-Hermite (5 points), and S taken as normal. Through the cycle's clip and
-// the pi cap (Gauss-Hermite again) that gives the mean and variance of a
-// cycle's evidence; the sum over ARMED_CYCLES cycles, taken as normal, must
-// lift the belief from about EPS (where turning keeps it) to 0.9.
+// within ARMED_CYCLES cycles. A stuck cycle's evidence, N(M, V) for MAX_READS
+// readings (half of each kind), through the clip by Gauss-Hermite (5 points);
+// the sum over ARMED_CYCLES cycles, taken as normal, must lift the belief from
+// about EPS (where turning keeps it) to 0.9.
 const ARMED_CYCLES = 10;
 const GH_X = [0.0, 1.3556262, -1.3556262, 2.8569700, -2.8569700];
 const GH_W = [0.5333333, 0.2220759, 0.2220759, 0.0112574, 0.0112574];
 fn armed(m) {
-    let ms = 0.0;
-    let vs = 0.0;
-    let n = MAX_READS / 2;
-    for k in KINDS {
-        let vv = vars(m, k);
-        if !vv[2] { continue; }
-        let V0 = vv[0];
-        let V1 = vv[1];
-        let mu = m.mu[k];
-        let a = -0.5 + V0 / (2.0 * V1);
-        let b = -mu * V0.sqrt() / V1;
-        let c = 0.5 * (V1 / V0).ln() + mu * mu / (2.0 * V1);
-        let r1 = 0.0;
-        let r2 = 0.0;
-        for i in 0..5 {
-            let z = GH_X[i];
-            let l = clamp(c + a * z * z + b * z, -CLIP, CLIP);
-            r1 += GH_W[i] * l;
-            r2 += GH_W[i] * l * l;
-        }
-        ms += n * r1;
-        vs += n * max(r2 - r1 * r1, 0.0);
-    }
-    if ms <= 0.0 { return 0.0; }
+    let mv = stuck_moments(m, (MAX_READS / 2).to_float());
+    if mv[0] <= 0.0 { return 0.0; }
     let e1 = 0.0;
     let e2 = 0.0;
     for i in 0..5 {
-        let L = clamp(ms + vs.sqrt() * GH_X[i], -CLIP, CLIP);
-        let Lm = -(m.pi + (1.0 - m.pi) * (-L).exp()).ln();
-        e1 += GH_W[i] * Lm;
-        e2 += GH_W[i] * Lm * Lm;
+        let L = clamp(mv[0] + mv[1].sqrt() * GH_X[i], -CLIP, CLIP);
+        e1 += GH_W[i] * L;
+        e2 += GH_W[i] * L * L;
     }
     let var = max(e2 - e1 * e1, 0.0);
     let need = (0.9 / 0.1).ln() - EPS.ln() - ARMED_CYCLES * (1.0 - DELTA).ln();
@@ -466,7 +470,7 @@ fn judge() {
     // be stuck already (M4, run 8), or the vortex miss the optics.
     if m.n < WARM {
         let visible = false;
-        for rd in reads { if rd[1].abs() > VISIBLE * m.v0[rd[0]].sqrt() { visible = true; } }
+        for rd in reads { let v = vars(m, rd[0]); if rd[1].abs() > VISIBLE * (v.W0 + v.C0).sqrt() { visible = true; } }
         if !visible {
             m.still += 1;
             persist.model = m;
@@ -483,16 +487,21 @@ fn judge() {
     }
     m.n += 1;
 
-    // Warm-up: collect; at its end the model of stirred readings starts at the
-    // median and the MAD (a few odd readings must not make it too wide).
+    // Warm-up: collect each kind's mean and pair scatter; at its end the model of
+    // stirred readings starts at the medians (a few odd cycles must not make it
+    // too wide): mu, w1 (0.455: the median of chi-square, 1 d.o.f.), c1.
     if m.n <= WARM {
-        for rd in reads { m.warm[rd[0]].push(rd[1]); }
+        for k in KINDS { let ms = mean_s2(reads, k); if ms[0] > 0 { m.warm[k].push(ms); } }
         if m.n == WARM {
             for k in KINDS {
                 if m.warm[k].len() > 0 {
-                    let mm = median_mad(m.warm[k]);
+                    let means = [];
+                    let s2s = [];
+                    for x in m.warm[k] { means.push(x[1]); if x[0] == 2 { s2s.push(x[2]); } }
+                    let mm = median_mad(means);
                     m.mu[k] = mm[0];
-                    m.v[k] = (1.4826 * mm[1]) ** 2;
+                    m.w1[k] = if s2s.len() > 0 { median_mad(s2s)[0] / 0.455 } else { 0.0 };
+                    m.c1[k] = max((1.4826 * mm[1]) ** 2 - m.w1[k] / 2.0, 0.0);
                 }
                 m.warm[k] = [];
             }
@@ -503,32 +512,31 @@ fn judge() {
         return;
     }
 
-    // The cycle's evidence, with a share pi of turning cycles that look stuck.
+    // The cycle's evidence, and the forward filter.
     let L = clamp(state.sum, -CLIP, CLIP);
-    let eL = (-L).exp();
-    let r = m.pi / (m.pi + (1.0 - m.pi) * eL);   // "this turning cycle merely looks stuck"
-    let Lm = -(m.pi + (1.0 - m.pi) * eL).ln();
-    let det = 0.0;
-    for k in KINDS { det += expected(m, k); }
-    det = min(det, -(m.pi.ln()));
-
-    // The forward filter.
     let pp = m.p * (1.0 - DELTA) + (1.0 - m.p) * EPS;
-    let lo = clamp((pp / (1.0 - pp)).ln() + Lm, -500.0, 500.0);
+    let lo = clamp((pp / (1.0 - pp)).ln() + L, -500.0, 500.0);
     m.p = 1.0 / (1.0 + (-lo).exp());
+    m.L = L;
+    let det = stuck_moments(m, (MAX_READS / 2).to_float())[0];
 
-    // Learn the model of stirred readings, paused in proportion to the belief.
-    // pi learns only from cycles that come while the bar is believed to turn:
-    // an isolated still-looking cycle raises it, a run of them (stuck) not.
-    let a = if pp < P_SHAKE { 1.0 / TAU } else { 0.0 };
-    m.pi = clamp(m.pi + a * (r - m.pi), PI_MIN, PI_MAX);
-    let ar = (1.0 - m.p) * (1.0 - r) / TAU_R;
-    for rd in reads {
-        let k = rd[0];
-        let V1 = vars(m, k)[1];
-        let s = step(m.mu[k], m.v[k], rd[1], ar, V1);
-        m.mu[k] = s[0];
-        m.v[k] = s[1];
+    // Learn the model of stirred readings from the first MIN_READS readings
+    // (not selected by the stop), paused in proportion to the belief, and not
+    // from a cycle that looks more still than stirred.
+    let a = if L < 0.0 { (1.0 - m.p) / TAU } else { 0.0 };
+    if a > 0.0 {
+        let first_reads = if reads.len() > MIN_READS { reads.extract(0, MIN_READS) } else { reads };
+        for k in KINDS {
+            let ms = mean_s2(first_reads, k);
+            let n = ms[0].to_float();
+            if n < 1.0 { continue; }
+            let v = vars(m, k);
+            let w = WINS * (v.C1 + v.W1 / n).sqrt();
+            let dm = clamp(ms[1] - m.mu[k], -w, w);
+            m.mu[k] += a * dm;
+            m.c1[k] += a * (dm * dm - m.w1[k] / n - m.c1[k]);
+            if n == 2.0 { m.w1[k] += a * (min(ms[2], 9.0 * v.W1) - m.w1[k]); }
+        }
     }
 
     persist.model = m;
@@ -537,15 +545,20 @@ fn judge() {
         m.stuck = true;
         persist.model = m;
         log_warn("the stir bar is stuck: freeing it");
-    } else if m.p >= P_SHAKE {
-        wiggle(SHAKE_MIN + SHAKE_STEP * ((m.p / (1.0 - m.p)).ln() - (P_SHAKE / (1.0 - P_SHAKE)).ln()) / 3.0);
+    } else if m.p >= P_SHAKE && L > 0.0 {
+        // Only after a cycle that looked still: without evidence the filter
+        // relaxes to EPS / (EPS + DELTA), above P_SHAKE.
+        wiggle(SHAKE_MIN + (SHAKE_MAX - SHAKE_MIN) * (logit(m.p) - logit(P_SHAKE)) / (logit(P_STUCK) - logit(P_SHAKE)));
     }
-    stirring_monitor.detectable = det;
+    stirring_monitor.detectable = min(det, 99.0);
     stirring_monitor.armed = armed(m);
     stirring_monitor.status = if m.stuck { "the stir bar is stuck: freeing it" }
                               else if det < 0.3 { "cannot tell a stuck bar at this stirring level" } else { "watching" };
-    record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, evidence: Lm,
-              mu_o: m.mu.o, mu_c: m.mu.c, v1_o: vars(m, "o")[1], v1_c: vars(m, "c")[1], v0_o: m.v0.o, v0_c: m.v0.c, pi: m.pi });
+    let vo = vars(m, "o");
+    let vc = vars(m, "c");
+    record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, evidence: L,
+              mu_o: m.mu.o, mu_c: m.mu.c, w1_o: vo.W1, w1_c: vc.W1, c1_o: vo.C1, c1_c: vc.C1,
+              w0_o: vo.W0, c0_o: vo.C0, c0_c: vc.C0 });
 }
 
 // The first reading of kind `k` (0 if none).
@@ -565,10 +578,15 @@ fn median_mad(xs) {
     [med, d[d.len() / 2]]
 }
 
-// A running mean `mu` and variance `v` with weight `a`, the step winsorised at
-// WINS SD of `var`: the new [mu, v].
-fn step(mu, v, x, a, var) {
-    let w = WINS * var.sqrt();
-    let d = clamp(x - mu, -w, w);
-    [mu + a * d, (1.0 - a) * (v + a * d * d)]
+// Of the readings of kind `k`: [count, mean, pair variance (d1 - d2)^2 / 2 of the first two].
+fn mean_s2(reads, k) {
+    let ds = [];
+    for rd in reads { if rd[0] == k { ds.push(rd[1]); } }
+    if ds.len() == 0 { return [0, 0.0, 0.0]; }
+    let sum = 0.0;
+    for d in ds { sum += d; }
+    let s2 = if ds.len() >= 2 { (ds[0] - ds[1]) ** 2 / 2.0 } else { 0.0 };
+    [ds.len(), sum / ds.len().to_float(), s2]
 }
+
+fn logit(p) { (p / (1.0 - p)).ln() }

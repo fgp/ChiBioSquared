@@ -1632,7 +1632,7 @@ one, then stays. A calibration can be repeated at any time.
 | `raw` | output, recorded | 0 | the mean raw reading of the last measurement |
 | `calibrated`, `zero` | exports (`zero` recorded) | false, 0 | the result of the calibration |
 | `status` | output | | what it is doing, in words |
-| `raw`, `spread` | outputs | 0 | the mean and the standard deviation of the last measurement's raw readings, also while calibrating |
+| `raw`, `spread` | outputs | 0 | the mean and the standard deviation of the last measurement's raw readings, every cycle: also before the calibration and while calibrating (other scripts, e.g. the stirring monitor, use them) |
 | `readings`, `error`, `drift`, `drifting` | exports | | the progress of the calibration |
 
 `raw`, `zero` and `true_od` are recorded, so the raw readings and each
@@ -1723,9 +1723,10 @@ with the settled culture:
   stirring phase. LED C was chosen because it emits nothing below 460 nm.
 * **Stirring** (it holds `chemostat.stirring`, so the stirrer does not stop
   meanwhile): single readings, one OD reading and one LED C reading in turn,
-  0.5 s apart. Each gives evidence stuck : turning; as soon as the sum shows
+  0.5 s apart. After each, the evidence stuck : turning of all the phase's
+  readings so far; once 4 readings (2 of each kind) are taken and they show
   the stirred culture clearly (−4 nats), it stops measuring for this cycle,
-  else after 8 readings. A turning bar costs a few readings (seconds), a stuck
+  else after 8 readings. A turning bar costs 4 readings (about 5 s), a stuck
   one 8 (about 12 s; in a one-minute cycle within the normal stirring).
 
 It learns what stirred readings look like, because that depends on the
@@ -1735,27 +1736,34 @@ reach the optics, and a stuck bar cannot be told apart
 model in [model.md](measurements/stuck-stirrer/model.md)). Per kind of
 reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 
-* stuck: d ~ N(0, V⁰), V⁰ the scatter of one still reading plus the drift
-  between cycles, learned from the settled readings (also while stuck);
-* turning: d ~ N(μ, V¹), V¹ ≥ V⁰, learned from the stirred readings, less the
-  more the bar is believed stuck (forgetting over 100 readings); the first 20
-  cycles after an activation without a model, a change of the stirring level
-  or a press of Relearn only learn (4 readings each): the bar must turn then.
-  A warm-up cycle counts only if a reading lies more than 5 still SDs from the
-  settled one: a bar stuck from the start is not learned as normal (the
-  status then says that no vortex was seen);
-* a reading counts only if μ is at least √V¹ from 0 or V¹ ≥ 4 V⁰; each one
-  and the cycle's sum are clipped at 4 nats;
-* a learned share of turning cycles that look stuck keeps an intermittent
-  vortex from alarming; the belief starts at 0.001; per cycle the bar sticks
-  with probability 10⁻⁵ and comes free with 0.01 (a two-state forward filter).
+* the readings of one phase share an error c of the phase and each has its
+  own scatter e: stuck d = c + e, c ~ N(0, C⁰), e ~ N(0, W⁰); turning
+  d = μ + c + e, c ~ N(0, C¹), e ~ N(0, W¹). The evidence of a phase is the
+  exact log-likelihood ratio of all its readings (from their count, sum and
+  sum of squares per kind), right for any number of readings and for stopping
+  early;
+* C⁰ is the change of the settled reference between cycles, W⁰ the scatter
+  of one settled OD reading (`od.spread`), both learned from the settled
+  readings (also while stuck);
+* μ, W¹, C¹ are learned from the first 4 readings of each stirring phase
+  (forgetting over 50 cycles), less the more the bar is believed stuck, and
+  not from a cycle that looks more still than stirred; the first 20 cycles
+  after an activation without a model, a change of the stirring level or a
+  press of Relearn only learn: the bar must turn then. A warm-up cycle counts
+  only if a reading lies more than 5 still SDs from the settled one: a bar
+  stuck from the start is not learned as normal (the status then says that
+  no vortex was seen);
+* a cycle's evidence is clipped at 4 nats, so it takes 4 still cycles in a
+  row to believe the bar stuck; the belief starts at 10⁻⁵; per cycle the bar
+  sticks with probability 10⁻⁵ and comes free with 0.01 (a two-state forward
+  filter).
 
 | Variable | Kind | Meaning |
 |---|---|---|
 | `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
-| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: pulse trains at 1.0, each pulse time (on, then off) drawn log-uniformly. Uncertain (belief 5·10⁻⁴ to 0.9; a turning bar keeps it near 10⁻⁷), and in the warm-up after a cycle without a visible vortex: a **wiggle** at the start of the next stirring phase, about 1 s after one still-looking cycle, about 4 s more per further 3 nats, at most 9 s (up to 3 trains of at most 3 s, pulse times 0.05 s to effort/5), then the readings 4 s later. Surely stuck (above 0.9): **stuck mode**, the stirring phase (up to 40 s) is spent in rounds of a random 3 s train (pulse times 0.05–2 s) and 4 readings, until a round shows the vortex; then the belief starts again at 5·10⁻⁴. Nothing is learned in stuck mode. A warning `the stir bar is stuck: freeing it` goes to the records |
+| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: pulse trains at 1.0, each pulse time (on, then off) drawn log-uniformly. Uncertain (belief 5·10⁻⁴ to 0.9 after a cycle that looked still; a turning bar keeps it near 10⁻⁷), and in the warm-up after a cycle without a visible vortex: a **wiggle** at the start of the next stirring phase, 1 s at a belief of 5·10⁻⁴ up to 9 s at 0.9 (linear in the log-odds: about 1, 4 and 8 s after 1, 2 and 3 still cycles) (up to 3 trains of at most 3 s, pulse times 0.05 s to effort/5), then the readings 4 s later. Surely stuck (above 0.9): **stuck mode**, the stirring phase (up to 40 s) is spent in rounds of a random 3 s train (pulse times 0.05–2 s) and up to 4 readings, until a round's readings show the vortex (−4 nats, the same test as above, from the first reading on); then the belief starts again at 5·10⁻⁴. Nothing is learned in stuck mode. A warning `the stir bar is stuck: freeing it` goes to the records |
 | `armed` | output, recorded | the chance that a bar stuck from now on is believed stuck within 10 cycles, 0 to 1; 0 while learning or where the vortex misses the optics |
-| `detectable` | output, recorded | what one stuck reading of each kind tells, in nats; below about 0.3 the monitor is nearly blind |
+| `detectable` | output, recorded | what a stuck phase of 8 readings tells on average, in nats (shown up to 99); below about 0.3 the monitor is nearly blind |
 | `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |
 | `relearn` | event | forget the model |
 

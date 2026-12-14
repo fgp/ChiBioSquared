@@ -1,5 +1,7 @@
 // std/od.rhai: measures the OD.
 //
+// It measures every cycle, and publishes the raw readings (`raw`, `spread`) also
+// before it is calibrated; the OD (`value`) needs the calibration.
 // It must be calibrated first: with a known OD in the vial, usually the medium
 // before the inoculation, enter that OD and press Calibrate. Once the temperature
 // is right, it collects raw readings until they have settled; while it is not, it
@@ -63,10 +65,6 @@ fn handle_calibrate(info) {
 fn handle_settled(info) {
     if !state.calibrating {
         od.calibrated = od.zero > 0.0;
-        if !od.calibrated {
-            od.status = "not calibrated: set the true OD and press Calibrate";
-            return;
-        }
     } else if !thermostat.thermalized {
         od.status = "calibration: waiting for the temperature (is the thermostat on?)";
         return;
@@ -91,9 +89,11 @@ fn handle_readings(info, result) {
     od.spread = sd(result.od);
     if state.calibrating {
         calibrate(result.od);
-    } else {
+    } else if od.calibrated {
         od.status = "measuring";
         od.value = od_of(result.od, od.zero);
+    } else {
+        od.status = "not calibrated: set the true OD and press Calibrate";
     }
 }
 
