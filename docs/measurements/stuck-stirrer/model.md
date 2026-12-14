@@ -220,3 +220,16 @@ $$
   cycles in a row the status says that no vortex was seen (stuck, or a level
   at which the vortex misses the optics). `stirring_stuck` stays low then: with
   nothing learned the monitor cannot tell the two apart.
+* **`armed`** $\in [0,1]$: the chance that a bar stuck from now on is
+  believed stuck within $N = 10$ cycles. A stuck reading's evidence is
+  $\mathrm{clip}_{\pm4}(c + a z^2 + b z)$, $z \sim \mathcal N(0,1)$, with
+  $a = -\tfrac12 + \tfrac{V^0}{2V^1}$, $b = -\mu\sqrt{V^0}/V^1$,
+  $c = \tfrac12\ln\tfrac{V^1}{V^0} + \tfrac{\mu^2}{2V^1}$; its mean and variance
+  by 5-point Gauss–Hermite. A cycle's sum $S$ over 8 readings (4 per kind) is
+  taken as normal; $\Lambda' = -\ln(\pi + (1-\pi)e^{-\mathrm{clip}_{\pm4}(S)})$
+  again by Gauss–Hermite, mean $e_1$, variance $w$. The belief must rise from
+  about $\varepsilon$ (where turning cycles keep it) to 0.9, i.e. by
+  $R = \ln 9 - \ln\varepsilon - N\ln(1-\delta) \approx 13.8$ nats:
+  $\text{armed} = \Phi\big((N e_1 - R)/\sqrt{N w}\big)$.
+  Expected detection: about $R / e_1$ cycles, with $e_1 \le \min(4, -\ln\pi)$:
+  about 5 cycles at $\pi = 0.05$.

@@ -1752,6 +1752,7 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 | Variable | Kind | Meaning |
 |---|---|---|
 | `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
+| `armed` | output, recorded | the chance that a bar stuck from now on is believed stuck within 10 cycles, 0 to 1; 0 while learning or where the vortex misses the optics |
 | `detectable` | output, recorded | what one stuck reading of each kind tells, in nats; below about 0.3 the monitor is nearly blind |
 | `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |
 | `relearn` | event | forget the model |

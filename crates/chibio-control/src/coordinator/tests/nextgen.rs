@@ -660,6 +660,7 @@ fn stirring_monitor_detects_a_stuck_bar() {
     assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
     assert_eq!(r.text("stirring_monitor.status"), "watching");
     assert!(r.var("stirring_monitor.detectable") > 1.0);
+    assert!(r.var("stirring_monitor.armed") > 0.9, "armed {}", r.var("stirring_monitor.armed"));
 
     r.rig.sim.set_stir_stuck(Slot::M0, true);
     let stuck = r.stuck_per_minute(15);
@@ -687,6 +688,7 @@ fn stirring_monitor_stays_quiet_when_it_cannot_tell() {
     let stuck = r.stuck_per_minute(30);
     eprintln!("turning: {turning:.4?}\nstuck: {stuck:.4?}");
     assert!(turning.iter().chain(&stuck).all(|p| *p < 0.05), "an alarm: {turning:?} {stuck:?}");
+    assert!(r.var("stirring_monitor.armed") < 0.1, "armed {}", r.var("stirring_monitor.armed"));
     assert!(
         r.text("stirring_monitor.status").starts_with("no vortex seen"),
         "{}",

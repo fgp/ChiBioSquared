@@ -29,6 +29,9 @@ export("stirring_stuck", #{ default: 0.0, min: 0.0, max: 1.0, record: true, labe
                             description: "how much the monitor believes that the stir bar is stuck (0 to 1)" });
 export("detectable", #{ default: 0.0, record: true, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
                         description: "how much a stuck reading tells (nats); below about 0.3 the monitor is nearly blind" });
+export("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
+                   overview: true, precision: 2,
+                   description: "the chance that a bar stuck from now on is noticed within 10 cycles (0: learning, or blind at this level)" });
 export("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
 export("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
                      description: "forget what was learned; the bar must turn for the next 20 cycles" });
@@ -196,6 +199,7 @@ fn handle_relearn(info) {
     persist.model = #{};
     stirring_monitor.stirring_stuck = 0.0;
     stirring_monitor.detectable = 0.0;
+    stirring_monitor.armed = 0.0;
     stirring_monitor.status = "relearning";
 }
 
@@ -261,6 +265,64 @@ fn expected(m, k) {
     if !vv[2] { return 0.0; }
     let mu = m.mu[k];
     min(0.5 * ((vv[1] / vv[0]).ln() + vv[0] / vv[1] + mu * mu / vv[1] - 1.0), CLIP)
+}
+
+// `armed`: the chance that a bar stuck from now on is believed stuck (p > 0.9)
+// within ARMED_CYCLES cycles. One stuck cycle's evidence S is the sum of
+// MAX_READS readings (half of each kind); under "stuck" a reading's evidence is
+// clip(c + a z^2 + b z) with z ~ N(0, 1): its mean and variance by
+// Gauss-Hermite (5 points), and S taken as normal. Through the cycle's clip and
+// the pi cap (Gauss-Hermite again) that gives the mean and variance of a
+// cycle's evidence; the sum over ARMED_CYCLES cycles, taken as normal, must
+// lift the belief from about EPS (where turning keeps it) to 0.9.
+const ARMED_CYCLES = 10;
+const GH_X = [0.0, 1.3556262, -1.3556262, 2.8569700, -2.8569700];
+const GH_W = [0.5333333, 0.2220759, 0.2220759, 0.0112574, 0.0112574];
+fn armed(m) {
+    let ms = 0.0;
+    let vs = 0.0;
+    let n = MAX_READS / 2;
+    for k in KINDS {
+        let vv = vars(m, k);
+        if !vv[2] { continue; }
+        let V0 = vv[0];
+        let V1 = vv[1];
+        let mu = m.mu[k];
+        let a = -0.5 + V0 / (2.0 * V1);
+        let b = -mu * V0.sqrt() / V1;
+        let c = 0.5 * (V1 / V0).ln() + mu * mu / (2.0 * V1);
+        let r1 = 0.0;
+        let r2 = 0.0;
+        for i in 0..5 {
+            let z = GH_X[i];
+            let l = clamp(c + a * z * z + b * z, -CLIP, CLIP);
+            r1 += GH_W[i] * l;
+            r2 += GH_W[i] * l * l;
+        }
+        ms += n * r1;
+        vs += n * max(r2 - r1 * r1, 0.0);
+    }
+    if ms <= 0.0 { return 0.0; }
+    let e1 = 0.0;
+    let e2 = 0.0;
+    for i in 0..5 {
+        let L = clamp(ms + vs.sqrt() * GH_X[i], -CLIP, CLIP);
+        let Lm = -(m.pi + (1.0 - m.pi) * (-L).exp()).ln();
+        e1 += GH_W[i] * Lm;
+        e2 += GH_W[i] * Lm * Lm;
+    }
+    let var = max(e2 - e1 * e1, 0.0);
+    let need = (0.9 / 0.1).ln() - EPS.ln() - ARMED_CYCLES * (1.0 - DELTA).ln();
+    let n_c = ARMED_CYCLES.to_float();
+    phi((n_c * e1 - need) / (n_c * var + 0.01).sqrt())
+}
+
+// The standard normal distribution function (Abramowitz and Stegun 7.1.26).
+fn phi(z) {
+    let x = z.abs() / 2.0.sqrt();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let erf = 1.0 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * (-x * x).exp();
+    if z >= 0.0 { 0.5 * (1.0 + erf) } else { 0.5 * (1.0 - erf) }
 }
 
 // The stirring phase is over: its verdict, then learn from its readings.
@@ -339,6 +401,7 @@ fn judge() {
     persist.model = m;
     stirring_monitor.stirring_stuck = m.p;
     stirring_monitor.detectable = det;
+    stirring_monitor.armed = armed(m);
     stirring_monitor.status = if m.p > 0.9 { "the stir bar is stuck" }
                               else if det < 0.3 { "cannot tell a stuck bar at this stirring level" } else { "watching" };
     record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, evidence: Lm,
