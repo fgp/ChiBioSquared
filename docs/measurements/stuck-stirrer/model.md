@@ -214,3 +214,9 @@ $$
   $\pi$ mixture and the forward filter of section 1 unchanged.
 * $D = \min\big(\sum_k K_k,\; -\ln\pi\big)$ with $K_k$ the KL divergence of
   section 2 per reading; "cannot tell" when $D < 0.3$.
+* **Warm-up guard** (run 8: M4 was stuck from the start, and the warm-up took
+  its still readings as "turning"): a warm-up cycle counts only if some reading
+  has $|d_i| > 5\sqrt{V^0_k}$. Without one the cycle is skipped; after 20 such
+  cycles in a row the status says that no vortex was seen (stuck, or a level
+  at which the vortex misses the optics). `stirring_stuck` stays low then: with
+  nothing learned the monitor cannot tell the two apart.

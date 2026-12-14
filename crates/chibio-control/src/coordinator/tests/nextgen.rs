@@ -687,6 +687,31 @@ fn stirring_monitor_stays_quiet_when_it_cannot_tell() {
     let stuck = r.stuck_per_minute(30);
     eprintln!("turning: {turning:.4?}\nstuck: {stuck:.4?}");
     assert!(turning.iter().chain(&stuck).all(|p| *p < 0.05), "an alarm: {turning:?} {stuck:?}");
-    assert_eq!(r.text("stirring_monitor.status"), "cannot tell a stuck bar at this stirring level");
+    assert!(
+        r.text("stirring_monitor.status").starts_with("no vortex seen"),
+        "{}",
+        r.text("stirring_monitor.status")
+    );
+    r.finish();
+}
+
+/// A bar stuck from the start is not learned as the normal state: the warm-up
+/// waits for cycles that show a vortex. Once freed, the monitor learns, and
+/// then believes the bar stuck when it sticks again.
+#[test]
+fn stirring_monitor_does_not_learn_a_bar_stuck_from_the_start() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let early = r.stuck_per_minute(15);
+    assert!(early.iter().all(|p| *p < 0.05), "an alarm before anything was learned: {early:?}");
+    assert!(r.text("stirring_monitor.status").contains("without a visible vortex"), "{}", r.text("stirring_monitor.status"));
+    r.rig.sim.set_stir_stuck(Slot::M0, false);
+    let turning = r.stuck_per_minute(40);
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(15);
+    eprintln!("stuck again: {stuck:.4?}");
+    assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck: {stuck:?}");
     r.finish();
 }

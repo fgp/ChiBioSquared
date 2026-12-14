@@ -1739,7 +1739,10 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 * turning: d ~ N(μ, V¹), V¹ ≥ V⁰, learned from the stirred readings, less the
   more the bar is believed stuck (forgetting over 100 readings); the first 20
   cycles after an activation without a model, a change of the stirring level
-  or a press of Relearn only learn (4 readings each): the bar must turn then;
+  or a press of Relearn only learn (4 readings each): the bar must turn then.
+  A warm-up cycle counts only if a reading lies more than 5 still SDs from the
+  settled one: a bar stuck from the start is not learned as normal (the
+  status then says that no vortex was seen);
 * a reading counts only if μ is at least √V¹ from 0 or V¹ ≥ 4 V⁰; each one
   and the cycle's sum are clipped at 4 nats;
 * a learned share of turning cycles that look stuck keeps an intermittent

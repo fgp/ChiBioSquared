@@ -63,6 +63,8 @@ const PI_MAX = 0.9;
 const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log); c covers the
                                          // offset of about +0.002 seen between two LED shots
 const FLOOR1 = #{ o: 0.003, c: 0.003 };  // the least SD of a stirred reading (log)
+const VISIBLE = 5.0;                     // warm-up: a cycle counts only if a reading is this many
+                                         //   still SDs from the settled one (the bar may be stuck)
 const SHIFT = 1.0;                       // a stirred reading tells only if its mean is this many SD
 const WIDE = 4.0;                        //   away from the still one, or its variance this many times larger
 
@@ -198,7 +200,7 @@ fn handle_relearn(info) {
 }
 
 fn new_model(level) {
-    let m = #{ level: level, n: 0, n0: 0, p: EPS / (EPS + DELTA), pi: PI0, dark: 0.0,
+    let m = #{ level: level, n: 0, n0: 0, still: 0, p: EPS / (EPS + DELTA), pi: PI0, dark: 0.0,
                ref: #{}, w: #{}, dv: #{}, v0: #{}, mu: #{}, v: #{}, warm: #{} };
     for k in KINDS { m.w[k] = 0.0; m.dv[k] = 0.0; m.v0[k] = FLOOR0[k] * FLOOR0[k]; m.mu[k] = 0.0; m.v[k] = 0.0; m.warm[k] = []; }
     m
@@ -266,6 +268,26 @@ fn judge() {
     let m = persist.model;
     let reads = state.reads;
     state.reads = [];
+
+    // Warm-up: the bar is assumed to turn, but a cycle in which no reading
+    // differs visibly from the settled culture is not learned from: the bar may
+    // be stuck already (M4, run 8), or the vortex miss the optics.
+    if m.n < WARM {
+        let visible = false;
+        for rd in reads { if rd[1].abs() > VISIBLE * m.v0[rd[0]].sqrt() { visible = true; } }
+        if !visible {
+            m.still += 1;
+            persist.model = m;
+            stirring_monitor.status = if m.still >= WARM {
+                `no vortex seen in ${m.still} cycles: the bar may be stuck, or the vortex not reach the optics at this level`
+            } else {
+                `learning: ${m.n} of ${WARM} cycles (${m.still} in a row without a visible vortex)`
+            };
+            record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), still: m.still });
+            return;
+        }
+        m.still = 0;
+    }
     m.n += 1;
 
     // Warm-up: collect; at its end the model of stirred readings starts at the
