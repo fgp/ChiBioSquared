@@ -224,3 +224,11 @@ Such a bar gives very variable stirred readings, which the monitor must
 not mistake for a stuck one (its share `pi` of turning cycles that look
 stuck covers occasional ones). Run 3 (full vials) showed stirred readings
 smoother than settled at 0.8–1.0 on M0 and M3: not explained yet.
+
+**Idea (user): stir slowly instead of stopping while measuring and pumping.**
+In run 4 the readings at 0.05–0.3 equal settled ones (OD mean within
+±0.2 %, same spread, LED C within 0.3 %), so for water 0.05 or 0.1 would do.
+It would avoid the restarts, presumably when bars get stuck. Open: the
+lowest level at which the bar reliably keeps turning (the user checks on
+M7), since the HAL spins up only from 0, and a bar that stopped at the low
+level would get 0.9 without a spin-up.
