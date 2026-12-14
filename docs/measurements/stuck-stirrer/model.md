@@ -255,8 +255,8 @@ $$
   holds `stirring`; the chemostat only applies the override. The cycle's stop, settled measurement and pumping go on as usual.
 * **Stuck mode sweeps** (user, 2026-12-15). Random 3 s trains did not free a
   hard-stuck M4 in 2 h; a sweep of pulse trains did (README, run 17). Stuck
-  mode's rounds are now 10 trains of 2 s each, on = off, the half-period
-  rising by 2 % per train from 0.02 to 0.1 s (most releases followed pulses
+  mode's rounds are now 30 trains of 1 s each, on = off, the half-period
+  rising log-uniformly from 0.02 to 0.1 s in 180 steps (3 min per pass) (most releases followed pulses
   of 0.05–0.1 s; the longest that ever did was 0.43 s), going on across rounds
   and phases, then a
   check that stops as soon as $|\Lambda| \ge 4$.

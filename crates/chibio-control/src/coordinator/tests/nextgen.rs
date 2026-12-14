@@ -760,8 +760,8 @@ fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, Vec<f64>)> 
 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
 /// the first still cycle, at most 9 s in at most 3 trains of 3 s) while the
-/// belief is uncertain, then stuck mode: rounds of a sweep (10 trains of 2 s,
-/// half-period rising by 2 % per train from 0.02 s to 0.1 s, on across rounds); once the
+/// belief is uncertain, then stuck mode: rounds of a sweep (30 trains of 1 s,
+/// 180 half-periods per pass from 0.02 s to 0.1 s, on across rounds); once the
 /// bar is free, the first round that shows the vortex ends
 /// stuck mode, and no pulses follow. The override is back at -1 afterwards.
 #[test]
@@ -787,16 +787,16 @@ fn stirring_monitor_wiggles_then_frees() {
     assert!(wiggles.windows(2).all(|w| w[1].2 > w[0].2), "effort does not grow: {wiggles:?}");
     assert!(wiggles.iter().all(|w| w.2 <= 9.0 && !w.3.is_empty() && w.3.len() <= 3), "{wiggles:?}");
 
-    // Stuck mode: a sweep from 0.02 s, 10 trains of 2 s per round, going on
+    // Stuck mode: a sweep from 0.02 s, 30 trains of 1 s per round, going on
     // where the last round stopped.
     let frees: Vec<_> = pulses.iter().skip(wiggles.len()).collect();
-    assert!(frees.len() >= 3 && frees.iter().all(|p| p.1 == "free" && p.2 == 20.0 && p.3.len() == 10), "{frees:?}");
-    // (the first pass: 0.02 s up to 0.1 s, then it starts over)
-    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).take(80).collect();
+    assert!(frees.len() >= 3 && frees.iter().all(|p| p.1 == "free" && p.2 == 30.0 && p.3.len() == 30), "{frees:?}");
+    // (the first pass: 0.02 s up to 0.1 s in 180 steps, then it starts over)
+    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).take(180).collect();
     assert!((hs[0] - 0.02).abs() < 1e-3, "the sweep starts at {}", hs[0]);
     // (recorded to the ms)
-    let expect = 0.02 * 1.02f64.powi(hs.len() as i32 - 1);
-    assert!(hs.windows(2).all(|w| w[1] >= w[0]) && (hs[hs.len() - 1] / expect - 1.0).abs() < 0.03, "not a 2 % sweep: {hs:?}");
+    let expect = 0.02 * 5f64.powf((hs.len() - 1) as f64 / 179.0);
+    assert!(hs.windows(2).all(|w| w[1] >= w[0]) && (hs[hs.len() - 1] / expect - 1.0).abs() < 0.03, "not the sweep: {hs:?}");
     assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
 
     // Freed: stuck mode ends with the first round that sees the vortex.
