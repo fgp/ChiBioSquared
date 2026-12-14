@@ -243,3 +243,13 @@ $$
   belief is below $10^{-4}$: an isolated still-looking cycle raises it, a run
   of them (a stuck bar, M4 run 9: $\pi$ rose from 0.035 to 0.12 and slowed
   the detection to 8 cycles) does not.
+* **Wiggle and stuck mode** (user, 2026-12-14; replaces the shaking above and the
+  shaking rounds). A binary decision. Uncertain ($5\cdot10^{-4} \le p \le 0.9$):
+  a wiggle of $\mathrm{clip}_{[1,9]}\big(1 + 4(\mathrm{logit}\,p - \mathrm{logit}\,5\cdot10^{-4})/3\big)$
+  seconds at the start of the next stirring phase, as at most 3 trains of at
+  most 3 s with random pulse times. Surely stuck ($p > 0.9$): stuck mode; every
+  stirring phase (up to 40 s) is rounds of one random 3 s train (pulse time
+  0.05–2 s) and 4 readings, until a round's evidence reaches $-4$ (a vortex);
+  then $p := 5\cdot10^{-4}$. Nothing is learned from the stuck rounds. The
+  monitor drives the pulses itself through `chemostat.stir_override`, while it
+  holds `stirring`; the chemostat only applies the override. The cycle's stop, settled measurement and pumping go on as usual.

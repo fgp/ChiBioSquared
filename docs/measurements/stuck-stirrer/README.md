@@ -300,3 +300,22 @@ as well, they free the bar sooner.
 freeing pulse goes to 1.0 anyway. To revisit for "stir slowly instead of
 stopping": the HAL spins up only from 0, so a rise from a low level back to
 0.9 gets no spin-up.
+
+**Wiggling (runs 9–10).** Run 8 (22:31, M4 stuck in the warm-up) and run 9
+(22:54, 8 cycles to p > 0.9) were freed by unstick with 0.05 s pulses. From
+run 10 (23:05 JST) the monitor asks for a wiggle as soon as one cycle looks
+still. M4 in run 10:
+
+| t (s) | What | LED ratio (first) | Evidence |
+|---|---|---|---|
+| 341 | one still cycle in the warm-up → 1 s wiggle | 0.001 | (warm-up) |
+| 364 on | turning | 2.80 | |
+| 881, 908 | two still cycles → p ≈ 0.03 → 5.3 s wiggle at 913 s | 0.000, 0.002 | +3.7, +3.5 |
+| 931 on | turning (vortex at the first reading) | | −4.0 |
+
+So the bar stuck for about a minute and came free with the first real wiggle,
+without an alarm. Since 23:31 the design is binary (user): wiggle while
+uncertain (at most 9 s, up to 3 trains of 3 s), stuck mode above 0.9 (the
+stirring phase spent on random 3 s trains and checks). The monitor drives the
+pulses through `chemostat.stir_override`; the chemostat only offers that and
+the `stirring` condition.

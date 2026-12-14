@@ -1571,7 +1571,7 @@ condition when the next cycle should begin, that begins a minute later.
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
-| `shake` | bidirectional | 0 s | when the stirrer next starts, first a train of pulses at 1.0 lasting about this long, to free a stuck stir bar (each pulse on, then off, for a time drawn log-uniformly between 0.05 s and `shake`/5); back to 0 once done. `stirring` comes 5 s after the train; a cycle that ends during the train stops the stirrer after that measurement |
+| `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run, it runs at this level instead of `stir_level`, at once. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
 | `flow` | input | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it |
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after
@@ -1753,7 +1753,7 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 | Variable | Kind | Meaning |
 |---|---|---|
 | `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
-| (writes `chemostat.shake`) | | as soon as the belief reaches 10⁻⁴ (a turning bar keeps it near 10⁻⁷), and in the warm-up after a cycle without a visible vortex: 2 s, about 4 s more per further stuck-looking cycle, at most 30 s |
+| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: pulse trains at 1.0, each pulse time (on, then off) drawn log-uniformly. Uncertain (belief 5·10⁻⁴ to 0.9; a turning bar keeps it near 10⁻⁷), and in the warm-up after a cycle without a visible vortex: a **wiggle** at the start of the next stirring phase, about 1 s after one still-looking cycle, about 4 s more per further 3 nats, at most 9 s (up to 3 trains of at most 3 s, pulse times 0.05 s to effort/5), then the readings 4 s later. Surely stuck (above 0.9): **stuck mode**, the stirring phase (up to 40 s) is spent in rounds of a random 3 s train (pulse times 0.05–2 s) and 4 readings, until a round shows the vortex; then the belief starts again at 5·10⁻⁴. Nothing is learned in stuck mode. A warning `the stir bar is stuck: freeing it` goes to the records |
 | `armed` | output, recorded | the chance that a bar stuck from now on is believed stuck within 10 cycles, 0 to 1; 0 while learning or where the vortex misses the optics |
 | `detectable` | output, recorded | what one stuck reading of each kind tells, in nats; below about 0.3 the monitor is nearly blind |
 | `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |

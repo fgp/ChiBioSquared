@@ -75,6 +75,21 @@ the next minute's measurement; nothing refuses that (`scripts/std/chemostat.rhai
 passed as the one-shot's argument (legacy: `threadCount`). (Port of the
 legacy control loops, 2026-12-10.)
 
+### Timing of short actuator pulses: thread and process priorities
+The stirring monitor frees a stuck stir bar with pulse trains down to 0.05 s
+per pulse, written through `chemostat.stir_override`: each pulse passes the
+monitor's script thread, the chemostat's script thread (its `updated`
+handler) and the HAL. On the single-core BeagleBone those threads and the
+other processes take turns, so a pulse can come late by an unknown amount.
+Look into whether real-time scheduling for the HAL, and for the reactor
+process's script threads, would help (`SCHED_FIFO`/`SCHED_RR` via
+`sched_setscheduler`, `LimitRTPRIO=`/`CPUSchedulingPolicy=` in the units,
+or just `nice`), and what the target platform supports: the device runs
+kernel 4.19.94-ti-r61 with `CONFIG_PREEMPT=y` (low-latency, not
+`PREEMPT_RT`); the stack runs as root. Measure first: the pulse timing on
+the device, from the recorded `stir_override` and `hw.stir.level` writes
+(stuck-stirrer run 11). (Stuck stirrer, user, 2026-12-14.)
+
 ### Scripts activating other scripts
 A script can deactivate itself (`deactivate()`), but cannot switch another
 script on (e.g. the turbidostat once the OD is calibrated).

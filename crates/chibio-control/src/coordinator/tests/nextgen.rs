@@ -90,9 +90,19 @@ impl Run {
 
     /// Ends the run; no script may have failed or logged a warning.
     fn finish(self) {
+        self.finish_expecting(&[]);
+    }
+
+    /// Ends the run; no script may have failed or logged a warning other than
+    /// one containing one of `expected`.
+    fn finish_expecting(self, expected: &[&str]) {
         self.rig.stop(&self.c);
         assert!(failures(&self.rig).is_empty(), "failed runs: {:?}", failures(&self.rig));
-        assert!(script_warnings(&self.rig).is_empty(), "warnings: {:?}", script_warnings(&self.rig));
+        let warnings: Vec<_> = script_warnings(&self.rig)
+            .into_iter()
+            .filter(|(_, m)| !expected.iter().any(|x| m.contains(x)))
+            .collect();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
     }
 }
 
@@ -668,13 +678,13 @@ fn stirring_monitor_detects_a_stuck_bar() {
     let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
     assert!(first < 10, "believed stuck only after {} cycles", first + 1);
     assert!(stuck[first..].iter().all(|p| *p > 0.9), "let go while stuck: {stuck:?}");
-    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
 
     r.rig.sim.set_stir_stuck(Slot::M0, false);
     let freed = r.stuck_per_minute(10);
     eprintln!("freed: {freed:.4?}");
     assert!(*freed.last().unwrap() < 0.1, "still believed stuck: {freed:?}");
-    r.finish();
+    r.finish_expecting(&["the stir bar is stuck"]);
 }
 
 /// Where the vortex does not reach the optics, a stuck bar cannot be told
@@ -715,5 +725,5 @@ fn stirring_monitor_does_not_learn_a_bar_stuck_from_the_start() {
     let stuck = r.stuck_per_minute(15);
     eprintln!("stuck again: {stuck:.4?}");
     assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck: {stuck:?}");
-    r.finish();
+    r.finish_expecting(&["the stir bar is stuck"]);
 }

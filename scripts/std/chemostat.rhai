@@ -7,10 +7,9 @@
 // hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
 //
-// With `shake` > 0 (set by the user or by another script, e.g. the stirring monitor),
-// the next start of the stirrer begins with a train of pulses at 1.0 lasting about
-// `shake` seconds, to free a stuck stir bar; each pulse is on, then off, for a time
-// drawn log-uniformly between 0.05 s and `shake` / 5. `shake` then goes back to 0.
+// While `stir_override` is 0 or more (set by another script, e.g. the stirring
+// monitor freeing a stuck bar, while it holds `stirring`), the stirrer runs at
+// that level instead of `stir_level`.
 //
 // The pump rates may be set by the user or by another script. If the waste pump
 // would not keep up with the medium pump, its rate is raised.
@@ -24,8 +23,8 @@ export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
 export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
-export("shake", #{ direction: "bidirectional", default: 0.0, min: 0.0, max: 60.0, unit: "s", label: "Shake", group: "Stirring", precision: 1,
-                   description: "a pulse train of about this many seconds when the stirrer next starts (frees a stuck stir bar); back to 0 once done" });
+export("stir_override", #{ direction: "bidirectional", default: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
+                           description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
 declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
@@ -35,38 +34,28 @@ const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cy
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
 const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
 const STEADY = 5.0;                      // s after a start: the spin-up (at most 3 s) is over
-const SHAKE_ON_MIN = 0.05;               // s: the shortest pulse
-const SHAKE_MAX = 60.0;                  // s: the longest train
 
 state.minutes = 1000;                    // since the last cycle started
 state.cycles = 0;
 state.stirring = false;                  // the stirrer is meant to run
 state.stop = false;                      // the cycle wants to stop the stirrer, but `stirring` is held
 state.steady = false;                    // `stirring` is still to be emitted (STEADY after the start)
-state.shaking = false;                   // a pulse train runs
-state.pulses = 0;                        // pulses left
-state.on_s = 0.0;                        // on (and off) time of a pulse
-state.seed = 0;                          // of the pseudo-random pulse length
 state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
 on(released("stirring"), "handle_stirred");
+on(updated("chemostat.stir_override"), "handle_override");
 on(released("settled"), "handle_measured");
 on(event("chemostat.pumped_out"), "handle_pumped_out");
 
 fn handle_tick(info) {
     state.minutes += 1;
-    if state.shaking || state.steady {
-        // The stirrer has just started: the tick dropped the pending one-shots.
-        // A pulse train is cut short; `stirring` comes STEADY from now, and if the
-        // cycle ends now, the stirrer stops once that measurement is done.
-        if state.shaking {
-            state.shaking = false;
-            hw.stir.level = chemostat.stir_level;
-            record(#{ shake_cut: state.pulses });
-        }
+    if state.steady {
+        // The stirrer has just started: the tick dropped the pending one-shot.
+        // `stirring` comes STEADY from now, and if the cycle ends now, the
+        // stirrer stops once that measurement is done.
         steady_later();
         if state.minutes >= chemostat.cycle { state.minutes = 0; state.stop = true; }
         return;
@@ -85,10 +74,16 @@ fn handle_stirred(info) {
     if state.stop { state.stop = false; stop(); }
 }
 
+// The override takes effect at once, but only while the stirrer is meant to run.
+fn handle_override(info, value) {
+    if state.stirring { hw.stir.level = stir_now(); }
+}
+
+fn stir_now() { if chemostat.stir_override >= 0.0 { chemostat.stir_override } else { chemostat.stir_level } }
+
 fn stop() {
     state.stirring = false;
     state.steady = false;
-    state.shaking = false;
     hw.stir.level = 0.0;
     on(after(5.0), "handle_settled");
 }
@@ -123,10 +118,8 @@ fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chem
 fn handle_pumped_out(info) { stir(); }
 
 fn stir() {
-    if state.shaking { return; }
     if !state.stirring && chemostat.stir_level > 0.0 {
         state.stirring = true;
-        if chemostat.shake > 0.0 { shake(); return; }
         hw.stir.level = chemostat.stir_level;
         steady_later();
         return;
@@ -146,40 +139,3 @@ fn handle_steady(info) {
     if state.stirring { emit("stirring"); }
 }
 
-// A train of pulses at 1.0 (each starts from 0, so the HAL's spin-up begins
-// at 1.0 too), then the normal level.
-fn shake() {
-    let s = min(chemostat.shake, SHAKE_MAX);
-    chemostat.shake = 0.0;
-    if state.seed == 0 { state.seed = (now() * 1000.0).to_int() % 2147483648; }
-    let hi = max(SHAKE_ON_MIN, s / 5.0);
-    let d = SHAKE_ON_MIN * (hi / SHAKE_ON_MIN) ** rnd();
-    let n = max(1, (s / (2.0 * d) + 0.5).to_int());
-    record(#{ shake_s: s, shake_on: d, shake_pulses: n });
-    state.shaking = true;
-    state.pulses = n;
-    state.on_s = d;
-    hw.stir.level = 1.0;
-    on(after(d), "handle_pulse", false);
-}
-
-fn handle_pulse(info, up) {
-    if !state.shaking { return; }
-    if up {
-        hw.stir.level = 1.0;
-        on(after(state.on_s), "handle_pulse", false);
-        return;
-    }
-    hw.stir.level = 0.0;
-    state.pulses -= 1;
-    if state.pulses > 0 { on(after(state.on_s), "handle_pulse", true); return; }
-    state.shaking = false;
-    hw.stir.level = chemostat.stir_level;
-    steady_later();
-}
-
-// A pseudo-random number in [0, 1) (an LCG).
-fn rnd() {
-    state.seed = (state.seed * 1103515245 + 12345) % 2147483648;
-    state.seed.to_float() / 2147483648.0
-}
