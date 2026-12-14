@@ -335,7 +335,7 @@ knowing without reading it:
 
 ### Non-goals that still hold
 * **No authentication.** `chibio-web` listens on `0.0.0.0:80`
-  (`deploy/chibio-web.service`) and anyone on the network can actuate the
+  (`deploy/chibiosq-web.service`) and anyone on the network can actuate the
   reactors through it; the control sockets rely on file permissions
   (everything runs as root). The device is assumed not to be reachable from
   the internet.

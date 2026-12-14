@@ -9,6 +9,9 @@
 #   RuntimeDirectoryPreserve=yes.
 # * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
 #   the I2C bus at the same time (starting one stops the other).
+# * Configuration: /etc/default/chibiosq (optional; example in
+#   deploy/chibiosq.default) overrides the defaults set with Environment=
+#   below. Both units read it.
 [Unit]
 Description=Chi.Bio control stack (supervisor, HAL, reactors)
 Conflicts=chibio-legacy.service
@@ -19,7 +22,13 @@ Type=simple
 WorkingDirectory=/root/chibio
 Environment=RUST_LOG=info
 Environment=CHIBIO_SOCKET_DIR=/run/chibio
-ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio --data-dir /root/chibio --script-dir /root/chibio/scripts
+# The data directory (state/, experiments/, and the user's script library
+# scripts/) and the system script library (the shipped scripts, std/); the
+# supervisor passes both to the reactors.
+Environment=CHIBIO_DATA_DIR=/var/lib/chibiosq
+Environment=CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
+EnvironmentFile=-/etc/default/chibiosq
+ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio
 RuntimeDirectory=chibio
 RuntimeDirectoryPreserve=yes
 KillMode=process

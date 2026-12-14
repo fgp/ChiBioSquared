@@ -84,17 +84,27 @@ fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>)
 impl Inner {
     /// `ReactorControl::library`.
     pub(crate) fn library_scripts(&self) -> ControlResult<Vec<LibraryScript>> {
-        let root = &self.cfg.script_dir;
+        // The system library first, then the user's; a user file with the
+        // path of a system file is listed with an error (it is never used:
+        // `library_file` finds the system file).
         let mut files = Vec::new();
-        walk(root, Path::new(""), 1, &mut files);
+        if let Some(sys) = &self.cfg.system_script_dir {
+            walk(sys, Path::new(""), 1, &mut files);
+        }
+        let n_system = files.len();
+        walk(&self.cfg.script_dir, Path::new(""), 1, &mut files);
+        let system_paths: Vec<PathBuf> = files[..n_system].iter().map(|(_, rel)| rel.clone()).collect();
+        let shadowed = |i: usize, rel: &Path| i >= n_system && system_paths.iter().any(|p| p == rel);
         // Every file's stem is a namespace the others may refer to.
         let stems: Vec<String> = files
             .iter()
-            .filter_map(|(_, rel)| rel.file_stem()?.to_str().map(String::from))
+            .enumerate()
+            .filter(|(i, (_, rel))| !shadowed(*i, rel))
+            .filter_map(|(_, (_, rel))| rel.file_stem()?.to_str().map(String::from))
             .filter(|s| is_identifier(s))
             .collect();
         let mut out = Vec::new();
-        for (full, rel) in files {
+        for (i, (full, rel)) in files.iter().enumerate() {
             let name = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
             let path = rel.to_string_lossy().replace('\\', "/");
             let mut entry = LibraryScript {
@@ -108,7 +118,15 @@ impl Inner {
                 exports: Vec::new(),
                 error: None,
             };
-            let loaded = std::fs::read_to_string(&full)
+            if shadowed(i, rel) {
+                entry.error = Some(format!(
+                    "{} is not used: the system script library has the same path",
+                    full.display()
+                ));
+                out.push(entry);
+                continue;
+            }
+            let loaded = std::fs::read_to_string(full)
                 .map_err(|e| format!("reading {}: {e}", full.display()))
                 .and_then(|src| {
                     let others: Vec<String> = stems.iter().filter(|s| **s != name).cloned().collect();

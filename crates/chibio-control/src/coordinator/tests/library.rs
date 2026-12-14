@@ -95,6 +95,38 @@ fn a_broken_library_file_is_listed_with_its_error() {
 }
 
 #[test]
+fn the_system_library_comes_first_and_cannot_be_shadowed() {
+    let rig = Rig::new();
+    let sys = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    std::fs::create_dir(sys.path().join("std")).unwrap();
+    std::fs::write(sys.path().join("std/a.rhai"), "own([\"stir\"]);\n").unwrap();
+    std::fs::create_dir(user.path().join("std")).unwrap();
+    std::fs::write(user.path().join("std/a.rhai"), "own([\"heater\"]);\n").unwrap();
+    std::fs::create_dir(user.path().join("mine")).unwrap();
+    std::fs::write(user.path().join("mine/b.rhai"), "own([\"heater\"]);\n").unwrap();
+    let mut conf = rig.config();
+    conf.script_dir = user.path().to_path_buf();
+    conf.system_script_dir = Some(sys.path().to_path_buf());
+    let c = Coordinator::new(conf, rig.clock.clone(), rig.hal.clone(), rig.trust.clone()).unwrap();
+    let lib = c.library().unwrap();
+    let by: Vec<(&str, &str, bool)> =
+        lib.iter().map(|s| (s.name.as_str(), s.path.as_str(), s.error.is_some())).collect();
+    assert_eq!(by, [("b", "mine/b.rhai", false), ("a", "std/a.rhai", false), ("a", "std/a.rhai", true)]);
+    assert_eq!(lib[1].owns, ["stir"]);
+    assert!(lib[2].error.as_deref().unwrap().contains("system script library"), "{:?}", lib[2]);
+    // Both roots resolve; the system file wins.
+    let config = RunConfig {
+        scripts: vec![
+            ScriptSpec { name: "a".into(), source: ScriptSource::Library { path: "std/a.rhai".into() } },
+            ScriptSpec { name: "b".into(), source: ScriptSource::Library { path: "mine/b.rhai".into() } },
+        ],
+    };
+    let r = c.validate_config(config).unwrap();
+    assert!(r.errors.is_empty() && r.warnings.is_empty(), "{r:?}");
+}
+
+#[test]
 fn validate_config_reports_errors_and_warnings() {
     let rig = Rig::new();
     let c = lib_coordinator(&rig);

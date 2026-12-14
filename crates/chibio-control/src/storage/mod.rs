@@ -39,7 +39,7 @@ pub use io::Io;
 pub use layout::Layout;
 
 /// Default data root in production.
-pub const DEFAULT_DATA_DIR: &str = "/root/chibio";
+pub const DEFAULT_DATA_DIR: &str = "/var/lib/chibiosq";
 
 /// Intervals. The defaults are the decided values (user,
 /// 2026-12-09, to cut flash writes: the controller checkpoint rides in the

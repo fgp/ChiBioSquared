@@ -10,7 +10,7 @@ use clap::Parser;
 #[command(version, about = "Chi.Bio OS web service: the web UI and /api/v2")]
 struct Args {
     /// Address to listen on.
-    #[arg(long, default_value = "0.0.0.0:5000")]
+    #[arg(long, env = "CHIBIO_LISTEN", default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
     /// Socket directory (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
@@ -23,7 +23,10 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // A log line that cannot be written is lost, not reported with `eprintln!`
+    // (which panics when stderr fails too).
     tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();

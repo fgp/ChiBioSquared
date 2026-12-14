@@ -80,7 +80,7 @@ flowchart TB
     end
     hw["I2C multiplexer and reactors, watchdog pin"]
 
-    browser -- "HTTP and SSE, port 80" --> web
+    browser -- "HTTP and SSE, port 5000 (configurable)" --> web
     web -- "control.sock" --> sup
     web -- "reactor-ID.sock" --> ra
     web -- "reactor-ID.sock" --> rb
@@ -112,10 +112,10 @@ one arrow for it.
 
 | Process | Started by | Count | Responsibility |
 |---|---|---|---|
-| `chibio-supervisor` | systemd (`chibio-control.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
+| `chibio-supervisor` | systemd (`chibiosq.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
 | `chibio-hal` | supervisor | 1 | The only process that touches I2C and GPIO. Offers coarse, atomic operations per reactor. Enforces leases, TTLs, the thermal interlock and the actuator envelope. Detects faults per reactor. Toggles the watchdog. Holds no control loops |
 | `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime, recording and checkpoints. Serves `ReactorControl` |
-| `chibio-web` | systemd (`chibio-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
+| `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of all three services; runs scripts on the built-in simulator (`script test`); offline CSV export and checkpoint dump |
 | browser | the user | any number | The web app: displays what the backend exports, sends commands |
 
@@ -1033,9 +1033,13 @@ Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
 
 ### 7.1 Storage layout on disk
 
-The data root is `/root/chibio` in production (`DEFAULT_DATA_DIR`); the
-supervisor and the reactor processes take `--data-dir`, `chibioctl` also
-reads `CHIBIO_DATA_DIR`.
+The data root is `/var/lib/chibiosq` by default (`DEFAULT_DATA_DIR`, and
+the systemd unit's default); the supervisor and the reactor processes
+take `--data-dir`, else `CHIBIO_DATA_DIR` (as does `chibioctl`), and the
+supervisor passes its data root to the reactors. The unit reads
+`CHIBIO_DATA_DIR` and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts,
+default `/usr/lib/chibiosq/scripts`) from the optional
+`/etc/default/chibiosq` (user manual, section 8.4).
 
 ```
 <root>/
@@ -1048,6 +1052,7 @@ reads `CHIBIO_DATA_DIR`.
       experiment.sqlite-wal      # SQLite write-ahead log (while in use)
       experiment.sqlite-shm      # SQLite shared memory (while in use)
       export/                    # CSV exports and notes.txt, on request
+  scripts/                       # the user's script library (docs/controlscripts.md)
 ```
 
 * **Folder name** (`experiment_folder_name`): the creation time as
@@ -1769,8 +1774,9 @@ own messages; and the web service can be restarted during an experiment.
 
 ### 9.2 `chibio-web`
 
-An [axum](https://crates.io/crates/axum) server (port 80 in the systemd
-unit; `--listen`, by default `0.0.0.0:5000`), with three parts.
+An [axum](https://crates.io/crates/axum) server (`--listen`, else
+`CHIBIO_LISTEN`, else `0.0.0.0:5000`, also the systemd unit's default;
+the device in the lab uses port 80), with three parts.
 
 **The HTTP API** (`/api/v2`, `crates/chibio-web/src/api.rs`) is a thin
 layer: each route makes one or a few RPC calls and returns the result as
@@ -2139,7 +2145,7 @@ configuration are the defaults unless noted.
 | respawn back-off | 1 s doubling to `--max-backoff` 60 s; reset after 60 s uptime | `children.rs` `Backoff` | |
 | `--rescan-interval` | 60 s | `main.rs` | periodic scan |
 | clock trust loop / commit-time scan | 2 s / 60 s | `supervisor.rs` `time_loop` | |
-| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibio-control.service` | systemd |
+| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibiosq.service` | systemd |
 | `POLL_INTERVAL` / `REFRESH` | 1 s / 10 s | `chibio-web/src/stream.rs` | poller; forced re-send |
 | `KEEPALIVE_INTERVAL` | 3 s | `chibio-web/src/manual.rs` | manual session renewal |
 | `GUARDS` / `MAX_FAN_OUT` / `URGENT_GUARDS` / `ACQUIRE_TIMEOUT` | 10 / 3 / 1 / 5 s | `chibio-web/src/backend.rs` | in-flight limit per connection |

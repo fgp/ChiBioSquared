@@ -42,7 +42,7 @@ scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
 web/                    browser app (index.html, app/, vendor/), embedded
                         into chibio-web at build time
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
-                        systemd units chibio-control.service, chibio-web.service
+                        systemd units chibiosq.service, chibiosq-web.service
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 tools/validation/       scripts for on-device measurements
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
@@ -215,8 +215,10 @@ $D/bin/chibio-supervisor --backend real --socket-dir /tmp/chibio \
     --data-dir $D/data --script-dir $D/scripts
 ```
 Options: `--backend real|sim`, `--hal-config <hal.toml>`, `--socket-dir`, `--data-dir` (env `CHIBIO_DATA_DIR`),
-`--bin-dir`, `--script-dir` (passed to the reactors; default
-`<data-dir>/scripts`), `--ntp-flag` (default
+`--bin-dir`, `--script-dir` (the user's script library, passed to the
+reactors; default `<data-dir>/scripts`), `--system-script-dir` (env
+`CHIBIO_SYSTEM_SCRIPT_DIR`; the shipped scripts, searched first, passed to
+the reactors; default none), `--ntp-flag` (default
 `/run/systemd/timesync/synchronized`), `--no-timedatectl`,
 `--no-set-system-clock` (tests without `CAP_SYS_TIME`), `--rescan-interval`
 (60 s), `--wal-checkpoint-interval` (900 s), `--ping-interval` (5 s),
@@ -262,7 +264,7 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   supervisor finds them by their sockets (`SO_PEERCRED` for the HAL, `ping`
   for reactors) and adopts them instead of spawning new ones; it watches
   adopted processes through `/proc/<pid>/stat`. The systemd unit
-  (`deploy/chibio-control.service`) therefore uses `KillMode=process` (the supervisor stops its children
+  (`deploy/chibiosq.service`) therefore uses `KillMode=process` (the supervisor stops its children
   itself on SIGTERM).
 * **SIGTERM/SIGINT:** reactors get SIGTERM (final checkpoint, runs resume
   later; 45 s, then SIGKILL), then the HAL (all-off, watchdog stop; 30 s),
@@ -329,7 +331,7 @@ The supervisor does not start it. With a stack running (see above):
 target/debug/chibio-web --socket-dir /tmp/chibio     # then open http://localhost:5000
 target/debug/chibio-web --socket-dir /tmp/chibio --web-root web   # serve web/ from disk: edit and reload
 ```
-Options: `--listen` (default `0.0.0.0:5000`; the systemd unit uses port 80),
+Options: `--listen` (else `$CHIBIO_LISTEN`, else `0.0.0.0:5000`),
 `--socket-dir` (else `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`), `--web-root`
 (serve the frontend from this directory instead of the copy embedded at
 build time); log filter in `RUST_LOG`.
@@ -382,7 +384,10 @@ while it runs.
 | `/root/chibio/dev/<branch>/…` | experiments/state of your test runs (pass explicit paths) |
 | `/tmp/chibio/` | development socket directory (`CHIBIO_SOCKET_DIR`) |
 | `/tmp/chibio-hw.lock` | the hardware lock |
-| `/root/chibio/bin/`, `/root/chibio/experiments/`, `/root/chibio/state/` | production (cutover) |
+| `/root/chibio/bin/` | the binaries of the systemd units |
+| `/root/chibio/data/` | the units' data directory (`CHIBIO_DATA_DIR`) |
+| `/root/chibio/scripts/std/` | the units' system script library (`CHIBIO_SYSTEM_SCRIPT_DIR`) |
+| `/etc/default/chibiosq` | the units' configuration on this device (user manual, section 8.4) |
 
 ## Branching
 

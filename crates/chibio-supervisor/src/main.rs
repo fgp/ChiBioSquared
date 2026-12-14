@@ -1,4 +1,4 @@
-//! `chibio-supervisor` — the main process of `chibio-control.service`
+//! `chibio-supervisor` — the main process of `chibiosq.service`
 //! (docs/design.md, "Supervisor"). It does no hardware work itself.
 //!
 //! Start-up: clock trust → current experiment (pointer repaired before any
@@ -56,10 +56,14 @@ struct Args {
     /// the directory of this executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,
-    /// Script library for the reactors (default: their default,
+    /// The user's script library for the reactors (default: their default,
     /// `<data-dir>/scripts`).
     #[arg(long)]
     script_dir: Option<PathBuf>,
+    /// The system script library (the shipped scripts) for the reactors,
+    /// searched before the user's (default: none).
+    #[arg(long, env = "CHIBIO_SYSTEM_SCRIPT_DIR")]
+    system_script_dir: Option<PathBuf>,
     /// systemd-timesyncd's flag file (tests point it elsewhere).
     #[arg(long, default_value = trust::TIMESYNC_FLAG)]
     ntp_flag: PathBuf,
@@ -117,7 +121,10 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A log line that cannot be written is lost, not reported with `eprintln!`
+    // (which panics when stderr fails too).
     tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -169,6 +176,7 @@ fn main() -> anyhow::Result<()> {
         data_dir: args.data_dir,
         bin_dir,
         script_dir: args.script_dir.map(|p| supervisor::absolute(&p)),
+        system_script_dir: args.system_script_dir.map(|p| supervisor::absolute(&p)),
         ntp_flag: args.ntp_flag,
         timedatectl: !args.no_timedatectl,
         set_system_clock: !args.no_set_system_clock,
@@ -189,6 +197,7 @@ fn main() -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         backend = %cfg.backend,
         data_dir = %cfg.data_dir.display(),
+        system_script_dir = ?cfg.system_script_dir,
         socket_dir = %cfg.socket_dir.display(),
         bin_dir = %cfg.bin_dir.display(),
         "chibio-supervisor starting"
