@@ -408,7 +408,7 @@ at 01:07 on all four reactors (`armed` 0.9998, no errors). First 1.5 h
 The fourth episode is a hard one. M4's readings at 0.9: turning, OD
 800–7600 and LED saturated at 65535; stuck, OD about 23 000 and LED about
 4000, the same as with the stirrer off. Stuck mode's random 3 s trains
-(on-times 0.05–0.6 s) did nothing for 80 min, and neither did, by hand
+(one pulse time per 3 s round, log-uniform 0.05–2 s; about 3 s of pulses in each 11–12 s round, the rest steady 0.9 and readings) did nothing for 80 min, and neither did, by hand
 with the chemostat paused (one manual session, each followed by 5 s at 0.9
 and 4 OD readings, all about 23 000):
 - A: 2 s on, 2 s off, 8 times, at 1.0;
@@ -443,3 +443,29 @@ earlier episodes, where 0.05 s pulses freed M4 most often. One success only:
 it may also have been the cumulative shaking. M4 rejoined the long run at
 05:40 (chemostat, `od`, monitor). The PWM-frequency sweep
 (`chibio-hal-diag pwm-sweep`) waits for the next hard-stuck bar.
+
+## Fan and driver (research, 2026-12-15)
+
+From the Chi.Bio manufacturing files (BOM13.zip at chi.bio: side-board BOM,
+Altium print `Job1.PDF`; "Additional Materials.xlsx") and the fan's datasheet:
+- **The stirrer is a 2-wire 5 V fan with its own commutation IC:** NMB
+  1604KL-01W-B30-B00 (Digi-Key P15605-ND, now 04010KA-05L-AA-00), 40 × 10 mm,
+  75 mA, 4500 rpm, "auto restart". No PWM input, no tach line.
+- **Supply about 6.0 V** (TPS54427 buck, feedback 152k/22.1k), slightly above
+  the fan's 4.5–5.5 V.
+- **One low-side MOSFET** (AO3420, 4.99 Ω gate resistor, 10 kΩ pull-down),
+  a DSS15U Schottky and 0.1 µF across the fan. The PWM (1526 Hz) is not
+  smoothed (≈ 7 µs against the fan's ≈ 70 Ω): below duty 1 the fan's own IC is
+  switched on and off at 1.5 kHz.
+- **Lock protection:** this fan's timings are unpublished; typical fan ICs
+  detect a locked rotor after ≈ 0.3–0.7 s and then switch off for ≈ 3–7 s.
+
+What follows (not verified): a long drive at 1.0 against a held rotor may be
+mostly "off"; full-power bursts may turn the field too fast for a decoupled
+bar to catch; short pulses turn the rotor only a little (the 0.05 s pulses
+that worked). The legacy spin-up (1.5 s at 1.0) may itself decouple a bar: a
+question for later. Protocols tried next (`monitor/protocols.rhai`, joined
+from run 18 on): "inching" (1.0 for 0.05 / 0.03 / 0.08 s, then 0.7 s off, for
+30 s each) and "lock" (off 15 s, then 10 × 1.0 for 0.4 s and 5 s off). A
+slow restart (a short kick, then a low level) cannot be done through the
+HAL, whose spin-up runs 1.5 s at 1.0 on any start from standstill.
