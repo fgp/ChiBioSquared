@@ -330,3 +330,14 @@ wiggles of 1, 5 and 9 s (1–3 trains) in its warm-up and one of 1 s after it,
 M7 one of 1 s. Run 12 (00:08 JST): the readings of a phase scored together
 (model.md §4), `od` deliberately uncalibrated: warm-up passed on all four,
 `detectable` 24 (M0), 49 (M3), ≥ 99 (M4, M7) nats per stuck phase, no errors.
+
+**Pulse timing through `stir_override` (run 11).** Each pulse goes monitor →
+`chemostat.stir_override` → the chemostat's handler → `hw.stir.level`, so
+through two script threads. Measured at the chemostat's `hw.stir.level`
+writes against the on-times the monitor planned (`pulses_on`), 102 on/off
+segments of 7 wiggles on M4 and M7 (`monitor/pulsetiming.py` on the
+experiment's database): median error +0.4 ms, 90 % within ±12 ms; 0.05 s
+pulses come out at 48–56 ms; the first segment of a wiggle is 20–25 ms
+short; outliers +78 ms and +155 ms (one each). Not included: the HAL's own
+latency to the I2C write. The extra thread costs nothing that matters for
+pulses of 50 ms or more.
