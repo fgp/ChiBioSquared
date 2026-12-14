@@ -1748,7 +1748,7 @@ It learns what stirred readings look like, because that depends on the
 medium, the volume and the stirring level: at many levels the vortex does not
 reach the optics, and a stuck bar cannot be told apart
 ([measurements/stuck-stirrer/](measurements/stuck-stirrer/README.md); the
-model in [model.md](measurements/stuck-stirrer/model.md)). Per kind of
+design and the model in [stirring_monitor.md](stirring_monitor.md)). Per kind of
 reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 
 * the readings of one phase share an error c of the phase and each has its

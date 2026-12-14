@@ -20,7 +20,7 @@
 // The model of the stirred readings is learned per reactor and stirring level;
 // in the first WARM cycles after an activation without a model, a change of the
 // stirring level, or a press of Relearn, the bar is assumed to turn. The model
-// is in docs/measurements/stuck-stirrer/model.md.
+// and its design are in docs/stirring_monitor.md.
 
 describe(#{ title: "Stirring monitor",
             description: "Learns how the stirred culture differs from the settled one, and from that whether the stir bar is stuck." });

@@ -333,7 +333,7 @@ readings, so the monitor had no reference (since run 12 `od` publishes
 orthogonal modules). After calibrating: all four watching, `armed` 1; M4 got
 wiggles of 1, 5 and 9 s (1–3 trains) in its warm-up and one of 1 s after it,
 M7 one of 1 s. Run 12 (00:08 JST): the readings of a phase scored together
-(model.md §4), `od` deliberately uncalibrated: warm-up passed on all four,
+([stirring_monitor.md](../../stirring_monitor.md) 4.2–4.3), `od` deliberately uncalibrated: warm-up passed on all four,
 `detectable` 24 (M0), 49 (M3), ≥ 99 (M4, M7) nats per stuck phase, no errors.
 
 **Pulse timing through `stir_override` (run 11).** Each pulse goes monitor →
