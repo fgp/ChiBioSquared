@@ -1,5 +1,6 @@
-// Tries to free a stuck stir bar (docs/measurements/stuck-stirrer/), gentle
-// attempts first, all at the normal PWM frequency, levels in [0, 1]:
+// Tries to free a stuck stir bar (docs/measurements/stuck-stirrer/), in a
+// random order (to compare the attempts: which one frees the bar when it is
+// tried first), all at the normal PWM frequency, levels in [0, 1]:
 //   1. legacy spin-up from standstill (the HAL's: 1.0 for 1.5 s, ...), repeated;
 //   2. trains of pulses at 1.0, from slow (2 s on, 2 s off) to fast (0.05 s);
 //   3. irregular pulses at 1.0 (on and off 0.05 to 1 s, pseudo-random).
@@ -32,7 +33,11 @@ on(after(0.0), "handle_start");
 fn handle_start(info) {
     hw.stir.level = 0.0;
     unstick.freed = false;
-    state.attempts = plan();
+    state.seed = (now() * 1000.0).to_int() % 2147483648;
+    state.attempts = shuffle(plan());
+    let order = [];
+    for a in state.attempts { order.push(a.name); }
+    record(#{ step: "order", after: order.reduce(|acc, n| if acc == "" { n } else { acc + ", " + n }, "") });
     unstick.attempt = "baseline";
     on(after(SETTLE_S), "handle_baseline_measure");
 }
@@ -107,6 +112,19 @@ fn plan() {
     for t in [2.0, 1.0, 0.5, 0.25, 0.1, 0.05] { p.push(#{ name: `pulses ${t} s`, kind: "train", t: t }); }
     for k in 1..=3 { p.push(#{ name: `irregular ${k}`, kind: "random" }); }
     p
+}
+
+// `xs` in a random order (Fisher-Yates).
+fn shuffle(xs) {
+    let a = xs;
+    let i = a.len() - 1;
+    while i > 0 {
+        let j = (rnd() * (i + 1)).to_int();
+        if j > i { j = i; }
+        let t = a[i]; a[i] = a[j]; a[j] = t;
+        i -= 1;
+    }
+    a
 }
 
 // The segments [level, seconds] of attempt `a`.
