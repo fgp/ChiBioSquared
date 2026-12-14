@@ -16,6 +16,12 @@
 // `level`: the levels are interleaved, so a slow drift hits them all alike.
 // All within legacy's range (0 to 1.0, after its spin-up). After `cycles`
 // cycles the stirrer stays off and the script switches itself off.
+//
+// With `spectra` on, each measurement also reads all 11 spectrometer bands
+// (2 shots of 255 steps, ~1.9 s) in the dark, under each LED of board v1
+// (A–G, at 0.1) and under the laser (at 0.5), one after the other as legacy's
+// biofilm and CharacteriseDevice2 code does (app.py; LED gain index 10, i.e.
+// legacy "x10", laser gain 1). That adds about 17 s to each measurement.
 
 describe(#{ title: "Stir toggle (experiment)",
             description: "Stirrer on and off in turn; the OD while stirring and once settled." });
@@ -23,6 +29,8 @@ own(["stir"]);
 export("level",    #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, label: "Stirring level" });
 export("sweep",    #{ direction: "input", default: false, label: "Sweep the levels" });
 export("readings", #{ direction: "input", default: 4, min: 1, max: 16, label: "OD readings per measurement" });
+export("spectra",  #{ direction: "input", default: false, label: "Full spectra under each light" });
+export("led_gain", #{ direction: "input", default: 10, min: 0, max: 10, label: "Spectrometer gain index under the LEDs and dark" });
 export("cycles",   #{ direction: "input", default: 15, min: 1, max: 1000, label: "Cycles, then stop" });
 export("cycle",    #{ default: 0, persist: false, label: "Cycle" });
 export("phase",    #{ default: "", persist: false, label: "Phase" });
@@ -32,6 +40,8 @@ export("raw_off",  #{ default: 0.0, persist: false, label: "Raw OD, settled", pl
 const STIR_S = 10.0;
 const SETTLE_S = 5.0;                    // as in legacy
 const STALL_S = 60.0;                    // a cycle without progress for this long starts afresh
+const LIGHTS = ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG"];
+const BANDS = ["nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "CLEAR", "NIR", "DARK"];
 const LEVELS = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 state.cycle = 0;
@@ -72,7 +82,7 @@ fn handle_stirred(info, cycle) {
     state.phase = "on";
     state.started = now();
     stir_toggle.phase = "measuring, stirring";
-    measure(#{ od: stir_toggle.readings }, "handle_od");
+    measure(request(), "handle_od");
 }
 
 fn handle_settled(info, cycle) {
@@ -81,16 +91,30 @@ fn handle_settled(info, cycle) {
     state.phase = "off";
     state.started = now();
     stir_toggle.phase = "measuring, settled";
-    measure(#{ od: stir_toggle.readings }, "handle_od");
+    measure(request(), "handle_od");
+}
+
+fn request() {
+    let req = #{ od: stir_toggle.readings };
+    if stir_toggle.spectra {
+        let sp = #{ dark: #{ bands: BANDS, gain: stir_toggle.led_gain, steps: 255 } };
+        for led in LIGHTS {
+            let light = #{};
+            light[led] = 0.1;                   // legacy default level of the LEDs
+            sp[led.to_lower()] = #{ bands: BANDS, gain: stir_toggle.led_gain, steps: 255, light: light };
+        }
+        sp.laser = #{ bands: BANDS, gain: 1, steps: 255, light: #{ LASER650: 0.5 } };
+        req.spectra = sp;
+    }
+    req
 }
 
 fn handle_od(info, result) {
     let phase = state.phase;
     if phase != "on" && phase != "off" { return; }
     state.progress = now();
-    if result.od == () {
-        log_error(`OD failed: ${info.error}`);
-    } else {
+    if info.error != () { log_error(`measurement: ${info.error}`); }
+    if result.od != () {
         let xs = result.od;
         let n = xs.len();
         let sum = 0.0;
@@ -103,6 +127,15 @@ fn handle_od(info, result) {
                      started: state.started, took: now() - state.started, stir: hw.stir.level };
         for k in 0..n { row[`r${k}`] = xs[k]; }
         record(row);
+        if stir_toggle.spectra && result.spectra != () {
+            let sp = #{ cycle: state.cycle, on: phase == "on", level: state.level };
+            for name in result.spectra.keys() {
+                let counts = result.spectra[name];
+                if counts == () { continue; }
+                for b in BANDS { sp[`${name}_${b.to_lower()}`] = counts[b]; }
+            }
+            record(sp);
+        }
         if phase == "on" { stir_toggle.raw_on = m; } else { stir_toggle.raw_off = m; }
     }
     if phase == "on" {

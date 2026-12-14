@@ -148,3 +148,41 @@ Findings:
    the turning reactors, and its hit rate varies between rounds. The SD
    threshold is in raw counts and depends on the light level (M0, M4 read
    ~22 000, M3 ~15 000); a relative threshold (SD / mean) is probably better.
+
+## Run 4: level sweep with full spectra, 2026-12-14
+
+**Optical layout.** The Chi.Bio paper (Steel et al., PLoS Biol 2020,
+doi:10.1371/journal.pbio.3000794, Fig 2c) states that the LEDs are focused and
+perpendicular to the spectrometer, for fluorescence; the 650 nm laser is the
+OD source. So the spectrometer sees the laser in transmission and the LEDs
+only by scatter (or fluorescence).
+
+**Setup.** M0, M3, M4, M7, all with water at about 20 ml (the volume of a
+culture) and the same kind of stir bar (set up by the user after run 3). M7
+has its side plates moved aside (ambient light). LED board v1 on all four
+(LEDs A–G).
+
+**Script.** [`stir_toggle.rhai`](stir_toggle.rhai) with `spectra` on: each
+measurement takes the 4 OD readings and then 11 bands under each of: nothing
+(`dark`), LEDs A–G at 0.1 (gain index 10, legacy "x10"), laser at 0.5 (gain
+1); 255 steps, as in legacy's `CharacteriseDevice2` and biofilm code. One
+measurement takes ~22 s, a cycle ~56 s.
+
+**Check (2 cycles at 0.6, 16:08–16:11 JST,
+`2026-12-14T07-08-44_spectra-check-20ml-same-bars-2026-12-14`).**
+* No band saturated (maximum 39 067, laser at nm620).
+* The LED light reaching the sensor is ~1000× weaker than the laser's: up to
+  ~27 000 counts at gain ×512, against 25 000–39 000 for the laser at ×1.
+  Consistent with scatter, not transmission.
+* LED spectra stirred and settled are equal within ~1 % on all four.
+* Laser: only M0 showed the stirring (cycle 1 stirred OD readings 11 600 to
+  23 500); M3, M4, M7 stirred ≈ settled at 0.6 with 20 ml.
+* M7's dark reading (ambient light): ~1900 counts in CLEAR at ×512.
+
+**Sweep:** `2026-12-14T07-14-16_spectra-sweep-20ml-same-bars-2026-12-14`,
+from 16:14:17 JST, 165 cycles (levels 0.05–1.0 interleaved, 15 each).
+
+**Earlier runs:** M7 in run 3 was stopped by the user's decision after
+cycle 106 (16:03:49 JST). A first spectra check started at 16:03:58 JST was
+stopped by the user after ~45 s (the user had asked to wait for their go);
+not used.
