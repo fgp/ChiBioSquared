@@ -253,6 +253,12 @@ $$
   then $p := 5\cdot10^{-4}$. Nothing is learned from the stuck rounds. The
   monitor drives the pulses itself through `chemostat.stir_override`, while it
   holds `stirring`; the chemostat only applies the override. The cycle's stop, settled measurement and pumping go on as usual.
+* **Stuck mode sweeps** (user, 2026-12-15). Random 3 s trains did not free a
+  hard-stuck M4 in 2 h; a sweep of pulse trains did (README, run 17). Stuck
+  mode's rounds are now 10 trains of 2 s each, on = off, the half-period
+  rising by 2 % per train from 0.02 to 0.3 s (no release ever followed a
+  longer pulse but one, at 0.43 s), going on across rounds and phases, then a
+  check that stops as soon as $|\Lambda| \ge 4$.
 
 ## 4. Implemented (2026-12-15): the readings of a phase scored together
 

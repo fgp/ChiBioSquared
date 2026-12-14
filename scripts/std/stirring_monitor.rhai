@@ -75,16 +75,25 @@ const SHAKE_MIN = 1.0;                   // s: the first attempt
 const SHAKE_STEP = 4.0;                  // s more per 3 nats (about one stuck cycle)
 const SHAKE_MAX = 9.0;                   // s (at most 3 trains of 3 s)
 // Stuck mode: above P_STUCK each stirring phase is spent freeing the bar, for up
-// to FREE_S: rounds of a random pulse train and FREE_READS readings, until a round
-// shows the vortex.
+// to FREE_S: rounds of a sweep and FREE_READS readings, until a round shows the
+// vortex. The sweep: pulse trains at 1.0, on = off, each SWEEP_EACH_S long, with
+// the half-period stepping by SWEEP_FACTOR from SWEEP_FROM to SWEEP_TO and over
+// again; SWEEP_STEPS of them per round, then the check (back to the stirring
+// level for VORTEX_S, readings until the evidence is clear either way). The
+// sweep goes on across rounds and stirring phases where it stopped. (A sweep
+// freed a bar that random trains had not in 2 h: README, run 17.)
 const P_STUCK = 0.9;
 const FREE_READS = 4;
 const FREE_S = 40.0;                     // s of a stirring phase spent freeing
 // Pulse trains: at most TRAIN s each, pulse time (on, then off) log-uniform
-// between ON_MIN and the effort / 5 (wiggle) or FREE_ON_MAX (stuck mode).
+// between ON_MIN and the effort / 5 (wiggles; stuck mode sweeps instead, above).
 const TRAIN = 3.0;
 const ON_MIN = 0.05;
-const FREE_ON_MAX = 2.0;
+const SWEEP_FROM = 0.02;                 // s: shortest half-period
+const SWEEP_TO = 0.3;                    // s: longest (no release ever followed a longer pulse but one)
+const SWEEP_FACTOR = 1.02;               // per step: one pass about 137 steps, 4.6 min of pulses
+const SWEEP_EACH_S = 2.0;                // s per half-period
+const SWEEP_STEPS = 10;                  // per round: 20 s of pulses between checks
 const VISIBLE = 5.0;                     // warm-up: a cycle counts only if a reading is this many
                                          //   still SDs from the settled one (the bar may be stuck)
 
@@ -108,6 +117,7 @@ state.settled = #{};                     // this cycle's settled readings
 state.wiggle = 0.0;                      // s of pulse trains at the next stirring phase
 state.trains = [];                       // pulse trains still to come: [on_s, pulses]
 state.on_s = 0.0;
+state.sweep_h = SWEEP_FROM;              // the next half-period of the stuck-mode sweep
 state.pulses = 0;
 state.seed = 0;
 
@@ -158,7 +168,13 @@ fn free_round() {
     reset_reads();
     state.next = if rnd() < 0.5 { "o" } else { "c" };
     state.done = false;
-    pulse_trains("free", TRAIN, [train(FREE_ON_MAX, TRAIN)]);
+    let trains = [];
+    for i in 0..SWEEP_STEPS {
+        let h = state.sweep_h;
+        trains.push([h, max(1, (SWEEP_EACH_S / (2.0 * h) + 0.5).to_int())]);
+        state.sweep_h = if h * SWEEP_FACTOR > SWEEP_TO * 1.0001 { SWEEP_FROM } else { h * SWEEP_FACTOR };
+    }
+    pulse_trains("free", SWEEP_EACH_S * SWEEP_STEPS.to_float(), trains);
 }
 
 // A train of about `len` s, pulse time log-uniform in [ON_MIN, hi]: [on_s, pulses].
@@ -245,6 +261,8 @@ fn handle_reading(info, result) {
             // Clearly stirred: in stuck mode at once (the vortex is back), else once
             // the readings the model learns from are taken.
             if state.sum <= -STOP && (m.stuck || state.reads.len() >= MIN_READS) { state.done = true; }
+            // In stuck mode also once clearly still: back to the sweep.
+            if m.stuck && state.sum >= STOP { state.done = true; }
         } else if state.reads.len() >= MIN_READS {
             state.done = true;
         }
@@ -555,6 +573,7 @@ fn judge() {
     if m.p > P_STUCK {
         m.stuck = true;
         persist.model = m;
+        state.sweep_h = SWEEP_FROM;
         log_warn("the stir bar is stuck: freeing it");
     } else if m.p >= P_SHAKE && L > 0.0 {
         // Only after a cycle that looked still: without evidence the filter

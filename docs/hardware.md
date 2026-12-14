@@ -12,10 +12,12 @@ them.
 
 ## Sources and confidence
 
-No schematic is public. Everything here comes from the published
-manufacturing files, **BOM13.zip**
+No schematic is public. The main source is the published manufacturing
+files, **BOM13.zip**
 (<https://chi.bio/wp-content/uploads/2021/05/BOM13.zip>; reactor "Side"
-board V1.3, control board V1.2). These are the files used:
+board V1.3, control board V1.2). The older **BOM9.zip**
+(<https://chi.bio/wp-content/uploads/2019/09/BOM9.zip>, "V1.0") was
+compared with it (section 6). These are the files used:
 
 | File in BOM13.zip | Contents |
 |---|---|
@@ -23,6 +25,17 @@ board V1.3, control board V1.2). These are the files used:
 | `PCB Files/Assembly PCBs/<board>/Pick Place/*.csv` | part positions (used to see which parts sit together) |
 | `PCB Files/Assembly PCBs/Side/Job1.PDF` | Altium layer print of the Side board (silkscreen, copper); used to trace the stirrer stage |
 | `PCB List.xlsx`, `Additional Materials.xlsx`, `Additional Notes.txt` | list of boards; off-board parts (fan, magnets, pumps, power supply) |
+| `PCB Files/Assembly PCBs/Side/SideTop.jpg` | photo of an assembled Side board (the same photo in BOM9 and BOM13) |
+
+The other sources:
+
+* **The paper:** Steel et al. 2020, PLoS Biol 18(7): e3000794,
+  doi:10.1371/journal.pbio.3000794 (PMC7419009). Its hardware description
+  is in the supplement S1 Data (sections S1A–S1S). The paper gives no part
+  numbers for the fan, the UV LED or the chips.
+* **The legacy `app.py`:** <https://github.com/HarrisonSteel/ChiBio>. Its
+  register map comments say which LED exists on which LED version. The
+  HarrisonSteel GitHub account has no hardware repository.
 
 Digi-Key numbers were resolved to manufacturer parts on digikey.com
 (December 2026). Each fact carries a mark, as in hal.md:
@@ -30,6 +43,7 @@ Digi-Key numbers were resolved to manufacturer parts on digikey.com
 | Mark | Meaning |
 |---|---|
 | **[files]** | read from the manufacturing files or a datasheet; not measured on our device |
+| **[paper]** | stated in the paper or its supplement S1 Data |
 | **[traced]** | followed on the copper of `Side/Job1.PDF` by eye |
 | **[device]** | observed on our device |
 | **[inferred]** | concluded from the above, not confirmed |
@@ -40,7 +54,7 @@ Digi-Key numbers were resolved to manufacturer parts on digikey.com
 | Board (BOM13 name) | Role | Main parts **[files]** |
 |---|---|---|
 | `BBB` ("BeagleBoneBoard", control board V1.2) | cape on the BeagleBone Black; one micro-USB socket per reactor (`T0`–`T7`) | TCA9548APWR multiplexer `Mult1`, STWD100 watchdog `WD1`, NC7SZ175 D flip-flop `DL1`, TPS27081A load switch `Sw1`, MCP9808 `Thermometer` (the "external" `0x1b`), pull-ups 2.2 kΩ (`R2-x`) and 16 × 1.5 kΩ (`R3-x`) |
-| `Side` (reactor main board V1.3) | power, PWM, LED, heater and stirrer drivers | 12 V jack `H1`, control micro-USB `H2`, pump micro-USB `H5`, PCA9685PW `PWM1`, TCA9803 buffer `B1`, LP2985-33 3.3 V regulator `Reg1`, TPS54427 buck `Reg2` (6 V), LuxiGen LZ7-04M100 multi-colour LED `LED1`, UV LED `LED2`, 2 × AD8534 quad op-amp `OA1-x`, 8 × ZXTN25100DG NPN `TR2-x`, 2 × AO3420 MOSFET `TR1-x` (heater, stirrer), heater socket `H3`, stirrer socket `H4`, sensor cable `H6` |
+| `Side` (reactor main board V1.3) | power, PWM, LED, heater and stirrer drivers | 12 V jack `H1`, control micro-USB `H2`, pump micro-USB `H5`, PCA9685PW `PWM1`, TCA9803 buffer `B1`, LP2985-33 3.3 V regulator `Reg1`, TPS54427 buck `Reg2` (6 V), LuxiGen LZ7-04M100 multi-colour LED `LED1`, RayVio XR-series 280 nm UV LED `LED2`, 2 × AD8534 quad op-amp `OA1-x`, 8 × ZXTN25100DG NPN `TR2-x`, 2 × AO3420 MOSFET `TR1-x` (heater, stirrer), heater socket `H3`, stirrer socket `H4`, sensor cable `H6` |
 | `LaserMeasure` | sensor ring around the vial | DAC6571 DAC `DAC1`, MCP9808 `T1` (the "internal" `0x18`), LP2985-5.0 5 V regulator, sockets for the three breakouts |
 | `LaserBreakout` | 650 nm laser | ADL-65052TL laser diode `L1`, OPA316 op-amp, MMBT4401 transistor; README: "laser diode with optical power regulation driving circuitry" |
 | `SensorBreakoutAS7341` | spectrometer | AS7341, LP2985-1.8 1.8 V regulator |
@@ -54,8 +68,13 @@ TPS27081ADDCR (296-34970-1-ND), STWD100NYWY3F (497-10058-ND),
 AO3420 (785-1014-1-ND), DSS15U (1655-1928-1-ND), TPS54427DDAR
 (296-30033-1-ND), LP2985-33DBVR (296-18476-1-ND), LZ7-04M100
 (1537-1183-1-ND), DAC6571IDBVR (296-48525-1-ND), OPA316 (296-45326-1-ND),
-DRV8848PWP (296-38514-5-ND). The UV LED (1807-1023-2-ND, "XR SMD") could
-not be resolved.
+DRV8848PWP (296-38514-5-ND).
+
+The UV LED (1807-1023-2-ND, footprint "XR SMD") is no longer listed at
+Digi-Key. The paper names a 280 nm UV LED "developed by RayVio" (FWHM
+12 nm, about 120°, forward voltage about 7 V) **[paper]**. RayVio's
+package family is called XR, which matches the footprint **[inferred]**.
+The exact part number is not known.
 
 ## 2. Power
 
@@ -73,8 +92,20 @@ use in [hal.md 8](hal.md#8-watchdog). Additions:
 * The **pump board** gets its supply through the pump micro-USB cable
   (`Side/H5`) and makes its own 3.3 V for its PCA9685 **[files]**. Per
   hal.md, its supply is cut with the reactor's 6 V **[inferred]**.
-* The **sensor breakouts** each have their own LDO: 5 V on LaserMeasure,
-  1.8 V for the AS7341 and 3.0 V for the MLX90614 **[files]**.
+* The **sensor breakouts** each have their own LDO: 5 V on LaserMeasure
+  (for the laser), 1.8 V for the AS7341 and 3.0 V for the MLX90614
+  **[files]**, **[paper]**.
+* **Which rail feeds what [paper]:**
+  * 6 V ("max output 2A"): the visible LEDs, the fan and the pumps.
+  * 12 V directly: the heater and the UV LED.
+  * 3.3 V: the PCA9685 and the enable signals.
+* **Sensor cable `H6`** (six wires) is labelled SCL, SDA, GND, 3.3 V(?)
+  and 12 V on the silkscreen in `SideTop.jpg` (partly hidden by the wires).
+  So the sensor ring gets 12 V, from which its 5 V LDO feeds the laser
+  **[files]** (photo), **[inferred]**.
+* The paper also mentions **moisture rings** that disable the 3.3 V rail
+  **[paper]** (LaserMeasure has an "Overflow" connector `H5`). How they are
+  wired was not traced.
 
 ## 3. The I2C bus
 
@@ -84,7 +115,7 @@ BeagleBone I2C2 (P9_19 SCL, P9_20 SDA, /dev/i2c-2), 2.2 kΩ pull-ups
   └─ TCA9548A @0x74 (control board, Mult1), RESET = P8_15 through 10 kΩ
        ├─ channel i (mask 1<<i) = slot Mi, 1.5 kΩ pull-ups per channel
        │    └─ micro-USB cable T<i> → reactor Side/H2
-       │         └─ TCA9803 buffer (Side/B1)   [inferred: in the I2C path]
+       │         └─ TCA9803 buffer (Side/B1, V1.3 only)   [inferred: in the path]
        │              ├─ 0x60 PCA9685 (Side)     LEDs, UV, heater, stirrer
        │              ├─ cable H5 → pump board:  0x61 PCA9685 (pumps)
        │              └─ cable H6 → LaserMeasure: 0x48 DAC6571 (broadcast),
@@ -108,13 +139,22 @@ BeagleBone I2C2 (P9_19 SCL, P9_20 SDA, /dev/i2c-2), 2.2 kΩ pull-ups
   `0x04 = 0xE6` (`0x73`) and turns all-call (`0x70`) off in MODE1
   ([hal.md 4.2](hal.md#42-actuator-envelope)). `0x70`–`0x77` is the
   TCA9548A's address range **[files]**.
-* **The reactor-side buffer.** Each Side board has a TCA9803, a 2-channel
-  I2C buffer with level translation and an enable input. It sits next to
-  the control and pump sockets (`H2`, `H5`), and its pins go to vias toward
-  them. That it buffers the cable's I2C onto the reactor's bus is
-  **[inferred]**; the copper was not traced through. hal.md's "no buffer or
-  level shifter in between" is about the control board, and on the control
-  board it holds; on the reactor side there is one.
+* **The reactor-side buffer.** Each Side board V1.3 has `B1`, a TCA9803:
+  a 2-channel I2C buffer with level translation and an enable input
+  (pins: VCCA, SCLA, SDAA, GND, EN, SDAB, SCLB, VCCB) **[files]**. It is
+  **very probably in the I2C path** between the control cable and the
+  reactor's chips. The evidence:
+  * It is an I2C buffer, and the Side board has no other I2C circuit.
+  * It sits between the control socket `H2` and the pump socket `H5`, and
+    its signal pins go to vias toward them **[traced]**, partly.
+  * BOM9 (Side V1.0) lacks it. V1.3 adds exactly `B1`, its 0.1 µF
+    decoupling capacitor `C4-4` and a 10 kΩ resistor `R1-23` (probably its
+    EN pull-up), all next to each other **[files]**.
+
+  The copper through the vias was not followed to the connector pins, so
+  which side faces the cable is not confirmed. hal.md's "no buffer or level
+  shifter in between" holds for the control board; on a V1.3 reactor there
+  is one.
 * **GPIOs:** P8_11 / `gpio45` toggles the watchdog (reactor power), P8_15 /
   `gpio47` is the multiplexer RESET, P8_17 / `gpio27` is the latch's data
   input (control board V1.2). See
@@ -157,37 +197,61 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
 | Ch | Reg | Output | Load | Driver stage | Supply |
 |---|---|---|---|---|---|
 | 0 | `0x06` | `STIR` | fan (section 4.4) | AO3420 low-side `TR1-2` | 6 V |
-| 1 | `0x0A` | `LEDC` 500 nm | LZ7 cyan die | op-amp and NPN current sink | 6 V (hal.md) |
-| 2 | `0x0E` | `LEDA` 395 nm | LZ7 violet die | " | " |
-| 3 | `0x12` | `LEDG` white | LZ7 cool-white die | " | " |
-| 4 | `0x16` | `LEDB` 457 nm | LZ7 blue die | " | " |
-| 5 | `0x1A` | `LEDD` 523 nm | LZ7 green die | " | " |
-| 6 | `0x1E` | `LEDF` 623 nm | LZ7 red die | " | " |
-| 7 | `0x22` | `LEDE` 595 nm | LZ7 amber die | " | " |
-| 8 | `0x26` | `LEDH` 600 nm | not on BOM13 (LED board V2) | | |
-| 10 | `0x2E` | `LEDI` 550 nm | not on BOM13 (LED board V2) | | |
-| 14 | `0x3E` | `HEAT` | Heater3 plate | AO3420 low-side `TR1-1`, 4.99 Ω gate resistor `R5-1`, 10 kΩ pull-down | 12 V (hal.md) |
-| 15 | `0x42` | `UV` | `LED2` | probably one of the NPN sinks | 12 V (hal.md) |
+| 1 | `0x0A` | `LEDC` 500 nm | LZ7 cyan die (V1 and V2) | op-amp and NPN current sink, 1 Ω, about 0.68 A peak | 6 V **[paper]** |
+| 2 | `0x0E` | `LEDA` 395 nm | LZ7 violet die (V1 only) | " | " |
+| 3 | `0x12` | `LEDG` white | LZ7 cool-white die (V1 only) | " | " |
+| 4 | `0x16` | `LEDB` 457 nm | LZ7 blue die (V1 and V2) | " | " |
+| 5 | `0x1A` | `LEDD` 523 nm | LZ7 green die (V1 and V2) | " | " |
+| 6 | `0x1E` | `LEDF` 623 nm | LZ7 red die (V1 and V2) | " | " |
+| 7 | `0x22` | `LEDE` 595 nm | LZ7 amber die (V1 only) | " | " |
+| 8 | `0x26` | `LEDH` 600 nm | V2 only | (V2 not published) | |
+| 10 | `0x2E` | `LEDI` 550 nm | V2 only | | |
+| 12 | `0x36` | (`LEDJ`) | V2 only, "same colour as LEDI", never driven by legacy or the HAL | | |
+| 14 | `0x3E` | `HEAT` | Heater3 plate, 25 Ω | AO3420 low-side `TR1-1`, 4.99 Ω gate resistor `R5-1`, 10 kΩ pull-down | 12 V **[paper]** |
+| 15 | `0x42` | `UV` | `LED2`, 280 nm | NPN sink `TR2-8` with 40.2 Ω `R9-1` **[inferred]**, about 17 mA peak | 12 V **[paper]** |
 
-Channels 9, 11, 12 and 13 are unused.
+* Channels 9, 11 and 13 are unused. Channel 12 is unused on V1.
+* The V1/V2 column comes from legacy `app.py`'s register-map comments
+  ("Only Led1", "Only Led2", "Both LEDs common") **[files]**.
+* Which `TR2-x` serves which die was not traced; the software does not
+  need it.
 
 ### 4.3 LEDs and UV
 
 * `LED1` is an LZ7-04M100 with seven dies **[files]**: violet 395, blue
   457, cyan 497, green 525, amber 595, red 624 nm and white 6500 K. These
   are exactly legacy's LEDs A–G (A 395, B 457, C 500, D 523, E 595, F 623,
-  G white). So BOM13 is the **V1 LED board**. Legacy's V2 LEDs H (600 nm)
-  and I (550 nm) are not in these files.
-* There are eight NPN sinks (`TR2-1`…`TR2-8`), each driven by one op-amp
-  channel (two AD8534 quads); seven of them have a 1 Ω emitter resistor
-  (`R3-x`) **[files]**. This points to seven op-amp-controlled
-  constant-current sinks for the LZ7 dies plus one for the UV LED
-  **[inferred]**.
-* The resistors 38.3 kΩ (`R2-x`), 10 kΩ and 1 MΩ (`R4-x`) suggest the PWM
-  is divided down as the current setpoint. There are no per-channel filter
-  capacitors in the BOM, so the LED current is probably chopped at 1526 Hz
-  **[inferred]**. Which transistor serves which die, and the peak currents,
-  were not traced.
+  G white). So BOM13 is LED version 1 (**V1**). Legacy's V2 LED (H
+  600 nm with 80 nm FWHM, I 550 nm with 105 nm FWHM, and J, "same colour
+  as LEDI") is not in any published file (section 6).
+* **Current sinks [files], [paper].**
+  * There are eight NPN transistors (`TR2-1`…`TR2-8`, ZXTN25100DG,
+    100 V, 3 A), each driven by one op-amp channel (two AD8534 quads).
+  * The PCA9685 output (3.3 V PWM) is divided by 38.3 kΩ (`R2-x`) and
+    10 kΩ to 3.3 × 10/48.3 = 0.68 V at duty 1. The paper: the PWM input is
+    "scaled to [0, 0.7] V".
+  * The op-amp makes the emitter voltage follow this setpoint. The visible
+    dies have 1 Ω emitter resistors (`R3-1`…`R3-7`), so they get **about
+    0.68 A peak**; the paper says about 0.7 A.
+  * There is no filter, so the current is chopped at 1526 Hz and the mean
+    current is about duty × 0.68 A **[inferred]**.
+  * The paper also says the optical output is up to about 500 mW per die,
+    the total "should be maintained below 1.5W", and PWM can run "from
+    200 Hz to 1.5 KHz".
+* **UV.** `LED2` is a 280 nm (UV-C) RayVio LED with about 7 V forward
+  voltage, powered "directly from the 12V rail" **[paper]**.
+  * The eighth sink `TR2-8` has a 40.2 Ω emitter resistor (`R9-1`) instead
+    of 1 Ω **[files]**.
+  * The UV LED cannot be on a 1 Ω sink: 0.68 A would far exceed what such
+    an LED takes and would put about 3 W into the transistor. So `TR2-8`
+    with `R9-1` is the UV sink, giving about 0.68 V / 40.2 Ω ≈ **17 mA
+    peak** **[inferred]**, by elimination and from the paper. Its setpoint
+    divider was not checked.
+  * A 280 nm LED is **germicidal UV-C**, not the 365–405 nm "UV" one might
+    assume.
+* What `R4-x` (1 MΩ, 8 pieces) does was not traced. It is probably
+  something at the op-amp inputs, e.g. defined levels while the PCA9685 is
+  unpowered **[inferred]**.
 
 ### 4.4 Stirrer
 
@@ -204,7 +268,8 @@ Channels 9, 11, 12 and 13 are unused.
   "Motor Protection: Auto Restart/Polarity Protection". NMB states that the
   motor survives 72 h locked at rated voltage. The IC is not named.
 * **Supply: the 6 V rail**, about 6.0 V, so the fan runs about 9 % above
-  its maximum rated voltage **[files]**, **[inferred]** for the rail.
+  its maximum rated voltage. The paper says the fan is on the 6 V rail
+  **[paper]**, and the regulator gives 6.03 V **[files]**.
 * **Driver stage [traced]** (top copper around `H4`):
   * `TR1-2` is an AO3420 MOSFET (20 V, 24 mΩ, Vgs(th) ≤ 1 V) switching the
     fan's "−" to ground (low side).
@@ -214,20 +279,28 @@ Channels 9, 11, 12 and 13 are unused.
     on "+": a flyback diode across the fan.
   * `C4-2` (0.1 µF) is also across the fan.
   * Only one switch, no H-bridge: the stirrer cannot be reversed or braked
-    actively.
+    actively. The paper says the fan is driven "through an H-bridge motor
+    driver" **[paper]**. That matches neither BOM9 nor BOM13, where the
+    only H-bridges are the pump board's DRV8848s (section 5).
 * **No smoothing.** The 0.1 µF against the fan's roughly 70 Ω gives about
   7 µs, against a 655 µs PWM period. At duty below 1 the fan, including its
   IC's supply, sees 6 V chopped at 1526 Hz, with the diode clamping the
   off-phases near 0 V **[inferred]**. How a fan IC behaves when its supply
   is chopped is model-specific and unknown here; speed is not a defined
   function of duty.
-* **Lock protection [unverified].** Single-phase fan ICs with
-  "auto restart" typically detect a stalled rotor after about 0.3–0.7 s,
-  switch the drive off for about 3–7 s (on:off about 1:10), and retry.
-  Example: ROHM BD6985FVM-M, lock detection 0.47 s typical and restart
-  4.7 s typical
-  (<https://fscdn.rohm.com/en/products/databook/datasheet/ic/motor/fan/bd6985fvm-m-e.pdf>).
-  A supply interruption longer than the IC's hold-up resets this state.
+* **Lock protection [unverified].** NMB publishes no timing for this fan
+  and does not name its IC. No NMB application note with figures was
+  found. Typical values:
+  * Single-phase fan ICs detect a stalled rotor after about 0.3–0.7 s,
+    switch the drive off for about 3–7 s (on:off about 1:10 to 1:12), and
+    retry.
+    * ROHM BD6985FVM-M: lock detection 0.47 s, restart 4.7 s typical
+      (<https://fscdn.rohm.com/en/products/databook/datasheet/ic/motor/fan/bd6985fvm-m-e.pdf>).
+    * Diodes ZXBM1017: 0.56 s on, 6.8 s off.
+  * Fan makers describe the same cycle, e.g. CUI: "cut off the drive
+    current within two to six seconds and restart automatically after a few
+    seconds".
+  * A supply interruption longer than the IC's hold-up resets this state.
   Consequences **[inferred]**:
   * A stalled fan held at a constant level is driven only about 10 % of
     the time.
@@ -277,31 +350,68 @@ Channels 9, 11, 12 and 13 are unused.
   **[files]**.
 * Only levels 0 and 1 are written, so the 197 Hz is irrelevant except for
   the 1.2 µs gap per period at level 1 (section 4.1).
-* Supply of the bridges and pumps: the pump cable from the Side board,
-  i.e. the 6 V rail **[inferred]**. The pumps are 6 V DC peristaltic
-  dosing pumps (`Additional Materials.xlsx`, pump board sheet).
+* Supply of the bridges and pumps: the 6 V rail through the pump cable
+  from the Side board **[paper]**. The pumps are 6 V DC peristaltic dosing
+  pumps (`Additional Materials.xlsx`, pump board sheet), "up to 1 mL/s",
+  reversible **[paper]**.
 
 ### 4.7 Heater
 
-* `Heater3` carries four 100 Ω / 2 W resistors **[files]**. It is driven
-  low-side by `TR1-1` (AO3420) from 12 V (hal.md).
-* How the four resistors are connected was not traced. If they are in
-  parallel (25 Ω), the plate takes about 0.48 A and 5.8 W at 12 V
+* `Heater3` carries four 100 Ω / 2 W resistors (CRGP2512F100R)
+  **[files]**, "arranged in parallel": 25 Ω, on the 12 V rail in series
+  with a MOSFET **[paper]**. The MOSFET is the AO3420 `TR1-1`, switching
+  the low side **[files]**.
+* At duty 1 that is 12 V / 25 Ω = 0.48 A and 12² / 25 = **5.8 W** (1.4 W
+  per resistor, within their 2 W) **[inferred]**. The power is
+  proportional to duty.
+* The paper gives "approximately 3W" maximum and about 2.0 °C/min for
+  20 mL **[paper]**. That is about half the calculated value; the reason
+  is unknown (supply sag, wiring, or a measured rather than nominal figure)
   **[inferred]**.
+* The heat reaches the copper pad through vias on "the ground side of each
+  resistor" **[paper]**.
 * The power cut does not remove its 12 V (hal.md 1.2).
 
-## 5. Where docs and files disagree or are open
+## 5. Where docs and files disagree
 
 * **Buffer on the reactor.** hal.md 1.2 says there is no buffer between the
-  BeagleBone and the reactors. That holds for the control board, but each
-  reactor has a TCA9803 buffer (`Side/B1`), very probably in its I2C path.
+  BeagleBone and the reactors. That holds for the control board, but a
+  V1.3 reactor has a TCA9803 buffer (`Side/B1`), very probably in its I2C
+  path (section 3).
+* **Stirrer driver.** The paper (S1C) says the fan is driven through an
+  H-bridge. Both published Side boards (V1.0 and V1.3) drive it with one
+  low-side MOSFET and a flyback diode. The pump board has H-bridges, the
+  stirrer does not.
+* **Heater power.** The paper's "approximately 3W" against the 5.8 W
+  calculated for 25 Ω at 12 V (section 4.7).
 * **DAC address.** hal.md and legacy-architecture.md call `0x48` "the DAC".
   It is the DAC6571's broadcast address, not its device address
   (section 4.5).
 * **Internal thermometer.** "Internal (board) thermometer" in hal.md: the
   `0x18` MCP9808 is on the LaserMeasure sensor ring (`T1`), not on the Side
   board.
-* **Not resolved:** the UV LED part, the transistor of each LED channel and
-  the LED currents, the heater resistors' arrangement, the fan IC's lock
-  timing, and whether our device's boards match BOM13 (e.g. LED board V1
-  versus V2).
+
+## 6. Board revisions and how to tell them apart
+
+| Board | Versions known | How to tell |
+|---|---|---|
+| Control board | V1.1 (BOM9), V1.2 (BOM13) | silkscreen on the underside, and `Sw1` next to P9 pins 1–4 on V1.2 ([hal.md 1.2](hal.md#control-board-versions)). Ours behaves like V1.2 **[device]** |
+| Side (reactor) board | V1.0 (BOM9), V1.3 (BOM13) | V1.3 has the 8-pin TCA9803 `B1` with `C4-4` and `R1-23` between the control and pump micro-USB sockets; V1.0 has none of them. The stirrer's Schottky changed from DSS16U (60 V) to DSS15U (50 V); nothing else in the BOM changed **[files]**. Software cannot tell them apart: the buffer is transparent |
+| LED version | V1 (LZ7-04M100: A–G), V2 (B, C, D, F plus H, I, J) | the LED is soldered on the Side board, so the "LED board version" is a Side-board variant. V2 is not in any published file **[files]**. Legacy, and the HAL ([hal.md 7.4](hal.md#74-initialisation-boot_epoch-and-power-loss)), flash LEDH and LEDG at 0.1 and look at `nm583`. All four of our reactors detected V1 **[device]** ([measurements/stuck-stirrer/README.md](measurements/stuck-stirrer/README.md), run 4) |
+
+* The V2 LED's H (600 nm, 80 nm FWHM) and I (550 nm, 105 nm FWHM) are much
+  broader than LED dies. They look like phosphor-converted amber and lime
+  dies of another LZ7 variant **[inferred]**.
+* The other boards (Pump, LaserMeasure, LaserBreakout, IRSensor,
+  SensorBreakoutAS7341, Heater3) have identical BOMs in BOM9 and BOM13
+  **[files]**.
+
+## 7. Still open
+
+* The exact UV LED part, and the setpoint divider of its sink.
+* The transistor of each LED die. The software does not need it.
+* Whether `B1` faces the cable on its A or B side: the copper was not
+  traced to the connector pins.
+* The fan IC's real lock timing.
+* The heater power discrepancy against the paper.
+* What `R4-x` does, and how the moisture rings are wired.

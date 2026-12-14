@@ -736,9 +736,9 @@ fn now_exp(c: &Coordinator) -> f64 {
     all_records(c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
 }
 
-/// The monitor's pulse records ("wiggle" or "free", seconds, number of trains)
-/// after `t0`, in order.
-fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, usize)> {
+/// The monitor's pulse records ("wiggle" or "free", seconds, the pulse time of
+/// each train) after `t0`, in order.
+fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, Vec<f64>)> {
     samples(recs, "stirring_monitor")
         .into_iter()
         .filter(|r| r.t_exp > t0)
@@ -746,8 +746,8 @@ fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, usize)> {
             RecordBody::Sample { values } => match values.get("stirring_monitor.pulses") {
                 Some(Value::String(why)) => {
                     let trains = match values.get("stirring_monitor.pulses_on") {
-                        Some(Value::String(s)) => s.split_whitespace().count(),
-                        _ => 0,
+                        Some(Value::String(s)) => s.split_whitespace().map(|x| x.parse().unwrap()).collect(),
+                        _ => vec![],
                     };
                     Some((r.t_exp, why.clone(), f(r, "stirring_monitor.pulses_s"), trains))
                 }
@@ -760,8 +760,9 @@ fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, usize)> {
 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
 /// the first still cycle, at most 9 s in at most 3 trains of 3 s) while the
-/// belief is uncertain, then stuck mode, whose rounds repeat within a stirring
-/// phase; once the bar is free, the first round that shows the vortex ends
+/// belief is uncertain, then stuck mode: rounds of a sweep (10 trains of 2 s,
+/// half-period rising by 2 % per train from 0.02 s, on across rounds); once the
+/// bar is free, the first round that shows the vortex ends
 /// stuck mode, and no pulses follow. The override is back at -1 afterwards.
 #[test]
 fn stirring_monitor_wiggles_then_frees() {
@@ -784,13 +785,17 @@ fn stirring_monitor_wiggles_then_frees() {
     assert!(wiggles.len() >= 2, "no escalation: {pulses:?}");
     assert!(wiggles[0].2 >= 1.0 && wiggles[0].2 < 2.0, "first wiggle {}", wiggles[0].2);
     assert!(wiggles.windows(2).all(|w| w[1].2 > w[0].2), "effort does not grow: {wiggles:?}");
-    assert!(wiggles.iter().all(|w| w.2 <= 9.0 && w.3 >= 1 && w.3 <= 3), "{wiggles:?}");
+    assert!(wiggles.iter().all(|w| w.2 <= 9.0 && !w.3.is_empty() && w.3.len() <= 3), "{wiggles:?}");
 
-    // Stuck mode: one 3 s train per round, several rounds per stirring phase.
+    // Stuck mode: a sweep from 0.02 s, 10 trains of 2 s per round, going on
+    // where the last round stopped.
     let frees: Vec<_> = pulses.iter().skip(wiggles.len()).collect();
-    assert!(frees.len() >= 4 && frees.iter().all(|p| p.1 == "free" && p.2 == 3.0 && p.3 == 1), "{frees:?}");
-    let phases = frees.windows(2).filter(|w| w[1].0 - w[0].0 > 20.0).count() + 1;
-    assert!(frees.len() > phases, "one round per phase only: {frees:?}");
+    assert!(frees.len() >= 3 && frees.iter().all(|p| p.1 == "free" && p.2 == 20.0 && p.3.len() == 10), "{frees:?}");
+    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).collect();
+    assert!((hs[0] - 0.02).abs() < 1e-3, "the sweep starts at {}", hs[0]);
+    // (recorded to the ms)
+    let expect = 0.02 * 1.02f64.powi(hs.len() as i32 - 1);
+    assert!(hs.windows(2).all(|w| w[1] >= w[0]) && (hs[hs.len() - 1] / expect - 1.0).abs() < 0.03, "not a 2 % sweep: {hs:?}");
     assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
 
     // Freed: stuck mode ends with the first round that sees the vortex.
