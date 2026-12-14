@@ -295,3 +295,8 @@ steady spin-ups (0 of 4, and the plain restart at 0.9 at the start of each
 event, 0 of 4). Unstick v2 (run 8 on) tries 4 s pulse trains (2, 0.5, 0.1,
 0.05 s, irregular) in a random order, then 20 s ones: if the short ones work
 as well, they free the bar sooner.
+
+**Spin-up stays in the HAL (user, 2026-12-14).** No bypass for now: every
+freeing pulse goes to 1.0 anyway. To revisit for "stir slowly instead of
+stopping": the HAL spins up only from 0, so a rise from a low level back to
+0.9 gets no spin-up.
