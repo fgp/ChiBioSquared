@@ -186,3 +186,24 @@ from 16:14:17 JST, 165 cycles (levels 0.05–1.0 interleaved, 15 each).
 cycle 106 (16:03:49 JST). A first spectra check started at 16:03:58 JST was
 stopped by the user after ~45 s (the user had asked to wait for their go);
 not used.
+
+**Interim results (cycles 1–89, ~8 per level).**
+* With 20 ml the vortex reaches the optics only at high levels. At 0.5 no
+  signal differs between stirred and settled on any reactor.
+* Laser OD: stirred readings drop 80–90 % at 1.0 on all four, and at 0.9 on
+  M3, M4, M7 (−19 % to −85 %).
+* LED scatter (CLEAR band, dark-subtracted) sees the vortex one level
+  earlier: from 0.7 on M4 and M7 (+2.5 % to +19 %), from 0.8 on M0 and M3
+  (+1 % to +8 %); noise at low levels about ±0.5 %.
+* LEDs A (395 nm), C (500 nm) and G (white) respond most on every reactor.
+  The order doesn't follow the wavelength (C responds 2–5× more than D, 523
+  nm), and within LED G all colour bands rise alike: reflection off the
+  vortex surface, not wavelength-dependent scatter. CLEAR and NIR rise
+  about twice as much as the colour bands.
+* LED G is a real phosphor-white LED (blue peak at 440 nm, hump 510–620 nm)
+  with some light at 410 nm. LED C has nothing measurable below 460 nm.
+
+**Decision (user, 2026-12-14).** The stuck-stirrer check uses **LED C in
+the CLEAR band** plus the normal OD measurement (laser, CLEAR). Shorter
+wavelengths (A, B, and G with its blue) are avoided because they may be
+mutagenic.
