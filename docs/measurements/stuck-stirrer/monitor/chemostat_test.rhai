@@ -21,6 +21,7 @@ export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
 export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+export("stir_s", #{ direction: "input", default: 0.0, min: 0.0, max: 60.0, unit: "s", label: "Stir before measuring", group: "Test", description: "test only: > 0 measures this long after each restart instead of once a minute" });
 export("fake_stuck", #{ direction: "input", default: false, label: "Fake a stuck bar", group: "Test" });
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
 declare_condition("stirring");           // stirred: measure now (before the stirrer stops)
@@ -37,12 +38,26 @@ state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
 
 // What is left of the previous minute (after a pause) is dropped.
-on(every(60.0), "handle_tick", #{ clear_events: true });
+on(every(60.0), "handle_tick");      // test copy: no clear_events, it would drop the fast cycle's one-shots
+// Test only (no pumping): with `stir_s` > 0 a cycle starts `stir_s` after the
+// stirrer started again, instead of once a minute.
+state.due = 0.0;                         // when the next fast cycle starts (1e12: none due)
 on(released("stirring"), "handle_stirred");
 on(released("settled"), "handle_measured");
 on(event("chemostat.pumped_out"), "handle_pumped_out");
 
+fn handle_fast(info) {
+    if now() < state.due - 0.01 { return; }  // early or a duplicate
+    state.due = 1e12;
+    if chemostat.stir_level > 0.0 { emit("stirring"); } else { stop(); }
+}
+
 fn handle_tick(info) {
+    if chemostat.stir_s > 0.0 {
+        if state.due == 0.0 { stir(); }  // the first start
+        else if state.due < 1e12 { on(after(max(0.0, state.due - now())), "handle_fast"); }
+        return;
+    }
     state.minutes += 1;
     if is_held("stirring") || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
@@ -90,4 +105,7 @@ fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chem
 
 fn handle_pumped_out(info) { stir(); }
 
-fn stir() { hw.stir.level = if chemostat.fake_stuck { 0.0 } else { chemostat.stir_level }; }
+fn stir() {
+    if chemostat.stir_s > 0.0 { state.due = now() + chemostat.stir_s; on(after(chemostat.stir_s), "handle_fast"); }
+    hw.stir.level = if chemostat.fake_stuck { 0.0 } else { chemostat.stir_level };
+}
