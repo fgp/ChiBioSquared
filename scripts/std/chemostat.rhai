@@ -1,7 +1,8 @@
 // std/chemostat.rhai: moves the liquid: stirs it, and once per cycle pumps.
 //
-// Every cycle (`cycle` minutes) the stirrer stops. Once the culture has settled, other scripts
-// may measure (they hold `chemostat.settled`). Then waste is pumped out, the
+// Every cycle (`cycle` minutes), while the stirrer still runs, other scripts may measure
+// the stirred culture (they hold `chemostat.stirring`). Then the stirrer stops. Once the
+// culture has settled, other scripts may measure (they hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
 //
 // The pump rates may be set by the user or by another script. If the waste pump
@@ -17,6 +18,7 @@ export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
+declare_condition("stirring");           // stirred: measure now (before the stirrer stops)
 declare_condition("settled");            // still: measure now
 declare_event("pumped_out");             // the waste pump is done (its `done` event)
 
@@ -31,17 +33,25 @@ state.drained = 0.0;                     // when the waste pump is done
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
+on(released("stirring"), "handle_stirred");
 on(released("settled"), "handle_measured");
 on(event("chemostat.pumped_out"), "handle_pumped_out");
 
 fn handle_tick(info) {
     state.minutes += 1;
-    if is_held("settled") { return; }    // somebody is still measuring: skip this minute
+    if is_held("stirring") || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
         if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
         return;
     }
     state.minutes = 0;
+    if hw.stir.level > 0.0 { emit("stirring"); } else { stop(); }
+}
+
+// Nobody measures the stirred culture any more.
+fn handle_stirred(info) { stop(); }
+
+fn stop() {
     hw.stir.level = 0.0;
     on(after(5.0), "handle_settled");
 }

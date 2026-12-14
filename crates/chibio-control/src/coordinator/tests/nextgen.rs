@@ -621,3 +621,72 @@ fn nextgen_od_ignores_slow_measurements() {
     assert!(r.var("od.value") != before);
     r.rig.stop(&r.c);
 }
+
+/// `stirring_monitor` with the chemostat and `od`, no pumping.
+const MONITORED: Set = &[
+    ("thermostat", THERMOSTAT),
+    ("chemostat", include_str!("../../../../../scripts/std/chemostat.rhai")),
+    ("od", include_str!("../../../../../scripts/std/od.rhai")),
+    ("stirring_monitor", include_str!("../../../../../scripts/std/stirring_monitor.rhai")),
+];
+
+impl Run {
+    fn text(&self, name: &str) -> String {
+        match self.c.store().get(name).unwrap() {
+            Value::String(s) => s,
+            v => panic!("{name} = {v:?}"),
+        }
+    }
+
+    /// The stuck belief after each of so many minutes.
+    fn stuck_per_minute(&self, minutes: usize) -> Vec<f64> {
+        (0..minutes)
+            .map(|_| {
+                self.rig.run_for(60.0);
+                self.var("stirring_monitor.stirring_stuck")
+            })
+            .collect()
+    }
+}
+
+/// The monitor learns from a turning bar, believes a stuck one within a few
+/// cycles, and lets go when it is freed. The simulator's vortex reaches the
+/// optics from level 0.4; the chemostat stirs at 0.5.
+#[test]
+fn stirring_monitor_detects_a_stuck_bar() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    let turning = r.stuck_per_minute(40);
+    eprintln!("turning: {turning:.4?}");
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    assert!(r.var("stirring_monitor.detectable") > 1.0);
+
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(15);
+    eprintln!("stuck: {stuck:.4?}");
+    let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
+    assert!(first < 10, "believed stuck only after {} cycles", first + 1);
+    assert!(stuck[first..].iter().all(|p| *p > 0.9), "let go while stuck: {stuck:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck");
+
+    r.rig.sim.set_stir_stuck(Slot::M0, false);
+    let freed = r.stuck_per_minute(10);
+    eprintln!("freed: {freed:.4?}");
+    assert!(*freed.last().unwrap() < 0.1, "still believed stuck: {freed:?}");
+    r.finish();
+}
+
+/// Where the vortex does not reach the optics, a stuck bar cannot be told
+/// from a turning one: no alarm, and the monitor says so.
+#[test]
+fn stirring_monitor_stays_quiet_when_it_cannot_tell() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.set("chemostat.stir_level", Value::Float(0.3)); // below the simulator's vortex
+    let turning = r.stuck_per_minute(30);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(30);
+    eprintln!("turning: {turning:.4?}\nstuck: {stuck:.4?}");
+    assert!(turning.iter().chain(&stuck).all(|p| *p < 0.05), "an alarm: {turning:?} {stuck:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "cannot tell a stuck bar at this stirring level");
+    r.finish();
+}

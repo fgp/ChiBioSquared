@@ -1,0 +1,93 @@
+// TEST COPY of std/chemostat.rhai (docs/measurements/stuck-stirrer/monitor/): with
+// `fake_stuck` the stirrer stays off while the script behaves as if it stirred (it
+// still emits `stirring`), as a stuck bar looks to the optics. No pumping in tests.
+//
+// std/chemostat.rhai: moves the liquid: stirs it, and once per cycle pumps.
+//
+// Every cycle (`cycle` minutes), while the stirrer still runs, other scripts may measure
+// the stirred culture (they hold `chemostat.stirring`). Then the stirrer stops. Once the
+// culture has settled, other scripts may measure (they hold `chemostat.settled`). Then waste is pumped out, the
+// stirrer starts again, and medium is pumped in.
+//
+// The pump rates may be set by the user or by another script. If the waste pump
+// would not keep up with the medium pump, its rate is raised.
+
+describe(#{ title: "Chemostat", standard: true,
+            description: "Stirs, and exchanges medium at the given pump rates." });
+own(["stir", "pump1", "pump2"]);
+export("stir_level", #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
+export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
+                        label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
+export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
+                        label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
+export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+export("fake_stuck", #{ direction: "input", default: false, label: "Fake a stuck bar", group: "Test" });
+export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
+declare_condition("stirring");           // stirred: measure now (before the stirrer stops)
+declare_condition("settled");            // still: measure now
+declare_event("pumped_out");             // the waste pump is done (its `done` event)
+
+const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
+const FLUSH = 15.0;                      // s; as in legacy (0.25)
+const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
+
+state.minutes = 1000;                    // since the last cycle started
+state.cycles = 0;
+state.idle = 1000;                       // cycles since medium was last pumped
+state.drained = 0.0;                     // when the waste pump is done
+
+// What is left of the previous minute (after a pause) is dropped.
+on(every(60.0), "handle_tick", #{ clear_events: true });
+on(released("stirring"), "handle_stirred");
+on(released("settled"), "handle_measured");
+on(event("chemostat.pumped_out"), "handle_pumped_out");
+
+fn handle_tick(info) {
+    state.minutes += 1;
+    if is_held("stirring") || is_held("settled") { return; }   // somebody is still measuring: skip this minute
+    if state.minutes < chemostat.cycle {
+        if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
+        return;
+    }
+    state.minutes = 0;
+    if chemostat.stir_level > 0.0 { emit("stirring"); } else { stop(); }
+}
+
+// Nobody measures the stirred culture any more.
+fn handle_stirred(info) { stop(); }
+
+fn stop() {
+    hw.stir.level = 0.0;
+    on(after(5.0), "handle_settled");
+}
+fn handle_settled(info) { emit("settled"); }
+
+// Both pumps start together, and the stirrer once the waste pump is done. As in legacy,
+// the waste pump also runs in the 10 cycles after the last medium, and every fifth
+// cycle for longer, to keep its tubes clear.
+fn handle_measured(info) {
+    let medium = chemostat.pump1_rate;
+    let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
+    if medium > 0.0 && chemostat.pump2_rate < least - 0.06 * chemostat.flow / chemostat.cycle {
+        log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${medium}: raised to ${least}`);
+        chemostat.pump2_rate = least;
+    }
+
+    state.cycles += 1;
+    state.idle = if medium > 0.0 { 0 } else { state.idle + 1 };
+    let waste = run_time(chemostat.pump2_rate);
+    if state.idle <= 10 {
+        waste = max(waste, if state.cycles % 5 == 1 { FLUSH } else { run_time(least) });
+    }
+
+    state.drained = now() + waste;
+    if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
+    if medium > 0.0 { pump_run("pump1", run_time(medium)); }
+}
+
+// How long (s) a pump runs per cycle to pump `rate` ml/min: at most all the time.
+fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chemostat.cycle, MAX_RUN)) }
+
+fn handle_pumped_out(info) { stir(); }
+
+fn stir() { hw.stir.level = if chemostat.fake_stuck { 0.0 } else { chemostat.stir_level }; }
