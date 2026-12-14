@@ -29,3 +29,20 @@ for dev,did in sorted(c.execute("select dev,device_id from devices").fetchall(),
           + (f", effort median {st.median(wig):.1f} s, max {max(wig):.1f} s, ≥5 s: {sum(1 for w in wig if w>=5)}" if wig else "")
           + f"; warm-up wiggles {len(warm)}; stuck mode {len(eps)}×" + (f" {[(round(a), round(b-a), r) for a,b,r in eps]} (start s, last round after s, rounds)" if eps else "")
           + (f"; max belief {max(v for _,v in p):.3f}" if p else ""))
+
+# Each kind's share of the phases' evidence (runs from 14 on: lam_o, lam_c).
+print()
+print("evidence per kind (nats, + = stuck); phases after arming:")
+for dev,did in sorted(c.execute("select dev,device_id from devices").fetchall(),key=lambda x:slots.get(x[1],x[1])):
+    rows={}
+    for seq,t,name,val in c.execute("select r.seq,r.t_exp,v.name,s.value from sample_values s join records r on r.dev=s.dev and r.seq=s.seq join variables v on v.var=s.var where s.dev=? and v.name in ('stirring_monitor.lam_o','stirring_monitor.lam_c','stirring_monitor.n_o','stirring_monitor.n_c','stirring_monitor.evidence','stirring_monitor.freeing') order by r.seq",(dev,)):
+        if t0<=t<=t1: rows.setdefault(seq,{})[name.split('.',1)[1]]=val
+    ph=[r for r in rows.values() if 'lam_o' in r]
+    if not ph: continue
+    for label,sel in (('turning',lambda r: r.get('evidence',-1)<0 and 'freeing' not in r),('still-looking',lambda r: r.get('evidence',-1)>=0 and 'freeing' not in r),('stuck mode',lambda r: 'freeing' in r)):
+        g=[r for r in ph if sel(r)]
+        if not g: continue
+        m=lambda k: sum(r[k] for r in g)/len(g)
+        o_dec=sum(1 for r in g if abs(r['lam_o'])>=4 and (r['lam_o']>0)==(r['lam_o']+r['lam_c']>0))
+        c_dec=sum(1 for r in g if abs(r['lam_c'])>=4 and (r['lam_c']>0)==(r['lam_o']+r['lam_c']>0))
+        print(f"  {slots.get(did,did)} {label:13s} {len(g):4d} phases: OD {m('lam_o'):+8.1f} ({m('n_o'):.1f} readings), LED {m('lam_c'):+8.1f} ({m('n_c'):.1f}); decisive alone: OD {o_dec}, LED {c_dec}")
