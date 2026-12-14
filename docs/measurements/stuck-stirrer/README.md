@@ -388,3 +388,32 @@ at 01:07 on all four reactors (`armed` 0.9998, no errors). First 1.5 h
 - **Which kind decides:** the LED decides every phase on its own on all
   four reactors. The OD alone decides on M3, M4 and M7 too, but carries no
   information on M0 (Λ_OD = 0 in all 256 turning phases).
+
+**After 3.5 h (04:38 JST):** M0 no wiggles; M3 2 (1.7 s each); M7 1
+(1.7 s; a real still phase, OD +97, LED +1.9·10⁵); M4 20 wiggles (57 s,
+16 s/h, 6 of them ≥ 5 s) and stuck mode 4 times:
+
+| Start (s) | Rounds | Freed after |
+|---|---|---|
+| 1775 | 1 | the first round |
+| 3853 | 4 | 47 s |
+| 6284 | 5 | 60 s |
+| 8811 | > 280 | not freed (still stuck at 04:45, 80 min) |
+
+The fourth episode is a hard one. M4's readings at 0.9: turning, OD
+800–7600 and LED saturated at 65535; stuck, OD about 23 000 and LED about
+4000, the same as with the stirrer off. Stuck mode's random 3 s trains
+(on-times 0.05–0.6 s) did nothing for 80 min, and neither did, by hand
+with the chemostat paused (one manual session, each followed by 5 s at 0.9
+and 4 OD readings, all about 23 000):
+- A: 2 s on, 2 s off, 8 times, at 1.0;
+- B: 0.5 s on, 0.5 s off, 15 times;
+- C: 10 s at 1.0;
+- D: 8 s at 0.3;
+- E: 1 s at 1.0, 1 s at 0.3, 10 times.
+
+The chemostat runs again and stuck mode keeps trying, to see whether it
+ever frees a bar this stuck. PWM frequency changes (the user's last
+resort) are not tried: the HAL forbids them, and they need the user's OK.
+Stuck mode has no end and no alert beyond its status: an open question for
+the final version (an alert after some minutes?).
