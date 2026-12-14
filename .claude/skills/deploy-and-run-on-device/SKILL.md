@@ -76,8 +76,7 @@ envelope"); `chibio-hal-client` additionally enforces the test limits below.
   `bin/` (the stripped release binaries, from `deploy/deploy.sh --dest
   /root/chibio/bin`), `scripts/std/` (the system script library of the
   units), `data/` (the units' data directory: `state/`, `experiments/`,
-  `scripts/` for user scripts; since 2026-12-14, before that `experiments/`
-  and `state/` directly in `/root/chibio`, now empty leftovers), the legacy Python
+  `scripts/` for user scripts; since 2026-12-14), the legacy Python
   software (`app.py`, `templates/`, `static/`, `setup.sh`, `cb.sh`,
   `Adafruit_BBIO-1.2.0.tar.gz`, `README.md`; kept for now), and `dev/<branch>/`
   for tests. Keep it that way: deploy with the scripts in `deploy/`, never by
