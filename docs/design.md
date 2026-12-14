@@ -80,7 +80,7 @@ flowchart TB
     end
     hw["I2C multiplexer and reactors, watchdog pin"]
 
-    browser -- "HTTP and SSE, port 80" --> web
+    browser -- "HTTP and SSE, port 5000 (configurable)" --> web
     web -- "control.sock" --> sup
     web -- "reactor-ID.sock" --> ra
     web -- "reactor-ID.sock" --> rb
@@ -1033,9 +1033,13 @@ Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
 
 ### 7.1 Storage layout on disk
 
-The data root is `/root/chibio` in production (`DEFAULT_DATA_DIR`); the
-supervisor and the reactor processes take `--data-dir`, `chibioctl` also
-reads `CHIBIO_DATA_DIR`.
+The data root is `/var/lib/chibiosq` by default (`DEFAULT_DATA_DIR`, and
+the systemd unit's default); the supervisor and the reactor processes
+take `--data-dir`, else `CHIBIO_DATA_DIR` (as does `chibioctl`), and the
+supervisor passes its data root to the reactors. The unit reads
+`CHIBIO_DATA_DIR` and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts,
+default `/usr/lib/chibiosq/scripts`) from the optional
+`/etc/default/chibiosq` (user manual, section 8.4).
 
 ```
 <root>/
@@ -1048,6 +1052,7 @@ reads `CHIBIO_DATA_DIR`.
       experiment.sqlite-wal      # SQLite write-ahead log (while in use)
       experiment.sqlite-shm      # SQLite shared memory (while in use)
       export/                    # CSV exports and notes.txt, on request
+  scripts/                       # the user's script library (docs/controlscripts.md)
 ```
 
 * **Folder name** (`experiment_folder_name`): the creation time as
@@ -1769,8 +1774,9 @@ own messages; and the web service can be restarted during an experiment.
 
 ### 9.2 `chibio-web`
 
-An [axum](https://crates.io/crates/axum) server (port 80 in the systemd
-unit; `--listen`, by default `0.0.0.0:5000`), with three parts.
+An [axum](https://crates.io/crates/axum) server (`--listen`, else
+`CHIBIO_LISTEN`, else `0.0.0.0:5000`, also the systemd unit's default;
+the device in the lab uses port 80), with three parts.
 
 **The HTTP API** (`/api/v2`, `crates/chibio-web/src/api.rs`) is a thin
 layer: each route makes one or a few RPC calls and returns the result as

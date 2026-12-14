@@ -69,12 +69,15 @@ envelope"); `chibio-hal-client` additionally enforces the test limits below.
   armv7, 1 core, 483 MB RAM, no swap). `ssh -A chibio` forwards the agent for
   GitHub access. The login prints a banner; filter it out of parsed output.
   `chibio` is a proper hostname, so use it for HTTP from the dev machine too
-  (web UI at `http://chibio`, a dev `chibio-web` on another port).
+  (`chibio` = 10.42.0.2; the service web UI at `http://chibio/`, port 80
+  on this device; a dev `chibio-web` on another port, e.g. its default 5000).
 - `/root/chibio` holds only the deployed software (since 2026-12-12; it was a
   git checkout before, now there is no `.git` and no source tree):
   `bin/` (the stripped release binaries, from `deploy/deploy.sh --dest
-  /root/chibio/bin`), `scripts/std/` (the script library), `experiments/` and
-  `state/` (the data directory of `chibio-control`), the legacy Python
+  /root/chibio/bin`), `scripts/std/` (the system script library of the
+  units), `data/` (the units' data directory: `state/`, `experiments/`,
+  `scripts/` for user scripts; since 2026-12-14, before that `experiments/`
+  and `state/` directly in `/root/chibio`, now empty leftovers), the legacy Python
   software (`app.py`, `templates/`, `static/`, `setup.sh`, `cb.sh`,
   `Adafruit_BBIO-1.2.0.tar.gz`, `README.md`; kept for now), and `dev/<branch>/`
   for tests. Keep it that way: deploy with the scripts in `deploy/`, never by
@@ -211,9 +214,20 @@ Or the HAL alone: `chibio-hal --backend real --socket-dir /tmp/chibio`, with
 
 **As services:** `deploy/chibio-control.service` (supervisor, sockets in
 `/run/chibio`, binaries from `/root/chibio/bin`,
-`Conflicts=chibio-legacy.service`) and `deploy/chibio-web.service` (port 80). They
+`Conflicts=chibio-legacy.service`) and `deploy/chibio-web.service`. They
 are installed but **disabled**; enabling them is cutover (docs/todos.md) and needs
-permission.
+permission. Both read `/etc/default/chibiosq` (example:
+`deploy/chibiosq.default`; usermanual §8.4), which on this device sets
+the values that differ from the units' defaults:
+```
+CHIBIO_LISTEN=0.0.0.0:80                       # unit default 0.0.0.0:5000
+CHIBIO_DATA_DIR=/root/chibio/data              # unit default /var/lib/chibiosq
+CHIBIO_SYSTEM_SCRIPT_DIR=/root/chibio/scripts  # unit default /usr/lib/chibiosq/scripts
+```
+Keep it that way (set up with these values on the user's instruction, 2026-12-14; it is
+outside `/root/chibio`, so other changes to it need permission). Change the
+data directory only when no experiment is current. `chibioctl` doesn't read
+the file: its offline commands need `--data-dir /root/chibio/data`.
 ```bash
 scp deploy/chibio-*.service chibio:/etc/systemd/system/ && ssh chibio systemctl daemon-reload
 ssh chibio 'systemctl start chibio-control chibio-web'

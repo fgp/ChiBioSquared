@@ -25,7 +25,7 @@ the web interface:
 | HAL (`chibio-hal`) | The only program that touches the hardware. It enforces the safety limits (temperature, pump run times, stirrer start-up). |
 | Reactor process (`chibio-reactor`) | One per reactor. Runs the controllers (scripts) of that reactor and records its data. |
 | Supervisor (`chibio-supervisor`) | Starts and watches the others, owns experiments and the clock state. |
-| Web service (`chibio-web`) | Serves the web interface on port 80. |
+| Web service (`chibio-web`) | Serves the web interface (port 5000 unless configured otherwise, section 8.4). |
 | `chibioctl` | The command-line tool (section 3). |
 
 The old (legacy) Python software and this software must never run at the
@@ -136,8 +136,11 @@ flowchart TD
 
 ### 2.1 Opening it
 
-Open `http://<device-address>/` in a browser on any computer in the
-same network. The web service listens on all addresses, port 80. There is
+Open `http://<device-address>:5000/` in a browser on any computer in the
+same network. The web service listens on all addresses, by default on port
+5000; an installation may choose another port in `/etc/default/chibiosq`
+(section 8.4), for example port 80, the HTTP default, where the address is
+just `http://<device-address>/`. There is
 no login: anyone who can reach the port can control the reactors, so keep
 the device on a trusted network.
 
@@ -568,10 +571,19 @@ turbidostat or chemostat. How to write one is in
 
 ### 4.1 Where scripts live
 
-The scripts the web interface offers are the `.rhai` files below the
-*script directory* of the device, `/root/chibio/scripts/` with the installed
-service. The files are searched up to three directory levels deep. Shipped
-with the software:
+The scripts the web interface offers are the `.rhai` files below two
+directories of the device, searched up to three directory levels deep:
+
+* the *system script directory*, with the scripts shipped with the software
+  (`/usr/lib/chibiosq/scripts/` by default, `CHIBIO_SYSTEM_SCRIPT_DIR`
+  in section 8.4);
+* the *user script directory*, `scripts/` in the data directory
+  (section 5.1), for your own scripts.
+
+A script is named by its path below its directory, for example
+`std/thermostat.rhai`. A path is looked up in the system script directory
+first: a file of your own with the same path as a shipped one is not used
+(the web interface lists it with an error). Shipped with the software:
 
 | File | Controller |
 |---|---|
@@ -583,8 +595,8 @@ with the software:
 | `std/fluorescence.rhai` | Fluorescence (standard set) |
 | `std/legacy_control.rhai` | Legacy control |
 
-To add a script of your own, copy a `.rhai` file anywhere under that
-directory, for example `/root/chibio/scripts/mine/pulse.rhai`. The file
+To add a script of your own, copy a `.rhai` file anywhere under the user
+script directory, for example `<data directory>/scripts/mine/pulse.rhai`. The file
 name (without `.rhai`) becomes the script's name, so use lower-case
 letters, digits and underscores, starting with a letter. It then appears
 under *More controllers* on the Setup tab of every reactor that has not joined
@@ -685,17 +697,18 @@ If an OD measurement fails, it shows an OD of about 14, as the legacy software d
 
 ### 5.1 Where data is stored
 
-Everything lives under the data directory, `/root/chibio` on the device:
+Everything lives under the data directory, `/var/lib/chibiosq` on the
+device unless configured otherwise (`CHIBIO_DATA_DIR`, section 8.4):
 
 ```
-/root/chibio/
+/var/lib/chibiosq/
   state/current_experiment.json      which experiment is current
   state/time_confirmation.json       a clock confirmation of this boot
   experiments/
     2026-12-08T15-30-00_growth-curve/   creation time (UTC) and the name
       experiment.sqlite                 the experiment's database
       export/                           CSV files, written on request
-  scripts/                              the script directory (section 4.1)
+  scripts/                              the user script directory (section 4.1)
 ```
 
 The experiment folder name is the creation time in UTC plus the experiment
@@ -754,7 +767,7 @@ Copy the export folder, or the whole experiment folder, with `scp` or
 `rsync`:
 
 ```sh
-scp -r root@<device>:/root/chibio/experiments/<folder>/export .
+scp -r root@<device>:/var/lib/chibiosq/experiments/<folder>/export .
 ```
 
 The database `experiment.sqlite` can be copied too. For an experiment that
@@ -931,7 +944,8 @@ The control stack and the web service are the systemd units
 `chibio-legacy.service` when it starts, and the other way round. Stopping the
 control unit stops its children in order (reactors write a final checkpoint,
 then the HAL switches everything off); allow up to two minutes. Software is
-updated only between experiments.
+updated only between experiments. Their settings (web port, data directory,
+system script directory) are in section 8.4.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
@@ -970,11 +984,40 @@ unit file; that is why it is a separate file.
 *Not applied by default.* These are system settings outside `/root/chibio`;
 the Chi.Bio software does not change them.
 
+### 8.4 Configuration: port, data and script directories
+
+The units read the optional file `/etc/default/chibiosq` (an example with
+comments is `deploy/chibiosq.default`). Without the file, or for a setting
+it leaves out, the defaults in the unit files apply:
+
+| Setting | Default | Read by |
+|---|---|---|
+| `CHIBIO_LISTEN` | `0.0.0.0:5000` | the web service: address and port of the web interface |
+| `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
+| `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
+
+For example, to serve the web interface on port 80:
+
+```sh
+echo 'CHIBIO_LISTEN=0.0.0.0:80' >> /etc/default/chibiosq
+systemctl restart chibio-web
+```
+
+The file has one `NAME=value` per line, without spaces around `=`; lines
+starting with `#` are comments. A changed setting takes effect when the unit
+that reads it restarts: `chibio-web` for the port (possible during an
+experiment), `chibio-control` for the directories. Change the data
+directory only when no experiment is current: the control stack looks for
+the current experiment there and does not find the old one. `chibioctl`
+does not read this file; its commands that read the data directory directly
+(`--data-dir`) take `CHIBIO_DATA_DIR` from the environment
+(`export CHIBIO_DATA_DIR=...`).
+
 ## 9. Troubleshooting
 
 | Symptom | Cause and remedy |
 |---|---|
-| Page does not load | The web service is down or the address is wrong: `systemctl status chibio-web`; port 80. |
+| Page does not load | The web service is down or the address is wrong: `systemctl status chibio-web`; the port is 5000 unless `/etc/default/chibiosq` sets another (section 8.4). |
 | "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibio-control`; wait a minute. Running experiments resume by themselves. |
 | "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibio-control`. |
 | "No reactors found" | Plug a reactor in and press **Rescan slots** (System page, up to 35 s). Check the slot table: "unidentified" means the board's ID cannot be read. |

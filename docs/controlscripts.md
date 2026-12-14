@@ -171,8 +171,13 @@ The standard scripts give every export a `label` and a `group`.
   set, so `chemostat.pump1_rate` is an error without it. `needs` does
   not order or activate anything.
 
-**The library** is every `*.rhai` file under the reactor's script directory
-(up to three directory levels, hidden files skipped), each loaded alone
+**The library** is every `*.rhai` file under the reactor's two script
+directories, the system script directory (the shipped scripts; optional,
+`--system-script-dir` or `CHIBIO_SYSTEM_SCRIPT_DIR`) and the user's
+(`--script-dir`, default `<data-dir>/scripts`), up to three directory
+levels, hidden files skipped. A library path is looked up in the system
+directory first; a user file with the path of a system file is listed with
+an error and never used. Each file is loaded alone
 and without side effects. An entry carries the path, title, description,
 `standard`, `needs`, the owned resources, and the exports with
 their full metadata. A file that does not load is listed with its error.

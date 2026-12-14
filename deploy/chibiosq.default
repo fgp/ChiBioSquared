@@ -1,0 +1,29 @@
+# Chi.Bio OS: configuration of the systemd units chibio-control.service and
+# chibio-web.service, installed as /etc/default/chibiosq. The file is
+# optional; a setting left out (or commented out) keeps the default shown
+# here, which the unit files set. After a change, restart the unit that
+# reads the setting:
+#
+#   systemctl restart chibio-web       # CHIBIO_LISTEN
+#   systemctl restart chibio-control   # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR
+#                                      # (only between experiments)
+#
+# Format: systemd EnvironmentFile, one NAME=value per line, no spaces around
+# "=", "#" starts a comment line.
+
+# Address and port of the web interface (chibio-web). 0.0.0.0 listens on all
+# network interfaces, 127.0.0.1 only on the device itself.
+#CHIBIO_LISTEN=0.0.0.0:5000
+
+# Data directory (the supervisor and the reactor processes): the current
+# experiment (state/), the experiment databases (experiments/) and the
+# user's script library (scripts/). Change it only when no experiment is
+# current. chibioctl, run by hand, does not read this file: for its commands
+# that read the data directory directly, export CHIBIO_DATA_DIR or pass
+# --data-dir.
+#CHIBIO_DATA_DIR=/var/lib/chibiosq
+
+# System script library: the scripts shipped with the software (std/...).
+# Library paths such as std/thermostat.rhai are looked up here first, then
+# in <data directory>/scripts; a user file with the same path is not used.
+#CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts

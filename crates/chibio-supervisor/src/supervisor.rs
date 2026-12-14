@@ -106,6 +106,8 @@ pub struct Config {
     /// Script library passed to the reactors (`None`: their default,
     /// `<data-dir>/scripts`).
     pub script_dir: Option<PathBuf>,
+    /// System script library passed to the reactors (`None`: none).
+    pub system_script_dir: Option<PathBuf>,
     pub ntp_flag: PathBuf,
     pub timedatectl: bool,
     /// `confirm_time` sets the system clock. Off only for tests
@@ -621,6 +623,10 @@ impl Supervisor {
         ];
         if let Some(s) = &self.cfg.script_dir {
             a.push("--script-dir".into());
+            a.push(s.display().to_string());
+        }
+        if let Some(s) = &self.cfg.system_script_dir {
+            a.push("--system-script-dir".into());
             a.push(s.display().to_string());
         }
         a
@@ -1534,6 +1540,7 @@ mod tests {
             data_dir: dir.join("data"),
             bin_dir: dir.join("bin"),
             script_dir: None,
+            system_script_dir: None,
             ntp_flag: dir.join("ntp"),
             timedatectl: false,
             set_system_clock: false,

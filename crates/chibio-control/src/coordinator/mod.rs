@@ -191,11 +191,15 @@ fn io_error(e: impl std::fmt::Display) -> ControlError {
 #[derive(Clone, Debug)]
 pub struct CoordinatorConfig {
     pub device_id: DeviceId,
-    /// Data root (`/root/chibio`): `state/`, `experiments/`.
+    /// Data root: `state/`, `experiments/`, `scripts/`.
     pub data_dir: PathBuf,
-    /// Script library root for `ScriptSource::Library` (default
+    /// The user's script library root for `ScriptSource::Library` (default
     /// `<data_dir>/scripts`).
     pub script_dir: PathBuf,
+    /// The system script library root (the shipped scripts, `std/`), if
+    /// any (default: none). A library path is looked up here first, then in
+    /// `script_dir`; a user file cannot shadow a system file.
+    pub system_script_dir: Option<PathBuf>,
     pub storage: StorageConfig,
     /// Time since boot (default: none; the reactor process uses the kernel's).
     pub boot: BootClock,
@@ -213,6 +217,7 @@ impl CoordinatorConfig {
         CoordinatorConfig {
             device_id,
             script_dir: data_dir.join("scripts"),
+            system_script_dir: None,
             data_dir,
             storage: StorageConfig::default(),
             boot: BootClock::none(),
@@ -1391,6 +1396,18 @@ impl Inner {
         }
     }
 
+    /// The file of a library path: in the system library if it is there,
+    /// else in the user's.
+    pub(crate) fn library_file(&self, rel: &Path) -> PathBuf {
+        if let Some(sys) = &self.cfg.system_script_dir {
+            let f = sys.join(rel);
+            if f.is_file() {
+                return f;
+            }
+        }
+        self.cfg.script_dir.join(rel)
+    }
+
     /// Reads one script's source (library file or inline code).
     pub(crate) fn resolve_source(&self, s: &chibio_api::control::ScriptSpec) -> ControlResult<ScriptRow> {
         let (origin, source) = match &s.source {
@@ -1405,7 +1422,7 @@ impl Inner {
                         ),
                     });
                 }
-                let full = self.cfg.script_dir.join(p);
+                let full = self.library_file(p);
                 let code = std::fs::read_to_string(&full).map_err(|e| ControlError::Script {
                     script: s.name.clone(),
                     message: format!("reading {}: {e}", full.display()),

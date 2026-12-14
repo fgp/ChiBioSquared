@@ -88,7 +88,7 @@ enum Cmd {
         /// Experiment folder (default: the current one, else the newest).
         #[arg(long)]
         experiment: Option<String>,
-        /// Data root (default: $CHIBIO_DATA_DIR or /root/chibio).
+        /// Data root (default: $CHIBIO_DATA_DIR or /var/lib/chibiosq).
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },

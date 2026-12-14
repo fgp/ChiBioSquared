@@ -56,9 +56,13 @@ struct Args {
     /// HAL socket (default: <socket-dir>/hal.sock).
     #[arg(long)]
     hal_socket: Option<PathBuf>,
-    /// Script library (default: <data-dir>/scripts).
+    /// The user's script library (default: <data-dir>/scripts).
     #[arg(long)]
     script_dir: Option<PathBuf>,
+    /// The system script library (the shipped scripts), searched before the
+    /// user's (default: none).
+    #[arg(long, env = "CHIBIO_SYSTEM_SCRIPT_DIR")]
+    system_script_dir: Option<PathBuf>,
     /// Do not ask the supervisor for the clock trust state; use only
     /// /run/systemd/timesync/synchronized.
     #[arg(long)]
@@ -156,6 +160,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(s) = args.script_dir {
         cfg.script_dir = s;
     }
+    cfg.system_script_dir = args.system_script_dir;
     let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
     match coordinator.join_current() {

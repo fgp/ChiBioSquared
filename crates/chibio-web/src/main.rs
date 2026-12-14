@@ -10,7 +10,7 @@ use clap::Parser;
 #[command(version, about = "Chi.Bio OS web service: the web UI and /api/v2")]
 struct Args {
     /// Address to listen on.
-    #[arg(long, default_value = "0.0.0.0:5000")]
+    #[arg(long, env = "CHIBIO_LISTEN", default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
     /// Socket directory (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
