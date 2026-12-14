@@ -33,7 +33,7 @@ export("detectable", #{ default: 0.0, record: true, label: "Detectability", grou
                         description: "how much a stuck reading tells (nats); below about 0.3 the monitor is nearly blind" });
 export("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
                    overview: true, precision: 2,
-                   description: "the chance that a bar stuck from now on is noticed within 10 cycles (0: learning, or blind at this level)" });
+                   description: "the chance that a bar stuck from now on is noticed within 3 cycles (0: learning, or blind at this level)" });
 export("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
 export("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
                      description: "forget what was learned; the bar must turn for the next 20 cycles" });
@@ -46,7 +46,7 @@ const GAP_S = 0.5;                       // between readings: room for other scr
 const MIN_READS = 4;                     // per stirring phase (2 OD, 2 LED): the model learns from these
 const MAX_READS = 8;                     // at most, per stirring phase (a stuck bar gets all)
 const HOLD_S = 30.0;                     // the longest we hold `chemostat.stirring`
-const VORTEX_S = 4.0;                    // after a pulse train: until the vortex is back (spin-up 1.5 s)
+const VORTEX_S = 4.0;                    // after a pulse train: until the vortex is back (HAL spin-up to 0.9 about 3 s)
 
 on(event("chemostat.stirring"), "handle_stirring");
 on(expired("chemostat.stirring"), "handle_expired");
@@ -72,7 +72,7 @@ const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log
 // with the belief. A turning bar keeps the belief near 1e-7.
 const P_SHAKE = 0.0005;                  // wiggle from this belief on (one still-looking cycle)
 const SHAKE_MIN = 1.0;                   // s: the first attempt
-const SHAKE_STEP = 4.0;                  // s more per 3 nats (about one stuck cycle)
+const SHAKE_STEP = 4.0;                  // s: warm-up wiggle steps (1, 5, 9 s)
 const SHAKE_MAX = 9.0;                   // s (at most 3 trains of 3 s)
 // Stuck mode: above P_STUCK each stirring phase is spent freeing the bar, for up
 // to FREE_S: rounds of a sweep and FREE_READS readings, until a round shows the
