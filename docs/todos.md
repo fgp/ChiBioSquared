@@ -90,6 +90,14 @@ kernel 4.19.94-ti-r61 with `CONFIG_PREEMPT=y` (low-latency, not
 the device, from the recorded `stir_override` and `hw.stir.level` writes
 (stuck-stirrer run 11). (Stuck stirrer, user, 2026-12-14.)
 
+### Chemostat: a tick can drop the release of `settled`
+The chemostat's minute tick has `clear_events`, which also drops delivered
+events still in its queue. If it drops `released("settled")`, that cycle's
+pumping (`handle_measured`) does not run; the next tick restarts the stirrer,
+so nothing hangs, but one dose of medium is skipped. (The same for
+`released("stirring")` would have wedged the cycle; the tick now checks for
+it. Stuck stirrer, 2026-12-15.)
+
 ### Scripts activating other scripts
 A script can deactivate itself (`deactivate()`), but cannot switch another
 script on (e.g. the turbidostat once the OD is calibrated).

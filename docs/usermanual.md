@@ -265,6 +265,9 @@ Switch the OD controller off to cancel a calibration. You can calibrate again
 at any time, with the true OD of what is in the vial then; the turbidostat
 does not pump meanwhile.
 
+Before the calibration the OD controller still measures every cycle: its
+*Raw reading* (advanced) is there from the start, only the OD is not.
+
 ### 2.7 Controllers tab: switching controllers on and setting options
 
 The Controllers tab lists the scripts on the left, below the reactors, each with its state badge;

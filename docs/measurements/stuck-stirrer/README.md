@@ -319,3 +319,14 @@ uncertain (at most 9 s, up to 3 trains of 3 s), stuck mode above 0.9 (the
 stirring phase spent on random 3 s trains and checks). The monitor drives the
 pulses through `chemostat.stir_override`; the chemostat only offers that and
 the `stirring` condition.
+
+**Runs 11 and 12 (2026-12-14/15).** Run 11 (23:33 JST): wiggle and stuck mode
+with pulses through `chemostat.stir_override`. The first 20 minutes measured
+nothing: `od` was not calibrated in the new experiment and published no raw
+readings, so the monitor had no reference (since run 12 `od` publishes
+`od.raw`/`od.spread` before the calibration too; user: small footprint and
+orthogonal modules). After calibrating: all four watching, `armed` 1; M4 got
+wiggles of 1, 5 and 9 s (1–3 trains) in its warm-up and one of 1 s after it,
+M7 one of 1 s. Run 12 (00:08 JST): the readings of a phase scored together
+(model.md §4), `od` deliberately uncalibrated: warm-up passed on all four,
+`detectable` 24 (M0), 49 (M3), ≥ 99 (M4, M7) nats per stuck phase, no errors.

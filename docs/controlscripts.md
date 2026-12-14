@@ -525,6 +525,16 @@ steps run late as usual.
 * A handler that is running is not interrupted.
 * All events of the script are dropped, whoever caused them, also presses of a button
   (section 2.1). Don't use it in a script that must not lose them.
+* **The handler must not rely on anything it may have dropped.** Whatever
+  was waiting in the queue may be gone: one-shots, `released` and `updated`
+  events, named events, results of measurements. A flag that one of those
+  handlers would have cleared may still be set. So the handler decides from
+  the present state alone: `is_held(..)` for conditions, the current values
+  of variables instead of their `updated` events, and its own flags checked
+  against both. Example: a condition released just before the timer, whose
+  `released` event was still queued, is dropped; the handler sees that
+  nobody holds it any more (`std/chemostat.rhai`: `state.stop` and
+  `stirring`; the level from `stir_override`'s current value).
 * Conditions and their holds are left alone: their release, if it has not
   happened yet, is still reported. If the sequence emits a condition, the
   handler must therefore check that it is not held any more, usually by
@@ -1558,7 +1568,7 @@ and `thermalized` after about 12 to 13 minutes (the new rule applied to the reco
 Moves the liquid. 5 s after the stirrer started (again), when it stirs
 steadily, the script emits the condition `chemostat.stirring`; scripts that
 measure the stirred culture hold it, and the stirrer does not stop while it is
-held. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
+held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
 pumps start: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
 for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
@@ -1571,7 +1581,7 @@ condition when the next cycle should begin, that begins a minute later.
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
-| `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run, it runs at this level instead of `stir_level`, at once. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
+| `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run **and somebody holds `stirring`**, it runs at this level instead of `stir_level`, at once; without a holder it is ignored, and the release of `stirring` returns to `stir_level`, so a value left behind cannot outlast the hold. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
 | `flow` | input | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it |
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after

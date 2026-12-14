@@ -7,9 +7,10 @@
 // hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
 //
-// While `stir_override` is 0 or more (set by another script, e.g. the stirring
-// monitor freeing a stuck bar, while it holds `stirring`), the stirrer runs at
-// that level instead of `stir_level`.
+// While `stir_override` is 0 or more and somebody holds `stirring` (e.g. the
+// stirring monitor freeing a stuck bar), the stirrer runs at that level instead
+// of `stir_level`; without a holder the override is ignored, so a value left
+// behind cannot outlast the hold.
 //
 // The pump rates may be set by the user or by another script. If the waste pump
 // would not keep up with the medium pump, its rate is raised.
@@ -60,6 +61,12 @@ fn handle_tick(info) {
         if state.minutes >= chemostat.cycle { state.minutes = 0; state.stop = true; }
         return;
     }
+    if state.stop && !is_held("stirring") {
+        // The release came, but this tick dropped it from the queue.
+        state.stop = false;
+        stop();
+        return;
+    }
     if state.stop || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
         if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
@@ -71,15 +78,21 @@ fn handle_tick(info) {
 
 // Nobody measures the stirred culture any more: stop now if the cycle wants to.
 fn handle_stirred(info) {
-    if state.stop { state.stop = false; stop(); }
+    if state.stop { state.stop = false; stop(); return; }
+    if state.stirring { hw.stir.level = chemostat.stir_level; }   // the override ends with the hold
 }
 
-// The override takes effect at once, but only while the stirrer is meant to run.
+// The override takes effect at once, but only while the stirrer is meant to run
+// (and somebody holds `stirring`).
 fn handle_override(info, value) {
-    if state.stirring { hw.stir.level = stir_now(); }
+    if state.stirring { hw.stir.level = stir_level_actual(); }
 }
 
-fn stir_now() { if chemostat.stir_override >= 0.0 { chemostat.stir_override } else { chemostat.stir_level } }
+// The level the stirrer should run at now: the override while somebody holds
+// `stirring`, else `stir_level`.
+fn stir_level_actual() {
+    if chemostat.stir_override >= 0.0 && is_held("stirring") { chemostat.stir_override } else { chemostat.stir_level }
+}
 
 fn stop() {
     state.stirring = false;
@@ -120,12 +133,12 @@ fn handle_pumped_out(info) { stir(); }
 fn stir() {
     if !state.stirring && chemostat.stir_level > 0.0 {
         state.stirring = true;
-        hw.stir.level = chemostat.stir_level;
+        hw.stir.level = stir_level_actual();
         steady_later();
         return;
     }
     state.stirring = chemostat.stir_level > 0.0;
-    hw.stir.level = chemostat.stir_level;
+    hw.stir.level = stir_level_actual();
 }
 
 fn steady_later() {
