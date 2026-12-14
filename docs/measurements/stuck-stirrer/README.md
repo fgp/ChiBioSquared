@@ -207,3 +207,8 @@ not used.
 the CLEAR band** plus the normal OD measurement (laser, CLEAR). Shorter
 wavelengths (A, B, and G with its blue) are avoided because they may be
 mutagenic.
+
+**A stuck bar does not move at all** (user, 2026-12-14, from many
+observations with the legacy software). So a test that leaves the stirrer
+off is a faithful stand-in for a stuck bar; the motor running under it
+changes nothing the optics see.
