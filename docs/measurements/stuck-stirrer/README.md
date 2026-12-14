@@ -352,3 +352,12 @@ the monitor was watching again at 00:36:19. The same as in the simulator.
 M7's stirred LED C readings saturate (65535 at gain index 10; side plates off):
 still far from the settled ones, so detection is unaffected. Statistics per
 reactor: `monitor/fetchdb.sh <dir>` then `monitor/monstats.py <dir>/experiment.sqlite`.
+
+**Does wiggling fix M4 sticking in the warm-up?** (Before wiggling, a bar
+stuck from the start was learned as the normal state.) Runs 11–13, M4
+(`monitor/warmup.py`): in every run M4 stuck during the warm-up; the still
+cycles were not learned and wiggles freed it. Run 11: 2 still cycles, freed
+after the 5 s wiggle; later 3 still cycles, freed after the 9 s one. Run 12:
+three single still cycles, each freed by the 1 s wiggle. Run 13: 2 still
+cycles, freed after the 5 s wiggle. All armed normally afterwards
+(`detectable` ≥ 99 on M4).

@@ -381,13 +381,21 @@ fn ll(n, s, q, mu, W, C) {
 // The evidence stuck : turning of the phase's readings so far.
 fn lam(m) {
     let L = 0.0;
-    for k in KINDS {
-        let n = state.n[k].to_float();
-        if n < 1.0 { continue; }
-        let v = vars(m, k);
-        L += ll(n, state.s[k], state.q[k], 0.0, v.W0, v.C0) - ll(n, state.s[k], state.q[k], m.mu[k], v.W1, v.C1);
-    }
+    for k in KINDS { L += lam_kind(m, k); }
     L
+}
+
+// The part of the phase's evidence from the readings of kind `k` (0 without any).
+fn lam_kind(m, k) {
+    let n = state.n[k].to_float();
+    if n < 1.0 { return 0.0; }
+    let v = vars(m, k);
+    ll(n, state.s[k], state.q[k], 0.0, v.W0, v.C0) - ll(n, state.s[k], state.q[k], m.mu[k], v.W1, v.C1)
+}
+
+// What the readings of each kind said, for the records: how many, and their evidence.
+fn parts(m) {
+    #{ n_o: state.n["o"], n_c: state.n["c"], lam_o: lam_kind(m, "o"), lam_c: lam_kind(m, "c") }
 }
 
 // The mean M and variance V of a stuck phase's evidence with n readings of each
@@ -461,7 +469,7 @@ fn judge() {
         }
         persist.model = m;
         stirring_monitor.stirring_stuck = m.p;
-        record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, freeing: m.stuck });
+        record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, freeing: m.stuck } + parts(m));
         return;
     }
 
@@ -480,7 +488,7 @@ fn judge() {
             } else {
                 `learning: ${m.n} of ${WARM} cycles (${m.still} in a row without a visible vortex)`
             };
-            record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), still: m.still });
+            record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), still: m.still, n_o: state.n["o"], n_c: state.n["c"] });
             return;
         }
         m.still = 0;
@@ -508,12 +516,13 @@ fn judge() {
         }
         persist.model = m;
         stirring_monitor.status = `learning: ${m.n} of ${WARM} cycles`;
-        record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c") });
+        record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), n_o: state.n["o"], n_c: state.n["c"] });
         return;
     }
 
     // The cycle's evidence, and the forward filter.
     let L = clamp(state.sum, -CLIP, CLIP);
+    let what = parts(m);                // (before learning changes the model)
     let pp = m.p * (1.0 - DELTA) + (1.0 - m.p) * EPS;
     let lo = clamp((pp / (1.0 - pp)).ln() + L, -500.0, 500.0);
     m.p = 1.0 / (1.0 + (-lo).exp());
@@ -556,7 +565,7 @@ fn judge() {
                               else if det < 0.3 { "cannot tell a stuck bar at this stirring level" } else { "watching" };
     let vo = vars(m, "o");
     let vc = vars(m, "c");
-    record(#{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, evidence: L,
+    record(what + #{ reads: reads.len(), first_o: first(reads, "o"), first_c: first(reads, "c"), sum: state.sum, evidence: L,
               mu_o: m.mu.o, mu_c: m.mu.c, w1_o: vo.W1, w1_c: vc.W1, c1_o: vo.C1, c1_c: vc.C1,
               w0_o: vo.W0, c0_o: vo.C0, c0_c: vc.C0 });
 }
