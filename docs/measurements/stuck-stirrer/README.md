@@ -286,3 +286,12 @@ The plain restart at 0.9 with the spin-up never freed it (4 of 4), a spin-up
 of 4 s at 1.0 neither (3 + 1 tries); every pulse train or irregular train
 tried first freed it (3 of 3), and in the first event the 0.25 s train after
 three slower ones.
+
+**Freeing: what the final version keeps (user, 2026-12-14).** Freeing need
+not be gentle. The final version keeps several methods and tries them in a
+random order, since other reactors and other bars may not behave like M4; it
+drops steps that never seem to work, especially long ones. Dropped so far: the
+steady spin-ups (0 of 4, and the plain restart at 0.9 at the start of each
+event, 0 of 4). Unstick v2 (run 8 on) tries 4 s pulse trains (2, 0.5, 0.1,
+0.05 s, irregular) in a random order, then 20 s ones: if the short ones work
+as well, they free the bar sooner.
