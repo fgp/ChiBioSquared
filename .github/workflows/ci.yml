@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    # TEMPORARY (stirring-monitor only, user 2026-12-15): CI off for this
+    # branch while it is iterated on the device. Revert before merging.
+    branches-ignore: [stirring-monitor]
   pull_request:
 
 env:
