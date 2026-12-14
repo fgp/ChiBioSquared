@@ -27,58 +27,60 @@ plan for what is left, and the ways to free a stuck bar with their risks.
 
 ## What exists (branch `stirring-monitor`)
 
-- `chemostat` emits the condition `chemostat.stirring` while the stirrer
-  still runs; whoever holds it gets a measurement of the stirred culture,
-  and the stirrer stops when nobody holds it any more.
-- `od` exports `raw` (mean of the 4 readings) and `spread` (their SD).
-- `scripts/std/stirring_monitor.rhai` learns, per reactor and stirring
-  level, how the stirred culture differs from the settled one (OD spread
-  ratio; LED C scatter ratio in the CLEAR band) and exports
-  `stirring_stuck` (0–1), `detectable` and a status. Two-state filter;
-  learning pauses while it believes the bar is stuck. Section 10.7a of
-  docs/controlscripts.md.
-- The simulator can stick a bar (`set_stir_stuck`); two tests cover
-  detection, release and "cannot tell".
-- Test scripts for the device: `monitor/chemostat_test.rhai` (fakes a
-  stuck bar by not switching the stirrer on), `monitor/unstick.rhai`
-  (freeing attempts, see below).
+The design is in [docs/stirring_monitor.md](../../stirring_monitor.md).
+In short:
+
+- `chemostat` emits the condition `stirring` 5 s after the stirrer starts;
+  holding it keeps the stirrer from stopping. While it is held, the
+  chemostat applies `stir_override` (−1: none). That is all it does for the
+  monitor.
+- `od` publishes `raw` and `spread` every cycle, also when uncalibrated.
+- `scripts/std/stirring_monitor.rhai` takes single OD and LED C readings in
+  each stirring phase (at least 2 of each, up to 8, until the evidence is
+  clear) and learns per reactor and stirring level how stirred readings
+  differ from settled ones (mean and scatter). A two-state filter, capped
+  at 4.7 nats per phase, gives `stirring_stuck`; `armed` is the chance to
+  notice a stuck bar within 3 cycles.
+- Response in two tiers: a **wiggle** while uncertain (1–9 s of pulses at
+  1.0, on-times 0.05–0.1 s, at the next stirring start), **stuck mode**
+  above 0.9 (a sweep of half-periods 0.02–0.1 s, 30 trains of 1 s per
+  round, a check after each round, until a vortex shows).
+- Tests in `crates/chibio-control/src/coordinator/tests/nextgen.rs`
+  (`stirring_monitor_*`); the simulator can stick a bar.
+- Device test scripts in `monitor/`: `chemostat_test.rhai` (can fake a
+  stuck bar), `sweep.rhai` (the long pulse sweep), `protocols.rhai`
+  (inching and lock-cycle attempts), analysis scripts (`monstats.py`,
+  `wigeff.py`, `timeline.py`, …). `chibio-hal-diag pwm-sweep` sweeps the
+  PWM frequency (diagnostics only, everything but the stirrer off).
 
 ## What works and what does not (water, 20 ml)
 
-- At 0.9 the vortex reaches the optics on all tested reactors; a stuck bar
-  is believed within about 5–10 cycles where LED C sees the vortex (M0,
-  M3, M7), with no false alarm in several reactor-hours so far.
+- At 0.9 the vortex reaches the optics on all tested reactors. The LED
+  decides every phase; the OD carries nothing on M0. No false stuck mode in
+  many reactor-hours; single still-looking phases on M0, M3 and M7 cost a
+  1–2 s wiggle about once every 1–2 h.
 - At 0.5 (legacy default) nothing tells a stuck bar from a turning one.
   Stuck-prone experiments therefore stir at 0.9 (user).
-- A bar that is stuck while the monitor learns is learned as "turning"
-  (M4). The monitor then says "cannot tell" at best.
+- M4 sticks often (about 10 wiggles an hour, 25–30 s/h). Short wiggles free
+  it most of the time; stuck mode starts about once every few hours, and
+  the sweep has freed it within minutes. A bar stuck for 2 h was freed by
+  the long sweep at 0.053–0.060 s (run 17).
+- A bar stuck during the warm-up is no longer learned as turning: the
+  warm-up wiggles free it first.
 
 ## Plan
 
-1. **Long device test** (running): all four reactors at 0.9 under the
-   monitor; a watcher runs `unstick` when the monitor says stuck. Collect
-   false alarms per reactor-day, detection delay, and which freeing
-   attempt works.
-2. **Freeing in the monitor** (after 1): once `stirring_stuck` > 0.9, the
-   reactor goes into a stuck state in which freeing takes precedence:
-   pause the chemostat's cycle (hold a condition it waits for), run the
-   attempts that worked in 1, gentlest first, with a check after each;
-   on success resume and let the filter release; on failure raise an
-   alert and retry after a back-off (e.g. 10 min, then hourly). Each
-   attempt and its outcome is recorded.
-3. **PWM frequency attempt** (last resort, needs a HAL change and the
-   user's sign-off): the PCA9685's frequency is one setting for the whole
-   reactor board (LEDs, UV, heater MOSFET, stirrer). The attempt switches
-   everything else off, sweeps the prescale for 10 s at a fixed duty,
-   restores 0x03 (also when it fails partway), and switches back on what
-   was on before. Only between measurements; heater off throughout.
-4. **Stuck during learning:** the status "cannot tell" should ask the
-   user to look at the bar. Optional: a learned value from another
-   reactor or an earlier experiment with the same medium as a prior.
-5. **Stir slowly instead of stopping** (user's idea, open): the user
+1. **Long device runs** (running): collect wiggle effort, stuck-mode
+   episodes and how long the sweep takes per episode.
+2. **If stuck mode does not free a bar:** the protocols in
+   `monitor/protocols.rhai`, then the PWM-frequency sweep (last resort;
+   everything but the stirrer off, prescale restored). Neither is in the
+   monitor yet; stuck mode has no end and no alert of its own (open).
+3. **Stir slowly instead of stopping** (user's idea, open): the user
    finds the lowest level at which the bar reliably keeps turning; then
    compare measuring at that level with stopping. Needs a spin-up when
    going up from the low level (HAL or chemostat).
+4. **Before merging:** the checklist above.
 
 ## Freeing options and their risks
 
@@ -86,9 +88,9 @@ plan for what is left, and the ways to free a stuck bar with their risks.
 |---|---|---|
 | Spin-up again (stop, legacy spin-up from rest) | the strongest start legacy uses | none; legacy does it at every start. Did not free M4 (3 tries) |
 | Pulse trains at 1.0 (on/off 2 s … 0.05 s) | shakes the bar with the field switching on and off | fast switching is outside legacy's sequences (user asked for it); the HAL's spin-up starts at each pulse and is cut short. **0.25 s freed M4** (after 2, 1, 0.5 s had not) |
-| Irregular pulses | as above, without a fixed rate | as above; untested on a real stuck bar |
+| Irregular pulses | as above, without a fixed rate | as above; random trains did not free a hard-stuck M4 in 2 h, a regular sweep did (run 17) |
 | Higher level | more torque | 1.0 is the legacy maximum; M4 got stuck at 1.0 in run 4 |
 | Reverse the stirrer | jolt the bar the other way | not possible: one low-side MOSFET, no H-bridge (Side board V1.3) |
-| PWM frequency sweep | may hit a mechanical resonance of fan and bar | changes all channels of the board at once, chip sleeps briefly, unknown fan behaviour; needs a HAL change; last resort (plan 3) |
+| PWM frequency sweep | may hit a mechanical resonance of fan and bar | changes all channels of the board at once, chip sleeps briefly, unknown fan behaviour; diagnostics tool `chibio-hal-diag pwm-sweep` exists, not yet tried on a stuck bar; last resort (plan 2) |
 | Move or tap the reactor | mechanical | needs a person; freed M4 once (run 3) |
 | Never stop (low level while measuring) | fewer starts from rest, where bars presumably stick | open (plan 5) |
