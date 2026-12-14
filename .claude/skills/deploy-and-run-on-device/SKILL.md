@@ -216,8 +216,11 @@ Or the HAL alone: `chibio-hal --backend real --socket-dir /tmp/chibio`, with
 **As services:** `deploy/chibiosq.service` (supervisor, sockets in
 `/run/chibio`, binaries from `/root/chibio/bin`,
 `Conflicts=chibio-legacy.service`) and `deploy/chibiosq-web.service`. They
-are installed but **disabled**; enabling them is cutover (docs/todos.md) and needs
-permission. Both read `/etc/default/chibiosq` (example:
+are installed and **enabled** (since 2026-12-14): the device boots into the
+new stack, so it is normally running. Stop it (`systemctl stop chibiosq-web
+chibiosq`) before running your own stack or hardware tests, and start it
+again when you are done. Don't disable them, or enable the legacy service,
+without asking. Both read `/etc/default/chibiosq` (example:
 `deploy/chibiosq.default`; usermanual §8.4), which on this device sets
 the values that differ from the units' defaults:
 ```
@@ -258,13 +261,14 @@ Only when nothing else helps (e.g. a wedged I2C bus or kernel driver).
 - **After:** ssh usually returns within ~1 minute, but can take much longer.
   Retry for **at least 30 minutes** (every 30 s at first, then every few
   minutes) before reporting the device as unreachable.
-- **Once back:** check that no stack is running (the legacy service is
-  disabled, so it should not have started). The
+- **Once back:** check that `chibiosq` and `chibiosq-web` started (they are
+  enabled) and the legacy service did not (it is disabled). The
   clock may be wrong until NTP syncs.
 
 ## 9. When you finish
 - Stop everything you started (stack, monitors, `journalctl -f`, test loops)
   unless the user asked for it to keep running. Leave the heater, stirrer and
   pumps off.
-- Leave the legacy service stopped, and the clock NTP-synchronised.
+- Leave the legacy service stopped, `chibiosq` and `chibiosq-web` running
+  (start them again if you stopped them), and the clock NTP-synchronised.
 - Report what ran where (host or device), and anything that looked wrong.
