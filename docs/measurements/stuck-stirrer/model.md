@@ -259,7 +259,7 @@ $$
   rising log-uniformly from 0.02 to 0.1 s in 180 steps (3 min per pass) (most releases followed pulses
   of 0.05–0.1 s; the longest that ever did was 0.43 s), going on across rounds
   and phases, then a
-  check that stops as soon as $|\Lambda| \ge 4$.
+  check that stops at once at $\Lambda \le -4$ (a vortex), and at $\Lambda \ge 4$ only once it has a reading of each kind (one OD reading can miss the vortex: M3).
 
 ## 4. Implemented (2026-12-15): the readings of a phase scored together
 

@@ -261,8 +261,10 @@ fn handle_reading(info, result) {
             // Clearly stirred: in stuck mode at once (the vortex is back), else once
             // the readings the model learns from are taken.
             if state.sum <= -STOP && (m.stuck || state.reads.len() >= MIN_READS) { state.done = true; }
-            // In stuck mode also once clearly still: back to the sweep.
-            if m.stuck && state.sum >= STOP { state.done = true; }
+            // In stuck mode also once clearly still, but only with a reading of
+            // each kind (one OD reading can miss the vortex: M3, 1 phase in 6):
+            // back to the sweep.
+            if m.stuck && state.sum >= STOP && state.n.o > 0 && state.n.c > 0 { state.done = true; }
         } else if state.reads.len() >= MIN_READS {
             state.done = true;
         }
