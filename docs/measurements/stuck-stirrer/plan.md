@@ -15,8 +15,10 @@ plan for what is left, and the ways to free a stuck bar with their risks.
   often the exports are written: on the device the monitor recorded
   `stirring_stuck`/`armed`/`detectable` several times a second during
   pulses; write them only when they change, or once per phase.
-- **Revert `.github/workflows/ci.yml`** (CI is off for this branch) and fix
-  the clippy warning in the monitor tests (`nextgen.rs:825`).
+- **Fix and re-enable CI.** CI is off for this branch (`branches-ignore:
+  [stirring-monitor]` in `.github/workflows/ci.yml`, commit db483d4): revert
+  that, fix what fails (at least the clippy warning in the monitor tests,
+  `nextgen.rs:825`), and merge only once CI passes on the branch.
 - The measurement scripts under `monitor/` stay in `docs/measurements/`; the
   test chemostat is not part of `scripts/std`.
 
