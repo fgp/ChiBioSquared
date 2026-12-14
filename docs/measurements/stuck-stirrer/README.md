@@ -277,7 +277,12 @@ Run 6 (10 s cycles, from 21:21 JST): the watcher runs `monitor/unstick.rhai`
 |---|---|---|---|---|---|
 | 20:41 (run 3, by hand) | M4 | (stuck since run 4) | fixed: spin-ups, 2, 1, 0.5 s | pulses 0.25 s (5th attempt) | 1 205 / 696 |
 | 21:48 | M4 | 7 (≈ 3 min), plus one isolated stuck cycle 12 cycles earlier that freed itself | pulses 2 s first | **pulses 2 s (1st attempt)** | 1 955 / 885 |
+| 22:04 | M4 | (watcher at 22:04:46) | spin-up first | spin-up: no; **pulses 0.05 s (2nd attempt)** | 2 219 / 1 233 |
+| 22:20 | M4 | (watcher at 22:20:06) | irregular first | **irregular (1st attempt)** | 1 858 / – |
 
 M4's turning LED ratio is ≈ 2.8, stuck 0.000–0.002: the detection was
-clear-cut. The plain check at 0.9 (stirrer restarted with spin-up) did not
-free it either time.
+clear-cut. Only M4 gets stuck (4 times since 20:41; M0, M3, M7 never in these runs).
+The plain restart at 0.9 with the spin-up never freed it (4 of 4), a spin-up
+of 4 s at 1.0 neither (3 + 1 tries); every pulse train or irregular train
+tried first freed it (3 of 3), and in the first event the 0.25 s train after
+three slower ones.
