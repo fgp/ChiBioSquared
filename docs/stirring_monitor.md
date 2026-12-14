@@ -479,9 +479,8 @@ level $t$ ([hal.md 4.3](hal.md#43-stirrer-spin-up)): 1.0 for 1.5 s, then
 pulse starts from 0, so every pulse starts a spin-up, cut short by the
 next off. Pulses are at 1.0, and the spin-up's first step is 1.0 for
 1.5 s, so a pulse up to 1.5 s long is exactly what it would be without the
-spin-up (the user: no bypass, every freeing pulse goes to 1.0 anyway). Only
-the longest wiggle on-times (up to 1.8 s at 9 s of effort) drop to 0.5 for
-their last part.
+spin-up (the user: no bypass, every freeing pulse goes to 1.0 anyway). All
+pulses now are at most 0.1 s, so none reaches the spin-up's later steps.
 
 Ending a train on a pulse instead of an off does not avoid the spin-up at
 the return to the stirring level. The last pulse started a spin-up; a new
