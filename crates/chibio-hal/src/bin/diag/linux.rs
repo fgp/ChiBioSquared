@@ -11,7 +11,11 @@
 //! Subcommands: `probe` (read-only, repeatable), `outputs` (LEDs, laser,
 //! stirrer, pumps, short heater pulses with an IR cut-off), `stress`
 //! (interleaved operations on several slots from one thread per slot), `jam`
-//! (stop the watchdog deliberately, observe, resume and recover).
+//! (stop the watchdog deliberately, observe, resume and recover), `pwm-sweep`
+//! (stuck-stirrer test: the stirrer at a fixed duty through every PWM
+//! prescale of the reactor chip, with checks whether the bar turns; the one
+//! place that changes a PWM frequency, restored to the legacy `0x03` at the
+//! end and before every check).
 //!
 //! Safety limits are hard-coded here (CLAUDE.md): stirrer 0.5 with the legacy
 //! spin-up, pumps ≤ 2 s, heater pulses ≤ 1 s at ≤ 0.3 duty with the IR
@@ -72,6 +76,25 @@ enum Cmd {
     Jam {
         #[arg(long, default_value_t = 5.0)]
         off_secs: f64,
+    },
+    /// Stuck-stirrer test (docs/measurements/stuck-stirrer/): on the first
+    /// `--slots` entry, the stirrer at `--level` for `--each-s` at every
+    /// reactor prescale from `--from` to `--to` (everything else off), and
+    /// every `--check-every` prescales a check at the legacy prescale
+    /// (spin-up, 0.9, two laser OD shots; the bar turns if the OD reading
+    /// drops below 0.8 × the reading with the stirrer off). Stops at the
+    /// first check that sees the bar turn.
+    PwmSweep {
+        #[arg(long, default_value_t = 3)]
+        from: u8,
+        #[arg(long, default_value_t = 255)]
+        to: u8,
+        #[arg(long, default_value_t = 0.5)]
+        level: f64,
+        #[arg(long, default_value_t = 5.0)]
+        each_s: f64,
+        #[arg(long, default_value_t = 10)]
+        check_every: u32,
     },
     /// Run `HalCore<RealBackend>` (the core drives the
     /// watchdog): scan, temperatures, leases, a laser measurement, stirrer
@@ -218,6 +241,9 @@ pub fn main() -> Result<()> {
         Cmd::Stress { iterations } => stress(&be, &slots, iterations, &stats, &wd),
         Cmd::Jam { off_secs } => jam(&be, &slots, off_secs, &stats, &wd),
         Cmd::EmergencyOff => emergency_off(&be, &slots),
+        Cmd::PwmSweep { from, to, level, each_s, check_every } => {
+            pwm_sweep(&be, slots[0], from, to, level, each_s, check_every, &stats)
+        }
         Cmd::Core => unreachable!(),
     };
     // Everything off, always.
@@ -291,6 +317,113 @@ fn ir(h: &mut RealSlot, st: &Stats) -> Result<f64> {
         bail!("implausible IR temperature {t}");
     }
     Ok(t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pwm_sweep(
+    be: &RealBackend,
+    slot: Slot,
+    from: u8,
+    to: u8,
+    level: f64,
+    each_s: f64,
+    check_every: u32,
+    st: &Stats,
+) -> Result<()> {
+    if !(0.0..=1.0).contains(&level) || !(0.5..=20.0).contains(&each_s) || from < 3 || to < from {
+        bail!("level in [0, 1], each-s in [0.5, 20], 3 <= from <= to");
+    }
+    let mut h = be.slot(slot);
+    if !st.time("probe", || h.probe())? {
+        bail!("{slot}: empty");
+    }
+    println!("{slot}: id {}", st.time("read_device_id", || h.read_device_id())?);
+    println!("{slot}: init {:?}", st.time("init", || h.init())?);
+    let r = sweep_inner(&mut h, slot, from, to, level, each_s, check_every, st);
+    // Always back to the legacy PWM frequency, everything off.
+    let back = st.time("prescale", || h.diag_set_reactor_prescale(0x03));
+    let off = st.time("all_off", || h.all_off());
+    println!("{slot}: prescale back to 0x03: {back:?}, all off: {off:?}");
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_inner(
+    h: &mut RealSlot,
+    slot: Slot,
+    from: u8,
+    to: u8,
+    level: f64,
+    each_s: f64,
+    check_every: u32,
+    st: &Stats,
+) -> Result<()> {
+    // Laser as in the legacy OD measurement: 0.5, CLEAR, gain 1, 255 steps.
+    let od_shot = SpectrumShot { bands: vec![Band::Clear], gain: 1, steps: 255 };
+    let od = |h: &mut RealSlot| -> Result<f64> {
+        st.time("set_output", || h.set_output(Output::Laser650, 0.5))?;
+        let mut sum = 0.0;
+        for _ in 0..2 {
+            sum += st.time("spectrum", || h.read_spectrum(&od_shot))?.counts[0] as f64;
+        }
+        st.time("set_output", || h.set_output(Output::Laser650, 0.0))?;
+        Ok(sum / 2.0)
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    let base = od(h)?;
+    println!("{slot}: OD reading with the stirrer off: {base:.0}");
+    let check = |h: &mut RealSlot, after: &str| -> Result<bool> {
+        st.time("prescale", || h.diag_set_reactor_prescale(0x03))?;
+        st.time("set_output", || h.set_output(Output::Stir, 1.0))?;
+        std::thread::sleep(Duration::from_millis(1500));
+        st.time("set_output", || h.set_output(Output::Stir, 0.9))?;
+        std::thread::sleep(Duration::from_secs(4));
+        let m = od(h)?;
+        st.time("set_output", || h.set_output(Output::Stir, 0.0))?;
+        let turns = m < 0.8 * base;
+        println!("{slot}: check after {after}: OD reading at 0.9 {m:.0} ({:.2} of off): {}", m / base, if turns { "TURNS" } else { "still" });
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(turns)
+    };
+    if check(h, "nothing")? {
+        return Ok(());
+    }
+    let mut since = 0;
+    for p in from..=to {
+        let hz = 25e6 / (4096.0 * (p as f64 + 1.0));
+        println!("{slot}: prescale {p} ({hz:.1} Hz), stirrer {level} for {each_s} s");
+        // Only the stirrer may run at an odd PWM frequency: every other output
+        // of the reactor chip off (read back) before the change. The laser
+        // (DAC) and the pumps (their own chip) are not affected, and off too.
+        others_off(h, st)?;
+        st.time("prescale", || h.diag_set_reactor_prescale(p))?;
+        st.time("set_output", || h.set_output(Output::Stir, level))?;
+        std::thread::sleep(Duration::from_secs_f64(each_s));
+        st.time("set_output", || h.set_output(Output::Stir, 0.0))?;
+        since += 1;
+        if (since >= check_every || p == to) && check(h, &format!("prescale {p}"))? {
+            return Ok(());
+        }
+        if since >= check_every {
+            since = 0;
+        }
+    }
+    println!("{slot}: still stuck after the whole sweep");
+    Ok(())
+}
+
+/// Every output but the stirrer off: heater, UV, the LEDs (reactor chip, read
+/// back), the laser and the pumps.
+fn others_off(h: &mut RealSlot, st: &Stats) -> Result<()> {
+    let mut outs = vec![Output::Heat, Output::Uv, Output::Laser650];
+    outs.extend(Led::ALL.iter().map(|&l| Output::Led(l)));
+    for o in outs {
+        st.time("set_output", || h.set_output(o, 0.0))?;
+    }
+    for p in PumpId::ALL {
+        st.time("set_pump", || h.set_pump(p, PumpDrive::Off))?;
+    }
+    Ok(())
 }
 
 fn outputs(be: &RealBackend, slots: &[Slot], heat: bool, pumps: bool, stir: bool, st: &Stats) -> Result<()> {

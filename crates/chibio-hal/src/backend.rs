@@ -241,6 +241,17 @@ impl RealSlot {
     }
 }
 
+impl RealSlot {
+    /// **Diagnostics only** (`chibio-hal-diag pwm-sweep`, never through the
+    /// HAL): sets the prescale of the reactor PCA9685, i.e. the PWM frequency
+    /// of every reactor output (≈ 25 MHz / (4096 × (prescale + 1)); legacy
+    /// `0x03` ≈ 1526 Hz). [`SlotBackend::init`] restores the legacy prescale;
+    /// until then [`SlotBackend::power_lost`] reports a power loss.
+    pub fn diag_set_reactor_prescale(&mut self, prescale: u8) -> Result<(), BackendError> {
+        self.burst(Retry::Standard, |d| pca9685::set_prescale(d, pca9685::REACTOR_ADDR, prescale))
+    }
+}
+
 impl SlotBackend for RealSlot {
     fn slot(&self) -> Slot {
         self.slot
