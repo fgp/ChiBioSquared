@@ -10,8 +10,11 @@ plan for what is left, and the ways to free a stuck bar with their risks.
   `std/stirring_monitor.rhai` (every single reading: `kind`, `d`, `raw`,
   `t_read`; per phase: `reads`, `first_o`, `first_c`, `sum`, `n_o`, `n_c`,
   `lam_o`, `lam_c`, the model parameters `mu_*`, `w*`, `c*`). Keep at most
-  what a user needs: the exports (`stirring_stuck`, `armed`, `detectable`,
-  `status`) and one record per wiggle or stuck-mode round. Also check how
+  what a user needs: the exports `stirring_stuck`, `armed` and `status`, and
+  one record per wiggle or stuck-mode round. `detectable` (expected evidence
+  of a stuck phase, nats) is a diagnostic that `armed` already turns into the
+  user-facing number: don't record it; drop the export, or keep it only
+  unrecorded and advanced (the status still uses it internally). Also check how
   often the exports are written: on the device the monitor recorded
   `stirring_stuck`/`armed`/`detectable` several times a second during
   pulses; write them only when they change, or once per phase.
