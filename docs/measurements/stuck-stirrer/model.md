@@ -233,3 +233,13 @@ $$
   $\text{armed} = \Phi\big((N e_1 - R)/\sqrt{N w}\big)$.
   Expected detection: about $R / e_1$ cycles, with $e_1 \le \min(4, -\ln\pi)$:
   about 5 cycles at $\pi = 0.05$.
+* **Shaking** (user's design): from $p \ge 10^{-4}$ on (after one
+  stuck-looking cycle; turning keeps $p \approx 10^{-7}$) the monitor sets
+  `chemostat.shake` $= \mathrm{clip}_{[2,30]}\big(2 + 4\,(\mathrm{logit}\,p - \mathrm{logit}\,10^{-4})/3\big)$
+  seconds; the chemostat runs that pulse train at its next start of the
+  stirrer. A false positive costs a few seconds of pulses.
+* **$\pi$** starts at 0.01, floor 0.002 (with up to 8 readings a turning
+  bar rarely looks still in all), and learns only from cycles whose prior
+  belief is below $10^{-4}$: an isolated still-looking cycle raises it, a run
+  of them (a stuck bar, M4 run 9: $\pi$ rose from 0.035 to 0.12 and slowed
+  the detection to 8 cycles) does not.

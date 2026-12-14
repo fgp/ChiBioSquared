@@ -60,12 +60,19 @@ const EPS = 0.00001;                     // P(turning -> stuck) per cycle; sets 
 const DELTA = 0.01;                      // P(stuck -> turning) per cycle
 const CLIP = 4.0;                        // nats: cap of the evidence, per reading and per cycle
 const WINS = 3.0;                        // learning winsorises at 3 SD
-const PI0 = 0.05;                        // the share of turning cycles that look stuck: start
-const PI_MIN = 0.02;
+const PI0 = 0.01;                        // the share of turning cycles that look stuck: start
+const PI_MIN = 0.002;                    //   (up to 8 readings: a turning bar rarely looks still in all)
 const PI_MAX = 0.9;
 const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log); c covers the
                                          // offset of about +0.002 seen between two LED shots
 const FLOOR1 = #{ o: 0.003, c: 0.003 };  // the least SD of a stirred reading (log)
+// Shaking: as soon as the bar may be stuck, the chemostat is asked to shake it
+// when it next starts the stirrer (`chemostat.shake`, seconds); the effort grows
+// with the belief. A turning bar keeps the belief near 1e-7.
+const P_SHAKE = 0.0005;                  // shake from this belief on (one still-looking cycle)
+const SHAKE_MIN = 1.0;                   // s: the first attempt
+const SHAKE_STEP = 4.0;                  // s more per 3 nats (about one stuck cycle)
+const SHAKE_MAX = 30.0;                  // s
 const VISIBLE = 5.0;                     // warm-up: a cycle counts only if a reading is this many
                                          //   still SDs from the settled one (the bar may be stuck)
 const SHIFT = 1.0;                       // a stirred reading tells only if its mean is this many SD
@@ -81,6 +88,7 @@ state.recv = 0;                          //   from an earlier phase (chemostat r
 state.next = "o";                        // the kind of the next reading
 state.reads = [];                        // this phase's readings: [kind, d]
 state.tries = 0;                         // readings asked for this phase
+state.t0 = 0.0;                          // when `stirring` came
 state.sum = 0.0;                         // their evidence
 state.done = false;                      // enough readings this phase
 state.settled = #{};                     // this cycle's settled readings
@@ -89,6 +97,7 @@ state.settled = #{};                     // this cycle's settled readings
 
 fn handle_stirring(info) {
     state.gen += 1;
+    state.t0 = now();
     state.phase = "stirring";
     state.reads = [];
     state.tries = 0;
@@ -133,6 +142,7 @@ fn handle_reading(info, result) {
     if r != () && r > 0.0 && m.len() > 0 && kind in m.ref {
         let d = r.ln() - m.ref[kind];
         state.reads.push([kind, d]);
+        record(#{ kind: kind, d: d, raw: r, t_read: now() - state.t0 });
         if m.n >= WARM {
             state.sum += evidence(m, kind, d);
             if state.sum <= -CLIP { state.done = true; }     // clearly stirred
@@ -267,6 +277,9 @@ fn expected(m, k) {
     min(0.5 * ((vv[1] / vv[0]).ln() + vv[0] / vv[1] + mu * mu / vv[1] - 1.0), CLIP)
 }
 
+// Ask the chemostat to shake the bar for about `s` seconds at its next start.
+fn shake(s) { chemostat.shake = clamp(s, SHAKE_MIN, SHAKE_MAX); }
+
 // `armed`: the chance that a bar stuck from now on is believed stuck (p > 0.9)
 // within ARMED_CYCLES cycles. One stuck cycle's evidence S is the sum of
 // MAX_READS readings (half of each kind); under "stuck" a reading's evidence is
@@ -340,6 +353,7 @@ fn judge() {
         if !visible {
             m.still += 1;
             persist.model = m;
+            if m.still < WARM { shake(SHAKE_MIN + SHAKE_STEP * (m.still - 1)); }
             stirring_monitor.status = if m.still >= WARM {
                 `no vortex seen in ${m.still} cycles: the bar may be stuck, or the vortex not reach the optics at this level`
             } else {
@@ -387,7 +401,9 @@ fn judge() {
     m.p = 1.0 / (1.0 + (-lo).exp());
 
     // Learn the model of stirred readings, paused in proportion to the belief.
-    let a = (1.0 - m.p) / TAU;
+    // pi learns only from cycles that come while the bar is believed to turn:
+    // an isolated still-looking cycle raises it, a run of them (stuck) not.
+    let a = if pp < P_SHAKE { 1.0 / TAU } else { 0.0 };
     m.pi = clamp(m.pi + a * (r - m.pi), PI_MIN, PI_MAX);
     let ar = (1.0 - m.p) * (1.0 - r) / TAU_R;
     for rd in reads {
@@ -400,6 +416,9 @@ fn judge() {
 
     persist.model = m;
     stirring_monitor.stirring_stuck = m.p;
+    if m.p >= P_SHAKE {
+        shake(SHAKE_MIN + SHAKE_STEP * ((m.p / (1.0 - m.p)).ln() - (P_SHAKE / (1.0 - P_SHAKE)).ln()) / 3.0);
+    }
     stirring_monitor.detectable = det;
     stirring_monitor.armed = armed(m);
     stirring_monitor.status = if m.p > 0.9 { "the stir bar is stuck" }
