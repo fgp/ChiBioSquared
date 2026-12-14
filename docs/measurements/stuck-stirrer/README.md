@@ -267,3 +267,17 @@ readings; freed if the mean drops by 20 % or the spread grows 5×):
 One case only; whether the fast train or the accumulated shaking freed it
 is open. Every pulse starts from 0, so the HAL's spin-up begins at each
 and is cut short by the off.
+
+## Stuck-bar events in the monitor runs (0.9, water, 20 ml)
+
+Run 6 (10 s cycles, from 21:21 JST): the watcher runs `monitor/unstick.rhai`
+(attempts in random order) when `stirring_stuck` > 0.9.
+
+| When (JST) | Reactor | Stuck cycles before p > 0.9 | Order tried | Freed by | Check after: OD mean / sd |
+|---|---|---|---|---|---|
+| 20:41 (run 3, by hand) | M4 | (stuck since run 4) | fixed: spin-ups, 2, 1, 0.5 s | pulses 0.25 s (5th attempt) | 1 205 / 696 |
+| 21:48 | M4 | 7 (≈ 3 min), plus one isolated stuck cycle 12 cycles earlier that freed itself | pulses 2 s first | **pulses 2 s (1st attempt)** | 1 955 / 885 |
+
+M4's turning LED ratio is ≈ 2.8, stuck 0.000–0.002: the detection was
+clear-cut. The plain check at 0.9 (stirrer restarted with spin-up) did not
+free it either time.
