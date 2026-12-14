@@ -3,6 +3,11 @@
 Question: does the OD reading differ between stirred and settled liquid, so
 that a stuck stir bar shows up as "settled while it should be stirred"?
 
+
+**The reactor that sticks:** M4, device ID `49163623021729157794` (slot M4
+since 2026-12-10, before that M0). Every stuck bar in these runs except
+three single still phases (one each on M3 and M7) was on this reactor.
+
 ## How the OD is measured
 
 * Legacy (`app.py`, `runExperiment`): stirrer off, 5 s settle, then 4 ×
