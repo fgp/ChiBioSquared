@@ -89,7 +89,6 @@ supervisor take them over. Lanes: `api`, `lifecycle`, `measure`.
 | 25 | `join_experiment(experiment) -> ()` | Lane(lifecycle) | always | STOP |
 | 26 | `leave_experiment() -> ()` | Lane(lifecycle) | always | STOP |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE |
-| 31 | `script_info(path) -> ScriptInfo` (phase B) | Lane(api) | read | DEFAULT |
 
 Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 
@@ -127,7 +126,7 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
 | 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT; removed in phase B (`sysconfig`) |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; moves to the reactor in phase B |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; removed in phase B (the reactors write declarations to the database) |
 
 Removed (ids free): `experiment_history`.
 
@@ -148,6 +147,7 @@ the datastore's own thread, not a lane.
 | 2 | `append(AppendBatch)` | OneWay | — | — | reactor |
 | 3 | `publish(StatePublish)` | OneWay | — | — | reactor |
 | 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor |
+| 5 | `script_info(ScriptDeclarations)` (phase B) | OneWay | — | — | reactor |
 | 10 | `open(device, folder) -> Loaded` | Lane(store) | always | STOP | reactor |
 | 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | supervisor |

@@ -851,12 +851,17 @@ configuration.
 queue or the RPC service (user, 2026-12-15: "never"). Clients get paths
 from `sysconfig` and `experiment_config`. A script's declarations (title,
 description, standard flag, `needs`, `owns`, its variables) need it
-compiled, so they come from a reactor: `script_info(path) -> ScriptInfo`
-on the reactor's `api` lane. The set-up page already asks one reactor
-(`/reactors/{id}/library`); with an experiment open the reactor compiles
-the experiment's copy, which is what it can join. The supervisor's
-`library` and `script_info` go, and with them its use of Rhai; the RPC
-service never links Rhai.
+compiled, and only reactors compile scripts. So the reactors put them into
+the experiment database (user, 2026-12-15): when a reactor starts with an
+experiment open, or is told about a new one (`join_experiment`), it
+compiles every script of the experiment's copy whose hash has no
+declarations yet and sends them to the datastore (`script_info`, one-way,
+one script per message). The database keeps them per hash, next to the
+script's path and hash; several reactors sending the same script store it
+once. The web and `chibioctl` read them from the database like any other
+committed data. A script whose compile fails gets its error stored
+instead. The supervisor's `library` and `script_info` go, and with them
+its use of Rhai; the RPC service never links Rhai.
 
 Until phase B there is no RPC service: the supervisor's `library` and
 `script_info` stay as they are and are removed in WP6/WP7.
@@ -1359,8 +1364,8 @@ thread is created to answer a command; the reactor's `api` lane may wait
 for a compile at a join (rare, accepted); the request deadline stays;
 scripts are copied into the experiment folder at creation and only their
 hashes go into the database; `sysconfig` holds only system-wide settings,
-`experiment_config` the per-experiment ones; script declarations come
-from the reactor's `script_info`.
+`experiment_config` the per-experiment ones; the reactors write the
+scripts' declarations into the experiment database.
 
 ### 12.1 The per-lease sequence number
 
