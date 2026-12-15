@@ -12,6 +12,7 @@ members = [
     "crates/chibio-api",
     "crates/chibio-clock",
     "crates/chibio-rpc",
+    "crates/chibio-cq",
     "crates/chibio-hal-core",
     "crates/chibio-hal",
     "crates/chibio-sim",
@@ -34,6 +35,7 @@ publish = false
 chibio-api = { path = "crates/chibio-api" }
 chibio-clock = { path = "crates/chibio-clock" }
 chibio-rpc = { path = "crates/chibio-rpc" }
+chibio-cq = { path = "crates/chibio-cq" }
 chibio-hal-core = { path = "crates/chibio-hal-core" }
 chibio-sim = { path = "crates/chibio-sim" }
 chibio-control = { path = "crates/chibio-control" }

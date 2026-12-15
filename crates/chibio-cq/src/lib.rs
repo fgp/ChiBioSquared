@@ -1,0 +1,77 @@
+//! The command queue: the transport between the stack's processes
+//! (docs/proposal-rpc-redesign.md, section 5).
+//!
+//! * Unix sockets of type `SOCK_SEQPACKET`: one message per `send`, one per
+//!   `recv`, never a partial one ([`sock`]).
+//! * A fixed little-endian header and a body ([`wire`]). The core is
+//!   codec-agnostic (bodies are `&[u8]`); services use MessagePack with
+//!   named fields ([`encode`], [`decode`]).
+//! * Sends never block: a full buffer is an error. On a request the caller
+//!   gets [`NotDelivered::Busy`]; on a reply or stream item the server
+//!   closes the connection.
+//! * Every request carries an absolute `CLOCK_MONOTONIC` deadline
+//!   ([`MonoNs`]); the server drops expired `read`/`mutate` requests,
+//!   never `always`/`safety` ones.
+//! * Servers ([`Server`]) have one dispatcher thread per listener and fixed
+//!   lanes; no thread is ever created to answer a request.
+//! * Clients: [`CqClient`] (blocking, one connection per thread),
+//!   [`CqListen`] (subscriptions) and, with the `tokio` feature, `CqMux`
+//!   (many calls in flight on one connection).
+//!
+//! # Choices this crate makes where the design is silent
+//!
+//! * **The hello's answer** is a reply (kind 3) with request id 0: status
+//!   `Ok` with a [`wire::HelloReply`], or status `Refused`
+//!   ([`RefuseReason::ProtocolError`], with the mismatch in the detail),
+//!   after which the server closes the connection. Request ids of calls
+//!   start at 1.
+//! * **Stream items** use the reply header (kind 4, status `Ok`, the listen
+//!   command echoed); their request id is the item's number from 1.
+//! * **Refusal bodies** are a MessagePack [`Refusal`] (`reason`, `detail`).
+//!   Besides the reasons the design lists there is
+//!   [`RefuseReason::Dropped`]: a [`Responder`] dropped without an answer
+//!   (or whose handler panicked). The mapping of refusals to the
+//!   `chibio-api` errors (`Timeout`, `Unavailable`, `Internal`) belongs to
+//!   the adapters (WP2); this crate returns [`CqError::Refused`].
+//! * **A message kind that doesn't fit the method's class** (a call for a
+//!   one-way method or the reverse) is refused with `ProtocolError` (calls)
+//!   or dropped with a warning (one-way messages); the connection stays.
+//!   Malformed messages close it.
+//! * **Slow handlers on a dispatcher** (`Inline`, `Deferred`, `OneWay`,
+//!   `Listen` taking more than 5 ms) are logged with a warning and counted
+//!   ([`ServerStats::slow_handlers`]) in every build, instead of a
+//!   `debug_assert!`: a panic would kill the dispatcher (its listener stops
+//!   answering) and make debug-build tests flaky on a loaded host, where
+//!   preemption alone can exceed 5 ms.
+//! * **Handler panics** are caught on dispatchers and lanes; the responder
+//!   then refuses with `Dropped`.
+//! * **A dead reused connection** (`EPIPE`, `ECONNRESET` on send, e.g.
+//!   after a server restart) is reconnected once and the message sent
+//!   again. This is not a retry: the failed send provably delivered
+//!   nothing.
+//! * **The `sender` field** is compared with `SO_PEERCRED` only for a debug
+//!   log: a socket inherited across `fork` legitimately differs.
+//! * **Send buffers** on the server: the stack listener's connections
+//!   [`sock::CALL_BUFFER`], the external listener's (multiplexed)
+//!   [`sock::STREAM_BUFFER`]; a connection that subscribes is raised to the
+//!   stream buffer. All configurable on the [`ServerBuilder`].
+
+pub mod client;
+pub mod codec;
+pub mod mono;
+#[cfg(feature = "tokio")]
+pub mod mux;
+pub mod server;
+pub mod sock;
+pub mod wire;
+
+pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered};
+pub use codec::{CodecError, decode, encode};
+pub use mono::MonoNs;
+#[cfg(feature = "tokio")]
+pub use mux::CqMux;
+pub use server::{
+    Class, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
+    StreamSink,
+};
+pub use wire::{MAX_MESSAGE, MAX_REPLY_BODY, MAX_REQUEST_BODY, Refusal, RefuseReason};
