@@ -3,7 +3,7 @@
 
 import { html, useState, useEffect } from '../lib.js';
 import { get, post, describe } from '../api.js';
-import { Action, Badge, Banner, Card, KV, confirm, toast } from '../ui.js';
+import { Action, Banner, Card, KV, confirm, toast } from '../ui.js';
 import { experiment, reactors } from '../store.js';
 import { href } from '../main.js';
 
@@ -32,7 +32,7 @@ export function useLibrary(r) {
 }
 
 const configOf = (lib, sel) => ({
-  scripts: lib.filter((l) => sel.has(l.name)).map((l) => ({ name: l.name, source: { kind: 'library', path: l.path } })),
+  scripts: lib.filter((l) => sel.has(l.name)).map((l) => ({ name: l.name, path: l.path })),
 });
 
 /** Validation of the selection by the backend (debounced): {errors, warnings} or null. */
@@ -143,8 +143,7 @@ export function Setup({ r }) {
       <table class="su-table">
         <thead><tr><th>Controller</th><th>Script</th></tr></thead>
         <tbody>${cfg.map((s) => html`<tr><td><b>${s.name}</b></td>
-          <td class="muted">${s.source?.kind === 'library' ? s.source.path : JSON.stringify(s.source)}
-            ${s.source?.kind === 'library' && html` <${Badge} tone="off">library<//>`}</td></tr>`)}</tbody>
+          <td class="muted">${s.path}</td></tr>`)}</tbody>
       </table>
     <//>`;
   }

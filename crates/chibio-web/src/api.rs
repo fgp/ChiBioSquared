@@ -34,7 +34,8 @@
 //! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | `set_experiment_notes` (also after the end; ≤ 64 KiB) |
 //! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | the experiment database (read-only), and for the current experiment the records the datastore holds ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `updates` |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
-//! | `GET  /experiments/{folder}/data.zip` | `export_csv` and `experiment_state`, as one archive |
+//! | `GET  /experiments/{folder}/data.zip` | `export_csv`, `experiment_state` and the experiment's scripts (its folder and database, read-only), as one archive |
+//! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library, as text (a warning line on top if it differs from the recorded hash) |
 //! | `GET  /experiments/{folder}/export.csv?device=` | `export_csv`, then streams the file |
 //! | `GET  /experiments/{folder}/export/{file}` | `export_csv`, then streams that file (only paths the supervisor names) |
 //!
@@ -100,6 +101,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/experiments/{folder}/history", get(history_range))
         .route("/experiments/{folder}/state", get(experiment_state))
         .route("/experiments/{folder}/data.zip", get(data_zip))
+        .route("/experiments/{folder}/scripts/{*path}", get(experiment_script))
         .route("/experiments/{folder}/export.csv", get(export_csv_download))
         .route("/experiments/{folder}/export/{file}", get(export_file))
         .fallback(|| async { ApiError::not_found("no such endpoint") })
@@ -276,21 +278,59 @@ async fn export_csv_download(
     }
 }
 
-/// All data of an experiment as a zip archive: the CSV file of every reactor
-/// and the experiment's state (`settings.json`).
+/// All data of an experiment as a zip archive: the CSV file of every reactor,
+/// the experiment's state (`settings.json`) and its scripts (`scripts/`, the
+/// experiment's copy of the library, paths kept).
 async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response> {
-    let folder = experiment_info(&s, &folder).await?.file.folder;
+    let info = experiment_info(&s, &folder).await?;
+    let folder = info.file.folder.clone();
     let sup = s.backend.sup().await?;
     let state = sup.experiment_state(Some(folder.clone())).await?;
     let settings = serde_json::to_vec_pretty(&state)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
     let csv = sup.export_csv(ExportRequest { experiment: Some(folder.clone()), devices: None }).await?;
     let files = csv.files.into_iter().map(std::path::PathBuf::from).collect();
-    let mut resp = Response::new(crate::archive::stream(&folder, files, vec![("settings.json".into(), settings)]));
+    let mut extra = vec![("settings.json".to_string(), settings)];
+    extra.extend(experiment_scripts(info).await?.into_iter().map(|t| (format!("scripts/{}", t.path), t.text.into_bytes())));
+    let mut resp = Response::new(crate::archive::stream(&folder, files, extra));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{folder}.zip\"")) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
+    Ok(resp)
+}
+
+/// The scripts of an experiment's copy of the library, read from its folder
+/// and checked against the hashes in its database (read-only,
+/// `chibio-store-read`, which also words the warnings): a file that
+/// differs comes with a warning line on top, a missing one as a
+/// placeholder. Never an error because of a file: only a join refuses one.
+async fn experiment_scripts(info: ExperimentInfo) -> ApiResult<Vec<chibio_store_read::ScriptText>> {
+    let texts = tokio::task::spawn_blocking(move || -> ControlResult<Vec<chibio_store_read::ScriptText>> {
+        let r = chibio_store_read::DbReader::open(std::path::Path::new(&info.db_path)).map_err(db_error)?;
+        chibio_store_read::experiment_script_texts(std::path::Path::new(&info.path), r.connection()).map_err(db_error)
+    })
+    .await
+    .map_err(|e| ControlError::Internal { message: format!("scripts: {e}") })??;
+    for t in &texts {
+        if let Some(p) = &t.problem {
+            tracing::warn!(script = %t.path, "experiment script: {p}");
+        }
+    }
+    Ok(texts)
+}
+
+/// One script of an experiment as text (`path` under its `scripts/`), as
+/// the export has it (see [`experiment_scripts`]).
+async fn experiment_script(State(s): S, Path((folder, path)): Path<(String, String)>) -> ApiResult<Response> {
+    let info = experiment_info(&s, &folder).await?;
+    let t = experiment_scripts(info)
+        .await?
+        .into_iter()
+        .find(|t| t.path == path)
+        .ok_or_else(|| ApiError::not_found(format!("script {path}")))?;
+    let mut resp = Response::new(Body::from(t.text));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     Ok(resp)
 }
 

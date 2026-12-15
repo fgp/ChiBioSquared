@@ -196,3 +196,96 @@ fn a_resume_refuses_an_altered_copy() {
     assert!(matches!(c.activate_script("v"), Err(ControlError::InvalidState { .. })));
     assert!(c.store().get("v.x").is_err(), "nothing of the altered script was loaded");
 }
+
+/// A link to the datastore that keeps every message as the command queue
+/// encodes it (MessagePack), in both directions.
+struct Recording {
+    inner: LocalDatastore,
+    bytes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl Recording {
+    fn keep<T: serde::Serialize>(&self, what: &str, v: &T) {
+        let b = chibio_cq::codec::encode(v).unwrap();
+        self.bytes.lock().unwrap().push((what.to_string(), b));
+    }
+}
+
+impl DatastoreLink for Recording {
+    fn append(&self, batch: &chibio_store_read::AppendBatch) -> Result<(), chibio_cq::services::datastore::SendFailure> {
+        self.keep("append", batch);
+        self.inner.append(batch)
+    }
+    fn publish(&self, state: &chibio_store_read::StatePublish) -> Result<(), chibio_cq::services::datastore::SendFailure> {
+        self.keep("publish", state);
+        self.inner.publish(state)
+    }
+    fn open(&self, device: &DeviceId, folder: &str) -> chibio_api::control::ControlResult<chibio_store_read::Loaded> {
+        let r = self.inner.open(device, folder);
+        if let Ok(l) = &r {
+            self.keep("open (reply)", l);
+        }
+        r
+    }
+    fn commit(&self, commit: chibio_store_read::ForcedCommit) -> chibio_api::control::ControlResult<chibio_store_read::CommitReport> {
+        self.keep("commit", &commit);
+        self.inner.commit(commit)
+    }
+    fn barrier(&self) -> chibio_api::control::ControlResult<()> {
+        self.inner.barrier()
+    }
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+}
+
+/// Scripts never travel over the command queue (user, 2026-12-15): the
+/// join request, the forced commit with the run configuration, `open`'s
+/// answer at a resume and everything else a real run sends carry names,
+/// paths and hashes only.
+#[test]
+fn no_command_queue_message_carries_script_text() {
+    const MARKER: &str = "source_text_marker_7c1e";
+    let lib = tempfile::tempdir().unwrap();
+    std::fs::create_dir(lib.path().join("lab")).unwrap();
+    let source = format!("// {MARKER}\nexport(\"x\", #{{ default: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
+    std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
+    let rig = Rig::with_library(lib.path());
+    let link = Arc::new(Recording { inner: LocalDatastore(rig.ds.clone()), bytes: Default::default() });
+    let make = || {
+        let c = Coordinator::new(rig.config(), rig.clock.clone(), rig.hal.clone(), rig.trust.clone(), link.clone()).unwrap();
+        c.join_current().unwrap();
+        rig.settle();
+        c
+    };
+    let c = make();
+    let join = RunConfig { scripts: vec![spec("v", "lab/v.rhai")] };
+    link.keep("join (request)", &join);
+    c.join(join).unwrap();
+    c.activate_script("v").unwrap();
+    rig.run_for(150.0);
+    link.keep("status", &c.status().unwrap());
+    rig.crash(c);
+    let c = make();
+    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
+    rig.run_for(90.0);
+    c.sync_data().unwrap();
+    link.keep("status", &c.status().unwrap());
+    rig.shutdown(c);
+
+    let bytes = link.bytes.lock().unwrap();
+    let kinds: std::collections::BTreeSet<&str> = bytes.iter().map(|(k, _)| k.as_str()).collect();
+    // (`publish` runs on real time and may not have sent yet in this short
+    // virtual run: checked if sent. It carries the status, encoded here.)
+    for k in ["join (request)", "commit", "open (reply)", "append", "status"] {
+        assert!(kinds.contains(k), "no {k} recorded: {kinds:?}");
+    }
+    // The run configuration did travel: by path and hash.
+    let sha = crate::storage::sha256_hex(source.as_bytes());
+    let has = |b: &[u8], s: &str| b.windows(s.len()).any(|w| w == s.as_bytes());
+    assert!(bytes.iter().any(|(k, b)| k == "commit" && has(b, &sha) && has(b, "lab/v.rhai")));
+    assert!(bytes.iter().any(|(k, b)| k == "open (reply)" && has(b, &sha)));
+    for (k, b) in bytes.iter() {
+        assert!(!has(b, MARKER), "{k} carries the script's text");
+    }
+}

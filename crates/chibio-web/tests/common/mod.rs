@@ -562,9 +562,29 @@ pub struct FakeSupervisor {
     pub ds: DsSlot,
 }
 
-/// Creates the database of an experiment.
+/// The experiment's copy of the library in the fake supervisor's
+/// experiments: (path, text).
+pub const COPIED_SCRIPTS: [(&str, &str); 2] =
+    [("lab/mine.rhai", "// mine\nown([]);\n"), ("std/thermostat.rhai", "// thermostat\nown([\"heater\"]);\n")];
+
+/// Creates an experiment's database and its copy of the library
+/// ([`COPIED_SCRIPTS`], recorded with their hashes), as the supervisor does.
 pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let scripts: Vec<chibio_store_read::ScriptFile> = COPIED_SCRIPTS
+        .iter()
+        .map(|(p, text)| {
+            let f = chibio_store_read::scripts_dir(dir).join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, text).unwrap();
+            chibio_store_read::ScriptFile {
+                path: p.to_string(),
+                sha256: chibio_store_read::sha256_hex(text.as_bytes()),
+                info: Err("not described (test)".into()),
+            }
+        })
+        .collect();
     let meta = ExperimentMeta {
         folder: folder.into(),
         name: name.into(),
@@ -574,7 +594,7 @@ pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
         notes: String::new(),
         default_config: None,
     };
-    drop(SupervisorDb::create(path, &meta, &[]).unwrap());
+    drop(SupervisorDb::create(path, &meta, &scripts).unwrap());
 }
 
 pub const NOW: i64 = 1_796_743_800_000; // 2026-12-08T15:30:00Z

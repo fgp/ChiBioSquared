@@ -127,7 +127,7 @@ async fn release_scripts_join_and_controllers() {
     let (st, _) = s.post("/api/v2/experiments", Some(json!({"name": "e1"}))).await;
     assert_eq!(st, StatusCode::CREATED);
     // od without chemostat is refused; a bad body too.
-    let cfg = json!({"scripts": [{"name": "od", "source": {"kind": "library", "path": "std/od.rhai"}}]});
+    let cfg = json!({"scripts": [{"name": "od", "path": "std/od.rhai"}]});
     let (st, e) = s.call("POST", &r("join"), Some(cfg)).await;
     assert_eq!((st, e["error"]["kind"].as_str().unwrap()), (StatusCode::BAD_REQUEST, "invalid_argument"));
     let (st, _) = s.call("POST", &r("join"), Some(json!({"scripts": 3}))).await;
@@ -277,7 +277,7 @@ async fn time_confirmation_and_experiment_flow() {
 #[tokio::test(flavor = "multi_thread")]
 async fn create_experiment_with_time_in_one_step() {
     let s = Stack::with_time(unconfirmed());
-    let cfg = json!({"scripts": [{"name": "od", "source": {"kind": "library", "path": "std/od.rhai"}}]});
+    let cfg = json!({"scripts": [{"name": "od", "path": "std/od.rhai"}]});
     let (st, e) = s.post("/api/v2/experiments", Some(json!({"name": "x", "confirm_time": NOW, "default_config": cfg}))).await;
     assert_eq!(st, StatusCode::CREATED, "{e}");
     assert_eq!(e["default_config"], cfg);
@@ -320,11 +320,47 @@ async fn csv_export() {
     let mut names: Vec<String> = zip.file_names().map(String::from).collect();
     names.sort();
     let mut want = vec![format!("{folder}/{A}.csv"), format!("{folder}/{B}.csv"), format!("{folder}/settings.json")];
+    want.extend(COPIED_SCRIPTS.iter().map(|(p, _)| format!("{folder}/scripts/{p}")));
     want.sort();
     assert_eq!(names, want);
     let settings: serde_json::Value =
         serde_json::from_reader(zip.by_name(&format!("{folder}/settings.json")).unwrap()).unwrap();
     assert_eq!(settings["experiment"]["name"], "csv");
+    // The experiment's scripts, as copied.
+    let entry = |zip: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>, p: &str| {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(&format!("{folder}/scripts/{p}")).unwrap(), &mut s).unwrap();
+        s
+    };
+    for (p, text) in COPIED_SCRIPTS {
+        assert_eq!(entry(&mut zip, p), text);
+    }
+
+    // A copy that differs from its recorded hash is exported with a warning
+    // line on top, a missing one as a placeholder: the export never fails
+    // because of them.
+    let copy = std::path::Path::new(&exp_path).join("scripts");
+    let (mine, thermostat) = (COPIED_SCRIPTS[0], COPIED_SCRIPTS[1]);
+    std::fs::write(copy.join(thermostat.0), "// altered\n").unwrap();
+    std::fs::remove_file(copy.join(mine.0)).unwrap();
+    let (st, _, body) = s.raw_h("GET", "/api/v2/experiments/current/data.zip", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let altered = entry(&mut zip, thermostat.0);
+    let header = chibio_store_read::hash_mismatch_header(
+        &chibio_store_read::sha256_hex(b"// altered\n"),
+        &chibio_store_read::sha256_hex(thermostat.1.as_bytes()),
+    );
+    assert_eq!(altered, header + "// altered\n");
+    let missing = entry(&mut zip, mine.0);
+    assert!(missing.starts_with("// MISSING: lab/mine.rhai was copied") && missing.lines().count() == 1, "{missing}");
+    // The same text for one script.
+    let (st, h, body) = s.raw_h("GET", &format!("/api/v2/experiments/current/scripts/{}", thermostat.0), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h["content-type"].to_str().unwrap().starts_with("text/plain"));
+    assert_eq!(String::from_utf8(body).unwrap(), altered);
+    let (st, _) = s.get("/api/v2/experiments/current/scripts/std/none.rhai").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = s.get("/api/v2/experiments/nonexistent/data.zip").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
@@ -572,7 +608,7 @@ async fn library_and_validation() {
     let v = format!("/api/v2/reactors/{A}/validate");
     let (st, c) = s.post(&v, None).await;
     assert_eq!((st, c["errors"].as_array().unwrap().len()), (StatusCode::OK, 0), "{c}");
-    let cfg = json!({"scripts": [{"name": "od", "source": {"kind": "library", "path": "std/od.rhai"}}]});
+    let cfg = json!({"scripts": [{"name": "od", "path": "std/od.rhai"}]});
     let (st, c) = s.call("POST", &v, Some(cfg)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(c["errors"][0]["script"], "od");

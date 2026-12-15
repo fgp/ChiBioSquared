@@ -31,6 +31,7 @@ mod convert;
 pub mod datastore;
 pub mod history;
 mod read;
+pub mod scripts;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -47,6 +48,7 @@ pub use datastore::{
     AppendBatch, CommitReport, DatastoreHealth, DeviceHealth, DeviceStart, ForcedCommit, ListenRequest, Loaded,
     LoadedCheckpoint, ScriptStateMap, StatePublish, StreamItem, SystemPublish,
 };
+pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
     history_with, last_sample_t_exp,
