@@ -3,9 +3,9 @@
 // the reactors (`ManualTabs`, placed by pages/reactor.js; the selected one is in
 // the URL: #/reactor/<id>/manual/<section>).
 
-import { html, useState } from '../lib.js';
+import { html, useState, useEffect } from '../lib.js';
 import { api, put, post, describe } from '../api.js';
-import { Action, Badge, Card, KV, toast } from '../ui.js';
+import { Action, Badge, Card, KV, toast, useDraft } from '../ui.js';
 import { val, manualSession, manualHeld } from '../store.js';
 import { num } from '../format.js';
 import { href } from '../main.js';
@@ -43,36 +43,53 @@ function ReleaseButton({ r, ns, o }) {
   return html`<${Action} small run=${() => release(r.id, ns)} title="Give it back (safe state)">Release<//>`;
 }
 
-/** A slider that writes when released. */
-function Slider({ r, name, min = 0, max = 1, step = 0.01, disabled }) {
+/** A level (0 … the variable's max) typed into a number field: written on
+ *  Enter or when the field loses focus. */
+function LevelInput({ r, name, disabled }) {
   const v = val(r, name);
-  const [drag, setDrag] = useState(null);
-  const shown = drag ?? v ?? 0;
-  const commit = async (x) => {
-    try { await setVar(r.id, name, x); } catch (e) { toast(describe(e), 'error'); } finally { setDrag(null); }
+  const dr = useDraft(v);
+  const max = r.vars?.[name]?.meta?.max ?? 1;
+  const commit = async (e) => {
+    const raw = e.target.value;
+    const x = Number(raw);
+    if (raw === '' || !Number.isFinite(x) || x === v) { dr.reset(); return; }
+    try { dr.sent((await setVar(r.id, name, x)).value); } catch (err) { toast(describe(err), 'error'); dr.reset(); }
   };
-  return html`<input type="range" class="rp-slider" min=${min} max=${max} step=${step} value=${shown} disabled=${disabled}
-    onInput=${(e) => setDrag(+e.target.value)} onChange=${(e) => commit(+e.target.value)} />`;
+  return html`<input type="number" class="rp-level" min="0" max=${max} step="0.01" disabled=${disabled}
+    value=${dr.text ?? (v == null ? '' : String(v))} onInput=${(e) => dr.edit(e.target.value)} onChange=${commit}
+    onKeyDown=${(e) => e.key === 'Enter' && e.target.blur()} />`;
 }
 
 // --- stirring ------------------------------------------------------------------
 
+/** Off, a level field and On. On (and Enter in the field) writes the level in
+ *  the field; the field follows the stirrer's level while it is on. */
 function Stirring({ r }) {
   const name = 'hw.stir.level';
   const o = owner(r, name);
   const locked = scriptOf(o) !== null || !manualSession.value;
   const v = val(r, name);
-  const set = (x) => () => setVar(r.id, name, x);
+  const max = r.vars?.[name]?.meta?.max ?? 1;
+  const [text, setText] = useState('0.5');
+  useEffect(() => { if (v > 0) setText(String(v)); }, [v]);
+  const level = Number(text);
+  const valid = text !== '' && Number.isFinite(level) && level > 0 && level <= max;
+  const write = (x) => setVar(r.id, name, x);
+  const start = async () => {
+    if (!valid) throw new Error(`Enter a level above 0, at most ${max}.`);
+    return write(level);
+  };
   return html`<div class="rp-out">
     <div class="rp-out-head"><strong>Stirring</strong> <${Owner} o=${o} /> <span class="rp-val">${num(v, 2)}</span>
       <${ReleaseButton} r=${r} ns="stir" o=${o} /></div>
     <div class="row">
-      <${Action} kind=${v > 0 ? '' : 'primary'} disabled=${locked} run=${set(0)}>Off<//>
-      <${Action} kind=${v === 0.5 ? 'primary' : ''} disabled=${locked} run=${set(0.5)}>On (0.5)<//>
+      <${Action} kind=${v > 0 ? '' : 'primary'} disabled=${locked} run=${() => write(0)}>Off<//>
+      <label class="rp-secs">Level <input type="number" class="rp-level" min="0.01" max=${max} step="0.01" disabled=${locked}
+        value=${text} onInput=${(e) => setText(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === 'Enter') start().catch((err) => toast(describe(err), 'error')); }} /></label>
+      <${Action} kind=${v > 0 ? 'primary' : ''} disabled=${locked || !valid} run=${start}>On<//>
     </div>
-    ${html`<details class="rp-adv"><summary>Other level</summary>
-      <${Slider} r=${r} name=${name} disabled=${locked} step=${0.05} />
-      <div class="muted">Normal use is 0.5; the stirrer spins up first.</div></details>`}
+    <div class="muted">Normal use is 0.5; the stirrer spins up first.</div>
     ${scriptOf(o) && html`<div class="muted">Controlled by ${scriptOf(o)}: switch it off on the Controllers tab first.</div>`}
   </div>`;
 }
@@ -112,7 +129,7 @@ function Led({ r, id, label }) {
   return html`<div class="rp-led">
     <div class="rp-out-head"><strong>${label}</strong> <span class="rp-val">${num(v, 2)}</span><${Owner} o=${o} />
       <${ReleaseButton} r=${r} ns=${id} o=${o} /></div>
-    <${Slider} r=${r} name=${name} disabled=${locked} />
+    <${LevelInput} r=${r} name=${name} disabled=${locked} />
   </div>`;
 }
 
