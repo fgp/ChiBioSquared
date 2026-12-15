@@ -2,11 +2,13 @@
 
 > These are the tables of phase A (signed off 2026-12-15), with notes
 > where phase B changes them. Phase B (docs/proposal-rpc-redesign.md 7.4,
-> decided 2026-12-15 and revised after its review the same day): the
-> datastore becomes `chibio-datalogger` and runs no queries, the RPC
-> server takes over the experiment lifecycle and all client queries, and
-> the supervisor keeps process management, the reactors' joins (lane
-> `join`) and the clock trust. WP0b writes the phase B tables, for the
+> decided 2026-12-15, revised after its review the same day, and the
+> joins redesigned by the user after that): the datastore becomes
+> `chibio-datalogger` and runs no queries; the manager (`chibio-manager`,
+> first called the RPC server) takes over the experiment lifecycle, all
+> client queries, and joining and resuming the reactors; the supervisor
+> keeps only process management, the presence notices to the manager and
+> the clock trust, and knows nothing about experiments. WP0b writes the phase B tables, for the
 > user's sign-off before phase B code; where a note here and 7.4 differ,
 > 7.4 wins.
 
@@ -108,21 +110,35 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   library (`<experiment>/scripts/`). There is no inline source. The
   reactor reads each file there and checks it against its SHA-256: in
   phase A from the experiment database (table `scripts`, read-only); in
-  phase B from the join message, since the reactor links no SQLite (7.4).
-  A missing or altered
-  file refuses the join (`Script` error), and a resume with one does not
-  run (the error is in `status`). `validate_config` needs a current
+  phase B from the `join` message (and for `validate_config` from the
+  request), since the reactor links no SQLite (7.4). A missing or altered
+  file refuses the join (`Script` error), in phase B at a first start as
+  at a resume (the error is in `status`). `validate_config` needs a current
   experiment (`NoExperiment`). `ReactorStatus.run_config` carries the
   same names and paths.
 * **Deadlines that stay with the callee.** `join` and `join_experiment`
   keep their own deadline check while they wait for the lifecycle lock
   (`life_by`). They don't run if the deadline passed while they waited,
   as today.
-* **Phase B.** `join`, `join_experiment` and `leave_experiment` become
-  one `join(JoinMessage)` and a `leave`, called only by the supervisor's
-  `join` lane. The message carries the experiment, a generation, the
-  scripts (names, paths, hashes, which to activate at a first start) and,
-  for a resume, the checkpoint and last `seq` (7.4).
+* **Phase B** (7.4, "The reactor's states"). `join`, `join_experiment`
+  and `leave_experiment` become four messages from the manager, all on
+  Lane(lifecycle), and an `Inline` query; ids in WP0b:
+  - `join(experiment, generation, scripts)`, only in `idle`: the
+    scripts by name, path and SHA-256, which to activate at a first
+    start; a missing file or hash mismatch refuses it;
+  - `resume(experiment, generation, index, part)`, only in `loaded`: one
+    chunk of the checkpoint (a script's persistent state, a slice of the
+    variables, the active set); chunk 0 also carries the next `seq`.
+    Several, so that each stays below 64 KiB even with a lot of state;
+  - `run(experiment, generation, chunks)`: refused, staying `loaded`,
+    unless every chunk came exactly once; no chunks is a first start;
+  - `stop(experiment, generation)`: from any state back to `idle`, script
+    threads shut down, state reset, leases released;
+  - `lifecycle_state() -> {phase, experiment, generation}`, Inline.
+
+  A message whose experiment or generation doesn't match is refused.
+  `validate_config` gets the scripts' paths and hashes from the manager
+  with the request (the reactor reads no database).
 * **Fixed later.** The lane assignment of `status` and `script_state` is
   until `Host::start` no longer holds `host.inner` across a compile
   (docs/todos.md).
@@ -130,31 +146,32 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 ## Supervisor (`control.sock`, `control.ext.sock`)
 
 Today's `SupervisorService` without `experiment_history`, with `library`
-as paths and `script_info`. Lanes: `api`, `experiment`; in phase B `api`
-and `join` (7.4).
+as paths and `script_info`. Lanes: `api`, `experiment`; in phase B only
+`api`, plus the thread `sup-presence` that sends the presence notices
+(7.4).
 
 | Id | Method | Class | Kind | Deadline | Phase B |
 |---|---|---|---|---|---|
-| 1 | `list_reactors() -> Vec<ReactorEntry>` | Lane(api) | read | DEFAULT | stays; also carries the `instance_id` and the joins held per device |
+| 1 | `list_reactors() -> Vec<ReactorEntry>` | Lane(api) | read | DEFAULT | stays; display only, no join depends on it |
 | 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN | stays |
 | 3 | `health() -> SystemHealth` | Lane(api) | read | DEFAULT | stays |
 | 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT | stays |
 | 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | stays |
 | 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT | stays |
-| 7 | `set_reactor_name(device, name) -> ()` | Lane(api) | always | DEFAULT | RPC server |
-| 10 | `create_experiment(request) -> ExperimentInfo` | Lane(experiment) | always | DEFAULT | RPC server |
-| 11 | `current_experiment() -> Option<ExperimentInfo>` | Lane(api) | read | DEFAULT | RPC server |
-| 12 | `list_experiments() -> Vec<ExperimentInfo>` | Lane(api) | read | DEFAULT | RPC server |
-| 13 | `end_experiment() -> ExperimentInfo` | Lane(experiment) | always | LONG | RPC server |
-| 14 | `set_experiment_notes(experiment, notes) -> ExperimentInfo` | Lane(api) | always | DEFAULT | RPC server |
-| 15 | `delete_experiment(experiment) -> ()` | Lane(experiment) | always | DEFAULT | RPC server |
-| 16 | `experiment_state(experiment) -> ExperimentState` | Lane(api) | read | DEFAULT | RPC server |
-| 17 | `export_csv(request) -> ExportResult` | Lane(experiment) | always | LONG | RPC server |
+| 7 | `set_reactor_name(device, name) -> ()` | Lane(api) | always | DEFAULT | manager |
+| 10 | `create_experiment(request) -> ExperimentInfo` | Lane(experiment) | always | DEFAULT | manager |
+| 11 | `current_experiment() -> Option<ExperimentInfo>` | Lane(api) | read | DEFAULT | manager |
+| 12 | `list_experiments() -> Vec<ExperimentInfo>` | Lane(api) | read | DEFAULT | manager |
+| 13 | `end_experiment() -> ExperimentInfo` | Lane(experiment) | always | LONG | manager |
+| 14 | `set_experiment_notes(experiment, notes) -> ExperimentInfo` | Lane(api) | always | DEFAULT | manager |
+| 15 | `delete_experiment(experiment) -> ()` | Lane(experiment) | always | DEFAULT | manager |
+| 16 | `experiment_state(experiment) -> ExperimentState` | Lane(api) | read | DEFAULT | manager |
+| 17 | `export_csv(request) -> ExportResult` | Lane(experiment) | always | LONG | manager |
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN | stays |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT | stays |
 | 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT | goes (`sysconfig`) |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT | goes (RPC server `scripts`, `experiment_scripts`) |
-| — | `join(JoinMessage) -> JoinOutcome`, `leave(device, experiment, generation) -> ()` | Lane(join) | always | LONG / STOP | new, from the RPC server (7.4); ids in WP0b |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT | goes (manager `scripts`, `experiment_scripts`) |
+| — | `presence_ping()` | OneWay | — | — | new, from the manager at its start: the supervisor re-sends every reactor's presence once (7.4); id in WP0b |
 
 Removed (ids free): `experiment_history`.
 
@@ -165,7 +182,7 @@ Removed (ids free): `experiment_history`.
   description, standard, needs, owns, exports, error).
 
 **Scripts of an experiment** (user, 2026-12-15). `create_experiment`
-(the RPC server's in phase B) copies the whole library into `<experiment>/scripts/` (paths kept, files
+(the manager's in phase B) copies the whole library into `<experiment>/scripts/` (paths kept, files
 and directories synced) and records each file's path, SHA-256 and
 declarations (`ScriptInfo` as JSON, or the load error) in the new
 database, before the database is renamed into place. `library` and
@@ -178,10 +195,13 @@ copy; the text is not in the answer.
 
 New (design §6, collector proposal §3). One lane, `store`. The committer is
 the datastore's own thread, not a lane. In phase B: renamed
-`chibio-datalogger`; it runs no queries, so `open` goes (the reactor gets
-its checkpoint and last `seq` in its join message); `publish_system` and
-the `System` item go (the RPC server asks the supervisor);
-`open_experiment` and `close_experiment` come from the RPC server; a
+`chibio-datalogger`; it runs no queries, so `open` goes (the manager reads
+the checkpoint and highest `seq` after a `flush` and sends them to the
+reactor in its `resume` chunks); a new `flush() -> ()` (Lane(store),
+always, LONG, from the manager) commits everything held, after the
+dispatcher has read every connection to its current end; `publish_system` and
+the `System` item go (the manager asks the supervisor);
+`open_experiment` and `close_experiment` come from the manager; a
 `commit` while it is stopping is refused at once (7.4).
 
 | Id | Method | Class | Kind | Deadline | Caller |
@@ -192,9 +212,9 @@ the `System` item go (the RPC server asks the supervisor);
 | 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor (phase A only) |
 | 10 | `open(device, folder) -> Loaded` | Lane(store) | always | STOP | reactor (phase A only) |
 | 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor |
-| 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | supervisor (phase B: RPC server) |
-| 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | supervisor (phase B: RPC server) |
-| 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | web, chibioctl (phase B: the RPC server only) |
+| 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | supervisor (phase B: manager) |
+| 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | supervisor (phase B: manager) |
+| 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | web, chibioctl (phase B: the manager only) |
 
 **Types** (in `chibio-store-read`, beside `RunConfig`, `CheckpointData`
 and `SegmentInfo`, which they use):
@@ -215,7 +235,7 @@ and `SegmentInfo`, which they use):
   not.
 * **`ForcedCommit {device, folder, records, checkpoint, run_config:
   Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
-  leave; in phase A also a clean shutdown, in phase B not: the reactor's
+  leave; in phase B `run` and `stop`; in phase A also a clean shutdown, in phase B not: the reactor's
   last message is then an `append` with its final checkpoint, 7.4). The
   answer comes after the commit.
 * **`RunConfig {first_start, scripts: Vec<ScriptRow {name, path,
@@ -224,8 +244,8 @@ and `SegmentInfo`, which they use):
   phase A the datastore refuses a run configuration whose path and hash
   are not in the database's `scripts` table. In phase B the datalogger
   looks nothing up and stores it as it comes; the paths and hashes come
-  from the RPC server, which takes them from the `scripts` table when it
-  builds the join.
+  from the manager, which takes them from the `scripts` table when it
+  builds the `join`.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>, state: bool}`**.
 * **Stream items**, an enum:
@@ -247,16 +267,16 @@ increasing per device and stream, and may have gaps. A gap is marked by a
 
 Duplicates are dropped with a log line.
 
-## RPC server (`chibio-rpc`; phase B)
+## Manager (`chibio-manager`, today's `chibio-rpc` renamed; phase B)
 
-`chibio-rpc` serves the HAL, reactor and remaining supervisor calls
+`chibio-manager` serves the HAL, reactor and remaining supervisor calls
 above over tarpc/JSON on
 `control.json.sock`, `hal.json.sock` and `reactors.json.sock`. On
 `reactors.json.sock` every method takes the device as a first argument.
 Every generated tarpc method takes the caller's absolute deadline
 (`CLOCK_MONOTONIC` ns) as an extra argument.
 
-The RPC server adds its own queries. System-wide and per-experiment
+The manager adds its own queries. System-wide and per-experiment
 settings are kept apart (user, 2026-12-15):
 
 | Method | Content |
@@ -265,11 +285,23 @@ settings are kept apart (user, 2026-12-15):
 | `scripts() -> Vec<{path, name, info: ScriptInfo or error}>` | the library's scripts, parsed on every call (an in-process cache by modification time at most) |
 | `experiment_scripts(experiment, include_sources) -> Vec<{path, sha256, info, source: Option<String>}>` | an experiment's scripts as stored in its database at creation; with `include_sources`, each copy's text from the experiment's `scripts/` folder, checked against its hash: a mismatch adds a warning comment line at the top (tarpc only, no size limit) |
 | `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
-| `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC server itself |
+| `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the manager itself |
 
 Also the experiment lifecycle and the data calls of 7.4 (`experiments`,
 `create_experiment`, `end_experiment`, `cleanup`, `history` paged,
 `records`, `watch_next`, `query`, …); WP0b gives them ids and types.
+
+Its own cq listener (`manager.sock`) takes one method from the supervisor:
+
+| Id | Method | Class | Kind | Deadline | Caller |
+|---|---|---|---|---|---|
+| — | `reactor_presence(device, present \| gone)` | OneWay (handed to the tokio runtime) | — | — | supervisor; id in WP0b |
+
+A notice carries no process number. The supervisor sends it at every
+start, restart and end of a reactor process and retries about once a
+second while the send fails, coalesced to the newest state per device.
+The manager answers it by asking the reactor's `lifecycle_state` (7.4),
+so a repeated notice is harmless.
 
 ## Lock audit of the `Inline` methods
 
