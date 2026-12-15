@@ -95,6 +95,12 @@ use in [hal.md 8](hal.md#8-watchdog). Additions:
 * The **sensor breakouts** each have their own LDO: 5 V on LaserMeasure
   (for the laser), 1.8 V for the AS7341 and 3.0 V for the MLX90614
   **[files]**, **[paper]**.
+* **The 12 V supply** is an external adapter per reactor, into `Side/H1`.
+  The BOM asks for "12V 3A supply (36W) minimum" (`Additional
+  Materials.xlsx`) **[files]**; the adapters on our device are not checked.
+  Rough load at 12 V: heater 0.48 A, UV about 0.08 A, the 6 V buck at its
+  2 A limit about 1.1 A, so about 1.7 A at most, which leaves about 1.3 A
+  **[inferred]**.
 * **Which rail feeds what [paper]:**
   * 6 V ("max output 2A"): the visible LEDs, the fan and the pumps.
   * 12 V directly: the heater and the UV LED.
