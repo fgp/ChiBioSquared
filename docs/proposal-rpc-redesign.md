@@ -738,6 +738,11 @@ request id.
 * **Too slow.** On `EAGAIN` the datastore closes the connection, as the
   draft says. The client reconnects and sends `listen` again with the last
   `seq` it received per device.
+* **A slow web is acceptable.** Normally the web has plenty of CPU to
+  keep up. When it doesn't, its view is a little stale until it catches
+  up. The datastore never slows down, buffers more or waits for a
+  subscriber. The client waits 1 s before it reconnects, so a web that
+  stays overloaded costs the datastore at most one backlog per second.
 * **No livelock at the start.** A burst of backlog that overflows the
   buffer closes the connection too. But the client has received and kept
   part of it, so its next `listen` starts later. Each attempt makes
