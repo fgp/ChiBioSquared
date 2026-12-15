@@ -1333,7 +1333,7 @@ After phase B:
 | supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `join`, sup-* |
 | datalogger | — | `cq-dispatch`, `cq-dispatch-ext`, lane `store`, committer, shutdown writer, pipe watcher |
 | RPC server | — | tokio (2 workers, blocking pool for SQLite and `query`), pipe watcher |
-| web | tokio | tokio, live thread, pipe watcher |
+| web | tokio | tokio, live thread |
 
 Every thread in the stack's control processes (HAL, reactors,
 supervisor, datalogger) exists for the life of the process (or of its
