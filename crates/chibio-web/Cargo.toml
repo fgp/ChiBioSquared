@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 chibio-api = { workspace = true }
-chibio-rpc = { workspace = true }
+chibio-manager = { workspace = true }
 # The datalogger's subscription (live stream, recent records).
 chibio-cq = { workspace = true, features = ["datalogger"] }
 # History from the experiment databases, read-only.

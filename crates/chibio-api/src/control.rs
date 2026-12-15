@@ -767,6 +767,68 @@ pub struct SystemHealth {
     pub version: String,
 }
 
+// ---------------------------------------------------------------------------
+// The manager's script calls (docs/rpc-methods.md, "Manager", queries;
+// docs/proposal-rpc-redesign.md 6.3)
+// ---------------------------------------------------------------------------
+
+/// `sysconfig()`: the system-wide settings, nothing per experiment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SysConfig {
+    /// The data root (`state/`, `experiments/`).
+    pub data_root: String,
+    /// The user's script library.
+    pub library_root: String,
+    /// The system scripts, searched before the user's library.
+    pub system_library_root: Option<String>,
+    /// The library as paths under its roots, the system scripts first.
+    pub library: Vec<LibraryEntry>,
+}
+
+/// One script of the library (`scripts()`): where it is and its
+/// declarations, parsed on the call. A script that does not load has
+/// [`ScriptInfo::error`] set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryScript {
+    pub path: String,
+    pub name: String,
+    pub info: ScriptInfo,
+}
+
+/// A file of an experiment's copy of the library with its recorded hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptHash {
+    /// Path under `<experiment>/scripts/`.
+    pub path: String,
+    /// Lowercase hex SHA-256 recorded at the copy.
+    pub sha256: String,
+}
+
+/// `experiment_config(experiment)`: where an experiment's files are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentConfig {
+    /// Absolute path of the experiment's folder.
+    pub folder: String,
+    /// Absolute path of its database.
+    pub database: String,
+    /// Absolute path of its copy of the library.
+    pub scripts_dir: String,
+    pub scripts: Vec<ScriptHash>,
+}
+
+/// `experiment_scripts(experiment, include_sources)`: one file of the
+/// experiment's copy with the declarations stored at the creation
+/// ([`ScriptInfo::error`] set if it did not load then).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentScriptFile {
+    pub path: String,
+    pub sha256: String,
+    pub info: ScriptInfo,
+    /// The copy's text, with a warning comment line on top if it differs
+    /// from the recorded hash; only with `include_sources`.
+    pub source: Option<String>,
+}
+
 /// An experiment as reported by the supervisor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentInfo {

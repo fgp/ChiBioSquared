@@ -17,10 +17,10 @@ use chibio_api::ids::*;
 use chibio_api::safety::{HeaterLock, HeaterLockReason, SafetyConfig};
 use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
 use chibio_api::vars::*;
-use chibio_rpc::runtime::RpcRuntime;
-use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
-use chibio_rpc::server::{ServerHandle, serve_hal};
-use chibio_rpc::sock;
+use chibio_cq::services::{hal as hal_wire, manager as manager_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_manager::api::{ControlClient, HalClient, ReactorsClient};
+use chibio_manager::local::LocalConfig;
+use chibio_manager::server::{Manager, ManagerConfig};
 
 pub fn dev(s: impl Into<String>) -> DeviceId {
     DeviceId::new(s).unwrap()
@@ -825,11 +825,13 @@ impl ReactorControl for FakeReactorControl {
 #[derive(Clone)]
 pub struct FakeSupervisor {
     pub beh: Arc<Beh<ControlError>>,
+    /// If set, the current experiment (and the only one listed).
+    pub exp: Arc<Mutex<Option<ExperimentInfo>>>,
 }
 
 impl FakeSupervisor {
     pub fn new() -> Self {
-        FakeSupervisor { beh: Arc::new(Beh::new()) }
+        FakeSupervisor { beh: Arc::new(Beh::new()), exp: Arc::new(Mutex::new(None)) }
     }
 }
 
@@ -861,10 +863,16 @@ impl ControlService for FakeSupervisor {
     }
     fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
         self.beh.enter("current_experiment".into())?;
+        if let Some(e) = self.exp.lock().unwrap().clone() {
+            return Ok(Some(e));
+        }
         Ok(Some(experiment_info(true)))
     }
     fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
         self.beh.enter("list_experiments".into())?;
+        if let Some(e) = self.exp.lock().unwrap().clone() {
+            return Ok(vec![e]);
+        }
         Ok(vec![experiment_info(true), experiment_info(false)])
     }
     fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
@@ -911,19 +919,50 @@ impl ControlService for FakeSupervisor {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// A runtime plus a private socket directory, with servers started on demand.
+/// A private socket directory with the fakes served over the command queue
+/// (on their external sockets, as the stack serves them) and the manager in
+/// front of them, started on demand.
 pub struct Harness {
-    pub rt: RpcRuntime,
     pub dir: tempfile::TempDir,
+    /// The manager's data root and script library.
+    pub data: tempfile::TempDir,
 }
 
 impl Harness {
     pub fn new() -> Self {
-        Harness { rt: RpcRuntime::new().unwrap(), dir: tempfile::tempdir().unwrap() }
+        Harness { dir: tempfile::tempdir().unwrap(), data: tempfile::tempdir().unwrap() }
     }
 
+    pub fn config(&self) -> ManagerConfig {
+        ManagerConfig {
+            socket_dir: self.dir.path().to_path_buf(),
+            local: LocalConfig {
+                data_root: self.data.path().to_path_buf(),
+                script_dir: self.data.path().join("scripts"),
+                system_script_dir: None,
+            },
+            workers: 2,
+        }
+    }
+
+    /// The manager, in this process.
+    pub fn start_manager(&self) -> Manager {
+        Manager::start(self.config()).unwrap()
+    }
+
+    pub fn hal(&self) -> HalClient {
+        HalClient::new(chibio_manager::hal_socket(self.dir.path()))
+    }
+    pub fn reactors(&self) -> ReactorsClient {
+        ReactorsClient::new(chibio_manager::reactors_socket(self.dir.path()))
+    }
+    pub fn control(&self) -> ControlClient {
+        ControlClient::new(chibio_manager::control_socket(self.dir.path()))
+    }
+
+    /// The HAL's external socket (served over the command queue).
     pub fn hal_path(&self) -> PathBuf {
-        chibio_rpc::hal_socket(self.dir.path())
+        hal_wire::ext_socket_path(self.dir.path())
     }
     /// The reactor's external socket (served over the command queue).
     pub fn reactor_path(&self) -> PathBuf {
@@ -934,14 +973,17 @@ impl Harness {
         supervisor_wire::ext_socket_path(self.dir.path())
     }
 
-    pub fn start_hal(&self, hal: &FakeHal) -> ServerHandle {
-        let l = sock::bind(&self.hal_path()).unwrap();
-        serve_hal(&self.rt.handle(), l, Arc::new(hal.clone()), Arc::new(hal.clone())).unwrap()
+    pub fn start_hal(&self, hal: &FakeHal) -> chibio_cq::Server {
+        let b = hal_wire::server_builder().ext_listener(self.hal_path());
+        hal_wire::serve(b, Arc::new(hal_wire::SyncHal::new(Arc::new(hal.clone()), Arc::new(hal.clone())))).unwrap()
     }
     /// The fake served over the command queue, as the reactor process
     /// serves its table (on the external socket only).
     pub fn start_reactor(&self, rc: &FakeReactorControl) -> chibio_cq::Server {
-        let b = reactor_wire::server_builder().ext_listener(self.reactor_path());
+        self.start_reactor_for(&m0(), rc)
+    }
+    pub fn start_reactor_for(&self, device: &DeviceId, rc: &FakeReactorControl) -> chibio_cq::Server {
+        let b = reactor_wire::server_builder().ext_listener(reactor_wire::ext_socket_path(self.dir.path(), device));
         reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(Arc::new(rc.clone())))).unwrap()
     }
     /// The fake served over the command queue, as the supervisor serves
@@ -949,6 +991,12 @@ impl Harness {
     pub fn start_supervisor(&self, s: &FakeSupervisor) -> chibio_cq::Server {
         let b = supervisor_wire::server_builder().ext_listener(self.control_path());
         supervisor_wire::serve(b, Arc::new(supervisor_wire::SyncSupervisor::new(Arc::new(s.clone())))).unwrap()
+    }
+
+    /// Sends a presence notice to the manager, as the supervisor does.
+    pub fn notify(&self, device: &DeviceId, presence: Presence) {
+        let c = manager_wire::Client::new(manager_wire::socket_path(self.dir.path()), "test");
+        c.reactor_presence(PresenceNotice { device: device.clone(), presence }).unwrap();
     }
 }
 

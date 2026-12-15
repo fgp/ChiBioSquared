@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 chibio-api = { workspace = true }
-chibio-rpc = { workspace = true }
+chibio-manager = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
 chibio-script = { workspace = true }

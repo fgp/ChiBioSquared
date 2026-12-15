@@ -629,7 +629,7 @@ fn the_sequence_number_increases_per_lease_across_threads_and_clones() {
 // Re-expanding the tables
 
 /// A second expansion of the same tables: only ids, names and the
-/// deadline expression, as another crate (chibio-rpc) would expand them.
+/// deadline expression, as another crate (chibio-manager) would expand them.
 macro_rules! names {
     (
         service $svc:ident { $($header:tt)* }
@@ -640,7 +640,7 @@ macro_rules! names {
     };
 }
 
-// A path to a local macro needs a `use` (as chibio-rpc would do).
+// A path to a local macro needs a `use` (as chibio-manager would do).
 pub(crate) use names;
 
 mod hal_names {

@@ -81,7 +81,7 @@
 /// The tables in [`crate::services`] are themselves macros that take a
 /// callback, `hal_methods!(path::to::macro)`, and invoke it with the table
 /// in the grammar above. `service!` is one such callback; another crate can
-/// pass its own (the tarpc side in `chibio-rpc`), so each table is written
+/// pass its own (the tarpc side in `chibio-manager`), so each table is written
 /// once.
 ///
 /// # Example

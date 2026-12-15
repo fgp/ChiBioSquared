@@ -330,11 +330,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "chibio-rpc"
+name = "chibio-manager"
 version = "0.1.0"
 dependencies = [
  "chibio-api",
+ "chibio-clock",
+ "chibio-control",
  "chibio-cq",
+ "chibio-script",
+ "chibio-store-read",
+ "clap",
  "futures",
  "libc",
  "serde",
@@ -437,7 +442,7 @@ dependencies = [
  "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
- "chibio-rpc",
+ "chibio-manager",
  "chibio-store-read",
  "clap",
  "flate2",
@@ -465,7 +470,7 @@ dependencies = [
  "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
- "chibio-rpc",
+ "chibio-manager",
  "chibio-script",
  "chibio-sim",
  "chibio-store-read",

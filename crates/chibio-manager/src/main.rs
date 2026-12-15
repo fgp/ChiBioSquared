@@ -1,0 +1,130 @@
+//! `chibio-manager` — the manager process (docs/proposal-rpc-redesign.md,
+//! section 6): the outside clients' tarpc services on
+//! `<socket-dir>/control.json.sock`, `hal.json.sock` and
+//! `reactors.json.sock`, forwarded over the command queue; the
+//! supervisor's presence notices and `ping` on `manager.sock`. Holds
+//! `<socket-dir>/manager.lock` (with its pid) for its whole life.
+//!
+//! Stops on SIGTERM, SIGINT or the end of its parent pipe (`--parent-pipe`):
+//! it holds nothing that needs saving, so it just closes its sockets (a
+//! second signal exits at once).
+//!
+//! Exit codes: 0 after a stop; 1 if it could not start (lock held, socket
+//! in use).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use chibio_cq::pidlock::{self, PidLock};
+use chibio_manager::local::LocalConfig;
+use chibio_manager::server::{Manager, ManagerConfig};
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "chibio-manager", version, about = "Chi.Bio manager: the outside clients' door to the stack")]
+struct Args {
+    /// Socket directory (default: $CHIBIO_SOCKET_DIR or /tmp/chibio, as the
+    /// rest of the stack).
+    #[arg(long)]
+    socket_dir: Option<PathBuf>,
+    /// Data root (`state/`, `experiments/`), as the supervisor's.
+    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = "/var/lib/chibiosq")]
+    data_root: PathBuf,
+    /// The user's script library (default: `<data-root>/scripts`).
+    #[arg(long, env = "CHIBIO_SCRIPT_DIR")]
+    script_dir: Option<PathBuf>,
+    /// The system scripts, searched before the user's library.
+    #[arg(long, env = "CHIBIO_SYSTEM_SCRIPT_DIR")]
+    system_script_dir: Option<PathBuf>,
+    /// Worker threads of the runtime.
+    #[arg(long, default_value_t = 2)]
+    workers: usize,
+    /// Log filter (`error|warn|info|debug|trace` or an `EnvFilter` string);
+    /// `RUST_LOG` overrides it.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// passes 3): at its end of file the manager stops as on SIGTERM.
+    #[arg(long)]
+    parent_pipe: Option<i32>,
+}
+
+static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    if SIGNALS.fetch_add(1, Ordering::SeqCst) >= 1 {
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(1) };
+    }
+}
+
+fn install_signal_handlers() {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: installing a handler that only touches an atomic / calls _exit.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let log = chibio_cq::logging::init(&args.log_level);
+    let code = match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::from(1)
+        }
+    };
+    drop(log);
+    code
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    install_signal_handlers();
+    if let Some(fd) = args.parent_pipe {
+        chibio_cq::parent_pipe::watch(fd).map_err(|e| format!("the parent pipe: {e}"))?;
+    }
+    let dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
+    let script_dir = args.script_dir.clone().unwrap_or_else(|| args.data_root.join("scripts"));
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        socket_dir = %dir.display(),
+        data_root = %args.data_root.display(),
+        script_dir = %script_dir.display(),
+        "chibio-manager starting"
+    );
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(chibio_cq::sock::DIR_MODE);
+        std::fs::set_permissions(&dir, mode).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // One manager per socket directory; the supervisor finds the holder by
+    // it.
+    let lock_path = chibio_manager::lock_path(&dir);
+    let _lock = PidLock::try_acquire(&lock_path).map_err(|e| {
+        let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
+        format!("another chibio-manager runs ({holder}): {}: {e}", lock_path.display())
+    })?;
+    let cfg = ManagerConfig {
+        socket_dir: dir.clone(),
+        local: LocalConfig {
+            data_root: args.data_root.clone(),
+            script_dir,
+            system_script_dir: args.system_script_dir.clone(),
+        },
+        workers: args.workers,
+    };
+    let manager = Manager::start(cfg).map_err(|e| format!("serving in {}: {e}", dir.display()))?;
+    while SIGNALS.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!("signal received: stopping");
+    manager.shutdown();
+    tracing::info!("chibio-manager stopped");
+    Ok(())
+}

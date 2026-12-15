@@ -52,7 +52,7 @@ pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Deadlines are not a safety mechanism: outputs are kept safe inside the
 /// HAL whatever a caller does. A deadline frees a caller from a component
 /// that hangs, so it must never fire on one that is merely slow. Hence few,
-/// generous groups. The values are today's (`chibio_rpc::deadlines`).
+/// generous groups. The values are today's (`chibio_manager::deadlines`).
 pub mod deadlines {
     use std::time::Duration;
     /// Every call without a longer group below.
@@ -208,7 +208,7 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for CqCallError<E> {}
 // Client side
 
 /// Deadline overrides of a generated client (like today's
-/// `chibio_rpc::client::ClientOptions`). The first that applies wins: the
+/// `chibio_manager::client::ClientOptions`). The first that applies wins: the
 /// call's own argument, then [`CallOptions::method_deadlines`], then
 /// [`CallOptions::deadline`], then the table's group.
 ///

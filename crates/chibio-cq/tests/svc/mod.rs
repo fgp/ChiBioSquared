@@ -1,5 +1,5 @@
 //! Fixtures covering every DTO and enum variant, and fake implementations
-//! of the service traits. Copied from `chibio-rpc/tests/common/mod.rs`
+//! of the service traits. Copied from `chibio-manager/tests/common/mod.rs`
 //! (without its tarpc harness), so both transports test the same values.
 #![allow(dead_code)]
 

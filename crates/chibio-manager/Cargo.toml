@@ -1,0 +1,37 @@
+[package]
+name = "chibio-manager"
+description = "The manager (docs/proposal-rpc-redesign.md 6): the outside clients' tarpc services, forwarded over the command queue to the HAL, the reactors and the supervisor; its own script calls; the generated tarpc clients for the web and chibioctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "chibio_manager"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chibio-manager"
+path = "src/main.rs"
+
+[dependencies]
+chibio-api = { workspace = true }
+chibio-cq = { workspace = true, features = ["tokio"] }
+chibio-script = { workspace = true }
+chibio-store-read = { workspace = true }
+serde = { workspace = true }
+tarpc = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+libc = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+chibio-control = { workspace = true }
+chibio-clock = { workspace = true }
+
+[lints]
+workspace = true

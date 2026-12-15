@@ -18,7 +18,7 @@ impl RpcRuntime {
     }
 
     pub fn with_workers(workers: usize) -> std::io::Result<Self> {
-        let rt = Builder::new_multi_thread().worker_threads(workers).thread_name("chibio-rpc").enable_all().build()?;
+        let rt = Builder::new_multi_thread().worker_threads(workers).thread_name("manager-client").enable_all().build()?;
         Ok(RpcRuntime { rt })
     }
 
@@ -37,7 +37,7 @@ pub fn global_handle() -> Handle {
         .get_or_init(|| {
             Builder::new_multi_thread()
                 .worker_threads(2)
-                .thread_name("chibio-rpc")
+                .thread_name("manager-client")
                 .enable_all()
                 .build()
                 .expect("cannot start the RPC runtime")
@@ -56,7 +56,7 @@ pub fn facade_helper_handle() -> Handle {
         .get_or_init(|| {
             Builder::new_multi_thread()
                 .worker_threads(1)
-                .thread_name("chibio-rpc-helper")
+                .thread_name("manager-client-helper")
                 .enable_all()
                 .build()
                 .expect("cannot start the RPC helper runtime")

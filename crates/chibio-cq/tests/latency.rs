@@ -1,5 +1,5 @@
 //! Latency micro-benchmark of a call over the command queue (port of
-//! `chibio-rpc/tests/latency.rs`). Prints a table; asserts only a very
+//! `chibio-manager/tests/latency.rs`). Prints a table; asserts only a very
 //! generous bound.
 //!
 //!   cargo test -p chibio-cq --release --test latency -- --ignored --nocapture

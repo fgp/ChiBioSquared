@@ -1,7 +1,7 @@
-//! Round-trip of every service method and every DTO through the real
-//! transport: the HAL over tarpc (Unix socket, JSON codec) via the blocking
-//! facades; the reactor and the supervisor over the command queue via the
-//! async `CqMux` clients.
+//! Round-trip of every forwarded method and every DTO through the manager:
+//! the client's tarpc call (Unix socket, JSON) to the manager, the
+//! manager's command-queue call to a fake served as the stack serves its
+//! tables, and back.
 
 mod common;
 
@@ -13,7 +13,6 @@ use chibio_api::fault::FaultId;
 use chibio_api::hal::*;
 use chibio_api::ids::*;
 use chibio_api::vars::Value;
-use chibio_rpc::client::{AsyncReactorClient, AsyncSupervisorClient, HalClient};
 use common::*;
 
 #[test]
@@ -21,42 +20,41 @@ fn hal_every_method() {
     let h = Harness::new();
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
-    let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
+    let _m = h.start_manager();
+    let client = h.hal();
     let id = m0();
+    let d = || id.clone();
 
-    // Controller
+    // Controller (`health` is the supervisor's: not forwarded)
     assert_eq!(client.devices().unwrap(), device_summaries());
     assert_eq!(client.scan().unwrap(), device_summaries());
     assert_eq!(client.hal_info().unwrap(), hal_info());
-    assert_eq!(client.health(None).unwrap(), hal_health());
 
-    // Reactor, through the handle returned by Controller::reactor
-    let r = client.reactor(&id);
-    assert_eq!(r.device_id(), &id);
-    assert_eq!(r.info().unwrap(), full_info(&id));
-    let res = [Resource::Output(Output::Heat), Resource::Pump(PumpId::P4), Resource::Output(Output::Led(Led::I))];
-    assert_eq!(r.acquire("m0/thermostat", &res, Duration::from_millis(30_250)).unwrap(), lease_grant());
-    assert_eq!(r.renew(LeaseId(5), Duration::from_secs(20)).unwrap(), lease_grant());
-    r.release(LeaseId(5)).unwrap();
-    let levels = [OutputLevel::new(Output::Stir, 0.5), OutputLevel::new(Output::Heat, 0.1 + 0.2)];
-    r.set_outputs(LeaseId(6), &levels, Some(Duration::from_millis(1500))).unwrap();
-    r.set_outputs(LeaseId(6), &[], None).unwrap();
-    r.run_pump(LeaseId(7), PumpId::P2, Direction::Reverse, Duration::from_millis(2500), None).unwrap();
-    r.run_pump(LeaseId(7), PumpId::P2, Direction::Forward, Duration::from_secs(1), Some(u64::MAX)).unwrap();
-    r.pulse(LeaseId(7), Output::Led(Led::D), 0.1, Duration::from_secs(12), Some(9)).unwrap();
-    r.pulse(LeaseId(7), Output::Uv, 1.0, Duration::from_millis(500), None).unwrap();
-    assert_eq!(r.wait_events(0, Duration::from_secs(5)).unwrap(), action_events());
-    r.stop_pumps(LeaseId(7)).unwrap();
-    assert_eq!(r.read_temperatures().unwrap(), temperatures());
-    assert_eq!(r.measure_spectrum(&spectrum_request()).unwrap(), spectrum());
+    // Reactor, the device first
+    assert_eq!(client.info(d()).unwrap(), full_info(&id));
+    let res = vec![Resource::Output(Output::Heat), Resource::Pump(PumpId::P4), Resource::Output(Output::Led(Led::I))];
+    assert_eq!(client.acquire(d(), "m0/thermostat".into(), res.clone(), Duration::from_millis(30_250)).unwrap(), lease_grant());
+    assert_eq!(client.renew(d(), LeaseId(5), Duration::from_secs(20)).unwrap(), lease_grant());
+    client.release(d(), LeaseId(5)).unwrap();
+    let levels = vec![OutputLevel::new(Output::Stir, 0.5), OutputLevel::new(Output::Heat, 0.1 + 0.2)];
+    client.set_outputs(d(), LeaseId(6), levels.clone(), Some(Duration::from_millis(1500))).unwrap();
+    client.set_outputs(d(), LeaseId(6), vec![], None).unwrap();
+    client.run_pump(d(), LeaseId(7), PumpId::P2, Direction::Reverse, Duration::from_millis(2500), None).unwrap();
+    client.run_pump(d(), LeaseId(7), PumpId::P2, Direction::Forward, Duration::from_secs(1), Some(u64::MAX)).unwrap();
+    client.pulse(d(), LeaseId(7), Output::Led(Led::D), 0.1, Duration::from_secs(12), Some(9)).unwrap();
+    client.pulse(d(), LeaseId(7), Output::Uv, 1.0, Duration::from_millis(500), None).unwrap();
+    assert_eq!(client.wait_events(d(), 0, Duration::from_secs(5)).unwrap(), action_events());
+    client.stop_pumps(d(), LeaseId(7)).unwrap();
+    assert_eq!(client.read_temperatures(d()).unwrap(), temperatures());
+    assert_eq!(client.measure_spectrum(d(), spectrum_request()).unwrap(), spectrum());
 
     // HalAdmin
-    assert_eq!(client.force_release(&id, Some("m0/")).unwrap(), 3);
-    assert_eq!(client.force_release(&id, None).unwrap(), 3);
-    client.all_off(&id).unwrap();
+    assert_eq!(client.force_release(d(), Some("m0/".into())).unwrap(), 3);
+    assert_eq!(client.force_release(d(), None).unwrap(), 3);
+    client.all_off(d()).unwrap();
     client.all_off_everywhere().unwrap();
-    assert_eq!(client.reset_fault(&m2()).unwrap(), full_info(&m2()));
-    client.reset_heater_lock(&id).unwrap();
+    assert_eq!(client.reset_fault(m2()).unwrap(), full_info(&m2()));
+    client.reset_heater_lock(d()).unwrap();
     let st = client.reprobe_slot(Slot::M5).unwrap();
     assert_eq!(st, SlotStatus { slot: Slot::M5, content: SlotContent::Jammed { device_id: Some(m2()), retry_in_s: u64::MAX } });
 
@@ -65,14 +63,13 @@ fn hal_every_method() {
     assert_eq!(client.fault_clear(Some(FaultId(7))).unwrap(), 2);
     assert_eq!(client.fault_clear(None).unwrap(), 2);
     assert_eq!(client.fault_list().unwrap(), vec![active_fault()]);
-    assert_eq!(client.sim_snapshot(&id).unwrap(), sim_snapshot(&id));
+    assert_eq!(client.sim_snapshot(d()).unwrap(), sim_snapshot(&id));
 
     let id = id.to_string();
     let expect = vec![
         "devices".to_string(),
         "scan".into(),
         "hal_info".into(),
-        "health None".into(),
         format!("info {id}"),
         format!("acquire {id} m0/thermostat {res:?} 30.25s"),
         format!("renew {id} LeaseId(5) 20s"),
@@ -108,18 +105,18 @@ fn wait_events_long_poll_returns_early_and_times_out_empty() {
     let h = Harness::new();
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
-    let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    let r = client.reactor(&m0());
+    let _m = h.start_manager();
+    let client = h.hal();
 
     // Events pending: returns long before max_wait.
     let t = std::time::Instant::now();
-    let ev = r.wait_events(0, Duration::from_secs(30)).unwrap();
+    let ev = client.wait_events(m0(), 0, Duration::from_secs(30)).unwrap();
     assert!(t.elapsed() < Duration::from_secs(5), "returned after {:?}", t.elapsed());
     assert_eq!(ev, action_events());
 
     // Nothing pending: waits max_wait, returns empty.
     let t = std::time::Instant::now();
-    let ev = r.wait_events(5, Duration::from_millis(400)).unwrap();
+    let ev = client.wait_events(m0(), 5, Duration::from_millis(400)).unwrap();
     assert!(t.elapsed() >= Duration::from_millis(400));
     assert!(ev.events.is_empty() && !ev.truncated);
 }
@@ -131,12 +128,12 @@ fn wait_events_deadline_covers_max_wait() {
     let h = Harness::new();
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
-    let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    let r = client.with_deadline(Duration::from_millis(500)).reactor(&m0());
-    let ev = r.wait_events(5, Duration::from_millis(1500)).unwrap();
+    let _m = h.start_manager();
+    let client = h.hal().with_deadline(Duration::from_millis(500));
+    let ev = client.wait_events(m0(), 5, Duration::from_millis(1500)).unwrap();
     assert!(ev.events.is_empty());
     // Other methods keep the short deadline.
-    assert_eq!(r.info().unwrap(), full_info(&m0()));
+    assert_eq!(client.info(m0()).unwrap(), full_info(&m0()));
 }
 
 #[test]
@@ -144,10 +141,11 @@ fn hal_routes_by_device_id() {
     let h = Harness::new();
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
-    let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    assert_eq!(client.reactor(&m0()).info().unwrap().device_id, m0());
-    assert_eq!(client.reactor(&m2()).info().unwrap().device_id, m2());
-    assert_eq!(client.device(&m2()).read_temperatures().unwrap(), temperatures());
+    let _m = h.start_manager();
+    let client = h.hal();
+    assert_eq!(client.info(m0()).unwrap().device_id, m0());
+    assert_eq!(client.info(m2()).unwrap().device_id, m2());
+    assert_eq!(client.read_temperatures(m2()).unwrap(), temperatures());
 }
 
 #[test]
@@ -155,33 +153,31 @@ fn reactor_control_every_method() {
     let h = Harness::new();
     let rc = FakeReactorControl::new();
     let _srv = h.start_reactor(&rc);
-    let client = AsyncReactorClient::new(h.reactor_path());
-    h.rt.handle().block_on(async {
-        assert_eq!(client.ping().await.unwrap(), ping_info());
-        // status rotates through every RunState variant
-        for expected in status_variants() {
-            assert_eq!(client.status().await.unwrap(), expected);
-        }
-        assert_eq!(client.variables().await.unwrap(), var_snapshot());
-        for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
-            assert_eq!(client.set_variable(vn("thermostat.target"), v.clone()).await.unwrap(), v);
-        }
-        let sess = ManualSession::new("sess-1").unwrap();
-        assert_eq!(client.manual_set(sess.clone(), vn("hw.heater.duty"), Value::Float(0.2)).await.unwrap(), Value::Float(0.2));
-        assert_eq!(client.manual_keepalive(sess.clone()).await.unwrap(), vec!["heater".to_string()]);
-        client.release_manual(sess, "heater".into()).await.unwrap();
-        assert_eq!(client.script_state("thermostat".into()).await.unwrap(), script_state_map());
-        assert_eq!(client.validate_config(run_config()).await.unwrap(), config_check());
-        client.join(run_config()).await.unwrap();
-        client.activate_script("thermostat".into()).await.unwrap();
-        client.deactivate_script("thermostat".into()).await.unwrap();
-        client.deactivate_all().await.unwrap();
-        for req in measure_requests() {
-            assert_eq!(client.measure(req.clone()).await.unwrap(), measure_result_for(&req));
-        }
-        client.join_experiment(experiment_ref()).await.unwrap();
-        client.leave_experiment().await.unwrap();
-    });
+    let _m = h.start_manager();
+    let client = h.reactors();
+    let d = m0;
+    assert_eq!(client.ping(d()).unwrap(), ping_info());
+    // status rotates through every RunState variant
+    for expected in status_variants() {
+        assert_eq!(client.status(d()).unwrap(), expected);
+    }
+    assert_eq!(client.variables(d()).unwrap(), var_snapshot());
+    for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
+        assert_eq!(client.set_variable(d(), vn("thermostat.target"), v.clone()).unwrap(), v);
+    }
+    let sess = ManualSession::new("sess-1").unwrap();
+    assert_eq!(client.manual_set(d(), sess.clone(), vn("hw.heater.duty"), Value::Float(0.2)).unwrap(), Value::Float(0.2));
+    assert_eq!(client.manual_keepalive(d(), sess.clone()).unwrap(), vec!["heater".to_string()]);
+    client.release_manual(d(), sess, "heater".into()).unwrap();
+    assert_eq!(client.script_state(d(), "thermostat".into()).unwrap(), script_state_map());
+    assert_eq!(client.validate_config(d(), run_config()).unwrap(), config_check());
+    client.join(d(), run_config()).unwrap();
+    client.activate_script(d(), "thermostat".into()).unwrap();
+    client.deactivate_script(d(), "thermostat".into()).unwrap();
+    client.deactivate_all(d()).unwrap();
+    for req in measure_requests() {
+        assert_eq!(client.measure(d(), req.clone()).unwrap(), measure_result_for(&req));
+    }
 
     let calls = rc.beh.calls();
     assert_eq!(calls[0], "ping");
@@ -189,8 +185,9 @@ fn reactor_control_every_method() {
     assert!(calls.contains(&format!("join {:?}", run_config())));
     assert!(calls.contains(&"activate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_script thermostat".to_string()));
-    assert!(calls.contains(&format!("join_experiment {:?}", experiment_ref())));
-    assert_eq!(calls.last().unwrap(), "leave_experiment");
+    assert!(calls.contains(&"deactivate_all".to_string()));
+    // A device without a reactor: Unavailable, nothing else touched.
+    assert!(matches!(client.ping(m2()), Err(ControlError::Unavailable { .. })), "{:?}", client.ping(m2()));
 }
 
 #[test]
@@ -198,39 +195,37 @@ fn supervisor_every_method() {
     let h = Harness::new();
     let sup = FakeSupervisor::new();
     let _srv = h.start_supervisor(&sup);
-    let client = AsyncSupervisorClient::new(h.control_path());
+    let _m = h.start_manager();
+    let client = h.control();
     let id = m0();
     let ce = CreateExperiment { name: "test run".into(), confirm_time: Some(EpochMs(5)), default_config: Some(RunConfig::standard()) };
     let er = ExportRequest { experiment: Some("exp".into()), devices: Some(vec![m0(), m2()]) };
     let er2 = ExportRequest { experiment: None, devices: None };
-    h.rt.handle().block_on(async {
-        assert_eq!(client.rescan().await.unwrap(), device_summaries());
-        client.presence_ping().await.unwrap();
-        client.restart_reactor(id.clone()).await.unwrap();
-        assert_eq!(client.time_status().await.unwrap(), time_status());
-        assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).await.unwrap(), time_status());
-        client.set_reactor_name(id.clone(), Some("Reactor 1".into())).await.unwrap();
-        client.set_reactor_name(id.clone(), None).await.unwrap();
-        assert_eq!(client.create_experiment(ce.clone()).await.unwrap(), experiment_info(true));
-        assert_eq!(client.current_experiment().await.unwrap(), Some(experiment_info(true)));
-        assert_eq!(client.list_experiments().await.unwrap(), vec![experiment_info(true), experiment_info(false)]);
-        assert_eq!(client.end_experiment().await.unwrap(), experiment_info(false));
-        let n = client.set_experiment_notes(None, "a note".into()).await.unwrap();
-        assert_eq!(n.file.notes, "a note");
-        assert!(n.current);
-        let n = client.set_experiment_notes(Some("old".into()), "b".into()).await.unwrap();
-        assert!(!n.current);
-        let out = client.export_csv(er.clone()).await.unwrap();
-        assert_eq!(out, ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 });
-        client.export_csv(er2.clone()).await.unwrap();
-        assert_eq!(client.library().await.unwrap(), library_entries());
-        assert_eq!(client.script_info("std/thermostat.rhai".into()).await.unwrap(), script_info());
-        assert!(matches!(client.script_info("nope".into()).await, Err(ControlError::NotFound { .. })));
-        client.delete_experiment("old".into()).await.unwrap();
-        assert_eq!(client.experiment_state(Some("exp".into())).await.unwrap(), experiment_state());
-        client.reset_fault(id.clone()).await.unwrap();
-        client.reset_heater_lock(id.clone()).await.unwrap();
-    });
+    assert_eq!(client.rescan().unwrap(), device_summaries());
+    client.restart_reactor(id.clone()).unwrap();
+    assert_eq!(client.time_status().unwrap(), time_status());
+    assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).unwrap(), time_status());
+    client.set_reactor_name(id.clone(), Some("Reactor 1".into())).unwrap();
+    client.set_reactor_name(id.clone(), None).unwrap();
+    assert_eq!(client.create_experiment(ce.clone()).unwrap(), experiment_info(true));
+    assert_eq!(client.current_experiment().unwrap(), Some(experiment_info(true)));
+    assert_eq!(client.list_experiments().unwrap(), vec![experiment_info(true), experiment_info(false)]);
+    assert_eq!(client.end_experiment().unwrap(), experiment_info(false));
+    let n = client.set_experiment_notes(None, "a note".into()).unwrap();
+    assert_eq!(n.file.notes, "a note");
+    assert!(n.current);
+    let n = client.set_experiment_notes(Some("old".into()), "b".into()).unwrap();
+    assert!(!n.current);
+    let out = client.export_csv(er.clone()).unwrap();
+    assert_eq!(out, ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 });
+    client.export_csv(er2.clone()).unwrap();
+    assert_eq!(client.library().unwrap(), library_entries());
+    assert_eq!(client.script_info("std/thermostat.rhai".into()).unwrap(), script_info());
+    assert!(matches!(client.script_info("nope".into()), Err(ControlError::NotFound { .. })));
+    client.delete_experiment("old".into()).unwrap();
+    assert_eq!(client.experiment_state(Some("exp".into())).unwrap(), experiment_state());
+    client.reset_fault(id.clone()).unwrap();
+    client.reset_heater_lock(id.clone()).unwrap();
 
     let calls = sup.beh.calls();
     assert!(calls.contains(&format!("restart_reactor {id}")));
@@ -240,9 +235,7 @@ fn supervisor_every_method() {
     assert!(calls.contains(&format!("export_csv {er:?}")));
     assert!(calls.contains(&format!("export_csv {er2:?}")));
     assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    // One-way, handled in order before the next call on the connection.
-    assert_eq!(calls[1], "presence_ping");
-    assert_eq!(calls.len(), 22);
+    assert_eq!(calls.len(), 21);
 }
 
 #[test]
@@ -250,9 +243,11 @@ fn async_clients_work_too() {
     let h = Harness::new();
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
-    let client = chibio_rpc::client::AsyncHalClient::new(h.hal_path());
+    let _m = h.start_manager();
+    let client = chibio_manager::api::AsyncHalClient::new(chibio_manager::hal_socket(h.dir.path()));
     let id = m0();
-    let (a, b) = h.rt.handle().block_on(async { (client.info(id.clone()).await, client.devices().await) });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (a, b) = rt.block_on(async { (client.info(id.clone()).await, client.devices().await) });
     assert_eq!(a.unwrap(), full_info(&id));
     assert_eq!(b.unwrap(), device_summaries());
 }

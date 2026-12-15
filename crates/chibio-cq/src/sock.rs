@@ -28,9 +28,9 @@ pub const STREAM_BUFFER: usize = 1024 * 1024;
 
 const LISTEN_BACKLOG: libc::c_int = 256;
 
-/// The stack's default socket directory, as `chibio_rpc::DEV_SOCKET_DIR`
+/// The stack's default socket directory, as `chibio_manager::DEV_SOCKET_DIR`
 /// (the systemd units pass `/run/chibio` explicitly). The same rule as
-/// `chibio_rpc::socket_dir`, copied so that processes that don't link
+/// `chibio_manager::socket_dir`, copied so that processes that don't link
 /// tarpc (the datalogger) resolve the directory the same way.
 pub const DEFAULT_SOCKET_DIR: &str = "/tmp/chibio";
 /// The environment variable naming the socket directory.
@@ -144,7 +144,7 @@ pub fn set_send_buffer(fd: BorrowedFd<'_>, bytes: usize) -> io::Result<bool> {
 }
 
 /// Binds a listening `SOCK_SEQPACKET` socket at `path` (non-blocking),
-/// like `chibio_rpc::sock::bind`:
+/// like `chibio_manager::sock::bind`:
 ///
 /// * the parent directory is created with mode [`DIR_MODE`] if missing;
 ///   an existing directory is left alone;

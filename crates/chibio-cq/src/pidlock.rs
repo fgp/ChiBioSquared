@@ -1,6 +1,6 @@
 //! An exclusive `flock` on a file that holds the owner's pid: "is a process
 //! for this service alive, and which one?" without a socket round trip.
-//! A small copy of `chibio_rpc::pidlock`, so that processes on the command
+//! A small copy of `chibio_manager`'s former pidlock, so that processes on the command
 //! queue don't link tarpc or tokio for it.
 
 use std::fs::{File, OpenOptions};
