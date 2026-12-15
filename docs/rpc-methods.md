@@ -69,7 +69,6 @@ runs, no output driven), `running`.
 |---|---|---|---|---|---|---|
 | 1 | `ping() -> PingInfo` | Inline | read | LIVENESS (supervisor) / DEFAULT | all | supervisor; manager (forwarded) |
 | 2 | `status() -> ReactorStatus` | Lane(api) | read | DEFAULT | all | manager (forwarded) |
-| 3 | `variables() -> VarSnapshot` | Inline | read | DEFAULT | all | manager (forwarded) |
 | 4 | `lifecycle_state() -> LifecycleState` | Inline | read | DEFAULT | all | manager |
 | 10 | `set_variable(name, value) -> Value` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 | 11 | `manual_set(session, name, value) -> Value` | Lane(api) | mutate | DEFAULT | `idle`; `running` (only resources no active script owns, as today); `loaded`: `InvalidState` | manager (forwarded) |
@@ -86,7 +85,7 @@ runs, no output driven), `running`.
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
-Removed (ids free): `join_experiment` (25), `leave_experiment` (26), and
+Removed (ids free): `variables` (3; the manager answers it from the datalogger stream, user 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
 phase A's `join(config)`; id 20 is the new `join`.
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
@@ -247,7 +246,7 @@ and the reactor's stops on the urgent lane, 6.1):
 * `hal.json.sock`: every HAL method, signatures and deadlines as in the
   HAL table. Output requests go out with `seq` 0 (4.8).
 * `reactors.json.sock`, the device as first argument: `ping`, `status`,
-  `variables`, `set_variable`, `manual_set`, `release_manual` (urgent),
+  `set_variable`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `script_state`, `activate_script`,
   `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`;
   and `validate_config(device, experiment: Option<String>, config:
@@ -286,6 +285,7 @@ and the reactor's stops on the urgent lane, 6.1):
 | `experiment(experiment: String) -> ExperimentInfo` | DEFAULT | one experiment |
 | `current_experiment() -> Option<ExperimentInfo>` | DEFAULT | from the pointer |
 | `experiment_state(experiment: Option<String>) -> ExperimentState` | DEFAULT | members, their scripts and saved variables, read with `chibio-store-read` |
+| `variables(device) -> VarSnapshot` | DEFAULT | the device's current variables, from the newest state of the manager's datalogger subscription; `Unavailable` while the datalogger is down. Not a reactor call |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and held, as today's `RecordQuery` (at most 1000) |
 | `export(request: ExportRequest) -> ExportResult` | LONG | the export (zip) with the whole `scripts/` folder |

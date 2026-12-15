@@ -249,7 +249,7 @@ mailbox), hide peer death, need its own life cycle and wake-ups without
   | Message | Size |
   |---|---|
   | a control call | about 100 B |
-  | `VarSnapshot` of 60 variables | 14 KB |
+  | a `StatePublish` with every variable (after a reconnect) | about 14 KB for 60 |
   | a minute of one reactor's records | about 8 KB |
   | a resume chunk | below 64 KiB by construction (8) |
 
@@ -942,8 +942,17 @@ to clients"): lifecycle (`create_experiment`, `end_experiment`,
 `add_device`, `leave_device`, `cleanup`, `delete_experiment`,
 `set_notes`, `set_name`), queries (`sysconfig`, `scripts`,
 `experiment_scripts`, `experiment_config`, `experiments`, `experiment`,
-`current_experiment`, `experiment_state`, `history`, `records`,
-`export`, `watch_next`, `query`) and the forwarded calls.
+`current_experiment`, `experiment_state`, `variables`, `history`,
+`records`, `export`, `watch_next`, `query`) and the forwarded calls.
+
+**`variables(device)` is answered by the manager**, from the newest
+state its datalogger subscription holds, not by the reactor. The reactor
+has no `variables` call: a full snapshot was by far the largest message
+on the queue (14 KB for 60 variables) and kept a real-time process busy
+for a display. The reactor publishes only what changed (and everything
+after a reconnect), so the values have one path. Accepted: while the
+datalogger is down, clients see no current variables either, as for
+everything else live.
 
 **`history` is paged:** each answer holds at most one page (a number of
 points) and a cursor for the next. All pages of one query share the
@@ -1564,3 +1573,5 @@ The user's choices (all 2026-12-15):
   between values.
 * The phase B method tables in rpc-methods.md, with the decisions listed
   there.
+* The reactor has no `variables` call; the manager answers it from the
+  datalogger stream (the largest message off the queue).
