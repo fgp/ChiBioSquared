@@ -249,7 +249,8 @@ mailbox), hide peer death, need its own life cycle and wake-ups without
   | Message | Size |
   |---|---|
   | a control call | about 100 B |
-  | a `StatePublish` with every variable (after a reconnect) | about 14 KB for 60 |
+  | a `StatePublish` slice | a few KB at most (slices) |
+  | a checkpoint | below 64 KiB by `MAX_STATE_BYTES` (8) |
   | a minute of one reactor's records | about 8 KB |
   | a resume chunk | below 64 KiB by construction (8) |
 
@@ -600,6 +601,15 @@ else:
 * each reactor's state (variables, status, script states), latest value
   wins;
 * the supervisor's system state, latest value wins, in memory only;
+* **full state as slices.** When a sender's connection is new (its
+  start, a datalogger restart, a connection closed after a failed send),
+  the datalogger drops whatever it still holds for that sender. The
+  sender then sends its whole state as several ordinary publishes, each a
+  slice well below `MAX_MESSAGE`; the variables' metadata travels only in
+  this first set, later publishes carry the changed values. There is no
+  `full` flag: nothing can go stale, since the state starts empty on
+  every new connection, and a lost send closes the connection, so the
+  next one starts with a full set again;
 * one commit per `commit_interval` (60 s by default) for all devices.
 
 | Call | Class | What |
@@ -715,7 +725,7 @@ their way. The datalogger:
 
 **On restart** it reads the current-experiment pointer itself; nobody
 reopens anything. Its uncommitted records are lost and marked as a gap.
-The supervisor sends its full state again when it reconnects. While the
+The supervisor sends its full state again, in slices, when it reconnects. While the
 datalogger is down nobody sees live system state; the manager reports it
 down (6.6), and `health` stays available through the manager's
 forwarding. Joins never depend on the datalogger, except the `flush`
@@ -1092,6 +1102,18 @@ key of a script's persistent state) encodes to at most
 writes one gets a script error. So chunks split only between values and
 always hold at least one.
 
+**Checkpoints are bounded.** A checkpoint (variables, script states, the
+run part) travels in one `append` or `commit` and must fit
+`MAX_MESSAGE` (64 KiB). The reactor keeps a running total of the encoded
+size of its whole state and caps it at `MAX_STATE_BYTES` (about 48 KiB,
+leaving room for the run part and the header; WP13b sets it). A write
+that would take the total above the cap is refused where it happens, as
+for a too large value: `set_variable` and `manual_set` refuse it, a
+script gets a script error. A single cap on the total, rather than caps
+on the number of variables and on each value, because 60 variables at
+the value limit would already exceed 64 KiB. A test fills the state to
+the cap and checks the checkpoint's encoded size.
+
 **No database.** The reactor links no SQLite and never opens the
 database, not even read-only. It gets script paths and hashes in `join`,
 the checkpoint and next `seq` in `resume`, and asks the datalogger for
@@ -1380,8 +1402,13 @@ WP7.
   and what follows (6.4); `flush`, the newest checkpoint and highest
   `seq`, cut into chunks below 64 KiB; `stop` for leave and end; one
   sequence per device, retried on failure.
-* `MAX_VALUE_BYTES` (its number settled here): refused by `set_variable`
-  and `manual_set`, a script error for a script that writes one.
+* `MAX_VALUE_BYTES` and `MAX_STATE_BYTES` (their numbers settled here):
+  refused by `set_variable` and `manual_set`, a script error for a
+  script that writes one; a test fills the state to the cap and checks
+  that the checkpoint fits one message.
+* The full state as slices on a new connection, for the reactors and the
+  supervisor; the datalogger drops a sender's state when its connection
+  is new.
 * Half-created and half-ended detection; `cleanup(finish | discard)`.
 * The WAL `TRUNCATE` at the end, after the datalogger closed.
 * The supervisor loses SQLite, Rhai and its lifecycle code; measure its
@@ -1506,7 +1533,8 @@ WP10 alongside both phases
 ## 14. Open
 
 * How `system` records (source `system`, no reactor) are numbered.
-* The exact `MAX_VALUE_BYTES` (about 4 KiB; WP13b).
+* The exact `MAX_VALUE_BYTES` (about 4 KiB) and `MAX_STATE_BYTES`
+  (about 48 KiB); WP13b.
 * The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
   measured, WP14), and the non-RT children's health timeout (60 s to
   start).
@@ -1575,3 +1603,6 @@ The user's choices (all 2026-12-15):
   there.
 * The reactor has no `variables` call; the manager answers it from the
   datalogger stream (the largest message off the queue).
+* `MAX_MESSAGE` stays 64 KiB. A full state goes as slices; checkpoints
+  are bounded by a cap on the reactor's total state (`MAX_STATE_BYTES`),
+  not split.

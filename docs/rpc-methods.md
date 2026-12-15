@@ -176,7 +176,8 @@ like a reactor's `publish`:
   list, clock trust, alerts) when they change;
 * counters (uptimes, bus and executor counters) at a modest rate, about
   every 5 s;
-* everything after a (re)connect (`full`).
+* everything after a new connection, in slices (the datalogger drops
+  what it held for the supervisor when the connection is new).
 
 Latest value wins in the sender, so an `EAGAIN` merges into the next
 send. Events worth keeping (a fault, an alert, a reactor process
@@ -333,6 +334,10 @@ and the reactor's stops on the urgent lane, 6.1):
   maps) or `ScriptState {script, state: JsonMap}` (a slice by keys).
 * `MAX_VALUE_BYTES`: the largest encoded value (about 4 KiB; WP13b sets
   it).
+* `MAX_STATE_BYTES`: the largest encoded total of a reactor's state
+  (variables and script states, about 48 KiB; WP13b sets it), so a
+  checkpoint always fits one message; a write above it is refused where
+  it happens.
 * `RunRequest {experiment: String, generation: u64, chunks: u32}`: `0`
   is a first start.
 * `ValidateRequest {experiment: ExperimentRef, scripts: Vec<ScriptRow>}`.
@@ -341,9 +346,9 @@ and the reactor's stops on the urgent lane, 6.1):
   in place of `experiment` and `joined`.
 * `PresenceNotice {device: DeviceId, presence: Present | Gone}`: no
   process number.
-* `SystemPublish {full: bool, health: SystemHealth, reactors:
-  Vec<ReactorEntry>, events: Vec<Record>}`: on change only the parts
-  that changed, `full` after a (re)connect; `events` are the `system`
+* `SystemPublish {health: SystemHealth, reactors: Vec<ReactorEntry>,
+  events: Vec<Record>}`: on change only the parts that changed; after a
+  new connection everything, in slices; `events` are the `system`
   records.
 * `CreateExperiment {name, confirm_time, default_config, members:
   Vec<MemberSpec {device, scripts: Vec<ScriptSpec>, activate:
@@ -612,7 +617,9 @@ and `SegmentInfo`, which they use):
 * **`StatePublish {device, version, full: bool, variables: Vec<VarEntry>
   (changed only, or all if full), status: Option<ReactorStatus>,
   script_states: Vec<(String, Map)>}`**: latest value wins. `full` after a
-  (re)connect.
+  (re)connect. Phase B: no `full` flag; on a new connection the
+  datalogger drops what it held for the device and the reactor sends its
+  whole state as slices (proposal 5).
 * **`SystemPublish {health: SystemHealth, reactors: Vec<ReactorEntry>}`**
   (decision Q3; phase B adds `full` and `events`, see the phase B
   tables).
