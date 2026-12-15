@@ -210,7 +210,7 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   after a new connection, in slices. Events worth keeping (a fault, an
   alert, a reactor process restart) go as `event` with source `system`,
   kept up to the byte cap like a reactor's. Its threads send directly,
-  non-blocking, under the connection's short mutex; there is no sender
+  non-blocking (the mutex only for multi-message batches, checkpoints and reconnects); there is no sender
   or connect thread. When the connection is down, the thread that next
   sends reconnects and sends the full system state blocking, like a
   reactor (proposal 5.1, "Full buffers"); the others wait on the mutex
@@ -243,9 +243,10 @@ table replaces phase A's in one step, together with every sender
   connection for its `event`, `value` and `checkpoint`; it is named in
   the hello (`reactor-<device>/ds`), and the three methods carry no
   device. The supervisor's connection (`supervisor/ds`) is the
-  device-less system sender. Live sends are non-blocking, each batch and
-  each checkpoint under the connection's mutex, so a batch's messages
-  stay together and a checkpoint follows the batches it covers. There is
+  device-less system sender. Live sends are non-blocking and, for a
+  one-message batch, take no lock (a `SOCK_SEQPACKET` send is atomic);
+  multi-message batches, checkpoints and the reconnect take the
+  connection's mutex, so a checkpoint never falls inside a batch. There is
   no sender or connect thread: when the connection is down, the thread
   that next sends reconnects and, under the mutex, sends the full state
   blocking, then its own update, the queued events and a checkpoint; a

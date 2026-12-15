@@ -430,8 +430,10 @@ There are no retries (design.md §3.5).
   `sup-presence` is one thread on one connection and retries about once
   a second (7). The data stream (a reactor's or the supervisor's one
   connection to the datalogger) is sent directly, non-blocking, by the
-  threads that produce it, under a short mutex that keeps a batch's
-  messages together; there is no sender or connect thread. Only the full
+  threads that produce it, without a lock for one-message batches (a
+  send is atomic); a short mutex only keeps a multi-message batch
+  together and a checkpoint outside it; there is no sender or connect
+  thread. Only the full
   state after a (re)connect is sent blocking, by the thread that
   connects (5.1, "Full buffers").
 
@@ -800,14 +802,19 @@ send closes the connection, so every connection starts with a full set.
 than the socket buffer, and the datalogger runs below the RT senders.
 There is no sender or connect thread: every thread that produces data
 sends it itself, on the process's one datalogger connection.
-* **The mutex.** Each send of a batch (one or more messages) and each
-  checkpoint is made under one short mutex per connection, so a batch's
-  messages stay together and a checkpoint follows the batches it
-  covers.
+* **No lock in the normal case.** A `SOCK_SEQPACKET` send is atomic:
+  a message goes into the buffer whole or not at all, and messages of
+  different threads never mix. A batch that fits one message (the
+  normal case) is sent without a lock; the order between threads
+  doesn't matter, since each value replaces only its own key.
+* **The mutex** (one per connection) is taken only where several
+  messages must stay together: a batch spread over several messages,
+  a checkpoint (so it never falls between the messages of such a
+  batch), and the reconnect below. It is held for non-blocking sends,
+  microseconds, except during a reconnect.
 * **Live sends** go directly from the thread that produces them (in a
   reactor a script thread after a handler run, the coordinator, the
-  runtime; in the supervisor its own threads), non-blocking. For them
-  the mutex is held for microseconds.
+  runtime; in the supervisor its own threads), non-blocking.
 * **When the connection is not up** (process start, after the
   datalogger closed it, after an `EAGAIN` closed it), the thread that
   next sends connects, at most about once a second; a failed connect
@@ -817,7 +824,9 @@ sends it itself, on the process's one datalogger connection.
   **blocking**: a blocked send ends when the datalogger reads, or fails
   when its end closes; no time limit. Then, still under the mutex, it
   sends its own update and the queued unsent events, then a checkpoint
-  (from a reactor). From then on every send is non-blocking again.
+  (from a reactor), and only then publishes the new connection to the
+  other threads (an atomic swap), so no lock-free send reaches it
+  before the full state. From then on every send is non-blocking again.
   Other threads that want to send meanwhile wait on the mutex. That is
   accepted: a (re)connect is rare, and the full state normally fits
   into the socket buffer at once.
@@ -832,9 +841,10 @@ sends it itself, on the process's one datalogger connection.
   above.
 * **A closed peer** reads as EOF on the `SOCK_SEQPACKET` socket and
   fails the next send, which then reconnects. So that an idle reactor's
-  state reaches a restarted datalogger, the coordinator (in the
-  supervisor its monitoring thread) checks the connection about once a
-  second and, finding it closed, sends as above.
+  state reaches a restarted datalogger without polling, the process's
+  `cq-dispatch` thread watches the connection's fd in its epoll set
+  (`EPOLLRDHUP`) and, when it closes, reconnects and sends the full
+  state as above.
 
 **The end of a connection** (EOF, also of a process that has ended)
 counts as a commit checkpoint of the device's last consistent state: the
@@ -2433,7 +2443,7 @@ Decided by the user, December 2026.
 * The datalogger commits as much as it can on stop and runs the WAL checkpoints.
 * The datalogger offers no queries to others; `query` is an expert interface without safeguards.
 * Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger stops reading, the senders' live sends close at `EAGAIN`, events beyond the cap are dropped and counted, and the stack keeps running. A database that can't be written loses data (accepted).
-* The data stream is sent directly and non-blocking by the threads that produce it, under a short mutex per connection; there is no sender or connect thread; only the full state after a (re)connect is sent blocking, by the thread that reconnects, the others waiting on the mutex; a live send's `EAGAIN` closes the connection; at the cq level `EAGAIN` stays an error.
+* The data stream is sent directly and non-blocking by the threads that produce it, lock-free for one-message batches, a short mutex only for multi-message batches, checkpoints and the reconnect; there is no sender or connect thread; only the full state after a (re)connect is sent blocking, by the thread that reconnects (or `cq-dispatch` when it sees the connection close); a live send's `EAGAIN` closes the connection; at the cq level `EAGAIN` stays an error.
 
 **Reactors and the manager**
 * The reactor states `idle`, `loaded`, `running`, with `join`, chunked `resume`, `run` and `stop`, each with experiment and generation; `lifecycle_state` is a direct call.
