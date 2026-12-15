@@ -176,9 +176,9 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
 
 ### Supervisor (`control.sock`, `control.ext.sock`)
 
-One lane, `api`, plus two sender threads (not lanes): `sup-presence`,
-which sends the presence notices to the manager, and `sup-ds-connect`,
-which connects to the datalogger and sends the full system state (7). Nobody polls it:
+One lane, `api`, plus one sender thread (not a lane): `sup-presence`,
+which sends the presence notices to the manager (7). The system state
+goes to the datalogger directly from the supervisor's threads. Nobody polls it:
 its health and reactor list are keyed state in the stream (`hal/…`,
 `system/…`); the manager forwards only the calls below.
 
@@ -210,10 +210,11 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   after a new connection, in slices. Events worth keeping (a fault, an
   alert, a reactor process restart) go as `event` with source `system`,
   kept up to the byte cap like a reactor's. Its threads send directly,
-  non-blocking, under the connection's short mutex; only
-  `sup-ds-connect` sends blocking, the full system state after a new
-  connection, like a reactor's `ds-connect` (proposal 5.1, "Full
-  buffers"). The rest of the supervisor never waits on the datalogger.
+  non-blocking, under the connection's short mutex; there is no sender
+  or connect thread. When the connection is down, the thread that next
+  sends reconnects and sends the full system state blocking, like a
+  reactor (proposal 5.1, "Full buffers"); the others wait on the mutex
+  meanwhile. Otherwise the supervisor never waits on the datalogger.
 
 ### Datalogger (`datalogger.sock`, `datalogger.ext.sock`)
 
@@ -244,10 +245,11 @@ table replaces phase A's in one step, together with every sender
   device. The supervisor's connection (`supervisor/ds`) is the
   device-less system sender. Live sends are non-blocking, each batch and
   each checkpoint under the connection's mutex, so a batch's messages
-  stay together and a checkpoint follows the batches it covers; the full
-  state after a new connection is sent blocking by the connect thread
-  (`ds-connect`, `sup-ds-connect`); a live send's `EAGAIN` loses the
-  send and closes the connection (proposal 5.1, "Full buffers"). Each
+  stay together and a checkpoint follows the batches it covers. There is
+  no sender or connect thread: when the connection is down, the thread
+  that next sends reconnects and, under the mutex, sends the full state
+  blocking, then its own update, the queued events and a checkpoint; a
+  live send's `EAGAIN` loses the send and closes the connection (proposal 5.1, "Full buffers"). Each
   connection's messages are processed in order; a batch splits between
   any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
