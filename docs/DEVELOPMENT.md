@@ -27,8 +27,12 @@ crates/
                         `chibio-hal-client`, `chibio-hal-diag`             (lib + bins)
   chibio-sim/           simulator backend with fault injection             (lib)
   chibio-store-read/    read-only access to experiment databases (records,
-                        samples, history, checkpoints); used by
-                        chibio-control                                     (lib)
+                        samples, history, checkpoints); the datastore's
+                        protocol types                                     (lib)
+  chibio-datastore/     the write side of experiment databases (`db`);
+                        the datastore's core (board, committer,
+                        subscriptions); bin `chibio-datastore` (a stub
+                        until it is wired to the command queue)            (lib + bin)
   chibio-control/       the reactor process: variable store, adapters,
                         Rhai runtime, storage; bin `chibio-reactor`        (lib + bin)
   chibio-supervisor/    bin `chibio-supervisor`: the main process          (bin)
