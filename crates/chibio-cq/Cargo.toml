@@ -1,0 +1,27 @@
+[package]
+name = "chibio-cq"
+description = "The command queue: SOCK_SEQPACKET transport between the stack's processes (docs/proposal-rpc-redesign.md, section 5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# The async multiplexed client `CqMux` (for the RPC service).
+tokio = ["dep:tokio"]
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+rmp-serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
