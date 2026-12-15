@@ -41,7 +41,8 @@ Related:
 * **A new process, the datastore** (`chibio-datastore`, the collector of
   the collector proposal), receives the reactors' records and state as
   one-way messages, commits them to SQLite and serves a live
-  **subscription**: it pushes everything new to every subscriber. A
+  **subscription**: a client sends one `listen` command, and from then on
+  only receives everything new, until it closes the connection. A
   subscriber that can't keep up is disconnected and catches up from the
   database.
 * **Outside the stack** (`chibio-web`, `chibioctl`, tools) everything goes
@@ -410,11 +411,14 @@ that the draft considers comes with it.
 
 There are no retries, as today (design.md §3.5).
 
-**A multiplexed connection** (`CqMux`), for the two clients that need many
-calls in flight:
-* The RPC service, on tokio: `AsyncFd` around the socket, and a map from
-  request id to waiter.
-* The datastore subscription in the web, which reads stream items.
+**A multiplexed connection** (`CqMux`), for the one client that needs many
+calls in flight: the RPC service, on tokio. It is `AsyncFd` around the
+socket, and a map from request id to waiter.
+
+**A listener connection** (`CqListen`), for subscriptions. It sends the
+`listen` command as a one-way message (kind 2), then only receives stream
+items until it is dropped. It is blocking; the web's live thread owns
+one.
 
 The supervisor's parallel calls at experiment creation run on scoped
 threads today, and each of those simply gets its own connection.
@@ -487,7 +491,7 @@ line), not only the examples here. A first assignment:
 | HAL | `info`, `health`, `devices`, `acquire`, `fault_list` | `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `wait_events`, `all_off`, `all_off_everywhere` | `scan`, `reset_fault`, `reprobe_slot`, `sim_*`, `fault_inject`, `fault_clear` | `force_release`, `reset_heater_lock` |
 | reactor | `ping`, `variables`, `manual_keepalive` | — | `status`, `script_state`, `set_variable`, `manual_set`, `validate_config`, `activate_script`, `measure`, `join`, `join_experiment` | `deactivate_script`, `deactivate_all`, `leave_experiment`, `release_manual` |
 | supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `experiment_state`, `restart_reactor`, `reset_*`, `library` | `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
-| datastore | `health`, `recent`, `subscribe` | — | `open`, `commit`, `open_experiment`, `close_experiment` | — |
+| datastore | `health`, `listen` | — | `open`, `commit`, `open_experiment`, `close_experiment` | — |
 
 The datastore's `append` and `publish` are `OneWay`.
 
@@ -676,9 +680,7 @@ The protocol of its §3.2 and §3.4 maps onto the queue as follows:
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
 | `open(device, folder) -> Loaded` | `Worker` | request |
 | `commit(device, folder, records, checkpoint, run_config?)` | `Worker` | request: the forced points |
-| `recent(device, after_seq, limit) -> RecentPage` | `Inline` | request: records the board holds above `after_seq`, paged (6.1) |
-| `state(device) -> DeviceState` | `Inline` | request: the newest state of one device |
-| `subscribe(SubscribeRequest) -> SubscribeStart`, then stream items | `Inline` | subscription: live items only (6.1) |
+| `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
 | `health`, `open_experiment`, `close_experiment` | `Inline` / `Worker` | from the supervisor |
 
 The datastore runs no queries (collector proposal §3.1). Its threads are:
@@ -688,7 +690,7 @@ The datastore runs no queries (collector proposal §3.1). Its threads are:
 
 The committer copies what it commits out of the board under the board's
 lock. It never holds that lock while it writes or syncs, so `append`,
-`recent` and the stream are never delayed by the flash.
+`listen` and the stream are never delayed by the flash.
 
 ### 6.1 The board and its subscriptions
 
@@ -698,32 +700,30 @@ The draft's "board" is the datastore's memory:
   intervals;
 * the newest state (variables, status, script states).
 
-**Catching up is pulled, the live stream is pushed.** Pushing a backlog
-of two commit intervals for all devices without blocking could overflow
-the subscriber's buffer at every start: the subscriber is closed,
-reconnects, and gets the same burst again. So the protocol has two parts:
+**A subscription is one command, then a one-way stream.** The client
+connects and sends a single command:
 
-1. **`subscribe {devices: all | [..], state: bool}`.** The reply is
-   `SubscribeStart`:
+```
+listen {devices: all | [..], after: {device: seq}, state: bool}
+```
+
+After that it sends nothing more. The datastore sends **stream items** on
+the connection until the client closes it, or until the datastore closes
+it because the client is too slow. A subscription has no reply and no
+request id.
+
+**The items, in order:**
+
+1. **`start`**, first and once:
    - the datastore's `incarnation`;
-   - per device: `first_seq_held`, `last_seq`, `committed_seq`, and
-     connected or stale;
-   - the state snapshot, if asked for.
-
-   From then on every new record batch and every state change is pushed
-   as a **stream item**.
-2. **`recent(device, after_seq, limit)`** pages through the records the
-   board holds, from where the client's copy ends up to `last_seq` of the
-   start. It is an ordinary request on a second connection, so a long
-   catch-up never sits in the stream's buffer.
-
-The client applies the stream items it receives meanwhile after the pages
-(by `seq`; duplicates are dropped). A page answers `covered = false` if
-`after_seq` is below `first_seq_held`. The client then reads the database
-up to `committed_seq` first. Those records are committed, because the
-window holds more than two commits.
-
-**Stream items:**
+   - per device: `first_seq_held`, `last_seq`, `committed_seq`, connected
+     or stale;
+   - per device, `covered`: whether the board still holds everything
+     above `after`.
+2. **The state snapshot**, if `state` was asked for.
+3. **The backlog:** the records the board holds above `after`, per device
+   in `seq` order.
+4. **Live items**, from then on:
 
 | Item | Content |
 |---|---|
@@ -735,19 +735,32 @@ window holds more than two commits.
 
 **Rules:**
 
-* **Too slow.** On `EAGAIN` the datastore closes the subscription, as the
-  draft says. The client reconnects and starts again at step 1. It only
-  pulls what it lacks.
+* **Too slow.** On `EAGAIN` the datastore closes the connection, as the
+  draft says. The client reconnects and sends `listen` again with the last
+  `seq` it received per device.
+* **No livelock at the start.** A burst of backlog that overflows the
+  buffer closes the connection too. But the client has received and kept
+  part of it, so its next `listen` starts later. Each attempt makes
+  progress, as long as the client takes anything at all.
+
+  The backlog is small anyway: at most the window, two commit intervals
+  of records. With 8 reactors at about 25 records per minute that is
+  about 400 records, 140 KB of MessagePack, against a 1 MiB buffer.
+* **The window moved past it.** If `covered` is false for a device, the
+  client first reads that device's records from the database up to
+  `committed_seq`, then uses the backlog above it. Those records are
+  committed, because the window holds more than two commits.
 * **A new incarnation** (the datastore restarted) means: reload from the
   database. The uncommitted records of the old incarnation are lost and
   marked as a gap.
 * **Item size.** A device's batch is bounded by its records per commit
   interval, about 25 per minute. An item larger than `MAX_MESSAGE` is sent
   in fragments (5.1).
-* **History without a live thread.** `recent` is a plain request, so
-  `chibioctl history` or the web's first page load can merge the
-  uncommitted records with the database without subscribing (collector
-  proposal §3.6).
+* **One-off reads use the same command.** Examples: `chibioctl history`,
+  the web's first page load, `GET /reactors/{id}` without an open stream.
+  The client sends `listen`, reads up to the end of the backlog (the
+  `last_seq` of `start`), and closes. There is no second kind of request
+  for "what isn't committed yet" or "the current state".
 
 Sending the stream costs the datastore one encode per item. The same bytes
 go to every subscriber; with one web process that is one.
@@ -822,10 +835,10 @@ question.
   `chibio-store-read`, the reader rules of design.md §7.11, and the
   collector proposal §3.6:
   - the merge with uncommitted records is a library function;
-  - the uncommitted records come from the datastore's `recent` (6.1).
+  - the uncommitted records come from a short `listen` (6.1).
 * **The live thread.** It is created when the first SSE client connects,
   and ends 30 s after the last one leaves (so a page reload doesn't restart
-  it). It is a plain thread with a blocking `CqMux`:
+  it). It is a plain thread with a `CqListen`:
   - it subscribes to the datastore;
   - it turns the stream into today's SSE events (`reactor`, `vars`,
     `values`, `updates`, `gone`), once for all browsers;
@@ -1018,8 +1031,7 @@ Its numbers replace the host estimates in sections 3 and 9.
   - `ReactorControl` without `history`, `variable_updates`, `records` and
     `library`;
   - `ControlService` without `experiment_history`, with `library`;
-  - the new `DatastoreService` (ingest, `recent`, `state`, `subscribe`,
-    admin) and `Locate`;
+  - the new `DatastoreService` (ingest, `listen`, admin) and `Locate`;
   - `Record.seq` with gaps, and the `records_lost` event.
 * The method tables (5.6). For **every** method: command id, class
   (`Inline`, `Deferred`, `Worker`, `Thread`, `OneWay`), `mutate`/`always`/
@@ -1041,8 +1053,8 @@ Contents:
 * the SEQPACKET bind and connect, `SOCK_CLOEXEC`, `MSG_NOSIGNAL`;
 * the header, fragments and hello (sent back to back with the first
   request);
-* `CqClient` with `std::thread_local!` connections, and `CqMux` (blocking
-  and `AsyncFd`);
+* `CqClient` with `std::thread_local!` connections, `CqMux` (`AsyncFd`)
+  and `CqListen`;
 * the dispatcher with its classes, round-robin fairness, drain before
   close, shutdown, and the second listener;
 * `Responder` (`Arc<Conn>` with `OwnedFd`);
@@ -1096,15 +1108,14 @@ Collector proposal steps 2–3:
 * the history merge as a `chibio-store-read` function;
 * the `chibio-datastore` binary with the moved `ReactorDb` and the
   committer (never holding the board's lock while writing);
-* the board and its window; `recent`, `state`, `subscribe` and the stream
-  items of 6.1; the incarnation; `EAGAIN` closing a subscription.
+* the board and its window; `listen` and the stream items of 6.1; the incarnation; `EAGAIN` closing a subscription.
 
 Tests:
 * the multi-process crash test: kill the reactor, the datastore, or both;
   gaps are marked and nothing is duplicated;
 * catching up across a commit;
-* a slow subscriber dropped, then catching up through `recent` and the
-  database without a livelock.
+* a slow subscriber dropped, then catching up with a new `listen` and the
+  database, making progress on every attempt.
 
 **WP5 reactor and supervisor on the datastore.** Opus. After WP4.
 * Reactor:
@@ -1124,7 +1135,7 @@ Tests:
 **WP8 web and chibioctl on the datastore.** Opus for the web's live
 thread, Sonnet for `chibioctl`. After WP5.
 * Web:
-  - history and records from SQLite plus `recent`;
+  - history and records from SQLite plus a short `listen`;
   - the live thread on the subscription, with SSE events unchanged;
   - `stream.rs`'s poller removed;
   - commands still direct to the reactors over tarpc.
@@ -1326,7 +1337,7 @@ deadlines), but it wasn't ready for sign-off.
 | I4 | `EAGAIN` on a call connection practically can't happen; the "not delivered" benefit was oversold | corrected; buffers sized per link (5.1, 5.3) |
 | I5 | Responder and fd lifetime | `Arc<Conn>` with `OwnedFd`, removed from `epoll` at shutdown (5.4) |
 | I6 | The completion form's details: re-routing, the `Clock`, `wait_events` expiry | written out; expiry on `hal-safety` (5.5) |
-| I7 | Pushing the backlog at subscription start can livelock; no `committed` item; no history without a live thread | catch-up pulled with `recent`, only live items pushed; new items; committer rule (6.1) |
+| I7 | Pushing the backlog at subscription start can livelock; no `committed` item; no history without a live thread | the backlog stays in the stream: the user wants one `listen` command and no back and forth. A closed connection still makes progress, and the backlog is small; a short `listen` serves one-off reads. New items; committer rule (6.1) |
 | I8 | Dispatcher priority not addressed | two listeners and dispatchers; priorities stated (section 4, 5.4) |
 | I9 | The 37× factor doesn't carry over; phase A's success test was wrong | measurement caveats; the V0 device spike; success criteria per phase (section 3, 11) |
 | I10 | Plan gaps: the RPC service isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
