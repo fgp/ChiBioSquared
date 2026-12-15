@@ -240,7 +240,7 @@ fn the_run_is_loaded_once_the_datastore_answers() {
     c.join_current().unwrap();
     rig.run_for(5.0);
     assert!(!running(&c));
-    assert!(matches!(c.join(inline(&[("probe", PROBE)])), Err(chibio_api::control::ControlError::InvalidState { .. })));
+    assert!(matches!(c.join(rig.scripts(&[("probe", PROBE)])), Err(chibio_api::control::ControlError::InvalidState { .. })));
     rig.ds.open_experiment(&rig.exp.folder).unwrap();
     rig.run_for(5.0);
     assert!(running(&c), "{:?}", c.status().unwrap().run_state);

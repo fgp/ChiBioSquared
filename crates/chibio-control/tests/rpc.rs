@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    MeasureRequest, MeasureResult, ReactorControl, RunConfig, RunState, ScriptSource, ScriptSpec,
+    MeasureRequest, MeasureResult, ReactorControl, RunConfig, RunState, ScriptSpec,
 };
 use chibio_api::data::RecordBody;
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
@@ -56,6 +56,10 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     let dir = tempfile::tempdir().unwrap();
     let sock_dir = dir.path().join("sock");
     let data_dir = dir.path().join("data");
+    // The library the experiment's copy is made from.
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(library.join("probe.rhai"), PROBE).unwrap();
     let clock: Arc<dyn Clock> = SystemClock::shared();
     let sim = SimBuilder::new(clock.clone()).seed(3).first_n(1).build();
     sim.set_temp(Slot::M0, 25.0);
@@ -92,6 +96,8 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
             clock.wall(),
             ClockTrust::Synced,
             BTreeMap::new(),
+            &library,
+            &chibio_control::library::undescribed,
         )
         .unwrap();
     exps.set_current(&e.folder, clock.wall()).unwrap();
@@ -131,10 +137,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     });
     client
         .join(RunConfig {
-            scripts: vec![ScriptSpec {
-                name: "probe".into(),
-                source: ScriptSource::Inline { code: PROBE.into() },
-            }],
+            scripts: vec![ScriptSpec { name: "probe".into(), path: "probe.rhai".into() }],
         })
         .unwrap();
     assert_eq!(client.status().unwrap().run_state, RunState::Joined);

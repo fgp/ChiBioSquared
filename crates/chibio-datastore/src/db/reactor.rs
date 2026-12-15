@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use chibio_api::data::{Record, RecordBody, RecordsLost, RecordsLostReason};
 use chibio_api::ids::DeviceId;
 use chibio_clock::EpochMs;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::convert::{event_data, kind_code, validate_record, value_sql};
 use chibio_store_read::{
@@ -203,9 +203,17 @@ impl ExperimentDb {
             return Err(DbError::Invalid(format!("{device}: the run configuration is written only once")));
         }
         if let Some(rc) = c.run_config {
+            // The reactor checked the files against these hashes; a
+            // configuration naming another file or hash than the copy
+            // recorded at creation is a bug or a mix-up of experiments.
+            let mut st = self.conn.prepare_cached("SELECT sha256 FROM scripts WHERE path = ?1")?;
             for s in &rc.scripts {
-                if chibio_store_read::sha256_hex(s.source.as_bytes()) != s.sha256 {
-                    return Err(DbError::Invalid(format!("script {}: sha256 does not match its source", s.name)));
+                let recorded: Option<String> = st.query_row([&s.path], |r| r.get(0)).optional()?;
+                if recorded.as_deref() != Some(s.sha256.as_str()) {
+                    return Err(DbError::Invalid(format!(
+                        "script {}: {} with SHA-256 {} is not in the experiment's copy of the library",
+                        s.name, s.path, s.sha256
+                    )));
                 }
             }
         }
@@ -280,10 +288,10 @@ impl ExperimentDb {
             if let Some(rc) = p.run_config {
                 tx.execute("INSERT INTO run_config (dev, first_start) VALUES (?1, ?2)", params![dev, rc.first_start.0])?;
                 let mut st = tx.prepare_cached(
-                    "INSERT INTO scripts (dev, name, origin, sha256, source) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO run_scripts (dev, name, path) VALUES (?1, ?2, ?3)",
                 )?;
                 for s in &rc.scripts {
-                    st.execute(params![dev, s.name, s.origin, s.sha256, s.source])?;
+                    st.execute(params![dev, s.name, s.path])?;
                 }
             }
             insert_records(&tx, dev, &p.records, &p.events, &self.vars, &mut new_vars)?;

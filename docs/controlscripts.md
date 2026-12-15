@@ -25,9 +25,11 @@ Rhai itself is documented at <https://rhai.rs/book/>.
   The name is also the namespace of the script's variables: the script
   writes its export `target` as `thermostat.target`, so it must be attached
   under the name it uses for itself.
-* A reactor **joins** an experiment with a set of scripts. At the join the
-  sources are copied into the experiment's database; later edits to the
-  library have no effect on that experiment.
+* A reactor **joins** an experiment with a set of scripts, named by path
+  in the experiment's copy of the library: when an experiment is created,
+  the whole library is copied into its folder (`scripts/`). Later edits
+  to the library, and scripts added to it, have no effect on that
+  experiment.
 * After the join every script is **inactive**: its variables exist (the
   inputs can be set), but it runs nothing and owns nothing.
   The user **activates** and deactivates scripts one by one. Switching a
@@ -177,9 +179,12 @@ and without side effects. An entry carries the path, title, description,
 their full metadata. A file that does not load is listed with its error.
 The standard scripts come first, the rest by path.
 
-**Validation.** The configuration of a join (a list of scripts, each from
-the library or given as source text) is checked before anything is
-attached; the same check is available on its own as a dry run.
+**Validation.** The configuration of a join (a list of scripts, each a
+name and a path in the experiment's copy of the library; there is no
+inline source) is checked before anything is attached; the same check is
+available on its own as a dry run, for the current experiment. A copied
+file that is missing or no longer matches the hash recorded when the
+experiment was created refuses the join.
 
 | Finding | Kind |
 |---|---|
@@ -1746,7 +1751,8 @@ standard scripts add `--init od.calibrate=true`; the calibration takes about
 system against the simulator on any computer
 ([DEVELOPMENT.md](DEVELOPMENT.md), "Running the full stack"). Scripts are
 then driven exactly as on the device: create an experiment, join with
-`--script NAME=file.rhai` or library scripts, set inputs, run the
+library scripts (`--script NAME=PATH`; put your own script into the
+library before you create the experiment), set inputs, run the
 calibration, activate, and watch with `chibioctl reactor <dev> status`,
 `records --follow`, `vars` and `script-state <script>` (the committed
 `persist` and `state`) or in the web UI. `chibioctl sim inoculate` sets

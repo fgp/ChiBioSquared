@@ -175,6 +175,20 @@ impl ScriptLibrary {
         Ok(info)
     }
 
+    /// The declarations of the script `path` under another library root
+    /// (an experiment's copy of the library, when it is made), loaded as
+    /// [`info`](Self::info) loads them but not cached: each copy is
+    /// described once. `path` is one [`walk`] found under `root`.
+    pub fn describe(&self, root: &Path, path: &str) -> ScriptInfo {
+        let rel = Path::new(path);
+        let name = stem(rel);
+        let mut others: Vec<String> =
+            walk(root).iter().map(|(_, r)| stem(r)).filter(|s| is_identifier(s) && *s != name).collect();
+        others.sort();
+        others.dedup();
+        self.load(&root.join(rel), &name, &others)
+    }
+
     /// Compilations so far (each cache miss is one).
     pub fn compilations(&self) -> u64 {
         self.compiled.load(std::sync::atomic::Ordering::Relaxed)
@@ -206,6 +220,22 @@ impl ScriptLibrary {
             Err(e) => info.error = Some(e),
         }
         info
+    }
+}
+
+/// A describer for [`ExperimentStore::create_experiment`](crate::storage::ExperimentStore::create_experiment)
+/// that loads nothing (each script is recorded as not described): for tests
+/// that do not look at the declarations and should not pay for compiling
+/// every script of the library.
+pub fn undescribed(_root: &Path, _path: &str) -> ScriptInfo {
+    ScriptInfo {
+        title: String::new(),
+        description: String::new(),
+        standard: false,
+        needs: Vec::new(),
+        owns: Vec::new(),
+        exports: Vec::new(),
+        error: Some("not described (test)".into()),
     }
 }
 

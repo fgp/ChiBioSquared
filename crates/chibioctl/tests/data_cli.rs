@@ -54,7 +54,7 @@ fn create_db(cfg: &DatastoreConfig, folder: &str) {
         notes: String::new(),
         default_config: None,
     };
-    drop(SupervisorDb::create(&p, &meta).unwrap());
+    drop(SupervisorDb::create(&p, &meta, &[]).unwrap());
 }
 
 /// A data root with the current experiment `FOLDER` (and an older one),

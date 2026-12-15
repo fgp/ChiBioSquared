@@ -1,5 +1,11 @@
 # Method tables of the command queue
 
+> Phase B restructure (docs/proposal-rpc-redesign.md 7.4, decided
+> 2026-12-15): the datastore becomes `chibio-datalogger`, the RPC server
+> takes over experiment management and all client queries, and the
+> supervisor keeps only process management. The tables below are updated
+> when WP13 is implemented.
+
 The contract of every service on the command queue (cq): command ids,
 classes, kinds and deadline groups. Written for WP0 of
 [proposal-rpc-redesign.md](proposal-rpc-redesign.md) (section 11) and
@@ -92,6 +98,16 @@ supervisor take them over. Lanes: `api`, `lifecycle`, `measure`.
 
 Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 
+* **Scripts by path, never as text** (user, 2026-12-15). `config` of
+  `join` and `validate_config` is `RunConfig {scripts: Vec<ScriptSpec
+  {name, path}>}`; `path` is relative to the experiment's copy of the
+  library (`<experiment>/scripts/`). There is no inline source. The
+  reactor reads each file there and checks it against the SHA-256 in the
+  experiment database (table `scripts`, read-only); a missing or altered
+  file refuses the join (`Script` error), and a resume with one does not
+  run (the error is in `status`). `validate_config` needs a current
+  experiment (`NoExperiment`). `ReactorStatus.run_config` carries the
+  same names and paths.
 * **Deadlines that stay with the callee.** `join` and `join_experiment`
   keep their own deadline check while they wait for the lifecycle lock
   (`life_by`). They don't run if the deadline passed while they waited,
@@ -125,8 +141,8 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 | 17 | `export_csv(request) -> ExportResult` | Lane(experiment) | always | LONG |
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
-| 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT |
+| 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT; removed in phase B (`sysconfig`) |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; removed in phase B (RPC service `scripts`, `experiment_scripts`) |
 
 Removed (ids free): `experiment_history`.
 
@@ -135,6 +151,16 @@ Removed (ids free): `experiment_history`.
   then the user's, as paths under the library root.
 * `ScriptInfo`: today's `LibraryScript` without `path` and `name` (title,
   description, standard, needs, owns, exports, error).
+
+**Scripts of an experiment** (user, 2026-12-15). `create_experiment`
+copies the whole library into `<experiment>/scripts/` (paths kept, files
+and directories synced) and records each file's path, SHA-256 and
+declarations (`ScriptInfo` as JSON, or the load error) in the new
+database, before the database is renamed into place. `library` and
+`script_info` still list the library itself. `experiment_state` names a
+reactor's scripts by `ExperimentScript {name, title, description, path,
+sha256, file, runs, variables, state}`: `file` is the absolute path of the
+copy; the text is not in the answer.
 
 ## Datastore (`datastore.sock`, `datastore.ext.sock`)
 
@@ -173,6 +199,11 @@ and `SegmentInfo`, which they use):
 * **`ForcedCommit {device, folder, records, checkpoint, run_config:
   Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
   leave, clean shutdown). The answer comes after the commit.
+* **`RunConfig {first_start, scripts: Vec<ScriptRow {name, path,
+  sha256}>}`** (in `ForcedCommit` at the join and in `Loaded`): names,
+  paths in the experiment's copy and hashes only, never script text. The
+  datastore refuses a run configuration whose path and hash are not in
+  the database's `scripts` table.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>, state: bool}`**.
 * **Stream items**, an enum:
@@ -202,11 +233,15 @@ Duplicates are dropped with a log line.
 Every generated tarpc method takes the caller's absolute deadline
 (`CLOCK_MONOTONIC` ns) as an extra argument.
 
-The RPC service adds its own `Locate` service:
+The RPC service adds its own queries. System-wide and per-experiment
+settings are kept apart (user, 2026-12-15):
 
 | Method | Content |
 |---|---|
-| `locate() -> Location` | `{data_root, current_experiment: Option<{folder, database}>, datastore_socket, reactors: Vec<DeviceId>}` |
+| `sysconfig() -> SysConfig` | `{data_root, library_root, library: Vec<LibraryEntry>, datastore_socket}`: system-wide only |
+| `scripts() -> Vec<{path, name, info: ScriptInfo or error}>` | the library's scripts, parsed on every call (an in-process cache by modification time at most) |
+| `experiment_scripts(experiment, include_sources) -> Vec<{path, sha256, info, source: Option<String>}>` | an experiment's scripts as the supervisor stored them in its database at creation; with `include_sources`, each copy's text from the experiment's `scripts/` folder, checked against its hash: a mismatch adds a warning comment line at the top (tarpc only, no size limit) |
+| `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
 | `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC service itself |
 
 ## Lock audit of the `Inline` methods

@@ -183,7 +183,7 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 | supervisor | reactors | cq | `ping`, `status`, `join_experiment`, `leave_experiment` |
 | supervisor | datastore | cq | `health`; `open_experiment`, `close_experiment`, `wal_truncate` |
 | RPC service | all four | cq | forwarding the calls of outside clients |
-| web | RPC service | tarpc/JSON | commands, supervisor calls, `locate` |
+| web | RPC service | tarpc/JSON | commands, supervisor calls, `sysconfig`, `experiment_config` |
 | web | datastore | cq subscription | live records and state |
 | web | databases | SQLite, read-only | history, records |
 | chibioctl | RPC service | tarpc/JSON | all commands |
@@ -270,18 +270,17 @@ option 3).
   by the sender for a request, by the server (an error reply instead) for
   a reply.
 
-  The one exception is `experiment_state`, which carries every script's
-  source for every reactor (8 × 67 KB with the standard set). It's
-  committed data, so it moves out of the queue: the RPC service answers it
-  itself, reading the database with `chibio-store-read`, as the supervisor
-  does today and as the web reads history.
+  `experiment_state` is committed data, so it moves out of the queue in
+  phase B: the RPC service answers it itself, reading the database with
+  `chibio-store-read`, as the supervisor does today and as the web reads
+  history. It no longer carries script sources (decision of 2026-12-15,
+  section 12): only each script's path and hash in the experiment's copy.
 
-  The script library is transferred as paths (7.1), so it doesn't grow
+  Scripts never travel over the queue (user, 2026-12-15, section 12): the
+  library is transferred as paths (7.1), a `join` names scripts by path in
+  the experiment's copy of the library, and the run configuration in
+  `commit` and `open` carries names, paths and hashes. So no message grows
   towards the limit with the user's scripts.
-
-  A `join` with inline script sources above 64 KiB is refused. Inline
-  sources come from `chibioctl` for single scripts; the standard set is
-  attached by library path.
 * **Buffers, per link** (`SO_SNDBUF`, with `SO_SNDBUFFORCE` as root, set
   on both the connecting and the accepted socket):
 
@@ -714,7 +713,7 @@ The protocol of its §3.2 and §3.4 maps onto the queue as follows:
 | `append(device, folder, records, checkpoint?)` | `OneWay` | one-way; on `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
 | `open(device, folder) -> Loaded` | lane `store` | request |
-| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points |
+| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points; `run_config` (only at the join) is names, paths and hashes, never script text |
 | `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
 | `health`, `open_experiment`, `close_experiment` | `Inline` / lane `store` | from the supervisor |
 
@@ -832,35 +831,78 @@ process that serves it (section 4), with the caller's absolute deadline
 `list_reactors`, kept for 1 s as the web does today. It holds no other
 state.
 
-It adds one service, `Locate`:
-* `locate() -> {data_root, current_experiment: {folder, database path},
-  datastore_socket, reactors: [device]}`.
+It adds two queries, one for the system and one for an experiment. They
+are kept apart: nothing per-experiment is in `sysconfig` (user,
+2026-12-15).
+* `sysconfig() -> {data_root, library_root, library: [{path, name, mtime}],
+  datastore_socket}`: the installation. `library` lists the script library
+  as paths under `library_root`, the system scripts first.
+* `experiment_config(experiment) -> {folder, database, scripts_dir,
+  scripts: [{path, sha256}]}`: one experiment, read from its folder and
+  database. `scripts` is the copy of the library made when the experiment
+  was created (the scripts never go into the database, only their hashes).
 
-That is how the draft's "information about where the database is
-located" reaches clients.
+Which experiment is current, and the reactors, stay with the supervisor
+(`current_experiment`, `list_reactors`): they are state, not
+configuration.
 
 **The scripts: paths, as the draft says.** Script sources never cross the
-queue or the RPC service. Clients get paths:
-* `library() -> [{path, name, mtime}]` (supervisor): the scripts of the
-  library, the system scripts first, as paths under the library root
-  (`std/thermostat.rhai`). A reactor is joined with these paths
-  (`ScriptSource::Library`), as today.
-* `script_info(path) -> ScriptInfo` (supervisor): one script's
-  declarations: title, description, standard flag, `needs`, `owns` and its
-  exported variables with their metadata. Listing these needs the script
-  compiled, which only the supervisor does (collector proposal §3.8). It
-  caches the result per file (path, size, mtime). A set-up page asks for
-  the scripts it shows, one message each, a few KB.
+queue or the RPC service (user, 2026-12-15: "never"). Clients get paths
+from `sysconfig` and `experiment_config`. A script's declarations (title,
+description, standard flag, `needs`, `owns`, its variables) need it
+compiled; the set-up page needs them before an experiment exists, to show
+which scripts conflict. So the script parsing moves out of `chibio-control`
+into a crate of its own, `chibio-script` (WP12): the Rhai engine and the
+loader of a script's top level, without the reactor's runtime, adapters or
+HAL. Two calls give the declarations (user, 2026-12-15):
+* `scripts() -> [{path, name, info}]` (RPC service): the library's
+  scripts, each parsed with `chibio-script` on every call. There is no
+  persistent cache, because invalidating one is hard; an in-process cache
+  that compares each file's modification time is allowed.
+* `experiment_scripts(experiment, include_sources) -> [{path, sha256,
+  info, source}]` (RPC service): the scripts of an experiment, read from
+  its database. With `include_sources`, `source` is the text of the
+  experiment's copy, read from its `scripts/` folder and checked against
+  the hash (a mismatch adds a warning comment at the top, see below). This
+  is a tarpc call to outside
+  clients, not a command-queue message, so it has no size limit.
 
-Today's `library` returns the declarations of every script in one answer,
-which grows with the user's scripts. It never contained sources.
+A reactor is joined with `ScriptSpec {name, path}`, a path in the
+experiment's copy; until phase B the supervisor's `library` and
+`script_info` list the library as before.
 
-`locate` gives no script directories: the paths from `library` are the
-one way to name a script.
+The experiment's export (zip) contains the whole `scripts/` folder of the
+experiment (user, 2026-12-15).
+
+**A copy whose hash doesn't match, or is missing** (user, 2026-12-15).
+The rule: running a script fails hard; handing it out as documentation
+never fails. The UI's queries count as documentation, because what they
+need from a script (its declarations) was extracted into the database at
+creation; the text they show is for reading only. Loading it to run fails
+hard: at a join the reactor can't join, and at a
+resume (the reactor process restarted) it doesn't run; the copy might be
+truncated. The error shows in the reactor's status and log. Queries for
+the UI and the export never fail on it:
+* every query that hands out a script's text (the export,
+  `experiment_scripts` with sources) puts one comment line at the top of
+  that text, warning that the hash differs from the one recorded at
+  creation; a missing file in the export becomes a file with only such a
+  comment. The supervisor
+  writes them there when it creates the experiment: it copies the library
+  into the experiment's `scripts/` folder, parses each copy and stores its
+  path, hash and declarations (or the compile error). The source text is
+  never stored in the database.
+
+`info` is a `ScriptInfo` or the compile error. The supervisor's `library`
+and `script_info` go; the supervisor and the RPC service link
+`chibio-script`, the reactor too (to run the scripts).
+
+Until phase B there is no RPC service: the supervisor's `library` and
+`script_info` stay as they are and are removed in WP6/WP7.
 
 * **Datastore calls.** The RPC service doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
-  `locate`) and read the database themselves.
+  `sysconfig`) and read the database themselves.
 * **Where it runs.** It is started and adopted by the supervisor, like the
   HAL. An RPC service that is down only cuts off the outside: the stack runs
   on.
@@ -912,6 +954,112 @@ exceptions:
 When the RPC service is down, `chibioctl` can't reach the stack (no
 `--direct` mode for now, decision Q2). `chibio-hal-client` talks to the
 HAL over cq for diagnosis.
+
+### 7.4 Phase B restructure: datalogger, RPC server, small supervisor
+
+Decided with the user on 2026-12-15. Where it differs from 6, 7.1–7.3 or
+`docs/rpc-methods.md`, this section wins; those are brought in line when
+the package below is implemented.
+
+**One job per process.**
+
+| Process | Job | SQLite |
+|---|---|---|
+| `chibio-datalogger` (today's datastore, renamed) | the stream of experimental data only: appends, state publishes, commits, the live subscription | writes |
+| `chibio-rpc` (the RPC server) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts; the outside clients' only backend | reads and writes |
+| `chibio-supervisor` | launches and monitors the processes (HAL, reactors, datalogger, RPC server, web); clock trust | none |
+| `chibio-web`, `chibioctl` | UI and command line, only through the RPC server | none |
+
+The supervisor shrinks to what a monitoring process that must not fail
+needs: no SQLite, no Rhai, no experiment lifecycle.
+
+**The experiment lifecycle runs in the RPC server.**
+* *Create:* the RPC server creates the database, copies the library into
+  the experiment's `scripts/`, parses each copy (`chibio-script`) and
+  stores path, hash and declarations, sets the current-experiment pointer,
+  tells the datalogger to open the experiment, has the reactors join, and
+  informs the supervisor, which only learns what it needs to run and watch
+  the processes.
+* *End:* the RPC server has the reactors leave (their forced commits), tells
+  the datalogger to close the experiment, then writes the end.
+* *Join* (user, 2026-12-15): the RPC server looks up each script's path
+  and hash (from the `scripts` table it wrote at creation) and sends the
+  supervisor a join message for the device: the scripts to load and
+  activate. The supervisor keeps it in memory and forwards it to the
+  reactor, which checks the files against the hashes, gets its checkpoint
+  and last `seq` from the datalogger (`open`), and starts its script
+  threads. The reactor receives only paths and hashes; the datalogger
+  stores the run configuration as it comes and looks nothing up.
+* *A reactor dies:* the supervisor restarts it and sends the same join
+  again; resume and join are one code path in the reactor.
+* *The supervisor dies* (expected only if someone kills it): everything
+  restarts. No adoption: the unit runs with systemd's default
+  `KillMode=control-group`, so systemd stops every process of the stack
+  (the HAL switches all outputs off on SIGTERM) before it starts the new
+  supervisor; outside systemd the new supervisor first terminates the
+  holders of the stack's lock files. The new supervisor starts the
+  processes, then asks the RPC server to continue the current experiment,
+  and the RPC server sends the join messages as after a create. The outputs
+  are off for those few seconds and the stirrer goes through its spin-up
+  again; accepted. The adoption code goes.
+* *Children die with the supervisor* (user, 2026-12-15), also outside
+  systemd: the supervisor creates one pipe at start and keeps its write
+  end; every child inherits the read end (and only that; `CLOEXEC` on
+  everything else) and watches it in its dispatcher's epoll set or a small
+  thread. When the supervisor is gone, for whatever reason, the read end
+  reports EOF and the child shuts down as on SIGTERM (the HAL switches all
+  outputs off first). Not `PR_SET_PDEATHSIG`: it fires when the *thread*
+  that started the child exits, and the supervisor starts children from
+  several threads (restarts, the API lane). Under systemd the unit's
+  `KillMode=control-group` stop does the same a second time.
+* *The datalogger commits as much as it can when it is told to stop*
+  (SIGTERM or the pipe's EOF; user, 2026-12-15). All children learn of
+  the supervisor's end at the same moment, so the reactors' last appends
+  may still be on their way. The datalogger first commits everything it
+  holds, with the newest checkpoints; from then on it writes each append
+  batch as it arrives, in a transaction of its own (up to 64 records; with
+  WAL and `synchronous=NORMAL` a commit costs no fsync). When every
+  reactor connection has closed, or after 2 s, it runs a WAL checkpoint
+  (which syncs) and exits. The reactors, on their side, flush their send queue before
+  they close (no forced commit: the datalogger may already be going).
+* *The datalogger restarts:* it reads the current-experiment pointer
+  itself; nobody reopens anything.
+* *RPC server down:* no experiment can be created or ended and the UI is
+  cut off; running experiments go on.
+
+**Two writers on the experiment database:** the datalogger (records,
+checkpoints) and the RPC server (metadata: creation, notes, names, end).
+SQLite serialises them; the RPC server's writes are short single-row
+transactions, so a commit never waits long behind one.
+
+**The calls for clients** (tarpc/JSON, specialised):
+`experiments()`, `experiment(folder)`, `experiment_state`,
+`experiment_scripts(experiment, include_sources)`, `scripts()`,
+`sysconfig()`, `experiment_config`, `records(device, after, limit,
+filter)`, `history(device, query)`, `export(...)`, and the writing calls
+`create_experiment`, `end_experiment`, `set_notes`, `set_name`,
+`delete_experiment`; commands to the HAL and reactors as before.
+
+**Live data: `watch_next(cursor, max_wait) -> {items, cursor}`**, a long
+poll, since tarpc has no server-side streams. The RPC server is the
+datalogger's one subscriber and keeps a short window of recent items; it
+holds no state per client. The cursor (per device a `seq`, plus the
+datalogger's incarnation) continues from where `history` or the last
+batch ended, so the joining of committed and live data happens in one
+place. A new incarnation tells the client to reload. The web keeps its
+SSE events to the browser unchanged on top of it.
+
+**The reactor links no SQLite** (user, 2026-12-15). It only ever
+receives script paths and hashes; it never opens the database, not even
+read-only. How the hashes reach it at join and at resume is in the WP13
+entry.
+
+**`query(sql, params) -> {columns, rows}`**, an expert interface, exposed
+as `chibioctl db query` (the device's own `sqlite3` is too old to open the
+databases). It runs the SQL as given on a normal read-write connection,
+with no limits and no safeguards; careful use is up to whoever runs it
+(user, 2026-12-15). The web doesn't use it. Its help text and the docs say
+so.
 
 ## 8. Threads, before and after
 
@@ -1271,7 +1419,7 @@ HAL until WP3 lands.
 * `chibio-rpc`:
   - the generated tarpc servers over `CqMux` clients;
   - `reactors.json.sock` with the device argument;
-  - `locate`;
+  - `sysconfig` and `experiment_config`;
   - the in-flight limits and the urgent lane;
   - the absolute deadline from the tarpc request;
   - adoption by the supervisor.
@@ -1293,6 +1441,42 @@ HAL until WP3 lands.
 
 **WP11b deploy.** The RPC service in the deploy and campaign scripts, as
 WP11a.
+
+**WP12 `chibio-script`.** Opus. Phase B, before WP7. The Rhai engine
+and the loader of a script's top level move out of `chibio-control` into
+`chibio-script`; the reactor uses it unchanged in behaviour (its script
+tests pass unchanged). The RPC service's `scripts()` and
+`experiment_scripts()` use it; the supervisor parses the experiment's
+copies with it at creation. Measure the RPC service's binary size with
+Rhai.
+
+**WP13 the phase B restructure (7.4).** Opus. Phase B, after WP12, with
+WP7. The datastore is renamed `chibio-datalogger` and loses everything
+but the data stream; the RPC server takes over experiment management
+(create, end, notes, names, delete, export, lists, state, scripts), the
+specialised read calls, `watch_next` and `query`; the supervisor loses
+SQLite, Rhai and the experiment lifecycle; the web and `chibioctl` drop
+SQLite and the command-queue client and use only the RPC server
+(`chibioctl db query`). Measure the supervisor's binary size and RSS
+before and after.
+
+**WP14 real-time priorities.** Opus. Phase B, after WP13. Following the
+priorities report (`docs/measurements/process-priorities.md` §8, branch
+`proposal-realtime-threads`): the supervisor, the HAL and the reactors run
+real-time; the datalogger, the RPC server, the web and `chibioctl` don't.
+None of the RT processes links tokio or SQLite (user, 2026-12-15). To
+settle in the package, on the single core:
+* script threads: a user script stuck in a loop must not starve the
+  non-RT processes; only the reactor's control and I/O threads RT if its
+  structure allows, else the reactors at a low RT priority;
+* order: the HAL's executors and watchdog highest, then the supervisor's
+  monitoring, then the reactors;
+* no priority inversion on the control path: RT processes wait only on RT
+  processes there; every RT process logs through the non-blocking writer;
+  the forced commits at join, leave and resume wait on the datalogger,
+  which is acceptable off the control path;
+* the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
+  way out stay alive.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
@@ -1353,7 +1537,35 @@ service is called `chibio-rpc`; a subscription is one `listen` command,
 then a one-way stream; a slow web may show stale data; messages are capped
 at 64 KiB without fragments; the script library is served as paths; no
 thread is created to answer a command; the reactor's `api` lane may wait
-for a compile at a join (rare, accepted); the request deadline stays.
+for a compile at a join (rare, accepted); the request deadline stays;
+scripts are copied into the experiment folder at creation and only their
+hashes go into the database; `sysconfig` holds only system-wide settings,
+`experiment_config` the per-experiment ones; script parsing moves into
+its own crate `chibio-script`; the library's declarations come from the
+RPC service's `scripts()` (parsed on every call), an experiment's from
+`experiment_scripts()`, written into its database at creation (by the
+RPC server after WP13); the datalogger handles only the data stream, the
+RPC server all other database work and the experiment lifecycle, the
+supervisor only processes (7.4).
+
+**Scripts are never sent over the command queue, nor stored in the
+database** (user, 2026-12-15). When the supervisor creates an experiment
+it copies the whole script library into `<experiment>/scripts/` (paths
+kept, files and directories synced) and records, in the new database and
+in the same creation step, each copied file's path, SHA-256 and
+declarations (`ScriptInfo`, or the load error). A reactor joins by naming
+scripts by path in that copy; it reads the files there and checks each
+against the hash in the database (read-only). Only a join and a resume
+fail hard on a missing or altered file (the copy might be truncated): the
+join is refused, a resumed reactor does not run and shows the error in
+its status. Readers that hand out a script's text (the export, the web's
+script view) never fail because of it: they put a warning comment line on
+top of a file whose hash differs and a placeholder for a missing one. The
+run configuration (`ForcedCommit.run_config`, `Loaded.run_config`) holds
+names, paths and hashes; `ScriptSource::Inline` is gone, and `chibioctl`
+names library paths. Scripts added to the library later are not available
+to a running experiment. The hash is for paranoia: it should never
+mismatch.
 
 ### 12.1 The per-lease sequence number
 

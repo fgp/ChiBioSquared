@@ -1,7 +1,7 @@
 // One experiment, past or current: the reactors that joined, their scripts and
 // all variables as last saved.
 import { html, useState, useEffect } from '../lib.js';
-import { get, describe } from '../api.js';
+import { BASE, get, describe } from '../api.js';
 import { Badge, Banner, Card, KV } from '../ui.js';
 import { dateTime, duration, num } from '../format.js';
 import { DownloadData, deleteExperiment, deviceLabel } from './experiments.js';
@@ -33,7 +33,23 @@ function Run({ run, current }) {
 
 const own = (name) => name.slice(name.indexOf('.') + 1);
 
-function Script({ script, current }) {
+// The script's text is not in the experiment state: it is fetched from the
+// experiment's copy of the library when the section is opened (with a
+// warning line on top if the file differs from the one copied).
+function Source({ folder, script }) {
+  const [text, setText] = useState(null);
+  const url = `${BASE}/experiments/${encodeURIComponent(folder)}/scripts/${script.path.split('/').map(encodeURIComponent).join('/')}`;
+  const load = (e) => {
+    if (e.target.open && text === null) {
+      fetch(url).then((r) => r.text()).then(setText, (err) => setText(`// ${err}`));
+    }
+  };
+  return html`<details onToggle=${load}><summary>Source</summary>
+    <p class="muted"><a href=${url} target="_blank">${script.path}</a></p>
+    <pre class="source">${text ?? '…'}</pre></details>`;
+}
+
+function Script({ script, current, folder }) {
   const settings = script.variables.filter((v) => v.meta?.writable && !v.meta.advanced);
   const others = script.variables.filter((v) => !settings.includes(v));
   const state = Object.entries(script.state);
@@ -48,9 +64,7 @@ function Script({ script, current }) {
       <${KV} rows=${others.map((v) => [html`<code title=${v.meta?.description}>${v.name}</code>`, shown(v.value, v.meta)])} /></details>`}
     ${state.length > 0 && html`<details><summary>Internal state (${state.length})</summary>
       <${KV} rows=${state.map(([k, v]) => [html`<code>${k}</code>`, shown(v)])} /></details>`}
-    <details><summary>Source</summary>
-      <p class="muted">${script.origin.replace(/^library:/, '')}</p>
-      <pre class="source">${script.source}</pre></details>
+    <${Source} folder=${folder} script=${script} />
   </section>`;
 }
 
@@ -58,7 +72,7 @@ function Reactor({ exp, reactor }) {
   const vars = Object.entries(reactor.variables);
   return html`<${Card} title=${deviceLabel(exp, reactor.device)}>
     <p class="muted">${reactor.saved_at ? `Values as saved ${dateTime(reactor.saved_at)}` : 'No values saved'}</p>
-    ${reactor.scripts.map((s) => html`<${Script} key=${s.name} script=${s} current=${exp.current} />`)}
+    ${reactor.scripts.map((s) => html`<${Script} key=${s.name} script=${s} current=${exp.current} folder=${exp.folder} />`)}
     ${vars.length > 0 && html`<details><summary>Device variables (${vars.length})</summary>
       <${KV} rows=${vars.map(([k, v]) => [html`<code>${k}</code>`, shown(v)])} /></details>`}
   <//>`;

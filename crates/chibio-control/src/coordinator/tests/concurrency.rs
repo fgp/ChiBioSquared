@@ -298,7 +298,7 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
 fn expired_lifecycle_calls_do_nothing() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let cfg = inline(&[("probe", PROBE)]);
+    let cfg = rig.scripts(&[("probe", PROBE)]);
 
     let guard = c.inner.life.lock().unwrap();
     let by = Instant::now() + Duration::from_millis(50);

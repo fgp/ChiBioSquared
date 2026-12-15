@@ -137,7 +137,7 @@ pub mod trust;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::thread::JoinHandle;
@@ -145,8 +145,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::{
-    ControlError, ControlResult, ExperimentRef, RunConfig, RunState,
-    ScriptSource as ApiScriptSource, ScriptSpec,
+    ControlError, ControlResult, ExperimentRef, RunConfig, RunState, ScriptSpec,
 };
 use chibio_api::data::{
     BootTime, RunCheckpoint, SCHEMA_VERSION, ScriptStateFile, VarsFile,
@@ -196,9 +195,6 @@ pub struct CoordinatorConfig {
     pub device_id: DeviceId,
     /// Data root (`/root/chibio`): `state/`, `experiments/`.
     pub data_dir: PathBuf,
-    /// Script library root for `ScriptSource::Library` (default
-    /// `<data_dir>/scripts`).
-    pub script_dir: PathBuf,
     pub storage: StorageConfig,
     /// Time since boot (default: none; the reactor process uses the kernel's).
     pub boot: BootClock,
@@ -215,7 +211,6 @@ impl CoordinatorConfig {
         let data_dir = data_dir.into();
         CoordinatorConfig {
             device_id,
-            script_dir: data_dir.join("scripts"),
             data_dir,
             storage: StorageConfig::default(),
             boot: BootClock::none(),
@@ -1093,8 +1088,15 @@ impl Inner {
         }
     }
 
-    /// Opens an existing run: loads the snapshotted scripts, restores
-    /// calibration from the checkpoint and attaches the sink.
+    /// Opens an existing run: loads its scripts from the experiment's copy
+    /// of the library, restores calibration from the checkpoint and attaches
+    /// the sink.
+    ///
+    /// Each file must still have the hash the run configuration recorded:
+    /// the copy is never changed, so another hash or a missing file means it
+    /// was tampered with or damaged, and the run does not resume (the error
+    /// is in the status). The library itself is not read: editing it does
+    /// not change a running experiment.
     fn open_existing(
         &self,
         folder: &str,
@@ -1102,26 +1104,18 @@ impl Inner {
         life: &mut Life,
     ) -> Result<Run, String> {
         let rc = loaded.run_config.clone().ok_or("no run configuration")?;
+        let dir = self.exps.layout().scripts_dir(folder);
         let mut pairs = Vec::new();
         let mut specs = Vec::new();
         for s in &rc.scripts {
-            let source = match s.origin.strip_prefix("library:") {
-                Some(p) => ApiScriptSource::Library {
-                    path: p.to_string(),
-                },
-                None => ApiScriptSource::Inline {
-                    code: s.source.clone(),
-                },
-            };
-            specs.push(ScriptSpec {
-                name: s.name.clone(),
-                source,
-            });
-            pairs.push((s.name.clone(), s.source.clone()));
+            let source = chibio_store_read::read_script(&dir, &s.path, &s.sha256)
+                .map_err(|e| format!("script {}: {e}; not resuming", s.name))?;
+            specs.push(ScriptSpec { name: s.name.clone(), path: s.path.clone() });
+            pairs.push((s.name.clone(), source));
         }
         self.host
             .load(&pairs)
-            .map_err(|e| format!("loading the snapshotted scripts: {e}"))?;
+            .map_err(|e| format!("loading the scripts of the run: {e}"))?;
         life.config = Some(RunConfig { scripts: specs });
 
         let max_segment = loaded.segments.iter().map(|s| s.segment).max();
@@ -1395,31 +1389,6 @@ impl Inner {
         }
     }
 
-    /// Reads one script's source (library file or inline code).
-    pub(crate) fn resolve_source(&self, s: &chibio_api::control::ScriptSpec) -> ControlResult<ScriptRow> {
-        let (origin, source) = match &s.source {
-            ApiScriptSource::Inline { code } => ("inline".to_string(), code.clone()),
-            ApiScriptSource::Library { path } => {
-                let p = Path::new(path);
-                if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
-                    return Err(ControlError::InvalidArgument {
-                        message: format!(
-                            "script {}: library path {path:?} must be relative, without '..'",
-                            s.name
-                        ),
-                    });
-                }
-                let full = self.cfg.script_dir.join(p);
-                let code = std::fs::read_to_string(&full).map_err(|e| ControlError::Script {
-                    script: s.name.clone(),
-                    message: format!("reading {}: {e}", full.display()),
-                })?;
-                (format!("library:{path}"), code)
-            }
-        };
-        Ok(ScriptRow::new(s.name.clone(), origin, source))
-    }
-
     // -----------------------------------------------------------------------
     // Joining the experiment, switching scripts
     // -----------------------------------------------------------------------
@@ -1456,15 +1425,18 @@ impl Inner {
             return Err(ControlError::ClockUnconfirmed);
         }
         // The same checks as `validate_config`; errors refuse the join.
-        let checked = self.check_config(&config);
+        let checked = self.check_config(&exp.folder, &config)?;
         if let Some(e) = checked.refusal() {
             return Err(e);
         }
-        let sources = checked.sources;
-        let pairs: Vec<(String, String)> = sources
-            .iter()
-            .map(|s| (s.name.clone(), s.source.clone()))
-            .collect();
+        let (rows, pairs): (Vec<ScriptRow>, Vec<(String, String)>) = checked
+            .sources
+            .into_iter()
+            .map(|s| {
+                let pair = (s.row.name.clone(), s.source);
+                (s.row, pair)
+            })
+            .unzip();
         let infos = self.host.load(&pairs)?;
         if life.run.is_none() {
             life.run = Some(self.open_fresh(&exp.folder)?);
@@ -1491,7 +1463,7 @@ impl Inner {
         // first checkpoint, in one transaction.
         run.config = Some(DbRunConfig {
             first_start: self.clock.wall(),
-            scripts: sources,
+            scripts: rows,
         });
         run.config_pending = true;
         life.host_started = true;

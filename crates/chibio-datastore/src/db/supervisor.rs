@@ -11,7 +11,7 @@ use rusqlite::{Connection, params};
 use chibio_store_read::checkpoint::newest_commit_wall;
 use chibio_store_read::{read_devices, read_experiment};
 
-use super::{DbError, DeviceInfo, ExperimentMeta, Result, json_err, open_rw, schema, wal_bytes, wal_checkpoint};
+use super::{DbError, DeviceInfo, ExperimentMeta, Result, ScriptFile, json_err, open_rw, schema, wal_bytes, wal_checkpoint};
 
 /// Attempts of the truncating checkpoint at the end of an experiment and at
 /// shutdown before it settles for a passive one.
@@ -60,11 +60,13 @@ pub struct SupervisorDb {
 }
 
 impl SupervisorDb {
-    /// Creates the database with the current schema and the experiment row.
+    /// Creates the database with the current schema, the experiment row and
+    /// the experiment's copy of the script library (`scripts`: the files the
+    /// caller has already copied and synced into `<experiment>/scripts/`).
     /// Atomic: built as `<path>.tmp` (rollback journal, `synchronous=FULL`),
     /// renamed into place, then switched to WAL. Fails if `path` exists; the
     /// parent directory must exist.
-    pub fn create(path: &Path, meta: &ExperimentMeta) -> Result<SupervisorDb> {
+    pub fn create(path: &Path, meta: &ExperimentMeta, scripts: &[ScriptFile]) -> Result<SupervisorDb> {
         if path.exists() {
             return Err(DbError::AlreadyExists(path.to_path_buf()));
         }
@@ -86,6 +88,16 @@ impl SupervisorDb {
                 "INSERT INTO experiment (id, folder, name, created, created_clock, ended) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
                 params![meta.folder, meta.name, meta.created.0, clock_str(meta.created_clock)?, meta.ended.map(|e| e.0)],
             )?;
+            {
+                let mut st = tx.prepare("INSERT INTO scripts (path, sha256, info, error) VALUES (?1, ?2, ?3, ?4)")?;
+                for s in scripts {
+                    let (info, error) = match &s.info {
+                        Ok(i) => (Some(serde_json::to_string(i).map_err(json_err("scripts.info"))?), None),
+                        Err(e) => (None, Some(e.as_str())),
+                    };
+                    st.execute(params![s.path, s.sha256, info, error])?;
+                }
+            }
             tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
             tx.commit()?;

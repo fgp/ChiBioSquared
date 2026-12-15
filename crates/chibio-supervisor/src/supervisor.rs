@@ -122,8 +122,10 @@ pub struct Config {
     /// Directory holding `chibio-hal`, `chibio-reactor` and
     /// `chibio-datastore`.
     pub bin_dir: PathBuf,
-    /// Script library passed to the reactors (`None`: their default,
-    /// `<data-dir>/scripts`).
+    /// The script library (`None`: `<data-dir>/scripts`): listed by
+    /// `library`, and copied into each new experiment
+    /// (`<experiment>/scripts/`), which is where the reactors read their
+    /// scripts.
     pub script_dir: Option<PathBuf>,
     pub ntp_flag: PathBuf,
     pub timedatectl: bool,
@@ -884,7 +886,7 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn reactor_args(&self, device: &DeviceId) -> Vec<String> {
-        let mut a = vec![
+        let a = vec![
             "--device".to_string(),
             device.to_string(),
             "--socket-dir".into(),
@@ -892,10 +894,8 @@ impl Supervisor {
             "--data-dir".into(),
             self.cfg.data_dir.display().to_string(),
         ];
-        if let Some(s) = &self.cfg.script_dir {
-            a.push("--script-dir".into());
-            a.push(s.display().to_string());
-        }
+        // No script directory: reactors read their scripts from the
+        // experiment's copy of the library.
         a
     }
 
@@ -1585,7 +1585,9 @@ impl ControlService for Served {
         let created = s.clock.wall();
         let mut exp = s
             .store
-            .create_experiment(&request.name, created, trust, BTreeMap::new())
+            .create_experiment(&request.name, created, trust, BTreeMap::new(), s.library.root(), &|root, path| {
+                s.library.describe(root, path)
+            })
             .map_err(io_err)?;
         if let Some(c) = &request.default_config {
             exp = s.store.set_default_config(&exp.folder, c).map_err(io_err)?;

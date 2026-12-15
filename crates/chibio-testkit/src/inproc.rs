@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RunConfig, ScriptSource, ScriptSpec,
+    ExperimentRef, ReactorControl, RunConfig, ScriptSpec,
 };
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
 use chibio_api::ids::{DeviceId, Output, PumpId, Slot};
@@ -53,16 +53,36 @@ pub fn std_scripts() -> Vec<(String, String)> {
     .collect()
 }
 
-fn run_config(scripts: &[(String, String)]) -> RunConfig {
-    RunConfig {
-        scripts: scripts
-            .iter()
-            .map(|(n, c)| ScriptSpec {
-                name: n.clone(),
-                source: ScriptSource::Inline { code: c.clone() },
-            })
-            .collect(),
+/// Writes a script library at `dir` for a rig's experiments: the files of
+/// `base` (if given, e.g. the repository's library) and the rig's own
+/// `scripts` (name, source) as `test/<name>.rhai`. Returns the run
+/// configuration that names those scripts. Scripts reach a reactor only by
+/// path, from the experiment's copy of the library made at its creation:
+/// the rig's scripts must be in the library before the experiment exists.
+pub fn write_library(dir: &std::path::Path, base: Option<&std::path::Path>, scripts: &[(String, String)]) -> RunConfig {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("library dir");
+        for e in std::fs::read_dir(from).expect("reading the library").flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).expect("copying the library");
+            }
+        }
     }
+    match base {
+        Some(b) => copy(b, dir),
+        None => std::fs::create_dir_all(dir).expect("library dir"),
+    }
+    std::fs::create_dir_all(dir.join("test")).expect("library dir");
+    let scripts = scripts
+        .iter()
+        .map(|(n, c)| {
+            std::fs::write(dir.join(format!("test/{n}.rhai")), c).expect("writing a script");
+            ScriptSpec { name: n.clone(), path: format!("test/{n}.rhai") }
+        })
+        .collect();
+    RunConfig { scripts }
 }
 
 /// A temporary data directory, on tmpfs if there is one (the coordinator
@@ -101,6 +121,9 @@ pub struct InProcRig {
     trust: Arc<FixedTrust>,
     /// Keeps the data directories alive.
     _dir: tempfile::TempDir,
+    /// The run configuration of the rig's scripts (in every experiment's
+    /// copy of the library).
+    config: RunConfig,
     origin: MonoTime,
     origin_wall: EpochMs,
     seed: u64,
@@ -122,28 +145,34 @@ impl InProcRig {
             Scripts::Inline(v) => v.clone(),
             Scripts::None => Vec::new(),
         };
-        let mut rig = InProcRig::new_with(sc.seed, sc.reactors, sc.poll, sc.watchdog_power_model);
+        let mut rig = InProcRig::new_with(sc.seed, sc.reactors, sc.poll, sc.watchdog_power_model, &scripts);
         if let Some(t) = sc.initial_temp_c {
             for u in &rig.units {
                 rig.sim.set_temp(u.slot, t);
             }
         }
         for i in 0..rig.units.len() {
-            rig.join(i, &scripts);
+            rig.join(i);
         }
         rig
     }
 
     /// `n` reactors, nothing joined yet.
     pub fn new(seed: u64, n: usize, poll: Duration) -> InProcRig {
-        InProcRig::new_with(seed, n, poll, false)
+        InProcRig::new_with(seed, n, poll, false, &[])
     }
 
     /// As [`InProcRig::new`]; with `watchdog_power_model` the HAL toggles the
     /// watchdog pin and the simulator cuts the reactors' power when the HAL
     /// stops toggling (as the hardware does: the "controlled power cycle" of
     /// docs/hal.md needs it). Slower: 5 pin edges per virtual second.
-    pub fn new_with(seed: u64, n: usize, poll: Duration, watchdog_power_model: bool) -> InProcRig {
+    pub fn new_with(
+        seed: u64,
+        n: usize,
+        poll: Duration,
+        watchdog_power_model: bool,
+        scripts: &[(String, String)],
+    ) -> InProcRig {
         assert!((1..=8).contains(&n), "1..=8 reactors");
         let clock = VirtualClock::new(T0);
         // A participant that does not block (a bug: see the VirtualClock
@@ -189,6 +218,8 @@ impl InProcRig {
         let mut devices = hal.devices().expect("devices");
         devices.sort_by_key(|d| d.slot.map(|s| s.index()));
         let dir = temp_dir();
+        let library = dir.path().join("library");
+        let config = write_library(&library, None, scripts);
         let units = devices
             .iter()
             .enumerate()
@@ -197,7 +228,7 @@ impl InProcRig {
                 std::fs::create_dir_all(&udir).expect("data dir");
                 let exps = ExperimentStore::new(Layout::new(&udir), Io::new(), c.clone());
                 let e = exps
-                    .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new())
+                    .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &library, &chibio_control::library::undescribed)
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
                 let ds = Datastore::new(c.clone(), DatastoreConfig::new(&udir));
@@ -235,6 +266,7 @@ impl InProcRig {
             units,
             trust: FixedTrust::new(ClockTrust::Synced),
             _dir: dir,
+            config,
             origin,
             origin_wall,
             seed,
@@ -309,9 +341,9 @@ impl InProcRig {
             .expect("reading the records")
     }
 
-    fn join(&mut self, i: usize, scripts: &[(String, String)]) {
+    fn join(&mut self, i: usize) {
         let c = self.new_coordinator(i);
-        c.join(run_config(scripts)).expect("join the run");
+        c.join(self.config.clone()).expect("join the run");
         self.settle();
         self.units[i].coord = Some(c);
     }

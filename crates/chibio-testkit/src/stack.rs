@@ -43,8 +43,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::control::{
-    ControlService, CreateExperiment, ProcessState, ReactorControl, ReactorStatus, RunConfig, RunState, ScriptSource,
-    ScriptSpec,
+    ControlService, CreateExperiment, ProcessState, ReactorControl, ReactorStatus, RunConfig, RunState,
 };
 use chibio_api::fault::{self, FaultId, FaultKind, FaultSpec, FaultTarget, Schedule};
 use chibio_api::hal::{Controller, HalAdmin, HalHealth, Reactor, ReactorState};
@@ -201,6 +200,11 @@ pub struct StackRig {
     _tmp: tempfile::TempDir,
     sock: tempfile::TempDir,
     data: PathBuf,
+    /// The script library the supervisor copies into the experiment: the
+    /// repository's and the rig's scripts (`test/<name>.rhai`).
+    library: PathBuf,
+    /// The run configuration of the rig's scripts, if it has any.
+    config: Option<RunConfig>,
     ntp_flag: PathBuf,
     log_dir: PathBuf,
     sup: Unit,
@@ -385,6 +389,14 @@ impl StackRig {
         // Unix socket paths are short: /tmp directly.
         let sock = tempfile::Builder::new().prefix("cbtk").tempdir_in("/tmp").map_err(|e| err("socket dir", e))?;
         let data = tmp.path().join("data");
+        let library = tmp.path().join("library");
+        let config = opts
+            .scripts
+            .as_ref()
+            .map(|s| crate::inproc::write_library(&library, Some(&repo_scripts()), s));
+        if config.is_none() {
+            crate::inproc::write_library(&library, Some(&repo_scripts()), &[]);
+        }
         let log_dir = tmp.path().join("logs");
         std::fs::create_dir_all(&log_dir).map_err(|e| err("log dir", e))?;
         let ntp_flag = tmp.path().join("ntp-synchronized");
@@ -404,6 +416,8 @@ impl StackRig {
             _tmp: tmp,
             sock,
             data,
+            library,
+            config,
             ntp_flag,
             log_dir,
             sup: Unit { child: None, died_at: None },
@@ -458,14 +472,8 @@ impl StackRig {
         for i in 0..n {
             let r = rig.reactors_ctl[i].clone();
             wait_until("the reactor joined the experiment", Duration::from_secs(30), || r.status().ok()?.experiment.map(|_| ()))?;
-            if let Some(scripts) = &rig.opts.scripts {
-                let cfg = RunConfig {
-                    scripts: scripts
-                        .iter()
-                        .map(|(n, c)| ScriptSpec { name: n.clone(), source: ScriptSource::Inline { code: c.clone() } })
-                        .collect(),
-                };
-                r.join(cfg).map_err(|e| err("join", e))?;
+            if let Some(cfg) = &rig.config {
+                r.join(cfg.clone()).map_err(|e| err("join", e))?;
             }
             let status = r.status().map_err(|e| err("status", e))?;
             let vars = r.variables().map_err(|e| err("variables", e))?;
@@ -501,7 +509,7 @@ impl StackRig {
         }
         a.extend(["--socket-dir".into(), self.sock.path().display().to_string()]);
         a.extend(["--data-dir".into(), self.data.display().to_string()]);
-        a.extend(["--script-dir".into(), repo_scripts().display().to_string()]);
+        a.extend(["--script-dir".into(), self.library.display().to_string()]);
         a.extend(["--ntp-flag".into(), self.ntp_flag.display().to_string()]);
         a.extend(["--no-timedatectl".into(), "--no-set-system-clock".into()]);
         a.extend(["--ping-interval".into(), o.ping_interval.to_string()]);

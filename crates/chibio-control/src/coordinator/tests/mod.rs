@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RunConfig, RunState, ScriptSource as ApiSource, ScriptSpec,
+    ExperimentRef, ReactorControl, RunConfig, RunState, ScriptSpec,
 };
 use chibio_api::data::{BootTime, Record, RecordBody};
 use chibio_api::hal::{Controller, HalConfig};
@@ -106,18 +106,10 @@ fn measured(info, result) {
 }
 "#;
 
-pub(super) fn inline(scripts: &[(&str, &str)]) -> RunConfig {
-    RunConfig {
-        scripts: scripts
-            .iter()
-            .map(|(n, c)| ScriptSpec {
-                name: n.to_string(),
-                source: ApiSource::Inline {
-                    code: c.to_string(),
-                },
-            })
-            .collect(),
-    }
+/// The script library the rigs' experiments are created from (the
+/// repository's `scripts/`).
+pub(super) fn std_library() -> std::path::PathBuf {
+    std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"))
 }
 
 /// A temporary data directory, on tmpfs if there is one (the tests fsync a
@@ -170,6 +162,15 @@ impl Rig {
     }
 
     pub fn with_poll(poll: Duration) -> Rig {
+        Rig::build(poll, &std_library())
+    }
+
+    /// A rig whose experiment is created from the library at `library`.
+    pub fn with_library(library: &std::path::Path) -> Rig {
+        Rig::build(Duration::from_secs(2), library)
+    }
+
+    fn build(poll: Duration, library: &std::path::Path) -> Rig {
         let clock = VirtualClock::new(T0);
         clock.set_quiesce_timeout(Duration::from_secs(60));
         let c: Arc<dyn Clock> = clock.clone();
@@ -193,7 +194,7 @@ impl Rig {
         let dir = test_dir();
         let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c);
         let e = exps
-            .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new())
+            .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), library, &crate::library::undescribed)
             .unwrap();
         exps.set_current(&e.folder, T0).unwrap();
         let exp = ExperimentRef {
@@ -220,6 +221,33 @@ impl Rig {
             poll,
             boot: Arc::default(),
         }
+    }
+
+    /// A configuration of the given scripts (name, source). The tests' own
+    /// scripts are not in the library the experiment was created from: they
+    /// are added to its copy here as if they had been (file and `scripts`
+    /// row, path `test/<name>-<hash>.rhai`), and the configuration names
+    /// them by path like any other.
+    pub fn scripts(&self, scripts: &[(&str, &str)]) -> RunConfig {
+        let dir = self.exps.layout().scripts_dir(&self.exp.folder).join("test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = db_rw(self);
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let scripts = scripts
+            .iter()
+            .map(|(name, code)| {
+                let sha = crate::storage::sha256_hex(code.as_bytes());
+                let path = format!("test/{name}-{}.rhai", &sha[..12]);
+                std::fs::write(dir.join(format!("{name}-{}.rhai", &sha[..12])), code).unwrap();
+                db.execute(
+                    "INSERT OR IGNORE INTO scripts (path, sha256, error) VALUES (?1, ?2, 'not described (test)')",
+                    [&path, &sha],
+                )
+                .unwrap();
+                ScriptSpec { name: name.to_string(), path }
+            })
+            .collect();
+        RunConfig { scripts }
     }
 
     /// The link to the rig's datastore.
@@ -308,7 +336,7 @@ impl Rig {
     /// Joins (unless joined already) and switches the named scripts on.
     pub fn start(&self, c: &Coordinator, scripts: &[(&str, &str)]) {
         if !c.status().unwrap().joined {
-            c.join(inline(scripts)).unwrap();
+            c.join(self.scripts(scripts)).unwrap();
         }
         for (n, _) in scripts {
             c.activate_script(n).unwrap();

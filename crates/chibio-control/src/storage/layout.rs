@@ -28,6 +28,11 @@ impl Layout {
     pub fn experiment_dir(&self, folder: &str) -> PathBuf {
         self.experiments_dir().join(folder)
     }
+    /// `experiments/<folder>/scripts`: the experiment's copy of the script
+    /// library, made at its creation.
+    pub fn scripts_dir(&self, folder: &str) -> PathBuf {
+        chibio_store_read::scripts_dir(&self.experiment_dir(folder))
+    }
     pub fn export_dir(&self, folder: &str) -> PathBuf {
         self.experiment_dir(folder).join("export")
     }

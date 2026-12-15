@@ -59,8 +59,8 @@ struct Args {
     /// executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,
-    /// Script library for the reactors (default: their default,
-    /// `<data-dir>/scripts`).
+    /// Script library (default: `<data-dir>/scripts`), copied into each new
+    /// experiment.
     #[arg(long)]
     script_dir: Option<PathBuf>,
     /// systemd-timesyncd's flag file (tests point it elsewhere).

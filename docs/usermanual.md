@@ -473,7 +473,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 |---|---|---|
 | `status` | Run state, whether joined, experiment time, last checkpoint, heater lock, scripts with state and last error, alerts | `chibioctl reactor M0 status` |
 | `vars [--all] [--prefix P]` | Variables with value, unit, kind and owner | `chibioctl reactor M0 vars --prefix od` |
-| `join [--std] [--script NAME=lib:PATH] [--script NAME=FILE] [--config FILE]` | Add the reactor to the experiment. Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `lib:PATH` takes a script from the library, `FILE` a file | `chibioctl reactor M0 join --std` |
+| `join [--std] [--script NAME=PATH] [--config FILE]` | Add the reactor to the experiment. Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `PATH` names a script of the experiment's copy of the script directory (`std/od.rhai`, section 4.1) | `chibioctl reactor M0 join --std` |
 | `set NAME VALUE` | Change one of a controller's options; the value `true` presses one of its buttons (`set od.calibrate true`) | `chibioctl reactor M0 set turbidostat.target 0.6` |
 | `activate SCRIPT` / `deactivate SCRIPT` | Switch a controller on or off | `chibioctl reactor M0 activate thermostat` |
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |
@@ -552,8 +552,9 @@ chibioctl export
   simulated reactor and inject faults into the simulated hardware (for
   testing; the real HAL refuses them). `fault inject --help` lists the
   kinds.
-* Joining with your own script file (`join --script NAME=FILE`) and a run
-  configuration file (`--config`).
+* Joining with a script of your own (`join --script NAME=PATH`, the file
+  put into the script directory before the experiment was created) and a
+  run configuration file (`--config`).
 * Reading and following the raw data stream (`records`, `updates`).
 * Setting variables that the web interface does not expose, such as
   `hw.led_v.scale`.
@@ -588,9 +589,11 @@ directory, for example `/root/chibio/scripts/mine/pulse.rhai`. The file
 name (without `.rhai`) becomes the script's name, so use lower-case
 letters, digits and underscores, starting with a letter. It then appears
 under *More controllers* on the Setup tab of every reactor that has not joined
-yet. When a reactor joins, a copy of the script is stored with the
-experiment; changing the file later does not affect experiments in
-progress. Use `chibioctl script test` to try a new script on the simulator
+yet. When an experiment is created, the whole script directory is
+copied into the experiment's folder (`scripts/`), and reactors run only
+those copies: changing a file later does not affect experiments in
+progress, and a script added to the directory after the experiment was
+created is not available to it (create a new experiment to use it). Use `chibioctl script test` to try a new script on the simulator
 first.
 
 ### 4.2 Thermostat
@@ -691,6 +694,7 @@ Everything lives under the data directory, `/root/chibio` on the device:
   experiments/
     2026-12-08T15-30-00_growth-curve/   creation time (UTC) and the name
       experiment.sqlite                 the experiment's database
+      scripts/                          copy of the script directory, made at creation
       export/                           CSV files, written on request
   scripts/                              the script directory (section 4.1)
 ```
@@ -698,8 +702,12 @@ Everything lives under the data directory, `/root/chibio` on the device:
 The experiment folder name is the creation time in UTC plus the experiment
 name with unusual characters replaced by `-` (at most 64 characters); a
 number is appended if the name is taken. Everything about an experiment is
-in its one database file: the run configuration of each reactor, the data
-records, the saved controller state (checkpoints) and the notes. Data is
+in its folder: the database file holds the run configuration of each
+reactor, the data records, the saved controller state (checkpoints) and
+the notes; `scripts/` holds the scripts the reactors run (their hashes are
+in the database). A reactor whose copied script is missing or was changed
+refuses to join or, after a restart, to resume (the error shows in its
+status). Data is
 committed about once a minute per reactor.
 
 ### 5.2 CSV export
@@ -709,8 +717,11 @@ Export with **Download data** on the Experiments page or with
 `export/<name>.csv`, named after the reactor's name in the experiment (or
 its device ID), plus `export/notes.txt` with the experiment's notes. A new
 export overwrites the old files. **Download data** sends a zip archive with the
-CSV files and `settings.json`: the experiment's notes, and for each reactor its scripts
-with source, when they were on, and all variables as last saved (section 2.10). It is safe while the experiment runs.
+CSV files, `settings.json` (the experiment's notes, and for each reactor its
+scripts by path, when they were on, and all variables as last saved,
+section 2.10) and the experiment's scripts under `scripts/`. A script whose
+copy was changed after the creation is exported with a warning comment on
+its first line; a missing one as a file holding only a comment that says so. It is safe while the experiment runs.
 
 Each row is one *sample*: the values recorded together at one moment, for
 example after a measurement. The columns, in order:
