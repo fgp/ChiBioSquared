@@ -147,8 +147,8 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
   connected pair, since 26 were queued.
 * **Large messages.** The kernel puts at most about 64 KiB of a unix
   datagram into page fragments (`MAX_SKB_FRAGS` pages); the rest must be
-  one contiguous allocation. Messages are therefore capped at 64 KiB and
-  larger ones are split (5.2).
+  one contiguous allocation. Messages are therefore capped at 64 KiB
+  (5.1).
 
 ## 4. Processes and links
 
@@ -251,26 +251,40 @@ option 3).
 
 **Messages and buffers.**
 
-* **Size.** `MAX_MESSAGE` = 64 KiB. That is what the kernel can carry in
-  a unix datagram without one large contiguous allocation (section 3). A
-  larger body is split into **fragments**: messages with the `more` flag
-  and the same request id, reassembled by the receiver, up to
-  `MAX_BODY` = 4 MiB.
+* **Size.** `MAX_MESSAGE` = 64 KiB, header included. That is what the
+  kernel can carry in a unix datagram without one large contiguous
+  allocation (section 3). It is plenty for the queue's traffic:
 
-  Bodies that are split today:
-  * `join(config)` with inline sources (the standard set is 67 KB);
-  * `library`;
-  * `experiment_state`.
+  | Message | Size |
+  |---|---|
+  | a control call | about 100 B |
+  | `VarSnapshot` of 60 variables | 14 KB |
+  | a minute of one reactor's records | about 8 KB |
+  | `library` (metadata of the script library, no sources) | a few KB per script |
 
-  A fragmented request is dispatched only when complete. A fragmented
-  reply or stream item takes buffer space fragment by fragment, with the
-  same `EAGAIN` rule.
+  There is no fragmentation. A larger message is refused with `TooLarge`:
+  by the sender for a request, by the server (an error reply instead) for
+  a reply.
+
+  The one exception is `experiment_state`, which carries every script's
+  source for every reactor (8 × 67 KB with the standard set). It's
+  committed data, so it moves out of the queue: the RPC service answers it
+  itself, reading the database with `chibio-store-read`, as the supervisor
+  does today and as the web reads history.
+
+  `library` grows with the user's own scripts: at a few KB each, about 20
+  scripts fit. If a library ever comes near the limit, it gets the same
+  treatment or a paged form; for now a `TooLarge` error names the cause.
+
+  A `join` with inline script sources above 64 KiB is refused. Inline
+  sources come from `chibioctl` for single scripts; the standard set is
+  attached by library path.
 * **Buffers, per link** (`SO_SNDBUF`, with `SO_SNDBUFFORCE` as root, set
   on both the connecting and the accepted socket):
 
   | Link | Size |
   |---|---|
-  | call connections (one call at a time) | 256 KiB: a fragmented message and its reply |
+  | call connections (one call at a time) | 256 KiB: a few maximum-size messages |
   | multiplexed connections, one-way streams to the datastore, subscriptions | 1 MiB |
 
   On a host without root (tests) `SO_SNDBUF` is capped by `wmem_max`, 4 MiB
@@ -292,7 +306,7 @@ All integers are little-endian.
 |---|---|---|
 | `total_len` | u32 | the whole message; must equal the received length |
 | `kind` | u8 | 1 request, 2 one-way, 3 reply, 4 stream item, 5 hello |
-| `flags` | u8 | bit 0 `more`: another fragment follows (5.1) |
+| `flags` | u8 | reserved, 0 |
 | `command` | u16 | method id within the service |
 | `sender` | u32 | the sender's pid, for logs; checked against `SO_PEERCRED` |
 | `request_id` | u64 | chosen by the client, unique per connection; 0 for one-way |
@@ -306,7 +320,7 @@ All integers are little-endian.
 |---|---|---|
 | `total_len` | u32 | as above |
 | `kind` | u8 | 3 |
-| `status` | u8 | 0 ok; 1 domain error; 2 refused (expired, busy, too large, unknown command, protocol error); bit 7 `more` |
+| `status` | u8 | 0 ok; 1 domain error; 2 refused (expired, busy, too large, unknown command, protocol error) |
 | `command` | u16 | echoed |
 | `sender` | u32 | the server's pid |
 | `request_id` | u64 | echoed |
@@ -403,7 +417,7 @@ that the draft considers comes with it.
 | Event | Result for the caller |
 |---|---|
 | `EAGAIN`, `ENOBUFS` on send | `Unavailable("busy")`, not delivered. The connection stays. On a call connection (one call at a time) this practically can't happen; it matters for the multiplexed and one-way links. A stuck server is seen on call connections, as today, only by the timeout |
-| larger than `MAX_BODY` | `TooLarge`, not delivered |
+| larger than `MAX_MESSAGE` | `TooLarge`, not delivered |
 | no reply by deadline + grace | `Timeout`. Outcome unknown. The connection stays, and the late reply is discarded by its id |
 | EOF, `ECONNRESET` | `Unavailable`. Outcome unknown; reconnect at the next call |
 | reply status 2 | `Timeout` (expired), `Unavailable` (busy, shutting down) or `Internal` (unknown command, protocol error), as today |
@@ -758,9 +772,9 @@ request id.
 * **A new incarnation** (the datastore restarted) means: reload from the
   database. The uncommitted records of the old incarnation are lost and
   marked as a gap.
-* **Item size.** A device's batch is bounded by its records per commit
-  interval, about 25 per minute. An item larger than `MAX_MESSAGE` is sent
-  in fragments (5.1).
+* **Item size.** The datastore splits a batch of records into items below
+  `MAX_MESSAGE`. A live batch is a single handler run's records, well below
+  it. A state snapshot of 60 variables is 14 KB.
 * **One-off reads use the same command.** Examples: `chibioctl history`,
   the web's first page load, `GET /reactors/{id}` without an open stream.
   The client sends `listen`, reads up to the end of the backlog (the
@@ -887,7 +901,6 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
 1. **We own the protocol.** tarpc gave us framing, request ids, deadlines,
    concurrency limits, cancellation and reconnects, tested by others. Now
    it is our code, and every corner needs our own tests:
-   - fragments;
    - replies after close;
    - `EAGAIN` on each side;
    - hello mismatches;
@@ -897,7 +910,7 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    - fd lifetimes.
 
    Estimated new code: about 2500 lines for `chibio-cq` (client, blocking
-   and async mux, two dispatchers, fragments, hello) and 300 for the
+   and async mux, two dispatchers, hello) and 300 for the
    wire-layer macro, plus tests of about the same size. `chibio-rpc` today
    is 1800 lines, most of which (the tarpc glue) goes or becomes
    generated.
@@ -942,11 +955,10 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    accepted by the user).
 8. **An extra hop for the web's commands:** web → RPC service → reactor.
    Estimated +0.5–1 ms on the device; invisible next to HTTP.
-9. **Message size.** Bodies above 64 KiB travel in fragments, and above
-   4 MiB not at all, where tarpc accepted anything in one frame. Large
-   new payloads must be split or go through the database. A message can
-   also fail for lack of kernel memory (`ENOBUFS`), which tarpc's stream
-   socket never showed.
+9. **Message size.** Messages above 64 KiB fail, where tarpc accepted
+   anything in one frame. Large new payloads must go through the database,
+   as `experiment_state` does now. A message can also fail for lack of
+   kernel memory (`ENOBUFS`), which tarpc's stream socket never showed.
 10. **Captures are binary.** Reading them needs `chibioctl cq-decode`
     (MessagePack to JSON).
 11. **Thread-local connections** depend on the threads that use them. A
@@ -977,7 +989,7 @@ What it avoids from today:
 | Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue, worker, own thread | about the same, but explicit per method |
 | Processes | supervisor, HAL, N reactors, web | + datastore, + RPC service | more |
 | Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datastore → SQLite → web, datastore → web | different, not simpler: the collector proposal's trade-off |
-| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + RPC service down, + hello mismatch, + seq gaps, + fragments, + `ENOBUFS` | more |
+| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + RPC service down, + hello mismatch, + seq gaps, + `TooLarge`, + `ENOBUFS` | more |
 
 **Overall:**
 * **Code:** a little larger.
@@ -1056,7 +1068,7 @@ Its numbers replace the host estimates in sections 3 and 9.
 
 Contents:
 * the SEQPACKET bind and connect, `SOCK_CLOEXEC`, `MSG_NOSIGNAL`;
-* the header, fragments and hello (sent back to back with the first
+* the header and hello (sent back to back with the first
   request);
 * `CqClient` with `std::thread_local!` connections, `CqMux` (`AsyncFd`)
   and `CqListen`;
@@ -1067,7 +1079,7 @@ Contents:
 * the error mapping.
 
 Tests over real sockets:
-* round trips and fragments;
+* round trips, maximum-size messages, `TooLarge`;
 * `EAGAIN` and `ENOBUFS` on a request (not delivered, connection kept);
 * `EAGAIN` on a reply (connection closed, waiters see `Unavailable`);
 * an expired `mutate` request is not dispatched; `safety` calls are never
@@ -1334,7 +1346,7 @@ deadlines), but it wasn't ready for sign-off.
 | B1 | A 2-thread worker pool could delay switch-offs behind long calls; several HAL safety calls had no class | the `Thread` class; a first classification of every method; `all_off`, `all_off_everywhere` and `release` as `Deferred` with a join counter (5.4) |
 | B2 | The dispatcher's heartbeat in the watchdog gate was a new way to cut power, against the user's instruction of 2026-12-11 | removed (section 4, 5.4) |
 | B3 | A switch-off could be lost: while a new connection waits for the hello's answer, or when a closing connection's queued requests are dropped | hello sent back to back with the first request; `safety` calls connect within their own deadline; drain before close; tests (5.2–5.4, WP1, WP3) |
-| B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages with fragments up to 4 MiB; `ENOBUFS` means not delivered (5.1) |
+| B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages, no fragments (the user: "plenty"); `experiment_state` read from the database; `ENOBUFS` means not delivered (5.1) |
 | B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are `Worker`; WP0 lists every `Inline` handler's locks (5.4) |
 | I1 | The stale-on fix was claimed too broadly | narrowed; the per-lease sequence number is Q6 (5.4) |
 | I2 | The tarpc leg rebuilds fresh deadlines in the RPC service | the absolute deadline is carried over tarpc too (5.2, 5.6) |
