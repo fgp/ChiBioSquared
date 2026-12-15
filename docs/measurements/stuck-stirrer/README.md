@@ -524,3 +524,7 @@ checks on M4 in person later; a release before that is the software's.
 The user tapped M4 at about 17:30 JST and felt the bar move; it was freed by
 that tap (stuck mode from 16:30 had not freed it). So all three hard-stuck
 episodes on M4 ended by hand or possibly by hand, never clearly by software.
+
+**Vials swapped (2026-12-15, about 18:50 JST).** The user swapped the vials
+(with their stir bars) of M4 and M7. If M7 now gets hard-stuck, the cause
+travels with the vial or bar; if M4 still does, it is M4's fan or holder.
