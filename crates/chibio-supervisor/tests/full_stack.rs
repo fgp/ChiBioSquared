@@ -1,5 +1,6 @@
 //! Full-stack tests (docs/design.md, "Testing"): the real binaries
-//! (`chibio-supervisor`, `chibio-hal --backend sim`, `chibio-reactor`) as
+//! (`chibio-supervisor`, `chibio-hal --backend sim`, `chibio-reactor`,
+//! `chibio-datastore`) as
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
@@ -16,6 +17,9 @@
 //!   `current_experiment.json` is rebuilt at start-up.
 //!
 //! The binaries of other packages are built on demand (`cargo build`).
+//! Records are read from the experiment database, as the web does; the
+//! datastore commits every second here (`CHIBIO_COMMIT_INTERVAL`, inherited
+//! from the supervisor).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{
     ControlError, ControlService, CreateExperiment, ExportRequest, ProcessState, ReactorControl,
-    ReactorEntry, RecordQuery, RunConfig, RunState, ScriptSource, ScriptSpec,
+    ReactorEntry, RunConfig, RunState, ScriptSource, ScriptSpec,
 };
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
@@ -58,7 +62,8 @@ fn bin_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// Builds `chibio-hal` and `chibio-reactor` next to the supervisor binary.
+/// Builds `chibio-hal`, `chibio-reactor` and `chibio-datastore` next to the
+/// supervisor binary.
 fn build_children() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -71,6 +76,8 @@ fn build_children() {
             "chibio-hal",
             "-p",
             "chibio-control",
+            "-p",
+            "chibio-datastore",
             "--bins",
         ]);
         if release {
@@ -195,6 +202,7 @@ impl Stack {
                 "5",
             ])
             .env("RUST_LOG", "info")
+            .env("CHIBIO_COMMIT_INTERVAL", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -380,23 +388,11 @@ fn join_and_activate(r: &ReactorClient) {
     calibrate(r);
 }
 
-fn all_records(r: &ReactorClient) -> Vec<Record> {
-    let mut out = Vec::new();
-    let mut after = 0;
-    loop {
-        let page = r
-            .records(RecordQuery {
-                after_seq: after,
-                limit: 1000, ..Default::default()
-            })
-            .unwrap();
-        let Some(last) = page.records.last() else {
-            break;
-        };
-        after = last.seq;
-        out.extend(page.records);
-    }
-    out
+/// The committed records of `device` in the current experiment (at most a
+/// commit interval, 1 s, behind).
+fn all_records(sup: &SupervisorClient, device: &DeviceId) -> Vec<Record> {
+    let db = sup.current_experiment().unwrap().expect("a current experiment").db_path;
+    chibio_store_read::DbReader::open(Path::new(&db)).unwrap().records(device, 0, None).unwrap()
 }
 
 fn events(recs: &[Record], name: &str) -> usize {
@@ -510,7 +506,7 @@ fn kill_tests() {
     wait_calibrated(&r0);
     probe_advances(&r0, 3, "M0's probe after the respawn");
     assert!(
-        events(&all_records(&r0), "resume") >= 1,
+        events(&all_records(&st.client(), &m0), "resume") >= 1,
         "a resume event after the respawn"
     );
 
@@ -519,7 +515,7 @@ fn kill_tests() {
         ProcessState::Running { pid } => pid,
         p => panic!("HAL {p:?}"),
     };
-    let reapplied_before = events(&all_records(&r0), "outputs_reapplied");
+    let reapplied_before = events(&all_records(&st.client(), &m0), "outputs_reapplied");
     sigkill(hal_pid);
     let new_hal = wait_for("the HAL respawned", Duration::from_secs(60), || {
         match sup.health().ok()?.hal_process {
@@ -536,7 +532,7 @@ fn kill_tests() {
     probe_advances(&r0, 2, "M0's probe after the HAL restart");
     probe_advances(&r2, 2, "M2's probe after the HAL restart");
     wait_for("outputs re-applied", Duration::from_secs(30), || {
-        (events(&all_records(&r0), "outputs_reapplied") > reapplied_before).then_some(())
+        (events(&all_records(&st.client(), &m0), "outputs_reapplied") > reapplied_before).then_some(())
     });
     let hal = chibio_rpc::client::HalClient::new(chibio_rpc::hal_socket(st.sock.path()));
     wait_for("outputs on in the new HAL", Duration::from_secs(30), || {
@@ -580,7 +576,7 @@ fn kill_tests() {
         Duration::from_secs(60),
         || (running(&r0) && running(&r2)).then_some(()),
     );
-    let recs = all_records(&r0);
+    let recs = all_records(&st.client(), &m0);
     assert!(
         events(&recs, "resume") >= 2,
         "resume events"
@@ -588,9 +584,10 @@ fn kill_tests() {
     probe_advances(&r0, 2, "M0's probe after the clean restart");
     assert!(n_before > 0);
 
-    // --- history: a running reactor answers through the supervisor ---
+    // --- history: read from the database, as the web does ---
     let hq = chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 50, ..Default::default() };
-    let live = sup.experiment_history(None, &m0, hq.clone()).unwrap();
+    let db = PathBuf::from(sup.current_experiment().unwrap().unwrap().db_path);
+    let live = chibio_store_read::history_with(&db, &m0, &hq, &[]).unwrap();
     let live_n: u32 = live.series[0].points.iter().map(|p| p.n).sum();
     assert!(live_n > 0, "{live:?}");
 
@@ -603,15 +600,11 @@ fn kill_tests() {
 
     // --- end the experiment ---
     let ended = sup.end_experiment().unwrap();
-    // No reactor attached any more: the same call, answered from the database.
-    let hist = sup.experiment_history(Some(ended.file.folder.clone()), &m0, hq.clone()).unwrap();
+    // The end committed everything the reactors sent.
+    let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq, &[]).unwrap();
     let hist_n: u32 = hist.series[0].points.iter().map(|p| p.n).sum();
     assert!(hist_n >= live_n, "{hist_n} < {live_n}");
     assert!(hist.last_seq >= live.last_seq);
-    assert!(matches!(
-        sup.experiment_history(Some("no-such-experiment".into()), &m0, hq.clone()),
-        Err(chibio_api::control::ControlError::NotFound { .. })
-    ));
     let state = sup.experiment_state(Some(ended.file.folder.clone())).unwrap();
     assert_eq!(state.experiment.file.folder, ended.file.folder);
     assert_eq!(state.reactors.iter().map(|r| r.device.clone()).collect::<Vec<_>>(), [m0.clone(), m2.clone()]);

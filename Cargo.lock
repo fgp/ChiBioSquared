@@ -374,7 +374,10 @@ dependencies = [
  "chibio-api",
  "chibio-clock",
  "chibio-control",
+ "chibio-cq",
+ "chibio-datastore",
  "chibio-rpc",
+ "chibio-store-read",
  "clap",
  "libc",
  "serde",
@@ -382,7 +385,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -392,6 +394,7 @@ dependencies = [
  "chibio-api",
  "chibio-clock",
  "chibio-control",
+ "chibio-datastore",
  "chibio-hal-core",
  "chibio-rpc",
  "chibio-sim",

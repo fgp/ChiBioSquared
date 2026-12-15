@@ -17,7 +17,6 @@
 pub mod db;
 pub mod experiment;
 pub mod export;
-pub mod history;
 pub mod io;
 pub mod layout;
 pub mod state;

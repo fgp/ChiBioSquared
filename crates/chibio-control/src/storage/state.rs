@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use chibio_api::control::{
-    ControlResult, ExperimentScript, ReactorSavedState, RecordFilter, RunConfig, SavedVariable, ScriptRun, ScriptTime,
+    ControlError, ControlResult, ExperimentScript, ReactorSavedState, RecordFilter, RunConfig, SavedVariable, ScriptRun, ScriptTime,
 };
 use chibio_api::data::{Record, RecordBody, events};
 use chibio_api::ids::DeviceId;
@@ -16,8 +16,19 @@ use serde::{Deserialize, Serialize};
 
 use super::ClockCorrections;
 use super::db::DbReader;
-use super::history::err;
+use chibio_store_read::DbError;
+
 use crate::runtime::ScriptInfo;
+
+/// A database error as the API reports it.
+fn err(e: DbError) -> ControlError {
+    match e {
+        DbError::Invalid(message) => ControlError::InvalidArgument { message },
+        DbError::NotFound(p) => ControlError::NotFound { what: p.display().to_string() },
+        DbError::Timeout(d) => ControlError::Timeout { message: format!("query timed out after {d:?}") },
+        e => ControlError::Io { message: e.to_string() },
+    }
+}
 
 /// What the `joined` event says about each script besides its hash.
 #[derive(Serialize, Deserialize)]
