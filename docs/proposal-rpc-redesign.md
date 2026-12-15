@@ -262,7 +262,8 @@ option 3).
   | a control call | about 100 B |
   | `VarSnapshot` of 60 variables | 14 KB |
   | a minute of one reactor's records | about 8 KB |
-  | `library` (metadata of the script library, no sources) | a few KB per script |
+  | `library` (paths of the scripts) | about 50 B per script |
+  | `script_info` (one script's declarations) | a few KB |
 
   There is no fragmentation. A larger message is refused with `TooLarge`:
   by the sender for a request, by the server (an error reply instead) for
@@ -274,9 +275,8 @@ option 3).
   itself, reading the database with `chibio-store-read`, as the supervisor
   does today and as the web reads history.
 
-  `library` grows with the user's own scripts: at a few KB each, about 20
-  scripts fit. If a library ever comes near the limit, it gets the same
-  treatment or a paged form; for now a `TooLarge` error names the cause.
+  The script library is transferred as paths (7.1), so it doesn't grow
+  towards the limit with the user's scripts.
 
   A `join` with inline script sources above 64 KiB is refused. Inline
   sources come from `chibioctl` for single scripts; the standard set is
@@ -503,7 +503,7 @@ line), not only the examples here. A first assignment:
 |---|---|---|---|
 | HAL | `info`, `health`, `devices`, `acquire`, `fault_list`, `sim_snapshot` | on the executors: `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `reset_heater_lock`, `all_off`, `all_off_everywhere`, `force_release`, `sim_set_od`; on the event hub: `wait_events`; on `hal-maint`: `scan`, `reset_fault`, `reprobe_slot`, `fault_inject`, `fault_clear` | none |
 | reactor | `ping`, `variables`, `manual_keepalive` | — | `api` (short calls): `status`, `script_state`, `set_variable`, `manual_set`, `release_manual`, `validate_config`; `lifecycle`: `join`, `join_experiment`, `leave_experiment`, `activate_script`, `deactivate_script`, `deactivate_all`; `measure`: `measure` |
-| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `api`: `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `restart_reactor`, `reset_*`, `library`; `experiment`: `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
+| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `api`: `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `restart_reactor`, `reset_*`, `library`, `script_info`; `experiment`: `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
 | datastore | `health`, `listen` | — | `store`: `open`, `commit`, `open_experiment`, `close_experiment` |
 
 The datastore's `append` and `publish` are `OneWay`.
@@ -839,13 +839,24 @@ It adds one service, `Locate`:
 That is how the draft's "information about where the database is
 located" reaches clients.
 
-**The scripts: a deviation from the draft.** The draft says the RPC service
-gives the scripts' location the same way. But the script library is more
-than files: listing it compiles each script for its declarations (titles,
-variables). That is the supervisor's `library` call (collector proposal
-§3.8, the user's decision), and the RPC service forwards it like any call.
-`locate` gives no script directories, so there aren't two answers to one
-question.
+**The scripts: paths, as the draft says.** Script sources never cross the
+queue or the RPC service. Clients get paths:
+* `library() -> [{path, name, mtime}]` (supervisor): the scripts of the
+  library, the system scripts first, as paths under the library root
+  (`std/thermostat.rhai`). A reactor is joined with these paths
+  (`ScriptSource::Library`), as today.
+* `script_info(path) -> ScriptInfo` (supervisor): one script's
+  declarations: title, description, standard flag, `needs`, `owns` and its
+  exported variables with their metadata. Listing these needs the script
+  compiled, which only the supervisor does (collector proposal §3.8). It
+  caches the result per file (path, size, mtime). A set-up page asks for
+  the scripts it shows, one message each, a few KB.
+
+Today's `library` returns the declarations of every script in one answer,
+which grows with the user's scripts. It never contained sources.
+
+`locate` gives no script directories: the paths from `library` are the
+one way to name a script.
 
 * **Datastore calls.** The RPC service doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
@@ -1073,7 +1084,8 @@ Its numbers replace the host estimates in sections 3 and 9.
 * `chibio-api`:
   - `ReactorControl` without `history`, `variable_updates`, `records` and
     `library`;
-  - `ControlService` without `experiment_history`, with `library`;
+  - `ControlService` without `experiment_history`, with `library` (paths)
+    and `script_info`;
   - the new `DatastoreService` (ingest, `listen`, admin) and `Locate`;
   - `Record.seq` with gaps, and the `records_lost` event.
 * The method tables (5.6). For **every** method: command id, class
@@ -1171,7 +1183,7 @@ Tests:
 * Supervisor:
   - starts and adopts the datastore;
   - the history relay removed;
-  - `library` with its cache;
+  - `library` (paths) and `script_info` with its cache;
   - the WAL `TRUNCATE` at the end of an experiment;
   - publishes its health and the reactor list to the datastore (Q3).
 
