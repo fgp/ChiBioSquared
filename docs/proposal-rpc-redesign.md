@@ -871,11 +871,11 @@ HAL. Two calls give the declarations (user, 2026-12-15):
 The experiment's export (zip) contains the whole `scripts/` folder of the
 experiment (user, 2026-12-15).
 
-**A copy whose hash doesn't match** (user, 2026-12-15). Only a join fails
-on it: the reactor can't join. Nothing else fails:
-* a reactor that restarts and reloads its scripts runs them as they are and
-  records a `script_hash_mismatch` event (`{script, path, expected,
-  actual}`) in its stream, with a warning in its log;
+**A copy whose hash doesn't match, or is missing** (user, 2026-12-15).
+Loading it to run fails hard: at a join the reactor can't join, and at a
+resume (the reactor process restarted) it doesn't run; the copy might be
+truncated. The error shows in the reactor's status and log. Queries for
+the UI and the export never fail on it:
 * every query that hands out a script's text (the export,
   `experiment_scripts` with sources) puts one comment line at the top of
   that text, warning that the hash differs from the one recorded at
