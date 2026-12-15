@@ -14,6 +14,7 @@
 //! |---|---|
 //! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::ReactorDb`], [`db::SupervisorDb`], the schema |
 //! | [`items`] | stream items as subscribers get them: [`Item`], [`Subscriber`], the splitting below the message limit |
+//! | [`serve`] | the datastore on the command queue: [`serve::DatastoreService`], start-up helpers |
 //!
 //! # Locks
 //! Two mutexes, always taken in this order: `writer` (the open
@@ -36,6 +37,7 @@
 mod board;
 pub mod db;
 pub mod items;
+pub mod serve;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +58,14 @@ pub use board::SubscriberId;
 use board::{Board, PlanItem};
 use db::{Commit, DbError, ExperimentDb, TickReport};
 pub use items::{Delivery, Item, MAX_ITEM_BYTES, MAX_MESSAGE, Subscriber};
+
+/// Default data root: the supervisor's (`chibio_control::storage::
+/// DEFAULT_DATA_DIR`, not linked here: the datastore doesn't depend on the
+/// control runtime). Both take `CHIBIO_DATA_DIR`.
+pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
+
+/// Default socket directory of the binary.
+pub const DEFAULT_SOCKET_DIR: &str = "/run/chibio";
 
 /// Default commit interval (proposal-data-collector 3.5: today's power-loss
 /// behaviour).

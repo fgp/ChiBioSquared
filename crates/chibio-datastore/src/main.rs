@@ -1,6 +1,131 @@
-//! The `chibio-datastore` process. Not wired to the command queue yet
-//! (WP4b): it only says so.
+//! `chibio-datastore` — the datastore process (docs/proposal-rpc-redesign.md,
+//! section 6): takes the reactors' records and state over the command
+//! queue, commits the records every `--commit-interval`, and serves
+//! subscriptions. Serves `<socket-dir>/datastore.sock` (the stack) and
+//! `<socket-dir>/datastore.ext.sock` (the RPC service), and holds
+//! `<socket-dir>/datastore.lock` (with its pid) for its whole life.
+//!
+//! At start it opens the experiment the supervisor's current-experiment
+//! pointer names, if that hasn't ended. On SIGTERM or SIGINT it stops
+//! serving, commits what it holds, checkpoints the WAL and exits; a second
+//! signal exits at once (what is held is then lost, marked as a gap later).
+//!
+//! Exit codes: 0 after a clean shutdown; 1 if it could not start (lock held,
+//! socket in use) or the final commit failed.
 
-fn main() {
-    println!("chibio-datastore: not wired yet");
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use chibio_clock::SystemClock;
+use chibio_cq::pidlock::{self, PidLock};
+use chibio_datastore::{Datastore, DatastoreConfig, serve};
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "chibio-datastore", version, about = "Chi.Bio datastore: records and state of the reactors")]
+struct Args {
+    /// Socket directory: `datastore.sock`, `datastore.ext.sock`,
+    /// `datastore.lock`.
+    #[arg(long, env = "CHIBIO_SOCKET_DIR", default_value = chibio_datastore::DEFAULT_SOCKET_DIR)]
+    socket_dir: PathBuf,
+    /// Data root (`state/`, `experiments/`), as the supervisor's.
+    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_datastore::DEFAULT_DATA_ROOT)]
+    data_root: PathBuf,
+    /// Seconds between commits of all devices.
+    #[arg(long, env = "CHIBIO_COMMIT_INTERVAL", default_value = "60", value_parser = parse_seconds)]
+    commit_interval: Duration,
+    /// Log filter (`error|warn|info|debug|trace` or an `EnvFilter` string);
+    /// `RUST_LOG` overrides it.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+}
+
+fn parse_seconds(s: &str) -> Result<Duration, String> {
+    let v: f64 = s.trim().trim_end_matches('s').parse().map_err(|e| format!("{s:?}: {e}"))?;
+    if !(v.is_finite() && v > 0.0) {
+        return Err(format!("{s:?}: must be a positive number of seconds"));
+    }
+    Ok(Duration::from_secs_f64(v))
+}
+
+static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    // A second signal means the shutdown hangs (a stuck disk): leave at
+    // once. What is held is lost and becomes a marked gap.
+    if SIGNALS.fetch_add(1, Ordering::SeqCst) >= 1 {
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(1) };
+    }
+}
+
+fn install_signal_handlers() {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: installing a handler that only touches an atomic / calls _exit.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let log = chibio_cq::logging::init(&args.log_level);
+    let code = match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::from(1)
+        }
+    };
+    drop(log);
+    code
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    install_signal_handlers();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        socket_dir = %args.socket_dir.display(),
+        data_root = %args.data_root.display(),
+        commit_interval = ?args.commit_interval,
+        "chibio-datastore starting"
+    );
+    let dir = &args.socket_dir;
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(chibio_cq::sock::DIR_MODE);
+        std::fs::set_permissions(dir, mode).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // One datastore per socket directory, held before anything is served
+    // or opened; the supervisor finds (and adopts) the holder by it.
+    let lock_path = dir.join("datastore.lock");
+    let _lock = PidLock::try_acquire(&lock_path).map_err(|e| {
+        let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
+        format!("another chibio-datastore runs ({holder}): {}: {e}", lock_path.display())
+    })?;
+
+    let cfg = DatastoreConfig { commit_interval: args.commit_interval, ..DatastoreConfig::new(&args.data_root) };
+    let ds = Datastore::new(SystemClock::shared(), cfg);
+    match serve::resume_current_experiment(&ds) {
+        Some(folder) => tracing::info!("current experiment {folder} open"),
+        None => tracing::info!("no current experiment open"),
+    }
+    ds.spawn_committer().map_err(|e| format!("starting the committer: {e}"))?;
+    let server = serve::serve(serve::server_builder(dir), ds.clone()).map_err(|e| format!("serving in {}: {e}", dir.display()))?;
+    tracing::info!(incarnation = ds.incarnation(), "serving");
+
+    while SIGNALS.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!("signal received: shutting down");
+    // Stop taking input first (whatever was already read is dispatched), so
+    // the final commit holds everything the datastore accepted.
+    server.shutdown();
+    ds.shutdown().map_err(|e| format!("final commit: {e}"))?;
+    tracing::info!("chibio-datastore stopped");
+    Ok(())
 }

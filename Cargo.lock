@@ -284,7 +284,10 @@ version = "0.1.0"
 dependencies = [
  "chibio-api",
  "chibio-clock",
+ "chibio-cq",
  "chibio-store-read",
+ "clap",
+ "libc",
  "rmp-serde",
  "rusqlite",
  "serde",
