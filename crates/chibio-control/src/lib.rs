@@ -7,11 +7,12 @@
 //! implementation. The exporter is a library module so `chibio-supervisor`
 //! can call it for `ControlService::export_csv`.
 //!
-//! Modules: [`store`], [`adapters`], [`runtime`], [`coordinator`] and
-//! [`storage`].
+//! Modules: [`store`], [`adapters`], [`runtime`], [`coordinator`],
+//! [`storage`] and [`library`] (the script library the supervisor serves).
 
 pub mod adapters;
 pub mod coordinator;
+pub mod library;
 pub mod runtime;
 pub mod store;
 pub mod storage;

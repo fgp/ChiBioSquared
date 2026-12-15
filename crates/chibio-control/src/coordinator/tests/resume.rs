@@ -17,7 +17,7 @@ fn run_then_crash(rig: &Rig, secs: f64) -> Vec<Record> {
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(secs);
-    let recs = all_records(&c);
+    let recs = all_records(rig, &c);
     rig.crash(c);
     recs
 }
@@ -39,7 +39,7 @@ fn resume_after_crash_with_trusted_clock() {
 
     let c = rig.coordinator();
     assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     let resume = events(&recs, "resume");
     assert_eq!(resume.len(), 1);
@@ -77,13 +77,13 @@ fn clean_shutdown_resumes_and_reapplies_outputs() {
     let duty = c.store().get_f64("hw.heater.duty").unwrap();
     assert!(duty > 0.0);
     let n_before = c.store().get("probe.n").unwrap();
-    let seq_before = all_records(&c).last().unwrap().seq;
+    let seq_before = all_records(&rig, &c).last().unwrap().seq;
     rig.shutdown(c);
     downtime(&rig, 10.0);
 
     let c = rig.coordinator();
     assert!(running(&c));
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     // Nothing lost: everything before the shutdown was flushed.
     assert!(recs.last().unwrap().seq >= seq_before);
@@ -114,7 +114,7 @@ fn resume_with_unconfirmed_clock_and_later_correction() {
     let t_exp_resume = st.t_exp.unwrap();
     assert!(t_exp_resume < 400.0, "zero gap assumed: {t_exp_resume}");
     rig.run_for(190.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let resume = events(&recs, "resume");
     assert!(event_data(resume[0])["gap_s"].is_null());
     let s: Vec<&Record> = samples(&recs, "probe")
@@ -144,7 +144,7 @@ fn resume_with_unconfirmed_clock_and_later_correction() {
     assert!(!st.t_tentative);
     assert!(st.t_exp.unwrap() > 7200.0, "t_exp shifted: {:?}", st.t_exp);
     rig.run_for(60.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     let conf: Vec<&Record> = recs
         .iter()
@@ -167,9 +167,15 @@ fn resume_with_unconfirmed_clock_and_later_correction() {
     assert!(!after[0].t_tentative);
     assert!(bool_of(after[0], "probe.reliable"));
     // The history was corrected in place.
-    let h = c
-        .history(chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 100, ..Default::default() })
-        .unwrap();
+    c.sync_data().unwrap();
+    rig.ds.commit_now().unwrap();
+    let h = chibio_store_read::history_with(
+        &rig.exps.db_path(&rig.exp.folder),
+        &rig.id,
+        &chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 100, ..Default::default() },
+        &[],
+    )
+    .unwrap();
     let pts = &h.series[0].points;
     assert!(!pts.is_empty());
     assert!(pts.iter().all(|p| !p.tentative), "{pts:?}");
@@ -219,7 +225,7 @@ fn several_unconfirmed_resumes_leave_unresolved_segments() {
     rig.run_for(10.0);
     rig.trust.set(ClockTrust::UserConfirmed);
     rig.run_for(10.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let unresolved: Vec<&Record> = recs
         .iter()
         .filter(|r| matches!(r.body, RecordBody::ClockUnresolved {}))
@@ -263,7 +269,7 @@ fn a_restart_without_a_reboot_continues_the_segment() {
     assert_eq!((st.segment, st.t_tentative), (Some(0), false));
     assert!((st.t_exp.unwrap() - 930.0).abs() < 5.0, "t_exp {:?}", st.t_exp);
     rig.run_for(120.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     let gap = event_data(events(&recs, "resume")[0])["gap_s"].as_f64().unwrap();
     assert!((600.0..661.0).contains(&gap), "gap {gap}");
@@ -299,7 +305,7 @@ fn restarts_after_an_unconfirmed_reboot_stay_resolvable() {
     rig.trust.set(ClockTrust::Synced);
     rig.run_for(70.0);
     assert!(!c.status().unwrap().t_tentative);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert!(unresolved(&recs).is_empty());
     let conf = confirmed(&recs);
@@ -345,7 +351,7 @@ fn a_second_unconfirmed_reboot_leaves_an_unresolved_segment() {
     let c = rig.coordinator();
     rig.run_for(10.0);
     assert_eq!(c.status().unwrap().segment, Some(2));
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(unresolved(&recs), [1]);
     assert_eq!(confirmed(&recs).iter().map(|x| x.0).collect::<Vec<_>>(), [2]);
 }
@@ -369,7 +375,7 @@ fn resume_after_the_device_moved_slots() {
     assert!(running(&c));
     assert_eq!(c.status().unwrap().slot, Some(Slot::M5));
     rig.run_for(120.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let resumed = events(&recs, "resume")[0].seq;
     let after: Vec<&Record> = recs.iter().filter(|r| r.seq >= resumed).collect();
     assert!(!after.is_empty());
@@ -379,7 +385,7 @@ fn resume_after_the_device_moved_slots() {
     rig.sim.move_reactor(Slot::M5, Slot::M1);
     rig.hal.scan().unwrap();
     rig.run_for(65.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let ev = events(&recs, "slot_changed");
     assert_eq!(ev.len(), 1);
     assert_eq!(event_data(ev[0])["from"], "M5");
@@ -426,7 +432,7 @@ fn a_wedged_script_makes_the_process_save_and_leave_and_the_run_resumes() {
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(10.0 * 60.0 + 45.0);
     let n_before = c.script_state("probe").unwrap()["n"].as_i64().unwrap();
-    let seq_before = all_records(&c).last().unwrap().seq;
+    let seq_before = all_records(&rig, &c).last().unwrap().seq;
     let left = Arc::new(AtomicBool::new(false));
     let l2 = left.clone();
     c.set_wedge_exit(Arc::new(move || l2.store(true, Ordering::SeqCst)));
@@ -439,7 +445,7 @@ fn a_wedged_script_makes_the_process_save_and_leave_and_the_run_resumes() {
 
     let c = rig.coordinator();
     assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert!(recs.last().unwrap().seq >= seq_before, "records saved before leaving");
     assert!(

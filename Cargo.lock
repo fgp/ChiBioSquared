@@ -242,6 +242,7 @@ dependencies = [
  "anyhow",
  "chibio-api",
  "chibio-clock",
+ "chibio-cq",
  "chibio-datastore",
  "chibio-hal-core",
  "chibio-rpc",
@@ -258,7 +259,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

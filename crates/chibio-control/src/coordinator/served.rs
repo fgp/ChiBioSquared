@@ -10,9 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ConfigCheck, ControlError, ControlResult, LibraryScript, ExperimentRef, HistoryQuery, HistoryRange, VariableUpdates, MeasureRequest,
-    MeasureResult, PingInfo, ReactorControl, ReactorStatus, RecordPage, RecordQuery,
-    RunConfig,
+    ConfigCheck, ControlError, ControlResult, ExperimentRef, MeasureRequest, MeasureResult, PingInfo, ReactorControl,
+    ReactorStatus, RunConfig,
 };
 use chibio_api::ids::ManualSession;
 use chibio_api::vars::{Value, VarName, VarSnapshot};
@@ -84,9 +83,6 @@ impl ReactorControl for Served {
     ) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
         self.0.script_state(script)
     }
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        self.0.library()
-    }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         self.0.validate_config(config)
     }
@@ -109,15 +105,6 @@ impl ReactorControl for Served {
     }
     fn deactivate_all(&self) -> ControlResult<()> {
         self.off_runtime(ReactorControl::deactivate_all)
-    }
-    fn history(&self, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        self.0.history(query)
-    }
-    fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates> {
-        self.0.variable_updates(after_seq, names, limit)
-    }
-    fn records(&self, query: RecordQuery) -> ControlResult<RecordPage> {
-        self.0.records(query)
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.off_runtime(move |c| c.measure(request))

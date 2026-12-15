@@ -43,7 +43,7 @@ fn an_unrenewed_session_expires_and_the_output_goes_safe() {
     assert_eq!(c.store().owner_of("stir"), Some(Owner::None));
     assert_eq!(stir_level(&rig), 0.0, "the stirrer is off");
     assert!(c.manual_keepalive(&a).unwrap().is_empty());
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let rel = events(&recs, "manual_released");
     assert_eq!(rel.len(), 1, "{rel:?}");
     assert_eq!(event_data(rel[0])["session"], "page-a");
@@ -84,7 +84,7 @@ fn sessions_do_not_take_over_from_each_other() {
     ));
     assert_eq!(c.store().owner_of("led_v"), Some(Owner::None));
     // The release is recorded, by "user".
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     let rel = events(&recs, "manual_released");
     assert_eq!(rel.len(), 1);
     assert_eq!(event_data(rel[0])["by"], "user");

@@ -1,14 +1,14 @@
-//! The script library and `validate_config` (docs/controlscripts.md, "describe, needs and the script
-//! library"), and the variable metadata of the standard scripts.
+//! `validate_config` and the checks of `join` (docs/controlscripts.md,
+//! "describe, needs and the script library"). The library itself:
+//! `crate::library`.
 
 use super::*;
 use chibio_api::control::{ControlError, ScriptSource};
-use chibio_api::vars::{Value, VarType};
 
 fn lib_coordinator(rig: &Rig) -> Arc<Coordinator> {
     let mut cfg = rig.config();
     cfg.script_dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"));
-    let c = Coordinator::new(cfg, rig.clock.clone(), rig.hal.clone(), rig.trust.clone()).unwrap();
+    let c = Coordinator::new(cfg, rig.clock.clone(), rig.hal.clone(), rig.trust.clone(), rig.link()).unwrap();
     c.join_current().unwrap();
     rig.settle();
     c
@@ -25,73 +25,6 @@ fn cfg(names: &[&str]) -> RunConfig {
 
 fn messages(v: &[chibio_api::control::ConfigIssue]) -> Vec<String> {
     v.iter().map(|i| i.message.clone()).collect()
-}
-
-#[test]
-fn the_library_lists_every_script_with_its_declarations() {
-    let rig = Rig::new();
-    let c = lib_coordinator(&rig);
-    let lib = c.library().unwrap();
-    let names: Vec<&str> = lib.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence", "legacy_control"],
-        "standard set first, then by path"
-    );
-    assert!(lib.iter().all(|s| s.error.is_none()), "{lib:#?}");
-    let std: Vec<&str> = lib.iter().filter(|s| s.standard).map(|s| s.name.as_str()).collect();
-    assert_eq!(std, ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence"]);
-    let get = |n: &str| lib.iter().find(|s| s.name == n).unwrap();
-    assert_eq!(get("od").path, "std/od.rhai");
-    assert_eq!(get("od").needs, ["chemostat", "thermostat"]);
-    assert_eq!(get("turbidostat").needs, ["chemostat", "od"]);
-    assert_eq!(get("thermostat").owns, ["heater"]);
-    assert_eq!(get("chemostat").owns, ["stir", "pump1", "pump2"]);
-    assert!(get("chemostat").title == "Chemostat" && !get("chemostat").description.is_empty());
-
-    // Every declared variable carries the presentation the UI needs.
-    for s in &lib {
-        for m in &s.exports {
-            assert!(m.label.is_some() && m.group.is_some(), "{}: label/group missing", m.name);
-        }
-    }
-    let var = |s: &str, v: &str| {
-        let n = format!("{s}.{v}");
-        get(s).exports.iter().find(|m| m.name.as_str() == n).unwrap().clone()
-    };
-    let led = var("legacy_control", "light_led");
-    assert_eq!(led.ty, VarType::String);
-    assert!(led.choices.contains(&Value::from("LEDD")));
-    assert!(var("od", "window").advanced);
-    assert!(!var("od", "true_od").advanced);
-    assert_eq!(var("thermostat", "target").unit.as_deref(), Some("°C"));
-    assert!(var("chemostat", "pump1_rate").writable);
-    // Every string setting of the standard scripts with a fixed vocabulary has choices.
-    for s in &lib {
-        for m in s.exports.iter().filter(|m| m.writable && m.ty == VarType::String) {
-            assert!(!m.choices.is_empty(), "{} has no choices", m.name);
-        }
-    }
-}
-
-#[test]
-fn a_broken_library_file_is_listed_with_its_error() {
-    let rig = Rig::new();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("sub")).unwrap();
-    std::fs::write(dir.path().join("sub/ok.rhai"), "own([\"stir\"]);\n").unwrap();
-    std::fs::write(dir.path().join("bad.rhai"), "let x = ;").unwrap();
-    std::fs::write(dir.path().join("Bad Name.rhai"), "").unwrap();
-    std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
-    let mut conf = rig.config();
-    conf.script_dir = dir.path().to_path_buf();
-    let c = Coordinator::new(conf, rig.clock.clone(), rig.hal.clone(), rig.trust.clone()).unwrap();
-    let lib = c.library().unwrap();
-    let by: Vec<(&str, &str, bool)> =
-        lib.iter().map(|s| (s.name.as_str(), s.path.as_str(), s.error.is_some())).collect();
-    assert_eq!(by, [("Bad Name", "Bad Name.rhai", true), ("bad", "bad.rhai", true), ("ok", "sub/ok.rhai", false)]);
-    assert_eq!(lib[2].owns, ["stir"]);
-    assert_eq!(lib[2].title, "ok");
 }
 
 #[test]
