@@ -1015,10 +1015,12 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
 * *The datalogger commits as much as it can when it is told to stop*
   (SIGTERM or the pipe's EOF; user, 2026-12-15). All children learn of
   the supervisor's end at the same moment, so the reactors' last appends
-  may still be on their way: the datalogger keeps accepting appends until
-  every reactor connection has closed or 2 s have passed, then commits
-  everything it holds, with the newest checkpoints, runs a WAL checkpoint
-  and exits. The reactors, on their side, flush their send queue before
+  may still be on their way. The datalogger first commits everything it
+  holds, with the newest checkpoints; from then on it writes each append
+  batch as it arrives, in a transaction of its own (up to 64 records; with
+  WAL and `synchronous=NORMAL` a commit costs no fsync). When every
+  reactor connection has closed, or after 2 s, it runs a WAL checkpoint
+  (which syncs) and exits. The reactors, on their side, flush their send queue before
   they close (no forced commit: the datalogger may already be going).
 * *The datalogger restarts:* it reads the current-experiment pointer
   itself; nobody reopens anything.
