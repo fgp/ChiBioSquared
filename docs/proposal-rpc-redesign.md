@@ -1990,10 +1990,6 @@ WP10 alongside both phases
   experiment; the supervisor knows no experiment, so `system/reactor/…`
   holds no name. Suggestion: the manager exports the names as keys of
   its own (e.g. `manager/name/<device>`) in its live state. WP13c.
-* History resolution is one marker: a `record` variable that changes
-  twice within one coalesced marker (`MARKER_DELAY`) keeps only its last
-  value. Handler runs are normally much further apart; to be confirmed
-  as accepted.
 * The exact keys of `run/…` and `status/…` (how the status splits into
   parts, timer ids); WP13b.
 * The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
@@ -2124,3 +2120,5 @@ The user's choices (all 2026-12-15):
   `health`.
 * Scripts have no `record(map)`; history is the `record: true`
   variables only. Legacy's control is replicated, not its CSV layout.
+* History has one row per marker: a `record` variable that changes twice
+  within one marker interval keeps only its last value. Accepted.
