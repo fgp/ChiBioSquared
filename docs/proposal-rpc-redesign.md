@@ -1002,6 +1002,16 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
   and the RPC server sends the join messages as after a create. The outputs
   are off for those few seconds and the stirrer goes through its spin-up
   again; accepted. The adoption code goes.
+* *Children die with the supervisor* (user, 2026-12-15), also outside
+  systemd: the supervisor creates one pipe at start and keeps its write
+  end; every child inherits the read end (and only that; `CLOEXEC` on
+  everything else) and watches it in its dispatcher's epoll set or a small
+  thread. When the supervisor is gone, for whatever reason, the read end
+  reports EOF and the child shuts down as on SIGTERM (the HAL switches all
+  outputs off first). Not `PR_SET_PDEATHSIG`: it fires when the *thread*
+  that started the child exits, and the supervisor starts children from
+  several threads (restarts, the API lane). Under systemd the unit's
+  `KillMode=control-group` stop does the same a second time.
 * *The datalogger restarts:* it reads the current-experiment pointer
   itself; nobody reopens anything.
 * *RPC server down:* no experiment can be created or ended and the UI is
