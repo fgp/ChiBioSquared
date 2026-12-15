@@ -264,14 +264,17 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   fails `max-poll-failures` polls in a row is killed and respawned. A HAL
   restart leaves the reactor processes running (they pause and re-apply their
   outputs).
-* **Adoption:** if the supervisor dies, its children keep running. A new
-  supervisor finds them by their sockets (`SO_PEERCRED` for the HAL, `ping`
-  for reactors) and adopts them instead of spawning new ones; it watches
-  adopted processes through `/proc/<pid>/stat`. The systemd unit
-  (`deploy/chibiosq.service`) therefore uses `KillMode=process` (the supervisor stops its children
-  itself on SIGTERM).
+* **Children die with the supervisor:** each child gets the read end of the
+  supervisor's pipe as fd 3 (`--parent-pipe 3`) and shuts down as on
+  SIGTERM when it sees its end of file. A new supervisor ends whatever an
+  earlier one left behind (the HAL by its socket, the datalogger and the
+  reactors by their lock files) and starts every process afresh. The
+  systemd unit (`deploy/chibiosq.service`) uses `KillMode=mixed` (SIGTERM
+  to the supervisor, which stops its children itself in the reverse start
+  order; SIGKILL to what is left after the stop timeout).
 * **SIGTERM/SIGINT:** reactors get SIGTERM (final checkpoint, runs resume
-  later; 45 s, then SIGKILL), then the HAL (all-off, watchdog stop; 30 s),
+  later; 45 s, then SIGKILL), then the datalogger (writes what still
+  arrives, clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
   then the control socket is removed; exit 0.
 * **Experiments:** `create_experiment` needs a trusted clock (or
   `confirm_time` in the request) and tells every reactor (`join_experiment`);
