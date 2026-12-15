@@ -149,7 +149,7 @@ over to codec CPU or to a socket round trip; V0 measures the device.
 | reactor | supervisor | cq | `time_status` every 2 s |
 | reactor | datalogger | cq | `append`, `publish`, `checkpoint` (one-way); `commit` (request); all on one connection |
 | supervisor | HAL | cq | `health`, `scan`, `devices`, `force_release`, `reset_*` |
-| supervisor | reactors | cq | `ping`, `status` |
+| supervisor | reactors | cq | `ping` |
 | supervisor | datalogger | cq | `health`; `publish_system` (one-way) |
 | supervisor | manager | cq | presence notices (one-way) |
 | manager | supervisor | cq | `presence_ping` (one-way); the outside clients' calls, forwarded on demand |
@@ -403,10 +403,12 @@ slow work. Every method's class is in rpc-methods.md.
 * **`Inline`** handlers take only leaf locks (never held across I/O, a
   compile or a script run), make no cq call and wait for nothing. A debug
   build asserts they take less than 5 ms. The lock audit is in
-  rpc-methods.md. Reactor `status` is on the `api`
-  lane because `Host::start` holds `host.inner` across `compile_all`
-  (narrowing that lock is a todo); `validate_config` compiles, so it is
-  on a lane too.
+  rpc-methods.md. `validate_config` compiles, so it is on a lane.
+  The reactor answers no `status` call: its status is published as
+  `status/…` keys and the manager answers it from the stream, like every
+  other value. `lifecycle_state` stays a direct call: it is not a value
+  but the reactor's phase, which the manager needs current for its join
+  decisions, and it is not streamed.
 * **Lanes are cut so that a stop never waits behind unrelated slow
   work.** In the reactor `measure` (up to 60 s) has its own lane; the
   stops are on the `lifecycle` lane, where they wait for the lifecycle
@@ -426,8 +428,7 @@ slow work. Every method's class is in rpc-methods.md.
 them. That is intended: the reactor's lifecycle calls serialise on the
 lifecycle lock anyway, the `api` lanes run only short calls, and the
 manager waits for each lifecycle answer before it sends the next message
-to that reactor. Accepted: a `status` may wait for a compile at a `join`
-(rare).
+to that reactor.
 
 **Deadlines.** Every method is `read`, `mutate`, `always` or `safety`
 (`switch(…)` decides per request: `safety` if it only switches off).
@@ -1751,8 +1752,6 @@ WP10 alongside both phases
   measures; the user decides).
 * Who runs the periodic durability checkpoint of the WAL (design.md §5.5,
   today the supervisor's), now that the supervisor links no SQLite.
-* Narrowing `host.inner` so reactor `status` can become `Inline` (a
-  todo).
 
 ## 15. Decisions
 
@@ -1832,3 +1831,6 @@ The user's choices (all 2026-12-15):
   of entries.
 * `set_value` (formerly `set_variable`) sets any key for debugging,
   except actuator variables (only `manual_set`) and `status/`.
+* The reactor has no `status` call; its status is published as
+  `status/…` keys. `lifecycle_state` stays a direct call (the phase, not
+  a value; not streamed).

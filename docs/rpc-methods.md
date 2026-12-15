@@ -68,7 +68,6 @@ runs, no output driven), `running`.
 | Id | Method | Class | Kind | Deadline | Phases | Caller |
 |---|---|---|---|---|---|---|
 | 1 | `ping() -> PingInfo` | Inline | read | LIVENESS (supervisor) / DEFAULT | all | supervisor; manager (forwarded) |
-| 2 | `status() -> ReactorStatus` | Lane(api) | read | DEFAULT | all | manager (forwarded) |
 | 4 | `lifecycle_state() -> LifecycleState` | Inline | read | DEFAULT | all | manager |
 | 10 | `set_value(key, value) -> Value` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 | 11 | `manual_set(session, name, value) -> Value` | Lane(api) | mutate | DEFAULT | `idle`; `running` (only resources no active script owns, as today); `loaded`: `InvalidState` | manager (forwarded) |
@@ -84,7 +83,7 @@ runs, no output driven), `running`.
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
-Removed (ids free): `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
+Removed (ids free): `status` (2), `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
 phase A's `join(config)`; id 20 is the new `join`.
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
@@ -96,7 +95,8 @@ phase A's `join(config)`; id 20 is the new `join`.
   off, leases released); then reads each script from
   `<experiment>/scripts/<path>`, checks its SHA-256, compiles the set.
   A missing file, a hash mismatch or a compile error refuses it
-  (`Script`); the reactor stays `idle` and shows the error in `status`.
+  (`Script`); the reactor stays `idle` and publishes the error under
+  `status/`.
   On success: `loaded`. It keeps its own deadline check while it waits
   for the lifecycle lock, as in phase A. `activate` is used only at a
   first start; a resume takes the active set from its chunks.
@@ -299,7 +299,7 @@ and the reactor's stops on the urgent lane, 6.1):
 
 * `hal.json.sock`: every HAL method, signatures and deadlines as in the
   HAL table. Output requests go out with `seq` 0 (4.8).
-* `reactors.json.sock`, the device as first argument: `ping`, `status`,
+* `reactors.json.sock`, the device as first argument: `ping`,
   `set_value`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `activate_script`,
   `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`;
