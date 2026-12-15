@@ -982,8 +982,28 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
   the processes.
 * *End:* the RPC server has the reactors leave (their forced commits), tells
   the datalogger to close the experiment, then writes the end.
-* *Restart:* nobody reopens anything; the datalogger reads the
-  current-experiment pointer itself.
+* *Join* (user, 2026-12-15): the RPC server looks up each script's path
+  and hash (from the `scripts` table it wrote at creation) and sends the
+  supervisor a join message for the device: the scripts to load and
+  activate. The supervisor keeps it in memory and forwards it to the
+  reactor, which checks the files against the hashes, gets its checkpoint
+  and last `seq` from the datalogger (`open`), and starts its script
+  threads. The reactor receives only paths and hashes; the datalogger
+  stores the run configuration as it comes and looks nothing up.
+* *A reactor dies:* the supervisor restarts it and sends the same join
+  again; resume and join are one code path in the reactor.
+* *The supervisor dies* (expected only if someone kills it): everything
+  restarts. No adoption: the unit runs with systemd's default
+  `KillMode=control-group`, so systemd stops every process of the stack
+  (the HAL switches all outputs off on SIGTERM) before it starts the new
+  supervisor; outside systemd the new supervisor first terminates the
+  holders of the stack's lock files. The new supervisor starts the
+  processes, then asks the RPC server to continue the current experiment,
+  and the RPC server sends the join messages as after a create. The outputs
+  are off for those few seconds and the stirrer goes through its spin-up
+  again; accepted. The adoption code goes.
+* *The datalogger restarts:* it reads the current-experiment pointer
+  itself; nobody reopens anything.
 * *RPC server down:* no experiment can be created or ended and the UI is
   cut off; running experiments go on.
 
