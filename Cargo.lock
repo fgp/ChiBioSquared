@@ -265,9 +265,11 @@ dependencies = [
 name = "chibio-cq"
 version = "0.1.0"
 dependencies = [
+ "chibio-api",
  "libc",
  "rmp-serde",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

@@ -269,6 +269,45 @@ pub struct LibraryScript {
     pub error: Option<String>,
 }
 
+/// One script file of the library as the supervisor lists it
+/// (docs/rpc-methods.md, supervisor `library`): only where it is, so the
+/// list stays small; [`ScriptInfo`] has the declarations. The library's
+/// system scripts come first, then the user's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    /// Path under the library root, as `ScriptSource::Library` takes it
+    /// (`std/thermostat.rhai`).
+    pub path: String,
+    /// The script's name when attached: the file's stem (`thermostat`).
+    pub name: String,
+    /// The file's modification time; a cached [`ScriptInfo`] older than this
+    /// is stale.
+    pub mtime: EpochMs,
+}
+
+/// The declarations of one library script (docs/rpc-methods.md, supervisor
+/// `script_info`): [`LibraryScript`] without `path` and `name`, which the
+/// caller already has from its [`LibraryEntry`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScriptInfo {
+    /// Display title (`describe(#{ title })`); the name if not given.
+    pub title: String,
+    /// What the script does (`describe(#{ description })`).
+    pub description: String,
+    /// Part of the standard set (`describe(#{ standard: true })`).
+    pub standard: bool,
+    /// Scripts that must be attached with it (`needs([...])`).
+    pub needs: Vec<String>,
+    /// Raw resource namespaces it owns (`own([...])`).
+    pub owns: Vec<String>,
+    /// Its variables and events, in declaration order, with full metadata.
+    pub exports: Vec<VarMeta>,
+    /// Set if the file could not be loaded (the other fields besides
+    /// `title` are then empty); the message names the problem.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// One finding of [`ReactorControl::validate_config`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigIssue {
