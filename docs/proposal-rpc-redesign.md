@@ -853,17 +853,23 @@ from `sysconfig` and `experiment_config`. A script's declarations (title,
 description, standard flag, `needs`, `owns`, its variables) need it
 compiled; the set-up page needs them before an experiment exists, to show
 which scripts conflict. So the script parsing moves out of `chibio-control`
-into a crate of its own, `chibio-script` (user, 2026-12-15): the Rhai
-engine and the loader of a script's top level, without the reactor's
-runtime, adapters or HAL. The reactor links it to run scripts; the RPC
-service links it to answer `script_info(path) -> ScriptInfo` for a path of
-the library or of an experiment's copy, cached per file (size, mtime,
-hash). The supervisor's `library` and `script_info` go, and with them its
-use of Rhai.
+into a crate of its own, `chibio-script` (WP12): the Rhai engine and the
+loader of a script's top level, without the reactor's runtime, adapters or
+HAL. Two calls give the declarations (user, 2026-12-15):
+* `scripts() -> [{path, name, info}]` (RPC service): the library's
+  scripts, each parsed with `chibio-script` on every call. There is no
+  persistent cache, because invalidating one is hard; an in-process cache
+  that compares each file's modification time is allowed.
+* `experiment_scripts(experiment) -> [{path, sha256, info}]` (RPC service):
+  the scripts of an experiment, read from its database. The supervisor
+  writes them there when it creates the experiment: it copies the library
+  into the experiment's `scripts/` folder, parses each copy and stores its
+  path, hash and declarations (or the compile error). The source text is
+  never stored in the database.
 
-Where exactly the crate's boundary runs (the declaration loader today runs
-a full script host with a variable store and the standard device
-variables) is worked out in its package (WP12, below).
+`info` is a `ScriptInfo` or the compile error. The supervisor's `library`
+and `script_info` go; the supervisor and the RPC service link
+`chibio-script`, the reactor too (to run the scripts).
 
 Until phase B there is no RPC service: the supervisor's `library` and
 `script_info` stay as they are and are removed in WP6/WP7.
@@ -1307,8 +1313,10 @@ WP11a.
 **WP12 `chibio-script`.** Opus. Phase B, before WP7. The Rhai engine
 and the loader of a script's top level move out of `chibio-control` into
 `chibio-script`; the reactor uses it unchanged in behaviour (its script
-tests pass unchanged). `script_info` with its cache moves to the RPC
-service. Measure the RPC service's binary size with Rhai.
+tests pass unchanged). The RPC service's `scripts()` and
+`experiment_scripts()` use it; the supervisor parses the experiment's
+copies with it at creation. Measure the RPC service's binary size with
+Rhai.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
@@ -1373,8 +1381,10 @@ for a compile at a join (rare, accepted); the request deadline stays;
 scripts are copied into the experiment folder at creation and only their
 hashes go into the database; `sysconfig` holds only system-wide settings,
 `experiment_config` the per-experiment ones; script parsing moves into
-its own crate `chibio-script`, which the RPC service uses for
-`script_info`.
+its own crate `chibio-script`; the library's declarations come from the
+RPC service's `scripts()` (parsed on every call), an experiment's from
+`experiment_scripts()`, written into its database by the supervisor at
+creation.
 
 ### 12.1 The per-lease sequence number
 

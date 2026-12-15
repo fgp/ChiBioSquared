@@ -126,7 +126,7 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
 | 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT; removed in phase B (`sysconfig`) |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; moves to the RPC service in phase B (`chibio-script`) |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; removed in phase B (RPC service `scripts`, `experiment_scripts`) |
 
 Removed (ids free): `experiment_history`.
 
@@ -208,7 +208,8 @@ settings are kept apart (user, 2026-12-15):
 | Method | Content |
 |---|---|
 | `sysconfig() -> SysConfig` | `{data_root, library_root, library: Vec<LibraryEntry>, datastore_socket}`: system-wide only |
-| `script_info(path) -> ScriptInfo` | a library or experiment script's declarations, parsed by the RPC service with `chibio-script`, cached per file |
+| `scripts() -> Vec<{path, name, info: ScriptInfo or error}>` | the library's scripts, parsed on every call (an in-process cache by modification time at most) |
+| `experiment_scripts(experiment) -> Vec<{path, sha256, info}>` | an experiment's scripts as the supervisor stored them in its database at creation |
 | `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
 | `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC service itself |
 
