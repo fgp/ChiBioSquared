@@ -209,10 +209,9 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   they change, counters (`hal/counters`) at most every 10 s, everything
   after a new connection, in slices. Events worth keeping (a fault, an
   alert, a reactor process restart) go as `event` with source `system`,
-  kept up to the byte cap like a reactor's. On `EAGAIN` `sup-publish`
-  sleeps 10 ms and retries the same message; after 5 s without progress
-  it gives up (drops and counts events, closes, reconnects with the full
-  state), like a reactor's `ds-send` (5.1, "Full buffers"). Only that
+  kept up to the byte cap like a reactor's. `sup-publish` uses blocking
+  sends on its own thread, like a reactor's `ds-send` (5.1, "Full
+  buffers"). Only that
   thread waits; the rest of the supervisor never waits on the
   datalogger.
 

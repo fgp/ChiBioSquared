@@ -429,8 +429,8 @@ There are no retries (design.md §3.5).
   one thread and one connection, so their messages arrive in order, and
   never wait for an answer. The cq send itself reports `EAGAIN` as an
   error; what follows is the sender's policy: the data stream's senders
-  sleep briefly and retry the same message within a time limit (5.1,
-  "Full buffers"), `sup-presence` retries about once a second (7).
+  use blocking sends on their own thread (5.1, "Full buffers"),
+  `sup-presence` retries about once a second (7).
 
 **Connection counts.** Per reactor about 10 connections to the HAL
 (adapters, coordinator, one per script, measure threads) and one to the
@@ -790,15 +790,17 @@ is dropped at a new connection and rebuilt from its full set. A lost
 send closes the connection, so every connection starts with a full set.
 
 **Full buffers.** A full state can be larger than the socket buffer, and
-the datalogger runs below the RT senders. So a sender (`ds-send`,
-`sup-publish`) that gets `EAGAIN` sleeps briefly (10 ms, which yields
-the CPU to the datalogger) and sends the same message again. Only after
-a total time limit (5 s) without any message going through does it give
-up: the message is lost, it closes the connection, keeps its unsent
-events within their cap (the rest dropped and counted, `event` below)
-and reconnects about once a second, each new connection starting with a
-full set. While it waits, nothing else waits on it: the reactor's
-threads hand their items to `ds-send` and go on.
+the datalogger runs below the RT senders. So the data stream's senders
+(`ds-send`, `sup-publish`) use blocking sends: each runs on its own
+thread with its own connection, so a send that waits for buffer space
+holds up nothing else, and while it sleeps in the kernel the datalogger
+gets the CPU. The reactor's and the supervisor's other threads hand
+their items to the sender and go on; what the sender can't send yet
+stays queued within the cap of unsent events (the rest dropped and
+counted, `event` below). A blocked send ends when the datalogger reads,
+or fails when the datalogger's end closes (its crash, or its restart by
+the supervisor after it hangs); the sender then reconnects about once a
+second, each new connection starting with a full set. No time limit.
 
 **The end of a connection** (EOF, also of a process that has ended)
 counts as a commit checkpoint of the device's last consistent state: the
@@ -1742,7 +1744,7 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 | an `end_experiment` `stop` fails | the device gets `restart_reactor` and comes back `idle` | the end goes on |
 | the datalogger is stopped | the last events and checkpoints, commit checkpoints included, written as they arrive, up to 30 s | — |
 | the database is busy (manager write, `query`) | commits fail after 1 s; after a commit checkpoint the device's later items are held; `flush` `Unavailable`; the board grows within the byte bound | the committer retries (commit checkpoints each second, the rest at the next interval); the manager retries `flush` |
-| a cq send finds a full buffer | request: `Unavailable`, not delivered; reply or live stream item: the connection is closed; a data-stream sender's message, or the start of a subscription: retried every 10 ms, closed after 5 s without progress | the client reconnects; a subscriber re-sends `listen` with its last `seq`s |
+| a cq send finds a full buffer | request: `Unavailable`, not delivered; reply or live stream item: the connection is closed; a data-stream sender's message: a blocking send on the sender's own thread; the start of a subscription: retried every 10 ms, closed after 5 s without progress | the client reconnects; a subscriber re-sends `listen` with its last `seq`s |
 | a stale "on" arrives after a newer request | dropped if expired; refused by the per-lease number | — |
 | a stale "off" arrives after a newer "on" | applied (the safe direction) | the reactor's next request |
 | a script copy is missing or altered | the join is refused; the reactor stays `idle` with the error in its status | by hand; the manager doesn't retry the join |
@@ -2378,7 +2380,7 @@ Decided by the user, December 2026.
 * The datalogger commits as much as it can on stop and runs the WAL checkpoints.
 * The datalogger offers no queries to others; `query` is an expert interface without safeguards.
 * Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger stops reading, the senders drop and count after their wait limit, and the stack keeps running. A database that can't be written loses data (accepted).
-* Senders of the data stream wait briefly on `EAGAIN` (10 ms steps, up to 5 s) before giving up; at the cq level `EAGAIN` stays an error.
+* The data stream's senders (`ds-send`, `sup-publish`) use blocking sends on their own thread; at the cq level `EAGAIN` stays an error.
 
 **Reactors and the manager**
 * The reactor states `idle`, `loaded`, `running`, with `join`, chunked `resume`, `run` and `stop`, each with experiment and generation; `lifecycle_state` is a direct call.
