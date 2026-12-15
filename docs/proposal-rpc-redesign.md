@@ -1925,7 +1925,8 @@ reactors run real-time; the datalogger, the manager, the web and
 * script threads may run RT, under a budget (user, 2026-12-15), as the
   priorities report describes in §6.7 ("`RLIMIT_RTTIME` for the script
   threads"; its device test in §6.8): the reactor sets `RLIMIT_RTTIME`
-  (soft: the budget, e.g. 20 ms; hard: unlimited) and installs a
+  (soft: the budget, e.g. 20 ms; hard: a backstop, e.g. 1 s, to be
+  measured) and installs a
   `SIGXCPU` handler before any thread goes RT. On `SIGXCPU` the handler
   demotes the calling thread to `SCHED_OTHER`, resets the soft limit and
   sets a flag; another thread logs the demotion and counts it in the
@@ -1935,7 +1936,14 @@ reactors run real-time; the datalogger, the manager, the web and
   demotion, and only at the end of a handler run, just before it blocks
   for its next event: the kernel resets the RT time counter only when
   the thread wakes as an RT thread, not on `sched_setscheduler`, so a
-  promotion while it runs would fire `SIGXCPU` again at the next tick;
+  promotion while it runs would fire `SIGXCPU` again at the next tick.
+  The hard limit is there because the board has one CPU (user,
+  2026-12-15): if a demotion fails, a thread spinning at RT priority
+  would livelock the system. At the hard limit the kernel kills the
+  reactor process; the supervisor restarts it (with its back-off), and
+  the manager joins and resumes it from the last checkpoint. The kernel
+  raises the soft limit by 1 s per `SIGXCPU`, but not past the hard
+  limit, so the handler resets it every time;
 * then the supervisor's monitoring, then the reactors' RT threads;
 * the supervisor judges the non-RT children by their exit or a much
   longer health timeout (5.4, "Stuck detection");
@@ -1947,7 +1955,9 @@ reactors run real-time; the datalogger, the manager, the web and
   way out stay alive.
 * Tests: a script stuck in a loop is demoted after its budget, shows the
   demotion in its status, and is promoted again only after about a
-  minute, at the end of a handler run; the non-RT processes keep running
+  minute, at the end of a handler run; with the demotion disabled, a
+  spinning script is killed at the hard limit and the reactor comes back
+  through restart, join and resume; the non-RT processes keep running
   meanwhile.
 
 **WP9b stack tests for phase B.**
