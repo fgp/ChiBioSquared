@@ -331,6 +331,9 @@ impl Drop for Stack {
                 v
             })
             .unwrap_or_default();
+        // The datastore is not in the health; it holds its lock with its pid.
+        let ds = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock"));
+        let pids: Vec<u32> = pids.into_iter().chain(ds).collect();
         if let Some(mut c) = self.sup.take() {
             let _ = c.kill();
             let _ = c.wait();

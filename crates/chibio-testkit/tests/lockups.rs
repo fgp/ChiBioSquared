@@ -655,3 +655,250 @@ fn cpu_starvation_busy_loops() {
     verdict(&result, &problems);
 }
 
+// ---------------------------------------------------------------------------
+// The datastore (phase A of docs/proposal-rpc-redesign.md, WP9a)
+// ---------------------------------------------------------------------------
+
+/// Starts of the settling phases of reactor `r` (the stirrer going from on
+/// to off) in the trace, rig seconds. Read from the simulator's ground
+/// truth, so they show that control went on even where records were lost.
+fn settle_starts(rig: &StackRig, r: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut was_on = false;
+    for s in rig.trace() {
+        let Some(stir) = s.reactors[r].stir else { continue };
+        let on = stir > 0.0;
+        if was_on && !on {
+            out.push(s.t);
+        }
+        was_on = on;
+    }
+    out
+}
+
+/// Control was unaffected by the datastore in `[from, to]`: every reactor
+/// answered every observation, and its settling phases kept the 60 s grid
+/// (the measurement handler, the pumps and the stirrer are driven by the
+/// cycle; a reactor waiting for the datastore would show here).
+fn control_unaffected(run: &mut Run, from: f64, to: f64) {
+    for r in 0..run.c.reactors {
+        let missed = run.rig.trace().iter().filter(|s| s.t >= from && s.t <= to && !s.reactors[r].reachable).count();
+        if missed > 0 {
+            run.problem(format!("reactor {r}: did not answer {missed} observations in [{from:.0}, {to:.0}]"));
+        }
+        let ts: Vec<f64> = settle_starts(&run.rig, r).into_iter().filter(|t| *t >= from && *t <= to).collect();
+        if ts.len() < 3 {
+            run.problem(format!("reactor {r}: only {} settling phases in [{from:.0}, {to:.0}]: {ts:.1?}", ts.len()));
+        }
+        for w in ts.windows(2) {
+            if (w[1] - w[0] - PERIOD).abs() > 3.0 {
+                run.problem(format!("reactor {r}: settling phases {:.1} s apart at t={:.0} (nominal {PERIOD} s)", w[1] - w[0], w[1]));
+            }
+        }
+    }
+}
+
+/// The web's stream went on: for every reactor an `updates` event after
+/// `after` (rig s) continues above the newest `seq` it had sent before
+/// `before`, within `within` s of `after`.
+fn web_stream_recovers(run: &mut Run, ws: &WebStream, before: f64, after: f64, within: f64) {
+    for r in 0..run.c.reactors {
+        let ups = ws.updates(run.rig.device(r));
+        let old = ups.iter().filter(|u| u.0 < before).map(|u| u.1).max();
+        let Some(old) = old else {
+            run.problem(format!("reactor {r}: the web streamed no updates before t={before:.0}"));
+            continue;
+        };
+        match ups.iter().find(|u| u.0 >= after && u.1 > old) {
+            Some(u) if u.0 - after <= within => {
+                eprintln!("reactor {r}: web updates continue {:.1} s after t={after:.0} (seq {old} -> {})", u.0 - after, u.1);
+            }
+            other => run.problem(format!("reactor {r}: no web update above seq {old} within {within} s of t={after:.0} (first after: {other:?})")),
+        }
+    }
+    let closed: Vec<(f64, String)> =
+        ws.events().into_iter().filter(|e| e.event == "_closed").map(|e| (e.t, e.data.to_string())).collect();
+    if !closed.is_empty() {
+        eprintln!("the web stream's connection ended {} times: {closed:?}", closed.len());
+    }
+}
+
+/// The records of every device in the experiment database: `seq` strictly
+/// increasing, each gap preceded by a `records_lost` marker covering it.
+/// Returns the markers' `(reactor, from, to, reason)`.
+fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, u64, String)> {
+    let mut markers = Vec::new();
+    let db = match run.rig.db_path() {
+        Ok(p) => p,
+        Err(e) => {
+            run.problem(format!("no experiment database: {e}"));
+            return markers;
+        }
+    };
+    for r in 0..run.c.reactors {
+        let recs = match chibio_control::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(r), 0, None)) {
+            Ok(v) => v,
+            Err(e) => {
+                run.problem(format!("reading the records of reactor {r}: {e}"));
+                continue;
+            }
+        };
+        let mut covered = 0u64;
+        for x in &recs {
+            if x.seq <= covered {
+                run.problem(format!("reactor {r}: seq {} after {covered} in the database (a duplicate)", x.seq));
+            } else if x.seq != covered + 1 && covered > 0 {
+                run.problem(format!("reactor {r}: seq {} follows {covered} without a records_lost marker", x.seq));
+            }
+            if let Some(g) = chibio_api::data::RecordsLost::of(x) {
+                markers.push((r, g.from, g.to, format!("{:?}", g.reason)));
+            }
+            covered = chibio_api::data::RecordsLost::covered_by(x);
+        }
+        eprintln!("reactor {r}: {} records in the database, up to seq {covered}", recs.len());
+    }
+    eprintln!("records_lost markers: {markers:?}");
+    markers
+}
+
+/// A stack with the web service, a browser stand-in on the web's stream,
+/// and `c`'s lock-up of the datastore. `hooks` adds rig hooks (relative to
+/// the activation of `chemostat`) before the run.
+fn go_datastore(c: Case, hooks: impl FnOnce(&mut StackRig)) -> (Run, WebStream) {
+    eprintln!("=== {} ===", c.name);
+    let sc = c.scenario();
+    let mut rig = StackRig::start(StackOptions { web: true, ..StackOptions::for_scenario(&sc) }).expect("stack");
+    let ws = rig.watch_web_stream();
+    hooks(&mut rig);
+    let result = sc.run(&mut rig);
+    let t0 = rig.activated_at("chemostat").expect("chemostat activated");
+    (Run { result, rig, t0, c, problems: Vec::new() }, ws)
+}
+
+/// 20 s SIGSTOP of the datastore while two reactors append and the web
+/// streams: below the supervisor's escalation (6 failed polls of 5 s), so
+/// nothing restarts (V11 strict). The reactors keep regulating and
+/// answering (their send queue never blocks control); after SIGCONT the
+/// records arrive (the send buffers hold 20 s of them: no gap expected)
+/// and the web's stream continues.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn datastore_stop_20s_reactors_append_web_streams() {
+    let (mut run, ws) = go_datastore(Case::new("datastore-stop-20s", Process::Datastore, 100.0, Some(20.0)).reactors(2), |_| {});
+    let (stop, cont) = (run.stop_t(), run.cont_t());
+    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(cont);
+    let from = run.t0 + 5.0;
+    control_unaffected(&mut run, from, end);
+    // The records of the stop arrived: every measurement is in the database.
+    for r in 0..2 {
+        let p = period_ok(&run.rig, r, run.t0 + 5.0, end, 3.0, 4);
+        run.check(p);
+    }
+    let markers = db_gaps_marked(&mut run);
+    if !markers.is_empty() {
+        run.problem(format!("records lost in a 20 s stop (the send buffers should hold them): {markers:?}"));
+    }
+    web_stream_recovers(&mut run, &ws, stop, cont, 15.0);
+    run.finish();
+}
+
+/// 45 s: the supervisor's polls fail for 30 s, it sends SIGTERM (pending
+/// while stopped). On SIGCONT the datastore shuts down cleanly (its final
+/// commit holds what it had) and is respawned. Control is unaffected, any
+/// gap is marked, the web's stream continues on the new incarnation.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn datastore_stop_45s_term_on_resume() {
+    let c = Case::new("datastore-stop-45s", Process::Datastore, 100.0, Some(45.0)).reactors(2).waive(&[Inv::V11]);
+    let (mut run, ws) = go_datastore(c, |_| {});
+    let (stop, cont) = (run.stop_t(), run.cont_t());
+    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(cont);
+    if !pid_changed(&run.rig, "datastore") {
+        run.problem("the datastore was not replaced after a 45 s stop (SIGTERM from the supervisor expected)".into());
+    }
+    let from = run.t0 + 5.0;
+    control_unaffected(&mut run, from, end);
+    db_gaps_marked(&mut run);
+    web_stream_recovers(&mut run, &ws, stop, cont, 30.0);
+    run.finish();
+}
+
+/// 90 s: the supervisor escalates to SIGKILL (30 s of failed polls, 30 s
+/// after SIGTERM) and respawns the datastore while the reactors keep
+/// sending. What the killed one held is lost and marked as a gap; control
+/// is unaffected throughout; the web's stream continues.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn datastore_stop_90s_killed_and_replaced() {
+    let c = Case::new("datastore-stop-90s", Process::Datastore, 100.0, Some(90.0)).reactors(2).waive(&[Inv::V11]);
+    let (mut run, ws) = go_datastore(c, |_| {});
+    let stop = run.stop_t();
+    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(stop);
+    if !pid_changed(&run.rig, "datastore") {
+        run.problem("the datastore was not replaced during a 90 s stop".into());
+    }
+    let from = run.t0 + 5.0;
+    control_unaffected(&mut run, from, end);
+    let markers = db_gaps_marked(&mut run);
+    if markers.is_empty() {
+        run.problem("no records_lost marker after the stopped datastore was killed".into());
+    }
+    // The new datastore is up about 61 s after the stop.
+    web_stream_recovers(&mut run, &ws, stop, stop + 60.0, 40.0);
+    run.finish();
+}
+
+/// SIGKILL of the datastore in the middle of a commit: another connection
+/// holds the database's write lock, so the committer, which has copied its
+/// round out of the board, waits in `BEGIN IMMEDIATE` (busy timeout 5 s)
+/// when the kill comes. (A kill inside SQLite's own writes is covered by
+/// the datastore's multi-process crash tests.) The supervisor respawns it;
+/// the experiment stays open (the new datastore and the reactors carry on
+/// in it); nothing is duplicated; the lost records are marked; the web's
+/// stream continues.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn datastore_kill_during_commit() {
+    let c = Case::new("datastore-kill-during-commit", Process::Datastore, 104.0, None).reactors(2);
+    let (mut run, ws) = go_datastore(c, |rig| {
+        rig.at_activation("chemostat", secs(100.0), "database write lock (5 s)", |rig| {
+            let path = rig.db_path().expect("experiment database");
+            std::thread::spawn(move || {
+                let c = rusqlite::Connection::open(&path).expect("opening the database");
+                c.execute_batch("BEGIN IMMEDIATE").expect("taking the write lock");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let _ = c.execute_batch("ROLLBACK");
+            });
+        });
+    });
+    let kill = run.stop_t();
+    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(kill);
+    if !pid_changed(&run.rig, "datastore") {
+        run.problem("the killed datastore was not respawned".into());
+    }
+    if !run.rig.log_text().lines().any(|l| l.contains("chibio-datastore exited")) {
+        run.problem("the supervisor did not log the datastore's exit".into());
+    }
+    match run.rig.supervisor().current_experiment() {
+        Ok(Some(e)) if e.file.ended.is_none() => {}
+        other => run.problem(format!("the experiment is not open after the datastore's restart: {other:?}")),
+    }
+    let from = run.t0 + 5.0;
+    control_unaffected(&mut run, from, end);
+    let markers = db_gaps_marked(&mut run);
+    if markers.is_empty() {
+        run.problem("no records_lost marker: the records held by the killed datastore were not marked".into());
+    }
+    // Committed again after the restart: the database grows well past the gap.
+    for r in 0..2 {
+        let newest = chibio_testkit::stack::newest_committed_seq(&run.rig.db_path().unwrap(), run.rig.device(r)).unwrap_or(0);
+        if let Some(m) = markers.iter().rfind(|m| m.0 == r) {
+            if newest <= m.2 + 10 {
+                run.problem(format!("reactor {r}: the database stops at seq {newest}, just past the gap {}..={}", m.1, m.2));
+            }
+        }
+    }
+    web_stream_recovers(&mut run, &ws, kill, kill, 30.0);
+    run.finish();
+}
+

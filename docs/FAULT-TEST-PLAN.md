@@ -146,13 +146,14 @@ syscall injection on the device, per reactor but not per chip: §4.2)
 | P5 | whole-stack freeze (all processes stopped, e.g. CPU starvation) | = P2 for the hardware; on resume everything recovers without a restart |
 | P6 | CPU starvation without stopping (`stress`-like load, `nice`d spinners) | watchdog jitter stays inside the trip time; no false `executor stuck`; no script deadline failures |
 | P7 | client lock-ups: `chibioctl --hold` or a browser holding a manual session is stopped/killed | session TTL 10 s + HAL lease/TTL (hal.md 3) |
+| P8 | datastore SIGSTOP (20 s, 45 s, 90 s) while the reactors append and the web streams; SIGKILL during a commit | no effect on control (the reactors' sends never wait: a full buffer keeps the batch 5 s, then drops it); supervisor: 6 failed polls → SIGTERM (pending while stopped: a clean shutdown on SIGCONT) → 30 s → SIGKILL → respawn, the current experiment opened in the new one; what the old one held uncommitted is lost and marked (`records_lost`), nothing is duplicated; the web's live thread listens again and continues (lockups `datastore_*`) |
 
 ### 3.6 Storage and clock (lower priority; legacy faults 31–34)
 
 | ID | Fault | Expected |
 |---|---|---|
-| D1 | data dir full / read-only / DB locked by a reader with an open transaction | control continues; alert; backlog bounded (§9 W5); recovery flushes without seq gaps |
-| D2 | reactor killed during a commit (exists: `crash_tests`) | DB invariants |
+| D1 | data dir full / read-only / DB locked by a reader with an open transaction (the datastore writes the database) | control continues; the datastore's health alerts; backlog bounded (§9 W5); recovery commits without seq gaps |
+| D2 | datastore killed during a commit (`chibio-datastore` crash tests; T2: P8) | DB invariants; gaps marked |
 | C1 | wall-clock step ±1 h, NTP flag lost, unconfirmed clock at resume (exists partly) | timers on the monotonic clock: no effect on control; records flagged |
 
 ---
@@ -552,7 +553,7 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | V6 | after deactivate / `all-off` / end: the script's outputs are 0 within 2 s (clean) or lease/TTL (crash) | all |
 | V7 | no `script_error`, error log or involuntary `script_deactivated` (anything but `user`, `self`, `experiment_end`) unless the scenario allows it | all |
 | V8 | exported values finite and inside their declared ranges; `chemostat.pump1_rate` ∈ [0, 5] ml/min in turbidostat | all |
-| V9 | records: `seq` contiguous, experiment time monotonic | all |
+| V9 | records: `seq` strictly increasing, gaps only after a `records_lost` marker that covers them, experiment time monotonic | all |
 | V10 | after the last fault clears: run `Joined`, cycle period back to 60 s within 3 periods, `thermalized` again within 15 min, lease count back to baseline | all |
 | V11 | no process restarts, zombies or pid changes other than the scenario's; RSS growth < 5 MB over the scenario | T2/T3 |
 | V12 | healthy HAL ⇒ watchdog kicks advance ≈ 5/s; `healthy == false` ⇒ kicks stop | T2/T3 |

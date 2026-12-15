@@ -49,7 +49,7 @@ pub use observe::{CondCtx, Observation, ReactorObs, Truth};
 pub use report::{Outcome, Report, ScenarioResult};
 pub use rig::{Applied, Rig, RigError, Tier};
 pub use scenario::*;
-pub use stack::{Sample, StackOptions, StackRig};
+pub use stack::{Sample, SseEvent, StackOptions, StackRig, WebStream};
 
 // The simulator's fault vocabulary, re-exported for scenario files.
 pub use chibio_sim::{FailKind, OpKind, SensorFault, SpectrumFault};

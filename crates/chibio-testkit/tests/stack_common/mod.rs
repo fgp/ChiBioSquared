@@ -7,7 +7,7 @@ use chibio_testkit::*;
 pub const PERIOD: f64 = 60.0;
 
 /// The standard scenario of the T2 tests: one reactor, thermostat (the std
-/// script with a 10 s "thermalized" hold, see `fast_std_scripts`) at 30 C in
+/// script with a 40 s "thermalized" hold, see `fast_std_scripts`) at 30 C in
 /// a vial that starts at 30 C, a fast OD calibration as the preamble (about
 /// 3 minutes of real time), a culture of OD 0.6 (above the target: pumps), and
 /// `CULTURE` switched on at t = 0.
