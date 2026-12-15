@@ -868,7 +868,9 @@ HAL. Two calls give the declarations (user, 2026-12-15):
   clients, not a command-queue message, so it has no size limit.
 
 The experiment's export (zip) contains the whole `scripts/` folder of the
-experiment, each file checked against its hash (user, 2026-12-15). The supervisor
+experiment (user, 2026-12-15). A file that is missing or doesn't match its
+hash doesn't fail the export: it is logged and listed in
+`scripts/HASH-MISMATCH.txt` in the zip. The supervisor
   writes them there when it creates the experiment: it copies the library
   into the experiment's `scripts/` folder, parses each copy and stores its
   path, hash and declarations (or the compile error). The source text is
