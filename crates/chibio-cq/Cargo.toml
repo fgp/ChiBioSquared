@@ -12,6 +12,8 @@ default = []
 tokio = ["dep:tokio"]
 
 [dependencies]
+chibio-api = { workspace = true }
+serde_json = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 rmp-serde = { workspace = true }

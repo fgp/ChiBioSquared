@@ -63,6 +63,9 @@ pub mod mono;
 #[cfg(feature = "tokio")]
 pub mod mux;
 pub mod server;
+pub mod service;
+mod service_macro;
+pub mod services;
 pub mod sock;
 pub mod wire;
 
@@ -75,4 +78,6 @@ pub use server::{
     Class, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
     StreamSink,
 };
+#[doc(hidden)]
+pub use tracing as __tracing;
 pub use wire::{MAX_MESSAGE, MAX_REPLY_BODY, MAX_REQUEST_BODY, Refusal, RefuseReason};
