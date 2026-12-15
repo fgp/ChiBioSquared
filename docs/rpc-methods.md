@@ -92,6 +92,16 @@ supervisor take them over. Lanes: `api`, `lifecycle`, `measure`.
 
 Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 
+* **Scripts by path, never as text** (user, 2026-12-15). `config` of
+  `join` and `validate_config` is `RunConfig {scripts: Vec<ScriptSpec
+  {name, path}>}`; `path` is relative to the experiment's copy of the
+  library (`<experiment>/scripts/`). There is no inline source. The
+  reactor reads each file there and checks it against the SHA-256 in the
+  experiment database (table `scripts`, read-only); a missing or altered
+  file refuses the join (`Script` error), and a resume with one does not
+  run (the error is in `status`). `validate_config` needs a current
+  experiment (`NoExperiment`). `ReactorStatus.run_config` carries the
+  same names and paths.
 * **Deadlines that stay with the callee.** `join` and `join_experiment`
   keep their own deadline check while they wait for the lifecycle lock
   (`life_by`). They don't run if the deadline passed while they waited,
@@ -136,6 +146,16 @@ Removed (ids free): `experiment_history`.
 * `ScriptInfo`: today's `LibraryScript` without `path` and `name` (title,
   description, standard, needs, owns, exports, error).
 
+**Scripts of an experiment** (user, 2026-12-15). `create_experiment`
+copies the whole library into `<experiment>/scripts/` (paths kept, files
+and directories synced) and records each file's path, SHA-256 and
+declarations (`ScriptInfo` as JSON, or the load error) in the new
+database, before the database is renamed into place. `library` and
+`script_info` still list the library itself. `experiment_state` names a
+reactor's scripts by `ExperimentScript {name, title, description, path,
+sha256, file, runs, variables, state}`: `file` is the absolute path of the
+copy; the text is not in the answer.
+
 ## Datastore (`datastore.sock`, `datastore.ext.sock`)
 
 New (design §6, collector proposal §3). One lane, `store`. The committer is
@@ -173,6 +193,11 @@ and `SegmentInfo`, which they use):
 * **`ForcedCommit {device, folder, records, checkpoint, run_config:
   Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
   leave, clean shutdown). The answer comes after the commit.
+* **`RunConfig {first_start, scripts: Vec<ScriptRow {name, path,
+  sha256}>}`** (in `ForcedCommit` at the join and in `Loaded`): names,
+  paths in the experiment's copy and hashes only, never script text. The
+  datastore refuses a run configuration whose path and hash are not in
+  the database's `scripts` table.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>, state: bool}`**.
 * **Stream items**, an enum:

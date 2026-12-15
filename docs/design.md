@@ -157,7 +157,8 @@ which one it has.
 | Who may drive an actuator now | the reactor's variable store (owner per resource) | mirrored into HAL leases by the adapters; the HAL enforces the lease |
 | Desired values of actuators, sensor values, script variables | the reactor's variable store | scripts and API calls read and write through it; the UI shows snapshots |
 | Control algorithms | the scripts of a reactor | the runtime only schedules them and applies their effects |
-| A reactor's records, segments, checkpoints, script snapshots | that reactor's process (its rows of the experiment database) | readers open the database read-only |
+| A reactor's records, segments, checkpoints, run configuration | that reactor's process (its rows of the experiment database) | readers open the database read-only |
+| The experiment's scripts (copy of the library in `scripts/`, with their hashes in the database) | supervisor, at the creation; never changed afterwards | reactors read the files and check the hashes |
 | The experiment (name, creation, end, notes, reactor names), the pointer to the current experiment | supervisor | reactor processes read the pointer at start and are told of changes |
 | Durability of the database | supervisor (periodic WAL checkpoint) | a reactor does it itself after forced commits and if the supervisor's is missing |
 | Clock trust; setting the system clock | supervisor | reactor processes poll it and stamp their records accordingly |
@@ -646,12 +647,15 @@ start time, because its epochs start over.
 **Resume after a process restart.** A new reactor process reads the
 pointer to the current experiment and opens its rows in the database. If
 they hold a run configuration, the reactor had joined: the process loads
-the script snapshots and the last checkpoint and waits in
+its scripts from the experiment's copy (checked against the recorded
+hashes: a missing or altered file is an error, below) and the last
+checkpoint and waits in
 `WaitingForReactor {resume_pending}`. As soon as the device is Ready it
 starts the scripts that were active (without their activation checks),
 restores their memory, timers and variables, and records `resume`. A
 resume never waits for the clock; how the gap is accounted for is
-described in "Time". If the checkpoint cannot be used, the reactor goes to
+described in "Time". If the checkpoint cannot be used or a script of the copy is missing or
+altered, the reactor goes to
 `Idle {error}` and raises an alert.
 
 ### 6.3 Lifecycle of experiments and scripts
@@ -659,8 +663,9 @@ described in "Time". If the checkpoint cannot be used, the reactor goes to
 There is no "run start" and "run stop". A reactor **joins** the experiment
 once, and from then on its scripts are switched on and off one by one.
 
-**Join** (`join(RunConfig)`; a `RunConfig` is the list of scripts, each
-from the script library or given as source text):
+**Join** (`join(RunConfig)`; a `RunConfig` is the list of scripts, each a
+name and a path in the experiment's copy of the script library, 7.1; never
+source text):
 
 1. Preconditions: a current experiment (`NoExperiment`), the device Ready
    (`InvalidState`), a trusted clock (`ClockUnconfirmed`: the first
@@ -670,9 +675,12 @@ from the script library or given as source text):
    scripts named in their `needs([...])` must be in the set, names must be
    valid. Two scripts that own the same resource give a warning only: they
    cannot be active at the same time, which is checked at activation.
-3. The sources are **snapshotted** into the database. From now on the
-   reactor runs these copies; later edits of the library do not affect a
-   running experiment.
+3. The reactor reads each script from the experiment's `scripts/` and
+   checks its SHA-256 against the one the supervisor recorded in the
+   database at the creation (read-only). A missing or altered file
+   refuses the join (`Script` error). The copy was made when the
+   experiment was created, so later edits of the library do not affect
+   it.
 4. Experiment time starts at 0 for this reactor. A `joined` event, the run
    configuration and the first checkpoint are committed in one
    transaction. A join that fails leaves nothing behind.
@@ -1047,8 +1055,18 @@ reads `CHIBIO_DATA_DIR`.
       experiment.sqlite          # the experiment database
       experiment.sqlite-wal      # SQLite write-ahead log (while in use)
       experiment.sqlite-shm      # SQLite shared memory (while in use)
+      scripts/                   # the experiment's copy of the script library
       export/                    # CSV exports and notes.txt, on request
 ```
+
+* **The experiment's scripts** (user, 2026-12-15). `create_experiment`
+  copies the whole script library (system and user scripts, relative
+  paths kept) into `scripts/`, syncs every file and directory, and then
+  builds the database, which records each copied file's path, SHA-256 and
+  declarations (table `scripts`, 7.2). Reactors run only these copies;
+  scripts are never stored in the database nor sent over the command
+  queue. Scripts added to or edited in the library later do not reach
+  this experiment.
 
 * **Folder name** (`experiment_folder_name`): the creation time as
   `YYYY-MM-DDTHH-MM-SS` (UTC), `_`, and the name with every run of
@@ -1056,8 +1074,11 @@ reads `CHIBIO_DATA_DIR`.
   trailing `-`/`.` trimmed, at most 64 characters, `experiment` if nothing
   is left. On a collision `-2`, `-3`, ... is appended. The name as typed is
   kept in the database.
-* A folder without `experiment.sqlite` (an interrupted creation) is not an
-  experiment: it is skipped when listing and never deleted.
+* A folder without `experiment.sqlite` (an interrupted creation, possibly
+  with a partial `scripts/`) is not an experiment: it is skipped when
+  listing and never deleted. The database is built as
+  `experiment.sqlite.tmp` and renamed into place after the scripts are
+  copied and synced.
 * Devices are identified by their device ID everywhere. Readable reactor
   names are used for display and for CSV file names only. The slot is not
   state; it appears only in records.
@@ -1066,7 +1087,7 @@ reads `CHIBIO_DATA_DIR`.
 
 `experiment.sqlite` is created by the supervisor (`SupervisorDb::create`)
 with the schema below (`storage::db::schema::SCHEMA`). `PRAGMA
-application_id` is `0x43484942` ("CHIB") and `PRAGMA user_version` is `2`
+application_id` is `0x43484942` ("CHIB") and `PRAGMA user_version` is `3`
 (`chibio_store_read::SCHEMA_VERSION`). Every open checks both and refuses
 any other version: there are no migrations, because the software is only
 updated between experiments and old data need not stay readable. All tables
@@ -1077,7 +1098,8 @@ are `STRICT` (external tools need SQLite 3.37 or newer); the page size is
 erDiagram
     experiment
     devices ||--o| run_config : "dev"
-    devices ||--o{ scripts : "dev"
+    devices ||--o{ run_scripts : "dev"
+    scripts ||--o{ run_scripts : "path"
     devices ||--o{ segments : "dev"
     devices ||--o{ records : "dev"
     devices ||--o| checkpoints : "dev"
@@ -1090,7 +1112,8 @@ erDiagram
 | `experiment` | `id` (always 1), `folder`, `name` (as typed), `created`, `created_clock` (`synced` / `user_confirmed`), `ended` (NULL while current), `notes` (free text, at most 64 KiB), `default_config` (the scripts offered first when a reactor is added, as JSON; NULL: the standard set) | supervisor |
 | `devices` | `dev` (integer key), `device_id` (unique), `name` (readable name, may be NULL), `joined_at` (NULL: named but never joined) | reactor (its row, at the join); supervisor (`name`) |
 | `run_config` | `dev`, `first_start` | reactor, once |
-| `scripts` | `dev`, `name`, `origin` (`inline` or `library:<path>`), `sha256`, `source`; key (`dev`, `name`) | reactor, once |
+| `scripts` | `path` (key; relative to the experiment's `scripts/`), `sha256` (of the copied file), `info` (its declarations, `ScriptInfo` as JSON) or `error` (why it does not load); exactly one of `info` and `error`. No source text | supervisor, at the creation |
+| `run_scripts` | `dev`, `name`, `path` (references `scripts`); key (`dev`, `name`) | reactor, once |
 | `segments` | `dev`, `segment`, `tentative`, `gap_s`, `true_resume_wall`, `unresolved`; key (`dev`, `segment`) | reactor |
 | `records` | `dev`, `seq`, `kind` (0 sample, 1 event, 2 clock_confirmed, 3 clock_unresolved), `t_wall`, `t_exp`, `t_tentative`, `segment`, `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | reactor |
 | `variables` | `var` (integer key), `name`, `type` (`bool`, `int`, `float`, `string`); unique (`name`, `type`) | any reactor, insert only |
@@ -1214,15 +1237,25 @@ alert and retried at every flush; the run is not paused.
 ### 7.4 Run configuration
 
 The run configuration of a device is written once, by the commit of its
-join: `run_config.first_start` (the join time) and one `scripts` row per
-script with its source text. The same transaction holds the `joined` record
-and the first checkpoint, so a device with a run configuration always has a
-checkpoint, and a join that fails leaves nothing behind.
+join: `run_config.first_start` (the join time) and one `run_scripts` row per
+script, naming a file of the experiment's copy of the library by path. The
+same transaction holds the `joined` record and the first checkpoint, so a
+device with a run configuration always has a checkpoint, and a join that
+fails leaves nothing behind. On the command queue the run configuration
+(`ForcedCommit.run_config`, `Loaded.run_config`) is names, paths and
+hashes, never script text (user, 2026-12-15).
 
-The scripts are snapshots: for the rest of the experiment the reactor runs
-the stored sources, and later edits of library files have no effect. The
-database refuses a second run configuration for a device and, on write and
-on read, a script whose `sha256` does not match its source.
+The copies in `scripts/` are fixed when the experiment is created: for the
+rest of the experiment the reactor runs them, and later edits of library
+files have no effect. The database refuses a second run configuration for a
+device and a script whose path and `sha256` are not in `scripts`. The
+reactor reads each file from the copy and compares its SHA-256 with the one
+recorded: a missing or altered file refuses the join, and at a resume the
+reactor does not run (`Idle {error}`, an alert). Readers that hand out a
+script's text (the web's export and script view, `chibio-store-read`'s
+`script_text`) never fail because of it: an altered file gets one warning
+comment line on top, a missing one becomes a placeholder holding only such
+a comment.
 
 ### 7.5 Checkpoints
 
@@ -1248,8 +1281,9 @@ Because the database shows only a blob, `chibioctl checkpoint <device>`
 prints the decoded JSON.
 
 `ControlService::experiment_state` returns the saved state of a past or
-current experiment: each reactor that joined, with its scripts (source, when
-they were switched on, exported variables, `state`) and its `hw.*` variables.
+current experiment: each reactor that joined, with its scripts (path in the
+experiment's copy, hash and absolute file name, but not the text; when they
+were switched on, exported variables, `state`) and its `hw.*` variables.
 The supervisor reads it from the database, so for a running reactor it is up
 to a flush interval old.
 
@@ -2253,7 +2287,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 35 °C.
 | Separate standard scripts for moving the liquid, measuring and regulating, coordinated by the condition `chemostat.settled` | Each is short and can be replaced alone; more measurements can be added without changing the others |
 | Event-driven scripts without `sleep`; effects apply on return | A sleeping handler cannot be interrupted, checkpointed or deadline-checked cleanly, and it guesses when a pump has finished. Handlers as short transactions make failure and resume simple |
 | Missed timer runs execute once | After downtime a loop should act on the current state once, knowing how much time passed, not replay every missed tick |
-| Script sources are snapshotted when a reactor joins | An experiment must not change behaviour because somebody edited the library; the data stays attributable to the code that produced it |
+| The script library is copied into the experiment folder at its creation, with hashes in the database; scripts never travel over the command queue nor sit in the database (user, 2026-12-15) | An experiment must not change behaviour because somebody edited the library; the data stays attributable to the code that produced it; messages stay small |
 | Reactors join an experiment once; scripts are switched individually | Experiments have phases that need different controllers while time and recording run through; manual control must stay possible for unowned actuators |
 | A manual command for an actuator that a script owns is refused, naming the owner | Two writers on one actuator produce behaviour nobody intended; the user gets a clear reason |
 | Manual control lives only while a client is connected | A browser that crashes during a manual pump run must not leave the pump running |
