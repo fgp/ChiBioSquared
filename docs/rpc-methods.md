@@ -84,7 +84,7 @@ runs, no output driven), `running`.
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
-Removed (ids free): `variables` (3) and `script_state` (14), both answered by the manager from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
+Removed (ids free): `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
 phase A's `join(config)`; id 20 is the new `join`.
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
@@ -108,9 +108,9 @@ phase A's `join(config)`; id 20 is the new `join`.
   over). `chunks = 0` is a first start: the reactor publishes its
   state, sends a marker and a forced `commit` with that marker and the
   run configuration, then the scripts in `activate` start, records
-  numbered from 1. Otherwise: the active scripts, their state, timers
-  and the variables are restored, records numbered from chunk 0's
-  `next_seq`, and the reactor publishes its state, sends a marker and a
+  numbered from 1. Otherwise: the reactor restores from the keyed map of
+  all chunks (active scripts, script fields, timers, last runs,
+  variables), records numbered from `run/next_seq`, and the reactor publishes its state, sends a marker and a
   forced `commit` with that marker. In both cases a failed forced commit
   fails `run`; the reactor stays `loaded`.
 * **`stop`**, from any phase: from `running` its last updates, a marker
@@ -118,21 +118,24 @@ phase A's `join(config)`; id 20 is the new `join`.
   shut down, manual sessions ended, leases released (outputs off), state
   reset; `idle`.
 * **Values are small** (user, 2026-12-15). One value (a variable's
-  value, or one top-level key of a script's persistent state) encodes to
-  at most `MAX_VALUE_BYTES`, about 4 KiB, far below `MAX_MESSAGE` (the
+  value, or one field of a script's `persist` or `state`) encodes to at
+  most `MAX_VALUE_BYTES`, about 4 KiB, far below `MAX_MESSAGE` (the
   exact number is WP13b's). The limit is enforced where a value is set:
   `set_variable` and `manual_set` refuse a larger one (`InvalidArgument`
   to the caller), and a script that writes one to a variable or to its
-  persistent state gets a script error. So no value in a checkpoint is
-  ever larger, and every publish slice and resume chunk holds at least
-  one value.
+  private memory gets a script error. Timers, last runs and status parts
+  are one key each and small by their shape. So no stored value is ever
+  larger, and every publish slice and resume chunk holds at least one
+  entry.
+* **Writable keys** (user, 2026-12-15). `set_variable` and `manual_set`
+  reach only the keys writable today (user inputs, manual outputs), by
+  the existing owner and direction rules; a script field, a `run/` or a
+  `status/` key is refused (`InvalidArgument`).
 * **The split into chunks** (manager): each `ResumeChunk` encodes below
-  `MAX_MESSAGE` (64 KiB) with its header. Chunk 0 is the head (next
-  `seq`, the run part of the checkpoint: active set, timers, times,
-  segments); then the variables in slices of keys; then each script's
-  state, one chunk per script, a large one split by keys. Chunks split
-  only between values: since every value is at most `MAX_VALUE_BYTES`,
-  a chunk always holds at least one.
+  `MAX_MESSAGE` (64 KiB) with its header. The chunks are plain slices of
+  the device's `state` rows (`var/`, `script/`, `run/`; never
+  `status/`), in key order, with one more entry `run/next_seq`; no head
+  chunk. Chunks split only between entries.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
 * **`validate_config`** gets the scripts' paths and hashes from the
@@ -217,21 +220,30 @@ Removed (ids free): `open` (10).
   a second until it works, and sends the full state in slices, then a
   marker; `sup-publish` sends the full system state, without a marker.
   Before a device's first marker the datalogger has no consistent state
-  for it and writes no checkpoint for it.
+  for it and writes nothing to `state` for it.
 * **`checkpoint`** (proposal 5.1): the reactor sends it whenever
   everything it sent before gives a consistent state: after the updates
-  that follow a completed handler run or an API write (`set_variable`,
-  a manual change, an activation or deactivation), before any further
-  update. With the 250 ms publish limit it coalesces updates and sends
-  them with a marker at such a boundary, never part of one handler's
-  updates without the marker before the next handler's. The datalogger
-  keeps per device a consistent state and the updates since the last
-  marker; at a marker it merges them in. At each commit it writes the
-  consistent state as the device's checkpoint row, with the marker's
-  `last_record_seq`, if it changed since the last write, in the same
-  transaction as the records up to that `seq`. A state without a run
-  part (the reactor isn't running) is never written. The live `State` items
-  use the newest updates at once.
+  that follow a handler run, an API write (`set_variable`, a manual
+  change, an activation or deactivation) or its start, before any
+  further update; also while idle. It coalesces updates and sends them
+  with a marker at such a boundary, at the latest `MARKER_DELAY` (about
+  1 s) after the first change, never part of one handler's updates
+  without the marker before the next handler's. The datalogger keeps
+  per device, for every device, a consistent state and the updates
+  since the last marker; at a marker it merges them in. It relays both
+  (`State` and `Marker` items).
+* **The `state` table** (proposal 5.1) replaces the checkpoint blob:
+  `state (dev, key, value, meta)`, scalars as SQLite values, arrays and
+  maps as JSON text, `meta` as JSON; `state_commits (dev,
+  last_record_seq, written_at)`. At each commit, for each device whose
+  marker names the open experiment, the datalogger writes the consistent
+  state's changed keys and deletes its removed ones, in the same
+  transaction as the records up to the marker's `last_record_seq`; the
+  first write after a new connection replaces the device's rows. A
+  marker with no experiment (an idle reactor) or another one is relayed,
+  never written. `sample_values` holds only `record` variables; a value
+  that isn't a scalar of the history's types is logged and left out
+  (the sample's other values kept).
 * **`commit`** names a marker and carries no data (besides a first
   start's `run_config`). The answer comes after the consistent state up
   to that marker and its records are committed. A marker the datalogger
@@ -243,15 +255,19 @@ Removed (ids free): `open` (10).
   `FlushReport {devices: BTreeMap<DeviceId, Committed | NoState>}`:
   `NoState` for a device with no marker since the datalogger's start.
   `flush` never waits for a marker, and the manager doesn't retry: it
-  reads the newest stored checkpoint.
+  reads the stored state.
 * **The system state** is kept in memory, the newest only (latest
   wins), and never written to the database. It is relayed to the
   subscriber whether an experiment is open or not. The `system` records
   in a `publish_system` are committed with the experiment when one is
   open; with none open they are only relayed, not stored.
-* **Stream items**: `System(SystemPublish)` stays (the state snapshot of
-  a `listen` with `state` includes the newest system state); `Gone`
-  goes (the manager has the presence notices). `DataloggerHealth` is
+* **Stream items**: `State {device, entries}` (updates as they arrive),
+  `Marker(CheckpointMarker)`, `Records`, `Committed`, `Connection`
+  (connected: the device's state starts over), `System(SystemPublish)`.
+  The state snapshot of a `listen` with `state` is everything held: per
+  device the consistent state, its last marker and the pending updates,
+  and the newest system state. `Gone` goes (the manager has the
+  presence notices). `DataloggerHealth` is
   today's `DatastoreHealth`, renamed.
 * **`ForcedCommit.run_config`** is `Some` only at a first start's `run`;
   stored as it comes, nothing looked up.
@@ -321,13 +337,12 @@ and the reactor's stops on the urgent lane, 6.1):
 | `experiments() -> Vec<ExperimentEntry>` | DEFAULT | every experiment, each marked `complete`, `current`, `half_created` or `half_ended` |
 | `experiment(experiment: String) -> ExperimentInfo` | DEFAULT | one experiment |
 | `current_experiment() -> Option<ExperimentInfo>` | DEFAULT | from the pointer |
-| `experiment_state(experiment: Option<String>) -> ExperimentState` | DEFAULT | members, their scripts and saved variables, read with `chibio-store-read` |
-| `variables(device) -> VarSnapshot` | DEFAULT | the device's current variables, from the newest state of the manager's datalogger subscription; `Unavailable` while the datalogger is down. Not a reactor call |
-| `script_state(device, script) -> JsonMap` | DEFAULT | one script's memory (`persist` and `state` fields), from the same subscription; `NotFound` if the device's state has no such script, `Unavailable` while the datalogger is down. Not a reactor call |
+| `experiment_state(experiment: Option<String>) -> ExperimentState` | DEFAULT | members, their scripts and stored state, read from the `state` table with `chibio-store-read` |
+| `state(device, prefix: String) -> Vec<Entry>` | DEFAULT | a consistent snapshot of the device's keys under `prefix` (`var/`, `script/<script>/`, `""` for all), metadata included, from the manager's live state (proposal 6.6); `Unavailable` while the datalogger is down. Replaces `variables` and `script_state`; not a reactor call |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and held, as today's `RecordQuery` (at most 1000) |
 | `export(request: ExportRequest) -> ExportResult` | LONG | the export (zip) with the whole `scripts/` folder |
-| `watch_next(cursor: WatchCursor, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
+| `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
 | `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface, on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
 * **`history` paging.** A page holds at most `HISTORY_PAGE_POINTS`
@@ -335,8 +350,19 @@ and the reactor's stops on the urgent lane, 6.1):
   the bucket grid in time order: every page of one query uses the bucket
   grid and `last_seq` of its first page, so the pages join without
   overlap and `watch_next` continues after that `last_seq`.
+* **The live state.** The manager keeps per device a consistent state
+  and the updates since the last marker, from its subscription alone,
+  and exposes only consistent states: live updates appear at markers, at
+  most `MARKER_DELAY` late.
 * **`watch_next`.** The manager is the datalogger's one subscriber and
-  keeps a window of recent items; it holds nothing per client.
+  keeps a window of recent items, one `State` item per marker (the
+  entries it changed, removed keys without a value); it holds nothing
+  per client. `filter` is a set of `WatchFilter {device, prefix}`, empty
+  for everything: `State` items are cut to the entries under a prefix of
+  their device; `Records`, `Committed` and `Connection` pass for a
+  device in the filter; `System`, `Presence` and `Datalogger` always
+  pass. A fresh cursor first gets the consistent state under the filter,
+  metadata included.
   `max_wait` is at most 10 s; an empty poll answers with no items and the
   same cursor before the deadline. A cursor whose counter is older than
   the window, or with another epoch or incarnation, gets `Reload`: the
@@ -365,39 +391,41 @@ and the reactor's stops on the urgent lane, 6.1):
 * `JoinRequest {experiment: ExperimentRef, generation: u64, scripts:
   Vec<ScriptRow {name, path, sha256}>, activate: Vec<String>}`:
   `generation` is random per join.
-* `ResumeChunk {experiment: String, generation: u64, index: u32, part:
-  ResumePart}`; `ResumePart` is `Head {next_seq, run: RunCheckpoint}`
-  (index 0 only), `Vars {values, saved, other}` (a slice of `VarsFile`'s
-  maps) or `ScriptState {script, state: JsonMap}` (a slice by keys).
+* `ResumeChunk {experiment: String, generation: u64, index: u32,
+  entries: Vec<Entry>}`: a plain slice of the stored entries; one entry
+  of all chunks is `run/next_seq`.
 * `MAX_VALUE_BYTES`: the largest encoded value (about 4 KiB; WP13b sets
   it).
 * `AppendBatch {device, folder, records: Vec<Record>}`: records in
   `seq` order; no checkpoint.
-* `StatePublish {device, version, entries: Vec<StateEntry>}`: a list of
-  small keyed entries, so a full state splits between any two entries
-  (user, 2026-12-15: a whole map per script in one field couldn't be
-  split). `StateEntry` is one of:
-  - `Var(VarEntry)`: one variable (values, saved, other; metadata only in
-    the first set after a new connection);
-  - `ScriptField {script, field, value}`: one `persist` or `state` field
-    of one script;
-  - `ScriptReset {script}`: the script's fields back to their defaults
-    (a deactivation), followed by the fields that differ;
-  - `Run(RunHead)`: the run part without the per-script lists (schema,
-    active set, elapsed time, boot, segment, unresolved segments, last
-    flushed `seq`);
-  - `Timers {script, timers}` and `LastRuns {script, runs}`: the run
-    part's per-script lists, one entry per script;
-  - `Status(ReactorStatus)`.
-  Changed entries only; after a new connection all of them, in slices.
-  No `full` flag. Every entry is bounded: a value by `MAX_VALUE_BYTES`,
-  a script's timers by `MAX_TIMERS_PER_SCRIPT` (WP13b), the status by
-  its fixed shape.
-* `CheckpointMarker {device, experiment: String, generation: u64,
-  counter: u64, last_record_seq: u64}`: `counter` increases per reactor
-  process; `last_record_seq` is the last record sent before the marker;
-  the datalogger writes the state only into the experiment named, and
-  drops a marker whose experiment isn't open.
+* `StatePublish {device, entries: Vec<Entry>}` (user, 2026-12-15: all
+  reactor state is keyed). Changed entries only; after a new connection
+  all of them, in slices, split between any two entries. No `full` flag,
+  no version.
+* `Entry {key: String, value: Option<Value>, meta: Option<Meta>}`: one
+  kind of entry. Keys: `var/<name>` (a declared variable),
+  `script/<script>/<field>` (a `persist` or `state` field), `run/…` (the
+  run part: `run/active/<script>`, `run/elapsed_s`,
+  `run/last_commit_wall`, `run/boot`, `run/segment`,
+  `run/segment_tentative`, `run/unresolved/<segment>`,
+  `run/last_flushed_seq`, `run/timer/<script>/<id>`,
+  `run/last_run/<script>/<handler>`; `run/next_seq` in resume chunks
+  only), `status/…` (the reactor's status in parts; shown, never
+  resumed). `value: None` removes the key. No value is a growing list.
+  `Value` is any plain data (scalar, array, map), passed through
+  unchanged; consumers that need scalars check. Every value at most
+  `MAX_VALUE_BYTES`.
+* `Meta {type, owner, role, direction, unit, description, record: bool,
+  kind: Input | Output {persist: bool} | Persist | State | Run |
+  Status}`: in the first set after a new connection and when it changes.
+* `WatchFilter {device: DeviceId, prefix: String}`.
+* `MARKER_DELAY`: the longest time from a change to its marker (about
+  1 s; WP13b sets it).
+* `CheckpointMarker {device, experiment: Option<String>, generation:
+  Option<u64>, counter: u64, last_record_seq: u64}`: `counter` increases
+  per reactor process; `last_record_seq` is the last record sent before
+  the marker; `None` while idle. The datalogger writes the state only
+  into the experiment named, if it is open; every marker is relayed.
 * `ForcedCommit {device, folder, marker: u64, run_config:
   Option<RunConfig>, now: EpochMs}`: `marker` is the counter of the
   marker sent just before; no records, no checkpoint.
@@ -426,8 +454,9 @@ and the reactor's stops on the urgent lane, 6.1):
   BTreeMap<DeviceId, u64>}`: a fresh cursor has `epoch` 0 and the
   client's per-device `seq`s.
 * `WatchReply`: `Items {items: Vec<WatchItem>, cursor: WatchCursor}` or
-  `Reload`; `WatchItem` is `Records`, `State`, `Committed`, `Connection`,
-  `System(SystemPublish)` (as the datalogger's stream items),
+  `Reload`; `WatchItem` is `Records`, `State {device, entries}` (one per
+  marker), `Committed`, `Connection`, `System(SystemPublish)` (as the
+  datalogger's stream items),
   `Presence {device, present}` (from the notices) and `Datalogger {up}`.
 * `QueryResult {columns: Vec<String>, rows: Vec<Vec<JSON>>}`.
 
@@ -449,7 +478,7 @@ and the reactor's stops on the urgent lane, 6.1):
 8. **A resumed `run`** makes a forced commit too.
 9. **Values are small:** at most `MAX_VALUE_BYTES` each, refused where
    set (user: "we certainly won't push 64 KiB values around"); chunks
-   split only between values.
+   split only between entries.
 10. **`create_experiment`** answers after `open_experiment`; the joins
     run in the background.
 11. **`add_device(member)` and `leave_device(device)`.**
@@ -462,6 +491,13 @@ and the reactor's stops on the urgent lane, 6.1):
     the supervisor publishes it with `publish_system`; the datalogger
     keeps the newest in memory only and relays it; the manager gets it
     through its `listen` subscription and polls nothing.
+16. **All reactor state is keyed** (after sign-off, same day): one
+    `Entry` kind with `var/`, `script/`, `run/` and `status/` keys on the
+    wire, in the datalogger, in the `state` table (replacing the
+    checkpoint blob) and in the manager; resume chunks are slices of
+    entries; the manager exposes only consistent states through
+    `state(device, prefix)` and `watch_next` with a prefix filter;
+    `variables` and `script_state` dropped.
 
 ## Phase A tables
 
@@ -579,9 +615,9 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   - `join(experiment, generation, scripts)`, only in `idle`: the
     scripts by name, path and SHA-256, which to activate at a first
     start; a missing file or hash mismatch refuses it;
-  - `resume(experiment, generation, index, part)`, only in `loaded`: one
-    chunk of the checkpoint (a script's persistent state, a slice of the
-    variables, the active set); chunk 0 also carries the next `seq`.
+  - `resume(experiment, generation, index, entries)`, only in `loaded`:
+    one chunk of the stored state, a slice of its keyed entries, one of
+    them the next `seq`.
     Several, so that each stays below 64 KiB even with a lot of state;
   - `run(experiment, generation, chunks)`: refused, staying `loaded`,
     unless every chunk came exactly once; no chunks is a first start;
@@ -649,7 +685,7 @@ copy; the text is not in the answer.
 New (proposal §5, collector proposal §3). One lane, `store`. The committer is
 the datastore's own thread, not a lane. In phase B: renamed
 `chibio-datalogger`; it runs no queries, so `open` goes (the manager reads
-the checkpoint and highest `seq` after a `flush` and sends them to the
+the stored state and highest `seq` after a `flush` and sends them to the
 reactor in its `resume` chunks); a new `flush() -> ()` (Lane(store),
 always, LONG, from the manager) commits everything held, after the
 dispatcher has read every connection to its current end; `publish_system` and
@@ -681,9 +717,9 @@ and `SegmentInfo`, which they use):
 * **`StatePublish {device, version, full: bool, variables: Vec<VarEntry>
   (changed only, or all if full), status: Option<ReactorStatus>,
   script_states: Vec<(String, Map)>}`**: latest value wins. `full` after a
-  (re)connect. Phase B: no `full` flag, the run part added, and
-  checkpoints built from the publishes and markers (see the phase B key
-  types).
+  (re)connect. Phase B: keyed entries, no `full` flag, no version, and
+  the stored state built from the publishes and markers (see the phase B
+  key types).
 * **`SystemPublish {health: SystemHealth, reactors: Vec<ReactorEntry>}`**
   (decision Q3; phase B adds `full` and `events`, see the phase B
   tables).
