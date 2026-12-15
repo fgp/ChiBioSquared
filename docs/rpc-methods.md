@@ -1,7 +1,7 @@
 # Method tables of the command queue
 
 > These are the tables of phase A (signed off 2026-12-15), with notes
-> where phase B changes them. Phase B (docs/proposal-rpc-redesign.md 7.4,
+> where phase B changes them. Phase B (docs/proposal-rpc-redesign.md sections 5–8,
 > decided 2026-12-15, revised after its review the same day, and the
 > joins redesigned by the user after that): the datastore becomes
 > `chibio-datalogger` and runs no queries; the manager (`chibio-manager`,
@@ -16,7 +16,7 @@
 
 ## Phase B tables (WP0b, signed off)
 
-Written from 7.4 of the proposal and signed off by the user on
+Written from sections 5–8 of the proposal and signed off by the user on
 2026-12-15. Columns as in phase A (below), plus **Phases** for the
 reactor (the reactor phase in which a method is accepted) and
 **Caller**. Ids not listed keep their phase A meaning; ids of removed
@@ -34,7 +34,7 @@ caller as `Timeout`, as in phase A.
 Sockets, ids, classes, kinds and deadlines unchanged. Callers:
 `hal.sock` the reactors and the supervisor (`health` with `LIVENESS`,
 the `reset_*` it passes through); `hal.ext.sock` the manager's
-forwarding and `chibio-hal-client`. What changes (12.1, WP3):
+forwarding and `chibio-hal-client`. What changes (4.8, WP3):
 
 * **The HAL checks the per-lease sequence number** of the four `seq`
   rows (`set_outputs`, `run_pump`, `pulse`, `stop_pumps`): it keeps the
@@ -54,14 +54,14 @@ forwarding and `chibio-hal-client`. What changes (12.1, WP3):
   counter. The reactors' adapters do (`StepLock`). `chibio-hal-client`
   sends one call at a time. The manager forwards outside clients'
   requests on an ordinary and an urgent connection that are not ordered
-  against each other (7.1), so it is not serialised: it forwards their
-  output requests with `seq` 0, and the user is told (12.1).
+  against each other (6.1), so it is not serialised: it forwards their
+  output requests with `seq` 0, and the user is told (4.8).
 
 Unchanged otherwise.
 
 ### Reactor (`reactor-<id>.sock`, `reactor-<id>.ext.sock`)
 
-Lanes: `api`, `lifecycle`, `measure`. Phases (7.4): `idle` (no
+Lanes: `api`, `lifecycle`, `measure`. Phases (8): `idle` (no
 experiment, manual control), `loaded` (joined, scripts compiled, nothing
 runs, no output driven), `running`.
 
@@ -192,7 +192,7 @@ shutdown writer are its own threads.
 
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
-| 1 | `health() -> DataloggerHealth` | Inline | read | DEFAULT | supervisor (long timeout, 5.4) |
+| 1 | `health() -> DataloggerHealth` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
 | 2 | `append(AppendBatch)` | OneWay | — | — | reactor |
 | 3 | `publish(StatePublish)` | OneWay | — | — | reactor |
 | 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor (`sup-publish`) |
@@ -229,7 +229,7 @@ Removed (ids free): `open` (10).
 | 1 | `reactor_presence(notice: PresenceNotice)` | OneWay (handed to the tokio runtime) | — | — | supervisor (`sup-presence`) |
 
 The manager answers a notice by asking the reactor's `lifecycle_state`
-and acting on it (7.4, "What the manager does with a reactor"), one
+and acting on it (6.4, "Joining and resuming the reactors"), one
 sequence per device at a time. Presence goes directly from the
 supervisor to the manager, so joins never depend on the datalogger.
 
@@ -242,10 +242,10 @@ experiment. A method that needs a current experiment and finds none
 answers `NoExperiment`.
 
 **Forwarded** (one generic function per service, tarpc to cq; switch-offs
-and the reactor's stops on the urgent lane, 7.1):
+and the reactor's stops on the urgent lane, 6.1):
 
 * `hal.json.sock`: every HAL method, signatures and deadlines as in the
-  HAL table. Output requests go out with `seq` 0 (12.1).
+  HAL table. Output requests go out with `seq` 0 (4.8).
 * `reactors.json.sock`, the device as first argument: `ping`, `status`,
   `variables`, `set_variable`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `script_state`, `activate_script`,
@@ -265,11 +265,11 @@ and the reactor's stops on the urgent lane, 7.1):
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 7.4: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in each reactor's `status`. `ExperimentActive` if one is current, `ClockUnconfirmed` as today |
-| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 7.4: "ending" mark, `stop` to every member, `close_experiment`, end, pointer cleared, WAL `TRUNCATE` |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in each reactor's `status`. `ExperimentActive` if one is current, `ClockUnconfirmed` as today |
+| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark, `stop` to every member, `close_experiment`, end, pointer cleared, WAL `TRUNCATE` |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment: a new `members` row, then the join as for a late device |
-| `leave_device(device) -> ()` | STOP | marks the device left in `members`, then `stop` to its reactor (7.4, "Leave") |
-| `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (7.4); `discard` of a half-ended one is refused (`InvalidState`) |
+| `leave_device(device) -> ()` | STOP | marks the device left in `members`, then `stop` to its reactor (6.2, "Leave") |
+| `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (6.2); `discard` of a half-ended one is refused (`InvalidState`) |
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder; refused for the current one |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment (phase A's supervisor `set_reactor_name`) |
@@ -290,7 +290,7 @@ and the reactor's stops on the urgent lane, 7.1):
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and held, as today's `RecordQuery` (at most 1000) |
 | `export(request: ExportRequest) -> ExportResult` | LONG | the export (zip) with the whole `scripts/` folder |
 | `watch_next(cursor: WatchCursor, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
-| `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface, on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (7.4) |
+| `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface, on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
 * **`history` paging.** A page holds at most `HISTORY_PAGE_POINTS`
   (5000 until V3 measures it) points summed over its series, cut along
@@ -309,7 +309,7 @@ and the reactor's stops on the urgent lane, 7.1):
   `Datalogger {up: false}` into the window, and there is no live system
   state; `health` stays available through the forwarding.
 * **Offline mode** (`chibio-manager --offline <command> --data-dir …`,
-  7.3): `export`, `query`, `experiments`, `experiment_state`, `history`
+  9.2): `export`, `query`, `experiments`, `experiment_state`, `history`
   and `records`, with the same code, all read-only besides `query`;
   refused while the manager's lock file is held.
 
@@ -367,7 +367,7 @@ and the reactor's stops on the urgent lane, 7.1):
 
 1. **Sequence numbers through the manager:** `seq` 0 is never refused as
    stale; the manager forwards outside clients' output requests with
-   `seq` 0, and the user is told (12.1).
+   `seq` 0, and the user is told (4.8).
 2. **`set_variable` in `loaded`:** refused (`InvalidState`); `run`
    restores the variables.
 3. **Manual control:** in `running` as today (only resources no active
@@ -399,7 +399,7 @@ and the reactor's stops on the urgent lane, 7.1):
 
 The contract of every service on the command queue (cq): command ids,
 classes, kinds and deadline groups. Written for WP0 of
-[proposal-rpc-redesign.md](proposal-rpc-redesign.md) (section 11) and
+[proposal-rpc-redesign.md](proposal-rpc-redesign.md) (section 13) and
 signed off with it (user, 2026-12-15). The macro of WP2 takes these tables
 as they are. A change here is a contract change.
 
@@ -408,7 +408,7 @@ as they are. A change here is a contract change.
 * **Id:** the `command` field of the header. Unique per service, never
   reused within one build. Ids have gaps on purpose: removed methods leave
   their number free.
-* **Class** (design §5.4):
+* **Class** (proposal 4.5):
   - `Inline`: answered by the dispatcher;
   - `Deferred(thread)`: answered by an existing thread of the HAL;
   - `Lane(name)`: answered by that lane's thread;
@@ -424,7 +424,7 @@ as they are. A change here is a contract change.
     request only switches something off, otherwise `mutate`.
 * **Deadline:** the default group of the caller's deadline (design §3.3).
   Callers may override it.
-* **Seq:** the request carries the per-lease sequence number (design 12.1).
+* **Seq:** the request carries the per-lease sequence number (proposal 4.8).
 
 `Inline` handlers take only leaf locks, make no cq call and wait for
 nothing. The lock audit of every `Inline` method is in the last section.
@@ -432,7 +432,7 @@ nothing. The lock audit of every `Inline` method is in the last section.
 ## HAL (`hal.sock`, `hal.ext.sock`)
 
 Today's `HalService`, unchanged in content. There are no lanes: everything
-is `Inline` or `Deferred` (design §5.4, "Why the HAL needs no lane").
+is `Inline` or `Deferred` (proposal 4.5, "The HAL has no lane").
 
 | Id | Method | Class | Kind | Deadline | Seq |
 |---|---|---|---|---|---|
@@ -496,7 +496,7 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   reactor reads each file there and checks it against its SHA-256: in
   phase A from the experiment database (table `scripts`, read-only); in
   phase B from the `join` message (and for `validate_config` from the
-  request), since the reactor links no SQLite (7.4). A missing or altered
+  request), since the reactor links no SQLite (8). A missing or altered
   file refuses the join (`Script` error), in phase B at a first start as
   at a resume (the error is in `status`). `validate_config` needs a current
   experiment (`NoExperiment`). `ReactorStatus.run_config` carries the
@@ -505,7 +505,7 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   keep their own deadline check while they wait for the lifecycle lock
   (`life_by`). They don't run if the deadline passed while they waited,
   as today.
-* **Phase B** (7.4, "The reactor's states"). `join`, `join_experiment`
+* **Phase B** (8). `join`, `join_experiment`
   and `leave_experiment` become four messages from the manager, all on
   Lane(lifecycle), and an `Inline` query; ids in WP0b:
   - `join(experiment, generation, scripts)`, only in `idle`: the
@@ -533,7 +533,7 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 Today's `SupervisorService` without `experiment_history`, with `library`
 as paths and `script_info`. Lanes: `api`, `experiment`; in phase B only
 `api`, plus the threads `sup-presence` (presence notices to the manager)
-and `sup-publish` (system state to the datalogger) (7.4).
+and `sup-publish` (system state to the datalogger) (7).
 
 | Id | Method | Class | Kind | Deadline | Phase B |
 |---|---|---|---|---|---|
@@ -556,7 +556,7 @@ and `sup-publish` (system state to the datalogger) (7.4).
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT | stays |
 | 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT | goes (`sysconfig`) |
 | 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT | goes (manager `scripts`, `experiment_scripts`) |
-| — | `presence_ping()` | OneWay | — | — | new, from the manager at its start: the supervisor re-sends every reactor's presence once (7.4); id in WP0b |
+| — | `presence_ping()` | OneWay | — | — | new, from the manager at its start: the supervisor re-sends every reactor's presence once (6.4); id in WP0b |
 
 Removed (ids free): `experiment_history`.
 
@@ -578,7 +578,7 @@ copy; the text is not in the answer.
 
 ## Datastore (`datastore.sock`, `datastore.ext.sock`)
 
-New (design §6, collector proposal §3). One lane, `store`. The committer is
+New (proposal §5, collector proposal §3). One lane, `store`. The committer is
 the datastore's own thread, not a lane. In phase B: renamed
 `chibio-datalogger`; it runs no queries, so `open` goes (the manager reads
 the checkpoint and highest `seq` after a `flush` and sends them to the
@@ -588,7 +588,7 @@ dispatcher has read every connection to its current end; `publish_system` and
 the `System` item stay (user, 2026-12-15: the manager gets the system
 state through its subscription), `Gone` goes;
 `open_experiment` and `close_experiment` come from the manager; a
-`commit` while it is stopping is refused at once (7.4).
+`commit` while it is stopping is refused at once (5.3).
 
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
@@ -623,7 +623,7 @@ and `SegmentInfo`, which they use):
 * **`ForcedCommit {device, folder, records, checkpoint, run_config:
   Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
   leave; in phase B `run` and `stop`; in phase A also a clean shutdown, in phase B not: the reactor's
-  last message is then an `append` with its final checkpoint, 7.4). The
+  last message is then an `append` with its final checkpoint, 8). The
   answer comes after the commit.
 * **`RunConfig {first_start, scripts: Vec<ScriptRow {name, path,
   sha256}>}`** (in `ForcedCommit` at the join and in `Loaded`): names,
@@ -674,7 +674,7 @@ settings are kept apart (user, 2026-12-15):
 | `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
 | `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the manager itself |
 
-Also the experiment lifecycle and the data calls of 7.4 (`experiments`,
+Also the experiment lifecycle and the data calls of 6.6 (`experiments`,
 `create_experiment`, `end_experiment`, `cleanup`, `history` paged,
 `records`, `watch_next`, `query`, …); WP0b gives them ids and types.
 
@@ -687,7 +687,7 @@ Its own cq listener (`manager.sock`) takes one method from the supervisor:
 A notice carries no process number. The supervisor sends it at every
 start, restart and end of a reactor process and retries about once a
 second while the send fails, coalesced to the newest state per device.
-The manager answers it by asking the reactor's `lifecycle_state` (7.4),
+The manager answers it by asking the reactor's `lifecycle_state` (6.4),
 so a repeated notice is harmless.
 
 ## Lock audit of the `Inline` methods
