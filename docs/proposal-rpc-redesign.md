@@ -599,6 +599,14 @@ holder against this rule and writes it down.
 else:
 * records, sent without acknowledgement; `seq` strictly increasing per
   device, gaps marked with a `records_lost` event, duplicates dropped;
+* **records are small by construction**, so a batch of them splits
+  between any two records by encoded size: a sample holds at most
+  `MAX_RECORDED` variables (the variables a reactor's scripts declare
+  with `record: true`; one more is a script error at `join`), each value
+  at most `MAX_VALUE_BYTES`; an event record is made by the runtime with
+  small fixed fields, and its only free texts (the message of
+  `script_error` and of `script_log`) are cut to `MAX_EVENT_TEXT` (about
+  1 KiB) when the record is made;
 * each reactor's **state**, as keyed entries (below), changed entries
   only, latest value wins;
 * each reactor's **checkpoint markers**: everything sent before a marker
@@ -1740,8 +1748,8 @@ WP10 alongside both phases
 ## 14. Open
 
 * How `system` records (source `system`, no reactor) are numbered.
-* The exact `MAX_VALUE_BYTES` (about 4 KiB) and `MARKER_DELAY` (about
-  1 s); WP13b.
+* The exact `MAX_VALUE_BYTES` (about 4 KiB), `MAX_RECORDED` (about 16),
+  `MAX_EVENT_TEXT` (about 1 KiB) and `MARKER_DELAY` (about 1 s); WP13b.
 * The exact keys of `run/…` and `status/…` (how the status splits into
   parts, timer ids); WP13b.
 * The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
@@ -1838,3 +1846,6 @@ The user's choices (all 2026-12-15):
   has no such call.
 * The reactor's `measure` is called `manual_measure`: an on-demand
   measurement by the user, grouped with the manual calls.
+* Records are bounded at the source: at most `MAX_RECORDED` recorded
+  variables per sample, event texts cut to `MAX_EVENT_TEXT`; batches
+  split between records.
