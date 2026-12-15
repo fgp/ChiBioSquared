@@ -11,6 +11,8 @@
 //!   (`<socket-dir>/datalogger.sock`), and loads a run from it.
 //! * Clock trust: the supervisor's `time_status`, or systemd-timesyncd's flag
 //!   file when the supervisor is unreachable.
+//! * `--parent-pipe 3` (from the supervisor): end of file there is a
+//!   SIGTERM (`chibio_cq::parent_pipe`).
 //! * SIGTERM / SIGINT: stop serving, stop the scripts, send the records,
 //!   write a forced checkpoint (the run resumes after a restart), release the
 //!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
@@ -73,6 +75,10 @@ struct Args {
     /// /run/systemd/timesync/synchronized.
     #[arg(long)]
     no_supervisor: bool,
+    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// passes 3): at its end of file the process shuts down as on SIGTERM.
+    #[arg(long)]
+    parent_pipe: Option<i32>,
 }
 
 /// A panic of the coordinator's maintenance thread or the adapter thread
@@ -129,6 +135,14 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     let rt = RpcRuntime::new().context("RPC runtime")?;
+    // The signal handlers first: the pipe watcher raises SIGTERM.
+    let (mut term, mut int) = rt.handle().block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::terminate()).expect("SIGTERM handler"), signal(SignalKind::interrupt()).expect("SIGINT handler"))
+    });
+    if let Some(fd) = args.parent_pipe {
+        chibio_cq::parent_pipe::watch(fd).context("the parent pipe")?;
+    }
     // `info` and `hal_info` are answered from memory by the HAL and polled
     // every 2 s: a short deadline, so three failed polls of a hung HAL pause
     // the run within ≈ 15 s rather than 3 × 30 s.
@@ -187,15 +201,11 @@ fn main() -> anyhow::Result<()> {
     // Wait for a signal; then shut down on a helper thread, bounded: a second
     // signal or `SHUTDOWN_BOUND` ends the wait. Either way the leases are
     // released (outputs go safe) before the process exits.
-    let (mut term, mut int) = rt.handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    rt.handle().block_on(async {
         tokio::select! {
             _ = term.recv() => tracing::info!("SIGTERM"),
             _ = int.recv() => tracing::info!("SIGINT"),
         }
-        (term, int)
     });
 
     server.shutdown();

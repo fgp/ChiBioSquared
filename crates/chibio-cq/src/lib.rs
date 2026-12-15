@@ -71,6 +71,7 @@ pub mod client;
 pub mod codec;
 pub mod logging;
 pub mod mono;
+pub mod parent_pipe;
 #[cfg(feature = "tokio")]
 pub mod mux;
 pub mod pidlock;

@@ -1,20 +1,26 @@
 //! `chibio-supervisor` — the main process of `chibiosq.service`
-//! (docs/design.md, "Supervisor"). It does no hardware work itself.
+//! (proposal 7; docs/design.md, "Supervisor"). It does no hardware work
+//! itself.
 //!
-//! Start-up: clock trust → current experiment (pointer repaired before any
-//! reactor reads it) → serve `ControlService` on `<socket-dir>/control.sock`
-//! → spawn `chibio-datalogger` (opened on the current experiment) and
-//! `chibio-hal`, wait until the HAL answers → `scan` → one
-//! `chibio-reactor --device <id>` per present device. Children that survive
-//! an earlier supervisor (found by their sockets) are adopted instead of
-//! spawned. See `supervisor.rs` for monitoring, rescans and experiments, and
-//! docs/DEVELOPMENT.md ("Running the full stack").
+//! Start-up: the interim experiment state (pointer repaired before any
+//! reactor reads it), clock trust, the parent pipe → serve
+//! `ControlService` on `<socket-dir>/control.sock` → end what an earlier
+//! supervisor left → start, in this order, `chibio-hal`,
+//! `chibio-datalogger`, and once the HAL answers and has scanned, one
+//! `chibio-reactor --device <id>` per present device. Each child gets the
+//! read end of the supervisor's pipe as fd 3 (`--parent-pipe 3`): if the
+//! supervisor dies, they all shut down. See `supervisor.rs` for monitoring
+//! and rescans, `presence.rs` for the presence notices, `experiment.rs`
+//! for the interim experiment lifecycle, and docs/DEVELOPMENT.md ("Running
+//! the full stack").
 //!
-//! SIGTERM / SIGINT: stop the reactor processes (they write their final
-//! checkpoints), then the datalogger (it commits them), then the HAL
-//! (all-off, watchdog stop), stop serving, exit 0.
+//! SIGTERM / SIGINT: stop the reactor processes (they send their final
+//! records and commit), then the datalogger (it writes what still
+//! arrives), then the HAL (all-off, watchdog stop), stop serving, exit 0.
 
 mod children;
+mod experiment;
+mod presence;
 mod supervisor;
 mod trust;
 
@@ -88,9 +94,18 @@ struct Args {
     /// Seconds between liveness polls of each child.
     #[arg(long, default_value_t = 5.0)]
     ping_interval: f64,
-    /// Consecutive failed polls before a running child is killed.
+    /// Consecutive failed polls before a running real-time child (the HAL,
+    /// a reactor) is stopped.
     #[arg(long, default_value_t = 6)]
     max_poll_failures: u32,
+    /// Seconds without an answer to its liveness call before a
+    /// non-real-time child (the datalogger) is stopped.
+    #[arg(long, default_value_t = 60.0)]
+    nonrt_liveness_timeout: f64,
+    /// Seconds a process left by an earlier supervisor gets to stop by
+    /// itself (it saw the end of its parent pipe) before SIGTERM.
+    #[arg(long, default_value_t = 45.0)]
+    leftover_wait: f64,
     /// Seconds a new HAL gets to become ready.
     #[arg(long, default_value_t = 120.0)]
     hal_ready_timeout: f64,
@@ -179,6 +194,8 @@ fn main() -> anyhow::Result<()> {
         wal_checkpoint_interval: secs(args.wal_checkpoint_interval),
         ping_interval: secs(args.ping_interval),
         max_poll_failures: args.max_poll_failures.max(1),
+        nonrt_liveness_timeout: secs(args.nonrt_liveness_timeout),
+        leftover_wait: secs(args.leftover_wait),
         hal_ready_timeout: secs(args.hal_ready_timeout),
         reactor_ready_timeout: secs(args.reactor_ready_timeout),
         max_backoff: secs(args.max_backoff),

@@ -8,6 +8,7 @@
 //! | [`hal`] | [`hal_methods!`](crate::hal_methods!) | [`hal::HalClient`] (`Controller`, `HalAdmin`, `Reactor` via `device`) | [`hal::SyncHal`] |
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
+//! | [`manager`] | [`manager_methods!`](crate::manager_methods!) | the generated [`manager::Client`] | the manager's (WP7) |
 //! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::ReactorDatalogger`, `datalogger::SupervisorDatalogger`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
 //!
 //! # The tables
@@ -35,6 +36,7 @@
 #[cfg(feature = "datalogger")]
 pub mod datalogger;
 pub mod hal;
+pub mod manager;
 pub mod reactor;
 pub mod supervisor;
 
@@ -47,8 +49,8 @@ pub mod prelude {
     pub use chibio_api::clock::EpochMs;
     pub use chibio_api::control::{
         ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-        ExportResult, LibraryEntry, MeasureRequest, MeasureResult, PingInfo, ReactorEntry, ReactorStatus, RunConfig,
-        ScriptInfo, SystemHealth,
+        ExportResult, LibraryEntry, MeasureRequest, MeasureResult, PingInfo, PresenceNotice, ReactorStatus, RunConfig,
+        ScriptInfo,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
@@ -212,8 +214,8 @@ macro_rules! reactor_methods {
 }
 
 /// The supervisor's method table (docs/rpc-methods.md, "Supervisor";
-/// sockets `control.sock`, `control.ext.sock`). Removed, id free:
-/// `experiment_history`.
+/// sockets `control.sock`, `control.ext.sock`). Removed, ids free:
+/// `experiment_history`, `list_reactors` (1), `health` (3).
 #[macro_export]
 macro_rules! supervisor_methods {
     ($callback:path $(, $($extra:tt)*)?) => {
@@ -224,12 +226,8 @@ macro_rules! supervisor_methods {
                 error: ControlError,
                 types: [$crate::services::prelude],
             }
-            /// Known reactors.
-            1 list_reactors() -> Vec<ReactorEntry> [Lane(api), read, DEFAULT];
             /// HAL scan now.
             2 rescan() -> Vec<DeviceSummary> [Lane(api), always, SCAN];
-            /// Overall health (asks the HAL: a lane, not inline).
-            3 health() -> SystemHealth [Lane(api), read, DEFAULT];
             /// Restarts a reactor process.
             4 restart_reactor(device: DeviceId) -> () [Lane(api), always, DEFAULT];
             /// The clock's trust.
@@ -263,6 +261,29 @@ macro_rules! supervisor_methods {
             30 library() -> Vec<LibraryEntry> [Lane(api), read, DEFAULT];
             /// One library script's declarations.
             31 script_info(path: String) -> ScriptInfo [Lane(api), read, DEFAULT];
+            /// Manager: send every running reactor's presence once more.
+            40 presence_ping() -> () [OneWay, always, DEFAULT];
+        }
+    };
+}
+
+/// The manager's command-queue listener (docs/rpc-methods.md, "Manager";
+/// socket `manager.sock`): what the supervisor sends it.
+#[macro_export]
+macro_rules! manager_methods {
+    ($callback:path $(, $($extra:tt)*)?) => {
+        $callback! {
+            $($($extra)*)?
+            service manager {
+                name: "manager",
+                error: ControlError,
+                types: [$crate::services::prelude],
+            }
+            /// Supervisor: a reactor process started, restarted or ended
+            /// (newest state per device; retried until it goes through).
+            1 reactor_presence(notice: PresenceNotice) -> () [OneWay, always, DEFAULT];
+            /// Supervisor: liveness (long timeout: the manager isn't real time).
+            2 ping() -> PingInfo [Inline, read, LIVENESS];
         }
     };
 }

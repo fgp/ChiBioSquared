@@ -1,28 +1,27 @@
-//! Child processes: spawning, adopting survivors of an earlier supervisor,
-//! exit detection, signals, back-off.
+//! Child processes: spawning with the parent pipe, exit detection,
+//! signals, back-off, and the leftovers of an earlier supervisor.
 //!
 //! Children run in their own process group, so a Ctrl-C in the terminal
 //! reaches only the supervisor, which then stops them in order (reactors
-//! first, then the HAL). If the supervisor dies, its children keep running;
-//! a new supervisor finds them by their sockets and **adopts** them
-//! ([`Proc::Adopted`]): it cannot `wait` for them, so it watches
-//! the process table (`/proc/<pid>/stat` on Linux: gone, zombie, or a
-//! different start time = exited).
+//! first, then the datalogger, then the HAL). Every child gets the read end
+//! of the supervisor's pipe on fd 3 (`--parent-pipe 3`,
+//! `chibio_cq::parent_pipe`): if the supervisor dies, each child sees end
+//! of file there and shuts down as on SIGTERM (proposal 7). Nothing is
+//! adopted: a new supervisor ends what an earlier one left
+//! ([`end_leftover`]) and starts every process afresh.
 
+use std::os::fd::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// A running child.
-pub enum Proc {
-    /// Spawned by this supervisor.
-    Owned(Child),
-    /// Found running at start-up (spawned by an earlier supervisor).
-    Adopted { pid: u32, start_time: Option<u64> },
-}
+use chibio_cq::parent_pipe::{CHILD_FD, ParentPipe};
 
-pub use sys::{proc_cmdline, socket_peer_pid};
+/// A running child, spawned by this supervisor.
+pub struct Proc(Child);
+
+pub use sys::proc_cmdline;
 use sys::proc_stat;
 
 fn describe(status: ExitStatus) -> String {
@@ -36,58 +35,34 @@ fn describe(status: ExitStatus) -> String {
 impl Proc {
     /// Spawns `program args…` in its own process group, stdin from
     /// `/dev/null`, stdout/stderr inherited (journald in production),
-    /// `NO_COLOR=1` (plain log lines).
-    pub fn spawn(program: &Path, args: &[String]) -> std::io::Result<Proc> {
-        let child = Command::new(program)
-            .args(args)
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-        Ok(Proc::Owned(child))
-    }
-
-    /// Adopts a running process.
-    pub fn adopt(pid: u32) -> Proc {
-        Proc::Adopted {
-            pid,
-            start_time: proc_stat(pid).map(|s| s.1),
+    /// `NO_COLOR=1` (plain log lines). With `pipe` (the read end of the
+    /// supervisor's pipe) the child gets it as fd 3 and `--parent-pipe 3`.
+    pub fn spawn(program: &Path, args: &[String], pipe: Option<RawFd>) -> std::io::Result<Proc> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).env("NO_COLOR", "1").stdin(Stdio::null()).process_group(0);
+        if let Some(fd) = pipe {
+            cmd.arg("--parent-pipe").arg(CHILD_FD.to_string());
+            // SAFETY: the closure only calls dup2/fcntl (async-signal-safe).
+            unsafe { cmd.pre_exec(move || ParentPipe::install_in_child(fd)) };
         }
+        Ok(Proc(cmd.spawn()?))
     }
 
     pub fn pid(&self) -> u32 {
-        match self {
-            Proc::Owned(c) => c.id(),
-            Proc::Adopted { pid, .. } => *pid,
-        }
+        self.0.id()
     }
 
-    /// `Some(description)` once the process has exited (reaped for owned
-    /// children).
+    /// `Some(description)` once the process has exited (and is reaped).
     pub fn try_exited(&mut self) -> Option<String> {
-        match self {
-            Proc::Owned(c) => match c.try_wait() {
-                Ok(Some(st)) => Some(describe(st)),
-                Ok(None) => None,
-                Err(e) => Some(format!("wait failed: {e}")),
-            },
-            Proc::Adopted { pid, start_time } => match proc_stat(*pid) {
-                None => Some("exited (adopted; status unknown)".into()),
-                Some(('Z', _)) => Some("exited (adopted zombie)".into()),
-                Some((_, st)) if start_time.is_some_and(|s| s != st) => {
-                    Some("exited (adopted; pid reused)".into())
-                }
-                Some(_) => None,
-            },
+        match self.0.try_wait() {
+            Ok(Some(st)) => Some(describe(st)),
+            Ok(None) => None,
+            Err(e) => Some(format!("wait failed: {e}")),
         }
     }
 
     pub fn signal(&self, sig: libc::c_int) {
-        let pid = self.pid() as libc::pid_t;
-        if pid > 0 {
-            // SAFETY: plain kill(2) on a pid we spawned or adopted.
-            unsafe { libc::kill(pid, sig) };
-        }
+        signal_pid(self.pid(), sig);
     }
 
     /// Polls for exit for up to `timeout`.
@@ -113,19 +88,66 @@ impl Proc {
         if let Some(d) = self.wait_timeout(grace) {
             return d;
         }
-        tracing::warn!(
-            pid = self.pid(),
-            "did not exit within {grace:?} after SIGTERM: SIGKILL"
-        );
+        tracing::warn!(pid = self.pid(), "did not exit within {grace:?} after SIGTERM: SIGKILL");
         self.kill()
     }
 
     /// SIGKILL and wait (up to 5 s).
     pub fn kill(&mut self) -> String {
         self.signal(libc::SIGKILL);
-        self.wait_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|| "did not die after SIGKILL".into())
+        self.wait_timeout(Duration::from_secs(5)).unwrap_or_else(|| "did not die after SIGKILL".into())
     }
+}
+
+fn signal_pid(pid: u32, sig: libc::c_int) {
+    let pid = pid as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: plain kill(2).
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+/// Whether the process `pid` that started at `start` is still there.
+fn running(pid: u32, start: Option<u64>) -> bool {
+    match proc_stat(pid) {
+        None | Some(('Z', _)) => false,
+        Some((_, st)) => start.is_none_or(|s| s == st),
+    }
+}
+
+fn wait_gone(pid: u32, start: Option<u64>, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    while running(pid, start) {
+        if t0.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Ends a process an earlier supervisor left behind (`what` for the log),
+/// before this one starts its own (proposal 7, outside systemd). One
+/// started with a parent pipe has seen its end of file and is shutting
+/// down: it gets `wait` to finish by itself (a second SIGTERM would hurry
+/// it). Then, or at once for one started by hand, SIGTERM, `grace`,
+/// SIGKILL.
+pub fn end_leftover(what: &str, pid: u32, wait: Duration, grace: Duration) {
+    let start = proc_stat(pid).map(|s| s.1);
+    let piped = proc_cmdline(pid).is_some_and(|c| c.contains("--parent-pipe"));
+    tracing::warn!(pid, "{what} left by an earlier supervisor is still running: ending it");
+    if piped && wait_gone(pid, start, wait) {
+        tracing::info!(pid, "{what} has stopped by itself");
+        return;
+    }
+    signal_pid(pid, libc::SIGTERM);
+    if wait_gone(pid, start, grace) {
+        tracing::info!(pid, "{what} stopped after SIGTERM");
+        return;
+    }
+    tracing::warn!(pid, "{what} did not stop within {grace:?} after SIGTERM: SIGKILL");
+    signal_pid(pid, libc::SIGKILL);
+    wait_gone(pid, start, Duration::from_secs(5));
 }
 
 /// Exponential back-off for respawns: 1 s, 2 s, 4 s, … up to `max`; reset
@@ -164,8 +186,6 @@ impl Backoff {
 /// Process queries on Linux.
 #[cfg(target_os = "linux")]
 mod sys {
-    use std::path::Path;
-
     /// `(state, starttime)` from `/proc/<pid>/stat`.
     pub fn proc_stat(pid: u32) -> Option<(char, u64)> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -189,35 +209,11 @@ mod sys {
         )
     }
 
-    /// The pid of the process serving the Unix socket `path` (`SO_PEERCRED`).
-    pub fn socket_peer_pid(path: &Path) -> Option<u32> {
-        use std::os::fd::AsRawFd;
-        let s = std::os::unix::net::UnixStream::connect(path).ok()?;
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: getsockopt with a correctly sized ucred buffer.
-        let r = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
-    }
 }
 
 /// Process queries on macOS (for development; production runs on Linux).
 #[cfg(target_os = "macos")]
 mod sys {
-    use std::path::Path;
-
     /// `(state, start time)` of `pid`, or `None` if it is gone or a zombie.
     /// The state is `Z` for a process that is about to become a zombie.
     pub fn proc_stat(pid: u32) -> Option<(char, u64)> {
@@ -272,24 +268,6 @@ mod sys {
         )
     }
 
-    /// The pid of the process serving the Unix socket `path` (`LOCAL_PEERPID`).
-    pub fn socket_peer_pid(path: &Path) -> Option<u32> {
-        use std::os::fd::AsRawFd;
-        let s = std::os::unix::net::UnixStream::connect(path).ok()?;
-        let mut pid: libc::pid_t = 0;
-        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        // SAFETY: getsockopt with a correctly sized pid_t buffer.
-        let r = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                (&mut pid as *mut libc::pid_t).cast(),
-                &mut len,
-            )
-        };
-        (r == 0 && pid > 0).then_some(pid as u32)
-    }
 }
 
 #[cfg(test)]
@@ -306,30 +284,49 @@ mod tests {
     }
 
     #[test]
-    fn owned_and_adopted_exit_detection() {
-        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()]).unwrap();
+    fn exit_detection_and_termination() {
+        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None).unwrap();
         assert!(p.try_exited().is_none());
-        let mut a = Proc::adopt(p.pid());
-        assert!(a.try_exited().is_none());
         // (right after the fork the child may not have exec'd yet)
         let t0 = Instant::now();
-        while !proc_cmdline(p.pid())
-            .unwrap_or_default()
-            .contains("sleep 30")
-        {
+        while !proc_cmdline(p.pid()).unwrap_or_default().contains("sleep 30") {
             assert!(t0.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(p.terminate(Duration::from_secs(5)).contains("signal 15"));
-        assert!(a.try_exited().is_some());
+    }
+
+    /// The child gets the read end on fd 3 and `--parent-pipe 3`; it sees
+    /// end of file when the supervisor's pipe closes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_child_sees_the_parent_pipe_close() {
+        let pipe = ParentPipe::new().unwrap();
+        // `cat <&3` ends at the pipe's end of file; the extra arguments go
+        // to $0 and $1.
+        let mut p = Proc::spawn(Path::new("/bin/sh"), &["-c".into(), "cat <&3; echo \"$1 $2\" >&2".into()], Some(pipe.read_fd()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(p.try_exited().is_none(), "the child waits while the pipe is open");
+        assert!(proc_cmdline(p.pid()).unwrap().trim_end().ends_with("--parent-pipe 3"));
+        drop(pipe);
+        let d = p.wait_timeout(Duration::from_secs(5)).expect("the child ends at the end of file");
+        assert_eq!(d, "exit code 0");
     }
 
     #[test]
-    fn peer_pid_of_a_socket() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("s.sock");
-        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert_eq!(socket_peer_pid(&path), Some(std::process::id()));
-        assert_eq!(socket_peer_pid(&d.path().join("none")), None);
+    fn a_leftover_started_by_hand_is_terminated() {
+        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None).unwrap();
+        let pid = p.pid();
+        let t0 = Instant::now();
+        while !proc_cmdline(pid).unwrap_or_default().contains("sleep 30") {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reaper = std::thread::spawn(move || p.wait_timeout(Duration::from_secs(20)));
+        let t0 = Instant::now();
+        end_leftover("test", pid, Duration::from_secs(30), Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(5), "no wait for one without a parent pipe");
+        assert!(reaper.join().unwrap().is_some());
     }
 }

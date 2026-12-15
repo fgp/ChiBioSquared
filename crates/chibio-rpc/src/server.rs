@@ -375,14 +375,11 @@ impl SupervisorServer {
 }
 
 impl SupervisorService for SupervisorServer {
-    async fn list_reactors(self, ctx: Context) -> ControlResult<Vec<ReactorEntry>> {
-        blocking(&ctx, Run::Read, move || self.inner.list_reactors()).await
-    }
     async fn rescan(self, ctx: Context) -> ControlResult<Vec<DeviceSummary>> {
         blocking(&ctx, Run::Always, move || self.inner.rescan()).await
     }
-    async fn health(self, ctx: Context) -> ControlResult<SystemHealth> {
-        blocking(&ctx, Run::Read, move || self.inner.health()).await
+    async fn presence_ping(self, ctx: Context) -> ControlResult<()> {
+        blocking(&ctx, Run::Always, move || self.inner.presence_ping()).await
     }
     async fn restart_reactor(self, ctx: Context, device: DeviceId) -> ControlResult<()> {
         blocking(&ctx, Run::Always, move || self.inner.restart_reactor(&device)).await
