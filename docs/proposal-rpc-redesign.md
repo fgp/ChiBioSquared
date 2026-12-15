@@ -610,7 +610,7 @@ reused number can't receive someone else's reply.
 (section 4). For the real-time children (HAL, reactors) the supervisor's
 `health` and `ping` calls (both `Inline`) time out when a dispatcher
 hangs, and the supervisor restarts that process, as for any hung child
-today. The non-RT children (datalogger, RPC server, web) can be starved of
+today. The non-RT children (datalogger, RPC server) can be starved of
 CPU by the RT processes for a while without being broken. The supervisor
 judges them by their exit, or by a health timeout much longer than the
 RT children's (WP14 sets it; 60 s as a start), so a starved child isn't
@@ -1011,9 +1011,10 @@ the compile error). The source text is never stored in the database.
 * The web links neither SQLite nor the command queue.
 * **Manual sessions.** The keep-alive every 3 s goes through the RPC
   server's urgent lane, as today.
-* **Its own process.** The web is a child of the supervisor (the 7.4
-  table), not a systemd unit of its own any more: `chibio-web.service`
-  goes. It is non-RT, starts after the RPC server and stops first.
+* **Its own process.** The web stays a systemd unit of its own
+  (`chibio-web.service`), not a child of the supervisor (user,
+  2026-12-15): nothing gains from moving it. It is non-RT; when the RPC
+  server is down it shows that and retries.
 
 ### 7.3 `chibioctl`
 
@@ -1057,7 +1058,7 @@ WP0b writes the phase B method tables from it.
 | `chibio-rpc` (the RPC server) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts, `query`; the outside clients' only backend | reads and writes | no |
 | `chibio-supervisor` | launches and monitors the processes (HAL, reactors, datalogger, RPC server, web); holds the reactors' joins in memory; clock trust | none | yes |
 | `chibio-hal`, `chibio-reactor` | as before | none | yes |
-| `chibio-web` | UI, only through the RPC server; a child of the supervisor (7.2) | none | no |
+| `chibio-web` | UI, only through the RPC server; its own systemd unit (7.2) | none | no |
 | `chibioctl` | command line, only through the RPC server (offline mode: 7.3) | none | no |
 
 The supervisor shrinks to what a monitoring process that must not fail
@@ -1705,9 +1706,9 @@ no phase B code before the user signs it off. In `docs/rpc-methods.md`:
 * The pipe (7.4): `pipe2(O_CLOEXEC)`, the read end on fd 3 for every
   child, a watcher thread in each child that doesn't depend on its
   dispatcher.
-* The unit file: `KillMode=mixed`; the stop order web, RPC server,
-  reactors (final checkpoint batch), datalogger, HAL; `chibio-web.service`
-  goes, the web becomes a child.
+* The unit file: `KillMode=mixed`; the stop order RPC server,
+  reactors (final checkpoint batch), datalogger, HAL; the web stays its
+  own unit.
 * The datastore renamed `chibio-datalogger`; its stop sequence (7.4):
   forced commits refused while draining, the shutdown writer, the wait of
   up to 30 s for every reactor's end of stream, the `PASSIVE` checkpoint.
@@ -1840,8 +1841,7 @@ reactors run real-time; the datalogger, the RPC server, the web and
     killed in a loop.
 
 **WP11b deploy.** The RPC server and the datalogger in the deploy and
-campaign scripts, as WP11a; the new unit file; `chibio-web.service`
-removed on deploy.
+campaign scripts, as WP11a; the new unit file.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
@@ -2053,4 +2053,4 @@ decided its two blocking findings; the rest were applied as fixes.
 | I6 | The `watch_next` cursor couldn't detect an RPC server restart or a cursor outside the window | cursor with item counter, epoch and incarnation; `reload`; `max_wait` below the deadline; long polls count against the limits (7.4) |
 | I7 | The plan didn't match 7.4 | WP0b; WP13 split into WP13a–c with tests; WP6 and WP7 without adoption; new order (section 11) |
 | I8 | `history` unbounded; `chibioctl` lost its offline use | paged `history`, measured in V3; offline mode through `chibio-rpc --offline` (7.3) |
-| minor | the web's unit, `query`'s threads and its effect on the datalogger, the exit checkpoint, the WAL `TRUNCATE`, `publish_system`, a HAL ignoring EOF, pipe details | the web a supervisor child (7.2); section 6 and 7.4; `PASSIVE` exit checkpoint; `TRUNCATE` in the RPC server's end; health from the supervisor directly (Q3); bounded by the stop timeout; `pipe2`, fd 3, a watcher thread (7.4) |
+| minor | the web's unit, `query`'s threads and its effect on the datalogger, the exit checkpoint, the WAL `TRUNCATE`, `publish_system`, a HAL ignoring EOF, pipe details | the web stays its own unit (user, 2026-12-15; 7.2); section 6 and 7.4; `PASSIVE` exit checkpoint; `TRUNCATE` in the RPC server's end; health from the supervisor directly (Q3); bounded by the stop timeout; `pipe2`, fd 3, a watcher thread (7.4) |
