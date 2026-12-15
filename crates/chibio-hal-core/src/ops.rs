@@ -1289,7 +1289,7 @@ impl<B: Backend> Inner<B> {
         };
         let (jobs, paused) = jobs;
         let me = self.clone();
-        let parts = Join::new(jobs.len(), Box::new(move |r: HalResult<()>| {
+        let parts = Join::parts(jobs.len(), Box::new(move |r: HalResult<()>| {
             let t = me.now();
             for d in me.lock().devices.values_mut() {
                 d.complete_pending(None, t);

@@ -161,7 +161,7 @@ pub(crate) struct Join {
 
 impl Join {
     /// `n` parts that end in `finish` (at once if `n` is 0).
-    pub(crate) fn new(n: usize, finish: Done<()>) -> Vec<Done<()>> {
+    pub(crate) fn parts(n: usize, finish: Done<()>) -> Vec<Done<()>> {
         if n == 0 {
             finish(Ok(()));
             return Vec::new();
