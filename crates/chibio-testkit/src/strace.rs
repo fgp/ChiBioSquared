@@ -257,7 +257,7 @@ pub struct H1Obs {
 #[derive(Clone, Debug)]
 pub struct Context {
     pub class: HeaterClass,
-    /// `HalHealth::backend == Real` (needed for H1/H2; the host dry run
+    /// `HalInfo::backend == Real` (needed for H1/H2; the host dry run
     /// plans with `false` and does not execute).
     pub backend_real: bool,
     /// H0: `HEAT == 0` asserted on every targeted reactor just before.

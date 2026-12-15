@@ -30,11 +30,12 @@ use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig, Ser
 use chibio_cq::service::CallOptions;
 use chibio_cq::services::datastore::{ReactorDatastore, socket_path};
 use chibio_control::storage::DEFAULT_DATA_DIR;
-use chibio_rpc::client::{HalClient, SupervisorClient};
+use chibio_cq::services::hal::HalClient;
+use chibio_rpc::client::SupervisorClient;
 use chibio_rpc::runtime::RpcRuntime;
 use clap::Parser;
 
-/// Deadline of the reactor's polls of the HAL (`info`, `health`).
+/// Deadline of the reactor's polls of the HAL (`info`, `hal_info`).
 const HAL_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long a clean shutdown may take before the process leaves anyway.
 /// Must stay below the supervisor's `stop_grace` (30 s), which sends SIGKILL.
@@ -106,7 +107,7 @@ fn main() -> anyhow::Result<()> {
     let hal_socket = args
         .hal_socket
         .clone()
-        .unwrap_or_else(|| chibio_rpc::hal_socket(&socket_dir));
+        .unwrap_or_else(|| chibio_cq::services::hal::socket_path(&socket_dir));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         device = %device,
@@ -128,18 +129,18 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     let rt = RpcRuntime::new().context("RPC runtime")?;
-    // `info` and `health` are answered from memory by the HAL and polled
+    // `info` and `hal_info` are answered from memory by the HAL and polled
     // every 2 s: a short deadline, so three failed polls of a hung HAL pause
     // the run within ≈ 15 s rather than 3 × 30 s.
-    let hal_options = chibio_rpc::client::ClientOptions {
-        method_deadlines: [("info", HAL_POLL_DEADLINE), ("health", HAL_POLL_DEADLINE)]
+    let hal_options = CallOptions {
+        method_deadlines: [("info", HAL_POLL_DEADLINE), ("hal_info", HAL_POLL_DEADLINE)]
             .into_iter()
             .map(|(m, d)| (m.to_string(), d))
             .collect(),
         ..Default::default()
     };
     let hal: Arc<dyn Controller> =
-        Arc::new(HalClient::with_runtime(&hal_socket, rt.handle()).with_options(hal_options));
+        Arc::new(HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options));
     let ds_socket = args.datastore_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
     let datastore: Arc<dyn DatastoreLink> = Arc::new(
         ReactorDatastore::new(&ds_socket, format!("reactor-{device}")).with_options(CallOptions {

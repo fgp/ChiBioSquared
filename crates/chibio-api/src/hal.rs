@@ -5,8 +5,9 @@
 //! * `chibio-hal-core::HalCore<B: Backend>` — the one in-process
 //!   implementation, generic over a [`crate::backend::Backend`]: the real
 //!   hardware (`chibio-hal`) and the simulator (`chibio-sim`).
-//! * `chibio-rpc` clients — blocking facades over tarpc that implement the
-//!   same traits for other processes (docs/design.md, "Communication").
+//! * `chibio-cq`'s `HalClient` — the blocking client over the command queue
+//!   that implements the same traits for other processes
+//!   (docs/proposal-rpc-redesign.md, section 4).
 //!
 //! # Common rules for every method
 //! * **Blocking.** All methods block the calling thread until the operation is
@@ -70,6 +71,23 @@ pub enum FaultReason {
     /// slot is quarantined: no traffic except back-off re-probes (after 30 s,
     /// then 1 min, then every 5 min); other slots are unaffected.
     BusJam { detail: String },
+}
+
+impl FaultReason {
+    /// Cuts its texts to [`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT)
+    /// (where a fault is entered).
+    pub fn cut_texts(&mut self) {
+        use crate::limits::{MAX_EVENT_TEXT, cut_text};
+        match self {
+            FaultReason::DuplicateId { .. } => {}
+            FaultReason::OperationFailures { last_error: t, .. }
+            | FaultReason::InternalThermometer { detail: t }
+            | FaultReason::InitFailed { detail: t }
+            | FaultReason::BusJam { detail: t } => {
+                cut_text(t, MAX_EVENT_TEXT);
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for FaultReason {
@@ -136,23 +154,44 @@ pub enum SlotContent {
     Jammed { device_id: Option<DeviceId>, retry_in_s: u64 },
 }
 
-/// One slot in a [`ScanResult`] / [`HalHealth`].
+/// One slot's content, as [`HalAdmin::reprobe_slot`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotStatus {
     pub slot: Slot,
     pub content: SlotContent,
 }
 
-/// Result of [`Controller::scan`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScanResult {
-    /// All 8 slots, in order.
-    pub slots: Vec<SlotStatus>,
-    /// Every known device after the scan (present or not), as
-    /// [`Controller::devices`] would return.
-    pub devices: Vec<ReactorInfo>,
-    /// When the scan completed (HAL wall clock).
-    pub at: EpochMs,
+/// The state of a device without its details: [`ReactorState`] without the
+/// fault's reason (that is in [`Reactor::info`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    Ready,
+    Absent,
+    Faulted,
+}
+
+impl From<&ReactorState> for DeviceState {
+    fn from(s: &ReactorState) -> Self {
+        match s {
+            ReactorState::Ready => DeviceState::Ready,
+            ReactorState::Absent => DeviceState::Absent,
+            ReactorState::Faulted { .. } => DeviceState::Faulted,
+        }
+    }
+}
+
+/// One device in a slot, as [`Controller::devices`] and
+/// [`Controller::scan`] list it (about 50 B; at most one per slot). The
+/// live detail (leases, outputs, pumps, pulses, heater lock, counters, the
+/// fault's reason) is in [`Reactor::info`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub device_id: DeviceId,
+    pub slot: Slot,
+    pub state: DeviceState,
+    /// Detected at the last initialisation; `None` if never initialised.
+    pub led_version: Option<LedVersion>,
 }
 
 /// A lease as reported in [`ReactorInfo`].
@@ -474,42 +513,127 @@ pub struct WatchdogStatus {
     pub stopped_reason: Option<String>,
 }
 
-/// One per-slot executor (docs/hal.md, "Executor").
+/// An executor that made no progress for longer than
+/// `executor_stuck_after` (docs/hal.md, "Executor").
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExecutorStatus {
-    pub slot: Slot,
-    /// The operation running now, if any (e.g. `"measure_spectrum"`).
+pub struct StuckExecutor {
+    /// The operation it is stuck in (its fixed name, e.g. `"measure_spectrum"`).
     pub current_op: Option<String>,
-    /// How long the current operation has been running (seconds in JSON).
+    /// How long that operation has been running (seconds in JSON).
     #[serde(with = "secs")]
     pub busy_for: Duration,
     /// Queued operations.
     pub queue_len: u32,
-    /// The running job made no progress (no backend call returned, other
-    /// than with a bus jam or timeout) for longer than `executor_stuck_after`
-    /// (5 s): the HAL is unhealthy. `busy_for` alone may be longer.
-    pub stuck: bool,
 }
 
-/// Result of [`Controller::health`].
+/// One slot in [`HalHealth`]: its content and its executor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlotHealth {
+    pub slot: Slot,
+    pub content: SlotContent,
+    /// Set while the slot's executor is stuck: its running job made no
+    /// progress (no backend call returned, other than with a bus jam or
+    /// timeout) for longer than `executor_stuck_after` (5 s). The HAL is
+    /// unhealthy meanwhile.
+    pub stuck: Option<StuckExecutor>,
+}
+
+impl SlotHealth {
+    /// An upper bound of its encoded size (MessagePack, named fields), for
+    /// [`HalHealth::page`]: the fixed part generously, plus its texts.
+    pub fn size_bound(&self) -> usize {
+        let content = match &self.content {
+            SlotContent::Empty => 0,
+            SlotContent::Device { device_id } | SlotContent::Duplicate { device_id } => device_id.as_str().len(),
+            SlotContent::Unidentified { detail } => detail.len(),
+            SlotContent::Jammed { device_id, .. } => device_id.as_ref().map_or(0, |d| d.as_str().len()),
+        };
+        let stuck = self.stuck.as_ref().map_or(0, |s| s.current_op.as_ref().map_or(0, String::len));
+        160 + content + stuck
+    }
+}
+
+/// Result of [`Controller::health`]: the HAL's liveness and health, the
+/// supervisor's only (its liveness poll and the source of the `hal/…`
+/// keys it publishes). Paged by slot: the first page (`from: None`) holds
+/// the HAL-wide part, then the slots from `from` on until the message is
+/// full; `next` is the first slot not included. Normally one page (about
+/// 0.6 KB). The static configuration is in [`Controller::hal_info`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HalHealth {
-    pub backend: BackendKind,
-    /// `CARGO_PKG_VERSION` of the HAL binary.
-    pub version: String,
-    pub started_at: EpochMs,
-    #[serde(with = "secs")]
-    pub uptime: Duration,
-    /// The active safety configuration.
-    pub safety: SafetyConfig,
     /// Overall: all executors progressing, the bus not in `Fault` and no
     /// controlled power cycle. The watchdog toggles while healthy, and during
     /// a bus fault whenever the power is on to try again.
     pub healthy: bool,
-    pub bus: BusHealth,
-    pub watchdog: WatchdogStatus,
-    pub slots: Vec<SlotStatus>,
-    pub executors: Vec<ExecutorStatus>,
+    /// The bus, on the first page only.
+    pub bus: Option<BusHealth>,
+    /// The watchdog, on the first page only.
+    pub watchdog: Option<WatchdogStatus>,
+    /// Slots in order, from the page's first slot on.
+    pub slots: Vec<SlotHealth>,
+    /// The first slot not on this page: ask again with `from: next`.
+    pub next: Option<Slot>,
+}
+
+impl HalHealth {
+    /// What a page may hold, by the [`SlotHealth::size_bound`] estimates:
+    /// [`MAX_MESSAGE`](crate::limits::MAX_MESSAGE) less the reply header
+    /// and a margin.
+    pub const PAGE_BUDGET: usize = crate::limits::MAX_MESSAGE - 256;
+
+    /// The page of a `health(from)` reply: with `from: None` the HAL-wide
+    /// part and the slots from the first on, else the slots from `from` on;
+    /// slots until the page is full ([`PAGE_BUDGET`](Self::PAGE_BUDGET)),
+    /// at least one. `slots` are ordered by slot; their texts (and `bus`'s
+    /// and `watchdog`'s) are cut to
+    /// [`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT) already.
+    pub fn page(
+        healthy: bool,
+        bus: BusHealth,
+        watchdog: WatchdogStatus,
+        slots: Vec<SlotHealth>,
+        from: Option<Slot>,
+    ) -> HalHealth {
+        let first = from.is_none();
+        let mut used = if first {
+            256 + bus.last_error.as_ref().map_or(0, String::len)
+                + watchdog.stopped_reason.as_ref().map_or(0, String::len)
+        } else {
+            64
+        };
+        let mut page = Vec::new();
+        let mut next = None;
+        for s in slots.into_iter().filter(|s| from.is_none_or(|f| s.slot >= f)) {
+            let cost = s.size_bound();
+            if !page.is_empty() && used + cost > Self::PAGE_BUDGET {
+                next = Some(s.slot);
+                break;
+            }
+            used += cost;
+            page.push(s);
+        }
+        HalHealth {
+            healthy,
+            bus: first.then_some(bus),
+            watchdog: first.then_some(watchdog),
+            slots: page,
+            next,
+        }
+    }
+}
+
+/// Result of [`Controller::hal_info`]: the HAL's static configuration
+/// (about 500 B), read once. A changed `started_at` means the HAL
+/// restarted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HalInfo {
+    pub backend: BackendKind,
+    /// `CARGO_PKG_VERSION` of the HAL binary.
+    pub version: String,
+    /// When the HAL process started (its wall clock then).
+    pub started_at: EpochMs,
+    /// The active safety configuration.
+    pub safety: SafetyConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +771,29 @@ impl HalError {
     pub fn invalid(message: impl Into<String>) -> Self {
         HalError::InvalidArgument { message: message.into() }
     }
+
+    /// The error with its texts cut to
+    /// [`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT) (a reply's error
+    /// text; proposal 4.2).
+    pub fn cut_texts(mut self) -> Self {
+        use crate::limits::{MAX_EVENT_TEXT, cut_text};
+        match &mut self {
+            HalError::Faulted { reason, .. } => reason.cut_texts(),
+            HalError::LeaseConflict { holder: m, .. }
+            | HalError::InvalidArgument { message: m }
+            | HalError::Bus { message: m }
+            | HalError::Unavailable { message: m }
+            | HalError::Timeout { message: m }
+            | HalError::Internal { message: m } => {
+                cut_text(m, MAX_EVENT_TEXT);
+            }
+            HalError::Absent { .. }
+            | HalError::LeaseExpired { .. }
+            | HalError::NotLeased { .. }
+            | HalError::HeaterLocked { .. } => {}
+        }
+        self
+    }
 }
 
 /// Result alias for HAL operations.
@@ -659,9 +806,12 @@ pub type HalResult<T> = Result<T, HalError>;
 /// Device-level entry point of the HAL (used by the supervisor and by
 /// reactor processes to obtain their [`Reactor`]).
 pub trait Controller: Send + Sync {
-    /// All known devices, present or not, ordered by device ID. Does not touch
-    /// the bus.
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>>;
+    /// The devices in a slot (`Ready` or `Faulted`; at most one per slot),
+    /// ordered by slot. A duplicate id is listed in each of its slots
+    /// (`Faulted`), a jammed slot with the device it had. Does not touch
+    /// the bus. A device known but `Absent` isn't listed;
+    /// [`Reactor::info`] still answers for it.
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>>;
 
     /// A handle for `id`, routed to whatever slot the device is in at the time
     /// of each call. Never fails: if the device is not present, the handle's
@@ -673,10 +823,15 @@ pub trait Controller: Send + Sync {
     /// Ready or moved (bumping `boot_epoch`). Duplicate IDs fault all the
     /// slots involved. Takes up to a few seconds (LED detection per newly
     /// initialised reactor). Concurrent calls are coalesced into one scan.
-    fn scan(&self) -> HalResult<ScanResult>;
+    /// Returns the devices in a slot afterwards, as [`devices`](Self::devices).
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>>;
 
-    /// HAL health; does not touch the bus.
-    fn health(&self) -> HalResult<HalHealth>;
+    /// HAL health, the page from `from` on (see [`HalHealth`]); does not
+    /// touch the bus.
+    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth>;
+
+    /// The HAL's static configuration; does not touch the bus.
+    fn hal_info(&self) -> HalResult<HalInfo>;
 }
 
 /// One reactor, addressed by device ID (docs/hal.md, "Interface"). Obtained from

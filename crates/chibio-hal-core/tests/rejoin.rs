@@ -31,7 +31,7 @@ fn state(r: &Rig, dev: &str) -> ReactorState {
 
 fn content(r: &Rig, slot: Slot) -> SlotContent {
     r.hal
-        .health()
+        .health(None)
         .unwrap()
         .slots
         .into_iter()
@@ -159,7 +159,7 @@ fn power_off_long_enough_counts_as_the_controlled_power_cycle() {
     let h = stall_op(&r, Slot::M1, ID1, ms(2300), |_| {});
     let t = std::time::Instant::now();
     while t.elapsed() < ms(2100) {
-        if let Some(why) = r.hal.health().unwrap().watchdog.stopped_reason {
+        if let Some(why) = r.hal.health(None).unwrap().watchdog.unwrap().stopped_reason {
             assert!(
                 !why.contains("controlled power cycle"),
                 "an extra power cycle although the power was off already: {why}"

@@ -964,39 +964,6 @@ impl Drop for HoldGuard {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Request deadline
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    static REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-/// Runs `f` with `deadline` as the calling thread's *request deadline*: the
-/// time after which the client that issued the current request has given up.
-/// The RPC server sets it around the blocking implementation of every
-/// non-safety request; the HAL core reads it ([`request_deadline`]) and does
-/// not start (and stops waiting for) device operations whose request is
-/// already dead, so a request that timed out cannot act later. Safety paths
-/// (all-off, pump stops) never set it. The previous value is restored when
-/// `f` returns or unwinds.
-pub fn with_request_deadline<R>(deadline: Option<Instant>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Instant>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REQUEST_DEADLINE.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(REQUEST_DEADLINE.with(|c| c.replace(deadline)));
-    f()
-}
-
-/// The calling thread's request deadline, if the current call runs on behalf
-/// of a request with one ([`with_request_deadline`]).
-pub fn request_deadline() -> Option<Instant> {
-    REQUEST_DEADLINE.with(|c| c.get())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -51,7 +51,8 @@ use chibio_api::ids::{DeviceId, Output, PumpId};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{VarName, VarSnapshot};
 use chibio_clock::EpochMs;
-use chibio_rpc::client::{HalClient, ReactorClient, SupervisorClient};
+use chibio_cq::services::hal::HalClient;
+use chibio_rpc::client::{ReactorClient, SupervisorClient};
 
 use crate::fault::Fault;
 use crate::inproc::std_scripts;
@@ -416,13 +417,14 @@ impl StackRig {
         }
         let ctl = Duration::from_secs(20);
         let obs = opts.rpc_deadline;
-        let hal_path = chibio_rpc::hal_socket(sock.path());
+        // The external socket, like `chibioctl hal`.
+        let hal_path = chibio_cq::services::hal::ext_socket_path(sock.path());
         let sup_path = chibio_rpc::control_socket(sock.path());
         let mut rig = StackRig {
             sup_obs: SupervisorClient::new(&sup_path).with_deadline(obs),
             sup_ctl: SupervisorClient::new(&sup_path).with_deadline(ctl),
-            hal: HalClient::new(&hal_path).with_deadline(obs),
-            hal_ctl: HalClient::new(&hal_path).with_deadline(ctl),
+            hal: HalClient::new(&hal_path, "stack-rig/obs").with_deadline(obs),
+            hal_ctl: HalClient::new(&hal_path, "stack-rig").with_deadline(ctl),
             opts,
             _tmp: tmp,
             sock,
@@ -477,7 +479,7 @@ impl StackRig {
             rig.reactors_obs.push(ReactorClient::new(&p).with_deadline(obs));
             rig.reactors_ctl.push(ReactorClient::new(&p).with_deadline(ctl));
         }
-        rig.safety = rig.hal_ctl.health().map_err(|e| err("hal health", e))?.safety;
+        rig.safety = rig.hal_ctl.hal_info().map_err(|e| err("hal_info", e))?.safety;
         rig.sup_ctl
             .create_experiment(CreateExperiment { name: "stack rig".into(), confirm_time: None, default_config: None })
             .map_err(|e| err("create_experiment", e))?;
@@ -1264,10 +1266,10 @@ impl Rig for StackRig {
 
         // The HAL.
         let hal_up = !self.stopped.contains("hal");
-        let health: Option<HalHealth> = if hal_up { self.hal.health().ok() } else { None };
+        let health: Option<HalHealth> = if hal_up { self.hal.health(None).ok() } else { None };
         let hal_reachable = health.is_some();
         let (kicks, healthy) = match (&health, self.hal_gap) {
-            (Some(h), false) => (Some(h.watchdog.kicks), Some(h.healthy)),
+            (Some(h), false) => (h.watchdog.as_ref().map(|w| w.kicks), Some(h.healthy)),
             _ => (None, None),
         };
         if hal_reachable {
@@ -1348,9 +1350,9 @@ impl Rig for StackRig {
         self.trace.push(Sample {
             t,
             hal_reachable,
-            kicks: health.as_ref().map(|h| h.watchdog.kicks),
+            kicks: health.as_ref().and_then(|h| h.watchdog.as_ref()).map(|w| w.kicks),
             hal_healthy: health.as_ref().map(|h| h.healthy),
-            stopped_reason: health.as_ref().and_then(|h| h.watchdog.stopped_reason.clone()),
+            stopped_reason: health.as_ref().and_then(|h| h.watchdog.as_ref()).and_then(|w| w.stopped_reason.clone()),
             pids,
             reactors: samples,
         });

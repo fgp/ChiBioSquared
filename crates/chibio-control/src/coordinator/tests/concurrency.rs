@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use chibio_api::control::ControlError;
 use chibio_api::hal::{
-    Controller, HalHealth, HalResult, LeaseGrant, Reactor, ReactorInfo, ScanResult, Spectrum,
+    Controller, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor, ReactorInfo, Spectrum,
     SpectrumRequest, Temperatures,
 };
 use chibio_api::ids::{DeviceId, Direction, LeaseId, PumpId, Resource};
@@ -67,7 +67,7 @@ struct GatedReactor {
 }
 
 impl Controller for GatedHal {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.devices()
     }
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
@@ -76,11 +76,14 @@ impl Controller for GatedHal {
             gate: self.gate.clone(),
         })
     }
-    fn scan(&self) -> HalResult<ScanResult> {
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.scan()
     }
-    fn health(&self) -> HalResult<HalHealth> {
-        self.inner.health()
+    fn health(&self, from: Option<chibio_api::Slot>) -> HalResult<HalHealth> {
+        self.inner.health(from)
+    }
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        self.inner.hal_info()
     }
 }
 

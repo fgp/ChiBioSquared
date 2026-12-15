@@ -427,3 +427,244 @@ fn splitting_with_maximal_items() {
     }
     assert_eq!(back, records);
 }
+
+// ---------------------------------------------------------------------------
+// HAL (WP3)
+// ---------------------------------------------------------------------------
+
+fn reply_size<T: Serialize>(v: &T) -> usize {
+    REPLY_HEADER + encode(v).unwrap().len()
+}
+
+fn text(n: usize) -> String {
+    "t".repeat(n)
+}
+
+fn max_fault() -> chibio_api::hal::FaultReason {
+    chibio_api::hal::FaultReason::OperationFailures { consecutive: u32::MAX, last_error: text(MAX_EVENT_TEXT) }
+}
+
+/// A Ready reactor with every resource in its own lease with the longest
+/// holder, every output on with a TTL, every pump running, a pulse on
+/// every output and the heater locked: more than a real reactor can have
+/// at once. (A faulted reactor has no leases, outputs or runs: entering
+/// the fault drops them; see `faulted_reactor_info`.)
+fn max_reactor_info() -> chibio_api::hal::ReactorInfo {
+    use chibio_api::hal::*;
+    use chibio_api::ids::{Direction, LeaseId, Output, PumpId, Resource};
+    use chibio_api::limits::MAX_HOLDER_NAME;
+    use chibio_api::safety::{HeaterLock, HeaterLockReason};
+    let d = std::time::Duration::from_secs(u32::MAX as u64);
+    ReactorInfo {
+        device_id: device(1),
+        slot: Some(Slot::M7),
+        state: ReactorState::Ready,
+        led_version: Some(LedVersion::V2),
+        boot_epoch: u64::MAX,
+        leases: Resource::all()
+            .enumerate()
+            .map(|(i, r)| LeaseInfo {
+                id: LeaseId(u64::MAX - i as u64),
+                holder: "h".repeat(MAX_HOLDER_NAME),
+                resources: vec![r],
+                expires_in: d,
+            })
+            .collect(),
+        outputs: Output::ALL
+            .iter()
+            .map(|&output| OutputState { output, level: 0.123456789, ttl_remaining: Some(d), spinning_up: true })
+            .collect(),
+        pumps: PumpId::ALL
+            .iter()
+            .map(|&pump| PumpRun { pump, direction: Direction::Reverse, remaining: d })
+            .collect(),
+        pulses: Output::ALL.iter().map(|&output| PulseRun { output, level: 0.123456789, remaining: d }).collect(),
+        heater_lock: Some(HeaterLock {
+            reason: HeaterLockReason::OverTemperature { ir_c: f64::MAX, cutoff_c: f64::MAX },
+            since: EpochMs(i64::MAX),
+        }),
+        consecutive_failures: u32::MAX,
+        last_ok: Some(EpochMs(i64::MAX)),
+    }
+}
+
+/// The largest faulted reactor: the longest fault, the heater locked.
+fn faulted_reactor_info() -> chibio_api::hal::ReactorInfo {
+    use chibio_api::hal::ReactorState;
+    chibio_api::hal::ReactorInfo {
+        state: ReactorState::Faulted { reason: max_fault() },
+        leases: Vec::new(),
+        outputs: Vec::new(),
+        pumps: Vec::new(),
+        pulses: Vec::new(),
+        ..max_reactor_info()
+    }
+}
+
+#[test]
+fn largest_hal_messages_fit() {
+    use chibio_api::fault::{ActiveFault, FaultId, FaultKind, FaultPhase, FaultSpec, FaultTarget};
+    use chibio_api::hal::*;
+    use chibio_api::ids::{Direction, LeaseId, Output, PumpId, Resource};
+    use chibio_api::limits::{MAX_ACTIVE_FAULTS, MAX_EVENTS_PER_WAIT, MAX_HOLDER_NAME};
+    use chibio_api::safety::SafetyConfig;
+    let mut sizes = Vec::new();
+    let mut check = |name: &str, n: usize| {
+        sizes.push(format!("{name}: {n} B"));
+        assert!(n <= MAX_MESSAGE, "{name}: {n} B");
+    };
+
+    // Replies.
+    let info = max_reactor_info();
+    round_trip(&info);
+    check("ReactorInfo (info, reset_fault), Ready", reply_size(&info));
+    check("ReactorInfo, Faulted", reply_size(&faulted_reactor_info()));
+    let summaries: Vec<DeviceSummary> = Slot::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &slot)| DeviceSummary {
+            device_id: device(i),
+            slot,
+            state: DeviceState::Faulted,
+            led_version: Some(LedVersion::V2),
+        })
+        .collect();
+    round_trip(&summaries);
+    check("devices/scan (8 x DeviceSummary)", reply_size(&summaries));
+    let hal_info = HalInfo {
+        backend: BackendKind::Real,
+        version: text(32),
+        started_at: EpochMs(i64::MAX),
+        safety: SafetyConfig::default(),
+    };
+    round_trip(&hal_info);
+    check("hal_info", reply_size(&hal_info));
+
+    // health: every slot with the longest content and a stuck executor,
+    // the longest bus and watchdog texts; paged.
+    let slots: Vec<SlotHealth> = Slot::ALL
+        .iter()
+        .map(|&slot| SlotHealth {
+            slot,
+            content: SlotContent::Unidentified { detail: text(MAX_EVENT_TEXT) },
+            stuck: Some(StuckExecutor {
+                current_op: Some(text(32)),
+                busy_for: std::time::Duration::from_secs(u32::MAX as u64),
+                queue_len: u32::MAX,
+            }),
+        })
+        .collect();
+    let bus = BusHealth {
+        state: BusState::Fault,
+        mux_resets: u64::MAX,
+        transient_errors: u64::MAX,
+        failed_bursts: u64::MAX,
+        unusable_for: Some(std::time::Duration::from_secs(u32::MAX as u64)),
+        last_error: Some(text(MAX_EVENT_TEXT)),
+    };
+    let watchdog = WatchdogStatus { enabled: true, kicking: false, kicks: u64::MAX, stopped_reason: Some(text(MAX_EVENT_TEXT)) };
+    let mut from = None;
+    let mut pages = 0;
+    let mut seen = 0;
+    loop {
+        let page = HalHealth::page(false, bus.clone(), watchdog.clone(), slots.clone(), from);
+        round_trip(&page);
+        assert!(!page.slots.is_empty());
+        seen += page.slots.len();
+        pages += 1;
+        check(&format!("health page {pages} ({} slots)", page.slots.len()), reply_size(&page));
+        match page.next {
+            Some(s) => from = Some(s),
+            None => break,
+        }
+    }
+    assert_eq!(seen, 8, "every slot on exactly one page");
+
+    let events = ActionEvents {
+        instance_id: u64::MAX,
+        events: (0..MAX_EVENTS_PER_WAIT)
+            .map(|i| ActionCompletion {
+                seq: u64::MAX - i as u64,
+                tag: u64::MAX,
+                action: TimedAction::Pulse { output: Output::Laser650, level: 0.123456789 },
+                requested: std::time::Duration::from_secs(u32::MAX as u64),
+                ran: std::time::Duration::from_secs(u32::MAX as u64),
+                age: std::time::Duration::from_secs(u32::MAX as u64),
+                reason: CompletionReason::LeaseLost,
+            })
+            .collect(),
+        truncated: true,
+    };
+    round_trip(&events);
+    check("wait_events (16 completions)", reply_size(&events));
+
+    let faults: Vec<ActiveFault> = (0..MAX_ACTIVE_FAULTS)
+        .map(|i| ActiveFault {
+            id: FaultId(u64::MAX - i as u64),
+            spec: FaultSpec::new(
+                FaultTarget::Device { device: device(i) },
+                FaultKind::Hang { timeout: Some(std::time::Duration::from_secs(u32::MAX as u64)) },
+            ),
+            phase: FaultPhase::Pending,
+            hits: u32::MAX,
+        })
+        .collect();
+    check("fault_list (16 faults)", reply_size(&faults));
+
+    let grant = LeaseGrant {
+        lease: LeaseId(u64::MAX),
+        duration: std::time::Duration::from_secs(u32::MAX as u64),
+        boot_epoch: u64::MAX,
+    };
+    check("acquire/renew reply", reply_size(&grant));
+    check(
+        "reprobe_slot reply",
+        reply_size(&SlotStatus { slot: Slot::M7, content: SlotContent::Unidentified { detail: text(MAX_EVENT_TEXT) } }),
+    );
+
+    // Error replies: the longest of each kind of text.
+    let errors = [
+        HalError::Faulted { device_id: device(1), reason: max_fault() },
+        HalError::LeaseConflict { resource: Resource::Pump(PumpId::P4), holder: "h".repeat(MAX_HOLDER_NAME) },
+        HalError::Internal { message: text(5000) }.cut_texts(),
+        HalError::InvalidArgument { message: text(5000) }.cut_texts(),
+    ];
+    for e in &errors {
+        round_trip(e);
+        check(&format!("error {:?}", std::mem::discriminant(e)), reply_size(e));
+    }
+
+    // Requests (the largest arguments).
+    let levels: Vec<OutputLevel> = Output::ALL.iter().map(|&o| OutputLevel::new(o, 0.123456789)).collect();
+    check(
+        "set_outputs",
+        REQUEST_HEADER
+            + encode(&(device(1), LeaseId(u64::MAX), levels, Some(std::time::Duration::from_secs(u32::MAX as u64)), u64::MAX))
+                .unwrap()
+                .len(),
+    );
+    let resources: Vec<Resource> = Resource::all().collect();
+    check(
+        "acquire",
+        REQUEST_HEADER
+            + encode(&(device(1), "h".repeat(MAX_HOLDER_NAME), resources, std::time::Duration::from_secs(u32::MAX as u64)))
+                .unwrap()
+                .len(),
+    );
+    check(
+        "run_pump",
+        REQUEST_HEADER
+            + encode(&(
+                device(1),
+                LeaseId(u64::MAX),
+                PumpId::P4,
+                Direction::Reverse,
+                std::time::Duration::from_secs(u32::MAX as u64),
+                Some(u64::MAX),
+                u64::MAX,
+            ))
+            .unwrap()
+            .len(),
+    );
+    println!("{}", sizes.join("\n"));
+}

@@ -138,7 +138,7 @@ fn per_method_override() {
     opts.method_deadlines.insert("health".into(), Duration::from_millis(100));
     let client = HalClient::with_runtime(h.hal_path(), h.rt.handle()).with_options(opts);
     hal.beh.set_delay(Duration::from_millis(400));
-    assert!(matches!(client.health().unwrap_err(), HalError::Timeout { .. }));
+    assert!(matches!(client.health(None).unwrap_err(), HalError::Timeout { .. }));
     // other methods keep their default (2 s)
     assert!(client.devices().is_ok());
 }
@@ -148,7 +148,7 @@ fn nothing_listening_is_unavailable() {
     let h = Harness::new();
     let t = Instant::now();
     let hc = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    let e = hc.health().unwrap_err();
+    let e = hc.health(None).unwrap_err();
     assert!(matches!(e, HalError::Unavailable { .. }), "{e:?}");
     let rcl = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
     assert!(matches!(rcl.ping().unwrap_err(), ControlError::Unavailable { .. }));
@@ -172,7 +172,7 @@ fn server_dies_mid_call() {
     let hal = FakeHal::new();
     let srv = h.start_hal(&hal);
     let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
     hal.beh.set_delay(Duration::from_secs(5));
 
     let c2 = client.clone();
@@ -194,23 +194,23 @@ fn reconnects_after_server_restart_without_retrying() {
     let hal = FakeHal::new();
     let srv = h.start_hal(&hal);
     let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
 
     // 1. server gone: Unavailable
     srv.shutdown();
-    assert!(matches!(client.health().unwrap_err(), HalError::Unavailable { .. }));
+    assert!(matches!(client.health(None).unwrap_err(), HalError::Unavailable { .. }));
     // 2. restarted (a new instance): the next call reconnects transparently
     let hal2 = FakeHal::new();
     let srv2 = h.start_hal(&hal2);
-    assert!(client.health().is_ok());
-    assert_eq!(hal2.beh.calls(), vec!["health"]);
+    assert!(client.health(None).is_ok());
+    assert_eq!(hal2.beh.calls(), vec!["health None"]);
 
     // 3. restart while the client is idle: the first call after it succeeds
     srv2.shutdown();
     let hal3 = FakeHal::new();
     let _srv3 = h.start_hal(&hal3);
     std::thread::sleep(Duration::from_millis(100));
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
 
     // 4. a call interrupted by the restart is NOT repeated on the new server
     hal3.beh.set_delay(Duration::from_millis(500));
@@ -280,7 +280,7 @@ fn concurrent_clients_and_shared_client() {
             for _ in 0..40 {
                 let info = c.reactor(&id).info().unwrap();
                 assert_eq!(info.device_id, id, "responses must not be mixed up");
-                assert_eq!(c.devices().unwrap().len(), device_list().len());
+                assert_eq!(c.devices().unwrap().len(), device_summaries().len());
             }
         }));
     }
@@ -296,13 +296,13 @@ fn calls_are_served_in_parallel() {
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
     let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
     hal.beh.set_delay(Duration::from_millis(200));
     let t = Instant::now();
     let threads: Vec<_> = (0..16)
         .map(|_| {
             let c = client.clone();
-            std::thread::spawn(move || c.health().unwrap())
+            std::thread::spawn(move || c.health(None).unwrap())
         })
         .collect();
     for t in threads {
@@ -320,13 +320,13 @@ fn requests_beyond_the_in_flight_limit_are_rejected_as_busy() {
     let hal = FakeHal::new();
     let _srv = h.start_hal(&hal);
     let client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
     hal.beh.set_delay(Duration::from_millis(300));
     let before = hal.beh.entered.load(Ordering::SeqCst);
     let threads: Vec<_> = (0..70)
         .map(|_| {
             let c = client.with_deadline(Duration::from_secs(10));
-            std::thread::spawn(move || c.health())
+            std::thread::spawn(move || c.health(None))
         })
         .collect();
     let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
@@ -338,7 +338,7 @@ fn requests_beyond_the_in_flight_limit_are_rejected_as_busy() {
     assert_eq!(hal.beh.entered.load(Ordering::SeqCst) - before, ok);
     // and the connection is fine afterwards
     hal.beh.set_delay(Duration::ZERO);
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
 }
 
 /// The blocking facades work from any thread: inside a current-thread
@@ -354,24 +354,24 @@ fn blocking_facade_works_inside_tokio_contexts() {
 
     let ct = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let c = client.clone();
-    assert!(ct.block_on(async move { c.health() }).is_ok());
+    assert!(ct.block_on(async move { c.health(None) }).is_ok());
 
     // On the facade's own runtime: occupy every worker with blocking calls.
     let mut tasks = Vec::new();
     for _ in 0..4 {
         let c = client.clone();
-        tasks.push(h.rt.handle().spawn(async move { c.health().map(|_| ()) }));
+        tasks.push(h.rt.handle().spawn(async move { c.health(None).map(|_| ()) }));
     }
     for t in tasks {
         assert!(h.rt.handle().block_on(t).unwrap().is_ok());
     }
 
     let c = client.clone();
-    let r = h.rt.handle().block_on(async move { tokio::task::spawn_blocking(move || c.health()).await.unwrap() });
+    let r = h.rt.handle().block_on(async move { tokio::task::spawn_blocking(move || c.health(None)).await.unwrap() });
     assert!(r.is_ok());
 
     // And still from a plain thread afterwards (same connection).
-    assert!(client.health().is_ok());
+    assert!(client.health(None).is_ok());
 }
 
 /// A server handler (on the blocking pool) that calls another server through
@@ -385,7 +385,7 @@ fn blocking_facade_inside_a_handler() {
     let rc = FakeReactorControl::new();
     let hal_client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
     *rc.on_ping.lock().unwrap() = Some(Box::new(move || {
-        hal_client.health().map(|_| ()).map_err(ControlError::from)
+        hal_client.health(None).map(|_| ()).map_err(ControlError::from)
     }));
     let _rc_srv = h.start_reactor(&rc);
     let client = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());

@@ -48,7 +48,7 @@ use chibio_api::control::{
     ScriptInfo, SystemHealth,
 };
 use chibio_api::data::ExperimentFile;
-use chibio_api::hal::{Controller, HalAdmin, HalError, ReactorInfo, ReactorState, ScanResult};
+use chibio_api::hal::{Controller, DeviceState, DeviceSummary, HalAdmin, HalError, HalHealth};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::TimeStatus;
 use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
@@ -57,10 +57,11 @@ use chibio_control::library::ScriptLibrary;
 use chibio_control::storage::{ExperimentStore, Io, Layout, StorageError};
 use chibio_cq::services::datastore::{SupervisorDatastore, socket_path as datastore_socket};
 use chibio_store_read::SystemPublish;
-use chibio_rpc::client::{HalClient, ReactorClient};
+use chibio_cq::services::hal::HalClient;
+use chibio_rpc::client::ReactorClient;
 use tokio::runtime::Handle;
 
-use crate::children::{Backoff, Proc, proc_cmdline, socket_peer_pid};
+use crate::children::{Backoff, Proc, proc_cmdline};
 use crate::trust::{
     ConfirmationFile, NtpProbe, TrustEvent, TrustTracker, boot_id,
 };
@@ -259,9 +260,9 @@ pub struct Supervisor {
     trust: Mutex<TrustTracker>,
     hal_child: Mutex<HalChild>,
     hal_op: Mutex<()>,
-    scan_op: Coalescer<ScanResult>,
+    scan_op: Coalescer<Vec<DeviceSummary>>,
     rescan_requested: AtomicBool,
-    hal_devices: Mutex<BTreeMap<DeviceId, ReactorInfo>>,
+    hal_devices: Mutex<BTreeMap<DeviceId, DeviceSummary>>,
     reactors: Mutex<BTreeMap<DeviceId, Arc<ReactorChild>>>,
     current: Mutex<Option<ExperimentFile>>,
     exp_op: RwLock<()>,
@@ -341,7 +342,7 @@ impl Supervisor {
         let ntp = NtpProbe::new(&cfg.ntp_flag, cfg.timedatectl);
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
-        let hal = HalClient::with_runtime(chibio_rpc::hal_socket(&cfg.socket_dir), rt.clone());
+        let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
         let datastore = SupervisorDatastore::new(datastore_socket(&cfg.socket_dir), "supervisor").with_options(
             chibio_cq::service::CallOptions {
                 method_deadlines: ["open_experiment", "close_experiment"]
@@ -496,8 +497,8 @@ impl Supervisor {
                 };
             }
             if h.proc.is_none() && now >= h.next_spawn {
-                let sock = chibio_rpc::hal_socket(&self.cfg.socket_dir);
-                let adopt = socket_peer_pid(&sock)
+                let sock = chibio_cq::services::hal::socket_path(&self.cfg.socket_dir);
+                let adopt = hal_peer_pid(&sock)
                     .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-hal")));
                 let spawned = match adopt {
                     Some(pid) => {
@@ -545,7 +546,7 @@ impl Supervisor {
         if !poll_due {
             return;
         }
-        let health = self.hal.with_deadline(chibio_rpc::deadlines::LIVENESS).health();
+        let health = self.hal.with_deadline(chibio_rpc::deadlines::LIVENESS).hal_info();
         let mut h = lock(&self.hal_child);
         let Some(pid) = h.proc.as_ref().map(Proc::pid) else {
             return;
@@ -834,29 +835,25 @@ impl Supervisor {
         }
     }
 
-    fn do_rescan(self: &Arc<Self>) -> Result<ScanResult, HalError> {
+    fn do_rescan(self: &Arc<Self>) -> Result<Vec<DeviceSummary>, HalError> {
         self.scan_op.run(|| {
             let r = self.hal.scan()?;
-            self.ensure_reactors(&r.devices);
+            self.ensure_reactors(&r);
             Ok(r)
         })
     }
 
-    /// Records the HAL's device list and starts a reactor process for every
-    /// present device that has none.
-    fn ensure_reactors(self: &Arc<Self>, devices: &[ReactorInfo]) {
-        {
-            let mut m = lock(&self.hal_devices);
-            for d in devices {
-                m.insert(d.device_id.clone(), d.clone());
-            }
-        }
+    /// Records the HAL's device list (the devices in a slot; one not in it
+    /// is absent) and starts a reactor process for every present device
+    /// that has none.
+    fn ensure_reactors(self: &Arc<Self>, devices: &[DeviceSummary]) {
+        *lock(&self.hal_devices) = devices.iter().map(|d| (d.device_id.clone(), d.clone())).collect();
         if self.stopping() {
             return;
         }
         let mut reactors = lock(&self.reactors);
         for d in devices {
-            if d.state == ReactorState::Absent || reactors.contains_key(&d.device_id) {
+            if d.state == DeviceState::Absent || reactors.contains_key(&d.device_id) {
                 continue;
             }
             tracing::info!(device = %d.device_id, slot = ?d.slot, "new device: starting its reactor process");
@@ -1379,11 +1376,17 @@ impl Supervisor {
     fn health_now(&self) -> SystemHealth {
         // Well inside the caller's deadline, so a hung HAL shows up as "HAL
         // not reachable" instead of a timeout of this call.
-        let hal = if self.hal_ready() { self.hal.with_deadline(Duration::from_secs(5)).health().ok() } else { None };
+        let (hal, hal_info) = if self.hal_ready() {
+            let c = self.hal.with_deadline(Duration::from_secs(5));
+            (hal_health(&c), c.hal_info().ok())
+        } else {
+            (None, None)
+        };
         let experiment = lock(&self.current).clone().map(|e| self.info(e, true));
         SystemHealth {
             hal_process: lock(&self.hal_child).state.clone(),
             hal,
+            hal_info,
             reactors: self.list_reactors_now(),
             time: self.time_status_now(),
             experiment,
@@ -1397,14 +1400,36 @@ impl Supervisor {
         let i = lock(&r.inner);
         ReactorEntry {
             device_id: r.device.clone(),
-            slot: info.as_ref().and_then(|d| d.slot),
+            slot: info.as_ref().map(|d| d.slot),
             name: names.get(&r.device).cloned(),
-            hal_state: info.map(|d| d.state).unwrap_or(ReactorState::Absent),
+            hal_state: info.map_or(DeviceState::Absent, |d| d.state),
             process: i.state.clone(),
             socket: r.socket.display().to_string(),
             run_state: i.last_status.as_ref().map(|s| s.run_state.clone()),
         }
     }
+}
+
+/// The HAL's health, all its pages in one (`SystemHealth::hal`); `None`
+/// if a page fails.
+fn hal_health(hal: &HalClient) -> Option<HalHealth> {
+    let mut h = hal.health(None).ok()?;
+    // At most one page per slot.
+    for _ in 0..chibio_api::Slot::ALL.len() {
+        let Some(from) = h.next.take() else { break };
+        let page = hal.health(Some(from)).ok()?;
+        h.slots.extend(page.slots);
+        h.next = page.next;
+    }
+    Some(h)
+}
+
+/// The pid of the process serving the HAL socket `path` (a command-queue
+/// socket), if one does.
+fn hal_peer_pid(path: &std::path::Path) -> Option<u32> {
+    use std::os::fd::AsFd;
+    let fd = chibio_cq::sock::connect(path, Duration::from_millis(100), 4096).ok()?;
+    chibio_cq::sock::peer_pid(fd.as_fd()).filter(|&p| p > 0)
 }
 
 fn short(d: &DeviceId) -> String {
@@ -1475,7 +1500,7 @@ impl ControlService for Served {
         Ok(self.0.list_reactors_now())
     }
 
-    fn rescan(&self) -> ControlResult<ScanResult> {
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         if !self.0.hal_ready() {
             return Err(ControlError::Unavailable {
                 message: "the HAL is not running".into(),

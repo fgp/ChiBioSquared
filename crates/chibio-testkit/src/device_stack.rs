@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{ReactorControl, RunState};
-use chibio_api::hal::{BackendKind, OutputLevel, Controller, HalAdmin, HalHealth, Reactor as _, ReactorState};
+use chibio_api::hal::{BackendKind, OutputLevel, Controller, HalAdmin, HalInfo, Reactor as _, ReactorState};
 use chibio_api::ids::{DeviceId, Led, Output, Resource};
 use chibio_api::safety::{SafetyConfig};
 use chibio_api::vars::Value;
@@ -452,7 +452,7 @@ impl StackDeviceRig {
         }
         let real = opts.real_backend;
         let st = StackRig::start(opts).map_err(|e| format!("starting the stack: {e}"))?;
-        let h = st.hal().health().map_err(|e| format!("HalHealth: {e}"))?;
+        let h = st.hal().hal_info().map_err(|e| format!("HalInfo: {e}"))?;
         let backend_ok = (h.backend == BackendKind::Real) == real;
         self.checker = Some(Checker::new(st.safety(), waived));
         self.stack = Some(st);
@@ -1349,8 +1349,8 @@ impl DeviceRig for StackDeviceRig {
         self.logs.clear();
     }
 
-    fn health(&mut self) -> Result<HalHealth, String> {
-        self.stack()?.hal_quick().health().map_err(|e| e.to_string())
+    fn hal_info(&mut self) -> Result<HalInfo, String> {
+        self.stack()?.hal_quick().hal_info().map_err(|e| e.to_string())
     }
 
     fn hal_pid(&mut self) -> Result<u32, String> {

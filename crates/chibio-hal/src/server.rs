@@ -1,15 +1,18 @@
 //! The HAL server `HalCore` over the real or the simulated
-//! backend, served on the HAL socket (docs/design.md, "Communication").
+//! backend, served on the command queue (docs/design.md, "Communication";
+//! docs/rpc-methods.md, "HAL") with two listeners: `hal.sock` for the
+//! reactor processes and the supervisor, `hal.ext.sock` for the manager's
+//! forwarding and `chibio-hal-client`.
 //!
 //! [`start_real`] / [`start_sim`] return a [`RunningHal`]; [`RunningHal::stop`]
 //! (also run on drop) performs the shutdown sequence:
 //!
-//! 1. stop serving (close the socket and every connection);
+//! 1. stop serving (close the sockets and every connection; the socket
+//!    files go with them);
 //! 2. all-off on every reactor, then stop the safety/maintenance threads and
 //!    the watchdog (`HalCore::shutdown`);
 //! 3. drive the watchdog pin low;
-//! 4. remove the socket file;
-//! 5. release the hardware lock.
+//! 4. release the hardware lock.
 //!
 //! After step 2 nothing toggles the watchdog pin any more, so the reactors
 //! lose power: the documented safe state.
@@ -17,8 +20,8 @@
 //! **Start-up order (real backend):** refuse if the legacy `app.py` runs →
 //! take the hardware lock (non-blocking; refuse if held) → open `/dev/i2c-2`
 //! and set up the GPIOs → refuse if a HAL already answers on the socket →
-//! start the core (watchdog, boot wait, executors, initial scan) → bind the socket →
-//! serve. The socket therefore exists only once the HAL is ready.
+//! start the core (watchdog, boot wait, executors, initial scan) → bind the
+//! sockets → serve. The sockets therefore exist only once the HAL is ready.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,14 +29,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chibio_api::backend::Backend;
-use chibio_api::hal::{Controller, HalAdmin, HalConfig};
+use chibio_api::hal::HalConfig;
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_clock::SystemClock;
+use chibio_cq::Server;
+use chibio_cq::services::hal as wire;
 use chibio_hal_core::{HalCore, HalCoreOptions};
-use chibio_rpc::runtime::RpcRuntime;
-use chibio_rpc::server::{ServerHandle, serve_hal};
-use chibio_rpc::{hal_socket, sock};
 use chibio_sim::{ReactorConfig, SimBackend, SimBuilder};
+
+use crate::ops::HalServer;
 
 #[cfg(target_os = "linux")]
 use crate::backend::{LinuxConfig, RealBackend};
@@ -123,10 +127,9 @@ pub fn parse_sim_reactors(s: &str) -> Result<Vec<(Slot, Option<DeviceId>)>> {
 /// A running HAL server. See the module docs for the shutdown sequence.
 pub struct RunningHal<B: Backend> {
     core: Arc<HalCore<B>>,
-    server: Option<ServerHandle>,
-    rt: Option<RpcRuntime>,
+    server: Option<Server>,
     socket: PathBuf,
-    bound: bool,
+    ext_socket: PathBuf,
     lock: Option<HwLock>,
 }
 
@@ -137,24 +140,25 @@ impl<B: Backend> RunningHal<B> {
         &self.core
     }
 
-    /// The socket the HAL is served on.
+    /// The stack's socket (`hal.sock`).
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The external socket (`hal.ext.sock`).
+    pub fn ext_socket(&self) -> &Path {
+        &self.ext_socket
     }
 
     /// The shutdown sequence; idempotent.
     pub fn stop(&mut self) {
         if let Some(server) = self.server.take() {
-            tracing::info!("stopping the RPC server");
+            tracing::info!("stopping the command-queue server");
             server.shutdown();
         }
         self.core.shutdown();
         if let Err(e) = self.core.backend().set_watchdog_pin(false) {
             tracing::warn!(error = %e, "cannot drive the watchdog pin low");
-        }
-        self.rt.take();
-        if std::mem::take(&mut self.bound) {
-            let _ = std::fs::remove_file(&self.socket);
         }
         if self.lock.take().is_some() {
             tracing::info!("hardware lock released");
@@ -169,7 +173,7 @@ impl<B: Backend> Drop for RunningHal<B> {
 }
 
 fn refuse_if_served(socket: &Path) -> Result<()> {
-    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+    if chibio_cq::sock::connect(socket, Duration::from_millis(100), 4096).is_ok() {
         bail!("another HAL is already serving {}", socket.display());
     }
     Ok(())
@@ -182,8 +186,10 @@ fn start_core<B: Backend>(
     socket_dir: &Path,
     lock: Option<HwLock>,
 ) -> Result<RunningHal<B>> {
-    let socket = hal_socket(socket_dir);
+    let socket = wire::socket_path(socket_dir);
+    let ext_socket = wire::ext_socket_path(socket_dir);
     refuse_if_served(&socket)?;
+    refuse_if_served(&ext_socket)?;
     let version = env!("CARGO_PKG_VERSION");
     tracing::info!(
         version,
@@ -192,20 +198,20 @@ fn start_core<B: Backend>(
         "chibio-hal starting"
     );
     tracing::info!(safety = ?cfg.safety, watchdog = ?cfg.watchdog, "active configuration");
+    let opts = HalCoreOptions { version: version.to_string(), ..HalCoreOptions::default() };
     let core = Arc::new(
-        HalCore::start(backend, SystemClock::shared(), cfg, HalCoreOptions::default())
+        HalCore::start(backend, SystemClock::shared(), cfg, opts)
             .map_err(|e| anyhow::anyhow!("HAL core did not start: {e}"))?,
     );
     // From here on, dropping `running` performs the shutdown sequence.
-    let mut running = RunningHal { core: core.clone(), server: None, rt: None, socket: socket.clone(), bound: false, lock };
-    let rt = RpcRuntime::new().context("RPC runtime")?;
-    let listener = sock::bind(&socket).with_context(|| format!("cannot bind {}", socket.display()))?;
-    running.bound = true;
-    let controller: Arc<dyn Controller> = core.clone();
-    let admin: Arc<dyn HalAdmin> = core;
-    running.server = Some(serve_hal(&rt.handle(), listener, controller, admin).context("cannot serve the HAL")?);
-    running.rt = Some(rt);
-    tracing::info!(socket = %socket.display(), "HAL ready");
+    let mut running =
+        RunningHal { core: core.clone(), server: None, socket: socket.clone(), ext_socket: ext_socket.clone(), lock };
+    let builder = wire::server_builder().listener(&socket).ext_listener(&ext_socket);
+    running.server = Some(
+        wire::serve(builder, Arc::new(HalServer::new(core)))
+            .with_context(|| format!("cannot serve the HAL on {} and {}", socket.display(), ext_socket.display()))?,
+    );
+    tracing::info!(socket = %socket.display(), ext_socket = %ext_socket.display(), "HAL ready");
     Ok(running)
 }
 

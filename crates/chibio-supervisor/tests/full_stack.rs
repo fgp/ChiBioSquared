@@ -551,12 +551,13 @@ fn kill_tests() {
     wait_for("outputs re-applied", Duration::from_secs(30), || {
         (events(&all_records(&st.client(), &m0), "outputs_reapplied") > reapplied_before).then_some(())
     });
-    let hal = chibio_rpc::client::HalClient::new(chibio_rpc::hal_socket(st.sock.path()));
+    let hal = chibio_cq::services::hal::HalClient::new(chibio_cq::services::hal::ext_socket_path(st.sock.path()), "test");
     wait_for("outputs on in the new HAL", Duration::from_secs(30), || {
-        use chibio_api::hal::Controller;
+        use chibio_api::hal::{Controller, Reactor};
         let d = hal.devices().ok()?;
         d.iter()
-            .all(|i| !i.outputs.is_empty() && !i.leases.is_empty())
+            .map(|d| hal.device(&d.device_id).info().ok())
+            .all(|i| i.is_some_and(|i| !i.outputs.is_empty() && !i.leases.is_empty()))
             .then_some(())
     });
     let l = st.reactors_up();

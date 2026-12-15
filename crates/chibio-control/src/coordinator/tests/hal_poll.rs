@@ -1,6 +1,6 @@
 //! The coordinator's HAL poll: one failed `info()`
 //! does not pause the run; three in a row, or a refused connection, do. A HAL
-//! restart seen through `health().started_at` still re-applies the outputs
+//! restart seen through `hal_info().started_at` still re-applies the outputs
 //! once.
 //!
 //! Virtual clock and a scripted failure queue: no wall-clock windows.
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use chibio_api::hal::{
-    HalError, HalHealth, HalResult, LeaseGrant, Reactor, ReactorInfo, ScanResult, Spectrum,
+    HalError, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor, ReactorInfo, Spectrum,
     SpectrumRequest, Temperatures,
 };
 use chibio_api::ids::{Direction, LeaseId, PumpId, Resource};
@@ -50,7 +50,7 @@ struct FlakyReactor {
 }
 
 impl Controller for FlakyHal {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.devices()
     }
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
@@ -59,11 +59,14 @@ impl Controller for FlakyHal {
             script: self.script.clone(),
         })
     }
-    fn scan(&self) -> HalResult<ScanResult> {
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.scan()
     }
-    fn health(&self) -> HalResult<HalHealth> {
-        let mut h = self.inner.health()?;
+    fn health(&self, from: Option<chibio_api::Slot>) -> HalResult<HalHealth> {
+        self.inner.health(from)
+    }
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        let mut h = self.inner.hal_info()?;
         h.started_at = EpochMs(h.started_at.0 + *self.script.restart_offset_ms.lock().unwrap());
         Ok(h)
     }

@@ -83,7 +83,7 @@ mod scan;
 mod state;
 mod threads;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -100,10 +100,11 @@ pub(crate) const POWER_DROP_AFTER: Duration = Duration::from_millis(1500);
 
 use chibio_api::backend::{Backend, BackendError, SlotBackend};
 use chibio_api::hal::{
-    Controller, FaultReason, HalAdmin, HalConfig, HalError, HalHealth, HalResult, Reactor,
-    ReactorInfo, ScanResult, SlotStatus, WatchdogStatus,
+    Controller, DeviceSummary, FaultReason, HalAdmin, HalConfig, HalError, HalHealth, HalInfo, HalResult,
+    Reactor, ReactorInfo, SlotHealth, SlotStatus, StuckExecutor, WatchdogStatus,
 };
-use chibio_api::{DeviceId, Slot};
+use chibio_api::limits::{MAX_EVENT_TEXT, cut_text};
+use chibio_api::{DeviceId, LeaseId, Slot};
 use chibio_clock::{Clock, EpochMs, MonoTime, Signal};
 
 use crate::executor::{Beat, Exec};
@@ -111,7 +112,130 @@ use crate::interlock::InterlockTuning;
 use crate::oneshot::{OneShot, Reply};
 use crate::state::{EventHub, State};
 
-pub use crate::ops::ReactorHandle;
+pub use crate::ops::{ReactorHandle, levels_off};
+pub use crate::state::Stale;
+
+/// The answer of a completion form (`…_then`, proposal 4.6): called once,
+/// by whoever finishes the operation. Dropped without a call (an executor
+/// stopped, a panic), the caller sees `Unavailable` (the blocking wrappers)
+/// or `refused: dropped` (the command queue).
+pub type Done<T> = Box<dyn FnOnce(HalResult<T>) + Send + 'static>;
+
+/// The answer of an output request with a per-lease sequence number
+/// (proposal 4.8): [`Stale`] if it was refused without being applied.
+pub type SeqDone<T> = Box<dyn FnOnce(Result<HalResult<T>, Stale>) + Send + 'static>;
+
+/// A request's deadline: a job that would start after it doesn't run
+/// (`Timeout`; nothing was done). `None` for `safety` and `always`
+/// requests and for in-process callers. An `Instant` (`CLOCK_MONOTONIC`,
+/// like the command queue's absolute deadline), not the core's clock: it
+/// is the caller's real time.
+pub type Deadline = Option<Instant>;
+
+/// A [`Done`] as a [`SeqDone`], for operations without a sequence number
+/// (never [`Stale`]).
+pub(crate) fn plain<T: 'static>(done: Done<T>) -> SeqDone<T> {
+    Box::new(move |r| done(r.unwrap_or_else(|Stale| Err(stale_error()))))
+}
+
+fn stale_error() -> HalError {
+    HalError::Timeout { message: "refused as stale: a newer request on the lease was applied".into() }
+}
+
+/// The per-lease sequence number of an output request, checked when its
+/// job starts ([`state::Device::check_seq`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeqCheck {
+    pub lease: LeaseId,
+    pub seq: u64,
+    /// The request only switches off: never stale.
+    pub off: bool,
+}
+
+/// The join counter of an operation that needs several jobs (proposal
+/// 4.5): each part answers once (a part dropped unanswered counts as
+/// `Unavailable`); the last runs `finish` with the first error, if any.
+pub(crate) struct Join {
+    state: Mutex<(usize, HalResult<()>, Option<Done<()>>)>,
+}
+
+impl Join {
+    /// `n` parts that end in `finish` (at once if `n` is 0).
+    pub(crate) fn parts(n: usize, finish: Done<()>) -> Vec<Done<()>> {
+        if n == 0 {
+            finish(Ok(()));
+            return Vec::new();
+        }
+        let j = Arc::new(Join { state: Mutex::new((n, Ok(()), Some(finish))) });
+        (0..n)
+            .map(|_| {
+                let part = JoinPart { join: j.clone(), answered: false };
+                Box::new(move |r| part.answer(r)) as Done<()>
+            })
+            .collect()
+    }
+
+    fn part_done(&self, r: HalResult<()>) {
+        let finish = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Err(e), Ok(())) = (r, &st.1) {
+                st.1 = Err(e);
+            }
+            st.0 -= 1;
+            if st.0 > 0 {
+                return;
+            }
+            st.2.take().map(|f| (f, std::mem::replace(&mut st.1, Ok(()))))
+        };
+        if let Some((f, r)) = finish {
+            f(r);
+        }
+    }
+}
+
+struct JoinPart {
+    join: Arc<Join>,
+    answered: bool,
+}
+
+impl JoinPart {
+    fn answer(mut self, r: HalResult<()>) {
+        self.answered = true;
+        self.join.part_done(r);
+    }
+}
+
+impl Drop for JoinPart {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.join.part_done(Err(HalError::Unavailable { message: "HAL executor stopped".into() }));
+        }
+    }
+}
+
+/// A job for `hal-maint`.
+pub(crate) type MaintJob<B> = Box<dyn FnOnce(&Arc<Inner<B>>) + Send + 'static>;
+
+/// Work queued for `hal-maint` (proposal 4.6: scans, re-probes, fault
+/// injection).
+pub(crate) enum MaintItem<B: Backend> {
+    /// Requested scans not started yet: joined into one.
+    Scan(Vec<(Deadline, Done<Vec<DeviceSummary>>)>),
+    Job(MaintJob<B>),
+}
+
+pub(crate) struct MaintQueue<B: Backend> {
+    items: VecDeque<MaintItem<B>>,
+    /// `hal-maint` has stopped: new items are dropped (answered
+    /// `Unavailable` by their `Done`).
+    closed: bool,
+}
+
+fn expired(deadline: Deadline, name: &str) -> Option<HalError> {
+    deadline.is_some_and(|d| Instant::now() >= d).then(|| HalError::Timeout {
+        message: format!("{name}: the request's deadline passed before the operation started"),
+    })
+}
 
 /// Core tuning that is not part of [`HalConfig`] (spec constants that tests
 /// need to shorten). [`Default`] gives the spec values.
@@ -138,7 +262,7 @@ pub struct HalCoreOptions {
     pub scan_confirm_probes: u32,
     /// Delay before each confirming probe. Default 300 ms.
     pub scan_confirm_delay: Duration,
-    /// Reported as `HalHealth::version`. Default: this crate's version.
+    /// Reported as `HalInfo::version`. Default: this crate's version.
     pub version: String,
 }
 
@@ -197,10 +321,13 @@ pub(crate) struct Inner<B: Backend> {
     /// (possibly) earlier deadline was recorded, or the HAL is stopping.
     pub wake: Signal,
     pub watchdog: Mutex<WatchdogStatus>,
-    /// Wakes `wait_events` callers; holds the instance id.
+    /// The `wait_events` long polls; holds the instance id.
     pub hub: Arc<EventHub>,
+    /// Work for `hal-maint` ([`MaintItem`]).
+    pub maint: Mutex<MaintQueue<B>>,
+    /// Wakes `hal-maint`: work was queued, or the HAL is stopping.
+    pub maint_wake: Signal,
     pub started_at: EpochMs,
-    pub started_mono: MonoTime,
 }
 
 fn random_seed() -> u64 {
@@ -225,6 +352,22 @@ impl<B: Backend> Inner<B> {
         self.clock.now()
     }
 
+    /// Queues `f` on `slot`'s executor; its result goes to `done`.
+    pub fn submit_slot_then<T, F>(self: &Arc<Self>, slot: Slot, name: &'static str, front: bool, f: F, done: Done<T>)
+    where
+        T: Send + 'static,
+        F: FnOnce(&Arc<Self>, &mut Beat<B::Slot>) -> HalResult<T> + Send + 'static,
+    {
+        match self.execs.get(&slot) {
+            Some(ex) => {
+                let me = self.clone();
+                // A stopped executor drops the job, and `done` with it.
+                ex.push(name, front, Box::new(move |sb: &mut Beat<B::Slot>| done(f(&me, sb))));
+            }
+            None => done(Err(HalError::Internal { message: format!("no executor for slot {slot}") })),
+        }
+    }
+
     /// Queues `f` on `slot`'s executor; the result arrives in the returned
     /// one-shot.
     pub fn submit_slot<T, F>(
@@ -239,22 +382,7 @@ impl<B: Backend> Inner<B> {
         F: FnOnce(&Arc<Self>, &mut Beat<B::Slot>) -> HalResult<T> + Send + 'static,
     {
         let (reply, os) = Reply::new();
-        match self.execs.get(&slot) {
-            Some(ex) => {
-                let me = self.clone();
-                ex.push(
-                    name,
-                    front,
-                    Box::new(move |sb: &mut Beat<B::Slot>| {
-                        let r = f(&me, sb);
-                        reply.send(r);
-                    }),
-                );
-            }
-            None => reply.send(Err(HalError::Internal {
-                message: format!("no executor for slot {slot}"),
-            })),
-        }
+        self.submit_slot_then(slot, name, front, f, Box::new(move |r| reply.send(r)));
         os
     }
 
@@ -262,7 +390,21 @@ impl<B: Backend> Inner<B> {
         os.wait_take(&*self.clock)
     }
 
-    fn check_running(&self) -> HalResult<()> {
+    /// The blocking form of a completion form: starts it and waits for
+    /// `done` through the clock.
+    pub(crate) fn wait_done<T: Send + 'static>(&self, start: impl FnOnce(Done<T>)) -> HalResult<T> {
+        let (reply, os) = Reply::new();
+        start(Box::new(move |r| reply.send(r)));
+        self.wait(&os)
+    }
+
+    /// [`wait_done`](Self::wait_done) for an operation with a sequence
+    /// number (in-process callers pass 0: never stale).
+    pub(crate) fn wait_seq<T: Send + 'static>(&self, start: impl FnOnce(SeqDone<T>)) -> HalResult<T> {
+        self.wait_done(|done| start(plain(done)))
+    }
+
+    pub(crate) fn check_running(&self) -> HalResult<()> {
         if self.lock().shutting_down {
             Err(HalError::Unavailable {
                 message: "HAL is shutting down".into(),
@@ -273,107 +415,199 @@ impl<B: Backend> Inner<B> {
     }
 
     /// Runs `f` on the executor of `id`'s current slot, with the device
-    /// checked to be Ready (and still in that slot) when the job starts.
-    /// Backend failures are counted ([`finish`](Self::finish)). If the
-    /// device moved between routing and execution, the call is re-routed.
-    pub fn device_op<T, F>(
-        self: &Arc<Self>,
-        id: &DeviceId,
-        name: &'static str,
-        f: F,
-    ) -> HalResult<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Arc<Self>, &mut Beat<B::Slot>, Slot) -> Result<T, OpError> + Send + Sync + 'static,
-    {
-        self.device_op_until(chibio_clock::request_deadline(), id, name, f)
-    }
-
-    /// [`device_op`](Self::device_op) for safety operations (pump stops):
-    /// never abandoned because of a request deadline.
-    pub fn device_op_safety<T, F>(
-        self: &Arc<Self>,
-        id: &DeviceId,
-        name: &'static str,
-        f: F,
-    ) -> HalResult<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Arc<Self>, &mut Beat<B::Slot>, Slot) -> Result<T, OpError> + Send + Sync + 'static,
-    {
-        self.device_op_until(None, id, name, f)
-    }
-
-    /// Runs `f` on the device's slot executor (re-routing if the device
-    /// moved) and waits for the result.
+    /// checked to be Ready (and still in that slot) when the job starts,
+    /// and its result to `done`. Backend failures are counted
+    /// ([`finish`](Self::finish)).
     ///
-    /// `deadline` is the deadline of the request on whose behalf this runs
-    /// a job that gets to start after it does not
-    /// run (`Timeout`; nothing was done), and the caller stops waiting at it,
-    /// so a request whose client has given up can neither act later nor park
-    /// a thread behind a stuck executor.
-    fn device_op_until<T, F>(
+    /// * `deadline`: a job that gets to start after it does not run
+    ///   (`Timeout`; nothing was done), so a request whose client has given
+    ///   up can't act later.
+    /// * `seq`: checked when the job starts, where the order of the jobs is
+    ///   fixed ([`Stale`] without running).
+    /// * **A device that moved** between routing and the job's start: the
+    ///   job re-submits itself to the new slot's executor, up to three
+    ///   times in all.
+    pub(crate) fn device_op_then<T, F>(
         self: &Arc<Self>,
-        deadline: Option<Instant>,
+        deadline: Deadline,
         id: &DeviceId,
         name: &'static str,
+        seq: Option<SeqCheck>,
         f: F,
-    ) -> HalResult<T>
-    where
+        done: SeqDone<T>,
+    ) where
         T: Send + 'static,
         F: Fn(&Arc<Self>, &mut Beat<B::Slot>, Slot) -> Result<T, OpError> + Send + Sync + 'static,
     {
-        self.check_running()?;
-        let f = Arc::new(f);
-        let expired = |name: &str| HalError::Timeout {
-            message: format!("{name}: the request's deadline passed before the operation ran"),
+        if let Err(e) = self.check_running() {
+            return done(Ok(Err(e)));
+        }
+        self.route(deadline, id.clone(), name, seq, Arc::new(f), done, 3);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route<T, F>(
+        self: &Arc<Self>,
+        deadline: Deadline,
+        id: DeviceId,
+        name: &'static str,
+        seq: Option<SeqCheck>,
+        f: Arc<F>,
+        done: SeqDone<T>,
+        tries: u32,
+    ) where
+        T: Send + 'static,
+        F: Fn(&Arc<Self>, &mut Beat<B::Slot>, Slot) -> Result<T, OpError> + Send + Sync + 'static,
+    {
+        if tries == 0 {
+            return done(Ok(Err(HalError::Unavailable {
+                message: format!("device {id} keeps moving between slots; retry"),
+            })));
+        }
+        let slot = {
+            let st = self.lock();
+            st.device(&id).and_then(|d| match d.not_ready_error() {
+                Some(e) => Err(e),
+                None => d.slot.ok_or_else(|| HalError::Absent { device_id: id.clone() }),
+            })
         };
-        for _ in 0..3 {
-            let slot = {
-                let st = self.lock();
-                let d = st.device(id)?;
-                if let Some(e) = d.not_ready_error() {
-                    return Err(e);
+        let slot = match slot {
+            Ok(s) => s,
+            Err(e) => return done(Ok(Err(e))),
+        };
+        enum Gate {
+            Run,
+            Moved,
+            Fail(HalError),
+            Stale,
+        }
+        let me = self.clone();
+        self.submit_slot_then(
+            slot,
+            name,
+            false,
+            move |_, sb| {
+                if let Some(e) = expired(deadline, name) {
+                    done(Ok(Err(e)));
+                    return Ok(());
                 }
-                d.slot.ok_or_else(|| HalError::Absent {
-                    device_id: id.clone(),
-                })?
-            };
-            let (f2, id2) = (f.clone(), id.clone());
-            let os = self.submit_slot(slot, name, false, move |inner, sb| {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(HalError::Timeout {
-                        message: format!("{name}: the request's deadline passed before the operation started"),
-                    });
-                }
-                {
-                    let st = inner.lock();
+                let gate = {
+                    let mut st = me.lock();
                     if st.paused {
-                        return Err(paused_error());
+                        Gate::Fail(paused_error())
+                    } else {
+                        match st.device_mut(&id) {
+                            Err(e) => Gate::Fail(e),
+                            Ok(d) => match d.not_ready_error() {
+                                Some(e) => Gate::Fail(e),
+                                None if d.slot != Some(slot) => Gate::Moved,
+                                None if seq.is_some_and(|c| d.check_seq(c.lease, c.seq, c.off).is_err()) => Gate::Stale,
+                                None => Gate::Run,
+                            },
+                        }
                     }
-                    let d = st.device(&id2)?;
-                    if let Some(e) = d.not_ready_error() {
-                        return Err(e);
-                    }
-                    if d.slot != Some(slot) {
-                        return Ok(None); // moved: re-route
+                };
+                match gate {
+                    Gate::Fail(e) => done(Ok(Err(e))),
+                    Gate::Stale => done(Err(Stale)),
+                    Gate::Moved => me.route(deadline, id, name, seq, f, done, tries - 1),
+                    Gate::Run => {
+                        let r = f(&me, sb, slot);
+                        let r = me.finish(&id, slot, sb, r);
+                        done(Ok(r));
                     }
                 }
-                let r = f2(inner, sb, slot);
-                inner.finish(&id2, slot, sb, r).map(Some)
-            });
-            match os.wait_take_until(&*self.clock, deadline) {
-                Some(r) => {
-                    if let Some(v) = r? {
-                        return Ok(v);
-                    }
-                }
-                None => return Err(expired(name)),
+                Ok(())
+            },
+            Box::new(|_: HalResult<()>| ()),
+        );
+    }
+
+    /// Queues `f` for `hal-maint`; its result goes to `done`. A request
+    /// whose deadline passed before it starts doesn't run.
+    pub(crate) fn maint_job_then<T: Send + 'static>(
+        self: &Arc<Self>,
+        name: &'static str,
+        deadline: Deadline,
+        f: impl FnOnce(&Arc<Self>) -> HalResult<T> + Send + 'static,
+        done: Done<T>,
+    ) {
+        if let Err(e) = self.check_running() {
+            return done(Err(e));
+        }
+        self.push_maint(MaintItem::Job(Box::new(move |inner| match expired(deadline, name) {
+            Some(e) => done(Err(e)),
+            None => done(f(inner)),
+        })));
+    }
+
+    /// Queues a scan for `hal-maint`, joined with one queued and not yet
+    /// started.
+    pub(crate) fn scan_then(self: &Arc<Self>, deadline: Deadline, done: Done<Vec<DeviceSummary>>) {
+        if let Err(e) = self.check_running() {
+            return done(Err(e));
+        }
+        {
+            let mut q = self.maint.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return;
+            }
+            match q.items.iter_mut().find_map(|i| match i {
+                MaintItem::Scan(v) => Some(v),
+                MaintItem::Job(_) => None,
+            }) {
+                Some(v) => v.push((deadline, done)),
+                None => q.items.push_back(MaintItem::Scan(vec![(deadline, done)])),
             }
         }
-        Err(HalError::Unavailable {
-            message: format!("device {id} keeps moving between slots; retry"),
-        })
+        self.maint_wake.raise();
+    }
+
+    fn push_maint(&self, item: MaintItem<B>) {
+        {
+            let mut q = self.maint.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return; // dropped: answered `Unavailable`
+            }
+            q.items.push_back(item);
+        }
+        self.maint_wake.raise();
+    }
+
+    /// Runs what is queued for `hal-maint` (on `hal-maint`).
+    pub(crate) fn run_maint_queue(self: &Arc<Self>) {
+        loop {
+            let item = self.maint.lock().unwrap_or_else(|e| e.into_inner()).items.pop_front();
+            match item {
+                None => return,
+                Some(MaintItem::Job(job)) => job(self),
+                Some(MaintItem::Scan(waiters)) => {
+                    let (live, late): (Vec<_>, Vec<_>) =
+                        waiters.into_iter().partition(|(d, _)| expired(*d, "scan").is_none());
+                    for (d, done) in late {
+                        done(Err(expired(d, "scan").unwrap_or_else(|| HalError::Timeout { message: "scan".into() })));
+                    }
+                    if live.is_empty() {
+                        continue;
+                    }
+                    let r = self.run_scan(scan::ScanReq::all(), true).map(|_| self.lock().summaries());
+                    for (_, done) in live {
+                        done(r.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// `hal-maint` stops: what is still queued is dropped (answered
+    /// `Unavailable`), and so is what comes later.
+    pub(crate) fn close_maint_queue(&self) {
+        let items = {
+            let mut q = self.maint.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            std::mem::take(&mut q.items)
+        };
+        drop(items);
     }
 
     pub fn finish<T>(
@@ -587,24 +821,12 @@ impl<B: Backend> Inner<B> {
         );
     }
 
-    /// Queues a safety pass regardless of `pass_pending` and returns its
-    /// completion (for `release`, `force_release`).
-    pub fn pass_now(
-        self: &Arc<Self>,
-        st: &mut State,
-        id: &DeviceId,
-    ) -> Option<Arc<OneShot<HalResult<()>>>> {
-        let d = st.devices.get_mut(id)?;
-        if !d.is_ready() {
-            return None;
-        }
-        let slot = d.slot?;
+    /// Queues a safety pass for `id` in `slot` regardless of
+    /// `pass_pending`, its result to `done` (for `release`,
+    /// `force_release`; see [`State::pass_slot`]).
+    pub fn queue_pass(self: &Arc<Self>, slot: Slot, id: &DeviceId, done: Done<()>) {
         let id2 = id.clone();
-        Some(
-            self.submit_slot(slot, "safety_pass", true, move |inner, sb| {
-                inner.safety_pass(sb, slot, &id2)
-            }),
-        )
+        self.submit_slot_then(slot, "safety_pass", true, move |inner, sb| inner.safety_pass(sb, slot, &id2), done);
     }
 
     /// Whether to toggle the watchdog: no stuck executor, and no power cut in
@@ -739,6 +961,8 @@ impl<B: Backend> HalCore<B> {
             stop: Signal::new(),
             wake: Signal::new(),
             hub: Arc::new(EventHub::new(random_seed() | 1)),
+            maint: Mutex::new(MaintQueue { items: VecDeque::new(), closed: false }),
+            maint_wake: Signal::new(),
             watchdog: Mutex::new(WatchdogStatus {
                 enabled: cfg.watchdog.enabled,
                 kicking: false,
@@ -746,7 +970,6 @@ impl<B: Backend> HalCore<B> {
                 stopped_reason: None,
             }),
             started_at: clock.wall(),
-            started_mono: clock.now(),
             backend,
             clock,
             cfg,
@@ -818,13 +1041,14 @@ impl<B: Backend> HalCore<B> {
         // First: no operation may start (and switch an output) after the
         // all-off below has run.
         self.inner.lock().shutting_down = true;
-        // Long polls return (with `Unavailable`) instead of waiting out.
-        self.inner.hub.notify();
-        if let Err(e) = self.inner.all_off_everywhere() {
+        // Long polls are answered (`Unavailable`) instead of waiting out.
+        self.inner.hub.close();
+        if let Err(e) = self.inner.wait_done(|d| self.inner.all_off_everywhere_then(d)) {
             tracing::warn!(error = %e, "all-off on shutdown incomplete");
         }
         self.inner.stop.raise();
         self.inner.wake.raise();
+        self.inner.maint_wake.raise();
         for h in self
             .threads
             .lock()
@@ -888,74 +1112,182 @@ fn validate_config(cfg: &HalConfig, opts: &HalCoreOptions) -> HalResult<()> {
     }
 }
 
+impl<B: Backend> HalCore<B> {
+    /// The [`ReactorHandle`] of `id`, with the completion forms of the
+    /// device operations.
+    pub fn handle(&self, id: &DeviceId) -> ReactorHandle<B> {
+        ReactorHandle::new(self.inner.clone(), id.clone())
+    }
+
+    /// `Controller::scan` on `hal-maint` (joined with a queued one).
+    pub fn scan_then(&self, deadline: Deadline, done: Done<Vec<DeviceSummary>>) {
+        self.inner.scan_then(deadline, done)
+    }
+
+    /// `HalAdmin::force_release`: `done` once the safety pass ran.
+    pub fn force_release_then(&self, device: &DeviceId, holder_prefix: Option<&str>, done: Done<u32>) {
+        if let Err(e) = self.inner.check_running() {
+            return done(Err(e));
+        }
+        self.inner.force_release_then(device, holder_prefix, done)
+    }
+
+    /// `HalAdmin::all_off`: `done` once the all-off job ran.
+    pub fn all_off_then(&self, device: &DeviceId, done: Done<()>) {
+        if let Err(e) = self.inner.check_running() {
+            return done(Err(e));
+        }
+        self.inner.all_off_device_then(device, done)
+    }
+
+    /// `HalAdmin::all_off_everywhere`: one job per slot; the last to finish
+    /// answers.
+    pub fn all_off_everywhere_then(&self, done: Done<()>) {
+        if let Err(e) = self.inner.check_running() {
+            return done(Err(e));
+        }
+        self.inner.all_off_everywhere_then(done)
+    }
+
+    /// `HalAdmin::reset_fault` on `hal-maint`.
+    pub fn reset_fault_then(&self, device: &DeviceId, deadline: Deadline, done: Done<ReactorInfo>) {
+        let id = device.clone();
+        self.inner.maint_job_then("reset_fault", deadline, move |inner| inner.reset_fault(&id), done)
+    }
+
+    /// `HalAdmin::reset_heater_lock`: an IR read on the executor.
+    pub fn reset_heater_lock_then(&self, device: &DeviceId, deadline: Deadline, done: Done<()>) {
+        if let Err(e) = self.inner.check_running() {
+            return done(Err(e));
+        }
+        self.inner.reset_heater_lock_then(device, deadline, done)
+    }
+
+    /// `HalAdmin::reprobe_slot` on `hal-maint` ("re-probe now",
+    /// research/FORK-ROBUSTNESS.md §6.5): runs the scan steps for `slot`
+    /// even if it is quarantined and its back-off has not elapsed (or it is
+    /// manual-re-admission only).
+    pub fn reprobe_slot_then(&self, slot: Slot, deadline: Deadline, done: Done<SlotStatus>) {
+        if !self.inner.execs.contains_key(&slot) {
+            return done(Err(HalError::invalid(format!("slot {slot} not served by this backend"))));
+        }
+        self.inner.maint_job_then(
+            "reprobe_slot",
+            deadline,
+            move |inner| {
+                let slots = inner.run_scan(
+                    scan::ScanReq { only: Some(vec![slot]), force_probe: vec![slot], immediate: true, ..scan::ScanReq::all() },
+                    false,
+                )?;
+                slots
+                    .into_iter()
+                    .find(|s| s.slot == slot)
+                    .ok_or_else(|| HalError::invalid(format!("slot {slot} not served by this backend")))
+            },
+            done,
+        )
+    }
+
+    /// `HalAdmin::fault_inject` on `hal-maint`: at most
+    /// [`MAX_ACTIVE_FAULTS`](chibio_api::limits::MAX_ACTIVE_FAULTS) active.
+    pub fn fault_inject_then(
+        &self,
+        spec: chibio_api::fault::FaultSpec,
+        deadline: Deadline,
+        done: Done<chibio_api::fault::FaultId>,
+    ) {
+        self.inner.maint_job_then("fault_inject", deadline, move |inner| inner.fault_inject_now(spec), done)
+    }
+
+    /// `HalAdmin::fault_clear` on `hal-maint`.
+    pub fn fault_clear_then(&self, id: Option<chibio_api::fault::FaultId>, deadline: Deadline, done: Done<u32>) {
+        self.inner.maint_job_then(
+            "fault_clear",
+            deadline,
+            move |inner| inner.backend.fault_clear(id).map_err(sim_admin_error),
+            done,
+        )
+    }
+}
+
 impl<B: Backend> Controller for HalCore<B> {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
-        let now = self.inner.now();
-        Ok(self.inner.lock().infos(now))
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
+        Ok(self.inner.lock().summaries())
     }
 
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
-        Arc::new(ReactorHandle::new(self.inner.clone(), id.clone()))
+        Arc::new(self.handle(id))
     }
 
-    fn scan(&self) -> HalResult<ScanResult> {
-        self.inner.check_running()?;
-        self.inner.run_scan(scan::ScanReq::all(), true)
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
+        self.inner.wait_done(|d| self.scan_then(None, d))
     }
 
-    fn health(&self) -> HalResult<HalHealth> {
+    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
         let i = &self.inner;
         let now = i.now();
         let gate = i.gate(now);
         let mut bus = i.backend.bus_health();
-        let slots = i.lock().slot_statuses(now);
+        let contents = i.lock().slot_statuses(now);
         let bus_fault = i.bus_fault();
         if bus_fault {
             bus.state = chibio_api::hal::BusState::Fault;
         }
-        Ok(HalHealth {
+        if let Some(t) = &mut bus.last_error {
+            cut_text(t, MAX_EVENT_TEXT);
+        }
+        let mut watchdog = i.watchdog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(t) = &mut watchdog.stopped_reason {
+            cut_text(t, MAX_EVENT_TEXT);
+        }
+        let slots = contents
+            .into_iter()
+            .map(|c| {
+                let stuck = i.execs.get(&c.slot).map(|e| e.status(now, i.cfg.executor_stuck_after)).filter(|s| s.stuck);
+                SlotHealth {
+                    slot: c.slot,
+                    content: c.content,
+                    stuck: stuck.map(|s| StuckExecutor {
+                        current_op: s.current_op.map(str::to_string),
+                        busy_for: s.busy_for,
+                        queue_len: s.queue_len,
+                    }),
+                }
+            })
+            .collect();
+        Ok(HalHealth::page(gate.is_ok() && !bus_fault, bus, watchdog, slots, from))
+    }
+
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        let i = &self.inner;
+        Ok(HalInfo {
             backend: i.backend.kind(),
             version: i.opts.version.clone(),
             started_at: i.started_at,
-            uptime: now - i.started_mono,
             safety: i.cfg.safety.clone(),
-            healthy: gate.is_ok() && !bus_fault,
-            bus,
-            watchdog: i.watchdog.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            slots,
-            executors: i
-                .execs
-                .values()
-                .map(|e| e.status(now, i.cfg.executor_stuck_after))
-                .collect(),
         })
     }
 }
 
 impl<B: Backend> HalAdmin for HalCore<B> {
     fn force_release(&self, device: &DeviceId, holder_prefix: Option<&str>) -> HalResult<u32> {
-        self.inner.check_running()?;
-        self.inner.force_release(device, holder_prefix)
+        self.inner.wait_done(|d| self.force_release_then(device, holder_prefix, d))
     }
 
     fn all_off(&self, device: &DeviceId) -> HalResult<()> {
-        self.inner.check_running()?;
-        self.inner.all_off_device(device)
+        self.inner.wait_done(|d| self.all_off_then(device, d))
     }
 
     fn all_off_everywhere(&self) -> HalResult<()> {
-        self.inner.check_running()?;
-        self.inner.all_off_everywhere()
+        self.inner.wait_done(|d| self.all_off_everywhere_then(d))
     }
 
     fn reset_fault(&self, device: &DeviceId) -> HalResult<ReactorInfo> {
-        self.inner.check_running()?;
-        self.inner.reset_fault(device)
+        self.inner.wait_done(|d| self.reset_fault_then(device, None, d))
     }
 
     fn reset_heater_lock(&self, device: &DeviceId) -> HalResult<()> {
-        self.inner.check_running()?;
-        self.inner.reset_heater_lock(device)
+        self.inner.wait_done(|d| self.reset_heater_lock_then(device, None, d))
     }
 
     fn sim_set_od(&self, device: &DeviceId, od: f64) -> HalResult<()> {
@@ -972,14 +1304,11 @@ impl<B: Backend> HalAdmin for HalCore<B> {
     }
 
     fn fault_inject(&self, spec: chibio_api::fault::FaultSpec) -> HalResult<chibio_api::fault::FaultId> {
-        self.inner.check_running()?;
-        spec.validate().map_err(HalError::invalid)?;
-        self.inner.backend.fault_inject(spec).map_err(sim_admin_error)
+        self.inner.wait_done(|d| self.fault_inject_then(spec, None, d))
     }
 
     fn fault_clear(&self, id: Option<chibio_api::fault::FaultId>) -> HalResult<u32> {
-        self.inner.check_running()?;
-        self.inner.backend.fault_clear(id).map_err(sim_admin_error)
+        self.inner.wait_done(|d| self.fault_clear_then(id, None, d))
     }
 
     fn fault_list(&self) -> HalResult<Vec<chibio_api::fault::ActiveFault>> {
@@ -999,35 +1328,14 @@ impl<B: Backend> HalAdmin for HalCore<B> {
         })
     }
 
-    /// "Re-probe now" (research/FORK-ROBUSTNESS.md §6.5): runs the scan steps for `slot`
-    /// even if it is quarantined and its back-off has not elapsed (or it is
-    /// manual-re-admission only).
     fn reprobe_slot(&self, slot: Slot) -> HalResult<SlotStatus> {
-        self.inner.check_running()?;
-        if !self.inner.execs.contains_key(&slot) {
-            return Err(HalError::invalid(format!(
-                "slot {slot} not served by this backend"
-            )));
-        }
-        let r = self.inner.run_scan(
-            scan::ScanReq {
-                only: Some(vec![slot]),
-                force_probe: vec![slot],
-                immediate: true,
-                ..scan::ScanReq::all()
-            },
-            false,
-        )?;
-        r.slots
-            .into_iter()
-            .find(|s| s.slot == slot)
-            .ok_or_else(|| HalError::invalid(format!("slot {slot} not served by this backend")))
+        self.inner.wait_done(|d| self.reprobe_slot_then(slot, None, d))
     }
 }
 
 /// Maps the error of a simulator-only backend call (fault injection,
 /// snapshot) to the HAL error: refusals are `InvalidArgument`.
-fn sim_admin_error(e: BackendError) -> HalError {
+pub(crate) fn sim_admin_error(e: BackendError) -> HalError {
     match e {
         BackendError::Unsupported { detail } | BackendError::InvalidArgument { detail } => HalError::invalid(detail),
         BackendError::NoDevice { detail } => HalError::invalid(detail),

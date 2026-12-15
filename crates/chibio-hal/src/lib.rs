@@ -27,6 +27,7 @@ pub mod gpio;
 pub mod hwlock;
 #[cfg(target_os = "linux")]
 pub mod i2c;
+pub mod ops;
 pub mod server;
 
 #[cfg(target_os = "linux")]

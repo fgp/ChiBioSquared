@@ -658,9 +658,9 @@ impl ControlService for FakeSupervisor {
         }
         Ok(v)
     }
-    fn rescan(&self) -> ControlResult<ScanResult> {
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.log("rescan".into());
-        Ok(ScanResult { slots: vec![], devices: vec![], at: EpochMs(NOW) })
+        Ok(vec![])
     }
     fn health(&self) -> ControlResult<SystemHealth> {
         let entries = self.list_reactors()?;
@@ -668,16 +668,17 @@ impl ControlService for FakeSupervisor {
         Ok(SystemHealth {
             hal_process: ProcessState::Running { pid: 10 },
             hal: st.hal_up.then(|| HalHealth {
+                healthy: true,
+                bus: Some(BusHealth::ok()),
+                watchdog: Some(WatchdogStatus { enabled: false, kicking: false, kicks: 0, stopped_reason: None }),
+                slots: vec![],
+                next: None,
+            }),
+            hal_info: st.hal_up.then(|| HalInfo {
                 backend: BackendKind::Sim,
                 version: "0.1.0".into(),
                 started_at: EpochMs(NOW),
-                uptime: Duration::from_secs(10),
                 safety: SafetyConfig::default(),
-                healthy: true,
-                bus: BusHealth::ok(),
-                watchdog: WatchdogStatus { enabled: false, kicking: false, kicks: 0, stopped_reason: None },
-                slots: vec![],
-                executors: vec![],
             }),
             reactors: entries,
             time: st.time.clone(),
@@ -974,7 +975,7 @@ fn entry_for(r: &FakeReactor, socket: &Path) -> ReactorEntry {
         device_id: r.id.clone(),
         slot: Some(r.slot),
         name: None,
-        hal_state: ReactorState::Ready,
+        hal_state: DeviceState::Ready,
         process: ProcessState::Running { pid: 100 },
         socket: socket.to_string_lossy().into_owned(),
         run_state: Some(RunState::Idle { error: None }),

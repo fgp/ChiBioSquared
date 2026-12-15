@@ -199,7 +199,7 @@ bus is dead while the power is cut, ours behaves like V1.2
 |---|---|
 | `chibio-api` | The contracts: `hal.rs` (traits `Controller`, `Reactor`, `HalAdmin`, DTOs, `HalError`, `HalConfig`), `safety.rs` (`SafetyConfig`, hard limits, legacy constants), `backend.rs` (`Backend`, `SlotBackend`, `BackendError`), `ids.rs` (`DeviceId`, `Slot`, `Output`, `PumpId`, `Resource`, `Band`), `fault.rs` (`FaultSpec`, `SimSnapshot`: the simulator's fault and ground-truth calls) |
 | `chibio-hal-core` | The one implementation of everything above the chips, generic over a backend: `HalCore<B: Backend>`. Routing, scans, executors, leases, TTLs, envelope, interlock, fault state machine, watchdog policy |
-| `chibio-hal` | The real backend (Linux I2C and GPIO, multiplexed bus, chip drivers), `FakeBus` for host tests, the server (`HalCore` behind the RPC socket) and the binaries `chibio-hal`, `chibio-hal-client`, `chibio-hal-diag` |
+| `chibio-hal` | The real backend (Linux I2C and GPIO, multiplexed bus, chip drivers), `FakeBus` for host tests, the server (`HalCore` on the command queue, `hal.sock` and `hal.ext.sock`) and the binaries `chibio-hal`, `chibio-hal-client`, `chibio-hal-diag` |
 | `chibio-sim` | The simulator backend: physics on a clock and fault injection |
 | `chibio-rpc` | `HalService` over tarpc on a Unix socket; clients that implement the same traits for other processes |
 
@@ -267,11 +267,14 @@ Start-up with the real backend:
    pin an output driven low, in the order watchdog (then toggled once),
    multiplexer RESET (then high), D-latch (then high). This also resets the
    multiplexer (the pins' functions: section 1.2);
-4. refuse if another HAL already answers on the socket;
+4. refuse if another HAL already answers on either socket;
 5. start the core: validate the configuration, open the slots, start the
    watchdog thread, wait `watchdog.boot_wait` (2 s), start the executors and
    the safety and maintenance threads, run the initial scan;
-6. bind `<socket-dir>/hal.sock` and serve.
+6. bind `<socket-dir>/hal.sock` (the reactors and the supervisor) and
+   `<socket-dir>/hal.ext.sock` (the manager's forwarding,
+   `chibio-hal-client`, `chibioctl hal`) and serve them on the command
+   queue.
 
 **The I2C controller is kept awake** by writing `on` to its
 `power/control` in sysfs; a failure is only logged. By default the kernel
@@ -280,31 +283,35 @@ transfer that timed out is handled only after that, the driver accesses the
 stopped controller and crashes (section 7.6). The setting stays until the
 next boot.
 
-The socket therefore exists only once the HAL is ready. Every start-up
+The sockets therefore exist only once the HAL is ready. Every start-up
 failure exits with code 1.
 
 Shutdown on SIGTERM or SIGINT:
 
-1. stop serving (close the socket and every connection);
+1. stop serving (close the sockets and every connection; the socket files
+   go with them);
 2. switch everything off on every reactor, then stop the safety,
    maintenance and watchdog threads and the executors;
-3. drive the watchdog pin low; remove the socket file; release the hardware
-   lock; exit 0.
+3. drive the watchdog pin low; release the hardware lock; exit 0.
 
 After step 2 nothing toggles the watchdog pin, so the reactors lose power:
 the documented safe state. A second signal during shutdown exits at once
 (`_exit(1)`). A panic in any thread named `hal-*` aborts the process, so a
 HAL that no longer enforces TTLs or leases never keeps running; panics in
-RPC handlers are caught per request.
+request handlers are caught per request.
 
 ---
 
 ## 2. Interface
 
 The interface is three Rust traits in `chibio_api::hal`. `HalCore`
-implements them in-process; `chibio_rpc::client::HalClient` implements them
-for other processes over the `HalService` RPC (one RPC method per trait
-method, with the device as first argument where needed).
+implements them in-process; `chibio_cq::services::hal::HalClient`
+implements them for other processes over the command queue (one method per
+trait method, with the device as first argument where needed; the table is
+in [rpc-methods.md](rpc-methods.md), "HAL"). `HalCore` also offers every
+operation in a completion form (`…_then`, with an explicit deadline and a
+callback), which the HAL's server uses so that no thread waits for a
+slow reactor; the blocking trait methods wrap them.
 
 ### 2.1 Common rules
 
@@ -349,10 +356,11 @@ may be used as measurement light.
 
 | Operation | Effect | Errors |
 |---|---|---|
-| `devices() -> Vec<ReactorInfo>` | All known devices, present or not, ordered by ID. No bus traffic | — |
+| `devices() -> Vec<DeviceSummary>` | The devices in a slot, one `DeviceSummary` per slot, ordered by slot (a duplicate id in each of its slots, a jammed slot with the device it had). No bus traffic | — |
 | `reactor(id) -> Reactor` | A handle for `id`. Never fails; cheap. Over RPC this is client-side only | — |
-| `scan() -> ScanResult` | Probes all slots, reads IDs, updates the routing table and initialises reactors that are new, moved or not Ready (section 7.3). Concurrent calls share one scan. Takes up to a few seconds | `Unavailable` (shutting down, or paused: section 7.7) |
-| `health() -> HalHealth` | Health and configuration of the HAL. No bus traffic | — |
+| `scan() -> Vec<DeviceSummary>` | Probes all slots, reads IDs, updates the routing table and initialises reactors that are new, moved or not Ready (section 7.3). Runs on `hal-maint`; concurrent calls share one scan. Takes up to a few seconds. Returns the devices in a slot afterwards | `Unavailable` (shutting down, or paused: section 7.7) |
+| `health(from) -> HalHealth` | Health of the HAL, paged by slot. No bus traffic | — |
+| `hal_info() -> HalInfo` | What the HAL is: backend, version, start time, safety limits. Static | — |
 
 `ReactorInfo`: `device_id`, `slot` (`None` while `Absent`; informational),
 `state`, `led_version` (`v1`/`v2`), `boot_epoch`, `leases` (id, holder,
@@ -361,15 +369,25 @@ resources, `expires_in`), `outputs` (the non-zero ones: level,
 `pulses` (running: level, `remaining`), `heater_lock`,
 `consecutive_failures`, `last_ok`.
 
-`ScanResult`: `slots` (all slots with their `SlotContent`), `devices` (as
-`devices()`), `at`.
+`DeviceSummary`: `device_id`, `slot`, `state` (`ready`/`absent`/`faulted`;
+the fault's reason is in `info`), `led_version`.
 
-`HalHealth`: `backend` (`real`/`sim`), `version`, `started_at`, `uptime`,
-`safety` (the active `SafetyConfig`), `healthy` (section 8), `bus` (`state` = `ok`/`degraded`/`fault`,
-`mux_resets`, `transient_errors`, `failed_bursts`, `unusable_for`,
-`last_error`), `watchdog` (`enabled`, `kicking`, `kicks`,
-`stopped_reason`), `slots`, `executors` (per slot: `current_op`,
-`busy_for`, `queue_len`, `stuck`).
+`HalHealth`: `healthy` (section 8), `bus` (`state` =
+`ok`/`degraded`/`fault`, `mux_resets`, `transient_errors`,
+`failed_bursts`, `unusable_for`, `last_error`) and `watchdog` (`enabled`,
+`kicking`, `kicks`, `stopped_reason`) on the first page only (`from` =
+`None`), `slots` from `from` on (per slot its `SlotContent` and, only
+while its executor is stuck, `stuck` with `current_op`, `busy_for` and
+`queue_len`), and `next`, the slot the next page starts at (`None` on the
+last page). Every page fits one message (4 KiB); normally the first page
+holds all eight slots.
+
+`HalInfo`: `backend` (`real`/`sim`), `version`, `started_at` (a changed
+value means the HAL restarted), `safety` (the active `SafetyConfig`).
+
+Texts (`last_error`, `stopped_reason`, a slot's `detail`, a fault's
+detail, error messages) are cut to `MAX_EVENT_TEXT` (1 KiB) where they are
+made.
 
 `boot_epoch` counts the chip initialisations of a device within one HAL
 process, starting at 1. It is not persistent: clients compare for
@@ -388,7 +406,7 @@ must be re-applied (section 7.4).
 | `run_pump(lease, pump, direction, duration, tag)` | Timed action: starts the pump and stops it after `duration` (section 2.7). `duration = 0` stops it | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
 | `pulse(lease, output, level, duration, tag)` | Timed action: sets an LED, UV or laser output to `level` and back to 0 after `duration` (section 2.7) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
 | `stop_pumps(lease)` | Stops every pump covered by the lease at once | `LeaseExpired`, `Bus` |
-| `wait_events(after_seq, max_wait)` | Long poll for completions of tagged timed actions (section 2.8). Works for any known device | `InvalidArgument` (`max_wait` > 30 s) |
+| `wait_events(after_seq, max_wait)` | Long poll for completions of tagged timed actions (section 2.8), at most 16 per answer (the rest with the next call, at once). Works for any known device | `InvalidArgument` (`max_wait` > 30 s) |
 | `read_temperatures()` | Reads the three thermometers (about 10 ms); `external` is the control board's, the same for every reactor (section 1.2). A thermometer that fails reads as absent; the call fails with `Bus` only if all three fail. If the internal one fails while the IR one answers, the device is faulted (`internal_thermometer`, 7.2). A good IR read also feeds the interlock | `Bus`, `Faulted` |
 | `measure_spectrum(request)` | Atomic spectrometer measurement with optional illumination (section 6) | `InvalidArgument`, `Bus` |
 
@@ -550,20 +568,55 @@ that is merely slow.
 | `release`, `stop_pumps`, `force_release`, `all_off`, `all_off_everywhere`, `set_outputs` with all levels 0, `run_pump` with duration 0 | 30 s | **executed anyway** (safety operations) |
 | everything else | 30 s | not executed |
 
-* Safety operations are never abandoned. They run on threads of their own
-  on the server, so requests parked behind a stuck executor cannot keep an
-  all-off from starting.
-* For the other operations the deadline travels into the core: a job that
-  reaches the front of its executor queue after the deadline does not run,
-  and the server thread stops waiting at the deadline. A request the client
-  has given up on can therefore neither act later nor hold a thread.
+* Safety operations are never abandoned.
+* No thread waits for a reactor: the server starts the operation in its
+  completion form and the executor (or `hal-maint`, or the event hub)
+  answers when it is done. A slow or stuck reactor holds up only its own
+  slot's queue.
+* For the other operations the deadline travels into the core as an
+  argument: a request already past it is refused (`expired`); a job that
+  reaches the front of its executor queue after it does not run
+  (`Timeout`). A request the client has given up on can therefore not act
+  later.
 * Once an operation has started it completes; the client just gets
   `Timeout`.
-* A connection carries at most 32 requests in flight; a further one is
-  rejected (`Unavailable`, not executed).
 
-Transport, reconnects and error mapping are described in
-[design.md](design.md), "Communication".
+Transport, flow control and error mapping are described in
+[design.md](design.md), "Communication", and
+[rpc-methods.md](rpc-methods.md).
+
+### 2.10 Sequence numbers and the lease-holder check
+
+Output requests over the command queue (`set_outputs`, `run_pump`,
+`pulse`, `stop_pumps`) carry a per-lease sequence number `seq`, counted
+from 1 by the client. The HAL keeps the highest number applied per lease
+and checks a request's number when its job starts (where the order of the
+jobs is fixed):
+
+* a switch-on whose number is lower than the highest applied is refused
+  as `stale` without being applied (the caller sees `Timeout`); one with
+  a higher number is applied and raises the highest number;
+* a switch-off (`set_outputs` with all levels 0, `run_pump` with duration
+  0, `stop_pumps`) is applied whatever its number and raises the highest
+  number to the larger of the two, so an older switch-on that arrives
+  after it is still refused. `release` carries no number and is always
+  applied. `pulse` is a switch-on;
+* `seq` 0 means no number: never refused, and it doesn't change the
+  highest number. In-process callers (the blocking trait methods) send 0;
+* the number is forgotten with the lease.
+
+This keeps a switch-on that was delayed (a stopped HAL, a full socket
+buffer, a request the client already gave up on) from overriding a later
+switch-off sent on another connection.
+
+**The lease-holder check.** The numbers only order requests if every
+holder of a lease sends its output requests from serialised senders with
+one counter. The reactor process does (its adapters, serialised per
+device; one `HalClient`, whose clones share the counters);
+`chibio-hal-client` and `chibioctl hal` send one call at a time. The
+manager's ordinary and urgent connections are not ordered against each
+other, so it forwards outside clients' output requests with `seq` 0: for
+those the HAL checks nothing, and the user documentation says so.
 
 ---
 
@@ -582,7 +635,7 @@ for a limited time.
 | Rule | Value |
 |---|---|
 | Scope | a set of `Resource`s of one device, non-empty, no duplicates |
-| Holder | free text, 1–64 printable characters, e.g. `"<device-id>/thermostat"`; used in errors and for `force_release` by prefix |
+| Holder | free text, 1–64 bytes of printable characters, e.g. `"<device-id>/thermostat"`; used in errors and for `force_release` by prefix |
 | Duration | `[min_lease, max_lease]` = 1–120 s; 30 s recommended (`default_lease`); clients renew at a third of it |
 | Conflict | `acquire` fails with `LeaseConflict` if any resource is held by another live lease; nothing is granted |
 | Expiry, `release`, `force_release` | the lease's resources go to their safe value at once: outputs to 0 (a stirrer spin-up is cancelled), running pumps and pulses stop |
@@ -985,7 +1038,7 @@ on and the all-off fails, section 7.8 applies.
 every 60 s), `reset_fault` or `reprobe_slot`. They probe the slot, read the
 ID and re-initialise the chips; `boot_epoch` increases.
 
-Each slot has a content as well, reported in `ScanResult` and `HalHealth`:
+Each slot has a content as well, reported in `HalHealth` (and by `reprobe_slot`):
 
 | `SlotContent` | Meaning |
 |---|---|
@@ -1334,10 +1387,10 @@ switching everything off.
 | Thread | Job |
 |---|---|
 | `hal-exec-M0`…`M7` | one per slot; owns that slot's `SlotBackend` and runs its jobs. The only threads that touch reactors |
-| `hal-safety` | fires pump ends, pulse ends and spin-up steps at their deadlines; every `safety_tick` (250 ms): lease expiry, TTL expiry, interlock reads due, and the same deadlines again as backstop. Changes the desired state and queues safety passes. Never touches the bus |
-| `hal-maint` | every 250 ms: bus recovery (at most once per second), the controlled power cycle, re-initialisation after the watchdog resumed, re-probes of quarantined slots, optional auto-scan |
+| `hal-safety` | fires pump ends, pulse ends and spin-up steps at their deadlines, and answers `wait_events` long polls whose `max_wait` ran out; every `safety_tick` (250 ms): lease expiry, TTL expiry, interlock reads due, and the same deadlines again as backstop. Changes the desired state and queues safety passes. Never touches the bus |
+| `hal-maint` | requested scans (joined), `reset_fault`, `reprobe_slot` and fault injection as they come; every 250 ms: bus recovery (at most once per second), the controlled power cycle, re-initialisation after the watchdog resumed, re-probes of quarantined slots, optional auto-scan |
 | `hal-watchdog` | evaluates the gate and toggles the pin |
-| RPC threads | one per request; validate, submit a job to an executor and wait for its reply. Safety operations get threads of their own |
+| command-queue dispatcher | reads requests, answers the `Inline` ones (`info`, `acquire`, `devices`, `health`, …) from memory, and starts the others in their completion form; never waits for a reactor |
 | main | waits for a signal |
 
 All core threads wait only through the `Clock` abstraction and register
@@ -1367,8 +1420,10 @@ Each slot has one executor: a thread with a job queue.
   does not run (section 2.9).
 * **Pause.** While bus traffic is paused (7.7), a device job returns
   `Unavailable` without touching the backend.
-* **Replies.** A job answers through a one-shot. A job that is dropped
-  (executor stopped) answers `Unavailable`.
+* **Replies.** A job answers through its completion (a callback). A job
+  that is dropped (executor stopped) answers `Unavailable`. An operation
+  that needs several jobs (`all_off_everywhere`) answers when the last of
+  them is done (a join counter).
 
 ### 9.3 Desired state and the safe value
 
@@ -1645,13 +1700,15 @@ operation the supervisor starts it.
 
 ### 11.2 `chibioctl hal` and `chibioctl sim`
 
-Diagnostics straight to the HAL socket. A device is given as a slot name
+Diagnostics straight to the HAL's external socket (`hal.ext.sock`). A
+device is given as a slot name
 (`M0`) or a device ID (the HAL knows no readable names).
 
 | Command | HAL operation |
 |---|---|
 | `chibioctl hal devices` | `devices` (table) |
-| `chibioctl hal health` | `health` (JSON) |
+| `chibioctl hal health` | `health`, every page (JSON) |
+| `chibioctl hal hal-info` | `hal_info` (JSON) |
 | `chibioctl hal scan` | `scan` |
 | `chibioctl hal info <device>` | `info` |
 | `chibioctl hal temps <device>` | `read_temperatures` |
@@ -1682,7 +1739,8 @@ processes ([usermanual.md](usermanual.md), "chibioctl").
 
 ### 11.3 `chibio-hal-client`
 
-A small test client of a running HAL: `devices`, `health`, `scan`, `info`,
+A small test client of a running HAL, on its external socket
+(`hal.ext.sock`): `devices`, `health`, `info-hal`, `scan`, `info`,
 `temps`, `spectrum`, `set` (outputs under a lease, optionally with a TTL,
 held for some seconds, then off and released), `pump`, `all-off`,
 `all-off-everywhere`, `reprobe`, `reset-fault`, `stress` (one thread per

@@ -491,26 +491,40 @@ fn seq_is_continuous_and_the_buffer_truncates_at_1024() {
         // the first.
         rx.pulse(g, LEDD, 0.1, Duration::from_secs(50), Some(i)).unwrap();
     }
+    // The buffer keeps 1024; an answer carries at most MAX_EVENTS_PER_WAIT,
+    // the oldest first.
+    let per = chibio_api::limits::MAX_EVENTS_PER_WAIT;
+    let last = n - 1; // completions with seq 1..=n-1
+    let oldest = last - 1023;
     let ev = v.events(0);
     assert!(ev.truncated);
-    assert_eq!(ev.events.len(), 1024);
-    let last = n - 1; // completions with seq 1..=n-1
-    assert_eq!(ev.events.last().unwrap().seq, last);
-    for w in ev.events.windows(2) {
-        assert_eq!(w[1].seq, w[0].seq + 1, "seq gap");
+    assert_eq!(ev.events.len(), per);
+    assert_eq!(ev.events[0].seq, oldest);
+    // Reading on to the end: continuous, never truncated again.
+    let mut after = ev.events.last().unwrap().seq;
+    let mut seen = ev.events.len();
+    while after < last {
+        let ev = v.events(after);
+        assert!(!ev.truncated);
+        assert!(ev.events.len() <= per);
+        assert_eq!(ev.events[0].seq, after + 1, "seq gap");
+        for w in ev.events.windows(2) {
+            assert_eq!(w[1].seq, w[0].seq + 1, "seq gap");
+        }
+        // tags map seq - 1.
+        assert!(ev.events.iter().all(|c| c.tag == c.seq - 1));
+        after = ev.events.last().unwrap().seq;
+        seen += ev.events.len();
     }
-    assert_eq!(ev.events[0].seq, last - 1023);
-    // tags map seq - 1.
-    assert!(ev.events.iter().all(|c| c.tag == c.seq - 1));
+    assert_eq!(seen, 1024);
     // A reader that kept up is not truncated.
     let ev = v.events(last - 5);
     assert!(!ev.truncated);
     assert_eq!(ev.events.len(), 5);
     // Exactly at the edge: asking from the oldest-1 is complete.
-    let oldest = last - 1023;
     let ev = v.events(oldest - 1);
     assert!(!ev.truncated);
-    assert_eq!(ev.events.len(), 1024);
+    assert_eq!(ev.events[0].seq, oldest);
     let ev = v.events(oldest - 2);
     assert!(ev.truncated);
 }

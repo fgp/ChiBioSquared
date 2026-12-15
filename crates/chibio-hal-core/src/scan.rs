@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chibio_api::backend::{Backend, BackendError, SlotBackend};
-use chibio_api::hal::{FaultReason, HalError, HalResult, ReactorState, ScanResult};
+use chibio_api::hal::{FaultReason, HalError, HalResult, ReactorState, SlotStatus};
+use chibio_api::limits::{MAX_EVENT_TEXT, cut_text};
 use chibio_api::{DeviceId, Slot};
 
 use crate::Inner;
@@ -49,6 +50,12 @@ enum Probe {
     Failed(BackendError),
 }
 
+/// A slot's detail text, cut to `MAX_EVENT_TEXT` where it is made.
+fn text(mut s: String) -> String {
+    cut_text(&mut s, MAX_EVENT_TEXT);
+    s
+}
+
 fn probe<S: SlotBackend>(sb: &mut S) -> Probe {
     match sb.probe() {
         Ok(false) | Err(BackendError::NoDevice { .. }) => Probe::Empty,
@@ -56,7 +63,7 @@ fn probe<S: SlotBackend>(sb: &mut S) -> Probe {
             Ok(id) => Probe::Id(id),
             Err(BackendError::BusJam { detail }) => Probe::Jam(detail),
             Err(e @ BackendError::Mux { .. }) => Probe::Failed(e),
-            Err(e) => Probe::Unidentified(format!("device id unreadable: {e}")),
+            Err(e) => Probe::Unidentified(text(format!("device id unreadable: {e}"))),
         },
         Err(BackendError::BusJam { detail }) => Probe::Jam(detail),
         Err(e) => Probe::Failed(e),
@@ -67,7 +74,7 @@ fn probe<S: SlotBackend>(sb: &mut S) -> Probe {
 /// who joined it (with an error if no result was set).
 struct ScanGuard<'a, B: Backend> {
     inner: &'a Inner<B>,
-    os: Arc<OneShot<HalResult<ScanResult>>>,
+    os: Arc<OneShot<HalResult<Vec<SlotStatus>>>>,
 }
 
 impl<B: Backend> Drop for ScanGuard<'_, B> {
@@ -86,7 +93,7 @@ impl<B: Backend> Inner<B> {
         self: &Arc<Self>,
         req: ScanReq,
         coalesce: bool,
-    ) -> HalResult<ScanResult> {
+    ) -> HalResult<Vec<SlotStatus>> {
         loop {
             let mine = {
                 let mut st = self.lock();
@@ -127,7 +134,7 @@ impl<B: Backend> Inner<B> {
         }
     }
 
-    fn do_scan(self: &Arc<Self>, req: &ScanReq) -> HalResult<ScanResult> {
+    fn do_scan(self: &Arc<Self>, req: &ScanReq) -> HalResult<Vec<SlotStatus>> {
         let now = self.now();
         let targets: Vec<Slot> = {
             let st = self.lock();
@@ -294,7 +301,7 @@ impl<B: Backend> Inner<B> {
                             _ => {
                                 st.slots.insert(
                                     s,
-                                    SlotKind::Unidentified(format!("probe failed: {e}")),
+                                    SlotKind::Unidentified(text(format!("probe failed: {e}"))),
                                 );
                             }
                         }
@@ -401,12 +408,7 @@ impl<B: Backend> Inner<B> {
             }
         }
         let now = self.now();
-        let st = self.lock();
-        Ok(ScanResult {
-            slots: st.slot_statuses(now),
-            devices: st.infos(now),
-            at: self.clock.wall(),
-        })
+        Ok(self.lock().slot_statuses(now))
     }
 
     /// Probes `slots` in parallel on their executors.

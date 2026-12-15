@@ -25,9 +25,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use chibio_api::hal::{Controller, HalHealth, Reactor as _, ReactorState};
+use chibio_api::hal::{Controller, DeviceState, HalInfo, Reactor as _};
 use chibio_api::ids::Output;
-use chibio_rpc::client::HalClient;
+use chibio_cq::services::hal::HalClient;
 
 use crate::invariants::FaultLogEntry;
 use crate::report::{ExpectationFailure, Outcome, Report, ScenarioResult};
@@ -478,7 +478,8 @@ pub trait DeviceRig {
     }
     /// An `strace` attachment on `slots` (`None`: all) starts (`active`) or ended.
     fn fault(&mut self, _what: &str, _slots: Option<&[String]>, _active: bool) {}
-    fn health(&mut self) -> Result<HalHealth, String>;
+    /// What the HAL is (its backend).
+    fn hal_info(&mut self) -> Result<HalInfo, String>;
     /// The HAL's pid (for the thread lookup); re-read for every attachment.
     fn hal_pid(&mut self) -> Result<u32, String>;
     fn heater(&mut self, slot: &str) -> Result<HeaterObs, String>;
@@ -496,7 +497,8 @@ pub trait DeviceRig {
     }
 }
 
-/// A [`DeviceRig`] over a running HAL (RPC) and processes found by name.
+/// A [`DeviceRig`] over a running HAL (command queue, its external
+/// socket) and processes found by name.
 /// Observation and signals are real; every `Hook`/`Check` is unwired.
 pub struct RpcRig {
     pub client: HalClient,
@@ -507,7 +509,7 @@ pub struct RpcRig {
 
 impl RpcRig {
     pub fn new(socket_dir: &std::path::Path) -> RpcRig {
-        RpcRig { client: HalClient::new(chibio_rpc::hal_socket(socket_dir)), proc_root: "/proc".into(), cmdline_match: socket_dir.display().to_string() }
+        RpcRig { client: HalClient::new(chibio_cq::services::hal::ext_socket_path(socket_dir), "testkit"), proc_root: "/proc".into(), cmdline_match: socket_dir.display().to_string() }
     }
 
     fn pids(&self, comm: &str, extra: Option<&str>) -> Vec<u32> {
@@ -520,8 +522,8 @@ impl RpcRig {
 }
 
 impl DeviceRig for RpcRig {
-    fn health(&mut self) -> Result<HalHealth, String> {
-        self.client.with_deadline(Duration::from_secs(2)).health().map_err(|e| e.to_string())
+    fn hal_info(&mut self) -> Result<HalInfo, String> {
+        self.client.with_deadline(Duration::from_secs(2)).hal_info().map_err(|e| e.to_string())
     }
 
     fn hal_pid(&mut self) -> Result<u32, String> {
@@ -537,7 +539,7 @@ impl DeviceRig for RpcRig {
         let devs = c.devices().map_err(|e| e.to_string())?;
         let d = devs
             .iter()
-            .find(|d| matches!(d.state, ReactorState::Ready) && d.slot.is_some_and(|s| s.to_string() == slot))
+            .find(|d| d.state == DeviceState::Ready && d.slot.to_string() == slot)
             .ok_or_else(|| format!("no reactor in slot {slot} that is ready"))?;
         let r = c.device(&d.device_id);
         let info = r.info().map_err(|e| e.to_string())?;
@@ -563,7 +565,7 @@ impl DeviceRig for RpcRig {
             Process::Datastore => ("chibio-datastore", None),
             Process::Reactor(i) => {
                 let devs = self.client.with_deadline(Duration::from_secs(2)).devices().map_err(|e| e.to_string())?;
-                let id = devs.iter().filter(|d| d.slot.is_some()).nth(i).map(|d| d.device_id.to_string()).ok_or_else(|| format!("no reactor #{i}"))?;
+                let id = devs.get(i).map(|d| d.device_id.to_string()).ok_or_else(|| format!("no reactor #{i}"))?;
                 ("chibio-reactor", Some(id))
             }
         };
@@ -685,12 +687,12 @@ impl<'a> Campaign<'a> {
 
     /// F8, at the start of a set: the right backend. A rig that
     /// starts a stack per scenario checks this at every start instead (`None`).
-    pub fn preflight(&mut self, set: Set) -> Result<Option<HalHealth>, Abort> {
+    pub fn preflight(&mut self, set: Set) -> Result<Option<HalInfo>, Abort> {
         if self.rig.manages_stack() {
             self.say(format!("{}: the rig starts a stack per scenario and checks the backend at each start", set.name()));
             return Ok(None);
         }
-        let h = self.rig.health().map_err(|e| Abort::Refused(format!("cannot read HalHealth: {e}")))?;
+        let h = self.rig.hal_info().map_err(|e| Abort::Refused(format!("cannot read HalInfo: {e}")))?;
         let real = h.backend == chibio_api::hal::BackendKind::Real;
         if real != set.backend_real() && self.cfg.mode == Mode::DryRun {
             self.say(format!("note: {} needs the {} backend; this dry run plans against a {:?} HAL", set.name(), if set.backend_real() { "real" } else { "sim" }, h.backend));
@@ -768,7 +770,7 @@ impl<'a> Campaign<'a> {
     }
 
     fn rig_is_sim(&mut self) -> bool {
-        self.rig.health().map(|h| h.backend == chibio_api::hal::BackendKind::Sim).unwrap_or(false)
+        self.rig.hal_info().map(|h| h.backend == chibio_api::hal::BackendKind::Sim).unwrap_or(false)
     }
 
     fn result(&mut self, sc: &DeviceScenario, run: Run) -> ScenarioResult {
@@ -938,10 +940,10 @@ impl<'a> Campaign<'a> {
 
     /// Checks the rules, then attaches (or, in a dry run, prints the commands).
     fn do_strace(&mut self, sc: &DeviceScenario, run: &mut Run, slots: Option<&[String]>, pattern: Pattern, secs: u64) {
-        let health = match self.rig.health() {
+        let health = match self.rig.hal_info() {
             Ok(h) => h,
             Err(e) => {
-                run.error = Some(format!("cannot read HalHealth before attaching: {e}"));
+                run.error = Some(format!("cannot read HalInfo before attaching: {e}"));
                 return;
             }
         };

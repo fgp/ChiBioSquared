@@ -318,7 +318,7 @@ const USUAL_TTL_S: f64 = 30.0;
 /// write: the device is not Ready, the HAL is unhealthy or its bus
 /// unusable, or the scenario has a fault on the reactor (or on the bus).
 fn cannot_reach(cx: &Ctx<'_>, i: usize, info: &chibio_api::hal::ReactorInfo) -> bool {
-    let hal_down = cx.obs.hal.as_ref().is_some_and(|h| !h.healthy || h.bus.unusable_for.is_some());
+    let hal_down = cx.obs.hal.as_ref().is_some_and(|h| !h.healthy || h.bus.as_ref().is_some_and(|b| b.unusable_for.is_some()));
     info.state != ReactorState::Ready || hal_down || cx.faults.fault_active(i, cx.obs.t)
 }
 

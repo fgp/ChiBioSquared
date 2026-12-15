@@ -280,8 +280,9 @@ impl SimHal {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let sock = dir.path().join("hal.sock");
-        wait_for("hal.sock", Duration::from_secs(20), || sock.exists().then_some(()));
+        // The rig uses the external socket.
+        let sock = dir.path().join("hal.ext.sock");
+        wait_for("hal.ext.sock", Duration::from_secs(20), || sock.exists().then_some(()));
         SimHal { child, dir }
     }
 
@@ -341,7 +342,7 @@ fn dry_run_plans_strace_steps_against_the_sim_hal() {
     let hal = SimHal::start(&[]);
     let rep = tempfile::tempdir().unwrap();
     let mut rig = RpcRig::new(hal.sock_dir());
-    assert!(rig.health().unwrap().backend == chibio_api::hal::BackendKind::Sim);
+    assert!(rig.hal_info().unwrap().backend == chibio_api::hal::BackendKind::Sim);
     let mut c = Campaign::new(campaign_cfg(rep.path(), Mode::DryRun, "h0-delay-50ms"), &mut rig);
     c.run_sets(&[Set::DeviceH0]).expect("dry run");
     let r = &c.report.results[0];

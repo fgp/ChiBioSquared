@@ -1,6 +1,6 @@
 //! `chibio-hal` — the HAL process: owns `/dev/i2c-2` and the GPIOs
 //! (real backend) or runs the simulator (`--backend sim`), and serves the HAL
-//! RPC on `<socket-dir>/hal.sock`. See `chibio_hal::server` for the start-up
+//! command queue on `<socket-dir>/hal.sock` and `hal.ext.sock`. See `chibio_hal::server` for the start-up
 //! and shutdown sequences and docs/DEVELOPMENT.md for how to run it.
 //!
 //! Exit codes: 0 after a graceful shutdown on SIGTERM/SIGINT, 1 if it could
@@ -137,7 +137,7 @@ fn wait_for_signal() {
 
 fn run(cli: Cli) -> Result<()> {
     let cfg = server::load_config(cli.config.as_deref())?;
-    let socket_dir = chibio_rpc::socket_dir(cli.socket_dir.as_deref());
+    let socket_dir = chibio_cq::sock::socket_dir(cli.socket_dir.as_deref());
     match cli.backend {
         #[cfg(not(target_os = "linux"))]
         BackendArg::Real => anyhow::bail!("the real backend needs Linux; use --backend sim"),

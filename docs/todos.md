@@ -296,8 +296,9 @@ group, counted from when the handler starts
 from the caller's deadline. The supervisor calls `join_experiment` with
 10 s (`crates/chibio-supervisor/src/supervisor.rs:1319`), the reactor
 honours 120 s, so a join the supervisor gave up on can still run (the
-reconcile poll repairs the result). `chibio_clock::request_deadline()`
-exists; the RPC server could set it for `Run::Always` handlers too.
+reconcile poll repairs the result). The handler could take the caller's
+deadline explicitly (`Call::deadline_instant`), as the HAL's completion
+forms do.
 (Concurrency fix review, C14, 2026-12-09.)
 
 ### Rescan coalescing does not share errors

@@ -19,11 +19,13 @@ use std::time::Duration;
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::hal::{
-    ActionCompletion, ActionTag, CompletionReason, FaultReason, HalError, LeaseInfo, LedVersion,
-    OutputState, PulseRun, PumpRun, ReactorInfo, ReactorState, SlotContent, SlotStatus, TimedAction,
+    ActionCompletion, ActionEvents, ActionTag, CompletionReason, DeviceState, DeviceSummary, FaultReason, HalError, HalResult,
+    LeaseInfo, LedVersion, OutputState, PulseRun, PumpRun, ReactorInfo, ReactorState, SlotContent, SlotStatus,
+    TimedAction,
 };
+use chibio_api::limits::MAX_EVENTS_PER_WAIT;
 use chibio_api::{DeviceId, Direction, LeaseId, Output, PumpId, Resource, Slot};
-use chibio_clock::{EpochMs, MonoTime, Signal};
+use chibio_clock::{EpochMs, MonoTime};
 
 use crate::interlock::Interlock;
 
@@ -69,11 +71,34 @@ pub(crate) struct EventLog {
     buf: VecDeque<StoredEvent>,
 }
 
-/// Wakes `wait_events` callers; also holds the per-process instance id.
-#[derive(Debug)]
+/// The answer of a `wait_events` long poll.
+pub(crate) type EventsDone = Box<dyn FnOnce(HalResult<ActionEvents>) + Send + 'static>;
+
+/// One `wait_events` long poll waiting for completions.
+struct Waiter {
+    device: DeviceId,
+    after: u64,
+    /// When it is answered with no completions.
+    deadline: MonoTime,
+    done: EventsDone,
+}
+
+/// The `wait_events` long polls (proposal 4.6): each waits here with its
+/// answer until its device has a completion after its `after_seq`
+/// ([`notify`](Self::notify), under the state lock, where the completion is
+/// recorded) or its deadline passes ([`expire`](Self::expire), on
+/// `hal-safety`). No thread waits for them. Also holds the per-process
+/// instance id.
 pub(crate) struct EventHub {
     pub instance_id: u64,
-    waiters: Mutex<Vec<Arc<Signal>>>,
+    waiters: Mutex<Vec<Waiter>>,
+}
+
+impl std::fmt::Debug for EventHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.waiters.lock().unwrap_or_else(|e| e.into_inner()).len();
+        f.debug_struct("EventHub").field("instance_id", &self.instance_id).field("waiters", &n).finish()
+    }
 }
 
 impl EventHub {
@@ -81,21 +106,56 @@ impl EventHub {
         EventHub { instance_id, waiters: Mutex::new(Vec::new()) }
     }
 
-    /// A fresh signal that is raised by every [`notify`](Self::notify) until
-    /// it is unregistered.
-    pub fn register(&self) -> Arc<Signal> {
-        let s = Arc::new(Signal::new());
-        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).push(s.clone());
-        s
+    fn answer(&self, events: Vec<ActionCompletion>, truncated: bool) -> ActionEvents {
+        ActionEvents { instance_id: self.instance_id, events, truncated }
     }
 
-    pub fn unregister(&self, s: &Arc<Signal>) {
-        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, s));
+    /// Adds a waiter for completions of `device` after `after`, answered
+    /// empty at `deadline`. Call under the state lock, after checking that
+    /// it has none yet: completions are recorded under that lock too, so
+    /// none is missed.
+    pub fn register(&self, device: DeviceId, after: u64, deadline: MonoTime, done: EventsDone) {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).push(Waiter { device, after, deadline, done });
     }
 
-    pub fn notify(&self) {
-        for s in self.waiters.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            s.raise();
+    /// `device` has new completions: answers each of its waiters whose
+    /// `after` they come after, with `events(after)`.
+    pub fn notify(&self, device: &DeviceId, last_seq: u64, events: impl Fn(u64) -> (Vec<ActionCompletion>, bool)) {
+        let ready: Vec<Waiter> = {
+            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready, rest) = std::mem::take(&mut *w).into_iter().partition(|x| &x.device == device && x.after < last_seq);
+            *w = rest;
+            ready
+        };
+        for x in ready {
+            let (ev, truncated) = events(x.after);
+            (x.done)(Ok(self.answer(ev, truncated)));
+        }
+    }
+
+    /// The earliest deadline of a waiter.
+    pub fn next_deadline(&self) -> Option<MonoTime> {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| x.deadline).min()
+    }
+
+    /// Answers every waiter whose deadline has passed: no completions.
+    pub fn expire(&self, now: MonoTime) {
+        let due: Vec<Waiter> = {
+            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, rest) = std::mem::take(&mut *w).into_iter().partition(|x| x.deadline <= now);
+            *w = rest;
+            due
+        };
+        for x in due {
+            (x.done)(Ok(self.answer(Vec::new(), false)));
+        }
+    }
+
+    /// Answers every waiter with `Unavailable` (the HAL shuts down).
+    pub fn close(&self) {
+        let all = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|e| e.into_inner()));
+        for x in all {
+            (x.done)(Err(HalError::Unavailable { message: "HAL is shutting down".into() }));
         }
     }
 }
@@ -157,7 +217,14 @@ pub(crate) struct Lease {
     pub holder: String,
     pub resources: Vec<Resource>,
     pub expires: MonoTime,
+    /// The highest sequence number applied (proposal 4.8); 0: none yet.
+    pub seq: u64,
 }
+
+/// A request on a lease refused because a newer one was applied already
+/// (proposal 4.8): `refused: stale` on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stale;
 
 #[derive(Debug)]
 pub(crate) struct Device {
@@ -369,8 +436,27 @@ impl Device {
             }
         }
         if any {
-            self.hub.notify();
+            let hub = self.hub.clone();
+            hub.notify(&self.id, self.events.last_seq, |after| self.events_after(after, t));
         }
+    }
+
+    /// The per-lease sequence number of an output request (proposal 4.8),
+    /// checked when its job starts: a switch-on (`off == false`) older than
+    /// the highest number applied on its lease is [`Stale`]; a switch-off
+    /// never is. Either raises the highest number to `seq`. `seq` 0 (no
+    /// number) passes and changes nothing; so does an unknown lease (the
+    /// operation reports it).
+    pub fn check_seq(&mut self, lease: LeaseId, seq: u64, off: bool) -> Result<(), Stale> {
+        if seq == 0 {
+            return Ok(());
+        }
+        let Some(l) = self.leases.get_mut(&lease) else { return Ok(()) };
+        if !off && seq < l.seq {
+            return Err(Stale);
+        }
+        l.seq = l.seq.max(seq);
+        Ok(())
     }
 
     /// Records a tagged action that ended as soon as it started (e.g. its
@@ -380,8 +466,10 @@ impl Device {
         self.pending.push(Pending { res, tagged, reason });
     }
 
-    /// The completions with `seq > after`, with `age` computed at `now`, and
-    /// whether some of them were already dropped from the ring buffer.
+    /// The completions with `seq > after`, at most
+    /// [`MAX_EVENTS_PER_WAIT`] (the oldest; the caller continues after the
+    /// last), with `age` computed at `now`, and whether some after `after`
+    /// were already dropped from the ring buffer.
     pub fn events_after(&self, after: u64, now: MonoTime) -> (Vec<ActionCompletion>, bool) {
         let ev = &self.events;
         let oldest = ev.last_seq + 1 - ev.buf.len() as u64;
@@ -390,6 +478,7 @@ impl Device {
             .buf
             .iter()
             .filter(|e| e.seq > after)
+            .take(MAX_EVENTS_PER_WAIT)
             .map(|e| ActionCompletion {
                 seq: e.seq,
                 tag: e.tag,
@@ -456,7 +545,8 @@ impl Device {
     ///
     /// Tagged actions complete now (`Fault`, or the reason they already
     /// ended with): the device cannot be written to any more.
-    pub fn fault(&mut self, reason: FaultReason, now: MonoTime) -> Dropped {
+    pub fn fault(&mut self, mut reason: FaultReason, now: MonoTime) -> Dropped {
+        reason.cut_texts();
         tracing::warn!(device = %self.id, slot = ?self.slot, %reason, "reactor faulted");
         self.state = ReactorState::Faulted { reason };
         self.leases.clear();
@@ -600,7 +690,7 @@ pub(crate) struct State {
     /// The running scan, joined by concurrent `scan` calls.
     pub scan: Option<
         std::sync::Arc<
-            crate::oneshot::OneShot<chibio_api::hal::HalResult<chibio_api::hal::ScanResult>>,
+            crate::oneshot::OneShot<chibio_api::hal::HalResult<Vec<SlotStatus>>>,
         >,
     >,
     /// The core's own view of bus usability: set on the first `Mux` error,
@@ -850,8 +940,30 @@ impl State {
         self.slots.iter().map(|(s, k)| k.status(*s, now)).collect()
     }
 
-    pub fn infos(&self, now: MonoTime) -> Vec<ReactorInfo> {
-        self.devices.values().map(|d| d.info(now)).collect()
+    /// The slot of `id` if it is Ready: where a safety pass for it runs.
+    pub fn pass_slot(&self, id: &DeviceId) -> Option<Slot> {
+        let d = self.devices.get(id)?;
+        if !d.is_ready() {
+            return None;
+        }
+        d.slot
+    }
+
+    /// The devices in a slot, ordered by slot (`Controller::devices`).
+    pub fn summaries(&self) -> Vec<DeviceSummary> {
+        // Per slot: the device read there (a duplicate id in each of its
+        // slots, a jammed slot with the device it had).
+        self.slots
+            .iter()
+            .filter_map(|(&slot, k)| {
+                let d = self.devices.get(k.device()?)?;
+                let state = match k {
+                    SlotKind::Duplicate(_) => DeviceState::Faulted,
+                    _ => (&d.state).into(),
+                };
+                Some(DeviceSummary { device_id: d.id.clone(), slot, state, led_version: d.led_version })
+            })
+            .collect()
     }
 }
 

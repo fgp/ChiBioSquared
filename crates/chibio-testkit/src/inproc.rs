@@ -221,10 +221,10 @@ impl InProcRig {
         )
         .expect("HAL core");
         clock.set_auto_advance(false);
-        let safety = hal.health().expect("HAL health").safety;
+        let safety = hal.hal_info().expect("HAL info").safety;
         let hal = Arc::new(hal);
         let mut devices = hal.devices().expect("devices");
-        devices.sort_by_key(|d| d.slot.map(|s| s.index()));
+        devices.sort_by_key(|d| d.slot.index());
         let dir = temp_dir();
         let library = dir.path().join("library");
         let config = write_library(&library, None, scripts);
@@ -252,7 +252,7 @@ impl InProcRig {
                     name: e.name,
                 };
                 Unit {
-                    slot: d.slot.expect("slot"),
+                    slot: d.slot,
                     id: d.device_id.clone(),
                     exp,
                     dir: udir,

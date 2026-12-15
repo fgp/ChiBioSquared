@@ -425,7 +425,7 @@ fn listen_start_snapshot_backlog_then_live() {
         device_id: dev(d),
         slot: None,
         name: None,
-        hal_state: chibio_api::hal::ReactorState::Ready,
+        hal_state: chibio_api::hal::DeviceState::Ready,
         process: chibio_api::control::ProcessState::Stopped,
         socket: String::new(),
         run_state: None,
@@ -445,6 +445,7 @@ fn system_health() -> chibio_api::control::SystemHealth {
     chibio_api::control::SystemHealth {
         hal_process: chibio_api::control::ProcessState::Stopped,
         hal: None,
+        hal_info: None,
         reactors: vec![],
         time: chibio_api::time::TimeStatus {
             trust: chibio_api::time::ClockTrust::Synced,

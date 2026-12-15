@@ -128,7 +128,7 @@ one arrow for it.
 | `chibio-rpc` | lib | tarpc service definitions, socket paths and binding, servers, reconnecting clients, blocking facades, deadlines, error mapping, pid lock | api |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
-| `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server; a fake bus for tests | hal-core, sim, rpc |
+| `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
 | `chibio-store-read` | lib | Read-only access to experiment databases: records, clock corrections, checkpoints, downsampled history | api, clock |
 | `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (scripts), `coordinator` (lifecycle, recording, `ReactorControl`), `storage` (database writer, CSV export) | api, clock, rpc, store-read |
 | `chibio-supervisor` | bin | Child processes, `ControlService`, clock trust | rpc, control (storage) |
