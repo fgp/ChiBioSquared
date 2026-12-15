@@ -565,3 +565,11 @@ If idling made no difference, all 11 landing after full stops would happen
 with probability about 0.5^11 ≈ 0.0005. So far, idling at 0.17 avoids the
 stuck starts entirely. The vial swap is not conclusive: M7 (now with M4's
 old vial) and M4 both still stick after full stops.
+
+**State at 05:50 JST (10.2 h):** no errors. Still-looking starts after a
+full stop / after idling at 0.17: M0 0/846 – 0/846, M3 5/844 – 0/845,
+M4 16/740 – 0/737, M7 15/843 – 0/835; all 36/3273 – 0/3263. M7 (with M4's
+old vial) caught up with M4 after midnight (4 → 15). **M4 hard-stuck at
+04:35 JST** after a full stop (stuck 0.93; every check since at the evidence
+clip, 4.7: clearly still); the sweep has not freed it in 75 min. Left in
+stuck mode for the user to check.
