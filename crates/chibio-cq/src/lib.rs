@@ -1,3 +1,4 @@
+#![warn(missing_docs)]
 //! The command queue: the transport between the stack's processes
 //! (docs/proposal-rpc-redesign.md, section 5).
 //!

@@ -99,6 +99,10 @@ impl TestService {
         self.records_cv.notify_all();
     }
 
+    pub fn clear_records(&self) {
+        self.records.lock().unwrap().clear();
+    }
+
     pub fn records(&self) -> Vec<(u16, Vec<u8>)> {
         self.records.lock().unwrap().clone()
     }
