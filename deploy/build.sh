@@ -11,6 +11,6 @@ cd "$CHIBIO_ROOT"
 cargo zigbuild --release --target "$CHIBIO_TARGET" --bins "$@"
 
 out="target/$CHIBIO_TARGET/release"
-for b in chibio-hal chibio-hal-client chibio-hal-diag chibio-reactor chibio-supervisor chibio-web chibioctl; do
+for b in chibio-hal chibio-hal-client chibio-hal-diag chibio-reactor chibio-supervisor chibio-datastore chibio-web chibioctl; do
     [ -f "$out/$b" ] && ls -l "$out/$b"
 done

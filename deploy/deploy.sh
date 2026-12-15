@@ -32,9 +32,15 @@ esac
 
 out="target/$CHIBIO_TARGET/release"
 files=()
-for b in chibio-hal chibio-hal-client chibio-hal-diag chibio-reactor chibio-supervisor chibio-web chibioctl; do
+for b in chibio-hal chibio-hal-client chibio-hal-diag chibio-reactor chibio-supervisor chibio-datastore chibio-web chibioctl; do
     [ -f "$out/$b" ] && files+=("$out/$b")
 done
+# The supervisor spawns the datastore from its own directory: it must be
+# deployed with it (a partial build, e.g. -p chibioctl, deploys only what exists).
+if [ -f "$out/chibio-supervisor" ] && [ ! -f "$out/chibio-datastore" ]; then
+    echo "chibio-supervisor without chibio-datastore in $out; build it (deploy/build.sh)" >&2
+    exit 1
+fi
 [ ${#files[@]} -gt 0 ] || { echo "no binaries in $out; build first" >&2; exit 1; }
 
 ssh "$host" "mkdir -p '$dest'"
