@@ -610,7 +610,7 @@ fn kill_tests() {
     });
     let log = st.log(log_n);
     let gone = log.matches("the supervisor is gone (end of file on the parent pipe)").count();
-    assert_eq!(gone, 4, "each child saw the pipe's end:\n{log}");
+    assert_eq!(gone, 5, "each child saw the pipe's end:\n{log}");
     // The HAL shut down as on SIGTERM: all-off first, then the watchdog.
     let hal_down = log.find("HAL core shutting down").expect("the HAL's shutdown");
     assert!(log[hal_down..].contains("chibio-hal stopped"), "a clean HAL shutdown");

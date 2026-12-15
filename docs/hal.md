@@ -201,7 +201,7 @@ bus is dead while the power is cut, ours behaves like V1.2
 | `chibio-hal-core` | The one implementation of everything above the chips, generic over a backend: `HalCore<B: Backend>`. Routing, scans, executors, leases, TTLs, envelope, interlock, fault state machine, watchdog policy |
 | `chibio-hal` | The real backend (Linux I2C and GPIO, multiplexed bus, chip drivers), `FakeBus` for host tests, the server (`HalCore` on the command queue, `hal.sock` and `hal.ext.sock`) and the binaries `chibio-hal`, `chibio-hal-client`, `chibio-hal-diag` |
 | `chibio-sim` | The simulator backend: physics on a clock and fault injection |
-| `chibio-rpc` | `HalService` over tarpc on a Unix socket; clients that implement the same traits for other processes |
+| `chibio-manager` | the HAL's table over tarpc for outside clients (`hal.json.sock`, forwarded on the command queue); the stack itself calls the HAL on the command queue (`chibio-cq`) |
 
 Because the core is shared, the simulator enforces exactly the same leases,
 TTLs, envelope and interlock as the real hardware. A backend provides only

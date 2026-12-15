@@ -125,7 +125,7 @@ one arrow for it.
 |---|---|---|---|
 | `chibio-clock` | lib | `Clock` trait, `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, record and checkpoint types, `ClockTrust`. No implementations | clock |
-| `chibio-rpc` | lib | the HAL over tarpc (service definition, server, reconnecting clients, blocking facades), async command-queue clients of the reactors and the supervisor, deadlines, error mapping | api, cq |
+| `chibio-manager` | lib + bin | the manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; its own script calls; the generated async and blocking tarpc clients (docs/proposal-rpc-redesign.md 6) | api, cq, script, store-read |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |

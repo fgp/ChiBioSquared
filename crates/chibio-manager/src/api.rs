@@ -22,8 +22,10 @@
 //! switch-off takes the urgent lane), its id.
 
 // The generated client / server methods add `self`, a context and the
-// deadline to every service method's arguments.
-#![allow(clippy::too_many_arguments)]
+// deadline to every service method's arguments; tarpc's generated request
+// and response enums have one variant per method, of very different sizes
+// (they live only while a call is encoded or decoded).
+#![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
 #[allow(unused_imports)]
 use chibio_api::control::{

@@ -20,7 +20,7 @@ crates/
   chibio-api/           contracts: shared types, HAL and backend traits, SafetyConfig,
                         ReactorControl / ControlService, data formats      (lib)
   chibio-clock/         Clock trait, SystemClock, VirtualClock             (lib)
-  chibio-rpc/           tarpc services, socket paths, deadlines, clients   (lib)
+  chibio-manager/       the manager: tarpc services for outside clients    (lib + bin)
   chibio-hal-core/      backend-independent HAL logic: leases, interlock,
                         envelope, fault model, watchdog policy             (lib)
   chibio-hal/           real backend and drivers; bins `chibio-hal`,
