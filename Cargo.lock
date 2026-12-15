@@ -399,6 +399,7 @@ dependencies = [
  "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
+ "chibio-manager",
  "chibio-script",
  "chibio-store-read",
  "clap",

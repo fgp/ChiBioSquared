@@ -36,6 +36,26 @@ pub const MAX_IN_FLIGHT_PER_TARGET: usize = 30;
 /// "Manager", forwarded): session releases and stops.
 pub const REACTOR_URGENT: &[&str] = &["release_manual", "manual_keepalive", "deactivate_script", "deactivate_all"];
 
+/// A domain error that can say "your argument is wrong": the manager is
+/// where an outside request meets the command queue's size limit, so a
+/// request too large for it is the caller's (`InvalidArgument`), not a bug
+/// between two of the stack's processes.
+pub trait ArgumentError {
+    fn invalid_argument(message: String) -> Self;
+}
+
+impl ArgumentError for chibio_api::control::ControlError {
+    fn invalid_argument(message: String) -> Self {
+        chibio_api::control::ControlError::InvalidArgument { message }
+    }
+}
+
+impl ArgumentError for chibio_api::hal::HalError {
+    fn invalid_argument(message: String) -> Self {
+        chibio_api::hal::HalError::InvalidArgument { message }
+    }
+}
+
 /// Whether a call takes the urgent lane: a switch-off, or one of `marked`.
 pub fn is_urgent(kind: MethodKind, method: &str, marked: &[&str]) -> bool {
     kind == MethodKind::Safety || marked.contains(&method)
@@ -115,10 +135,17 @@ impl CqLink {
     where
         Req: serde::Serialize,
         T: serde::de::DeserializeOwned,
-        E: TransportError + serde::de::DeserializeOwned,
+        E: TransportError + ArgumentError + serde::de::DeserializeOwned,
     {
         let body =
             chibio_cq::encode(req).map_err(|e| CqCallError::<E>::Codec { method, detail: e.to_string() }.into_domain())?;
+        if body.len() > chibio_cq::MAX_REQUEST_BODY {
+            return Err(E::invalid_argument(format!(
+                "{method}: the request is too large ({} bytes encoded, at most {})",
+                body.len(),
+                chibio_cq::MAX_REQUEST_BODY
+            )));
+        }
         let mux = self.mux::<E>(method, deadline).await?;
         match mux.call(command, &body, deadline).await {
             Ok(b) => chibio_cq::decode(&b)
@@ -184,7 +211,7 @@ impl Forwarder {
     where
         Req: serde::Serialize,
         T: serde::de::DeserializeOwned,
-        E: TransportError + serde::de::DeserializeOwned,
+        E: TransportError + ArgumentError + serde::de::DeserializeOwned,
     {
         if deadline.has_passed() {
             return Err(E::timeout(format!("{method}: the deadline passed before the manager could forward it")));

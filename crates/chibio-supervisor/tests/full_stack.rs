@@ -1,6 +1,6 @@
 //! Full-stack tests (docs/design.md, "Testing"): the real binaries
 //! (`chibio-supervisor`, `chibio-hal --backend sim`, `chibio-reactor`,
-//! `chibio-datalogger`) as
+//! `chibio-datalogger`, `chibio-manager`) as
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
@@ -13,9 +13,10 @@
 //!   runs resume), a clean supervisor restart (runs resume), then the end
 //!   of the experiment with the documented folder tree and a CSV export of
 //!   both devices.
-//! * `presence_notices_reach_a_fake_manager`: the presence notices at each
-//!   start, restart and end of a reactor process, in order, and
-//!   `presence_ping`, against a fake manager listener.
+//! * `the_manager_learns_the_reactors_and_is_restarted`: the real manager
+//!   learns the reactors from the presence notices, again after it was
+//!   killed (`presence_ping` at its start) and after a reactor restart; a
+//!   hung manager (`SIGSTOP`) is found by its `ping` and replaced.
 //! * `clock_trust_and_pointer_repair`: `Unconfirmed` without NTP,
 //!   `create_experiment` refused without / accepted with a confirmation, the
 //!   confirmation survives a supervisor restart, NTP takes over, a deleted
@@ -85,6 +86,8 @@ fn build_children() {
             "chibio-control",
             "-p",
             "chibio-datalogger",
+            "-p",
+            "chibio-manager",
             "--bins",
         ]);
         if release {
@@ -163,6 +166,8 @@ struct Stack {
     log_dir: PathBuf,
     sup: Option<Child>,
     starts: u32,
+    /// Further supervisor arguments.
+    extra: Vec<String>,
 }
 
 impl Stack {
@@ -188,6 +193,7 @@ impl Stack {
             log_dir,
             sup: None,
             starts: 0,
+            extra: Vec::new(),
         }
     }
 
@@ -233,6 +239,7 @@ impl Stack {
                 "--max-poll-failures",
                 "5",
             ])
+            .args(&self.extra)
             .env("RUST_LOG", "info")
             .env("CHIBIO_COMMIT_INTERVAL", "1")
             .stdin(Stdio::null())
@@ -298,6 +305,16 @@ impl Stack {
         chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock"))
     }
 
+    fn manager_pid(&self) -> Option<u32> {
+        chibio_cq::pidlock::holder(&chibio_manager::lock_path(self.sock.path()))
+    }
+
+    /// The manager's control service.
+    fn control(&self) -> chibio_manager::api::ControlClient {
+        chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
+            .with_deadline(Duration::from_secs(5))
+    }
+
     /// Both reactors with a running process that answers; returns them by
     /// slot. (The supervisor has no `list_reactors` any more: the HAL's
     /// devices, the reactors' lock files and their `status`.)
@@ -331,6 +348,7 @@ impl Stack {
             .collect();
         v.extend(self.hal_pid());
         v.extend(self.datalogger_pid());
+        v.extend(self.manager_pid());
         v
     }
 
@@ -584,7 +602,7 @@ fn kill_tests() {
 
     // --- kill -9 the supervisor: every child exits through the pipe ---
     let before = st.child_pids();
-    assert_eq!(before.len(), 4, "two reactors, the HAL and the datalogger: {before:?}");
+    assert_eq!(before.len(), 5, "two reactors, the HAL, the datalogger and the manager: {before:?}");
     let log_n = st.starts;
     st.kill9();
     wait_for("every child exited", Duration::from_secs(60), || {
@@ -869,70 +887,67 @@ fn clock_trust_and_pointer_repair() {
     assert!(!alive(sup_pid));
 }
 
-/// A fake manager listener (`manager.sock`): records the presence notices.
-#[derive(Default)]
-struct FakeManager {
-    got: std::sync::Mutex<Vec<(DeviceId, chibio_api::control::Presence)>>,
+/// The reactors' processes as the manager sees them: device → pid of a
+/// running process.
+fn manager_view(st: &Stack) -> Option<std::collections::BTreeMap<DeviceId, u32>> {
+    let list = st.control().reactors().ok()?;
+    Some(
+        list.into_iter()
+            .filter_map(|e| match e.process {
+                chibio_api::control::ProcessState::Running { pid } => Some((e.device_id, pid)),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
-impl chibio_cq::services::manager::Ops for FakeManager {
-    fn reactor_presence(&self, call: chibio_cq::service::Call<chibio_cq::services::manager::reactor_presence::Request>) {
-        let n = call.args.notice;
-        self.got.lock().unwrap().push((n.device, n.presence));
-    }
-    fn ping(
-        &self,
-        _call: chibio_cq::service::Call<chibio_cq::services::manager::ping::Request>,
-        reply: chibio_cq::service::Reply<chibio_api::control::PingInfo, ControlError>,
-    ) {
-        reply.ok(chibio_api::control::PingInfo {
-            device_id: None,
-            pid: std::process::id(),
-            version: String::new(),
-            uptime_s: 0.0,
-        });
-    }
-}
-
-/// The presence notices against a fake manager listener: one per start,
-/// restart and end of a reactor process, in order; a manager that appears
-/// late gets the newest state; `presence_ping` brings every reactor's
-/// presence.
+/// The real manager: it learns the reactors from the presence notices,
+/// again after it was killed (it asks with `presence_ping` at its start)
+/// and after a reactor restart. A hung manager (`SIGSTOP`) stops answering
+/// its `ping`: the supervisor ends it and starts a new one.
 #[test]
-fn presence_notices_reach_a_fake_manager() {
-    use chibio_api::control::Presence::{Gone, Present};
-    use chibio_cq::services::manager as wire;
+fn the_manager_learns_the_reactors_and_is_restarted() {
     let mut st = Stack::new();
+    st.extra = vec!["--nonrt-liveness-timeout".into(), "3".into()];
     st.set_ntp(true);
-    // No manager yet: nothing blocks, the stack comes up.
     st.start();
     let l = st.reactors_up();
-    let (m0, m2) = (l[0].device_id.clone(), l[1].device_id.clone());
-    std::thread::sleep(Duration::from_secs(2));
-    // The listener appears: the newest state of each device arrives within
-    // about a second (the retry interval).
-    let fake = std::sync::Arc::new(FakeManager::default());
-    let server =
-        wire::serve(wire::server_builder().listener(wire::socket_path(st.sock.path())), fake.clone()).unwrap();
-    let t0 = Instant::now();
-    let per = |d: &DeviceId| -> Vec<chibio_api::control::Presence> {
-        fake.got.lock().unwrap().iter().filter(|(x, _)| x == d).map(|(_, p)| *p).collect()
+    let both = |st: &Stack, pids: &[u32]| {
+        manager_view(st).filter(|v| v.len() == 2 && pids.iter().all(|p| v.values().any(|x| x == p)))
     };
-    wait_for("both presences after the listener appeared", Duration::from_secs(3), || {
-        (per(&m0) == [Present] && per(&m2) == [Present]).then_some(())
-    });
-    assert!(t0.elapsed() < Duration::from_millis(2500), "{:?}", t0.elapsed());
+    let pids: Vec<u32> = l.iter().map(|u| u.pid).collect();
+    wait_for("the manager sees both reactors", Duration::from_secs(30), || both(&st, &pids));
 
-    // A reactor process dies and is restarted: its end, then its start.
+    // Killed: a new manager, which asks for the presence again.
+    let m1 = wait_for("the manager", Duration::from_secs(10), || st.manager_pid());
+    sigkill(m1);
+    wait_for("a new manager sees both reactors", Duration::from_secs(30), || {
+        st.manager_pid().filter(|&p| p != m1)?;
+        both(&st, &pids)
+    });
+
+    // A reactor restarts: the manager sees the new process.
     sigkill(l[0].pid);
-    wait_for("M0's end and restart", Duration::from_secs(60), || (per(&m0) == [Present, Gone, Present]).then_some(()));
-    assert_eq!(per(&m2), [Present], "M2 unaffected");
-
-    // `presence_ping`: every running reactor's presence once more.
-    st.client().presence_ping().unwrap();
-    wait_for("the ping's presences", Duration::from_secs(10), || {
-        (per(&m0) == [Present, Gone, Present, Present] && per(&m2) == [Present, Present]).then_some(())
+    let new = wait_for("M0 restarted", Duration::from_secs(60), || {
+        let p = chibio_cq::pidlock::holder(&reactor_wire::lock_path(st.sock.path(), &l[0].device_id))?;
+        (p != l[0].pid).then_some(p)
     });
+    wait_for("the manager sees M0's new process", Duration::from_secs(30), || both(&st, &[new, l[1].pid]));
+
+    // Hung: found by its ping (no answer for 3 s here; a ping waits up to
+    // LIVENESS, 10 s), ended (SIGTERM stays pending in a stopped process:
+    // SIGKILL after the 30 s grace), replaced.
+    let m2 = wait_for("the manager", Duration::from_secs(10), || st.manager_pid());
+    // SAFETY: a signal to a process of this test's stack.
+    unsafe { libc::kill(m2 as i32, libc::SIGSTOP) };
+    let t0 = Instant::now();
+    let m3 = wait_for("a new manager after the hung one", Duration::from_secs(90), || {
+        st.manager_pid().filter(|&p| p != m2)
+    });
+    assert!(t0.elapsed() >= Duration::from_secs(3), "replaced after {:?}", t0.elapsed());
+    assert!(!alive(m2), "the hung manager was ended");
+    wait_for("the new manager answers", Duration::from_secs(30), || both(&st, &[new, l[1].pid]));
+    assert!(alive(m3));
     st.stop();
-    server.shutdown();
+    assert!(!alive(m3), "the manager stops with the supervisor");
 }

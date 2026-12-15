@@ -277,7 +277,7 @@ impl Local {
     }
 
     /// The reactors: the HAL's devices and the devices the presence notices
-    /// named. A device's process is `Running` if its reactor answers a
+    /// named, in slot order. A device's process is `Running` if its reactor answers a
     /// ping, `Starting` if it is present but does not answer, `Stopped`
     /// if it is gone or was never announced.
     pub async fn reactors(&self, deadline: MonoNs) -> ControlResult<Vec<ReactorEntry>> {
@@ -327,7 +327,10 @@ impl Local {
                 }
             }
         });
-        Ok(futures::future::join_all(entries).await)
+        let mut list = futures::future::join_all(entries).await;
+        // In slot order, as the HAL lists them; devices without a slot last.
+        list.sort_by(|a, b| (a.slot.is_none(), a.slot, &a.device_id).cmp(&(b.slot.is_none(), b.slot, &b.device_id)));
+        Ok(list)
     }
 
     /// A health summary: the HAL's (`hal_info`, every page of `health`),

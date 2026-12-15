@@ -268,7 +268,7 @@ fn bin_dir() -> PathBuf {
         }
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "-q", "--message-format=json-render-diagnostics"]);
-        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datalogger", "-p", "chibio-web", "--bins"]);
+        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datalogger", "-p", "chibio-manager", "-p", "chibio-web", "--bins"]);
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }

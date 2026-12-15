@@ -15,6 +15,11 @@
 //! * **sup-scan** — when the HAL becomes ready, every `rescan_interval`
 //!   and on request: `scan`, then one reactor process per present device;
 //!   every `ping_interval` it refreshes the HAL's device list.
+//! * **sup-manager** — once the datalogger was started and the first
+//!   scan started the reactors, spawns `chibio-manager` (proposal 7: HAL,
+//!   datalogger, reactors, manager), watches it like the datalogger (its
+//!   exit, or no answer to `ping` on `manager.sock` for
+//!   `nonrt_liveness_timeout`), respawns it with back-off.
 //! * **sup-r-`<id>`** (one per device) — once the datalogger was started,
 //!   spawns the reactor process, force-releases the device's leases before
 //!   every (re)spawn, `ping`s it every `ping_interval`, stops an
@@ -83,6 +88,8 @@ const REACTOR_STOP: Duration = Duration::from_secs(45);
 /// How long the datalogger gets to stop: its own wait for the reactors'
 /// last messages is 30 s.
 const DATALOGGER_STOP: Duration = Duration::from_secs(40);
+/// Time the manager gets to exit after SIGTERM (it holds nothing to save).
+const MANAGER_STOP: Duration = Duration::from_secs(10);
 /// How long the HAL gets to stop (all-off, watchdog stop).
 const HAL_STOP: Duration = Duration::from_secs(30);
 
@@ -128,8 +135,8 @@ pub struct Config {
     pub hal_args: Vec<String>,
     pub socket_dir: PathBuf,
     pub data_dir: PathBuf,
-    /// Directory holding `chibio-hal`, `chibio-reactor` and
-    /// `chibio-datalogger`.
+    /// Directory holding `chibio-hal`, `chibio-reactor`,
+    /// `chibio-datalogger` and `chibio-manager`.
     pub bin_dir: PathBuf,
     /// The script library (`None`: `<data-dir>/scripts`): listed by
     /// `library`, and copied into each new experiment
@@ -350,6 +357,11 @@ pub struct Supervisor {
     ds_child: Mutex<Child>,
     ds_op: Mutex<()>,
     pub(crate) datalogger: SupervisorDatalogger,
+    mgr_child: Mutex<Child>,
+    mgr_op: Mutex<()>,
+    manager: chibio_cq::services::manager::Client,
+    /// A scan has started the reactors (the manager starts after them).
+    reactors_started: AtomicBool,
     /// Start order (proposal 7): the datalogger after the HAL, the
     /// reactors after the datalogger.
     hal_started: AtomicBool,
@@ -393,10 +405,18 @@ impl Supervisor {
         let pipe = ParentPipe::new().map_err(|e| anyhow::anyhow!("creating the parent pipe: {e}"))?;
         let presence = Presence::new(chibio_cq::services::manager::socket_path(&cfg.socket_dir));
         let now = Instant::now();
+        let manager = chibio_cq::services::manager::Client::new(
+            chibio_cq::services::manager::socket_path(&cfg.socket_dir),
+            "supervisor",
+        );
         let sup = Arc::new(Supervisor {
             ds_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             ds_op: Mutex::new(()),
             datalogger,
+            mgr_child: Mutex::new(Child::new(cfg.max_backoff, now)),
+            mgr_op: Mutex::new(()),
+            manager,
+            reactors_started: AtomicBool::new(false),
             hal_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             cfg,
             clock,
@@ -445,6 +465,8 @@ impl Supervisor {
         let s = self.clone();
         spawn_thread("sup-datalogger", move || s.ds_loop());
         let s = self.clone();
+        spawn_thread("sup-manager", move || s.mgr_loop());
+        let s = self.clone();
         spawn_thread("sup-scan", move || s.scan_loop());
         let s = self.clone();
         spawn_thread("sup-presence", move || s.presence.run());
@@ -457,8 +479,8 @@ impl Supervisor {
     }
 
     /// The holders of the stack's sockets and lock files in our socket
-    /// directory: the HAL (by its socket), the datalogger and the reactors
-    /// (by their lock files), each only if its command line says what it
+    /// directory: the HAL (by its socket), the datalogger, the manager and
+    /// the reactors (by their lock files), each only if its command line says what it
     /// is. Ended in parallel ([`end_leftover`]).
     pub fn end_leftovers(&self) {
         let dir = &self.cfg.socket_dir;
@@ -469,6 +491,9 @@ impl Supervisor {
         }
         if let Some(pid) = chibio_cq::pidlock::holder(&dir.join("datalogger.lock")).filter(|p| is(p, "chibio-datalogger")) {
             found.push(("chibio-datalogger".into(), pid));
+        }
+        if let Some(pid) = chibio_cq::pidlock::holder(&dir.join("manager.lock")).filter(|p| is(p, "chibio-manager")) {
+            found.push(("chibio-manager".into(), pid));
         }
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -665,6 +690,91 @@ impl Supervisor {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Manager (non-real-time)
+    // -----------------------------------------------------------------
+
+    fn mgr_args(&self) -> Vec<String> {
+        let mut a = vec![
+            "--socket-dir".into(),
+            self.cfg.socket_dir.display().to_string(),
+            "--data-root".into(),
+            self.cfg.data_dir.display().to_string(),
+            "--script-dir".into(),
+            self.cfg.script_dir.clone().unwrap_or_else(|| self.cfg.data_dir.join("scripts")).display().to_string(),
+        ];
+        if let Some(d) = &self.cfg.system_script_dir {
+            a.push("--system-script-dir".into());
+            a.push(d.display().to_string());
+        }
+        a
+    }
+
+    fn mgr_loop(self: Arc<Self>) {
+        // Start order: the datalogger, then the reactors (the first scan),
+        // then the manager; without a scan (no HAL) it starts anyway after
+        // `hal_ready_timeout`, so the clients see what is wrong.
+        while !self.stopping() && !self.ds_started.load(Ordering::SeqCst) {
+            std::thread::sleep(TICK);
+        }
+        let t0 = Instant::now();
+        while !self.stopping()
+            && !self.reactors_started.load(Ordering::SeqCst)
+            && t0.elapsed() < self.cfg.hal_ready_timeout
+        {
+            std::thread::sleep(TICK);
+        }
+        while !self.stopping() {
+            self.mgr_tick();
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// As [`ds_tick`](Self::ds_tick), with the manager's `ping`.
+    fn mgr_tick(&self) {
+        let _op = lock(&self.mgr_op);
+        if self.stopping() {
+            return;
+        }
+        let now = Instant::now();
+        let poll_due = {
+            let mut m = lock(&self.mgr_child);
+            m.reap("chibio-manager", now);
+            if m.proc.is_none() && now >= m.next_spawn {
+                let res = self.spawn_child("chibio-manager", &self.mgr_args());
+                m.spawned("chibio-manager", res, now);
+            }
+            m.poll_due(self.cfg.ping_interval, now)
+        };
+        if !poll_due {
+            return;
+        }
+        let ping = self.manager.ping(Some(LIVENESS));
+        let mut m = lock(&self.mgr_child);
+        let Some(pid) = m.proc.as_ref().map(Proc::pid) else { return };
+        let m = &mut *m;
+        match ping {
+            Ok(_) => {
+                m.last_ok = Some(Instant::now());
+                m.term_sent = None;
+                if !m.ready {
+                    m.ready = true;
+                    m.state = ProcessState::Running { pid };
+                    tracing::info!(pid, "chibio-manager ready");
+                }
+            }
+            Err(e) => {
+                let since = m.last_ok.unwrap_or(m.spawned_at);
+                let limit = if m.ready { self.cfg.nonrt_liveness_timeout } else { self.cfg.hal_ready_timeout };
+                tracing::debug!("chibio-manager ping failed: {e}");
+                if since.elapsed() > limit {
+                    tracing::error!("chibio-manager has not answered for {limit:?}");
+                    signal_unresponsive("chibio-manager", m.proc.as_ref(), &mut m.term_sent, self.cfg.stop_grace);
+                }
+            }
+        }
+    }
+
     /// `publish_system` whenever the health or the reactor list changed (the
     /// supervisor's uptime aside), at most every
     /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datalogger.
@@ -757,6 +867,9 @@ impl Supervisor {
             reactors.insert(d.device_id.clone(), child.clone());
             let s = self.clone();
             spawn_thread(&format!("sup-r-{}", short(&d.device_id)), move || s.reactor_loop(child));
+        }
+        if self.ds_started.load(Ordering::SeqCst) {
+            self.reactors_started.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1015,12 +1128,23 @@ impl Supervisor {
     // Shutdown
     // -----------------------------------------------------------------
 
-    /// SIGTERM path, in the reverse start order (proposal 7): the reactors
-    /// (each sends its final records and a commit), the datalogger (it
-    /// writes what still arrives, then exits), the HAL (all-off, watchdog
-    /// low). The manager comes first from WP7 on.
+    /// SIGTERM path, in the reverse start order (proposal 7): the manager
+    /// (no new outside calls), the reactors (each sends its final records
+    /// and a commit), the datalogger (it writes what still arrives, then
+    /// exits), the HAL (all-off, watchdog low).
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        {
+            let _op = lock(&self.mgr_op);
+            let mut m = lock(&self.mgr_child);
+            if let Some(mut p) = m.proc.take() {
+                tracing::info!(pid = p.pid(), "stopping chibio-manager");
+                let desc = p.terminate(MANAGER_STOP);
+                tracing::info!("chibio-manager stopped ({desc})");
+            }
+            m.state = ProcessState::Stopped;
+            m.ready = false;
+        }
         let reactors: Vec<Arc<ReactorChild>> = lock(&self.reactors).values().cloned().collect();
         let mut procs = Vec::new();
         for r in &reactors {
