@@ -513,3 +513,11 @@ stack restart (half-periods 0.045–0.058 s), after about 1.5 h stuck. The
 lab was busy at the time, so someone may have touched the reactor by
 accident (user); this release does not count as evidence for the sweep.
 Releases during lab hours are suspect in the same way.
+
+**Run 22, third hard-stuck episode (2026-12-15).** M4 entered stuck mode at
+about 13:58 JST, and 30 minutes of the 0.02–0.1 s sweep did not free it. The
+protocols in `monitor/protocols.rhai` (inching at 0.05, 0.03 and 0.08 s, then
+lock cycles) ran 14:30–14:34 and all failed (OD at 0.9 about 22 800, the same
+as with the stirrer off). By a bug in my watcher, M4 then sat with its
+stirrer off until 16:29; from 16:30 it is in stuck mode again. The user
+checks on M4 in person later; a release before that is the software's.
