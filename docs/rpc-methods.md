@@ -436,7 +436,8 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   key's metadata texts together); `MAX_EVENT_TEXT` 1 KiB (every free
   text, cut where made; an event's texts together);
   `MAX_SCRIPTS_PER_REACTOR` 16; `MAX_KEYS_PER_SCRIPT` 256;
-  `MAX_PENDING_PER_SCRIPT` 100; the byte caps `MAX_UNSENT_EVENT_BYTES`
+  `MAX_PENDING_PER_SCRIPT` 100 (pending one-shots and queued events,
+  in memory only); the byte caps `MAX_UNSENT_EVENT_BYTES`
   (per sending thread, 64 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
   queue of held and uncommitted items, 4 MiB; when full it stops
   reading the senders, 5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
@@ -449,7 +450,7 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   `run/…` (`run/experiment`, `run/generation`, `run/slot`,
   `run/segment`, `run/time_base`, `run/active/<script>`,
   `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`,
-  `run/pending/<id>`, `run/config/<script>`; `run/continue_exp` in
+  `run/config/<script>`; `run/continue_exp` in
   resume chunks only), `status/…`. `value: None` removes the key.
   `Value` is any plain data (scalar, array, map), at most
   `MAX_VALUE_BYTES`, passed through unchanged; consumers that need

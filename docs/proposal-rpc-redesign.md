@@ -266,11 +266,11 @@ connection is closed.
   | Bound | Value | Checked |
   |---|---|---|
   | `MAX_VALUE_BYTES` | 2 KiB, one encoded value | where it is set: `set_value`, `manual_set` (`InvalidArgument`), a script's write (script error) |
-  | `MAX_KEY_BYTES` | 128 B, one key | where the key is created: at load for declared keys (a script with a longer variable, field or handler key fails to load), at run time for dynamic ones (timer ids, `run/pending/<id>`: a script error) |
+  | `MAX_KEY_BYTES` | 128 B, one key | where the key is created: at load for declared keys (a script with a longer variable, field or handler key fails to load), at run time for dynamic ones (timer ids: a script error) |
   | `MAX_META_TEXT` | 512 B, a key's metadata free texts together (description, unit, label, group, …) | where declared: a script error at load |
   | `MAX_EVENT_TEXT` | 1 KiB | every free text, cut where it is made: event texts (`script_error`, `script_log`, …), error texts in replies, and the texts in health and info (`last_error`, `stopped_reason`, `last_exit`, a slot's or fault's `detail`, datalogger alerts). An event's texts together are at most `MAX_EVENT_TEXT`. `current_op` is an operation's fixed name |
-  | `MAX_KEYS_PER_SCRIPT` | 256, the keys of one script (its `script/` fields and its `run/` keys: timers, last runs, pending items) | where a key is created: at load (a load error) or at run time (a script error) |
-  | `MAX_PENDING_PER_SCRIPT` | 100, pending one-shots and queued events of one script (`run/pending/<id>`, 8) | at the `emit`, `emit_after` or `on(after(..))` that would exceed it: a script error of that run |
+  | `MAX_KEYS_PER_SCRIPT` | 256, the keys of one script (its `script/` fields and its `run/` keys: timers, last runs) | where a key is created: at load (a load error) or at run time (a script error) |
+  | `MAX_PENDING_PER_SCRIPT` | 100, pending one-shots and queued events of one script, in memory (8) | at the `emit`, `emit_after` or `on(after(..))` that would exceed it: a script error of that run |
   | `MAX_SCRIPTS_PER_REACTOR` | 16 | by the manager (`validate_config`, create, `add_device`), together with a check that the encoded `join` and run configuration fit |
   | lease holder name | 64 B | `acquire` (`InvalidArgument`) |
 
@@ -747,7 +747,7 @@ wire, in the datalogger, in the database and in the manager:
 |---|---|
 | `var/<name>` | a declared variable |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/…` | the run part: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base` (the experiment time at a monotonic instant, and the boot ID), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/pending/<id>` (one pending one-shot or queued event, 8), `run/config/<script>` (path and SHA-256, set at a first start: the run configuration); `run/continue_exp` only in resume chunks (6.4) |
+| `run/…` | the run part: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base` (the experiment time at a monotonic instant, and the boot ID), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and SHA-256, set at a first start: the run configuration); `run/continue_exp` only in resume chunks (6.4) |
 | `status/…` | the reactor's status, one key per part; shown, never resumed |
 
 * **An entry** is a key, a value or none, its version and optional
@@ -775,8 +775,8 @@ wire, in the datalogger, in the database and in the manager:
   history's types is logged as an error and gets no history row (the
   other variables' rows are written); the CSV export and the web's plots
   skip and log such a value too.
-* **No value is a growing list:** every timer, last run, pending item
-  and active script is its own key. Values, keys and keys per script are
+* **No value is a growing list:** every timer, last run and active
+  script is its own key. Values, keys and keys per script are
   bounded (4.2).
 * **Metadata:** type, owner, role, direction, unit, description,
   `record`, and the kind (`input`, `output` with its `persist` flag,
@@ -1673,7 +1673,7 @@ answered before the next (details and refusals in rpc-methods.md):
   `run/generation` and a new time base, then a checkpoint with `commit`
   and `sync`; then the scripts to activate start. Otherwise it restores
   from the keyed map of all chunks (active scripts, their fields,
-  timers, pending items, last runs, variables, the run configuration),
+  timers, last runs, variables, the run configuration),
   sets `run/experiment`, `run/generation` and its time base (below), and
   sends its state and a commit checkpoint. `run` neither waits for nor
   depends on the datalogger (6.4).
@@ -1706,8 +1706,8 @@ experiment time the manager gives in `run/continue_exp` (6.4).
 **One keyed view, own structures.** The runtime keeps its own
 structures (the variable store, each script's state committed per
 handler run, the timers, the pending items); there is no internal merge
-of them. It exposes them as one keyed view (5.1) for publishing and
-`set_value`, and restores from one keyed map at `run`. Its status is
+of them. It exposes them, all but the pending items, as one keyed
+view (5.1) for publishing and `set_value`, and restores from one keyed map at `run`. Its status is
 published as `status/…` keys, one key per part (per script where it
 lists scripts).
 
@@ -1721,33 +1721,22 @@ script errors (load errors for declared keys). Timers, last runs and
 status parts are one key each and small by their shape. So chunks and
 `value` slices split only between entries and always hold at least one.
 
-**Pending items are keys.** Every pending one-shot (`on(after(..))`,
-`emit_after`) and every queued event of an active script is one key
-`run/pending/<id>`, its value the script, the event or handler name,
-the arguments (within `MAX_VALUE_BYTES`) and the due time. It is sent
-when made and removed when run or dropped, checkpointed and restored at
-a resume like any key, so pending items survive a restart of the
-reactor process (controlscripts.md 3.3).
-
-**The emitter sends the pending add.** A pending item's key is added in
-the batch of the thread that makes it (the emitter, on its own
-connection; an emitted condition's `released` item in its owner's emit
-batch), never in the target's; the target's thread only removes it when
-it runs it. Holds are not persisted (they are dropped at a restart and
-the condition is released, controlscripts.md 3.6). So, although the
-connections' checkpoints are not taken together, every hand-over
-between scripts survives a crash at least once: an event may run twice
-after a resume (one cycle's action doubled), but none is lost and no
-condition stays held. A removal carries the higher version and is kept
-until every connection has checkpointed since, so a lost add can't
-bring a run item back.
+**Pending items are memory only.** Pending one-shots (`on(after(..))`,
+`emit_after`) and queued events live only in the reactor's memory: they
+are not keys, not sent and not resumed, so a restart of the reactor
+process (and so every resume) loses them (controlscripts.md 3.3). After
+a reboot or a datalogger crash the state rolls back to the last commit
+anyway, so scripts must cope with lost links regardless; every chain
+starts at a periodic `every` tick and is finite (controlscripts.md
+3.5). The timers' state (`run/timer/…`, `run/last_run/…`) stays keyed
+and resumed, so timers keep their schedule.
 
 An `emit`, `emit_after` or
 `on(after(..))` that would exceed `MAX_PENDING_PER_SCRIPT` for any
 script is a script error of the run that calls it; an event without a
 run (a `done` event, a user's button) is then dropped with a warning in
 the log. Completions of timed actions and measurement results are not
-pending items; they are not delivered after a restart.
+delivered after a restart either.
 
 **Publishing.** The reactor streams every key that changed (variables,
 script fields, the run part, the status), whatever its `record` flag,
@@ -2003,8 +1992,7 @@ types and codecs only, beside phase A's, with round-trip tests. It
 changes no method table and no caller: the datalogger keeps phase A's
 methods until WP13b1 switches them. Old and new never coexist on the
 wire, so WP13b1 may reuse ids.
-* `Entry {key, value, version, meta}`, `Meta`, the key namespaces (5.1, with
-  `run/pending/<id>`); `ValueBatch`, `EventBatch` and `EventRecord`
+* `Entry {key, value, version, meta}`, `Meta`, the key namespaces (5.1); `ValueBatch`, `EventBatch` and `EventRecord`
   without device, number or times; the arguments of `checkpoint(commit,
   sync)`;
 * the datalogger's numbered and stamped items: the stored `Record` with
@@ -2140,6 +2128,8 @@ supervised child with `ping`.
   `run/last_flushed_seq`, its separate checkpoint data, dirty flag and
   checkpoint timer go. The resume path may fail from here until WP13b3
   (above); this package lists the tests that do.
+* WP2b's `run/pending/<id>` key and its helper `keys::run_pending` (with
+  its test) are removed: pending items are memory only (8).
 * The datalogger of 5.1–5.3: consistent state per device, pending
   updates per connection, newest version per key, removed keys' versions
   until every connection has checkpointed since; the end of a
@@ -2253,7 +2243,8 @@ supervised child with `ping`.
   first start's `run/config/<script>` keys, the restore from one keyed
   map. The supervisor's interim experiment code calls these messages
   instead of phase A's, until WP13b3.
-* Pending one-shots and queued events as `run/pending/<id>` keys (8).
+* Pending one-shots and queued events in memory only, lost at a
+  restart (8); the timers' keys keep their schedule.
 * The bounds of 4.2 where they are checked: `MAX_VALUE_BYTES`,
   `MAX_KEY_BYTES`, `MAX_META_TEXT`, `MAX_KEYS_PER_SCRIPT`,
   `MAX_PENDING_PER_SCRIPT`; `MAX_EVENT_TEXT` cut where a text is made.
@@ -2278,14 +2269,14 @@ supervised child with `ping`.
   its output files.
 * Tests, driving the reactor's messages directly:
   - a resume larger than 4 KiB arrives in chunks and is restored
-    exactly, script fields with arrays and maps, timers and pending
-    items included; a missing or repeated chunk makes `run` refused;
+    exactly, script fields with arrays and maps, timers and last runs
+    included; a missing or repeated chunk makes `run` refused;
   - a delayed message with an old generation is refused;
   - `stop` sends its last values and events and a commit checkpoint
     with `sync` before the `run/` keys go; the final state is the one
     committed;
-  - a pending one-shot and a queued event survive a reactor restart;
-    one more than `MAX_PENDING_PER_SCRIPT` is a script error at the
+  - after a reactor restart a pending one-shot and a queued event are
+    gone and the `every` timers keep their schedule; one more than `MAX_PENDING_PER_SCRIPT` is a script error at the
     emit; one more key than `MAX_KEYS_PER_SCRIPT` is a script error;
   - a value of 2 KiB plus one byte, a key of 129 B (declared, and a
     dynamic timer id) and metadata texts over 512 B are refused;
@@ -2499,7 +2490,7 @@ WP10 alongside both phases
   for a device's join status (back-off, last failure; 6.4), e.g.
   `manager/join/<device>`. WP13b3, WP13c.
 * The exact keys of `run/…` and `status/…` (how the status splits into
-  parts, timer and pending ids); WP13b2.
+  parts, timer ids); WP13b2.
 * The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
   measured, WP14), and the non-RT children's liveness timeout (60 s to
   start).
@@ -2532,7 +2523,7 @@ Decided by the user, December 2026.
 * The collector proposal is the datalogger's specification; this document wins where they differ.
 * Three one-way methods to the datalogger: `event`, `value` and `checkpoint(commit, sync)`; the reactor never waits for the datalogger.
 * All reactor state is keyed (`var/`, `script/`, `run/`, `status/`), sent as changed entries, a full state as slices; values are any plain data up to `MAX_VALUE_BYTES`, none a growing list.
-* The run context (experiment, generation, segment, slot, time base), the run configuration and pending one-shots and queued events are `run/` keys.
+* The run context (experiment, generation, segment, slot, time base), the run configuration, the timers and last runs are `run/` keys; pending one-shots and queued events are memory only, lost at a restart of the reactor process.
 * Checkpoints mark consistent states, at the latest `CHECKPOINT_DELAY` after a change, also while idle; a commit checkpoint commits exactly its version, with `sync` also to flash; the end of a connection is a commit checkpoint.
 * The senders number and stamp nothing; the datalogger numbers events and history rows per device and stamps times on reading; no duplicate or gap detection; the reactor reports dropped events with `records_lost`. Accepted: timestamps late by the socket wait.
 * No sample records and no script `record(map)`: history rows are derived at checkpoints for changed `record: true` variables and filled forward by readers. Accepted: one value per variable and checkpoint.
@@ -2567,6 +2558,3 @@ Decided by the user, December 2026.
 
 **Plan**
 * The wire types first (WP2b); WP13b split into WP13b1 (wire and datalogger), WP13b2 (reactor lifecycle) and WP13b3 (manager lifecycle); the web and `chibioctl` broken from WP13a until WP13c, the resume path from WP13b1 until WP13b3, without interim code; WP2b adds types only, WP13b1 switches the datalogger's methods and all senders at once; WP7 after WP3, WP6, WP12 and WP13a; WP3 owns `health` and `hal_info`; the `RLIMIT_RTTIME` hard-limit test is WP14's.
-* A pending item is added by the emitter's thread, removed by the
-  target's; hand-overs between scripts are at least once across a
-  crash (duplicates possible, no losses, no stuck holds).

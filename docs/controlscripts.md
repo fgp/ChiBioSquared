@@ -278,14 +278,14 @@ fn handle_dosed(info, seconds, dose) { log(`dose ${dose}: ${seconds} s`); }
 ```
 
 * At most 4 arguments of plain data, as in `persist` (section 6): numbers,
-  bools, strings, `()`, arrays and maps of those. While it waits, an
-  event or one-shot is saved as one entry (section 6.2), so its name,
-  arguments and due time together are at most 2 KiB serialised.
+  bools, strings, `()`, arrays and maps of those. An event or one-shot's
+  name, arguments and due time together are at most 2 KiB serialised.
   They are a snapshot from the time of the call, and every subscriber gets
   its own copy.
 * A handler may take fewer arguments than it is sent (it gets the first
   ones) or more (those are `()`).
-* They wait with the event, also across a restart of the reactor process.
+* They wait with the event in the reactor's memory; a restart of the
+  reactor process loses both (section 3.3).
 
 The standard scripts' events carry none: what happened is read from
 exported variables. Those are the current values, not a snapshot.
@@ -360,15 +360,18 @@ For the activation check, `info` has the timer fields with `dt` 0 and
   queued events and results of measurements are kept and experiment time goes on. When the pause ends,
   each due timer runs once (`info.missed`, `info.dt`), and due one-shots and
   events run, late.
-* **Restart of the reactor process:** the timers, pending one-shots and
-  queued events of the active scripts are part of the checkpoint, one
-  entry each (section 6.2), and continue; what became due in the
-  meantime runs once.
+* **Restart of the reactor process:** the timers of the active scripts
+  are part of the checkpoint (section 6.2) and keep their schedule; a
+  timer that became due in the meantime runs once. Pending one-shots
+  and queued events live only in the reactor's memory and are **lost**.
+  After a reboot or a crash of the datalogger the state rolls back to
+  the last commit anyway, so scripts must cope with lost links
+  regardless (section 3.5).
   Completions of timed actions that were in flight are **not** delivered
-  after a restart (the HAL still stops the actions on time), and neither
-  are the results of measurements.
+  after a restart either (the HAL still stops the actions on time), and
+  neither are the results of measurements.
 * **Pending limit:** at most 100 pending one-shots and queued events per
-  script. An `emit`, `emit_after` or `on(after(..))` that would exceed it
+  script, in memory. An `emit`, `emit_after` or `on(after(..))` that would exceed it
   for any script is an error of the run that calls it (so the run has no
   effects). An event that no run made (a `done` event of a timed action,
   a user's button) and finds no room is dropped with a warning in the
@@ -418,7 +421,8 @@ Consequences:
 A script must not depend on a chain of one-shots and events to keep itself
 running. Links can be lost: a failed run consumes its event without a
 retry, a full queue drops events, a restart of the reactor process loses
-the completions of actions and the results of measurements in flight. Therefore something periodic
+the pending one-shots and queued events, the holds, and the completions of
+actions and the results of measurements in flight. Therefore something periodic
 (`on(every(..))`) starts each chain, the chain ends, and the next tick
 brings the script back to normal operation whatever happened to the
 previous chain. The chemostat starts at its tick, once a minute; if pump 2's
@@ -886,14 +890,17 @@ each ([proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1):
 
 * the set of active scripts;
 * each field of each script's committed `persist` and `state`;
-* the timers, each pending one-shot and each queued event of the active
-  scripts, and when each handler last ran (for `info.dt` and
-  `info.first`);
+* the timers of the active scripts, and when each handler last ran
+  (for `info.dt` and `info.first`);
 * the values of all variables with `persist: true`: exports, the
   raw outputs and their configuration.
 
-A script has at most 256 such keys (its fields, timers, last runs and
-pending one-shots and events); one more is an error, at load for a
+Pending one-shots and queued events are not part of it: they live
+only in memory and are lost at a restart of the reactor process
+(section 3.3).
+
+A script has at most 256 such keys (its fields, timers and last runs);
+one more is an error, at load for a
 declared field, else of the run that would create it.
 
 After a handler run the runtime sends the changed entries and a
@@ -912,7 +919,7 @@ controller older ([design.md](design.md), "Experiments and data", for
 when commits become durable). A script must tolerate being set back: it
 re-reads the present from the hardware and the store instead of trusting a
 remembered output, and the "chains start at a timer" rule (section 3.5)
-covers lost steps.
+covers lost steps and lost pending one-shots and events.
 
 When a script is loaded with saved memory, the top level runs first
 (declaring the fields with their defaults), then the saved values
@@ -934,8 +941,8 @@ the software is not upgraded during an experiment.
 | `pump_run` / `pulse` duration | (0, 86 400] s, and 0 for `pump_run` (stops the pump); HAL: pump run ≤ 300 s, pulse ≤ 3600 s |
 | OD readings of one measurement | 1 to 16 |
 | Events, timed actions and measurements issued by one run | 100 |
-| Pending one-shots and queued events of a script | 100 (more is an error of the run that calls `emit`, `emit_after` or `on(after(..))`) |
-| Keys of a script (fields, timers, last runs, pending items) | 256 |
+| Pending one-shots and queued events of a script | 100, in memory (more is an error of the run that calls `emit`, `emit_after` or `on(after(..))`) |
+| Keys of a script (fields, timers, last runs) | 256 |
 | Rhai operations of one handler run | 1 000 000 |
 | Call depth | 32 |
 | String length | 65 536 characters |
@@ -1088,7 +1095,8 @@ cleared by the next successful one or by an activation).
    reboot): the scripts are loaded again, memory and variables are
    restored from the checkpoint, and the scripts that were active are
    activated again **without** the activation check. Their outputs are
-   re-applied, their timers continue, and what became due during the
+   re-applied, their timers continue (pending one-shots and queued
+   events are lost), and a timer that became due during the
    downtime runs once, with `info.dt` covering the downtime (counted as
    0 after a reboot with an untrusted clock). A script whose resources
    are meanwhile held by another script stays inactive.
@@ -1277,7 +1285,7 @@ old continuation arrives. The remaining cases are the script's:
 | Case | Guard |
 |---|---|
 | A continuation arrives late (after a pause or a restart) and the script has moved on | `clear_events` on the timer that starts the sequence (section 3.7). Otherwise number the sequence in `state`, pass the number along as an argument, and compare |
-| A continuation never arrives (a step failed, a completion or a result was lost in a restart) | let the periodic tick start over, and bound every `hold` |
+| A continuation never arrives (a step failed; a one-shot, event, completion or result was lost in a restart) | let the periodic tick start over, and bound every `hold` |
 | A step fails half-way | check `info.error` of a measurement, catch what else can fail, put the outputs into a sane state and return normally, so that these writes apply |
 | The first tick after a pause carries an old due time | decide on `now()`, not `info.time` |
 | The time since the last step is unknown or huge (`info.missed`, a long `info.dt`) | skip what depends on it |
@@ -1725,7 +1733,7 @@ When something goes wrong:
 | A measurement fails | `od` and `fluorescence` release `settled`; the turbidostat's own hold runs out after 10 s. The chain goes on without medium (with hand-set rates: with it) |
 | The reactor is paused (a fault) | All outputs are off. Afterwards overdue steps run late, unless the tick is due too: then it drops them |
 | A pump stops early | `pumped_out` occurs all the same, and the stirrer starts |
-| The reactor process restarts | Holds and the results of measurements are lost; `settled` counts as released, and the chain goes on or the next tick starts over |
+| The reactor process restarts | Holds, pending one-shots and events and the results of measurements are lost; `settled` counts as released, and the next tick starts over |
 | The chemostat is switched off | The stirrer and the pumps go off; there is no `settled`, so nothing is measured |
 
 Limits of this:
