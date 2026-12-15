@@ -557,8 +557,8 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   library (`<experiment>/scripts/`). There is no inline source. The
   reactor reads each file there and checks it against its SHA-256: in
   phase A from the experiment database (table `scripts`, read-only); in
-  phase B from the `join` message (and for `validate_config` from the
-  request), since the reactor links no SQLite (8). A missing or altered
+  phase B from the `join` message, since the reactor links no SQLite
+  (8); in phase B `validate_config` is the manager's. A missing or altered
   file refuses the join (`Script` error), in phase B at a first start as
   at a resume (the error is in `status`). `validate_config` needs a current
   experiment (`NoExperiment`). `ReactorStatus.run_config` carries the
@@ -584,8 +584,7 @@ Removed (ids free): `history`, `variable_updates`, `records`, `library`.
   - `lifecycle_state() -> {phase, experiment, generation}`, Inline.
 
   A message whose experiment or generation doesn't match is refused.
-  `validate_config` gets the scripts' paths and hashes from the manager
-  with the request (the reactor reads no database).
+  `validate_config` moves to the manager (phase B tables).
 * **Fixed later.** The lane assignment of `status` and `script_state` is
   until `Host::start` no longer holds `host.inner` across a compile
   (docs/todos.md).
