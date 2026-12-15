@@ -864,13 +864,23 @@ HAL. Two calls give the declarations (user, 2026-12-15):
   info, source}]` (RPC service): the scripts of an experiment, read from
   its database. With `include_sources`, `source` is the text of the
   experiment's copy, read from its `scripts/` folder and checked against
-  the hash (a mismatch is an error). This is a tarpc call to outside
+  the hash (a mismatch adds a warning comment at the top, see below). This
+  is a tarpc call to outside
   clients, not a command-queue message, so it has no size limit.
 
 The experiment's export (zip) contains the whole `scripts/` folder of the
-experiment (user, 2026-12-15). A file that is missing or doesn't match its
-hash doesn't fail the export: it is logged and listed in
-`scripts/HASH-MISMATCH.txt` in the zip. The supervisor
+experiment (user, 2026-12-15).
+
+**A copy whose hash doesn't match** (user, 2026-12-15). Only a join fails
+on it: the reactor can't join. Nothing else fails:
+* a reactor that restarts and reloads its scripts runs them as they are and
+  records a `script_hash_mismatch` event (`{script, path, expected,
+  actual}`) in its stream, with a warning in its log;
+* every query that hands out a script's text (the export,
+  `experiment_scripts` with sources) puts one comment line at the top of
+  that text, warning that the hash differs from the one recorded at
+  creation; a missing file in the export becomes a file with only such a
+  comment. The supervisor
   writes them there when it creates the experiment: it copies the library
   into the experiment's `scripts/` folder, parses each copy and stores its
   path, hash and declarations (or the compile error). The source text is
