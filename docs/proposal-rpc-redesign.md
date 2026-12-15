@@ -1727,7 +1727,22 @@ status parts are one key each and small by their shape. So chunks and
 the arguments (within `MAX_VALUE_BYTES`) and the due time. It is sent
 when made and removed when run or dropped, checkpointed and restored at
 a resume like any key, so pending items survive a restart of the
-reactor process (controlscripts.md 3.3). An `emit`, `emit_after` or
+reactor process (controlscripts.md 3.3).
+
+**The emitter sends the pending add.** A pending item's key is added in
+the batch of the thread that makes it (the emitter, on its own
+connection; an emitted condition's `released` item in its owner's emit
+batch), never in the target's; the target's thread only removes it when
+it runs it. Holds are not persisted (they are dropped at a restart and
+the condition is released, controlscripts.md 3.6). So, although the
+connections' checkpoints are not taken together, every hand-over
+between scripts survives a crash at least once: an event may run twice
+after a resume (one cycle's action doubled), but none is lost and no
+condition stays held. A removal carries the higher version and is kept
+until every connection has checkpointed since, so a lost add can't
+bring a run item back.
+
+An `emit`, `emit_after` or
 `on(after(..))` that would exceed `MAX_PENDING_PER_SCRIPT` for any
 script is a script error of the run that calls it; an event without a
 run (a `done` event, a user's button) is then dropped with a warning in
@@ -2552,3 +2567,6 @@ Decided by the user, December 2026.
 
 **Plan**
 * The wire types first (WP2b); WP13b split into WP13b1 (wire and datalogger), WP13b2 (reactor lifecycle) and WP13b3 (manager lifecycle); the web and `chibioctl` broken from WP13a until WP13c, the resume path from WP13b1 until WP13b3, without interim code; WP2b adds types only, WP13b1 switches the datalogger's methods and all senders at once; WP7 after WP3, WP6, WP12 and WP13a; WP3 owns `health` and `hal_info`; the `RLIMIT_RTTIME` hard-limit test is WP14's.
+* A pending item is added by the emitter's thread, removed by the
+  target's; hand-overs between scripts are at least once across a
+  crash (duplicates possible, no losses, no stuck holds).
