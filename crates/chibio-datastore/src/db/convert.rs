@@ -1,6 +1,7 @@
 //! Conversions between `chibio_api` types and table rows.
 
 use chibio_api::data::{Record, RecordBody};
+use chibio_api::data::events;
 use chibio_api::vars::Value;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 
@@ -44,7 +45,7 @@ pub(crate) fn event_data(b: &RecordBody) -> Result<(Option<&str>, Option<String>
 }
 
 /// Rejects values SQLite or JSON cannot store faithfully (NaN becomes NULL).
-pub(crate) fn validate_record(r: &Record) -> Result<()> {
+pub fn validate_record(r: &Record) -> Result<()> {
     let bad = |what: &str| Err(DbError::Invalid(format!("record {}: {what} is not finite", r.seq)));
     if !r.t_exp.is_finite() {
         return bad("t_exp");
@@ -63,3 +64,23 @@ pub(crate) fn validate_record(r: &Record) -> Result<()> {
     Ok(())
 }
 
+
+/// Replaces a record the database would refuse ([`validate_record`]: a
+/// non-finite number) by a `record_dropped` event with the same `seq`, so
+/// one bad record cannot block the stream (docs/design.md, "The in-memory
+/// tail and flush"). Returns whether it did.
+pub fn sanitize_record(r: &mut Record) -> bool {
+    let Err(e) = validate_record(r) else { return false };
+    tracing::error!(seq = r.seq, "dropping a record the database refuses: {e}");
+    *r = Record {
+        seq: r.seq,
+        body: RecordBody::Event { event: events::RECORD_DROPPED.into(), data: serde_json::json!({"error": e.to_string()}) },
+        source: "runtime".into(),
+        slot: r.slot,
+        t_wall: r.t_wall,
+        t_exp: if r.t_exp.is_finite() { r.t_exp } else { 0.0 },
+        t_tentative: r.t_tentative,
+        segment: r.segment,
+    };
+    true
+}

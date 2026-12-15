@@ -160,7 +160,7 @@ struct Proc {
 
 fn spawn(db: &Path, role: &str, seed: u64, acked: Arc<AtomicU64>) -> Proc {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "storage::db::crash_tests::crash_child", "--ignored", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "db::crash_tests::crash_child", "--ignored", "--nocapture", "--test-threads=1"])
         .env(ENV_ROLE, role)
         .env(ENV_DB, db)
         .env("CHIBIO_DB_CRASH_SEED", seed.to_string())

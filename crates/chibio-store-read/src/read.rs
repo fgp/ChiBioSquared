@@ -42,7 +42,7 @@ pub struct DeviceInfo {
 }
 
 /// A script snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptRow {
     pub name: String,
     /// Where it was copied from (information only).
@@ -61,7 +61,7 @@ impl ScriptRow {
 
 /// The run configuration of a device in the experiment, written once at the
 /// join.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunConfig {
     pub first_start: EpochMs,
     pub scripts: Vec<ScriptRow>,
@@ -70,7 +70,7 @@ pub struct RunConfig {
 
 /// A segment of a device's stream with its clock correction state
 /// (docs/design.md, "Experiment time and segments").
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SegmentInfo {
     pub segment: u32,
     /// The segment's records were written with an unconfirmed clock.

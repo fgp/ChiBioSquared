@@ -371,22 +371,7 @@ impl DataSink {
         };
         let mut batch = std::mem::take(&mut lock(&self.fast).pending);
         for r in batch.iter_mut() {
-            if let Err(e) = crate::storage::db::validate_record(r) {
-                tracing::error!(seq = r.seq, "dropping a record the database refuses: {e}");
-                *r = Record {
-                    seq: r.seq,
-                    body: RecordBody::Event {
-                        event: "record_dropped".into(),
-                        data: serde_json::json!({"error": e.to_string()}),
-                    },
-                    source: "runtime".into(),
-                    slot: r.slot,
-                    t_wall: r.t_wall,
-                    t_exp: if r.t_exp.is_finite() { r.t_exp } else { 0.0 },
-                    t_tentative: r.t_tentative,
-                    segment: r.segment,
-                };
-            }
+            crate::storage::db::sanitize_record(r);
         }
         let last = batch.last().map(|r| r.seq).unwrap_or(db.last_seq());
         let checkpoint = checkpoint.map(|mut c| {

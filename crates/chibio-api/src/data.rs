@@ -149,6 +149,9 @@ pub mod events {
     /// A script `log(...)` at level warn or error (`data`: script, level,
     /// message). Info logs go to the process log only.
     pub const SCRIPT_LOG: &str = "script_log";
+    /// Stands in for a record the database cannot store (a non-finite
+    /// number), with the same `seq` (`data`: error).
+    pub const RECORD_DROPPED: &str = "record_dropped";
     /// Records were lost before they reached the database: a gap in `seq`
     /// (`data`: [`RecordsLost`](super::RecordsLost); `source`:
     /// [`SOURCE_DATASTORE`](super::SOURCE_DATASTORE)). Its own `seq` is the
