@@ -38,7 +38,7 @@ use chibio_clock::{Clock, EpochMs, MonoTime};
 use chibio_cq::Poster;
 use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions, Sent};
 
-use super::keyed::{KeyValue, Scope, View};
+use super::keyed::{Collected, KeyValue, Scope, View, next_version};
 use crate::runtime::Recorder;
 use crate::store::{Store, StoreEvent};
 
@@ -112,9 +112,11 @@ struct Fast {
     time_base: Option<(f64, i64)>,
     slot: Option<Slot>,
     run: Option<RunCtx>,
+    /// The write version of the run context (each change takes one).
+    version: u64,
 }
 
-type Collector = Box<dyn Fn(&Scope) -> BTreeMap<String, KeyValue> + Send + Sync>;
+type Collector = Box<dyn Fn(&Scope) -> Collected + Send + Sync>;
 
 thread_local! {
     /// Variables this thread wrote since its last send (the store's hook).
@@ -150,13 +152,9 @@ fn label() -> String {
 pub struct DataSink {
     clock: Arc<dyn Clock>,
     ds: DataStream,
-    /// Serialises reading the keyed view's structures with numbering what
-    /// changed, so a later reader also has the higher version. Taken
-    /// before any lock of the structures read; never by a thread inside a
-    /// callback of the runtime or the store.
-    collecting: Mutex<()>,
-    /// What was last seen per key. A leaf lock: nothing else is taken
-    /// while it is held (a thread's full state reads it from anywhere).
+    /// What was last seen per key. A leaf lock, held only to compare what a
+    /// thread read with it (or to copy it for a full state); the reading
+    /// itself happens outside.
     view: Mutex<View>,
     fast: Mutex<Fast>,
     alerts: Mutex<VecDeque<String>>,
@@ -200,7 +198,6 @@ impl DataSink {
         Arc::new(DataSink {
             clock,
             ds: DataStream::new(opts),
-            collecting: Mutex::new(()),
             view: Mutex::new(View::default()),
             fast: Mutex::new(Fast::default()),
             alerts: Mutex::new(VecDeque::new()),
@@ -237,6 +234,7 @@ impl DataSink {
             f.time_base = None;
         }
         f.run = run;
+        f.version = next_version();
     }
 
     pub fn run(&self) -> Option<RunCtx> {
@@ -266,10 +264,13 @@ impl DataSink {
             let (_, t_exp) = self.times(s);
             (t_exp, self.clock.mono_ns())
         });
+        f.version = next_version();
     }
 
     pub fn set_slot(&self, slot: Option<Slot>) {
-        lock(&self.fast).slot = slot;
+        let mut f = lock(&self.fast);
+        f.slot = slot;
+        f.version = next_version();
     }
 
     pub fn slot(&self) -> Option<Slot> {
@@ -302,11 +303,12 @@ impl DataSink {
 
     /// The `run/` keys of the run context (`run/active`, timers and last
     /// runs are the scripts').
-    pub fn run_keys(&self) -> BTreeMap<String, KeyValue> {
+    pub fn run_keys(&self) -> (BTreeMap<String, KeyValue>, u64) {
         let f = lock(&self.fast);
+        let version = f.version;
         let mut out = BTreeMap::new();
         let mut put = |k: String, v: PlainValue| {
-            out.insert(k, KeyValue { value: v, meta: Meta::new(KeyKind::Run) });
+            out.insert(k, KeyValue { value: v, meta: Meta::new(KeyKind::Run), version });
         };
         if let Some(slot) = f.slot {
             put(keys::RUN_SLOT.into(), PlainValue::String(slot.to_string()));
@@ -328,7 +330,7 @@ impl DataSink {
             ];
             put(keys::RUN_TIME_BASE.into(), PlainValue::Map(m.into()));
         }
-        out
+        (out, version)
     }
 
     /// `clock_unresolved` for an earlier tentative segment.
@@ -397,7 +399,6 @@ impl DataSink {
         scope.vars.extend(dirty);
         let entries = match (scope.is_empty(), self.collect.get()) {
             (false, Some(c)) => {
-                let _g = lock(&self.collecting);
                 let cur = c(&scope);
                 lock(&self.view).update(&scope, cur)
             }

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use chibio_api::hal::HalHealth;
 use chibio_api::limits::{MAX_EVENT_TEXT, cut_text};
 use chibio_api::stream::{KeyKind, Meta, PlainValue};
-use chibio_control::coordinator::keyed::{KeyValue, Scope, View};
+use chibio_control::coordinator::keyed::{Collected, KeyValue, Scope, Source, View, next_version};
 use chibio_cq::Poster;
 use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions};
 
@@ -64,13 +64,19 @@ impl SystemStream {
     }
 
     /// On the publishing thread: the changed keys of `current` (the whole
-    /// system state); reconnects when the datalogger closed the connection
-    /// or it is down.
-    pub fn publish(&self, current: BTreeMap<String, KeyValue>) {
+    /// system state, read by this one thread: one new version for all of
+    /// it); reconnects when the datalogger closed the connection or it is
+    /// down.
+    pub fn publish(&self, mut current: BTreeMap<String, KeyValue>) {
         if self.hung_up.swap(false, Ordering::SeqCst) {
             self.ds.disconnect();
         }
-        let entries = lock(&self.view).update(&Scope::all(), current);
+        let version = next_version();
+        for kv in current.values_mut() {
+            kv.version = version;
+        }
+        let read = Collected { keys: current, read_at: [((Source::Status, None), version)].into() };
+        let entries = lock(&self.view).update(&Scope::all(), read);
         if entries.is_empty() && self.ds.connected() {
             return;
         }
@@ -131,9 +137,10 @@ fn cut(s: &str) -> String {
     s
 }
 
-/// A system-state entry (shown, never resumed).
+/// A system-state entry (shown, never resumed); [`SystemStream::publish`]
+/// gives it its version.
 pub fn kv(value: PlainValue) -> KeyValue {
-    KeyValue { value, meta: Meta::new(KeyKind::Status) }
+    KeyValue { value, meta: Meta::new(KeyKind::Status), version: 0 }
 }
 
 /// Any serialisable value as plain data (`null` as an empty map).

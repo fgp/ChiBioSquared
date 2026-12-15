@@ -78,6 +78,9 @@ pub struct StateStore {
     /// The declared defaults (for the reset of the `state` fields).
     defaults: Map,
     loading: bool,
+    /// The write version of the committed state (each change of it takes
+    /// [`chibio_api::stream::next_version`]).
+    version: u64,
 }
 
 impl StateStore {
@@ -192,6 +195,7 @@ impl StateStore {
             }
         }
         self.working = self.committed.clone();
+        self.version = chibio_api::stream::next_version();
     }
 
     /// Ends the load phase: the declared defaults become the committed state.
@@ -199,6 +203,7 @@ impl StateStore {
         self.loading = false;
         self.committed = self.working.clone();
         self.defaults = self.working.clone();
+        self.version = chibio_api::stream::next_version();
     }
 
     /// Starts a handler run: a fresh working copy.
@@ -232,6 +237,7 @@ impl StateStore {
         }
         self.committed = std::mem::take(&mut self.working);
         self.working = self.committed.clone();
+        self.version = chibio_api::stream::next_version();
         Ok(())
     }
 
@@ -281,7 +287,13 @@ impl StateStore {
             }
         }
         self.working = self.committed.clone();
+        self.version = chibio_api::stream::next_version();
         dropped
+    }
+
+    /// The write version of the committed state.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 }
 

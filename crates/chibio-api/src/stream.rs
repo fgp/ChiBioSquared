@@ -491,6 +491,16 @@ impl Meta {
     }
 }
 
+static WRITE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The next write version of this process (one counter for all its
+/// structures, never 0): taken where a value is written, under the lock
+/// that guards it, so that a later write of a key always has the higher
+/// [`Entry::version`].
+pub fn next_version() -> u64 {
+    WRITE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
 /// One keyed entry of a reactor's state or of the system state (proposal
 /// 5.1). Without a value it removes the key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -983,6 +983,11 @@ pub struct ScriptKeys {
     pub active: bool,
     /// Field, committed value, `persist` (else `state`).
     pub fields: Vec<(String, serde_json::Value, bool)>,
+    /// The fields' write version (the committed state's).
+    pub fields_version: u64,
+    /// The version of the read of `active`, `timers` and `last_runs`
+    /// (taken under the slot's timers lock).
+    pub timers_version: u64,
     /// The `every` timers (pending one-shots and queued events are memory
     /// only, proposal 8).
     pub timers: Vec<TimerState>,
@@ -990,15 +995,23 @@ pub struct ScriptKeys {
 }
 
 impl ScriptHost {
-    /// The keyed view's script parts, of every loaded script or of `only`.
-    pub fn script_keys(&self, only: Option<&str>) -> Vec<ScriptKeys> {
-        let g = lock(&self.inner);
+    /// The keyed view's script parts, of every loaded script or of `only`,
+    /// and the version of the read of the loaded scripts (a script not
+    /// loaded has no keys as of then).
+    pub fn script_keys(&self, only: Option<&str>) -> (Vec<ScriptKeys>, u64) {
+        // Each slot under its own locks (held briefly by its thread), not
+        // under the host's.
+        let (slots, loaded_version) = {
+            let g = lock(&self.inner);
+            (g.slots.clone(), chibio_api::stream::next_version())
+        };
         let mut out = Vec::new();
-        for s in g.slots.iter() {
+        for s in slots.iter() {
             if only.is_some_and(|n| n != s.info.name) {
                 continue;
             }
             let t = lock(&s.timers);
+            let timers_version = chibio_api::stream::next_version();
             let st = lock(&s.ctx.state);
             let fields = st
                 .committed_json()
@@ -1013,11 +1026,13 @@ impl ScriptHost {
                 name: s.info.name.clone(),
                 active,
                 fields,
+                fields_version: st.version(),
+                timers_version,
                 timers: if active { t.persist().into_iter().filter(|x| x.period_s.is_some() && x.event.is_none()).collect() } else { Vec::new() },
                 last_runs: t.last_run.clone(),
             });
         }
-        out
+        (out, loaded_version)
     }
 }
 

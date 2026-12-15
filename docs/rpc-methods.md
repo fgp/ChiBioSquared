@@ -229,9 +229,9 @@ the data stream are in 5.1–5.3.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device; none so far) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
-| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
+| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`; until WP13b2 at phase A's join and leave instead of `run` and `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
 | 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
@@ -252,8 +252,9 @@ table replaces phase A's in one step, together with every sender
   sender. Live sends are non-blocking, with no lock and no sender or
   connect thread. When a thread's connection is down, its next send
   reconnects and sends, blocking, its full state (its keys and kept
-  removals; the coordinator's is the whole keyed view, and
-  `cq-dispatch` wakes it on `EPOLLRDHUP`), then its own update, its
+  removals; as built (WP13b1) every thread's is the whole keyed view
+  as last seen, and `cq-dispatch` wakes the coordinator on
+  `EPOLLRDHUP`), then its own update, its
   queued events and a checkpoint; a live send's `EAGAIN` loses the send
   and closes that connection (proposal 5.1, "Full buffers"). Each
   connection's messages are processed in order, with no order between

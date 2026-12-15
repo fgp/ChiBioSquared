@@ -309,7 +309,7 @@ impl Store {
         for s in new {
             g.vars.insert(s.meta.name.clone(), s);
         }
-        g.version += 1;
+        g.version = chibio_api::stream::next_version();
         drop(g);
         self.emit(vec![StoreEvent::Layout]);
         Ok(())
@@ -328,7 +328,7 @@ impl Store {
         g.vars.retain(|k, _| k.namespace() != ns);
         let changed = g.vars.len() != before;
         if changed {
-            g.version += 1;
+            g.version = chibio_api::stream::next_version();
         }
         drop(g);
         if changed {
@@ -400,6 +400,14 @@ impl Store {
             .get(&n)
             .map(|s| s.meta.clone())
             .ok_or_else(|| Self::unknown(name))
+    }
+
+    /// Metadata and value of `name` and the store's write version, under
+    /// one read lock (the keyed view's version of the variable).
+    pub fn get_versioned(&self, name: &str) -> Option<(VarMeta, Value, u64)> {
+        let n = VarName::new(name).ok()?;
+        let g = self.read();
+        g.vars.get(&n).map(|s| (s.meta.clone(), s.value.clone(), g.version))
     }
 
     /// Whether a variable exists.
@@ -506,7 +514,7 @@ impl Store {
                 });
                 stored.push(v);
             }
-            g.version += 1;
+            g.version = chibio_api::stream::next_version();
         }
         self.emit(events);
         Ok(stored)
@@ -729,7 +737,7 @@ impl Store {
                 if !slot.claimed.contains(s) {
                     slot.claimed.push(s.clone());
                 }
-                g.version += 1;
+                g.version = chibio_api::stream::next_version();
                 events.push(StoreEvent::Owner { namespace: n.to_string(), owner: owner.clone() });
             }
         }
@@ -760,7 +768,7 @@ impl Store {
                 });
             }
         }
-        g.version += 1;
+        g.version = chibio_api::stream::next_version();
         events.push(StoreEvent::Owner {
             namespace: ns.to_string(),
             owner,
@@ -825,7 +833,7 @@ impl Store {
                 events.push(StoreEvent::Owner { namespace, owner: Owner::None });
             }
             if !released.is_empty() {
-                g.version += 1;
+                g.version = chibio_api::stream::next_version();
             }
         }
         self.emit(events);

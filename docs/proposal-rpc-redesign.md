@@ -766,6 +766,11 @@ wire, in the datalogger, in the database and in the manager:
   checkpoint, so no older value of that key can arrive after that.
   Versions are compared only within one incarnation of the sender;
   a new one starts the device's state over (below).
+  (As built, WP13b1: a variable carries the store's version of its
+  read, the store's last write; a script's fields the version of its
+  last commit; its timers, last runs and active flag a version taken
+  under its timers lock; the run context the version of its last
+  change; the status a version taken when read.)
 * **Values are plain data:** a scalar, an array or a map. The encoding
   describes itself, so the wire, the datalogger, the `state` table and
   the manager pass any value through unchanged. Declared variables keep
@@ -904,7 +909,9 @@ first change since its last checkpoint, at the end of a batch that
 finds it due, or when its wait's deadline, set to that time, runs out.
 So threads that change something while the reactor is idle (manual
 control) checkpoint too. The checkpoint is only the `commit` and `sync`
-flags, normally both `false`. **The device's consistent state** is the
+flags, normally both `false`. (As built, WP13b1: a thread checkpoints
+after each handler run or write batch; the coordinator within
+`CHECKPOINT_DELAY`.) **The device's consistent state** is the
 combination of each connection's last checkpointed entries, newest
 version per key. Consistency across threads (across scripts) is per
 thread: accepted.

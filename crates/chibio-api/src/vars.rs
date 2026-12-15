@@ -405,7 +405,8 @@ pub struct VarEntry {
 /// A consistent snapshot of the whole store, taken under one short lock.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VarSnapshot {
-    /// Incremented on every store write; lets pollers skip unchanged
+    /// Grows with every store write (the process's write version,
+    /// [`crate::stream::next_version`]); lets pollers skip unchanged
     /// snapshots.
     pub version: u64,
     pub taken_at: EpochMs,

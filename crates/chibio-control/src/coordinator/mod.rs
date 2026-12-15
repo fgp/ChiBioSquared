@@ -1351,34 +1351,48 @@ impl Inner {
     // -----------------------------------------------------------------------
 
     /// The current values of `scope`'s keys (proposal 5.1).
-    fn collect(&self, scope: &Scope) -> BTreeMap<String, KeyValue> {
+    fn collect(&self, scope: &Scope) -> keyed::Collected {
         use chibio_api::stream::{KeyKind, Meta, PlainValue, keys};
-        let mut out = BTreeMap::new();
-        let mut var = |name: &VarName, value: Value, meta: &chibio_api::vars::VarMeta| {
-            out.insert(keys::var(name), KeyValue { value: PlainValue::from(value), meta: keyed::var_meta(meta) });
+        use keyed::Source;
+        let mut c = keyed::Collected::default();
+        let out = &mut c.keys;
+        let mut var = |name: &VarName, value: Value, meta: &chibio_api::vars::VarMeta, version: u64| {
+            out.insert(keys::var(name), KeyValue { value: PlainValue::from(value), meta: keyed::var_meta(meta), version });
         };
         if scope.all {
-            for e in self.store.snapshot().vars {
-                var(&e.meta.name, e.value, &e.meta);
+            let snap = self.store.snapshot();
+            for e in snap.vars {
+                var(&e.meta.name, e.value, &e.meta, snap.version);
             }
+            c.read_at.insert((Source::Store, None), snap.version);
         } else {
             for n in &scope.vars {
-                if let (Ok(m), Ok(v)) = (self.store.meta(n.as_str()), self.store.get(n.as_str())) {
-                    var(n, v, &m);
+                if let Some((m, v, version)) = self.store.get_versioned(n.as_str()) {
+                    var(n, v, &m, version);
                 }
             }
         }
-        let scripts = match (&scope.script, scope.all) {
+        let (scripts, loaded) = match (&scope.script, scope.all) {
             (_, true) => self.host.script_keys(None),
             (Some(s), false) => self.host.script_keys(Some(s)),
-            (None, false) => Vec::new(),
+            (None, false) => (Vec::new(), 0),
         };
-        let run = |v: PlainValue| KeyValue { value: v, meta: Meta::new(KeyKind::Run) };
+        if scope.all {
+            c.read_at.insert((Source::Fields, None), loaded);
+            c.read_at.insert((Source::Timers, None), loaded);
+        } else if let Some(s) = &scope.script {
+            c.read_at.insert((Source::Fields, Some(s.clone())), loaded);
+            c.read_at.insert((Source::Timers, Some(s.clone())), loaded);
+        }
         for s in scripts {
+            c.read_at.insert((Source::Fields, Some(s.name.clone())), s.fields_version);
+            c.read_at.insert((Source::Timers, Some(s.name.clone())), s.timers_version);
+            let out = &mut c.keys;
+            let run = |v: PlainValue| KeyValue { value: v, meta: Meta::new(KeyKind::Run), version: s.timers_version };
             for (f, v, persist) in s.fields {
                 if let Some(v) = keyed::plain(&v) {
                     let kind = if persist { KeyKind::Persist } else { KeyKind::State };
-                    out.insert(keys::script(&s.name, &f), KeyValue { value: v, meta: Meta::new(kind) });
+                    out.insert(keys::script(&s.name, &f), KeyValue { value: v, meta: Meta::new(kind), version: s.fields_version });
                 }
             }
             if s.active {
@@ -1400,17 +1414,24 @@ impl Inner {
             }
         }
         if scope.all {
-            out.extend(self.sink.run_keys());
-            out.extend(self.status_keys());
+            let (run, v) = self.sink.run_keys();
+            c.keys.extend(run);
+            c.read_at.insert((Source::Run, None), v);
+            let (status, v) = self.status_keys();
+            c.keys.extend(status);
+            c.read_at.insert((Source::Status, None), v);
         }
-        out
+        c
     }
 
     /// The status as `status/…` keys, one per part (per script for the
     /// scripts), without the parts that move all the time (experiment
     /// time, timers, last runs: those are `run/` keys).
-    fn status_keys(&self) -> BTreeMap<String, KeyValue> {
+    fn status_keys(&self) -> (BTreeMap<String, KeyValue>, u64) {
         use chibio_api::stream::{KeyKind, Meta, keys};
+        // Read-time version: a read overtaken by a slower one is corrected
+        // by the next (the status has no write of its own).
+        let version = keyed::next_version();
         let mut st = self.status_now();
         st.t_exp = None;
         let scripts = std::mem::take(&mut st.scripts);
@@ -1419,7 +1440,7 @@ impl Inner {
         if let serde_json::Value::Object(m) = serde_json::to_value(&st).unwrap_or_default() {
             for (k, v) in m {
                 if let Some(v) = keyed::plain(&v) {
-                    out.insert(keys::status(&k), KeyValue { value: v, meta: meta.clone() });
+                    out.insert(keys::status(&k), KeyValue { value: v, meta: meta.clone(), version });
                 }
             }
         }
@@ -1427,10 +1448,10 @@ impl Inner {
             sc.timers.clear();
             sc.last_run = None;
             if let Some(v) = serde_json::to_value(&sc).ok().as_ref().and_then(keyed::plain) {
-                out.insert(keys::status(&format!("script/{}", sc.name)), KeyValue { value: v, meta: meta.clone() });
+                out.insert(keys::status(&format!("script/{}", sc.name)), KeyValue { value: v, meta: meta.clone(), version });
             }
         }
-        out
+        (out, version)
     }
 }
 
