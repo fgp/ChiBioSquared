@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-cq = { workspace = true }
+chibio-cq = { workspace = true, features = ["datastore"] }
 chibio-store-read = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 libc = { workspace = true }

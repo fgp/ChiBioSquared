@@ -28,6 +28,27 @@ pub const STREAM_BUFFER: usize = 1024 * 1024;
 
 const LISTEN_BACKLOG: libc::c_int = 256;
 
+/// The stack's default socket directory, as `chibio_rpc::DEV_SOCKET_DIR`
+/// (the systemd units pass `/run/chibio` explicitly). The same rule as
+/// `chibio_rpc::socket_dir`, copied so that processes that don't link
+/// tarpc (the datastore) resolve the directory the same way.
+pub const DEFAULT_SOCKET_DIR: &str = "/tmp/chibio";
+/// The environment variable naming the socket directory.
+pub const SOCKET_DIR_ENV: &str = "CHIBIO_SOCKET_DIR";
+
+/// The socket directory: `explicit` (a `--socket-dir` argument) if given,
+/// else `$CHIBIO_SOCKET_DIR` if set and not empty, else
+/// [`DEFAULT_SOCKET_DIR`].
+pub fn socket_dir(explicit: Option<&Path>) -> std::path::PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    match std::env::var_os(SOCKET_DIR_ENV) {
+        Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::path::PathBuf::from(DEFAULT_SOCKET_DIR),
+    }
+}
+
 fn cvt(rc: libc::c_int) -> io::Result<libc::c_int> {
     if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) }
 }
