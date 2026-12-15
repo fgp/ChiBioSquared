@@ -79,7 +79,7 @@ pub use mono::MonoNs;
 #[cfg(feature = "tokio")]
 pub use mux::CqMux;
 pub use server::{
-    Class, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
+    Class, ConnId, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
     StreamSink,
 };
 #[doc(hidden)]

@@ -222,6 +222,13 @@ macro_rules! service {
         /// The server side: one method per table row.
         pub trait Ops: ::std::marker::Send + ::std::marker::Sync + 'static {
             $( $crate::__cq_ops_fn! { [$(#[$meta])*] $class $name } )*
+
+            /// A connection is gone (see
+            /// [`Service::connection_closed`]($crate::Service::connection_closed)):
+            /// drop what is tied to it. By default nothing.
+            fn connection_closed(&self, conn: $crate::ConnId) {
+                let _ = conn;
+            }
         }
 
         /// The [`Service`]($crate::Service) that decodes requests and
@@ -265,6 +272,10 @@ macro_rules! service {
                     $( $name::ID => $crate::__cq_route!(@listen $class; self.ops, $name, req, sink), )*
                     _ => sink.close(),
                 }
+            }
+
+            fn connection_closed(&self, conn: $crate::ConnId) {
+                self.ops.connection_closed(conn);
             }
         }
 
