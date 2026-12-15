@@ -548,3 +548,20 @@ level sweeps showed no vortex and settled-like readings at 0.05–0.3). The
 recorded `hw.stir.level` tells which kind of stop preceded each stirring
 phase. Question: do bars get stuck after idling as often as after full stops,
 and does the trouble follow the swapped vial (M7) or stay with M4?
+
+**State at 22:57 JST (3.4 h, about 270 phases of each kind per reactor):**
+no stuck mode, no errors. Stirring phases in which the monitor saw a
+still-looking bar, by the stop before them:
+
+| Reactor | after a full stop | after idling at 0.17 |
+|---|---|---|
+| M0 | 0 / 271 | 0 / 271 |
+| M3 | 1 / 270 | 0 / 271 |
+| M4 | 6 / 270 | 0 / 270 |
+| M7 | 4 / 270 | 0 / 267 |
+| all | 11 / 1081 | 0 / 1079 |
+
+If idling made no difference, all 11 landing after full stops would happen
+with probability about 0.5^11 ≈ 0.0005. So far, idling at 0.17 avoids the
+stuck starts entirely. The vial swap is not conclusive: M7 (now with M4's
+old vial) and M4 both still stick after full stops.
