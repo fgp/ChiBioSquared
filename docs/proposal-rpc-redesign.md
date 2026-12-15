@@ -181,6 +181,7 @@ After phase B (7.4):
                                                             └─ forwarded commands ─────────────────► chibio-hal
 
   chibio-supervisor ── presence notices (one-way) ──► chibio-manager
+                    ── system state (one-way) ──► chibio-datalogger
                     ── ping, status, health ──► reactors, HAL, datalogger
   chibio-reactor ── hardware ops ──► chibio-hal
                  ── time_status ──► chibio-supervisor
@@ -194,12 +195,12 @@ After phase B (7.4):
 | reactor | datalogger | cq | `append`, `publish` (one-way); `commit` (request) |
 | supervisor | HAL | cq | `health`, `scan`, `devices`, `force_release`, `reset_*` |
 | supervisor | reactors | cq | `ping`, `status` |
-| supervisor | datalogger | cq | `health` |
+| supervisor | datalogger | cq | `health`; `publish_system`, its system state (one-way, 6) |
 | supervisor | manager | cq | presence notices: a reactor process started or ended (one-way, 7.4) |
-| manager | supervisor | cq | `presence_ping` (one-way), `list_reactors`, `health`, `rescan`, `restart_reactor`, time, `reset_*` |
+| manager | supervisor | cq | `presence_ping` (one-way); forwarding the outside clients' calls (`list_reactors`, `health`, `rescan`, `restart_reactor`, time, `reset_*`), on demand only |
 | manager | reactors | cq | `join`, `resume`, `run`, `stop`, `lifecycle_state` (7.4); forwarding the outside clients' commands |
 | manager | HAL | cq | forwarding the outside clients' commands |
-| manager | datalogger | cq | `flush`, `open_experiment`, `close_experiment`; `listen` (its one subscriber) |
+| manager | datalogger | cq | `flush`, `open_experiment`, `close_experiment`; `listen` (its one subscriber, which brings the system state too) |
 | manager | databases | SQLite | experiment metadata (writes), history, records, scripts, export, `query` |
 | datalogger | databases | SQLite | records and checkpoints (writes) |
 | web, chibioctl | manager | tarpc/JSON | everything |
@@ -739,18 +740,33 @@ manager refuses a non-finite float it can't send on, with a clear error.
 
 `chibio-datastore` is the collector of the collector proposal, sections
 3.1–3.5, with the command queue as transport. In phase B it is renamed
-`chibio-datalogger` and keeps only the stream of experimental data (7.4).
-That covers:
+`chibio-datalogger` and keeps only the data stream: the reactors'
+experimental data and the supervisor's system state (7.4). That covers:
 * records sent without acknowledgement;
 * gaps in `seq`, marked with `records_lost`;
 * state published as "latest value wins";
 * one commit per interval for all devices.
 
-In phase A the supervisor writes its own rows directly and sends its
-health and the reactor list through the datastore (`publish_system`,
-Q3). In phase B the manager writes the experiment's metadata, and
-gets the supervisor's health and reactor list from the supervisor itself;
-`publish_system` and the `system` item go (7.4).
+In phase A the supervisor writes its own rows directly. In both phases it
+sends its system state through the datastore (`publish_system`, Q3; in
+phase B restored by the user on 2026-12-15, after the review revision had
+the manager poll the supervisor). Nobody polls the supervisor. In phase B
+the manager writes the experiment's metadata.
+
+**The system state** (phase B; user, 2026-12-15). The supervisor
+publishes it one-way and non-blocking, like a reactor's `publish`:
+states (process states, HAL faults, watchdog and slots, the reactor list,
+clock trust, alerts) on change; counters (uptimes, bus and executor
+counters) about every 5 s; everything after a (re)connect. The
+datalogger keeps the newest in memory, latest wins, and never writes it
+to the database; it relays it whether an experiment is open or not.
+Events worth keeping (a fault, an alert, a reactor process restart) come
+as records with source `system`: committed with the experiment when one
+is open, only relayed when none is. When the datalogger is down, nobody
+sees live system state; the manager reports the datalogger down from its
+broken subscription, and `health` stays available on demand through the
+manager's forwarding. The presence notices don't go through the
+datalogger (7.4), so joins never depend on it.
 
 The protocol of its §3.2 and §3.4 maps onto the queue as follows (phase
 B):
@@ -759,6 +775,7 @@ B):
 |---|---|---|
 | `append(device, folder, records, checkpoint?)` | `OneWay` | one-way; on `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
+| `publish_system(state, events)` | `OneWay` | one-way, from the supervisor; the state as `publish`, the `system` events retried as `append` |
 | `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points; `run_config` (only at a first start, 7.4) is names, paths and hashes, never script text, stored as it comes |
 | `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
 | `health` | `Inline` | from the supervisor |
@@ -802,7 +819,8 @@ manager in phase B (7.4). The draft's "board" is the datastore's memory:
 * per device, the uncommitted records;
 * a **window** of committed records, kept for at least two commit
   intervals;
-* the newest state (variables, status, script states).
+* the newest state (variables, status, script states);
+* the newest system state (memory only, never written to the database).
 
 **A subscription is one command, then a one-way stream.** The client
 connects and sends a single command:
@@ -824,7 +842,8 @@ request id.
      or stale;
    - per device, `covered`: whether the board still holds everything
      above `after`.
-2. **The state snapshot**, if `state` was asked for.
+2. **The state snapshot**, if `state` was asked for, with the newest
+   system state.
 3. **The backlog:** the records the board holds above `after`, per device
    in `seq` order.
 4. **Live items**, from then on:
@@ -835,6 +854,7 @@ request id.
 | `state` | device, a state delta and its version (collector proposal §3.4) |
 | `committed` | device, `committed_seq`: everything up to it is in the database. Lets the web drop its copy of uncommitted records |
 | `connection` | device, connected or stale (its reactor's link dropped or came back) |
+| `system` | the supervisor's system state, as published (latest wins), and its `system` events |
 | `gone` | device: no longer in the supervisor's list (phase A only, Q3; in phase B the manager learns this from the supervisor's presence notices) |
 
 **Rules:**
@@ -885,8 +905,7 @@ These go away:
 * in the web: the per-second `status`, `variables` and `variable_updates`
   on every reactor.
 
-In phase B also: the datastore's `open`, `publish_system` and the
-`system` item, and the web's and `chibioctl`'s SQLite and cq client
+In phase B also: the datastore's `open` and the `gone` item, and the web's and `chibioctl`'s SQLite and cq client
 (7.4).
 
 ## 7. Outside clients: the manager and the web
@@ -901,8 +920,8 @@ supervisor's presence notices (7.4).
 
 It serves tarpc services, generated (5.6), on its own tokio runtime:
 * `control.json.sock`: its own calls (experiments, scripts, data, 7.4)
-  and the supervisor's calls it forwards (`list_reactors`, `health`,
-  `rescan`, `restart_reactor`, time, `reset_*`);
+  and the supervisor's calls it forwards on demand (`list_reactors`,
+  `health`, `rescan`, `restart_reactor`, time, `reset_*`);
 * `hal.json.sock`: the HAL;
 * `reactors.json.sock`: every reactor. Each method gets the device as an
   extra argument, so the manager needs no socket per reactor, and no
@@ -911,9 +930,9 @@ It serves tarpc services, generated (5.6), on its own tokio runtime:
 Forwarded calls go over a `CqMux` to the `.ext.sock` listener of the
 process that serves it (section 4), with the caller's absolute deadline
 (5.2). Which reactors exist, and so their sockets, the manager learns
-from the supervisor's presence notices (7.4). For the live `system` items
-of `watch_next` it asks the supervisor's `health` and `list_reactors`
-every 1 s; that is for display only, and no join depends on it.
+from the supervisor's presence notices (7.4). The live system state of
+`watch_next` comes through its datalogger subscription (section 6); it
+polls nothing (user, 2026-12-15).
 
 It adds two queries, one for the system and one for an experiment. They
 are kept apart: nothing per-experiment is in `sysconfig` (user,
@@ -1066,16 +1085,19 @@ Decided with the user on 2026-12-15, and revised after the review of
 phase B the same day (13.2; the user's decisions B1 and B2 there). Later
 that day the user redesigned the joins: the manager joins the reactors
 itself, and the supervisor knows nothing about experiments. Where this
-section differs from older text or `docs/rpc-methods.md`, it wins; WP0b
-writes the phase B method tables from it.
+section differs from older text, it wins. The phase B method tables in
+`docs/rpc-methods.md` (WP0b) follow from it and were signed off by the
+user on 2026-12-15, with decisions on the points 7.4 left open (listed
+there); the system state through the datalogger (section 6) was decided
+then too.
 
 **One job per process.**
 
 | Process | Job | SQLite | Real time (WP14) |
 |---|---|---|---|
-| `chibio-datalogger` (phase A's datastore, renamed) | the stream of experimental data only: appends, state publishes, commits, the live subscription. It runs no queries | writes | no |
+| `chibio-datalogger` (phase A's datastore, renamed) | the data stream only: appends, state publishes, the supervisor's system state (memory only), commits, the live subscription. It runs no queries | writes | no |
 | `chibio-manager` (the manager) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts, `query`; joins and resumes the reactors; the outside clients' only backend | reads and writes | no |
-| `chibio-supervisor` | starts and stops the processes (HAL, reactors, datalogger, manager) and watches them; tells the manager when a reactor process starts or ends; clock trust | none | yes |
+| `chibio-supervisor` | starts and stops the processes (HAL, reactors, datalogger, manager) and watches them; tells the manager when a reactor process starts or ends; publishes its system state to the datalogger; clock trust | none | yes |
 | `chibio-hal`, `chibio-reactor` | as before | none | yes |
 | `chibio-web` | UI, only through the manager; its own systemd unit (7.2) | none | no |
 | `chibioctl` | command line, only through the manager (offline mode: 7.3) | none | no |
@@ -1084,7 +1106,9 @@ The supervisor shrinks to what a monitoring process that must not fail
 needs: no SQLite, no Rhai, and no experiment state at all: no joins, no
 checkpoints, no experiment lifecycle. It starts a reactor process for
 every present device, as today. It never calls the manager and never
-waits on it; its only messages to it are one-way presence notices.
+waits on it; its only messages to it are one-way presence notices. Its
+system state goes one-way to the datalogger (section 6); nobody polls
+it.
 
 #### The experiment lifecycle runs in the manager
 
@@ -1104,10 +1128,13 @@ which to activate) and whether it has left.
 3. it tells the datalogger to open the experiment (`open_experiment`,
    idempotent);
 4. it joins the reactors of the chosen devices that are present (below);
-   the others join when their reactor appears.
+   the others join when their reactor appears. `create_experiment`
+   answers after step 3; the joins run in the background, their errors
+   in each reactor's status.
 
-*Leave* (one device): the manager marks the device as left in `members`,
-then sends its reactor `stop`.
+*Leave* (one device, `leave_device`): the manager marks the device as
+left in `members`, then sends its reactor `stop`. *Add* (`add_device`):
+a new `members` row, then the join as for a late device.
 
 *End*, in this order:
 1. the manager writes an "ending" mark into the database (one row);
@@ -1155,12 +1182,12 @@ idle ──join──► loaded ──resume × 0..n──► loaded ──run�
 ```
 
 * **`idle`**: no experiment; manual control is allowed. A new reactor
-  process starts here.
+  process starts here. A `join` ends every manual session first.
 * **`loaded`**: a join was accepted: the scripts are checked and
   compiled, but nothing runs, no output is driven and manual control is
   refused. It takes resume chunks.
-* **`running`**: the scripts run, as today. `join` and `resume` are
-  refused.
+* **`running`**: the scripts run, as today, and manual control of the
+  resources no active script owns. `join` and `resume` are refused.
 * **`stop`**, from any state: every script thread is shut down, all
   state is reset and the HAL leases are released (outputs off); the
   reactor is `idle` again, ready for a new join or manual control. From
@@ -1181,7 +1208,9 @@ The messages:
   them (index 0) also carries the next `seq` to use. There are several
   so that each message stays under the 64 KiB limit (5.1) even with a lot
   of state (user, 2026-12-15); a script whose state alone is too large is
-  split by keys.
+  split by keys. Chunks split only between values: a single value is at
+  most `MAX_VALUE_BYTES` (about 4 KiB), refused where it is set
+  (`set_variable`, `manual_set`, a script's write; user, 2026-12-15).
 * **`run(experiment, generation, chunks)`**, only in `loaded`: `chunks`
   is the total number of resume chunks. The reactor refuses it, and stays
   `loaded`, unless it received every chunk from 0 to `chunks - 1`
@@ -1189,10 +1218,11 @@ The messages:
   chunks it is a first start: the reactor makes its forced `commit` with
   the run configuration and a first checkpoint, then starts the scripts
   to activate, numbering records from 1. With chunks it restores the
-  active scripts, their state and the variables, and numbers records from
-  the `seq` it was given. If the forced commit fails, `run` fails and the
-  reactor stays `loaded`.
-* **`stop(experiment, generation)`**.
+  active scripts, their state and the variables, numbers records from
+  the `seq` it was given, and makes a forced `commit` with its first
+  checkpoint after the resume. If the forced commit fails, `run` fails
+  and the reactor stays `loaded`.
+* **`stop(experiment, generation)`**; in `idle` it answers `Ok`.
 * **`lifecycle_state() -> {phase, experiment, generation}`**, `Inline`:
   what the manager asks before it acts.
 
@@ -1335,7 +1365,9 @@ without it.
      ignores busy, and exits.
 * *The datalogger restarts:* it reads the current-experiment pointer
   itself (a file, not a query); nobody reopens anything. Its uncommitted
-  records are lost and marked as a gap.
+  records are lost and marked as a gap. While it is down the web shows no
+  live system state, and the manager reports it down; the supervisor
+  sends its full state again when it reconnects.
 * *The manager down:* no experiment can be created or ended and the UI
   is cut off; running reactors go on. A reactor that restarts meanwhile
   stays `idle` until the manager is back; the supervisor's notice waits
@@ -1380,9 +1412,9 @@ device.
 **Live data: `watch_next(cursor, max_wait) -> {items, cursor} | reload`**,
 a long poll, since tarpc has no server-side streams. The manager is the
 datalogger's one subscriber and keeps a short window of recent items
-(records, state, committed, connection) plus `system` items with the
-supervisor's health and reactor list, from its 1 s poll. It holds no state
-per client.
+(records, state, committed, connection, system), plus the presence
+notices and whether its subscription is up. It polls nothing and holds
+no state per client.
 * *The cursor:* per device the last `seq` delivered; a counter over all
   items of the manager's window, which every item gets in turn; the
   manager's epoch (random per start); and the datalogger's incarnation. It
@@ -1405,7 +1437,7 @@ After phase B:
 |---|---|---|
 | HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, executors, hal-safety, hal-maint, hal-watchdog, pipe watcher |
 | reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `lifecycle`, `measure`, coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datalogger), shutdown, pipe watcher |
-| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lane `api`, `sup-presence` (presence notices, 7.4), sup-* |
+| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lane `api`, `sup-presence` (presence notices, 7.4), `sup-publish` (system state, 6), sup-* |
 | datalogger | — | `cq-dispatch`, `cq-dispatch-ext`, lane `store`, committer, shutdown writer, pipe watcher |
 | manager | — | tokio (2 workers, blocking pool for SQLite and `query`), `cq-dispatch` (presence notices), pipe watcher |
 | web | tokio | tokio, live thread |
@@ -1733,9 +1765,11 @@ Phase B follows 7.4 as revised after the second review (13.2) and the
 user's redesign of the joins.
 
 **WP0b phase B contracts.** The coordinating session. First in phase B;
-no phase B code before the user signs it off. In `docs/rpc-methods.md`:
+no phase B code before the user signs it off. Signed off by the user on
+2026-12-15. In `docs/rpc-methods.md`:
 * the reduced supervisor: `list_reactors`, `health`, `rescan`,
-  `restart_reactor`, time, `reset_*`, and the one-way `presence_ping`;
+  `restart_reactor`, time, `reset_*` (forwarded on demand, never
+  polled), and the one-way `presence_ping`;
   what goes (experiment lifecycle, names, notes, `library`,
   `script_info`, the `experiment` lane);
 * the manager's cq listener: the one-way `reactor_presence(device,
@@ -1744,9 +1778,10 @@ no phase B code before the user signs it off. In `docs/rpc-methods.md`:
   place of `join`, `join_experiment` and `leave_experiment`; their
   arguments, the refusals (wrong phase, wrong experiment or generation,
   chunks missing or repeated) and the split of a checkpoint into resume
-  chunks of at most 64 KiB;
-* the datalogger: without `open` and `publish_system`; `flush`; `commit`
-  refused while draining;
+  chunks of at most 64 KiB, between values of at most `MAX_VALUE_BYTES`;
+* the datalogger: without `open`; `publish_system` and the `System` item
+  kept (system state in memory only); `flush`; `commit` refused while
+  draining;
 * `validate_config`: a reactor call during the experiment's set-up; the
   reactor can no longer read the hashes from the database, so the manager
   passes the scripts' paths and hashes with it (it has them);
@@ -1802,13 +1837,22 @@ no phase B code before the user signs it off. In `docs/rpc-methods.md`:
   `sup-presence`; retried about once a second while the send fails,
   coalesced to the newest state per device; on `presence_ping` the
   presence of every reactor once more.
+* The system state (section 6): `sup-publish` sends `publish_system`
+  one-way, states on change, counters about every 5 s, everything after a
+  (re)connect, `system` events retried as an `append`; the datalogger
+  keeps the newest in memory, relays it with or without an experiment,
+  and commits the events only with an open experiment.
+  `SystemHealth.experiment` goes.
 * Non-RT children judged by exit or the long health timeout.
 * Tests: supervisor killed (`SIGKILL`): every child exits through the
   pipe, the HAL switches off first, the stack comes back; the notices
   against a fake manager listener: one per start, restart and end, in
   order; with the listener absent, nothing blocks and the newest state
   per device arrives within about a second once it appears; a ping brings
-  every reactor's presence; the datalogger stopped under load (8
+  every reactor's presence; with the datalogger absent `sup-publish`
+  never blocks, and after it appears the full state arrives; a fault
+  published with no experiment open is relayed and not stored, with one
+  open it is committed; the datalogger stopped under load (8
   simulated reactors appending): nothing that reached it before the end
   of its stream is lost, and it exits within the bound; a forced `commit`
   during the drain is refused at once.
@@ -1865,6 +1909,9 @@ and WP7.
   newest checkpoint and highest `seq` from the database, cut into resume
   chunks below 64 KiB; `stop` for leave and end; one sequence per device
   at a time, retried on failure.
+* `MAX_VALUE_BYTES` (its number settled here, about 4 KiB): a larger
+  value refused by `set_variable` and `manual_set`, and a script error
+  for a script that writes one to a variable or its persistent state.
 * Half-created and half-ended detection; `cleanup(finish | discard)`.
 * The WAL `TRUNCATE` at the end, after the datalogger closed.
 * The supervisor loses SQLite, Rhai and its lifecycle code. Measure its
@@ -1889,6 +1936,8 @@ and WP7.
     it arrives in chunks and is restored exactly; a missing or repeated
     chunk makes `run` refused, and the manager starts over;
   - a delayed message with an old generation is refused;
+  - a value above `MAX_VALUE_BYTES` is refused by `set_variable`,
+    `manual_set` and a script's write;
   - the datalogger down at a resume: the manager retries `flush`, the
     reactor stays `idle` until it works;
   - a reactor killed by the kernel at the `RLIMIT_RTTIME` hard limit (a
@@ -1900,9 +1949,10 @@ and WP7.
 **WP13c live data, reads and the clients.** Opus for the manager,
 Sonnet for `chibioctl`. After WP13b.
 * The manager as the datalogger's one subscriber; `watch_next` with its
-  window and cursor; the `system` items from the supervisor poll;
-  `publish_system` and the `system` stream item removed from the
-  datalogger, and `open`.
+  window and cursor; the `System` items from the subscription handed out
+  as `WatchItem::System`, and `Datalogger {up}` when the subscription
+  breaks or comes back; no polling of the supervisor; `open` and the
+  `Gone` item removed from the datalogger.
 * `history` (paged), `records`, `query`.
 * The web on the manager only: the live thread on `watch_next`, SSE
   events unchanged, no SQLite, no cq client.
@@ -1910,7 +1960,9 @@ Sonnet for `chibioctl`. After WP13b.
   query`; the offline mode through `chibio-manager --offline`.
 * Tests: `watch_next` across a datalogger restart (new incarnation:
   reload), a manager restart (new epoch: reload), a cursor older than
-  the window (reload), an empty poll (answer before the deadline); many
+  the window (reload), an empty poll (answer before the deadline); the
+  system state arriving as `System` items, and the datalogger down
+  reported as `Datalogger {up: false}`; many
   web clients' long polls against the in-flight limit; offline mode
   refused while the stack runs.
 * Done when: these tests, `chibio-web/tests` and the browser app pass; the
@@ -2028,7 +2080,7 @@ answers:
 |---|---|---|
 | Q1 | A separate watchdog process? | No: the watchdog stays a thread in the HAL, unchanged, with no new gate condition |
 | Q2 | The manager as its own process; `chibioctl --direct`? | Its own process, at first `chibio-rpc`; renamed `chibio-manager` (user, 2026-12-15, with the redesign of the joins). No `--direct` mode for now. Phase B adds an offline mode for the database only, through `chibio-manager --offline` (7.3) |
-| Q3 | Supervisor health and reactor list through the datastore? | Yes, in phase A. In phase B the datalogger carries experimental data only, and the manager gets them from the supervisor directly (7.4; review of phase B, 2026-12-15) |
+| Q3 | Supervisor health and reactor list through the datastore? | Yes, in both phases. The review revision of phase B had the manager poll the supervisor instead; the user restored Q3 on 2026-12-15: the supervisor publishes its system state to the datalogger, which keeps it in memory only and relays it to the manager; nobody polls (section 6) |
 | Q4 | Codec | MessagePack with named fields |
 | Q5 | Order of work | Phase A (transport, datastore, subscription) first, measured, then phase B |
 | Q6 | Per-lease sequence number in the HAL | Yes, if it adds no new issues: see 12.1 |
@@ -2095,6 +2147,12 @@ clean-up action, never repaired automatically; leave and end are a
 `stop` from the manager; the datalogger runs no queries, so its `open`
 goes; the web stays its own systemd unit; script threads may run
 real-time under the `RLIMIT_RTTIME` budget (WP14) (B2, 7.4).
+
+**Phase B tables signed off** (user, 2026-12-15): the tables of WP0b in
+`docs/rpc-methods.md`, with the open points decided as listed there.
+Among them: single values are small (at most `MAX_VALUE_BYTES`, refused
+where set), so resume chunks split only between values; the system state
+goes through the datalogger again, without polling (Q3).
 
 ### 12.1 The per-lease sequence number
 
@@ -2199,4 +2257,4 @@ decided its two blocking findings; the rest were applied as fixes.
 | I6 | The `watch_next` cursor couldn't detect a manager restart or a cursor outside the window | cursor with item counter, epoch and incarnation; `reload`; `max_wait` below the deadline; long polls count against the limits (7.4) |
 | I7 | The plan didn't match 7.4 | WP0b; WP13 split into WP13a–c with tests; WP6 and WP7 without adoption; new order (section 11) |
 | I8 | `history` unbounded; `chibioctl` lost its offline use | paged `history`, measured in V3; offline mode through `chibio-manager --offline` (7.3) |
-| minor | the web's unit, `query`'s threads and its effect on the datalogger, the exit checkpoint, the WAL `TRUNCATE`, `publish_system`, a HAL ignoring EOF, pipe details | the web stays its own unit (user, 2026-12-15; 7.2); section 6 and 7.4; `PASSIVE` exit checkpoint; `TRUNCATE` in the manager's end; health from the supervisor directly (Q3); bounded by the stop timeout; `pipe2`, fd 3, a watcher thread (7.4) |
+| minor | the web's unit, `query`'s threads and its effect on the datalogger, the exit checkpoint, the WAL `TRUNCATE`, `publish_system`, a HAL ignoring EOF, pipe details | the web stays its own unit (user, 2026-12-15; 7.2); section 6 and 7.4; `PASSIVE` exit checkpoint; `TRUNCATE` in the manager's end; health from the supervisor directly (Q3; reversed by the user at the tables' sign-off, 2026-12-15: system state through the datalogger, no polling, section 6); bounded by the stop timeout; `pipe2`, fd 3, a watcher thread (7.4) |
