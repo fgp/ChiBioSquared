@@ -15,7 +15,7 @@ use std::time::Duration;
 /// The largest message on the command queue, header included (one page).
 ///
 /// Phase B's value. The transport still allows phase A's 64 KiB
-/// (`chibio_cq::wire::MAX_MESSAGE`) until WP13b1 switches it to this
+/// (`chibio_cq::wire::MAX_MESSAGE`) until WP13b3 switches it to this
 /// constant, once every message fits.
 pub const MAX_MESSAGE: usize = 4 * 1024;
 
@@ -40,10 +40,11 @@ pub const MAX_META_TEXT: usize = 512;
 pub const MAX_EVENT_TEXT: usize = 1024;
 
 /// The keys of one script: its `script/` fields and its `run/` keys
-/// (timers, last runs, pending items).
+/// (timers, last runs).
 pub const MAX_KEYS_PER_SCRIPT: usize = 256;
 
-/// Pending one-shots and queued events of one script (`run/pending/<id>`).
+/// Pending one-shots and queued events of one script, in memory only
+/// (proposal 8: not keys, not sent, not resumed).
 pub const MAX_PENDING_PER_SCRIPT: usize = 100;
 
 /// Scripts of one reactor: checked by the manager (`validate_config`,

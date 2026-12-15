@@ -302,6 +302,15 @@ pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// Current wall time (may jump; untrusted until confirmed).
     fn wall(&self) -> EpochMs;
 
+    /// Monotonic time in nanoseconds that every process of one boot reads
+    /// alike: the raw `CLOCK_MONOTONIC` on [`SystemClock`] (whose
+    /// [`now`](Self::now) counts from the process's start), the simulated
+    /// time on [`VirtualClock`]. For time stamps that cross processes (the
+    /// data stream's `t_mono`, a reactor's time base).
+    fn mono_ns(&self) -> i64 {
+        self.now().as_nanos().min(i64::MAX as u64) as i64
+    }
+
     /// Blocks the calling thread until `deadline` is reached or `signal` is
     /// raised, whichever comes first.
     ///
@@ -436,6 +445,13 @@ impl Clock for SystemClock {
 
     fn wall(&self) -> EpochMs {
         EpochMs::from_system_time(SystemTime::now())
+    }
+
+    fn mono_ns(&self) -> i64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime into a live timespec.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
     }
 
     fn wait_until(&self, deadline: Option<MonoTime>, signal: Option<&Signal>) -> WaitOutcome {

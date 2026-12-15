@@ -1,22 +1,35 @@
 //! The datalogger on the command queue: the wire layer generated from
-//! [`datalogger_methods!`](crate::datalogger_methods!) and the clients of its
-//! three kinds of callers:
+//! [`datalogger_methods!`](crate::datalogger_methods!), the data-stream
+//! sender and the clients of its other callers:
 //!
-//! * [`ReactorDatalogger`]: a reactor's `append` and `publish` (one-way) and
-//!   its `open` and `commit` (requests at the forced points);
-//! * [`SupervisorDatalogger`]: `publish_system`, `open_experiment`,
-//!   `close_experiment`, `health`;
-//! * [`DataloggerListen`]: a subscription (the web, `chibioctl`).
+//! * [`DataStream`]: the senders' side of the data stream (proposal 5.1):
+//!   `event`, `value` and `checkpoint` on one connection per sending
+//!   thread, live sends non-blocking from the producing thread, the full
+//!   state sent blocking after a (re)connect;
+//! * [`DataloggerClient`]: `health`, `open_experiment`, `close_experiment`,
+//!   `flush`;
+//! * [`DataloggerListen`]: a subscription.
 //!
 //! The server side (`Ops` over the datalogger's core) is in
 //! `chibio-datalogger`, which links SQLite; the clients here don't.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use chibio_api::control::ControlResult;
+use chibio_api::limits::MAX_UNSENT_EVENT_BYTES;
+use chibio_api::stream::{CheckpointArgs, Entry, EventRecord, RecordsLostData, SOURCE_REACTOR, SOURCE_SYSTEM};
+use serde::Serialize;
 
-use crate::client::{CqError, NotDelivered};
+use crate::client::request_header;
 use crate::service::{CallOptions, CqCallError, Listener};
+use crate::sock::{self, SendError};
+use crate::wire::{self, MsgKind};
 
 crate::datalogger_methods!(crate::service);
 
@@ -25,8 +38,8 @@ pub fn socket_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("datalogger.sock")
 }
 
-/// The socket of the external listener (the RPC service, phase B) in
-/// `socket_dir`.
+/// The socket of the external listener (the manager's `listen` and
+/// `flush`) in `socket_dir`.
 pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("datalogger.ext.sock")
 }
@@ -35,133 +48,340 @@ fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
     r.map_err(CqCallError::into_domain)
 }
 
-/// Why a one-way message to the datalogger was not sent. The datalogger never
-/// saw it; a sender tells these apart to decide what to do with the data
-/// (proposal 6: keep and retry a batch while `Busy`, merge state into the
-/// next send, give up on `TooLarge`).
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum SendFailure {
-    /// The connection's send buffer is full (the datalogger is slow or
-    /// stalled), or the kernel had no memory for it. The connection stays.
-    #[error("datalogger busy: send buffer full")]
-    Busy,
-    /// Larger than the largest message: split it.
-    #[error("message larger than the maximum")]
-    TooLarge,
-    /// The datalogger is not reachable (not running, restarting), or the
-    /// message didn't encode.
-    #[error("datalogger unreachable: {0}")]
-    Failed(String),
+/// The name of the event a sender writes when it had to drop events.
+pub const RECORDS_LOST: &str = "records_lost";
+
+// ---------------------------------------------------------------------------
+// The data stream (the senders)
+// ---------------------------------------------------------------------------
+
+/// How a [`DataStream`] connects and what it sends after a (re)connect.
+#[derive(Clone)]
+pub struct DataStreamOptions {
+    /// The datalogger's stack socket (`datalogger.sock`).
+    pub path: PathBuf,
+    /// The sender: `reactor-<device>` or `supervisor`. A thread's
+    /// connection is named `<base>/<thread>` in its hello.
+    pub base: String,
+    /// A reconnect ends with a checkpoint (a reactor); the supervisor sends
+    /// none.
+    pub checkpoints: bool,
+    /// After a failed connect, the next try waits this long (about 1 s).
+    pub connect_interval: Duration,
+    /// The unsent events a thread keeps, in encoded bytes.
+    pub max_unsent_event_bytes: usize,
+    /// Called on the sending thread with each new connection's socket,
+    /// before anything is sent on it (`thread` as given to
+    /// [`DataStream::send`]); e.g. to have a dispatcher watch it for a
+    /// hang-up.
+    pub on_connect: Option<Arc<dyn Fn(&str, BorrowedFd<'_>) + Send + Sync>>,
 }
 
-fn sent(r: Result<(), CqCallError<ControlError>>) -> Result<(), SendFailure> {
-    r.map_err(|e| match e {
-        CqCallError::Transport { error: CqError::NotDelivered(NotDelivered::Busy | NotDelivered::NoMemory), .. } => {
-            SendFailure::Busy
+impl DataStreamOptions {
+    /// Options for `base` at `path`, with the defaults.
+    pub fn new(path: impl Into<PathBuf>, base: impl Into<String>, checkpoints: bool) -> DataStreamOptions {
+        DataStreamOptions {
+            path: path.into(),
+            base: base.into(),
+            checkpoints,
+            connect_interval: Duration::from_secs(1),
+            max_unsent_event_bytes: MAX_UNSENT_EVENT_BYTES,
+            on_connect: None,
         }
-        CqCallError::Transport { error: CqError::NotDelivered(NotDelivered::TooLarge), .. } => SendFailure::TooLarge,
-        other => SendFailure::Failed(other.to_string()),
-    })
+    }
 }
 
-/// A reactor's datalogger client. Each thread that sends gets its own
-/// connection (as every [`CqClient`](crate::CqClient)); the datalogger
-/// considers the device connected while any connection that carried its
-/// `append` or `publish` is open. Cheap to clone; clones share the
-/// connections.
+impl std::fmt::Debug for DataStreamOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataStreamOptions")
+            .field("path", &self.path)
+            .field("base", &self.base)
+            .field("checkpoints", &self.checkpoints)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One update of a sending thread: its changed entries, its events and,
+/// from a reactor, a checkpoint of its connection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Batch {
+    /// Changed entries (removals as entries without a value).
+    pub entries: Vec<Entry>,
+    /// Event records in the order made.
+    pub events: Vec<EventRecord>,
+    /// A checkpoint after them.
+    pub checkpoint: Option<CheckpointArgs>,
+}
+
+impl Batch {
+    /// Nothing to send.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.events.is_empty() && self.checkpoint.is_none()
+    }
+}
+
+/// What happened to a [`DataStream::send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Sent on the thread's open connection.
+    Live,
+    /// The thread connected now: the hello, its full state (blocking) and
+    /// the batch went out.
+    Reconnected,
+    /// Not connected (the connect failed, or its interval hasn't passed):
+    /// the values go with the next full state, the events are kept.
+    NotConnected,
+    /// The send found the buffer full: it is lost, the connection is
+    /// closed, the events are kept; the next send reconnects.
+    Lost,
+}
+
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One thread's side of one [`DataStream`].
+#[derive(Default)]
+struct ThreadStream {
+    conn: Option<OwnedFd>,
+    /// No connect before this (after a failed one).
+    next_connect: Option<Instant>,
+    /// Events not sent yet, with their encoded sizes, in order.
+    unsent: VecDeque<(EventRecord, usize)>,
+    unsent_bytes: usize,
+    /// Events dropped beyond the cap since the last connection, and when.
+    dropped: u64,
+    dropped_from: Option<chibio_api::clock::EpochMs>,
+    dropped_to: Option<chibio_api::clock::EpochMs>,
+    /// Removals made since the connection's last checkpoint (or the last
+    /// send, without checkpoints) and while not connected: key → version.
+    kept: BTreeMap<String, u64>,
+}
+
+thread_local! {
+    static STREAMS: RefCell<HashMap<u64, ThreadStream>> = RefCell::new(HashMap::new());
+}
+
+/// The senders' side of the data stream (proposal 5.1, "Full buffers").
+///
+/// Every thread that sends has its own connection, made at its first send
+/// (thread-local, keyed by this stream's id, closed when the thread
+/// exits): no lock, no sender or connect thread. A live send is
+/// non-blocking; `EAGAIN` loses it and closes the connection, and the
+/// thread's next send reconnects. After a (re)connect the thread sends,
+/// blocking, its hello, a `records_lost` event if it dropped events, its
+/// full state (the callback's entries and its kept removals) in slices,
+/// its own update, its kept events and (with checkpoints) a checkpoint.
+/// Share it with `Arc`.
+#[derive(Debug)]
+pub struct DataStream {
+    id: u64,
+    opts: DataStreamOptions,
+}
+
+fn encode_msg<T: Serialize>(command: u16, body: &T) -> Vec<u8> {
+    let body = crate::codec::encode(body).expect("data-stream messages encode");
+    wire::encode_request(&request_header(MsgKind::OneWay, command, 0, 0), &body)
+}
+
+fn now_wall() -> chibio_api::clock::EpochMs {
+    chibio_api::clock::EpochMs::from_system_time(std::time::SystemTime::now())
+}
+
+/// The messages of a batch: values (in slices), events, the checkpoint.
+pub fn batch_messages(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<CheckpointArgs>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for b in crate::batch::value_batches(entries).expect("entries encode") {
+        out.push(encode_msg(value::ID, &value::Request { batch: b }));
+    }
+    for b in crate::batch::event_batches(events).expect("events encode") {
+        out.push(encode_msg(event::ID, &event::Request { batch: b }));
+    }
+    if let Some(c) = checkpoint {
+        out.push(encode_msg(checkpoint::ID, &checkpoint::Request { commit: c.commit, sync: c.sync }));
+    }
+    out
+}
+
+impl DataStream {
+    /// A data stream to the datalogger. Doesn't connect yet.
+    pub fn new(opts: DataStreamOptions) -> DataStream {
+        DataStream { id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed), opts }
+    }
+
+    /// The options.
+    pub fn options(&self) -> &DataStreamOptions {
+        &self.opts
+    }
+
+    /// Whether the calling thread's connection is up.
+    pub fn connected(&self) -> bool {
+        STREAMS.try_with(|s| s.borrow().get(&self.id).is_some_and(|t| t.conn.is_some())).unwrap_or(false)
+    }
+
+    /// Closes the calling thread's connection (the datalogger sees its
+    /// end), keeping its unsent events; the next send reconnects.
+    pub fn disconnect(&self) {
+        let _ = STREAMS.try_with(|s| {
+            if let Some(t) = s.borrow_mut().get_mut(&self.id) {
+                Self::close(t);
+            }
+        });
+    }
+
+    /// Sends `batch` on the calling thread's connection, `thread` naming
+    /// it (`<base>/<thread>`). Connects first if the connection is down
+    /// (at most once per `connect_interval` after a failed try); then
+    /// `full_state` gives the thread's full state, sent blocking with the
+    /// kept removals before the batch.
+    pub fn send(&self, thread: &str, batch: Batch, full_state: &mut dyn FnMut() -> Vec<Entry>) -> Sent {
+        STREAMS
+            .try_with(|s| {
+                let mut s = s.borrow_mut();
+                let ts = s.entry(self.id).or_default();
+                self.send_on(ts, thread, batch, full_state)
+            })
+            .unwrap_or(Sent::NotConnected)
+    }
+
+    fn keep_events(&self, ts: &mut ThreadStream, events: Vec<EventRecord>) {
+        for e in events {
+            let len = crate::codec::encode(&e).map_or(usize::MAX, |b| b.len());
+            if ts.unsent_bytes.saturating_add(len) > self.opts.max_unsent_event_bytes {
+                let now = now_wall();
+                ts.dropped += 1;
+                ts.dropped_from.get_or_insert(now);
+                ts.dropped_to = Some(now);
+            } else {
+                ts.unsent_bytes += len;
+                ts.unsent.push_back((e, len));
+            }
+        }
+    }
+
+    fn close(ts: &mut ThreadStream) {
+        if let Some(fd) = ts.conn.take() {
+            sock::shutdown(fd.as_fd());
+        }
+    }
+
+    fn send_on(&self, ts: &mut ThreadStream, thread: &str, batch: Batch, full_state: &mut dyn FnMut() -> Vec<Entry>) -> Sent {
+        for e in batch.entries.iter().filter(|e| e.value.is_none()) {
+            ts.kept.insert(e.key.clone(), e.version);
+        }
+        let Some(fd) = &ts.conn else {
+            return self.reconnect(ts, thread, batch, full_state);
+        };
+        let checkpointed = batch.checkpoint.is_some();
+        let msgs = batch_messages(batch.entries.clone(), batch.events.clone(), batch.checkpoint);
+        let failed = msgs.iter().find_map(|m| sock::send(fd.as_fd(), m).err());
+        match failed {
+            None => {
+                if checkpointed || !self.opts.checkpoints {
+                    ts.kept.clear();
+                }
+                Sent::Live
+            }
+            Some(SendError::Busy | SendError::NoMemory | SendError::TooLarge) => {
+                tracing::debug!(thread, "data stream: send buffer full; the send is lost, the connection closed");
+                Self::close(ts);
+                self.keep_events(ts, batch.events);
+                Sent::Lost
+            }
+            Some(e) => {
+                // The datalogger is gone (it restarted): reconnect now.
+                tracing::debug!(thread, "data stream: {e}; reconnecting");
+                Self::close(ts);
+                ts.next_connect = None;
+                self.reconnect(ts, thread, batch, full_state)
+            }
+        }
+    }
+
+    fn reconnect(&self, ts: &mut ThreadStream, thread: &str, batch: Batch, full_state: &mut dyn FnMut() -> Vec<Entry>) -> Sent {
+        let now = Instant::now();
+        if ts.next_connect.is_some_and(|t| now < t) {
+            self.keep_events(ts, batch.events);
+            return Sent::NotConnected;
+        }
+        let mut hello = crate::ClientOptions::new(SERVICE, format!("{}/{thread}", self.opts.base), crate::service::BUILD_VERSION);
+        hello.connect_timeout = Duration::from_millis(100);
+        let fd = match crate::client::open(&self.opts.path, &hello, hello.connect_timeout) {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::debug!(thread, "data stream: connect failed: {e}");
+                ts.next_connect = Some(now + self.opts.connect_interval);
+                // The datalogger that knew the removed keys is gone.
+                ts.kept.clear();
+                self.keep_events(ts, batch.events);
+                return Sent::NotConnected;
+            }
+        };
+        if let Some(f) = &self.opts.on_connect {
+            f(thread, fd.as_fd());
+        }
+        // What goes out, in order, blocking: the records_lost event, the
+        // full state with the kept removals, the update, the kept events,
+        // the checkpoint.
+        let mut msgs = Vec::new();
+        if ts.dropped > 0 {
+            let data = RecordsLostData { count: Some(ts.dropped), from: ts.dropped_from, to: ts.dropped_to };
+            let source = if self.opts.checkpoints { SOURCE_REACTOR } else { SOURCE_SYSTEM };
+            let lost = EventRecord {
+                source: source.into(),
+                event: RECORDS_LOST.into(),
+                data: serde_json::to_value(data).unwrap_or_default(),
+            };
+            msgs.extend(batch_messages(Vec::new(), vec![lost], None));
+        }
+        let mut full = full_state();
+        full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
+        msgs.extend(batch_messages(full, Vec::new(), None));
+        let mut events: Vec<EventRecord> = ts.unsent.iter().map(|(e, _)| e.clone()).collect();
+        events.extend(batch.events.iter().cloned());
+        let checkpoint = if self.opts.checkpoints { Some(batch.checkpoint.unwrap_or_default()) } else { None };
+        msgs.extend(batch_messages(batch.entries, events, checkpoint));
+        for m in &msgs {
+            if let Err(e) = sock::send_blocking(fd.as_fd(), m) {
+                tracing::debug!(thread, "data stream: the datalogger went away during the full state: {e}");
+                sock::shutdown(fd.as_fd());
+                ts.next_connect = Some(Instant::now() + self.opts.connect_interval);
+                self.keep_events(ts, batch.events);
+                return Sent::NotConnected;
+            }
+        }
+        ts.conn = Some(fd);
+        ts.next_connect = None;
+        ts.unsent.clear();
+        ts.unsent_bytes = 0;
+        ts.dropped = 0;
+        ts.dropped_from = None;
+        ts.dropped_to = None;
+        ts.kept.clear();
+        Sent::Reconnected
+    }
+}
+
+impl Drop for DataStream {
+    fn drop(&mut self) {
+        let _ = STREAMS.try_with(|s| s.borrow_mut().remove(&self.id));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+/// The datalogger's client for calls: `health` (the supervisor),
+/// `open_experiment`, `close_experiment` and `flush` (the manager; until
+/// WP13b3 the supervisor's interim experiment code). Cheap to clone.
 #[derive(Clone, Debug)]
-pub struct ReactorDatalogger {
+pub struct DataloggerClient {
     client: Client,
 }
 
-impl ReactorDatalogger {
-    /// A client of the datalogger at `path` (`datalogger.sock`). Doesn't
-    /// connect yet.
+impl DataloggerClient {
+    /// A client of the datalogger at `path`.
     pub fn new(path: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
-        // A one-way stream: the larger buffer of proposal 5.1, so that a
-        // datalogger that stalls for a moment (a commit) doesn't refuse the
-        // next batch at once.
-        let mut hello = crate::ClientOptions::new(SERVICE, client_name, crate::service::BUILD_VERSION);
-        hello.send_buffer = crate::sock::STREAM_BUFFER;
-        ReactorDatalogger { client: Client::with_hello(path, hello) }
-    }
-
-    /// The default path of the datalogger's stack socket, given the
-    /// process's socket directory (`--socket-dir`, else
-    /// `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`: [`crate::sock::socket_dir`]).
-    pub fn default_path(socket_dir: Option<&Path>) -> PathBuf {
-        socket_path(&crate::sock::socket_dir(socket_dir))
-    }
-
-    /// The generated client underneath.
-    pub fn client(&self) -> &Client {
-        &self.client
-    }
-
-    /// The same client with other deadline overrides.
-    pub fn with_options(&self, options: CallOptions) -> Self {
-        ReactorDatalogger { client: self.client.with_options(options) }
-    }
-
-    /// `append`: records in `seq` order and the newest checkpoint. Returns
-    /// at once; never waits for the datalogger.
-    pub fn append(&self, batch: &AppendBatch) -> Result<(), SendFailure> {
-        // The generated method takes the batch by value; encoding borrows it.
-        sent(crate::service::send_oneway(&self.client.cq, append::NAME, append::ID, &BorrowedAppend { batch }))
-    }
-
-    /// `publish`: the reactor's state (latest value wins). Returns at once.
-    pub fn publish(&self, state: &StatePublish) -> Result<(), SendFailure> {
-        sent(crate::service::send_oneway(&self.client.cq, publish::NAME, publish::ID, &BorrowedPublish { state }))
-    }
-
-    /// `open`: at a join or resume. The datalogger commits what it holds,
-    /// then loads the device.
-    pub fn open(&self, device: &DeviceId, folder: &str) -> ControlResult<Loaded> {
-        domain(self.client.open(device.clone(), folder.to_string(), None))
-    }
-
-    /// `commit`: a forced commit; answered after it is in the database.
-    pub fn commit(&self, commit: ForcedCommit) -> ControlResult<CommitReport> {
-        domain(self.client.commit(commit, None))
-    }
-
-    /// The server's instance id from the last hello answer (a change means
-    /// the datalogger restarted: send the whole state again).
-    pub fn instance_id(&self) -> Option<u64> {
-        self.client.instance_id()
-    }
-}
-
-/// The wire form of `append` without copying the batch (same encoding as
-/// the generated `append::Request`).
-#[derive(serde::Serialize)]
-struct BorrowedAppend<'a> {
-    batch: &'a AppendBatch,
-}
-
-/// The wire form of `publish` without copying the state.
-#[derive(serde::Serialize)]
-struct BorrowedPublish<'a> {
-    state: &'a StatePublish,
-}
-
-/// The wire form of `publish_system` without copying.
-#[derive(serde::Serialize)]
-struct BorrowedSystem<'a> {
-    system: &'a SystemPublish,
-}
-
-/// The supervisor's datalogger client. Cheap to clone.
-#[derive(Clone, Debug)]
-pub struct SupervisorDatalogger {
-    client: Client,
-}
-
-impl SupervisorDatalogger {
-    /// A client of the datalogger at `path` (`datalogger.sock`).
-    pub fn new(path: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
-        SupervisorDatalogger { client: Client::new(path, client_name) }
+        DataloggerClient { client: Client::new(path, client_name) }
     }
 
     /// The generated client underneath.
@@ -172,28 +392,26 @@ impl SupervisorDatalogger {
     /// The same client with other deadline overrides (e.g. `LIVENESS` for
     /// `health`).
     pub fn with_options(&self, options: CallOptions) -> Self {
-        SupervisorDatalogger { client: self.client.with_options(options) }
+        DataloggerClient { client: self.client.with_options(options) }
     }
 
-    /// `publish_system`: the supervisor's health and reactor list. Returns
-    /// at once.
-    pub fn publish_system(&self, system: &SystemPublish) -> Result<(), SendFailure> {
-        sent(crate::service::send_oneway(&self.client.cq, publish_system::NAME, publish_system::ID, &BorrowedSystem { system }))
-    }
-
-    /// `open_experiment`: the datalogger starts taking records for `folder`.
+    /// `open_experiment`.
     pub fn open_experiment(&self, folder: &str) -> ControlResult<()> {
         domain(self.client.open_experiment(folder.to_string(), None))
     }
 
-    /// `close_experiment`: commits, checkpoints the WAL and stops taking
-    /// records for `folder`.
+    /// `close_experiment`.
     pub fn close_experiment(&self, folder: &str) -> ControlResult<()> {
         domain(self.client.close_experiment(folder.to_string(), None))
     }
 
+    /// `flush`: answers once everything received before it is committed.
+    pub fn flush(&self) -> ControlResult<FlushReport> {
+        domain(self.client.flush(None))
+    }
+
     /// `health`.
-    pub fn health(&self) -> ControlResult<DataloggerHealth> {
+    pub fn health(&self) -> ControlResult<DataloggerLiveness> {
         domain(self.client.health(None))
     }
 
@@ -203,10 +421,10 @@ impl SupervisorDatalogger {
     }
 }
 
-/// A subscription to the datalogger (proposal 6.1): `Start`, the state
-/// snapshot (if asked for), the backlog, then live items, until the
-/// datalogger closes it (this listener was too slow, or the datalogger
-/// stopped). Then catch up and [`connect`](Self::connect) again with the
+/// A subscription to the datalogger (proposal 5.2): `Reset`, `Start`, one
+/// `DeviceStart` per device, the state snapshot, the backlog, then live
+/// items, until the datalogger closes it (this listener was too slow, or
+/// the datalogger stopped). Then [`connect`](Self::connect) again with the
 /// last `seq` received per device.
 pub struct DataloggerListen {
     inner: Listener<StreamItem, ControlError>,
@@ -226,8 +444,6 @@ impl DataloggerListen {
     }
 
     /// The datalogger's server instance id, once its hello answer arrived.
-    /// (The datalogger's own `incarnation`, in `Start`, is what says whether
-    /// it restarted.)
     pub fn instance_id(&self) -> Option<u64> {
         self.inner.instance_id()
     }
@@ -244,16 +460,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn borrowed_forms_encode_like_the_generated_requests() {
-        let batch = AppendBatch { device: DeviceId::new("49163623021729157794").unwrap(), folder: "f".into(), records: vec![], checkpoint: None };
-        let a = crate::codec::encode(&BorrowedAppend { batch: &batch }).unwrap();
-        let b = crate::codec::encode(&append::Request { batch: batch.clone() }).unwrap();
-        assert_eq!(a, b);
-        let back: append::Request = crate::codec::decode(&a).unwrap();
-        assert_eq!(back.batch, batch);
-    }
-
-    #[test]
     fn the_table_matches_the_contract() {
         use crate::Class::*;
         let rows: Vec<(u16, &str, crate::Class)> = METHODS.iter().map(|m| (m.id, m.name, m.class)).collect();
@@ -261,20 +467,36 @@ mod tests {
             rows,
             vec![
                 (1, "health", Inline),
-                (2, "append", OneWay),
-                (3, "publish", OneWay),
-                (4, "publish_system", OneWay),
-                (10, "open", Lane("store")),
-                (11, "commit", Lane("store")),
+                (2, "event", OneWay),
+                (3, "value", OneWay),
+                (5, "checkpoint", OneWay),
                 (12, "open_experiment", Lane("store")),
                 (13, "close_experiment", Lane("store")),
+                (14, "flush", Deferred),
                 (20, "listen", Listen),
             ]
         );
-        assert_eq!(open::DEADLINE, STOP);
-        assert_eq!(commit::DEADLINE, STOP);
         assert_eq!(open_experiment::DEADLINE, DEFAULT);
         assert_eq!(close_experiment::DEADLINE, LONG);
+        assert_eq!(flush::DEADLINE, LONG);
         assert_eq!(lanes(), vec!["store"]);
+    }
+
+    #[test]
+    fn a_batch_splits_into_values_events_and_a_checkpoint() {
+        use chibio_api::stream::PlainValue;
+        let entries: Vec<Entry> =
+            (0..40).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(200))).at(i)).collect();
+        let events = vec![EventRecord { source: "s".into(), event: "e".into(), data: serde_json::json!({}) }];
+        let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false }));
+        assert!(msgs.len() >= 4);
+        for m in &msgs {
+            assert!(m.len() <= chibio_api::limits::MAX_MESSAGE);
+        }
+        let last = msgs.last().unwrap();
+        let Ok(wire::Message::Request(h, body)) = wire::parse(last) else { panic!() };
+        assert_eq!(h.command, checkpoint::ID);
+        let c: checkpoint::Request = crate::codec::decode(body).unwrap();
+        assert!(c.commit && !c.sync);
     }
 }

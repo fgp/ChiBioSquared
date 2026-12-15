@@ -336,6 +336,28 @@ pub fn send(fd: BorrowedFd<'_>, msg: &[u8]) -> Result<(), SendError> {
     }
 }
 
+/// Sends one message, waiting while the send buffer is full, with no time
+/// limit: it returns once the peer has read enough to make room, or fails
+/// when the peer is gone. For the data stream's full state after a
+/// (re)connect (proposal 5.1, "Full buffers"); every other send is
+/// [`send`].
+pub fn send_blocking(fd: BorrowedFd<'_>, msg: &[u8]) -> Result<(), SendError> {
+    loop {
+        match send(fd, msg) {
+            Err(SendError::NoMemory) => std::thread::sleep(Duration::from_millis(10)),
+            Err(SendError::Busy) => {
+                let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                // SAFETY: poll on one live pollfd. Errors (EINTR) just loop.
+                unsafe { libc::poll(&mut p, 1, -1) };
+                if p.revents & (libc::POLLHUP | libc::POLLERR) != 0 && p.revents & libc::POLLOUT == 0 {
+                    return Err(SendError::PeerGone);
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Receives one message without blocking: `Ok(0)` is end of file, error
 /// kind `WouldBlock` means nothing is queued. A message longer than `buf`
 /// is truncated; size `buf` one byte above [`crate::MAX_MESSAGE`] to see

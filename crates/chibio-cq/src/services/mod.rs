@@ -9,7 +9,7 @@
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
 //! | [`manager`] | [`manager_methods!`](crate::manager_methods!) | the generated [`manager::Client`] | the manager's (WP7) |
-//! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::ReactorDatalogger`, `datalogger::SupervisorDatalogger`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
+//! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::DataStream` (the senders), `datalogger::DataloggerClient`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
 //!
 //! # The tables
 //!
@@ -60,11 +60,7 @@ pub mod prelude {
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
-    #[cfg(feature = "datalogger")]
-    pub use chibio_store_read::{
-        AppendBatch, CommitReport, DataloggerHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
-        SystemPublish,
-    };
+    pub use chibio_api::stream::{DataloggerLiveness, EventBatch, FlushReport, ListenRequest, StreamItem, ValueBatch};
 
     pub use crate::service::deadlines::*;
 
@@ -290,8 +286,9 @@ macro_rules! manager_methods {
 
 /// The datalogger's method table (docs/rpc-methods.md, "Datalogger"; sockets
 /// `datalogger.sock`, `datalogger.ext.sock`). One lane, `store`; the
-/// committer is the datalogger's own thread. The one-way rows' kind and
-/// deadline are unused (the grammar needs them).
+/// committer and the shutdown writer are the datalogger's own threads. The
+/// one-way rows' kind and deadline are unused (the grammar needs them).
+/// Removed, ids free: `publish_system` (4), `open` (10), `commit` (11).
 #[macro_export]
 macro_rules! datalogger_methods {
     ($callback:path $(, $($extra:tt)*)?) => {
@@ -302,27 +299,26 @@ macro_rules! datalogger_methods {
                 error: ControlError,
                 types: [$crate::services::prelude],
             }
-            /// The datalogger's health (the supervisor includes it in its own).
-            1 health() -> DataloggerHealth [Inline, read, DEFAULT];
-            /// Reactor: new records (and the newest checkpoint), unacknowledged.
-            2 append(batch: AppendBatch) -> () [OneWay, always, DEFAULT];
-            /// Reactor: its state; latest value wins.
-            3 publish(state: StatePublish) -> () [OneWay, always, DEFAULT];
-            /// Supervisor: its health and the reactor list (decision Q3).
-            4 publish_system(system: SystemPublish) -> () [OneWay, always, DEFAULT];
-            /// Reactor, at a join or resume: commits what is held, then loads
-            /// the device.
-            10 open(device: DeviceId, folder: String) -> Loaded [Lane(store), always, STOP];
-            /// Reactor: a forced commit (join, resume, leave, clean
-            /// shutdown); answered after the commit.
-            11 commit(commit: ForcedCommit) -> CommitReport [Lane(store), always, STOP];
-            /// Supervisor: starts taking records for an experiment.
+            /// Liveness only (the supervisor, with a long timeout); the
+            /// health data are `datalogger/…` keys in its stream.
+            1 health() -> DataloggerLiveness [Inline, read, DEFAULT];
+            /// Event records of the connection's sender, without number,
+            /// device or times.
+            2 event(batch: EventBatch) -> () [OneWay, always, DEFAULT];
+            /// Changed keyed entries of the connection's sender, each with
+            /// its version.
+            3 value(batch: ValueBatch) -> () [OneWay, always, DEFAULT];
+            /// A checkpoint of the connection it is sent on.
+            5 checkpoint(commit: bool, sync: bool) -> () [OneWay, always, DEFAULT];
+            /// Manager: starts taking data for an experiment (idempotent).
             12 open_experiment(folder: String) -> () [Lane(store), always, DEFAULT];
-            /// Supervisor: commits, checkpoints and stops taking records for
-            /// an experiment.
+            /// Manager: commits, runs a `TRUNCATE` WAL checkpoint and closes.
             13 close_experiment(folder: String) -> () [Lane(store), always, LONG];
-            /// A subscription: `Start`, the state snapshot, the backlog, then
-            /// live items (proposal 6.1).
+            /// Manager: a barrier; answers once everything received before
+            /// it is committed.
+            14 flush() -> FlushReport [Deferred(cq-dispatch, committer), always, LONG];
+            /// Manager: a subscription (`Reset`, `Start`, the state, the
+            /// backlog, then live items).
             20 listen(request: ListenRequest) -> StreamItem [Listen, read, DEFAULT];
         }
     };

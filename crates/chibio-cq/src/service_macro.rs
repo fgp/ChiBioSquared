@@ -229,6 +229,22 @@ macro_rules! service {
             fn connection_closed(&self, conn: $crate::ConnId) {
                 let _ = conn;
             }
+
+            /// See [`Service::after_oneway`]($crate::Service::after_oneway).
+            fn after_oneway(&self) -> ::std::option::Option<$crate::Drain> {
+                ::std::option::Option::None
+            }
+
+            /// See [`Service::connection_opened`]($crate::Service::connection_opened).
+            fn connection_opened(&self, conn: $crate::ConnId, client: &str, instance_id: u64) -> ::std::option::Option<$crate::Drain> {
+                let _ = (conn, client, instance_id);
+                ::std::option::Option::None
+            }
+
+            /// See [`Service::paused`]($crate::Service::paused).
+            fn paused(&self) -> bool {
+                false
+            }
         }
 
         /// The [`Service`]($crate::Service) that decodes requests and
@@ -276,6 +292,18 @@ macro_rules! service {
 
             fn connection_closed(&self, conn: $crate::ConnId) {
                 self.ops.connection_closed(conn);
+            }
+
+            fn after_oneway(&self) -> ::std::option::Option<$crate::Drain> {
+                self.ops.after_oneway()
+            }
+
+            fn connection_opened(&self, conn: $crate::ConnId, client: &str, instance_id: u64) -> ::std::option::Option<$crate::Drain> {
+                self.ops.connection_opened(conn, client, instance_id)
+            }
+
+            fn paused(&self) -> bool {
+                self.ops.paused()
             }
         }
 

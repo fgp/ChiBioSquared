@@ -79,6 +79,16 @@ pub struct ClientOptions {
     pub connect_timeout: Duration,
     /// `SO_SNDBUF` of the connection (default [`sock::CALL_BUFFER`]).
     pub send_buffer: usize,
+    /// This process's instance id, sent in the hello (default
+    /// [`process_instance`]).
+    pub instance_id: u64,
+}
+
+/// This process's instance id: random, chosen once per process start, sent
+/// in every client's hello.
+pub fn process_instance() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(crate::server::random_u64)
 }
 
 impl ClientOptions {
@@ -91,6 +101,7 @@ impl ClientOptions {
             build_version: build_version.into(),
             connect_timeout: CONNECT_TIMEOUT,
             send_buffer: sock::CALL_BUFFER,
+            instance_id: process_instance(),
         }
     }
 
@@ -101,6 +112,7 @@ impl ClientOptions {
             service: self.service.clone(),
             version: self.build_version.clone(),
             client: self.client_name.clone(),
+            instance_id: self.instance_id,
         };
         let body = codec::encode(&hello).expect("hello encodes");
         wire::encode_request(&request_header(MsgKind::Hello, 0, 0, 0), &body)

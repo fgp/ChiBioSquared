@@ -259,6 +259,11 @@ pub struct Hello {
     pub version: String,
     /// The client's name, for logs (`reactor-M0/adapters`, …).
     pub client: String,
+    /// The client process's own instance id (random per process start):
+    /// the datalogger tells a restarted reactor from a reconnecting thread
+    /// by it.
+    #[serde(default)]
+    pub instance_id: u64,
 }
 
 /// The body of the server's answer to a hello (a reply with request id 0).

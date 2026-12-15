@@ -82,14 +82,14 @@ pub mod services;
 pub mod sock;
 pub mod wire;
 
-pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered};
+pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered, process_instance};
 pub use codec::{CodecError, decode, encode};
 pub use mono::MonoNs;
 #[cfg(feature = "tokio")]
 pub use mux::CqMux;
 pub use server::{
-    Class, ConnId, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
-    StreamSink,
+    Class, ConnId, Drain, MethodKind, MethodSpec, Poster, Request, Responder, Server, ServerBuilder, ServerStats, Service,
+    StreamError, StreamSink,
 };
 #[doc(hidden)]
 pub use tracing as __tracing;

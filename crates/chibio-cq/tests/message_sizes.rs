@@ -87,7 +87,7 @@ fn max_meta() -> Meta {
 }
 
 fn max_entry() -> Entry {
-    let e = Entry { key: max_key(), value: Some(PlainValue::String(max_string())), meta: Some(max_meta()) };
+    let e = Entry { key: max_key(), value: Some(PlainValue::String(max_string())), meta: Some(max_meta()), version: u64::MAX };
     e.check().unwrap();
     assert_eq!(e.value.as_ref().unwrap().encoded_len(), MAX_VALUE_BYTES);
     e
@@ -190,7 +190,7 @@ fn round_trips() {
     }
     let entries = vec![
         max_entry(),
-        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m) },
+        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), version: 1 },
         Entry::set("var/a.i", 3i64),
         Entry::set("var/a.f", f64::INFINITY),
         Entry::set(

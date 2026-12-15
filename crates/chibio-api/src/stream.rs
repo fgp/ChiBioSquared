@@ -10,9 +10,7 @@
 //!   [`FlushReport`] and [`DataloggerLiveness`];
 //! * the key namespaces ([`keys`]).
 //!
-//! These live beside phase A's types (`data::Record`, the datalogger's
-//! protocol in `chibio-store-read`) until WP13b1 switches the datalogger's
-//! methods to them. The bounds are in [`crate::limits`]; splitting lists
+//! The datalogger's methods use them since WP13b1. The bounds are in [`crate::limits`]; splitting lists
 //! into messages below `MAX_MESSAGE` is in `chibio-cq` (`batch`).
 //!
 //! Choices where the design leaves a field type open:
@@ -97,10 +95,6 @@ pub mod keys {
     /// `run/last_run/<script>/<handler>`.
     pub fn run_last_run(script: &str, handler: &str) -> String {
         format!("run/last_run/{script}/{handler}")
-    }
-    /// `run/pending/<id>`: one pending one-shot or queued event.
-    pub fn run_pending(id: &str) -> String {
-        format!("run/pending/{id}")
     }
     /// `run/config/<script>`: path and SHA-256, set at a first start.
     pub fn run_config(script: &str) -> String {
@@ -238,6 +232,36 @@ impl PlainValue {
     /// At most [`MAX_VALUE_BYTES`] encoded.
     pub fn check(&self) -> Result<(), BoundError> {
         BoundError::check("value", self.encoded_len(), MAX_VALUE_BYTES)
+    }
+
+    /// The value of a JSON value: `None` for `null`; `null`s inside arrays
+    /// and maps are left out; a number that is no `i64` becomes a float.
+    pub fn from_json(j: &serde_json::Value) -> Option<PlainValue> {
+        Some(match j {
+            serde_json::Value::Null => return None,
+            serde_json::Value::Bool(b) => PlainValue::Bool(*b),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => PlainValue::Int(i),
+                None => PlainValue::Float(n.as_f64().unwrap_or(f64::NAN)),
+            },
+            serde_json::Value::String(s) => PlainValue::String(s.clone()),
+            serde_json::Value::Array(a) => PlainValue::Array(a.iter().filter_map(PlainValue::from_json).collect()),
+            serde_json::Value::Object(m) => PlainValue::Map(
+                m.iter().filter_map(|(k, v)| PlainValue::from_json(v).map(|v| (k.clone(), v))).collect(),
+            ),
+        })
+    }
+
+    /// As JSON (a non-finite float becomes `null`).
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            PlainValue::Bool(b) => serde_json::Value::Bool(*b),
+            PlainValue::Int(i) => serde_json::Value::from(*i),
+            PlainValue::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
+            PlainValue::String(s) => serde_json::Value::String(s.clone()),
+            PlainValue::Array(a) => serde_json::Value::Array(a.iter().map(PlainValue::to_json).collect()),
+            PlainValue::Map(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
+        }
     }
 
     /// The scalar of a declared variable's type, if it is one.
@@ -475,6 +499,11 @@ pub struct Entry {
     pub key: String,
     /// The value; `None` removes the key.
     pub value: Option<PlainValue>,
+    /// The sender's store write version (one counter per process, removals
+    /// included): the datalogger keeps the entry with the highest version
+    /// per key. 0 where nothing numbers (a resume chunk's stored entries).
+    #[serde(default)]
+    pub version: u64,
     /// The metadata, in the first set after a new connection and when it
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,14 +511,20 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// An entry setting `key` to `value`, without metadata.
+    /// An entry setting `key` to `value`, version 0, without metadata.
     pub fn set(key: impl Into<String>, value: impl Into<PlainValue>) -> Entry {
-        Entry { key: key.into(), value: Some(value.into()), meta: None }
+        Entry { key: key.into(), value: Some(value.into()), version: 0, meta: None }
     }
 
-    /// An entry removing `key`.
+    /// An entry removing `key`, version 0.
     pub fn remove(key: impl Into<String>) -> Entry {
-        Entry { key: key.into(), value: None, meta: None }
+        Entry { key: key.into(), value: None, version: 0, meta: None }
+    }
+
+    /// The same entry with `version`.
+    pub fn at(mut self, version: u64) -> Entry {
+        self.version = version;
+        self
     }
 
     /// Key, value and metadata are within their bounds.
@@ -811,7 +846,6 @@ mod tests {
         assert_eq!(keys::var(&v), "var/thermostat.target");
         assert_eq!(keys::var_name("var/thermostat.target"), Some("thermostat.target"));
         assert_eq!(keys::script("od", "integral"), "script/od/integral");
-        assert_eq!(keys::run_pending("7"), "run/pending/7");
         assert_eq!(keys::run_timer("od", "t1"), "run/timer/od/t1");
         assert_eq!(keys::run_last_run("od", "tick"), "run/last_run/od/tick");
         assert_eq!(keys::run_active("od"), "run/active/od");
@@ -864,7 +898,7 @@ mod tests {
         m.min = Some(0.0);
         m.choices = vec![Value::Int(1)];
         let entries = vec![
-            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), meta: Some(m) },
+            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), version: 7, meta: Some(m) },
             Entry::set(
                 "script/a/h",
                 PlainValue::Map(

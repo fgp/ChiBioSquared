@@ -32,6 +32,34 @@ pub const READ_BATCH: usize = 16;
 /// A handler run on the dispatcher thread that takes longer than this is
 /// logged and counted ([`ServerStats::slow_handlers`]).
 pub const SLOW_HANDLER: Duration = Duration::from_millis(5);
+/// The most messages a [`Drain`] reads from one connection: what is queued
+/// on it, bounded, so a sender that keeps sending can't hold the drain.
+pub const DRAIN_LIMIT: usize = 4096;
+/// How long the dispatcher sleeps between rounds while the service is
+/// [`paused`](Service::paused) (it doesn't read the paused connections).
+pub const PAUSE_TICK: Duration = Duration::from_millis(10);
+
+/// Work a service asks of its dispatcher before it reads on (the
+/// datalogger's commit checkpoints, a reconnecting sender, `flush`): read
+/// each connection in `conns` to its current end (what is queued on it, at
+/// most [`DRAIN_LIMIT`] messages), dispatching every message as usual; with
+/// `close`, then close it ([`Service::connection_closed`]); then run
+/// `then`, on the dispatcher. A connection already being drained (a drain
+/// asked for while draining) is skipped.
+pub struct Drain {
+    /// The connections to read.
+    pub conns: Vec<ConnId>,
+    /// Close each one after reading it.
+    pub close: bool,
+    /// Runs after the connections were read.
+    pub then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for Drain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Drain").field("conns", &self.conns).field("close", &self.close).finish()
+    }
+}
 
 /// Who answers a method (proposal 5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -127,6 +155,29 @@ pub trait Service: Send + Sync + 'static {
         tracing::warn!(command = req.command, "one-way message for a service that takes none; dropped");
     }
 
+    /// Asked by the dispatcher right after every
+    /// [`handle_oneway`](Self::handle_oneway): a [`Drain`] to do before it
+    /// reads the next message. By default none.
+    fn after_oneway(&self) -> Option<Drain> {
+        None
+    }
+
+    /// A connection passed its hello (`client`: its name, `instance_id`:
+    /// the client process's instance). On the dispatcher, before anything
+    /// else is read from it; a returned [`Drain`] is done first. Must be
+    /// quick. By default nothing.
+    fn connection_opened(&self, conn: ConnId, client: &str, instance_id: u64) -> Option<Drain> {
+        let _ = (conn, client, instance_id);
+        None
+    }
+
+    /// While `true` the dispatcher doesn't read the connections that have
+    /// sent a one-way message (the datalogger's full queue: the senders'
+    /// sends then fail with `EAGAIN`). Asked once per round; must be quick.
+    fn paused(&self) -> bool {
+        false
+    }
+
     /// Starts a subscription (`Listen`), on the dispatcher. Keep the sink
     /// and push items to it from any thread.
     fn listen(&self, req: Request, sink: StreamSink) {
@@ -165,7 +216,17 @@ pub struct ServerStats {
 struct Waker {
     efd: OwnedFd,
     shut: Mutex<Vec<u64>>,
+    jobs: Mutex<Vec<Job>>,
     stop: AtomicBool,
+}
+
+/// Work posted to a dispatcher from another thread ([`Poster`]).
+enum Job {
+    /// Read every connection to its current end, then run the closure.
+    DrainAll(Box<dyn FnOnce() + Send>),
+    /// Watch `fd` for a hang-up (`EPOLLRDHUP`); run the closure once when it
+    /// comes, then close the fd.
+    Watch(OwnedFd, Box<dyn FnOnce() + Send>),
 }
 
 impl Waker {
@@ -175,7 +236,12 @@ impl Waker {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Waker { efd: unsafe { OwnedFd::from_raw_fd(fd) }, shut: Mutex::new(Vec::new()), stop: AtomicBool::new(false) })
+        Ok(Waker {
+            efd: unsafe { OwnedFd::from_raw_fd(fd) },
+            shut: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        })
     }
 
     fn wake(&self) {
@@ -494,6 +560,9 @@ struct ConnState {
     /// The client's name, once its hello was accepted.
     client: Option<Arc<str>>,
     peer_pid: Option<u32>,
+    /// It has sent a one-way message (not read while the service is
+    /// paused).
+    oneway: bool,
 }
 
 struct Dispatcher {
@@ -505,6 +574,10 @@ struct Dispatcher {
     reply_buffer: usize,
     conns: HashMap<ConnId, ConnState>,
     buf: Vec<u8>,
+    /// Hang-up watches ([`Job::Watch`]) by token.
+    watches: HashMap<u64, (OwnedFd, Box<dyn FnOnce() + Send>)>,
+    /// Connections being drained now (nested drains skip them).
+    draining: Vec<ConnId>,
 }
 
 /// The outcome of one message: keep the connection or close it.
@@ -542,12 +615,16 @@ impl Dispatcher {
             reply_buffer,
             conns: HashMap::new(),
             buf: vec![0; MAX_MESSAGE + 1],
+            watches: HashMap::new(),
+            draining: Vec::new(),
         })
     }
 
     fn run(mut self) {
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 64];
         loop {
+            let paused = self.shared.service.paused();
+            let mut skipped = false;
             // SAFETY: epoll_wait into a live buffer of `events.len()` entries.
             let n = unsafe { libc::epoll_wait(self.epfd.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
             if n < 0 {
@@ -563,7 +640,8 @@ impl Dispatcher {
             // messages queued is reported again in the next round, after
             // the others.
             for ev in &events[..n as usize] {
-                match ev.u64 {
+                let token = ev.u64;
+                match token {
                     TOKEN_LISTENER => self.accept_all(),
                     TOKEN_WAKER => {
                         self.waker.drain();
@@ -575,9 +653,70 @@ impl Dispatcher {
                         for id in ids {
                             self.remove(id);
                         }
+                        let jobs = std::mem::take(&mut *self.waker.jobs.lock().unwrap());
+                        for job in jobs {
+                            self.run_job(job);
+                        }
                     }
+                    id if self.watches.contains_key(&id) => {
+                        let (fd, f) = self.watches.remove(&id).expect("checked");
+                        // SAFETY: EPOLL_CTL_DEL of an fd we still hold.
+                        unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd.as_raw_fd(), std::ptr::null_mut()) };
+                        drop(fd);
+                        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+                            tracing::error!(dispatcher = self.label, "hang-up watch panicked");
+                        }
+                    }
+                    id if paused && self.conns.get(&id).is_some_and(|c| c.oneway) => skipped = true,
                     id => self.read_conn(id),
                 }
+            }
+            if skipped {
+                // Level-triggered: the skipped connections are reported again
+                // at once. Don't spin on them.
+                std::thread::sleep(PAUSE_TICK);
+            }
+        }
+    }
+
+    fn run_job(&mut self, job: Job) {
+        match job {
+            Job::DrainAll(then) => {
+                let conns: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_some()).map(|(&id, _)| id).collect();
+                self.run_drain(Drain { conns, close: false, then: Some(then) });
+            }
+            Job::Watch(fd, f) => {
+                let token = self.shared.next_conn.fetch_add(1, Ordering::Relaxed);
+                match epoll_add(&self.epfd, fd.as_raw_fd(), libc::EPOLLRDHUP as u32, token) {
+                    Ok(()) => {
+                        self.watches.insert(token, (fd, f));
+                    }
+                    Err(e) => {
+                        tracing::warn!(dispatcher = self.label, "epoll_ctl for a hang-up watch: {e}; firing it now");
+                        f();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Does a [`Drain`]: reads each connection to its current end (at most
+    /// [`DRAIN_LIMIT`] messages), closes it if asked, then runs `then`.
+    fn run_drain(&mut self, d: Drain) {
+        for id in d.conns {
+            if self.draining.contains(&id) {
+                continue;
+            }
+            self.draining.push(id);
+            self.read_some(id, DRAIN_LIMIT);
+            self.draining.retain(|&x| x != id);
+            if d.close {
+                self.remove(id);
+            }
+        }
+        if let Some(f) = d.then {
+            if catch_unwind(AssertUnwindSafe(f)).is_err() {
+                tracing::error!(dispatcher = self.label, "a drain's continuation panicked");
             }
         }
     }
@@ -603,7 +742,7 @@ impl Dispatcher {
                         shut: AtomicBool::new(false),
                         waker: self.waker.clone(),
                     });
-                    self.conns.insert(id, ConnState { conn, client: None, peer_pid });
+                    self.conns.insert(id, ConnState { conn, client: None, peer_pid, oneway: false });
                     self.shared.connections.fetch_add(1, Ordering::Relaxed);
                     self.shared.accepted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -653,7 +792,13 @@ impl Dispatcher {
     /// has been read and dispatched (a client that sent and went away has
     /// still delivered its requests): only then is the connection closed.
     fn read_conn(&mut self, id: u64) {
-        for _ in 0..READ_BATCH {
+        self.read_some(id, READ_BATCH);
+    }
+
+    /// Reads up to `max` messages from `id`, until nothing is queued; at end
+    /// of file the connection is removed.
+    fn read_some(&mut self, id: u64, max: usize) {
+        for _ in 0..max {
             let Some(st) = self.conns.get(&id) else { return };
             if st.conn.is_shut() {
                 self.remove(id);
@@ -736,9 +881,16 @@ impl Dispatcher {
             // A socket inherited across fork: harmless, but worth a note.
             tracing::debug!(client = hello.client, sender = h.sender, peer = ?st.peer_pid, "hello's sender differs from SO_PEERCRED");
         }
-        st.client = Some(hello.client.into());
+        st.client = Some(hello.client.as_str().into());
         let reply = HelloReply { version: shared.version.clone(), instance_id: shared.instance_id };
         send_reply(conn, MsgKind::Reply, Status::Ok, 0, 0, &codec::encode(&reply).expect("hello reply encodes"));
+        let service = shared.service.clone();
+        let opened = catch_unwind(AssertUnwindSafe(|| service.connection_opened(id, &hello.client, hello.instance_id)));
+        match opened {
+            Ok(Some(d)) => self.run_drain(d),
+            Ok(None) => {}
+            Err(_) => tracing::error!(dispatcher = self.label, "Service::connection_opened panicked"),
+        }
         Next::Keep
     }
 
@@ -799,7 +951,15 @@ impl Dispatcher {
                     responder().refuse_with(RefuseReason::ProtocolError, &format!("server has no lane {name:?}"));
                 }
             },
-            Class::OneWay => self.timed(h.command, || service.handle_oneway(req)),
+            Class::OneWay => {
+                if let Some(st) = self.conns.get_mut(&conn.id) {
+                    st.oneway = true;
+                }
+                self.timed(h.command, || service.handle_oneway(req));
+                if let Some(d) = service.after_oneway() {
+                    self.run_drain(d);
+                }
+            }
             Class::Listen => {
                 if let Err(e) = sock::set_send_buffer(conn.fd.as_fd(), shared.stream_buffer) {
                     tracing::warn!("cannot set the stream buffer: {e}");
@@ -942,7 +1102,7 @@ impl ServerBuilder {
     }
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut v: u64 = 0;
     // SAFETY: getrandom into a live u64.
     let n = unsafe { libc::getrandom((&mut v as *mut u64).cast(), 8, 0) };
@@ -956,6 +1116,40 @@ fn random_u64() -> u64 {
 fn remove_files(paths: &[PathBuf]) {
     for p in paths {
         let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Posts work to a dispatcher from any thread ([`Server::poster`]). Cheap
+/// to clone. Work posted after the server stopped is dropped.
+#[derive(Clone)]
+pub struct Poster {
+    waker: Arc<Waker>,
+}
+
+impl Poster {
+    fn post(&self, job: Job) {
+        self.waker.jobs.lock().unwrap().push(job);
+        self.waker.wake();
+    }
+
+    /// Reads every connection to its current end (as a [`Drain`]), then
+    /// runs `then` on the dispatcher.
+    pub fn drain_all(&self, then: Box<dyn FnOnce() + Send>) {
+        self.post(Job::DrainAll(then));
+    }
+
+    /// Watches `fd` (a socket of this process, typically a dup of a client
+    /// connection) for a hang-up of its peer: `on_hangup` runs once on the
+    /// dispatcher when it comes, then `fd` is closed. Nothing else is read
+    /// from it.
+    pub fn watch_hangup(&self, fd: OwnedFd, on_hangup: Box<dyn FnOnce() + Send>) {
+        self.post(Job::Watch(fd, on_hangup));
+    }
+}
+
+impl std::fmt::Debug for Poster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Poster").finish_non_exhaustive()
     }
 }
 
@@ -998,6 +1192,12 @@ impl Server {
     /// The socket paths served.
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+
+    /// A handle to post work to the stack listener's dispatcher
+    /// (`cq-dispatch`; the first listener if there is no stack listener).
+    pub fn poster(&self) -> Poster {
+        Poster { waker: self.dispatchers[0].1.clone() }
     }
 
     /// Current counters.
