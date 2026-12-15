@@ -89,6 +89,7 @@ supervisor take them over. Lanes: `api`, `lifecycle`, `measure`.
 | 25 | `join_experiment(experiment) -> ()` | Lane(lifecycle) | always | STOP |
 | 26 | `leave_experiment() -> ()` | Lane(lifecycle) | always | STOP |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE |
+| 31 | `script_info(path) -> ScriptInfo` (phase B) | Lane(api) | read | DEFAULT |
 
 Removed (ids free): `history`, `variable_updates`, `records`, `library`.
 
@@ -125,8 +126,8 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 | 17 | `export_csv(request) -> ExportResult` | Lane(experiment) | always | LONG |
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
-| 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT |
+| 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT; removed in phase B (`sysconfig`) |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; moves to the reactor in phase B |
 
 Removed (ids free): `experiment_history`.
 
@@ -202,11 +203,13 @@ Duplicates are dropped with a log line.
 Every generated tarpc method takes the caller's absolute deadline
 (`CLOCK_MONOTONIC` ns) as an extra argument.
 
-The RPC service adds its own `Locate` service:
+The RPC service adds its own queries. System-wide and per-experiment
+settings are kept apart (user, 2026-12-15):
 
 | Method | Content |
 |---|---|
-| `locate() -> Location` | `{data_root, current_experiment: Option<{folder, database}>, datastore_socket, reactors: Vec<DeviceId>}` |
+| `sysconfig() -> SysConfig` | `{data_root, library_root, library: Vec<LibraryEntry>, datastore_socket}`: system-wide only |
+| `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
 | `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC service itself |
 
 ## Lock audit of the `Inline` methods

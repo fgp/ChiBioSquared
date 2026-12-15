@@ -183,7 +183,7 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 | supervisor | reactors | cq | `ping`, `status`, `join_experiment`, `leave_experiment` |
 | supervisor | datastore | cq | `health`; `open_experiment`, `close_experiment`, `wal_truncate` |
 | RPC service | all four | cq | forwarding the calls of outside clients |
-| web | RPC service | tarpc/JSON | commands, supervisor calls, `locate` |
+| web | RPC service | tarpc/JSON | commands, supervisor calls, `sysconfig`, `experiment_config` |
 | web | datastore | cq subscription | live records and state |
 | web | databases | SQLite, read-only | history, records |
 | chibioctl | RPC service | tarpc/JSON | all commands |
@@ -832,31 +832,34 @@ process that serves it (section 4), with the caller's absolute deadline
 `list_reactors`, kept for 1 s as the web does today. It holds no other
 state.
 
-It adds one service, `Locate`:
-* `locate() -> {data_root, current_experiment: {folder, database path},
-  datastore_socket, reactors: [device]}`.
+It adds two queries, one for the system and one for an experiment. They
+are kept apart: nothing per-experiment is in `sysconfig` (user,
+2026-12-15).
+* `sysconfig() -> {data_root, library_root, library: [{path, name, mtime}],
+  datastore_socket}`: the installation. `library` lists the script library
+  as paths under `library_root`, the system scripts first.
+* `experiment_config(experiment) -> {folder, database, scripts_dir,
+  scripts: [{path, sha256}]}`: one experiment, read from its folder and
+  database. `scripts` is the copy of the library made when the experiment
+  was created (the scripts never go into the database, only their hashes).
 
-That is how the draft's "information about where the database is
-located" reaches clients.
+Which experiment is current, and the reactors, stay with the supervisor
+(`current_experiment`, `list_reactors`): they are state, not
+configuration.
 
 **The scripts: paths, as the draft says.** Script sources never cross the
-queue or the RPC service. Clients get paths:
-* `library() -> [{path, name, mtime}]` (supervisor): the scripts of the
-  library, the system scripts first, as paths under the library root
-  (`std/thermostat.rhai`). A reactor is joined with these paths
-  (`ScriptSource::Library`), as today.
-* `script_info(path) -> ScriptInfo` (supervisor): one script's
-  declarations: title, description, standard flag, `needs`, `owns` and its
-  exported variables with their metadata. Listing these needs the script
-  compiled, which only the supervisor does (collector proposal §3.8). It
-  caches the result per file (path, size, mtime). A set-up page asks for
-  the scripts it shows, one message each, a few KB.
+queue or the RPC service (user, 2026-12-15: "never"). Clients get paths
+from `sysconfig` and `experiment_config`. A script's declarations (title,
+description, standard flag, `needs`, `owns`, its variables) need it
+compiled, so they come from a reactor: `script_info(path) -> ScriptInfo`
+on the reactor's `api` lane. The set-up page already asks one reactor
+(`/reactors/{id}/library`); with an experiment open the reactor compiles
+the experiment's copy, which is what it can join. The supervisor's
+`library` and `script_info` go, and with them its use of Rhai; the RPC
+service never links Rhai.
 
-Today's `library` returns the declarations of every script in one answer,
-which grows with the user's scripts. It never contained sources.
-
-`locate` gives no script directories: the paths from `library` are the
-one way to name a script.
+Until phase B there is no RPC service: the supervisor's `library` and
+`script_info` stay as they are and are removed in WP6/WP7.
 
 * **Datastore calls.** The RPC service doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
@@ -1271,7 +1274,7 @@ HAL until WP3 lands.
 * `chibio-rpc`:
   - the generated tarpc servers over `CqMux` clients;
   - `reactors.json.sock` with the device argument;
-  - `locate`;
+  - `sysconfig` and `experiment_config`;
   - the in-flight limits and the urgent lane;
   - the absolute deadline from the tarpc request;
   - adoption by the supervisor.
@@ -1353,7 +1356,11 @@ service is called `chibio-rpc`; a subscription is one `listen` command,
 then a one-way stream; a slow web may show stale data; messages are capped
 at 64 KiB without fragments; the script library is served as paths; no
 thread is created to answer a command; the reactor's `api` lane may wait
-for a compile at a join (rare, accepted); the request deadline stays.
+for a compile at a join (rare, accepted); the request deadline stays;
+scripts are copied into the experiment folder at creation and only their
+hashes go into the database; `sysconfig` holds only system-wide settings,
+`experiment_config` the per-experiment ones; script declarations come
+from the reactor's `script_info`.
 
 ### 12.1 The per-lease sequence number
 
