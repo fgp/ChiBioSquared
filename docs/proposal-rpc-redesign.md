@@ -48,7 +48,7 @@ Related:
     reactors' state, checkpoints and events, the supervisor's system state),
     numbers and timestamps what it receives (the senders number and
     stamp nothing), commits it to SQLite, history included, and serves
-    one live subscription. It runs no queries;
+    one live subscription. It offers no queries to others;
   - the **manager** (`chibio-manager`) does all other database work and
     the experiment lifecycle, joins and resumes the reactors, and is the
     only backend of the outside clients;
@@ -876,12 +876,12 @@ current state with plain SQL.
 | `listen` | `Listen` | the subscription (5.2), the manager's only |
 | `health` | `Inline` | from the supervisor: liveness only (incarnation, healthy); the health data are `datalogger/…` keys in its own stream |
 
-**It runs no queries.** It stores what it gets and checks nothing
-against the database. At start it reads the current-experiment pointer
+**It offers no queries to others.** It may read its own database for
+its own needs; it stores what it gets and checks nothing against it. At start it reads the current-experiment pointer
 (a file) and, at start and at `open_experiment`, per device in that
 experiment's database the highest `seq` (to continue its counters) and
 the last commit (for the `records_lost` event of a restart, 5.3); that
-is its only read. `flush` is a write: before it queues
+are its reads today. `flush` is a write: before it queues
 one, the dispatcher reads every connection to its current end, so the
 last events and checkpoints of a reactor (a commit checkpoint sent just before
 included, also from a process that has ended) are on the board when the
@@ -2085,14 +2085,6 @@ WP10 alongside both phases
 * The `dev` value of the `system` records (source `system`, no
   reactor) in the database; the datalogger numbers them with a counter
   of their own, like a device's.
-* **Correcting tentative wall times.** The datalogger stamps the times
-  and marks them tentative while the clock isn't trusted (5.1); the
-  reactor has no clock trust. Who later corrects a tentative stretch's
-  wall times once the clock is confirmed (design.md §8.4's
-  `clock_confirmed` and `clock_unresolved` records and the `segments`
-  table), and how the gap is measured, is open. Suggestion: the
-  datalogger, from the supervisor's `system/time` keys and its own
-  monotonic stamps; experiment time is never corrected. WP13b.
 * The exact `MAX_VALUE_BYTES` (2 KiB proposed), `MAX_KEY_BYTES`
   (128 B), `MAX_META_TEXT` (512 B), `MAX_EVENT_TEXT` (1 KiB) and
   `CHECKPOINT_DELAY` (about 1 s); WP13b, after
@@ -2172,7 +2164,8 @@ The user's choices (all 2026-12-15):
 * Accepted: a supervisor death power-cycles the reactors; no adoption;
   children die with the supervisor through a pipe.
 * The datalogger commits as much as it can on stop.
-* The datalogger runs no queries; `query` is an expert interface with no
+* The datalogger offers no queries to others (it may read its own
+  database internally, e.g. for its row counters); `query` is an expert interface with no
   safeguards.
 * The reactor links no SQLite.
 * The web stays its own systemd unit.
@@ -2259,3 +2252,6 @@ The user's choices (all 2026-12-15):
   reactor has no wall clock and no clock trust; after a reboot the
   manager gives the experiment time to continue from (the downtime 0
   with an untrusted clock).
+* The datalogger corrects tentative wall times once the clock is
+  confirmed (from the supervisor's `system/time` keys and its own
+  monotonic stamps); experiment time is never corrected. WP13b.
