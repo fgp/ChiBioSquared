@@ -106,16 +106,18 @@ phase A's `join(config)`; id 20 is the new `join`.
 * **`run`**, only in `loaded`: refused, staying `loaded`, unless every
   index from 0 to `chunks - 1` arrived exactly once (a repeated or
   missing chunk refuses it; the manager then sends `stop` and starts
-  over). `chunks = 0` is a first start: forced `commit` with the run
-  configuration and a first checkpoint, then the scripts in `activate`
-  start, records numbered from 1. Otherwise: the active scripts, their
-  state, timers and the variables are restored, records numbered from
-  chunk 0's `next_seq`, and a forced `commit` with the first checkpoint
-  after the resume. In both cases a failed forced commit fails `run`;
-  the reactor stays `loaded`.
-* **`stop`**, from any phase: from `running` the forced commit with the
-  final checkpoint first; then every script thread shut down, manual
-  sessions ended, leases released (outputs off), state reset; `idle`.
+  over). `chunks = 0` is a first start: the reactor publishes its
+  state, sends a marker and a forced `commit` with that marker and the
+  run configuration, then the scripts in `activate` start, records
+  numbered from 1. Otherwise: the active scripts, their state, timers
+  and the variables are restored, records numbered from chunk 0's
+  `next_seq`, and the reactor publishes its state, sends a marker and a
+  forced `commit` with that marker. In both cases a failed forced commit
+  fails `run`; the reactor stays `loaded`.
+* **`stop`**, from any phase: from `running` its last updates, a marker
+  and the forced commit with that marker first; then every script thread
+  shut down, manual sessions ended, leases released (outputs off), state
+  reset; `idle`.
 * **Values are small** (user, 2026-12-15). One value (a variable's
   value, or one top-level key of a script's persistent state) encodes to
   at most `MAX_VALUE_BYTES`, about 4 KiB, far below `MAX_MESSAGE` (the
@@ -123,7 +125,8 @@ phase A's `join(config)`; id 20 is the new `join`.
   `set_variable` and `manual_set` refuse a larger one (`InvalidArgument`
   to the caller), and a script that writes one to a variable or to its
   persistent state gets a script error. So no value in a checkpoint is
-  ever larger.
+  ever larger, and every publish slice and resume chunk holds at least
+  one value.
 * **The split into chunks** (manager): each `ResumeChunk` encodes below
   `MAX_MESSAGE` (64 KiB) with its header. Chunk 0 is the head (next
   `seq`, the run part of the checkpoint: active set, timers, times,
@@ -196,18 +199,52 @@ shutdown writer are its own threads.
 | 2 | `append(AppendBatch)` | OneWay | — | — | reactor |
 | 3 | `publish(StatePublish)` | OneWay | — | — | reactor |
 | 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor (`sup-publish`) |
-| 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor, at `run` and `stop` |
+| 5 | `checkpoint(CheckpointMarker)` | OneWay | — | — | reactor |
+| 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor, at `run`, `stop` and the restart for a wedged script |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager |
-| 14 | `flush() -> ()` | Lane(store) | always | LONG | manager, before it reads a resume state |
+| 14 | `flush() -> FlushReport` | Lane(store) | always | LONG | manager, before it reads a resume state |
 | 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | manager only (`datalogger.ext.sock`) |
 
 Removed (ids free): `open` (10).
 
+* **One connection per reactor**, its `ds-send` thread's, carries its
+  `append`, `publish`, `checkpoint` and `commit`, so they arrive in
+  order. A publish or marker lost on `EAGAIN` closes it; on the new
+  connection the datalogger has dropped the device's state, and the
+  reactor sends its full state in slices, then a marker.
+* **After a datalogger restart** it calls nobody. `ds-send` sees EOF on
+  its connection (also while the reactor is idle), reconnects about once
+  a second until it works, and sends the full state in slices, then a
+  marker; `sup-publish` sends the full system state, without a marker.
+  Before a device's first marker the datalogger has no consistent state
+  for it and writes no checkpoint for it.
+* **`checkpoint`** (proposal 5.1): the reactor sends it whenever
+  everything it sent before gives a consistent state: after the updates
+  that follow a completed handler run or an API write (`set_variable`,
+  a manual change, an activation or deactivation), before any further
+  update. With the 250 ms publish limit it coalesces updates and sends
+  them with a marker at such a boundary, never part of one handler's
+  updates without the marker before the next handler's. The datalogger
+  keeps per device a consistent state and the updates since the last
+  marker; at a marker it merges them in. At each commit it writes the
+  consistent state as the device's checkpoint row, with the marker's
+  `last_record_seq`, if it changed since the last write, in the same
+  transaction as the records up to that `seq`. A state without a run
+  part (the reactor isn't running) is never written. The live `State` items
+  use the newest updates at once.
+* **`commit`** names a marker and carries no data (besides a first
+  start's `run_config`). The answer comes after the consistent state up
+  to that marker and its records are committed. A marker the datalogger
+  doesn't hold (its connection is new since) is refused (`Unavailable`).
 * **`commit` while stopping** is refused at once (`Unavailable`), before
   it reaches the lane.
 * **`flush`**: before it queues it, the dispatcher reads every
   connection to its current end; the answer comes after the commit.
+  `FlushReport {devices: BTreeMap<DeviceId, Committed | NoState>}`:
+  `NoState` for a device with no marker since the datalogger's start;
+  the manager retries the `flush` about once a second until the device
+  it resumes is `Committed`.
 * **The system state** is kept in memory, the newest only (latest
   wins), and never written to the database. It is relayed to the
   subscriber whether an experiment is open or not. The `system` records
@@ -334,10 +371,20 @@ and the reactor's stops on the urgent lane, 6.1):
   maps) or `ScriptState {script, state: JsonMap}` (a slice by keys).
 * `MAX_VALUE_BYTES`: the largest encoded value (about 4 KiB; WP13b sets
   it).
-* `MAX_STATE_BYTES`: the largest encoded total of a reactor's state
-  (variables and script states, about 48 KiB; WP13b sets it), so a
-  checkpoint always fits one message; a write above it is refused where
-  it happens.
+* `AppendBatch {device, folder, records: Vec<Record>}`: records in
+  `seq` order; no checkpoint.
+* `StatePublish {device, version, variables: Vec<VarEntry>, status:
+  Option<ReactorStatus>, script_states: Vec<(String, Map)>, run:
+  Option<RunCheckpoint>}`: changed parts only (`VarEntry` covers values,
+  saved and other; `run` is the active set, timers, experiment times,
+  segments); after a new connection the whole state in slices. No
+  `full` flag.
+* `CheckpointMarker {device, counter: u64, last_record_seq: u64}`:
+  `counter` increases per reactor process; `last_record_seq` is the last
+  record sent before the marker.
+* `ForcedCommit {device, folder, marker: u64, run_config:
+  Option<RunConfig>, now: EpochMs}`: `marker` is the counter of the
+  marker sent just before; no records, no checkpoint.
 * `RunRequest {experiment: String, generation: u64, chunks: u32}`: `0`
   is a first start.
 * `ValidateRequest {experiment: ExperimentRef, scripts: Vec<ScriptRow>}`.
@@ -613,13 +660,14 @@ and `SegmentInfo`, which they use):
 * **`AppendBatch {device, folder, records: Vec<Record>, checkpoint:
   Option<CheckpointData>}`**: records in `seq` order. The checkpoint's
   `last_record_seq` is the last record the reactor produced before it.
-  The datastore keeps the batch in memory until the next commit.
+  The datastore keeps the batch in memory until the next commit. Phase B:
+  no checkpoint.
 * **`StatePublish {device, version, full: bool, variables: Vec<VarEntry>
   (changed only, or all if full), status: Option<ReactorStatus>,
   script_states: Vec<(String, Map)>}`**: latest value wins. `full` after a
-  (re)connect. Phase B: no `full` flag; on a new connection the
-  datalogger drops what it held for the device and the reactor sends its
-  whole state as slices (proposal 5).
+  (re)connect. Phase B: no `full` flag, the run part added, and
+  checkpoints built from the publishes and markers (see the phase B key
+  types).
 * **`SystemPublish {health: SystemHealth, reactors: Vec<ReactorEntry>}`**
   (decision Q3; phase B adds `full` and `events`, see the phase B
   tables).
@@ -630,8 +678,9 @@ and `SegmentInfo`, which they use):
 * **`ForcedCommit {device, folder, records, checkpoint, run_config:
   Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
   leave; in phase B `run` and `stop`; in phase A also a clean shutdown, in phase B not: the reactor's
-  last message is then an `append` with its final checkpoint, 8). The
-  answer comes after the commit.
+  last messages are then its final updates and a marker, 8). The
+  answer comes after the commit. Phase B: no records or checkpoint, a
+  marker counter instead (see the phase B key types).
 * **`RunConfig {first_start, scripts: Vec<ScriptRow {name, path,
   sha256}>}`** (in `ForcedCommit` at the join and in `Loaded`): names,
   paths in the experiment's copy and hashes only, never script text. In
