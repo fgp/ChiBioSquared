@@ -8,7 +8,7 @@ use chibio_api::time::ClockTrust;
 use chibio_clock::EpochMs;
 use rusqlite::{Connection, params};
 
-use chibio_store_read::checkpoint::newest_commit_wall;
+use chibio_store_read::state::newest_commit_wall;
 use chibio_store_read::{read_devices, read_experiment};
 
 use super::{DbError, DeviceInfo, ExperimentMeta, Result, ScriptFile, json_err, open_rw, schema, wal_bytes, wal_checkpoint};

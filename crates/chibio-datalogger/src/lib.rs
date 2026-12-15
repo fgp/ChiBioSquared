@@ -1,38 +1,31 @@
-//! The datalogger (docs/proposal-rpc-redesign.md, section 6;
-//! docs/proposal-data-collector.md, section 3), without its transport.
+//! The datalogger (docs/proposal-rpc-redesign.md, 5.1–5.3), without its
+//! transport.
 //!
-//! The reactors send their records ([`Datalogger::append`], one-way) and
-//! their state ([`Datalogger::publish`], latest value wins); the supervisor
-//! its health and reactor list ([`Datalogger::publish_system`]). The
-//! datalogger keeps them on its **board** (memory), commits the records of
-//! all devices of the open experiment in one transaction every
-//! `commit_interval` (the **committer**), and hands out what the database
-//! doesn't have yet to **subscribers** ([`Datalogger::listen`]). It runs no
-//! queries.
+//! The senders (each thread of a reactor, the supervisor) send `value`,
+//! `event` and, from a reactor, `checkpoint` one way, each thread on its own
+//! connection. The datalogger keeps per device a consistent state (the
+//! combination of its connections' last checkpoints, newest version per
+//! key) and per connection the updates since its checkpoint, numbers and
+//! stamps what it reads, derives history rows at checkpoints, and commits
+//! the consistent states with the events and history rows (the
+//! **committer**): at the interval, at a commit checkpoint (the device's
+//! later items held until it is done), at the end of a connection and at
+//! `flush`. Everything is relayed to the **subscribers**
+//! ([`Datalogger::listen`]). The memory is the [`board`](Board).
 //!
 //! | Module | Content |
 //! |---|---|
-//! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::ReactorDb`], [`db::SupervisorDb`], the schema |
-//! | [`items`] | stream items as subscribers get them: [`Item`], [`Subscriber`], the splitting below the message limit |
+//! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::SupervisorDb`], the schema |
+//! | [`items`] | stream items as subscribers get them: [`Item`], [`Subscriber`] |
 //! | [`serve`] | the datalogger on the command queue: [`serve::DataloggerService`], start-up helpers |
 //!
 //! # Locks
 //! Two mutexes, always taken in this order: `writer` (the open
 //! [`db::ExperimentDb`]; held for a whole commit, by the committer and the
-//! `store` lane's `open`, `commit`, `open_experiment`, `close_experiment`)
-//! and `board`. The board's lock is held only for memory work: the
-//! committer copies what it commits out of the board, writes without it, and
-//! takes it again to record the result. So `append`, `publish` and the
-//! subscriptions (which take only the board) never wait for the flash.
-//!
-//! # `seq` and gaps
-//! Per device the next expected `seq` is the highest received + 1 (after a
-//! start of the datalogger: the database's highest + 1). A record above it
-//! opens a gap, marked on receipt with a `records_lost` event (reason
-//! `datalogger_restart` for a device's first gap in this process, else
-//! `datalogger_unreachable`); a record at or below it is a duplicate and
-//! dropped with a log line. A record the database cannot store becomes
-//! `record_dropped` on receipt.
+//! `store` lane) and `board`. The board's lock is held only for memory
+//! work: the committer copies what it commits out of the board, writes
+//! without it, and takes it again to record the result. So the senders'
+//! input and the subscriptions never wait for the flash.
 
 mod board;
 pub mod db;
@@ -41,40 +34,41 @@ pub mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use chibio_api::ids::DeviceId;
-use chibio_clock::{Clock, EpochMs, Signal, WaitOutcome};
-use chibio_store_read::{
-    AppendBatch, CommitReport, DataloggerHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
-    SystemPublish,
+use chibio_api::stream::{
+    CheckpointArgs, DataloggerLiveness, EventBatch, FlushReport, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
 };
+use chibio_clock::{Clock, Signal};
 
-pub use board::SubscriberId;
-use board::{Board, PlanItem};
-use db::{Commit, DbError, ExperimentDb, TickReport};
-pub use items::{Delivery, Item, MAX_ITEM_BYTES, MAX_MESSAGE, Subscriber};
+pub use board::{Board, ConnId, DevKey, Input, Stamp, system_device};
+use db::{DbError, ExperimentDb, TickReport};
+pub use items::{Delivery, Item, Subscriber};
 
 /// Default data root: the supervisor's (`chibio_control::storage::
-/// DEFAULT_DATA_DIR`, not linked here: the datalogger doesn't depend on the
-/// control runtime). Both take `CHIBIO_DATA_DIR`.
+/// DEFAULT_DATA_DIR`, not linked here). Both take `CHIBIO_DATA_DIR`.
 pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
 
-/// Default commit interval (proposal-data-collector 3.5: today's power-loss
-/// behaviour).
+/// Default commit interval (proposal-data-collector 3.5).
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long the datalogger waits at its stop for every reactor's
 /// connection to end (proposal 5.3).
 pub const STOP_WAIT: Duration = Duration::from_secs(30);
 /// The shutdown writer's interval.
 pub const SHUTDOWN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
-/// Interval of the WAL checkpoint (`PASSIVE`; docs/design.md, "Writes and
-/// durability").
+/// Interval of the `PASSIVE` WAL checkpoint after a periodic commit.
 pub const DEFAULT_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// A failed commit is retried after this.
+pub const COMMIT_RETRY: Duration = Duration::from_secs(1);
+/// The name of the event the datalogger writes per device after an
+/// unclean stop.
+pub const RECORDS_LOST: &str = "records_lost";
 
 /// Settings of a datalogger.
 #[derive(Clone, Debug)]
@@ -84,8 +78,11 @@ pub struct DataloggerConfig {
     pub data_root: PathBuf,
     /// One commit of all devices per interval.
     pub commit_interval: Duration,
-    /// `wal_checkpoint(PASSIVE)` after the first commit past each interval.
+    /// `wal_checkpoint(PASSIVE)` after the first periodic commit past each
+    /// interval.
     pub wal_checkpoint_interval: Duration,
+    /// The kernel's boot ID (the monotonic stamps are of this boot).
+    pub boot_id: String,
 }
 
 impl DataloggerConfig {
@@ -95,12 +92,11 @@ impl DataloggerConfig {
             data_root: data_root.into(),
             commit_interval: DEFAULT_COMMIT_INTERVAL,
             wal_checkpoint_interval: DEFAULT_WAL_CHECKPOINT_INTERVAL,
+            boot_id: chibio_clock::boot_id().to_string(),
         }
     }
 
-    /// How long committed records stay on the board: two commit intervals,
-    /// so that a client that read the database's highest `seq` just before a
-    /// commit still finds everything above it (proposal-rpc-redesign 6.1).
+    /// How long committed rows stay on the board: two commit intervals.
     pub fn window(&self) -> Duration {
         2 * self.commit_interval
     }
@@ -114,14 +110,17 @@ impl DataloggerConfig {
 /// Errors of the datalogger's requests.
 #[derive(Debug, thiserror::Error)]
 pub enum DataloggerError {
-    /// The request is for an experiment that is not open.
-    #[error("experiment {asked:?} is not open (open: {open:?})")]
-    NotOpen { asked: String, open: Option<String> },
     /// Another experiment is open.
     #[error("experiment {open:?} is open; close it first")]
     OtherOpen { open: String },
+    /// The experiment has its end: it is never opened again.
+    #[error("experiment {0:?} has ended")]
+    Ended(String),
     #[error("{0:?} is not an experiment folder name")]
     BadFolder(String),
+    /// A commit failed (`flush`).
+    #[error("commit failed: {0}")]
+    Commit(String),
     #[error("{0}")]
     Db(#[from] DbError),
 }
@@ -145,22 +144,31 @@ pub struct Datalogger {
     incarnation: u64,
     writer: Mutex<Option<Writer>>,
     board: Mutex<Board>,
-    stop: Signal,
+    /// Raised when a commit is wanted (and at the stop).
+    wake: Signal,
+    stopping: AtomicBool,
+    paused: AtomicBool,
     committer: Mutex<Option<JoinHandle<()>>>,
+    /// Commit checkpoints waiting for their device's other connections to
+    /// be read.
+    stashed: Mutex<HashMap<ConnId, (CheckpointArgs, Stamp)>>,
 }
 
 impl Datalogger {
     /// A datalogger with no experiment open and a new random incarnation.
     pub fn new(clock: Arc<dyn Clock>, config: DataloggerConfig) -> Arc<Datalogger> {
-        let incarnation = random_incarnation();
+        let incarnation = chibio_cq::process_instance() ^ random_u64();
         Arc::new(Datalogger {
-            board: Mutex::new(Board::new(incarnation, config.window())),
+            board: Mutex::new(Board::new(incarnation, config.boot_id.clone(), config.window())),
             clock,
             config,
             incarnation,
             writer: Mutex::new(None),
-            stop: Signal::new(),
+            wake: Signal::new(),
+            stopping: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             committer: Mutex::new(None),
+            stashed: Mutex::new(HashMap::new()),
         })
     }
 
@@ -173,75 +181,177 @@ impl Datalogger {
         &self.config
     }
 
-    // ---- one-way input (never waits for the disk) --------------------------------
-
-    /// `append`: records (and the newest checkpoint) of one device.
-    pub fn append(&self, batch: AppendBatch) {
-        lock(&self.board).append(&batch.device, &batch.folder, batch.records, batch.checkpoint);
+    /// When an item is read: now.
+    pub fn stamp(&self) -> Stamp {
+        Stamp { t_wall: self.clock.wall(), t_mono: self.clock.mono_ns() }
     }
 
-    /// `publish`: a reactor's state; latest value wins.
-    pub fn publish(&self, state: StatePublish) {
-        lock(&self.board).publish(state);
+    /// Runs `f` on the board, then updates the pause flag and wakes the
+    /// committer if a commit is wanted.
+    fn with_board<T>(&self, f: impl FnOnce(&mut Board) -> T) -> T {
+        let mut b = lock(&self.board);
+        let r = f(&mut b);
+        self.after(&mut b);
+        r
     }
 
-    /// `publish_system`: the supervisor's health and reactor list.
-    pub fn publish_system(&self, system: SystemPublish) {
-        lock(&self.board).publish_system(system);
+    fn after(&self, b: &mut Board) {
+        let p = b.paused();
+        if self.paused.swap(p, Ordering::Relaxed) != p {
+            if p {
+                tracing::warn!(bytes = b.bytes(), "the queue is full: not reading the senders until a commit makes room");
+            } else {
+                tracing::info!("the queue has room again: reading the senders");
+            }
+            b.publish_own();
+        }
+        if b.commit_wanted() {
+            self.wake.raise();
+        }
     }
 
-    /// The transport saw a reactor's link drop (`false`: its state is
-    /// stale) or come back.
-    pub fn set_connected(&self, device: &DeviceId, connected: bool) {
-        lock(&self.board).set_connected(device, connected);
+    // ---- the senders -------------------------------------------------------------
+
+    /// A connection's hello: the connections to read to their end and close
+    /// first, and whether the device's state starts over after them
+    /// ([`start_over`](Self::start_over)).
+    pub fn hello(&self, conn: ConnId, client: &str, instance: u64) -> (Vec<ConnId>, bool) {
+        self.with_board(|b| b.hello(conn, client, instance))
+    }
+
+    /// The device of `conn` starts over (a new incarnation of its sender).
+    pub fn start_over(&self, conn: ConnId) {
+        let s = self.stamp();
+        self.with_board(|b| b.input(conn, Input::StartOver, s));
+    }
+
+    /// `value`.
+    pub fn value(&self, conn: ConnId, batch: ValueBatch) {
+        let s = self.stamp();
+        self.with_board(|b| {
+            b.input(conn, Input::Values(batch.entries), s);
+            b.correct_tentative(s);
+        });
+    }
+
+    /// `event`.
+    pub fn event(&self, conn: ConnId, batch: EventBatch) {
+        let s = self.stamp();
+        self.with_board(|b| b.input(conn, Input::Events(batch.records), s));
+    }
+
+    /// `checkpoint`. A commit checkpoint first needs the device's other
+    /// connections read to their current end: they are returned, and the
+    /// checkpoint waits until [`finish_checkpoint`](Self::finish_checkpoint).
+    pub fn checkpoint(&self, conn: ConnId, args: CheckpointArgs) -> Vec<ConnId> {
+        let s = self.stamp();
+        self.with_board(|b| {
+            if args.commit {
+                let others = b.siblings(conn);
+                if !others.is_empty() {
+                    lock(&self.stashed).insert(conn, (args, s));
+                    return others;
+                }
+            }
+            b.input(conn, Input::Checkpoint(args), s);
+            Vec::new()
+        })
+    }
+
+    /// The device's other connections were read: the stashed commit
+    /// checkpoint of `conn` is applied.
+    pub fn finish_checkpoint(&self, conn: ConnId) {
+        let Some((args, s)) = lock(&self.stashed).remove(&conn) else { return };
+        self.with_board(|b| b.input(conn, Input::Checkpoint(args), s));
+    }
+
+    /// A connection ended (a sender's: a commit checkpoint for its state).
+    pub fn closed(&self, conn: ConnId) {
+        let s = self.stamp();
+        let stashed = lock(&self.stashed).remove(&conn);
+        self.with_board(|b| {
+            if let Some((args, st)) = stashed {
+                b.input(conn, Input::Checkpoint(args), st);
+            }
+            b.input(conn, Input::End, s);
+        });
+    }
+
+    /// Whether `conn` is a sender's connection.
+    pub fn is_sender(&self, conn: ConnId) -> bool {
+        lock(&self.board).is_sender(conn)
+    }
+
+    /// Every sender's connection (for `flush`'s reads).
+    pub fn sender_conns(&self) -> Vec<ConnId> {
+        lock(&self.board).sender_conns()
+    }
+
+    /// The queue is full: don't read the senders.
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// `health`.
-    pub fn health(&self) -> DataloggerHealth {
-        lock(&self.board).health()
+    pub fn health(&self) -> DataloggerLiveness {
+        let b = lock(&self.board);
+        DataloggerLiveness { incarnation: self.incarnation, healthy: b.commit_error.is_none() && !b.paused() }
     }
 
-    // ---- subscriptions ------------------------------------------------------------
-
-    /// `listen`: delivers `Start`, the state snapshot (with `state`) and the
-    /// backlog to `sink`, then registers it for the live items, all under the
-    /// board's lock, so nothing comes between them and the live items start
-    /// exactly after the backlog. `None` if the sink refused part of the
-    /// opening: it is dropped (the client listens again from what it got).
-    ///
-    /// With `state`, the subscriber gets the `State` and `System` items, else
-    /// only the records, commits and connection changes.
-    pub fn listen(&self, req: &ListenRequest, sink: Box<dyn Subscriber>) -> Option<SubscriberId> {
-        lock(&self.board).listen(req, sink)
+    /// `flush`, once every connection was read to its current end: `done`
+    /// gets the report when everything read before is committed.
+    pub fn flush(&self, done: Box<dyn FnOnce(Result<FlushReport>) + Send>) {
+        self.with_board(|b| b.flush(Box::new(move |r| done(r.map_err(DataloggerError::Commit)))));
     }
 
-    /// The opening of a subscription without registering it: `Start`, then
-    /// the state snapshot and the backlog. For one-off reads (the client
-    /// reads up to the end of the backlog and closes).
-    pub fn snapshot(&self, req: &ListenRequest) -> (StreamItem, Vec<StreamItem>) {
-        let mut items = lock(&self.board).opening(req);
-        let start = items.remove(0);
-        (start, items)
+    /// [`flush`](Self::flush), waiting for its answer (in-process callers).
+    pub fn flush_wait(&self, timeout: Duration) -> Result<FlushReport> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.flush(Box::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        rx.recv_timeout(timeout).map_err(|_| DataloggerError::Commit("flush timed out".into()))?
     }
 
-    /// Ends a subscription (the client closed it).
-    pub fn unlisten(&self, id: SubscriberId) {
+    // ---- subscriptions -------------------------------------------------------------
+
+    /// `listen`: sends the start of the stream (`Reset`, `Start`, the
+    /// `DeviceStart`s, the state snapshot, the backlog) to `sink` with its
+    /// retries, outside the board's lock, then attaches it for the live
+    /// items (those that came meanwhile first). `None` if the start failed.
+    pub fn listen(&self, req: &ListenRequest, mut sink: Box<dyn Subscriber>) -> Option<u64> {
+        let (id, items) = lock(&self.board).listen(req);
+        for it in items {
+            if sink.deliver_start(&Item::new(it)) != Delivery::Sent {
+                lock(&self.board).unlisten(id);
+                return None;
+            }
+        }
+        lock(&self.board).attach(id, sink);
+        Some(id)
+    }
+
+    /// The start of a stream without subscribing (one-off reads).
+    pub fn snapshot(&self, req: &ListenRequest) -> Vec<StreamItem> {
+        lock(&self.board).opening(req)
+    }
+
+    /// Ends a subscription.
+    pub fn unlisten(&self, id: u64) {
         lock(&self.board).unlisten(id);
+    }
+
+    /// Runs `f` on the board (tests, diagnostics).
+    pub fn inspect<T>(&self, f: impl FnOnce(&Board) -> T) -> T {
+        f(&lock(&self.board))
     }
 
     // ---- the `store` lane ---------------------------------------------------------
 
-    /// The open experiment's writer, if it is `folder`.
-    fn writer_for<'w>(w: &'w mut Option<Writer>, folder: &str) -> Result<&'w mut Writer> {
-        let open = w.as_ref().map(|w| w.folder.clone());
-        match w {
-            Some(w) if w.folder == folder => Ok(w),
-            _ => Err(DataloggerError::NotOpen { asked: folder.into(), open }),
-        }
-    }
-
-    /// `open_experiment`: starts taking records for `folder` (idempotent).
-    /// The next expected `seq` of every device is the database's highest + 1.
+    /// `open_experiment`: starts writing `folder` (idempotent). The
+    /// counters continue above the database's highest `seq`; without a
+    /// clean-stop mark each device with rows gets a `records_lost` event
+    /// from its last commit to now.
     pub fn open_experiment(&self, folder: &str) -> Result<()> {
         check_folder(folder)?;
         let mut w = lock(&self.writer);
@@ -251,117 +361,100 @@ impl Datalogger {
             None => {}
         }
         let db = ExperimentDb::open(&self.config.db_path(folder))?;
-        let last = db.last_seqs()?;
-        match db.take_clean_stop()? {
-            Some(at) => tracing::info!("{folder}: the last stop was clean ({at:?}): nothing was lost"),
-            None if !last.is_empty() => tracing::warn!(
-                "{folder}: no clean-stop mark: records not committed by the last run are lost (a reactor's \
-                 further records mark the gap)"
-            ),
-            None => {}
+        if db.ended()?.is_some() {
+            return Err(DataloggerError::Ended(folder.into()));
         }
-        lock(&self.board).open_experiment(folder, &last);
+        let last = db.last_seqs()?;
+        let clean = db.take_clean_stop()?;
+        let now = self.stamp();
+        self.with_board(|b| {
+            b.open_experiment(folder, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect());
+            match clean {
+                Some(at) => tracing::info!("{folder}: the last stop was clean ({at:?}): nothing was lost"),
+                None if !last.is_empty() => {
+                    tracing::warn!("{folder}: no clean-stop mark: what the last run didn't commit is lost");
+                    let sys = system_device();
+                    for (device, (_, at)) in &last {
+                        let key = if *device == sys { None } else { Some(device.clone()) };
+                        let data = RecordsLostData { count: None, from: *at, to: Some(now.t_wall) };
+                        b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), now);
+                    }
+                }
+                None => {}
+            }
+            b.publish_own();
+        });
         tracing::info!("experiment {folder} open");
         *w = Some(Writer { folder: folder.to_string(), db });
         Ok(())
     }
 
-    /// `close_experiment`: commits what is held, checkpoints the WAL and
-    /// stops taking records for `folder`. A failing commit leaves it open
-    /// (retry). Closing an experiment that is not open does nothing.
+    /// `close_experiment`: commits, runs a `TRUNCATE` WAL checkpoint and
+    /// closes. A failing commit leaves it open (retry). Closing an
+    /// experiment that is not open does nothing.
     pub fn close_experiment(&self, folder: &str) -> Result<()> {
         let mut wg = lock(&self.writer);
-        let Some(w) = wg.as_mut().filter(|w| w.folder == folder) else { return Ok(()) };
-        self.round(w)?;
-        if let Err(e) = w.db.checkpoint_wal() {
-            tracing::warn!("{folder}: WAL checkpoint at close: {e}");
+        if !wg.as_ref().is_some_and(|w| w.folder == folder) {
+            return Ok(());
         }
-        lock(&self.board).close_experiment();
+        lock(&self.board).request_commit();
+        self.round(&mut wg)?;
+        if let Some(w) = wg.as_ref() {
+            if let Err(e) = w.db.truncate_wal() {
+                tracing::warn!("{folder}: WAL checkpoint at close: {e}");
+            }
+        }
+        self.with_board(|b| {
+            b.close_experiment();
+            b.publish_own();
+        });
         *wg = None;
         tracing::info!("experiment {folder} closed");
         Ok(())
     }
 
-    /// `open`: at a join or resume. Commits what the datalogger holds, then
-    /// loads the device from the database. `last_seq` is the highest the
-    /// datalogger has seen, committed or not. A failing commit doesn't stop
-    /// the load (the reactor resumes from what the database has).
-    pub fn open(&self, device: &DeviceId, folder: &str) -> Result<Loaded> {
-        let mut wg = lock(&self.writer);
-        let w = Self::writer_for(&mut wg, folder)?;
-        if let Err(e) = self.round(w) {
-            tracing::warn!("{device}: open: the commit before loading failed: {e}");
-        }
-        let mut loaded = w.db.load(device)?;
-        loaded.last_seq = loaded.last_seq.max(lock(&self.board).last_seq(device));
-        Ok(loaded)
-    }
-
-    /// `commit`: a forced commit (join, resume, leave, clean shutdown). Its
-    /// records, checkpoint and run configuration are committed with
-    /// everything else held, at once, then the WAL is checkpointed; the
-    /// answer comes after. If it fails, a join (with a run configuration)
-    /// leaves nothing behind; otherwise its records and checkpoint stay for
-    /// the next commit.
-    pub fn commit(&self, fc: ForcedCommit) -> Result<CommitReport> {
-        let mut wg = lock(&self.writer);
-        let w = Self::writer_for(&mut wg, &fc.folder)?;
-        let ForcedCommit { device, records, checkpoint, run_config, now, .. } = fc;
-        let (plan, accepted, checkpoint) = {
-            let mut b = lock(&self.board);
-            let (accepted, generation) = b.plan_forced(&device, records);
-            let checkpoint = checkpoint.map(|c| (generation, c));
-            let mut plan = b.plan();
-            let i = match plan.iter().position(|p| p.device == device) {
-                Some(i) => i,
-                None => {
-                    plan.push(PlanItem { device: device.clone(), records: Vec::new(), checkpoint: None, run_config: None });
-                    plan.len() - 1
-                }
-            };
-            let p = &mut plan[i];
-            p.records.extend(accepted.iter().cloned());
-            if checkpoint.is_some() {
-                p.checkpoint = checkpoint.clone();
-            }
-            p.run_config = run_config.clone();
-            (plan, accepted, checkpoint)
-        };
-        let wall = self.clock.wall();
-        match write(&mut w.db, &plan, |d| if *d == device { now } else { wall }) {
-            Ok(reports) => {
-                let rep = plan.iter().zip(&reports).find(|(p, _)| p.device == device).map(|(_, r)| *r);
-                {
-                    let mut b = lock(&self.board);
-                    b.forced_done(&device, accepted, None);
-                    b.committed(&plan, &reports, self.clock.now(), wall);
-                }
-                if let Err(e) = w.db.checkpoint_wal() {
-                    tracing::warn!("WAL checkpoint after a forced commit: {e}");
-                }
-                Ok(rep.expect("the forced device is in the plan"))
-            }
-            Err(e) => {
-                let mut b = lock(&self.board);
-                b.commit_failed(e.to_string());
-                if run_config.is_none() {
-                    b.forced_done(&device, accepted, checkpoint);
-                }
-                Err(e.into())
-            }
-        }
-    }
-
     // ---- the committer ------------------------------------------------------------
 
-    /// One commit of everything held (what the committer does every
-    /// interval). Nothing to do without an open experiment.
+    /// One commit of everything (as the committer does).
     pub fn commit_now(&self) -> Result<()> {
         let mut wg = lock(&self.writer);
-        match wg.as_mut() {
-            Some(w) => self.round(w).map_err(Into::into),
+        lock(&self.board).request_commit();
+        self.round(&mut wg)
+    }
+
+    /// One round: copies the plan out of the board, writes it without the
+    /// board's lock, records the result.
+    fn round(&self, wg: &mut Option<Writer>) -> Result<()> {
+        let plan = lock(&self.board).plan();
+        let now = self.stamp();
+        let r = match wg.as_mut() {
             None => Ok(()),
-        }
+            Some(w) => {
+                let mut r = Ok(());
+                if let Some((boot, wall, mono)) = &plan.correction {
+                    r = w.db.correct_tentative(boot, *wall, *mono).map(|n| {
+                        tracing::info!(rows = n, "the clock is trusted: tentative wall times corrected");
+                    });
+                }
+                r.and_then(|()| w.db.commit(&plan.writes, now.t_wall, plan.sync))
+            }
+        };
+        let mut b = lock(&self.board);
+        let r = match r {
+            Ok(()) => {
+                b.committed(&plan, now);
+                b.publish_own();
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!("commit failed: {e} (retried)");
+                b.commit_failed(e.to_string());
+                b.publish_own();
+                Err(e.into())
+            }
+        };
+        self.after(&mut b);
+        r
     }
 
     /// `wal_checkpoint(PASSIVE)` of the open experiment (`None`: none open).
@@ -373,52 +466,11 @@ impl Datalogger {
         })
     }
 
-    /// Copies the plan out of the board, writes it without the board's lock,
-    /// records the result. A failure keeps everything for the next round and
-    /// raises the health alert. If the one transaction fails for another
-    /// reason than a busy database, each device is retried on its own, so
-    /// that one device's data cannot hold up the others.
-    fn round(&self, w: &mut Writer) -> std::result::Result<(), DbError> {
-        let plan = lock(&self.board).plan();
-        if plan.is_empty() {
-            return Ok(());
-        }
-        let wall = self.clock.wall();
-        let e = match write(&mut w.db, &plan, |_| wall) {
-            Ok(reports) => {
-                lock(&self.board).committed(&plan, &reports, self.clock.now(), wall);
-                return Ok(());
-            }
-            Err(e) => e,
-        };
-        tracing::error!("{}: commit failed: {e}", w.folder);
-        if plan.len() == 1 || e.is_busy() {
-            lock(&self.board).commit_failed(e.to_string());
-            return Err(e);
-        }
-        let mut failed = None;
-        for item in &plan {
-            let one = std::slice::from_ref(item);
-            match write(&mut w.db, one, |_| wall) {
-                Ok(reports) => lock(&self.board).committed(one, &reports, self.clock.now(), wall),
-                Err(e) => {
-                    tracing::error!("{}: commit of {} failed: {e}", w.folder, item.device);
-                    failed.get_or_insert((item.device.clone(), e));
-                }
-            }
-        }
-        match failed {
-            Some((d, e)) => {
-                lock(&self.board).commit_failed(format!("{d}: {e}"));
-                Err(e)
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// Starts the committer thread: a commit every `commit_interval`, and
-    /// the WAL checkpoint every `wal_checkpoint_interval`. Registers as a
-    /// participant of a virtual clock.
+    /// Starts the committer thread: a commit every `commit_interval` and
+    /// whenever one is wanted (retried every [`COMMIT_RETRY`] while it
+    /// fails); a `PASSIVE` WAL checkpoint after a periodic commit every
+    /// `wal_checkpoint_interval`. Registers as a participant of a virtual
+    /// clock.
     pub fn spawn_committer(self: &Arc<Self>) -> std::io::Result<()> {
         let me = Arc::clone(self);
         let h = std::thread::Builder::new().name("ds-committer".into()).spawn(move || me.committer_loop())?;
@@ -429,55 +481,85 @@ impl Datalogger {
     fn committer_loop(&self) {
         let _p = self.clock.participant("ds-committer");
         let interval = self.config.commit_interval;
-        let wal_interval = self.config.wal_checkpoint_interval;
         let mut next = self.clock.now() + interval;
-        let mut next_wal = self.clock.now() + wal_interval;
+        let mut next_wal = self.clock.now() + self.config.wal_checkpoint_interval;
+        let mut retry_at = None;
         loop {
-            if self.clock.wait_until(Some(next), Some(&self.stop)) == WaitOutcome::Signalled {
+            let deadline = match retry_at {
+                Some(r) if r < next => r,
+                _ => next,
+            };
+            if !self.wake.is_raised() || retry_at.is_some() {
+                self.clock.wait_until(Some(deadline), Some(&self.wake));
+            }
+            self.wake.take();
+            if self.stopping.load(Ordering::Acquire) {
                 return;
             }
-            if let Err(e) = self.commit_now() {
-                tracing::warn!("periodic commit: {e} (kept; retried in {interval:?})");
-            }
             let now = self.clock.now();
-            if now >= next_wal {
-                if let Err(e) = self.checkpoint_wal() {
-                    tracing::warn!("WAL checkpoint: {e}");
-                }
-                next_wal = now + wal_interval;
-            }
-            next = next + interval;
-            if next <= now {
+            let mut periodic = false;
+            if now >= next {
+                lock(&self.board).request_commit();
                 next = now + interval;
+                periodic = true;
             }
+            if retry_at.is_some_and(|r| now < r) {
+                continue;
+            }
+            if !lock(&self.board).commit_wanted() {
+                retry_at = None;
+                continue;
+            }
+            let mut wg = lock(&self.writer);
+            match self.round(&mut wg) {
+                Ok(()) => {
+                    retry_at = None;
+                    if periodic && now >= next_wal {
+                        if let Some(w) = wg.as_ref() {
+                            if let Err(e) = w.db.checkpoint_wal() {
+                                tracing::warn!("WAL checkpoint: {e}");
+                            }
+                        }
+                        next_wal = now + self.config.wal_checkpoint_interval;
+                    }
+                }
+                Err(_) => retry_at = Some(now + COMMIT_RETRY),
+            }
+        }
+    }
+
+    /// Stops the committer thread without committing (tests: a crash).
+    pub fn shutdown_committer(&self) {
+        self.stop_committer();
+    }
+
+    fn stop_committer(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.wake.raise();
+        if let Some(h) = lock(&self.committer).take() {
+            let _ = h.join();
         }
     }
 
     // ---- the stop sequence (proposal 5.3) -------------------------------------------
 
-    /// Step 1: stops the committer and commits everything held. A failed
-    /// commit keeps it held for the shutdown writer.
+    /// Step 1: stops the committer and commits everything held.
     pub fn begin_stop(&self) {
-        self.stop.raise();
-        if let Some(h) = lock(&self.committer).take() {
-            let _ = h.join();
-        }
+        self.stop_committer();
         if let Err(e) = self.commit_now() {
             tracing::error!("stop: the commit of everything held failed: {e} (retried)");
         }
     }
 
     /// Step 2: the shutdown writer. Until `done` is raised it writes what
-    /// still arrives (the reactors' last records, their `commit`s are
-    /// written by the `store` lane as they come), each round in a
-    /// transaction of its own, every [`SHUTDOWN_WRITE_INTERVAL`]; then once
-    /// more.
+    /// still arrives, each round in a transaction of its own, every
+    /// [`SHUTDOWN_WRITE_INTERVAL`]; then once more.
     pub fn spawn_shutdown_writer(self: &Arc<Self>, done: Arc<Signal>) -> std::io::Result<JoinHandle<()>> {
         let me = Arc::clone(self);
         std::thread::Builder::new().name("ds-shutdown-writer".into()).spawn(move || {
             loop {
                 let stop = me.clock.wait_until(Some(me.clock.now() + SHUTDOWN_WRITE_INTERVAL), Some(&*done))
-                    == WaitOutcome::Signalled;
+                    == chibio_clock::WaitOutcome::Signalled;
                 if let Err(e) = me.commit_now() {
                     tracing::warn!("stop: writing what arrived failed: {e}");
                 }
@@ -488,27 +570,29 @@ impl Datalogger {
         })
     }
 
-    /// Whether a reactor's connection is still open (some device's
-    /// `append`/`publish` came on a connection that hasn't ended).
+    /// Whether a reactor's connection is still open.
     pub fn reactors_connected(&self) -> bool {
-        lock(&self.board).health().devices.iter().any(|d| d.connected)
+        lock(&self.board).reactors_connected()
     }
 
     /// Steps 3 and 4: with `clean` (every reactor's connection reached its
-    /// end and everything was written) the clean-stop mark goes into the
-    /// open experiment's database; then a `PASSIVE` WAL checkpoint.
+    /// end and everything was written) the clean-stop mark; then a
+    /// `PASSIVE` WAL checkpoint.
     pub fn finish_stop(&self, clean: bool) -> Result<()> {
-        let wg = lock(&self.writer);
+        let mut wg = lock(&self.writer);
+        let written = {
+            lock(&self.board).request_commit();
+            self.round(&mut wg).is_ok()
+        };
         let Some(w) = wg.as_ref() else { return Ok(()) };
-        let held = lock(&self.board).plan().iter().any(|p| !p.records.is_empty() || p.checkpoint.is_some());
-        if clean && !held {
+        if clean && written {
             w.db.mark_clean_stop(self.clock.wall())?;
             tracing::info!("{}: clean-stop mark written", w.folder);
         } else {
             tracing::warn!(
                 "{}: no clean-stop mark ({})",
                 w.folder,
-                if held { "not everything was written" } else { "a reactor's stream did not end in time" }
+                if written { "a reactor's stream did not end in time" } else { "not everything was written" }
             );
         }
         w.db.checkpoint_wal()?;
@@ -516,39 +600,25 @@ impl Datalogger {
     }
 
     /// Clean shutdown without waiting for anybody: stops the committer,
-    /// commits what is held and checkpoints the WAL.
+    /// commits and checkpoints the WAL.
     pub fn shutdown(&self) -> Result<()> {
-        self.stop.raise();
-        if let Some(h) = lock(&self.committer).take() {
-            let _ = h.join();
-        }
+        self.stop_committer();
         self.commit_now()?;
         self.checkpoint_wal()?;
         Ok(())
     }
-}
 
-/// Writes `plan` in one transaction (`now`: the commit time per device).
-fn write(
-    db: &mut ExperimentDb,
-    plan: &[PlanItem],
-    now: impl Fn(&DeviceId) -> EpochMs,
-) -> std::result::Result<Vec<CommitReport>, DbError> {
-    let commits: Vec<(&DeviceId, Commit<'_>)> = plan
-        .iter()
-        .map(|p| {
-            (
-                &p.device,
-                Commit {
-                    now: now(&p.device),
-                    run_config: p.run_config.as_ref(),
-                    records: &p.records,
-                    checkpoint: p.checkpoint.as_ref().map(|(_, c)| c),
-                },
-            )
-        })
-        .collect();
-    db.commit_all(&commits)
+    /// The open experiment.
+    pub fn open_folder(&self) -> Option<String> {
+        lock(&self.writer).as_ref().map(|w| w.folder.clone())
+    }
+
+    /// For tests: the stored state of `device` in the open experiment.
+    pub fn stored_state(&self, device: &DeviceId) -> BTreeMap<String, chibio_api::stream::PlainValue> {
+        let Some(folder) = self.open_folder() else { return BTreeMap::new() };
+        let Ok(r) = db::DbReader::open(&self.config.db_path(&folder)) else { return BTreeMap::new() };
+        r.state(device).unwrap_or_default().into_iter().map(|e| (e.key, e.value)).collect()
+    }
 }
 
 /// An experiment folder is one plain path component.
@@ -560,21 +630,12 @@ fn check_folder(folder: &str) -> Result<()> {
     if plain { Ok(()) } else { Err(DataloggerError::BadFolder(folder.into())) }
 }
 
-/// A random 64-bit id (from `/dev/urandom`; time and pid if that fails).
-fn random_incarnation() -> u64 {
+/// A random 64-bit id (from `/dev/urandom`; time if that fails).
+fn random_u64() -> u64 {
+    use std::io::Read;
     let mut b = [0u8; 8];
     if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok() {
         return u64::from_le_bytes(b);
     }
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-    t ^ (u64::from(std::process::id()) << 32)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
-
-/// For the tests: records the board holds per device.
-#[cfg(test)]
-impl Datalogger {
-    fn held(&self, device: &DeviceId) -> (Vec<u64>, Vec<u64>) {
-        lock(&self.board).held(device)
-    }
-}
-

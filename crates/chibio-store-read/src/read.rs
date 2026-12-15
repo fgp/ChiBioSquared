@@ -244,6 +244,10 @@ fn sample_values(conn: &Connection, dev: i64, from: i64, to: i64) -> Result<BTre
         let seq: i64 = r.get(0)?;
         let name: String = r.get(1)?;
         let t: String = r.get(2)?;
+        // NULL: the variable was removed there (fill forward stops).
+        if r.get_ref(3)? == rusqlite::types::ValueRef::Null {
+            continue;
+        }
         let v = value_from(VType::parse(&t)?, r.get_ref(3)?)?;
         out.entry(seq).or_default().insert(name, v);
     }
@@ -364,14 +368,21 @@ impl DbReader {
 
     /// Newest `last_commit_wall` over every device's checkpoints.
     pub fn newest_commit_wall(&self) -> Result<Option<EpochMs>> {
-        crate::checkpoint::newest_commit_wall(&self.conn)
+        crate::state::newest_commit_wall(&self.conn)
     }
 
-    /// The controller checkpoint of `device` (decoded; `None` if it has
-    /// none). [`DbError::BadCheckpoint`] if it does not decode.
-    pub fn checkpoint(&self, device: &DeviceId) -> Result<Option<crate::StoredCheckpoint>> {
+    /// The stored state of `device` (empty if it has none).
+    pub fn state(&self, device: &DeviceId) -> Result<Vec<crate::StoredEntry>> {
         match dev_of(&self.conn, device)? {
-            Some(dev) => crate::checkpoint::read_checkpoint(&self.conn, dev),
+            Some(dev) => crate::state::read_state(&self.conn, dev),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The `state_commits` row of `device`.
+    pub fn state_commit(&self, device: &DeviceId) -> Result<Option<crate::StoredCommit>> {
+        match dev_of(&self.conn, device)? {
+            Some(dev) => crate::state::read_state_commit(&self.conn, dev),
             None => Ok(None),
         }
     }

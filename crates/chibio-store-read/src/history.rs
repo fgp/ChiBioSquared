@@ -10,6 +10,13 @@
 //! The range is found with the index `records_t_exp (dev, t_exp)`;
 //! clock corrections (docs/design.md, "Provisional timestamps and clock corrections") are applied from the `segments` table.
 //!
+//! **Filling forward.** History rows hold only the record variables a
+//! checkpoint changed (proposal-rpc-redesign 5.1), so a variable keeps its
+//! value until its next row: the value before the range starts the series,
+//! and every bucket up to the device's newest record without a value of
+//! its own gets the carried one (`n = 0`). A NULL value (the key was
+//! removed) stops the carry.
+//!
 //! The database lags the reactor by up to one commit interval (60 s).
 //! [`history_with`] adds the records a caller holds in memory (the
 //! reactor's tail today, the datalogger's uncommitted records for the web
@@ -26,7 +33,7 @@ use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 pub use chibio_api::control::{HistoryRange, RangePoint, RangeSeries};
 
 use crate::corrections::{ClockCorrections, TimeState};
@@ -85,6 +92,9 @@ pub struct Acc {
     n: u32,
     tentative: bool,
     unresolved: bool,
+    /// The value at the bucket's latest time (`None`: removed there).
+    last: Option<f64>,
+    last_t: f64,
 }
 
 impl Acc {
@@ -101,6 +111,18 @@ impl Acc {
         self.n += 1;
         self.tentative |= state.is_tentative();
         self.unresolved |= state == TimeState::Unresolved;
+        if self.n == 1 || t >= self.last_t {
+            self.last = Some(v);
+            self.last_t = t;
+        }
+    }
+
+    /// The variable was removed at `t`.
+    pub fn add_null(&mut self, t: f64) {
+        if self.n == 0 || t >= self.last_t {
+            self.last = None;
+            self.last_t = t;
+        }
     }
 }
 
@@ -114,6 +136,10 @@ pub struct Buckets {
     bucket_s: f64,
     max_points: usize,
     acc: Vec<BTreeMap<usize, Acc>>,
+    /// Per series, the value before the range (filled forward).
+    start: Vec<Option<f64>>,
+    /// Fill forward up to this time (the newest record).
+    fill_until: Option<f64>,
 }
 
 impl Buckets {
@@ -136,6 +162,8 @@ impl Buckets {
             bucket_s: (to_t_exp - from_t_exp) / max_points as f64,
             max_points,
             acc: names.iter().map(|_| BTreeMap::new()).collect(),
+            start: names.iter().map(|_| None).collect(),
+            fill_until: None,
         })
     }
 
@@ -154,26 +182,81 @@ impl Buckets {
         self.acc[series].entry(idx).or_default().add(v, t, state);
     }
 
+    /// The variable of `series` was removed at `t` (a NULL history value).
+    pub fn add_null(&mut self, series: usize, t: f64) {
+        if t < self.from || t > self.to {
+            return;
+        }
+        let idx = (((t - self.from) / self.bucket_s).floor() as usize).min(self.max_points - 1);
+        self.acc[series].entry(idx).or_default().add_null(t);
+    }
+
+    /// The value of `series` before the range (filled forward into it).
+    pub fn set_start(&mut self, series: usize, v: Option<f64>) {
+        self.start[series] = v;
+    }
+
+    /// Fill forward up to `t` (the newest record's time).
+    pub fn fill_until(&mut self, t: f64) {
+        self.fill_until = Some(self.fill_until.map_or(t, |u| u.max(t)));
+    }
+
     /// The finished series; `last_seq` goes into the result.
     pub fn finish(self, last_seq: u64) -> HistoryRange {
+        let (from, bucket_s, max_points) = (self.from, self.bucket_s, self.max_points);
+        let any_last = self.acc.iter().filter_map(|b| b.keys().next_back().copied()).max();
+        let until = match self.fill_until {
+            Some(t) if t >= from => Some((((t - from) / bucket_s).floor() as usize).min(max_points - 1)),
+            Some(_) => None,
+            None => any_last,
+        };
+        let until = match (until, any_last) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let series = self
             .names
             .into_iter()
             .zip(self.acc)
-            .map(|(name, buckets)| RangeSeries {
-                name,
-                points: buckets
-                    .into_values()
-                    .map(|a| RangePoint {
-                        t_exp: a.sum_t / a.n as f64,
-                        min: a.min,
-                        max: a.max,
-                        mean: a.sum / a.n as f64,
-                        n: a.n,
-                        tentative: a.tentative,
-                        unresolved: a.unresolved,
-                    })
-                    .collect(),
+            .zip(self.start)
+            .map(|((name, mut buckets), start)| {
+                let mut points = Vec::new();
+                let mut carry = start;
+                for idx in 0..=until.unwrap_or(0) {
+                    if until.is_none() {
+                        break;
+                    }
+                    match buckets.remove(&idx) {
+                        Some(a) => {
+                            if a.n > 0 {
+                                points.push(RangePoint {
+                                    t_exp: a.sum_t / a.n as f64,
+                                    min: a.min,
+                                    max: a.max,
+                                    mean: a.sum / a.n as f64,
+                                    n: a.n,
+                                    tentative: a.tentative,
+                                    unresolved: a.unresolved,
+                                });
+                            }
+                            carry = a.last;
+                        }
+                        None => {
+                            if let Some(v) = carry {
+                                points.push(RangePoint {
+                                    t_exp: from + (idx as f64 + 0.5) * bucket_s,
+                                    min: v,
+                                    max: v,
+                                    mean: v,
+                                    n: 0,
+                                    tentative: false,
+                                    unresolved: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                RangeSeries { name, points }
             })
             .collect();
         HistoryRange { from_t_exp: self.from, to_t_exp: self.to, bucket_s: self.bucket_s, series, last_seq }
@@ -300,6 +383,39 @@ pub fn history_buckets_with(
     let pad = corrections.max_abs_gap_s();
     let (lo, hi) = (from_t_exp - pad, to_t_exp + pad);
 
+    // Filling forward: each variable's value before the range, and the
+    // newest record's time in it.
+    for (&var, &series) in &vars {
+        let v: Option<Option<f64>> = guarded(&conn, lim, || {
+            let r = conn
+                .query_row(
+                    "SELECT sv.value FROM sample_values sv JOIN records r ON r.dev = sv.dev AND r.seq = sv.seq
+                     WHERE sv.dev = ?1 AND sv.var = ?2 AND r.t_exp < ?3 AND r.seq <= ?4
+                     ORDER BY r.t_exp DESC, r.seq DESC LIMIT 1",
+                    params![dev, var, lo, db_last_seq as i64],
+                    |r| {
+                        Ok(match r.get_ref(0)? {
+                            ValueRef::Integer(i) => Some(i as f64),
+                            ValueRef::Real(f) => Some(f),
+                            _ => None,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(r)
+        })?;
+        buckets.set_start(series, v.flatten());
+    }
+    let newest: Option<f64> = guarded(&conn, lim, || {
+        Ok(conn.query_row(
+            "SELECT max(t_exp) FROM records WHERE dev = ?1 AND t_exp <= ?2 AND seq <= ?3",
+            params![dev, hi, db_last_seq as i64],
+            |r| r.get(0),
+        )?)
+    })?;
+    if let Some(t) = newest {
+        buckets.fill_until(t);
+    }
     let var_list = vars.keys().map(i64::to_string).collect::<Vec<_>>().join(",");
     let values_sql = format!(
         "SELECT seq, var, value FROM sample_values WHERE dev = ?1 AND seq BETWEEN ?2 AND ?3 AND var IN ({var_list})"
@@ -327,14 +443,15 @@ pub fn history_buckets_with(
         let (min_seq, max_seq) = recs.iter().fold((i64::MAX, i64::MIN), |(a, b), r| (a.min(r.0), b.max(r.0)));
         let by_seq: HashMap<i64, (f64, bool, i64)> = recs.iter().map(|r| (r.0, (r.1, r.2, r.3))).collect();
         // Their values, in a second short read.
-        let values: Vec<(i64, i64, f64)> = guarded(&conn, lim, || {
+        let values: Vec<(i64, i64, Option<f64>)> = guarded(&conn, lim, || {
             let mut st = conn.prepare(&values_sql)?;
             let mut rows = st.query(params![dev, min_seq, max_seq])?;
             let mut v = Vec::new();
             while let Some(r) = rows.next()? {
                 let x = match r.get_ref(2)? {
-                    ValueRef::Integer(i) => i as f64,
-                    ValueRef::Real(f) => f,
+                    ValueRef::Integer(i) => Some(i as f64),
+                    ValueRef::Real(f) => Some(f),
+                    ValueRef::Null => None,
                     _ => continue,
                 };
                 v.push((r.get(0)?, r.get(1)?, x));
@@ -346,7 +463,10 @@ pub fn history_buckets_with(
                 continue;
             };
             let (t, state) = corrections.apply_t_exp(tentative, segment as u32, t_raw);
-            buckets.add(series, x, t, state);
+            match x {
+                Some(x) => buckets.add(series, x, t, state),
+                None => buckets.add_null(series, t),
+            }
         }
         if (recs.len() as i64) < chunk {
             break;

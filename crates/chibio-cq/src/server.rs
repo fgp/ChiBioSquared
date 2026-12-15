@@ -452,6 +452,35 @@ impl StreamSink {
         }
     }
 
+    /// Pushes one item of a stream's start (proposal 5.2): on a full
+    /// buffer it sleeps `retry` and sends again, and closes the
+    /// subscription only after `give_up` without progress.
+    pub fn push_retrying(&self, body: &[u8], retry: std::time::Duration, give_up: std::time::Duration) -> Result<(), StreamError> {
+        if REPLY_HEADER + body.len() > MAX_MESSAGE {
+            return Err(StreamError::TooLarge);
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let h = ReplyHeader { kind: MsgKind::StreamItem, status: Status::Ok, command: self.command, sender: self.conn.pid, request_id: seq };
+        let msg = wire::encode_reply(&h, body);
+        let since = std::time::Instant::now();
+        loop {
+            if self.conn.is_shut() {
+                return Err(StreamError::Closed);
+            }
+            match self.conn.send(&msg) {
+                Ok(()) => return Ok(()),
+                Err(SendError::TooLarge) => return Err(StreamError::TooLarge),
+                Err(SendError::PeerGone) => return Err(StreamError::Closed),
+                Err(e) if since.elapsed() >= give_up => {
+                    tracing::warn!(conn = self.conn.id, "subscriber made no progress for {give_up:?} ({e}); disconnecting it");
+                    self.conn.shut_down();
+                    return Err(StreamError::Closed);
+                }
+                Err(_) => std::thread::sleep(retry),
+            }
+        }
+    }
+
     /// Whether the subscription is over.
     pub fn is_closed(&self) -> bool {
         self.conn.is_shut()

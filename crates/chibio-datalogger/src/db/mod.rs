@@ -1,6 +1,6 @@
 //! The write side of the experiment database (docs/design.md, "The
-//! experiment database"), without the control runtime: the datalogger, the
-//! reactor (until it sends to the datalogger) and the supervisor use it.
+//! experiment database"), without the control runtime: the datalogger and
+//! the supervisor use it.
 //!
 //! One shared database `experiments/<folder>/experiment.sqlite` per
 //! experiment ([`db_path`]):
@@ -8,8 +8,7 @@
 //! | Handle | Process | Writes |
 //! |---|---|---|
 //! | [`SupervisorDb`] | supervisor | creates the file; the `experiment` row, `devices.name`; the durability tick |
-//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, run config, scripts, records, segments, checkpoints |
-//! | [`ReactorDb`] | one reactor process per device (until WP5) | the same rows of its own device |
+//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows, segments |
 //! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!
 //! # Durability
@@ -19,47 +18,35 @@
 //! [`SupervisorDb::tick`] (every `wal_checkpoint_interval`, 15 min) runs
 //! `PRAGMA wal_checkpoint(PASSIVE)`, which fsyncs the WAL, copies the
 //! committed pages into the database file and fsyncs it: the experiment's one
-//! durability sync. A reactor calls [`ReactorDb::checkpoint_wal`] itself after
-//! its forced commits and every `wal_checkpoint_interval`,
-//! in case the supervisor's tick is missing. The WAL file's size is no signal
+//! durability sync. The datalogger runs its own WAL checkpoints (proposal
+//! 5.1). The WAL file's size is no signal
 //! for that: it never shrinks after a reset (only TRUNCATE shrinks it).
 //!
 //! # Transactions
 //! A writer prepares everything (JSON, validation) before `BEGIN IMMEDIATE`,
 //! so the write lock is held for the inserts only (milliseconds). Other
 //! writers wait up to [`BUSY_TIMEOUT`]. A failed commit is rolled back and
-//! leaves the handle's in-memory state as before: the caller keeps its
-//! buffer and retries the same [`Commit`] later.
+//! leaves the handle's in-memory state as before: the caller keeps what it
+//! holds and retries later.
 
 pub mod schema;
 
 mod convert;
-mod reactor;
 mod supervisor;
 #[cfg(test)]
-mod crash_tests;
-#[cfg(test)]
 pub(crate) mod tests;
-#[cfg(test)]
-mod read_tests;
-#[cfg(test)]
-mod history_tests;
-#[cfg(test)]
-mod checkpoint_tests;
+mod writer;
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-pub use convert::{sanitize_record, validate_record};
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
     BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Result, RunConfig, ScriptFile, ScriptRow, SegmentInfo, VType,
     json_err,
 };
-pub use chibio_store_read::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint};
-pub use chibio_store_read::{CommitReport, Loaded, LoadedCheckpoint};
-pub use reactor::{Commit, ExperimentDb, ReactorDb};
+pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};
 pub use supervisor::{SupervisorDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};
 use chibio_store_read::{check_header, wal_bytes};
 

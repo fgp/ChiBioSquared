@@ -91,7 +91,10 @@ pub struct RecordRow {
     pub data: Option<String>,
 }
 
-pub const RECORD_COLUMNS: &str = "seq, kind, t_wall, t_exp, t_tentative, segment, slot, source, event, data";
+/// `t_exp` and `segment` are NULL for an item without a run context; read
+/// as 0.
+pub const RECORD_COLUMNS: &str =
+    "seq, kind, t_wall, coalesce(t_exp, 0.0), t_tentative, coalesce(segment, 0), slot, source, event, data";
 
 impl RecordRow {
     pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRow> {

@@ -1,0 +1,525 @@
+//! In-process tests of the datalogger's core (proposal 5.1–5.3): the
+//! senders' connections are ids, the database a temporary one.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use chibio_api::ids::DeviceId;
+use chibio_api::stream::{
+    CheckpointArgs, Entry, EventBatch, EventRecord, FlushState, KeyKind, ListenRequest, Meta, PlainValue, StreamItem,
+    ValueBatch, keys,
+};
+use chibio_clock::SystemClock;
+
+use super::*;
+use crate::db::SupervisorDb;
+use crate::db::tests::{meta, script_files};
+
+pub(crate) const DEV: &str = "49163623021729157794";
+pub(crate) const DEV2: &str = "12296622731729157794";
+
+pub(crate) fn dev(s: &str) -> DeviceId {
+    DeviceId::new(s).unwrap()
+}
+
+/// A datalogger on a temporary data root with the experiment open.
+pub(crate) struct Rig {
+    pub _tmp: tempfile::TempDir,
+    pub ds: Arc<Datalogger>,
+    pub folder: String,
+}
+
+impl Rig {
+    pub fn new() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = meta().folder;
+        let cfg = DataloggerConfig { boot_id: "boot-a".into(), ..DataloggerConfig::new(tmp.path()) };
+        let p = cfg.db_path(&folder);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        drop(SupervisorDb::create(&p, &meta(), &script_files()).unwrap());
+        let ds = Datalogger::new(SystemClock::shared(), cfg);
+        ds.open_experiment(&folder).unwrap();
+        Rig { _tmp: tmp, ds, folder }
+    }
+
+    /// The same data root, a new datalogger (a restart).
+    pub fn restart(&mut self) {
+        let cfg = self.ds.config().clone();
+        self.ds = Datalogger::new(SystemClock::shared(), cfg);
+        self.ds.open_experiment(&self.folder).unwrap();
+    }
+
+    pub fn reader(&self) -> chibio_store_read::DbReader {
+        chibio_store_read::DbReader::open(&self.ds.config().db_path(&self.folder)).unwrap()
+    }
+
+    pub fn stored(&self, device: &str) -> BTreeMap<String, PlainValue> {
+        self.reader().state(&dev(device)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+    }
+
+    /// The history values of `device`: (seq, var, value).
+    pub fn history(&self, device: &str) -> Vec<(u64, String, Option<f64>)> {
+        let r = self.reader();
+        let mut st = r
+            .connection()
+            .prepare(
+                "SELECT sv.seq, v.name, sv.value FROM sample_values sv JOIN variables v ON v.var = sv.var
+                 JOIN devices d ON d.dev = sv.dev WHERE d.device_id = ?1 ORDER BY sv.seq, v.name",
+            )
+            .unwrap();
+        st.query_map([device], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get::<_, Option<f64>>(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The events of `device`: (seq, event).
+    pub fn events(&self, device: &str) -> Vec<(u64, String)> {
+        let r = self.reader();
+        let mut st = r
+            .connection()
+            .prepare(
+                "SELECT r.seq, r.event FROM records r JOIN devices d ON d.dev = r.dev
+                 WHERE d.device_id = ?1 AND r.kind = 1 ORDER BY r.seq",
+            )
+            .unwrap();
+        st.query_map([device], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))).unwrap().collect::<std::result::Result<_, _>>().unwrap()
+    }
+}
+
+/// A sender: connection `conn` of `device`'s thread `thread`.
+pub(crate) struct Tx<'a> {
+    pub ds: &'a Datalogger,
+    pub conn: ConnId,
+}
+
+pub(crate) fn connect<'a>(ds: &'a Datalogger, conn: ConnId, device: &str, thread: &str, instance: u64) -> Tx<'a> {
+    let (old, start_over) = ds.hello(conn, &format!("reactor-{device}/{thread}"), instance);
+    for c in old {
+        ds.closed(c);
+    }
+    if start_over {
+        ds.start_over(conn);
+    }
+    Tx { ds, conn }
+}
+
+pub(crate) fn rec_meta() -> Meta {
+    let mut m = Meta::new(KeyKind::Output { persist: true });
+    m.record = true;
+    m
+}
+
+impl Tx<'_> {
+    pub fn set(&self, version: u64, key: &str, value: impl Into<PlainValue>) -> &Self {
+        let mut e = Entry::set(key, value).at(version);
+        if key.starts_with(keys::VAR) {
+            e.meta = Some(rec_meta());
+        }
+        self.ds.value(self.conn, ValueBatch { entries: vec![e] });
+        self
+    }
+
+    pub fn plain(&self, version: u64, key: &str, value: impl Into<PlainValue>) -> &Self {
+        let mut e = Entry::set(key, value).at(version);
+        e.meta = Some(Meta::new(KeyKind::Output { persist: true }));
+        self.ds.value(self.conn, ValueBatch { entries: vec![e] });
+        self
+    }
+
+    pub fn remove(&self, version: u64, key: &str) -> &Self {
+        self.ds.value(self.conn, ValueBatch { entries: vec![Entry::remove(key).at(version)] });
+        self
+    }
+
+    pub fn event(&self, name: &str) -> &Self {
+        let r = EventRecord { source: "test".into(), event: name.into(), data: serde_json::json!({}) };
+        self.ds.event(self.conn, EventBatch { records: vec![r] });
+        self
+    }
+
+    pub fn checkpoint(&self) -> &Self {
+        assert!(self.ds.checkpoint(self.conn, CheckpointArgs::default()).is_empty());
+        self
+    }
+
+    /// A commit checkpoint, with the other connections "read" at once.
+    pub fn commit(&self, sync: bool) -> &Self {
+        let others = self.ds.checkpoint(self.conn, CheckpointArgs { commit: true, sync });
+        if !others.is_empty() {
+            self.ds.finish_checkpoint(self.conn);
+        }
+        self
+    }
+
+    /// Joins `folder` with `generation`.
+    pub fn join(&self, v: u64, folder: &str, generation: i64) -> &Self {
+        self.set(v, keys::RUN_EXPERIMENT, folder.to_string()).set(v + 1, keys::RUN_GENERATION, generation)
+    }
+}
+
+/// A subscriber collecting what it gets.
+#[derive(Clone, Default)]
+pub(crate) struct Collect(pub Arc<Mutex<Vec<StreamItem>>>);
+
+impl Subscriber for Collect {
+    fn deliver(&mut self, item: &Arc<Item>) -> Delivery {
+        self.0.lock().unwrap().push(item.get().clone());
+        Delivery::Sent
+    }
+}
+
+impl Collect {
+    pub fn take(&self) -> Vec<StreamItem> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+fn listen(ds: &Datalogger) -> Collect {
+    let c = Collect::default();
+    ds.listen(&ListenRequest::default(), Box::new(c.clone())).unwrap();
+    c
+}
+
+fn values_of(items: &[StreamItem]) -> Vec<(String, Option<PlainValue>)> {
+    items
+        .iter()
+        .flat_map(|i| match i {
+            StreamItem::Values { device: Some(_), entries } => entries.iter().map(|e| (e.key.clone(), e.value.clone())).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_commit_checkpoint_commits_exactly_its_state_and_holds_what_follows() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 7).set(3, "var/a.x", 1i64).commit(true);
+    assert!(rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))));
+    assert!(rig.ds.inspect(|b| b.plan().sync), "a sync commit checkpoint runs with synchronous=FULL");
+    let sub = listen(&rig.ds);
+    sub.take();
+    c.set(4, "var/a.x", 2i64).event("later").checkpoint();
+    assert_eq!(rig.ds.inspect(|b| b.held_of(&Some(dev(DEV)))), 3);
+    assert!(values_of(&sub.take()).is_empty(), "held items are not relayed");
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(1), "the commit holds exactly the checkpoint's state");
+    let after = sub.take();
+    let first_committed = after.iter().position(|i| matches!(i, StreamItem::Committed { .. })).unwrap();
+    let first_value = after.iter().position(|i| matches!(i, StreamItem::Values { .. })).unwrap();
+    assert!(first_committed < first_value, "the later items come after the commit: {after:?}");
+    assert_eq!(values_of(&after), vec![("var/a.x".into(), Some(PlainValue::Int(2)))]);
+    assert!(!rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))));
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(2));
+    assert_eq!(rig.events(DEV).len(), 1);
+}
+
+#[test]
+fn a_commit_checkpoint_naming_no_open_experiment_holds_nothing() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.set(1, "var/a.x", 1i64).commit(true);
+    assert!(!rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))));
+    c.join(2, "another", 1).commit(false);
+    assert!(!rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))));
+    // An idle reactor's state and events are relayed, never written or held.
+    let sub = listen(&rig.ds);
+    c.event("idle").set(5, "var/a.x", 2i64).checkpoint();
+    let items = sub.take();
+    assert!(items.iter().any(|i| matches!(i, StreamItem::Events { records, .. } if records[0].event == "idle")));
+    rig.ds.commit_now().unwrap();
+    assert!(rig.stored(DEV).is_empty());
+    assert!(rig.events(DEV).is_empty());
+}
+
+#[test]
+fn the_higher_version_wins_whatever_the_order_also_a_removal() {
+    let rig = Rig::new();
+    let a = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    let b = connect(&rig.ds, 11, DEV, "s1", 1);
+    a.set(5, "var/a.k", 5i64).checkpoint();
+    b.set(3, "var/a.k", 3i64).checkpoint();
+    assert_eq!(rig.ds.inspect(|x| x.state_of(&Some(dev(DEV))))["var/a.k"], PlainValue::Int(5));
+    // A removal (6) against an older value (4) arriving after it.
+    a.remove(6, "var/a.k").checkpoint();
+    b.set(4, "var/a.k", 4i64).checkpoint();
+    assert!(!rig.ds.inspect(|x| x.state_of(&Some(dev(DEV)))).contains_key("var/a.k"));
+}
+
+#[test]
+fn the_consistent_state_combines_the_connections_checkpoints() {
+    let rig = Rig::new();
+    let a = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    let b = connect(&rig.ds, 11, DEV, "s1", 1);
+    a.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    b.set(4, "var/b.y", 2i64);
+    assert!(!rig.ds.inspect(|x| x.state_of(&Some(dev(DEV)))).contains_key("var/b.y"), "pending until its checkpoint");
+    b.checkpoint();
+    let s = rig.ds.inspect(|x| x.state_of(&Some(dev(DEV))));
+    assert_eq!((s["var/a.x"].clone(), s["var/b.y"].clone()), (PlainValue::Int(1), PlainValue::Int(2)));
+    // A commit checkpoint on `a` asks for `b` to be read first.
+    b.set(5, "var/b.y", 3i64).checkpoint();
+    assert_eq!(rig.ds.checkpoint(10, CheckpointArgs { commit: true, sync: false }), vec![11]);
+    // What `b` sent before (read now) goes in; then the commit checkpoint.
+    b.set(6, "var/b.y", 4i64).checkpoint();
+    rig.ds.finish_checkpoint(10);
+    b.set(7, "var/b.y", 5i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/b.y"], PlainValue::Int(4));
+}
+
+#[test]
+fn flush_waits_for_a_holding_device() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).commit(false);
+    c.set(4, "var/a.x", 2i64).checkpoint();
+    let (tx, rx) = std::sync::mpsc::channel();
+    rig.ds.flush(Box::new(move |r| tx.send(r).unwrap()));
+    assert!(rx.try_recv().is_err());
+    rig.ds.commit_now().unwrap();
+    // The marker came out behind the held items; one more commit for them.
+    assert!(rx.try_recv().is_err());
+    rig.ds.commit_now().unwrap();
+    let r = rx.try_recv().unwrap().unwrap();
+    assert_eq!(r.devices[&dev(DEV)], FlushState::Committed);
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(2));
+    // A device without a checkpoint: no state.
+    connect(&rig.ds, 20, DEV2, "coordinator", 1);
+    let rx = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        rig.ds.flush(Box::new(move |r| tx.send(r).unwrap()));
+        rx
+    };
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rx.try_recv().unwrap().unwrap().devices[&dev(DEV2)], FlushState::NoState);
+}
+
+#[test]
+fn the_end_of_a_connection_commits_its_events_and_last_checkpoint() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    // Killed between a checkpoint and later updates.
+    c.set(4, "var/a.x", 2i64).event("after");
+    rig.ds.closed(10);
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(1), "the update after the last checkpoint is dropped");
+    assert_eq!(rig.events(DEV).iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), vec!["after"]);
+    // Reconnecting (a new instance) doesn't discard what was stored.
+    let c = connect(&rig.ds, 12, DEV, "coordinator", 2);
+    c.set(1, "var/b.y", 1i64);
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(1));
+    assert!(rig.ds.inspect(|b| b.state_of(&Some(dev(DEV)))).is_empty(), "the new instance starts over");
+}
+
+#[test]
+fn a_new_generation_replaces_the_rows_and_removed_keys_go() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).plain(4, "run/timer/s/tick", 10i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert!(rig.stored(DEV).contains_key("run/timer/s/tick"));
+    // The timer fired: its key is removed.
+    c.remove(5, "run/timer/s/tick").checkpoint();
+    assert!(!rig.ds.inspect(|b| b.state_of(&Some(dev(DEV)))).contains_key("run/timer/s/tick"));
+    rig.ds.commit_now().unwrap();
+    assert!(!rig.stored(DEV).contains_key("run/timer/s/tick"));
+    // A later join without `var/a.x` in its keys.
+    let c = connect(&rig.ds, 11, DEV, "coordinator", 2);
+    c.join(1, &rig.folder, 2).set(3, "var/b.y", 1i64).checkpoint();
+    // The old connection's end held the device behind its commit: one
+    // commit for it, one for the new state.
+    rig.ds.commit_now().unwrap();
+    rig.ds.commit_now().unwrap();
+    let s = rig.stored(DEV);
+    assert!(!s.contains_key("var/a.x") && s.contains_key("var/b.y"), "{s:?}");
+}
+
+#[test]
+fn nothing_is_written_before_the_coordinators_first_checkpoint() {
+    let rig = Rig::new();
+    let s1 = connect(&rig.ds, 11, DEV, "s1", 1);
+    s1.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert!(rig.stored(DEV).is_empty(), "a partial set is never stored");
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.set(4, "var/b.y", 2i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV).len(), 4);
+}
+
+#[test]
+fn history_rows_follow_the_record_rules() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).set(4, "var/a.y", 1.5).plain(5, "var/a.n", 3i64);
+    c.set(6, "var/a.m", PlainValue::Array(vec![PlainValue::Int(1)])).checkpoint();
+    // A checkpoint changing nothing recorded: no row, no number.
+    c.plain(7, "var/a.n", 4i64).checkpoint();
+    c.set(8, "var/a.x", 2i64).checkpoint();
+    c.set(9, "var/a.x", 2i64).checkpoint(); // the same value: no row
+    c.remove(10, "var/a.y").checkpoint();
+    // A new segment writes every record variable.
+    c.plain(11, keys::RUN_SEGMENT, 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let h = rig.history(DEV);
+    let seqs: Vec<u64> = h.iter().map(|x| x.0).collect();
+    assert_eq!(
+        h.iter().map(|(_, n, v)| (n.as_str(), *v)).collect::<Vec<_>>(),
+        vec![("a.x", Some(1.0)), ("a.y", Some(1.5)), ("a.x", Some(2.0)), ("a.y", None), ("a.x", Some(2.0))],
+        "non-scalar and non-record variables get no rows: {h:?}"
+    );
+    assert_eq!(seqs, vec![1, 1, 2, 3, 4], "numbered without gaps");
+    // Filling forward in the reader: a.x has a value in every bucket.
+    let range = chibio_store_read::history_range(
+        &rig.ds.config().db_path(&rig.folder),
+        &dev(DEV),
+        &["a.x".into()],
+        -1.0,
+        1.0e6,
+        10,
+    );
+    // Without a time base the rows have no experiment time: none in range.
+    assert!(range.unwrap().series[0].points.is_empty());
+}
+
+#[test]
+fn times_follow_the_time_base_and_tentative_wall_times_are_corrected() {
+    let rig = Rig::new();
+    let sub = listen(&rig.ds);
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    let base = rig.ds.stamp().t_mono;
+    let mut tb = BTreeMap::new();
+    tb.insert("exp".to_string(), PlainValue::Float(100.0));
+    tb.insert("mono_ns".to_string(), PlainValue::Int(base));
+    tb.insert("boot_id".to_string(), PlainValue::String("boot-a".into()));
+    c.join(1, &rig.folder, 1).plain(3, keys::RUN_TIME_BASE, PlainValue::Map(tb)).plain(4, keys::RUN_SEGMENT, 2i64);
+    c.event("e1");
+    let items = sub.take();
+    let rec = items
+        .iter()
+        .find_map(|i| match i {
+            StreamItem::Events { records, .. } => Some(records[0].clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(rec.t_exp.unwrap() >= 100.0 && rec.t_exp.unwrap() < 101.0, "{rec:?}");
+    assert_eq!(rec.segment, Some(2), "the pending segment applies");
+    assert!(rec.t_tentative, "tentative before the first system state");
+    // The supervisor says the clock is trusted: corrected at the next commit.
+    let (_, so) = rig.ds.hello(99, "supervisor/watch", 5);
+    if so {
+        rig.ds.start_over(99);
+    }
+    let mut t = BTreeMap::new();
+    t.insert("trusted".to_string(), PlainValue::Bool(true));
+    rig.ds.value(99, ValueBatch { entries: vec![Entry::set("system/time", PlainValue::Map(t)).at(1)] });
+    c.event("e2");
+    rig.ds.commit_now().unwrap();
+    let r = rig.reader();
+    let tentative: i64 = r.connection().query_row("SELECT count(*) FROM records WHERE t_tentative", [], |x| x.get(0)).unwrap();
+    assert_eq!(tentative, 0);
+}
+
+#[test]
+fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
+    let mut rig = Rig::new();
+    {
+        let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+        c.join(1, &rig.folder, 1).event("a").event("b").checkpoint();
+        rig.ds.commit_now().unwrap();
+    }
+    // Killed: no clean-stop mark.
+    rig.restart();
+    rig.ds.commit_now().unwrap();
+    let ev = rig.events(DEV);
+    assert_eq!(ev, vec![(1, "a".into()), (2, "b".into()), (3, RECORDS_LOST.into())]);
+    {
+        let c = connect(&rig.ds, 10, DEV, "coordinator", 2);
+        c.join(1, &rig.folder, 1).event("c").checkpoint();
+    }
+    rig.ds.closed(10);
+    rig.ds.begin_stop();
+    rig.ds.finish_stop(true).unwrap();
+    rig.restart();
+    rig.ds.commit_now().unwrap();
+    let ev = rig.events(DEV);
+    assert_eq!(ev.last().unwrap(), &(4, "c".to_string()), "a clean stop marks nothing: {ev:?}");
+}
+
+#[test]
+fn every_stream_starts_with_reset_and_the_full_state() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    for _ in 0..2 {
+        let items = rig.ds.snapshot(&ListenRequest::default());
+        assert_eq!(items[0], StreamItem::Reset);
+        assert!(matches!(items[1], StreamItem::Start { .. }));
+        assert!(matches!(&items[2], StreamItem::DeviceStart(d) if d.device == dev(DEV) && d.connected));
+        assert!(values_of(&items).contains(&("var/a.x".into(), Some(PlainValue::Int(1)))));
+        assert!(items.iter().any(|i| matches!(i, StreamItem::Checkpoint(_))));
+    }
+}
+
+#[test]
+fn a_thread_reconnecting_has_its_old_connection_read_first_a_new_instance_starts_over() {
+    let rig = Rig::new();
+    connect(&rig.ds, 10, DEV, "coordinator", 1).join(1, &rig.folder, 1).checkpoint();
+    connect(&rig.ds, 11, DEV, "s1", 1).set(3, "var/a.x", 1i64).checkpoint();
+    // The same thread again, same instance: only its old connection.
+    assert_eq!(rig.ds.hello(12, &format!("reactor-{DEV}/s1"), 1), (vec![11], false));
+    // A restarted reactor: all old connections, then the start-over.
+    let (old, so) = rig.ds.hello(13, &format!("reactor-{DEV}/coordinator"), 2);
+    assert_eq!((old, so), (vec![10, 11, 12], true));
+}
+
+#[test]
+fn a_full_queue_stops_reading_until_a_commit_makes_room() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).checkpoint();
+    // Another writer holds the database.
+    let blocker = rusqlite::Connection::open(rig.ds.config().db_path(&rig.folder)).unwrap();
+    blocker.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let big = "x".repeat(1000);
+    let mut n = 0;
+    while !rig.ds.paused() {
+        let r = EventRecord { source: "t".into(), event: "e".into(), data: serde_json::json!({ "x": big }) };
+        rig.ds.event(10, EventBatch { records: vec![r] });
+        n += 1;
+        assert!(n < 100_000);
+    }
+    assert!(rig.ds.commit_now().is_err());
+    assert!(!rig.ds.health().healthy);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    rig.ds.commit_now().unwrap();
+    assert!(!rig.ds.paused());
+    assert_eq!(rig.events(DEV).len(), n);
+}
+
+#[test]
+fn system_events_are_stored_only_with_an_experiment_open() {
+    let rig = Rig::new();
+    let (_, so) = rig.ds.hello(99, "supervisor/watch", 5);
+    if so {
+        rig.ds.start_over(99);
+    }
+    let fault = |name: &str| EventBatch { records: vec![EventRecord { source: "system".into(), event: name.into(), data: serde_json::json!({}) }] };
+    rig.ds.event(99, fault("fault_open"));
+    rig.ds.close_experiment(&rig.folder).unwrap();
+    let sub = listen(&rig.ds);
+    rig.ds.event(99, fault("fault_closed"));
+    assert!(sub.take().iter().any(|i| matches!(i, StreamItem::Events { device: None, records } if records[0].event == "fault_closed")));
+    rig.ds.commit_now().unwrap();
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    rig.ds.commit_now().unwrap();
+    let ev: Vec<String> = rig.events("system").into_iter().map(|e| e.1).filter(|e| e != RECORDS_LOST).collect();
+    assert_eq!(ev, vec!["fault_open"]);
+}

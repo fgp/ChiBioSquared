@@ -167,8 +167,8 @@ thread_local! {
 /// exits): no lock, no sender or connect thread. A live send is
 /// non-blocking; `EAGAIN` loses it and closes the connection, and the
 /// thread's next send reconnects. After a (re)connect the thread sends,
-/// blocking, its hello, a `records_lost` event if it dropped events, its
-/// full state (the callback's entries and its kept removals) in slices,
+/// blocking, its hello, its full state (the callback's entries and its
+/// kept removals) in slices, a `records_lost` event if it dropped events,
 /// its own update, its kept events and (with checkpoints) a checkpoint.
 /// Share it with `Arc`.
 #[derive(Debug)]
@@ -318,10 +318,14 @@ impl DataStream {
         if let Some(f) = &self.opts.on_connect {
             f(thread, fd.as_fd());
         }
-        // What goes out, in order, blocking: the records_lost event, the
-        // full state with the kept removals, the update, the kept events,
-        // the checkpoint.
+        // What goes out, in order, blocking: the full state with the kept
+        // removals, a records_lost event if events were dropped (after the
+        // full state, so that a restarted datalogger knows the device's run
+        // when it numbers it), the update, the kept events, the checkpoint.
         let mut msgs = Vec::new();
+        let mut full = full_state();
+        full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
+        msgs.extend(batch_messages(full, Vec::new(), None));
         if ts.dropped > 0 {
             let data = RecordsLostData { count: Some(ts.dropped), from: ts.dropped_from, to: ts.dropped_to };
             let source = if self.opts.checkpoints { SOURCE_REACTOR } else { SOURCE_SYSTEM };
@@ -332,9 +336,6 @@ impl DataStream {
             };
             msgs.extend(batch_messages(Vec::new(), vec![lost], None));
         }
-        let mut full = full_state();
-        full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
-        msgs.extend(batch_messages(full, Vec::new(), None));
         let mut events: Vec<EventRecord> = ts.unsent.iter().map(|(e, _)| e.clone()).collect();
         events.extend(batch.events.iter().cloned());
         let checkpoint = if self.opts.checkpoints { Some(batch.checkpoint.unwrap_or_default()) } else { None };

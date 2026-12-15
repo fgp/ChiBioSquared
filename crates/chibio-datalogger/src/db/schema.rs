@@ -82,15 +82,22 @@ CREATE TABLE segments (
   PRIMARY KEY (dev, segment)
 ) STRICT, WITHOUT ROWID;
 
--- The data stream; kind: 0 sample, 1 event, 2 clock_confirmed, 3 clock_unresolved.
+-- The data stream (proposal-rpc-redesign 5.1): numbered per device by the
+-- datalogger. kind: 0 a history row (its values in sample_values), 1 an
+-- event (2 and 3, phase A's clock records, are no longer written). t_mono
+-- (CLOCK_MONOTONIC, ns) and boot_id when the datalogger read it: the
+-- tentative wall times of the current boot are corrected from them once the
+-- clock is trusted. t_exp and segment are NULL without a run context.
 CREATE TABLE records (
   dev INTEGER NOT NULL REFERENCES devices,
   seq INTEGER NOT NULL,
   kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 3),
   t_wall INTEGER NOT NULL,
-  t_exp REAL NOT NULL,
+  t_mono INTEGER NOT NULL DEFAULT 0,
+  boot_id TEXT NOT NULL DEFAULT '',
+  t_exp REAL,
   t_tentative INTEGER NOT NULL,
-  segment INTEGER NOT NULL,
+  segment INTEGER,
   slot TEXT,
   source TEXT NOT NULL,
   event TEXT,
@@ -99,6 +106,7 @@ CREATE TABLE records (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX records_event ON records(dev, event) WHERE event IS NOT NULL;
 CREATE INDEX records_t_exp ON records(dev, t_exp);
+CREATE INDEX records_tentative ON records(boot_id) WHERE t_tentative;
 
 CREATE TABLE variables (
   var INTEGER PRIMARY KEY,
@@ -107,22 +115,43 @@ CREATE TABLE variables (
   UNIQUE (name, type)
 ) STRICT;
 
+-- History: only the record variables a checkpoint changed (all of them at
+-- the first checkpoint after the device's state started over and the first
+-- of a segment). Readers fill forward; a NULL value ends a variable (its key
+-- was removed).
 CREATE TABLE sample_values (
   dev INTEGER NOT NULL,
   seq INTEGER NOT NULL,
   var INTEGER NOT NULL REFERENCES variables,
-  value ANY NOT NULL,
+  value ANY,
   PRIMARY KEY (dev, seq, var),
   FOREIGN KEY (dev, seq) REFERENCES records
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX sample_values_var ON sample_values(dev, var, seq);
 
--- Controller checkpoint: one row per device, overwritten in place; `data` is
--- the zlib-compressed JSON of the whole checkpoint (chibio_store_read::checkpoint).
-CREATE TABLE checkpoints (
+-- A device's consistent state as of its last commit (proposal 5.1): one row
+-- per key. Scalars as SQLite values, arrays and maps as JSON text; meta the
+-- key's metadata as JSON. All rows of a device are replaced at the first
+-- write after its run/generation changed.
+CREATE TABLE state (
+  dev INTEGER NOT NULL REFERENCES devices,
+  key TEXT NOT NULL,
+  value ANY,
+  meta TEXT,
+  PRIMARY KEY (dev, key)
+) STRICT, WITHOUT ROWID;
+
+-- The checkpoint the stored state is from: the highest seq given before it,
+-- its stamps, and when it was written.
+CREATE TABLE state_commits (
   dev INTEGER PRIMARY KEY REFERENCES devices,
-  written_at INTEGER NOT NULL,
-  last_record_seq INTEGER NOT NULL,
-  data BLOB NOT NULL
+  seq INTEGER NOT NULL,
+  t_wall INTEGER NOT NULL,
+  t_mono INTEGER NOT NULL,
+  boot_id TEXT NOT NULL,
+  t_exp REAL,
+  t_tentative INTEGER NOT NULL,
+  written_at INTEGER NOT NULL
 ) STRICT;
 
 -- The datalogger's clean-stop mark (proposal 5.3): written when it stopped
@@ -134,9 +163,10 @@ CREATE TABLE clean_stop (
   at INTEGER NOT NULL
 ) STRICT;
 
--- Sample values with the clock corrections applied and the epoch, as in the
--- CSV export: 0 if the time is known, else the number (1, 2, ...) of the
--- segment among those whose times are provisional.
+-- History values (changes only: fill forward) with the clock corrections
+-- applied and the epoch, as in the CSV export: 0 if the time is known, else
+-- the number (1, 2, ...) of the segment among those whose times are
+-- provisional.
 CREATE VIEW samples AS
 SELECT d.device_id AS device_id,
        coalesce(d.name, d.device_id) AS reactor,

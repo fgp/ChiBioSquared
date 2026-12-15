@@ -437,6 +437,16 @@ impl SystemClock {
     }
 }
 
+/// The kernel's boot ID (`/proc/sys/kernel/random/boot_id`), read once;
+/// empty if it can't be read. Monotonic times ([`Clock::mono_ns`]) are
+/// comparable between processes only within one boot.
+pub fn boot_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
+    })
+}
+
 impl Clock for SystemClock {
     fn now(&self) -> MonoTime {
         let d = Instant::now().saturating_duration_since(process_origin());

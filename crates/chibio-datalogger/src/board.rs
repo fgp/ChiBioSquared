@@ -1,489 +1,999 @@
-//! The board: the datalogger's memory (docs/proposal-rpc-redesign.md, 6.1).
-//! No I/O and no lock of its own: [`Datalogger`](crate::Datalogger) keeps it
-//! behind one mutex, which nothing holds while it writes to the database.
-//!
-//! Per device it holds the records of the open experiment (uncommitted ones,
-//! and a window of committed ones), the newest checkpoint, and the newest
-//! state; besides, the supervisor's `SystemPublish` and the subscribers.
+//! The board (proposal 5.1, 5.2): the datalogger's memory, without locks
+//! or I/O. Per device the consistent state (with the removed keys'
+//! versions), per connection the updates since its last checkpoint, the
+//! held queue behind a commit checkpoint, the uncommitted rows (events and
+//! history rows) and a window of committed ones; the system state; the
+//! subscribers.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
-use chibio_api::control::ReactorStatus;
-use chibio_api::data::{Record, RecordsLost, RecordsLostReason};
-use chibio_api::ids::DeviceId;
-use chibio_api::vars::VarEntry;
-use chibio_clock::{EpochMs, MonoTime};
-use chibio_store_read::{
-    CheckpointData, CommitReport, DataloggerHealth, DeviceHealth, DeviceStart, ListenRequest, RunConfig,
-    ScriptStateMap, StatePublish, StreamItem, SystemPublish,
+use chibio_api::ids::{DeviceId, Slot};
+use chibio_api::limits::{MAX_BOARD_DEVICES, MAX_HELD_BYTES};
+use chibio_api::stream::{
+    CheckpointArgs, CheckpointItem, DeviceStart, Entry, EventRecord, FlushReport, FlushState, HistoryItem, KeyKind,
+    ListenRequest, Meta, PlainValue, Record, SOURCE_DATALOGGER, StreamItem, keys,
 };
+use chibio_api::vars::{Value, VarName};
+use chibio_clock::EpochMs;
 
-use crate::db::sanitize_record;
-use crate::items::{Delivery, Item, Subscriber, records_items, state_items};
+use crate::db::{DeviceWrite, Row, RowBody, RowTimes, StateCommit};
+use crate::items::{Delivery, Item, Subscriber};
 
-/// Identifies a subscription ([`Datalogger::unlisten`](crate::Datalogger::unlisten)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SubscriberId(u64);
+/// A connection of the stack listener (the transport's id).
+pub type ConnId = u64;
 
-/// A device's current state, merged from its `StatePublish`es.
-#[derive(Clone, Debug, Default)]
-struct State {
+/// A device on the board; `None` is the system (the supervisor's state and
+/// events; numbered and stored as the device `system`).
+pub type DevKey = Option<DeviceId>;
+
+/// The device id the system's rows are stored under.
+pub fn system_device() -> DeviceId {
+    DeviceId::new("system").expect("a valid device id")
+}
+
+/// When the datalogger read an item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stamp {
+    pub t_wall: EpochMs,
+    pub t_mono: i64,
+}
+
+/// What a sender's connection carries, in the order read.
+#[derive(Clone, Debug)]
+pub enum Input {
+    Values(Vec<Entry>),
+    Events(Vec<EventRecord>),
+    Checkpoint(CheckpointArgs),
+    /// The connection ended.
+    End,
+    /// A new incarnation of the sender: the device's state starts over.
+    StartOver,
+    /// A `flush` barrier's marker.
+    Barrier(u64),
+}
+
+impl Input {
+    /// Its share of the byte bound.
+    fn bytes(&self) -> usize {
+        match self {
+            Input::Values(es) => es.iter().map(entry_bytes).sum(),
+            Input::Events(es) => es.iter().map(|e| e.source.len() + e.event.len() + e.data.to_string().len() + 16).sum(),
+            _ => 16,
+        }
+    }
+}
+
+fn entry_bytes(e: &Entry) -> usize {
+    e.key.len() + e.value.as_ref().map_or(1, PlainValue::encoded_len) + e.meta.as_ref().map_or(0, |m| m.text_bytes() + 64) + 16
+}
+
+fn row_bytes(r: &Row) -> usize {
+    64 + match &r.body {
+        RowBody::Event { source, event, data } => source.len() + event.len() + data.to_string().len(),
+        RowBody::History { values } => values.iter().map(|(n, _)| n.len() + 16).sum(),
+    }
+}
+
+/// One key of a device's consistent state.
+#[derive(Clone, Debug)]
+struct KeyState {
+    /// `None`: removed (kept for its version until `waiting` is empty).
+    value: Option<PlainValue>,
     version: u64,
-    variables: BTreeMap<String, VarEntry>,
-    status: Option<ReactorStatus>,
-    script_states: BTreeMap<String, ScriptStateMap>,
+    meta: Option<Meta>,
+    /// The connections that haven't checkpointed since the removal.
+    waiting: BTreeSet<ConnId>,
 }
 
-impl State {
-    /// Latest value wins; `full` replaces everything.
-    fn apply(&mut self, p: &StatePublish) {
-        if p.full {
-            *self = State::default();
-        }
-        self.version = p.version;
-        for v in &p.variables {
-            self.variables.insert(v.meta.name.as_str().to_string(), v.clone());
-        }
-        if let Some(s) = &p.status {
-            self.status = Some(s.clone());
-        }
-        for (name, s) in &p.script_states {
-            self.script_states.insert(name.clone(), s.clone());
-        }
-    }
-
-    fn snapshot(&self, device: &DeviceId) -> StatePublish {
-        StatePublish {
-            device: device.clone(),
-            version: self.version,
-            full: true,
-            variables: self.variables.values().cloned().collect(),
-            status: self.status.clone(),
-            script_states: self.script_states.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        }
-    }
-}
-
-/// One device.
+/// A sender's connection.
 #[derive(Debug)]
+struct Conn {
+    dev: DevKey,
+    name: String,
+    /// The coordinator's connection: its checkpoint holds the whole keyed
+    /// view.
+    coordinator: bool,
+    /// Updates since its last checkpoint, newest version per key.
+    pending: BTreeMap<String, Entry>,
+}
+
+/// A held item.
+#[derive(Debug)]
+struct Held {
+    conn: ConnId,
+    input: Input,
+    stamp: Stamp,
+    bytes: usize,
+}
+
+/// A device on the board.
+#[derive(Debug, Default)]
 struct Dev {
-    // --- records of the open experiment ---
-    /// One above the highest `seq` accounted for (received, committed, or
-    /// covered by a gap marker).
-    next_expected: u64,
-    /// Everything up to it is in the database.
+    /// The sender process's instance.
+    instance: Option<u64>,
+    conns: BTreeSet<ConnId>,
+    state: BTreeMap<String, KeyState>,
+    /// A checkpoint since the state started over.
+    has_state: bool,
+    /// The coordinator checkpointed since the state started over: the
+    /// state may be written.
+    writable: bool,
+    /// Keys changed since they were last written, with the change's tick.
+    dirty: BTreeMap<String, u64>,
+    /// Replace all of the device's rows at the next write.
+    replace_all: bool,
+    written_generation: Option<PlainValue>,
+    /// History: the last value given per record variable.
+    hist_prev: BTreeMap<String, Option<Value>>,
+    hist_all: bool,
+    hist_segment: Option<Option<u32>>,
+    next_seq: u64,
     committed_seq: u64,
-    /// Records up to it are no longer on the board (only in the database).
-    evicted_upto: u64,
-    /// Committed records, with the time of their commit, for at least the
-    /// window (two commit intervals).
-    window: VecDeque<(MonoTime, Record)>,
-    uncommitted: Vec<Record>,
-    /// The newest checkpoint not committed yet, with its generation (to
-    /// tell whether a commit wrote this one or an older one).
-    checkpoint: Option<(u64, CheckpointData)>,
-    // --- state, independent of the experiment ---
-    state: Option<State>,
-    connected: bool,
+    uncommitted: Vec<(Row, usize)>,
+    /// Committed rows, with the monotonic time of their commit.
+    window: VecDeque<(i64, Row)>,
+    last_checkpoint: Option<CheckpointItem>,
+    commit_stamp: Option<StateCommit>,
+    held: VecDeque<Held>,
+    /// Holding behind the commit with this ticket.
+    hold: Option<u64>,
 }
 
 impl Dev {
-    fn new(db_last_seq: u64) -> Dev {
-        Dev {
-            next_expected: db_last_seq + 1,
-            committed_seq: db_last_seq,
-            evicted_upto: db_last_seq,
-            window: VecDeque::new(),
-            uncommitted: Vec::new(),
-            checkpoint: None,
-            state: None,
-            connected: false,
-        }
+    fn new(next_seq: u64) -> Dev {
+        Dev { next_seq: next_seq.max(1), committed_seq: next_seq.max(1) - 1, replace_all: true, hist_all: true, ..Dev::default() }
     }
 
-    /// Forgets the records (a new experiment, or none), keeps the state.
-    fn reset_records(&mut self, db_last_seq: u64) {
-        let state = self.state.take();
-        let connected = self.connected;
-        *self = Dev { state, connected, ..Dev::new(db_last_seq) };
+    fn value(&self, key: &str) -> Option<&PlainValue> {
+        self.state.get(key).and_then(|k| k.value.as_ref())
     }
 
-    fn last_seq(&self) -> u64 {
-        self.next_expected - 1
-    }
-
-    fn held(&self) -> impl Iterator<Item = &Record> {
-        self.window.iter().map(|(_, r)| r).chain(&self.uncommitted)
+    fn connected(&self) -> bool {
+        !self.conns.is_empty()
     }
 }
 
-/// One subscription.
+/// The run context of an item, from its device's state.
+#[derive(Clone, Debug, Default)]
+struct Context {
+    experiment: Option<String>,
+    segment: Option<u32>,
+    slot: Option<String>,
+    time_base: Option<(f64, i64, String)>,
+}
+
+/// One subscriber.
 struct Sub {
-    id: SubscriberId,
-    devices: Option<BTreeSet<DeviceId>>,
-    state: bool,
-    sink: Box<dyn Subscriber>,
+    id: u64,
+    devices: Option<Vec<DeviceId>>,
+    /// `None` while its start is sent; live items queue meanwhile.
+    sink: Option<Box<dyn Subscriber>>,
+    queued: Vec<Arc<Item>>,
 }
 
 impl Sub {
     fn wants(&self, item: &Item) -> bool {
-        match item.get() {
-            StreamItem::State(_) | StreamItem::System(_) if !self.state => false,
-            _ => match (&self.devices, item.device()) {
-                (Some(set), Some(d)) => set.contains(d),
-                _ => true,
-            },
+        match (&self.devices, item.device()) {
+            (Some(ds), Some(d)) => ds.contains(d),
+            _ => true,
         }
     }
 }
 
-/// One device's part of a commit, copied out of the board.
-#[derive(Clone, Debug)]
-pub(crate) struct PlanItem {
-    pub device: DeviceId,
-    pub records: Vec<Record>,
-    pub checkpoint: Option<(u64, CheckpointData)>,
-    pub run_config: Option<RunConfig>,
+/// A `flush` waiting for its markers and its commit.
+struct FlushWaiter {
+    id: u64,
+    markers: usize,
+    ticket: u64,
+    report: FlushReport,
+    done: Option<Box<dyn FnOnce(Result<FlushReport, String>) + Send>>,
 }
 
-/// Accepts `records` after `*next_expected`: duplicates (at or below what is
-/// accounted for) dropped with a log line, bad records replaced by
-/// `record_dropped`, every gap preceded by its `records_lost` marker.
-/// `seen`: the device sent records before in this incarnation (else a gap is
-/// what the datalogger's restart lost).
-fn accept(device: &DeviceId, next_expected: &mut u64, seen: bool, records: Vec<Record>) -> Vec<Record> {
-    let mut out = Vec::with_capacity(records.len());
-    let mut dropped = 0usize;
-    let below = *next_expected;
-    for mut r in records {
-        if r.seq < *next_expected {
-            dropped += 1;
-            continue;
-        }
-        sanitize_record(&mut r);
-        if r.seq > *next_expected {
-            let reason =
-                if seen { RecordsLostReason::DataloggerUnreachable } else { RecordsLostReason::DataloggerRestart };
-            let gap = RecordsLost { from: *next_expected, to: r.seq - 1, reason };
-            tracing::warn!("{device}: records {}..={} were lost ({reason:?}); marking the gap", gap.from, gap.to);
-            out.push(gap.marker(&r));
-        }
-        *next_expected = RecordsLost::covered_by(&r) + 1;
-        out.push(r);
-    }
-    if dropped > 0 {
-        tracing::warn!("{device}: dropped {dropped} duplicate records (it has up to seq {})", below - 1);
-    }
-    out
+/// What the committer writes: the plan of one commit.
+pub struct Plan {
+    pub ticket: u64,
+    pub sync: bool,
+    pub writes: Vec<DeviceWrite>,
+    /// Per device: the highest row `seq` in the plan, the dirty ticks
+    /// written, the generation written.
+    marks: Vec<(DevKey, Option<u64>, BTreeMap<String, u64>, Option<Option<PlainValue>>)>,
+    pub correction: Option<(String, EpochMs, i64)>,
 }
 
 /// See the module docs.
-pub(crate) struct Board {
-    incarnation: u64,
-    /// How long committed records stay ([`Dev::window`]).
-    window: Duration,
-    experiment: Option<String>,
-    devices: BTreeMap<DeviceId, Dev>,
-    /// Devices that sent records in this incarnation.
-    seen: BTreeSet<DeviceId>,
-    system: Option<SystemPublish>,
-    /// The supervisor's reactor list (for `Gone`).
-    listed: BTreeSet<DeviceId>,
+pub struct Board {
+    pub incarnation: u64,
+    boot_id: String,
+    window_ns: i64,
+    open: Option<String>,
+    devs: BTreeMap<DevKey, Dev>,
+    conns: HashMap<ConnId, Conn>,
     subs: Vec<Sub>,
     next_sub: u64,
-    next_checkpoint_gen: u64,
-    /// Experiment folders refused per device, so the log says it once.
-    refused: BTreeMap<DeviceId, String>,
-    last_commit: Option<EpochMs>,
-    /// Consecutive failed commits and the last error.
-    commit_failure: Option<(u32, String)>,
+    /// The byte bound's counter.
+    bytes: usize,
+    /// `system/time` says trusted (`None`: no system state yet).
+    trusted: Option<bool>,
+    correction: Option<(EpochMs, i64)>,
+    requested: u64,
+    done: u64,
+    sync_upto: u64,
+    flushes: Vec<FlushWaiter>,
+    next_flush: u64,
+    tick: u64,
+    own_version: u64,
+    /// The newest wall/monotonic time seen (for the datalogger's keys).
+    pub last_commit: Option<EpochMs>,
+    pub commit_error: Option<String>,
+}
+
+fn parse_device(name: &str) -> Option<(DevKey, &str, bool)> {
+    let (base, thread) = name.split_once('/')?;
+    if base == "supervisor" {
+        return Some((None, thread, false));
+    }
+    let d = DeviceId::new(base.strip_prefix("reactor-")?).ok()?;
+    Some((Some(d), thread, thread == "coordinator"))
 }
 
 impl Board {
-    pub fn new(incarnation: u64, window: Duration) -> Board {
+    pub fn new(incarnation: u64, boot_id: String, window: std::time::Duration) -> Board {
+        let mut devs = BTreeMap::new();
+        devs.insert(None, Dev::new(1));
         Board {
             incarnation,
-            window,
-            experiment: None,
-            devices: BTreeMap::new(),
-            seen: BTreeSet::new(),
-            system: None,
-            listed: BTreeSet::new(),
+            boot_id,
+            window_ns: window.as_nanos().min(i64::MAX as u128) as i64,
+            open: None,
+            devs,
+            conns: HashMap::new(),
             subs: Vec::new(),
-            next_sub: 0,
-            next_checkpoint_gen: 0,
-            refused: BTreeMap::new(),
+            next_sub: 1,
+            bytes: 0,
+            trusted: None,
+            correction: None,
+            requested: 0,
+            done: 0,
+            sync_upto: 0,
+            flushes: Vec::new(),
+            next_flush: 1,
+            tick: 0,
+            own_version: 0,
             last_commit: None,
-            commit_failure: None,
+            commit_error: None,
         }
     }
 
-    fn dev(&mut self, device: &DeviceId) -> &mut Dev {
-        self.devices.entry(device.clone()).or_insert_with(|| Dev::new(0))
+    pub fn open(&self) -> Option<&str> {
+        self.open.as_deref()
     }
 
-    // ---- experiments ------------------------------------------------------------
-
-    /// Starts holding records for `folder`; `db_last` is the database's
-    /// highest `seq` per device (gaps are counted from there).
-    pub fn open_experiment(&mut self, folder: &str, db_last: &BTreeMap<DeviceId, u64>) {
-        self.experiment = Some(folder.to_string());
-        self.refused.clear();
-        for (d, dev) in self.devices.iter_mut() {
-            dev.reset_records(db_last.get(d).copied().unwrap_or(0));
-        }
-        for (d, last) in db_last {
-            self.devices.entry(d.clone()).or_insert_with(|| Dev::new(*last));
-        }
+    /// The queue is full: the senders' connections aren't read.
+    pub fn paused(&self) -> bool {
+        self.bytes >= MAX_HELD_BYTES
     }
 
-    /// Stops holding records (after their final commit).
-    pub fn close_experiment(&mut self) {
-        self.experiment = None;
-        for dev in self.devices.values_mut() {
-            dev.reset_records(0);
-        }
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
-    /// Whether records for `folder` are taken; logs a refusal once per device
-    /// and folder.
-    fn takes(&mut self, device: &DeviceId, folder: &str) -> bool {
-        if self.experiment.as_deref() == Some(folder) {
-            return true;
-        }
-        if self.refused.get(device).map(String::as_str) != Some(folder) {
-            tracing::warn!(
-                "{device}: dropping records for experiment {folder:?}; the open one is {:?}",
-                self.experiment
-            );
-            self.refused.insert(device.clone(), folder.to_string());
-        }
-        false
+    /// A commit was asked for that isn't done.
+    pub fn commit_wanted(&self) -> bool {
+        self.requested > self.done
     }
 
-    // ---- input ------------------------------------------------------------------
+    fn request(&mut self, sync: bool) -> u64 {
+        self.requested += 1;
+        if sync {
+            self.sync_upto = self.requested;
+        }
+        self.requested
+    }
 
-    /// `append`: takes the records (gaps marked, duplicates dropped) and the
-    /// checkpoint, and sends the records to the subscribers.
-    pub fn append(&mut self, device: &DeviceId, folder: &str, records: Vec<Record>, checkpoint: Option<CheckpointData>) {
-        self.set_connected(device, true);
-        if !self.takes(device, folder) {
+    /// Asks for a commit (the interval, the stop).
+    pub fn request_commit(&mut self) -> u64 {
+        self.request(false)
+    }
+
+    fn tentative(&self) -> bool {
+        self.trusted != Some(true)
+    }
+
+    // ---- connections -----------------------------------------------------------
+
+    /// A connection passed its hello. Returns the connections to read to
+    /// their end and close first (an old connection of the same name; all
+    /// of the device's connections of an older instance), and whether the
+    /// device's state starts over after them ([`Input::StartOver`], given
+    /// by the caller once they are read). Clients without a
+    /// `<sender>/<thread>` name (calls, subscriptions) are not senders.
+    pub fn hello(&mut self, conn: ConnId, client: &str, instance: u64) -> (Vec<ConnId>, bool) {
+        let Some((dev, _, coordinator)) = parse_device(client) else { return (Vec::new(), false) };
+        let d = self.devs.entry(dev.clone()).or_insert_with(|| Dev::new(1));
+        let start_over = d.instance != Some(instance);
+        let old: Vec<ConnId> = d
+            .conns
+            .iter()
+            .copied()
+            .filter(|c| start_over || self.conns.get(c).is_some_and(|x| x.name == client))
+            .collect();
+        d.instance = Some(instance);
+        d.conns.insert(conn);
+        self.conns.insert(conn, Conn { dev, name: client.to_string(), coordinator, pending: BTreeMap::new() });
+        (old, start_over)
+    }
+
+    /// Whether `conn` is a sender's connection.
+    pub fn is_sender(&self, conn: ConnId) -> bool {
+        self.conns.contains_key(&conn)
+    }
+
+    /// The other open connections of `conn`'s device.
+    pub fn siblings(&self, conn: ConnId) -> Vec<ConnId> {
+        let Some(c) = self.conns.get(&conn) else { return Vec::new() };
+        self.devs.get(&c.dev).map_or(Vec::new(), |d| d.conns.iter().copied().filter(|x| *x != conn).collect())
+    }
+
+    /// Every sender's connection.
+    pub fn sender_conns(&self) -> Vec<ConnId> {
+        self.conns.keys().copied().collect()
+    }
+
+    /// A reactor's connection is open.
+    pub fn reactors_connected(&self) -> bool {
+        self.devs.iter().any(|(k, d)| k.is_some() && d.connected())
+    }
+
+    // ---- input -----------------------------------------------------------------
+
+    /// One item read from a sender's connection: applied, or held if its
+    /// device holds behind a commit checkpoint.
+    pub fn input(&mut self, conn: ConnId, input: Input, stamp: Stamp) {
+        let Some(c) = self.conns.get(&conn) else { return };
+        let key = c.dev.clone();
+        let d = self.devs.get_mut(&key).expect("a connection's device is on the board");
+        if d.hold.is_some() {
+            let bytes = input.bytes();
+            self.bytes += bytes;
+            d.held.push_back(Held { conn, input, stamp, bytes });
             return;
         }
-        self.insert(device, records);
-        if let Some(ck) = checkpoint {
-            self.next_checkpoint_gen += 1;
-            self.dev(device).checkpoint = Some((self.next_checkpoint_gen, ck));
+        self.apply(&key, conn, input, stamp);
+    }
+
+    fn apply(&mut self, key: &DevKey, conn: ConnId, input: Input, stamp: Stamp) {
+        match input {
+            Input::Values(entries) => {
+                if key.is_none() {
+                    self.system_values(entries);
+                    return;
+                }
+                let Some(c) = self.conns.get_mut(&conn) else { return };
+                for mut e in entries {
+                    match c.pending.get(&e.key) {
+                        Some(p) if p.version > e.version => continue,
+                        Some(p) if e.meta.is_none() => e.meta = p.meta.clone(),
+                        _ => {}
+                    }
+                    c.pending.insert(e.key.clone(), e);
+                }
+            }
+            Input::Events(events) => self.events(key, conn, events, stamp),
+            Input::Checkpoint(args) => {
+                if key.is_some() {
+                    self.checkpoint(key, conn, args, stamp);
+                }
+            }
+            Input::End => self.end(key, conn),
+            Input::StartOver => self.start_over(key),
+            Input::Barrier(id) => {
+                let ticket = self.request(false);
+                if let Some(w) = self.flushes.iter_mut().find(|w| w.id == id) {
+                    w.markers -= 1;
+                    w.ticket = w.ticket.max(ticket);
+                }
+            }
         }
     }
 
-    /// Accepts records into `uncommitted` and sends them on.
-    fn insert(&mut self, device: &DeviceId, records: Vec<Record>) {
-        let seen = !self.seen.insert(device.clone());
-        let dev = self.dev(device);
-        let accepted = accept(device, &mut dev.next_expected, seen, records);
-        if accepted.is_empty() {
+    fn start_over(&mut self, key: &DevKey) {
+        let d = self.devs.get_mut(key).expect("on the board");
+        d.state.clear();
+        d.dirty.clear();
+        d.has_state = false;
+        d.writable = false;
+        d.replace_all = true;
+        d.hist_all = true;
+        d.hist_prev.clear();
+        d.last_checkpoint = None;
+        match key {
+            Some(device) => self.relay(StreamItem::Connection { device: device.clone(), connected: true }),
+            None => {
+                // The supervisor restarted: its system state starts over
+                // (the datalogger's own keys stay).
+                let own: BTreeMap<String, KeyState> =
+                    std::mem::take(&mut self.devs.get_mut(&None).expect("system").state)
+                        .into_iter()
+                        .filter(|(k, _)| k.starts_with(keys::DATALOGGER))
+                        .collect();
+                self.devs.get_mut(&None).expect("system").state = own;
+            }
+        }
+    }
+
+    /// The run context from the device's state as it stands, pending
+    /// updates included (newest version per key).
+    fn context(&self, key: &DevKey) -> Context {
+        let Some(d) = self.devs.get(key) else { return Context::default() };
+        if key.is_none() {
+            return Context { experiment: self.open.clone(), ..Context::default() };
+        }
+        let get = |k: &str| -> Option<&PlainValue> {
+            let mut best: Option<(u64, Option<&PlainValue>)> = d.state.get(k).map(|s| (s.version, s.value.as_ref()));
+            for c in &d.conns {
+                if let Some(e) = self.conns.get(c).and_then(|c| c.pending.get(k)) {
+                    if best.is_none_or(|(v, _)| e.version > v) {
+                        best = Some((e.version, e.value.as_ref()));
+                    }
+                }
+            }
+            best.and_then(|(_, v)| v)
+        };
+        context_of(get)
+    }
+
+    /// The context of the consistent state only.
+    fn consistent_context(&self, key: &DevKey) -> Context {
+        match self.devs.get(key) {
+            Some(d) if key.is_some() => context_of(|k| d.value(k)),
+            _ => Context { experiment: self.open.clone(), ..Context::default() },
+        }
+    }
+
+    fn times(&self, ctx: &Context, stamp: Stamp) -> RowTimes {
+        let t_exp = ctx.time_base.as_ref().and_then(|(exp, mono, boot)| {
+            (*boot == self.boot_id).then(|| exp + (stamp.t_mono - mono) as f64 / 1e9)
+        });
+        RowTimes {
+            t_wall: stamp.t_wall,
+            t_mono: stamp.t_mono,
+            boot_id: self.boot_id.clone(),
+            t_exp,
+            t_tentative: self.tentative(),
+            segment: ctx.segment,
+            slot: ctx.slot.clone(),
+        }
+    }
+
+    fn events(&mut self, key: &DevKey, _conn: ConnId, events: Vec<EventRecord>, stamp: Stamp) {
+        if events.is_empty() {
             return;
         }
-        dev.uncommitted.extend(accepted.iter().cloned());
-        if !self.subs.is_empty() {
-            for item in records_items(device, &accepted) {
-                self.emit(item);
+        let ctx = self.context(key);
+        let times = self.times(&ctx, stamp);
+        let store = ctx.experiment.is_some() && ctx.experiment == self.open;
+        let d = self.devs.get_mut(key).expect("on the board");
+        let mut records = Vec::with_capacity(events.len());
+        for e in events {
+            let seq = d.next_seq;
+            d.next_seq += 1;
+            let row = Row { seq, times: times.clone(), body: RowBody::Event { source: e.source, event: e.event, data: e.data } };
+            records.push(record_of(&row));
+            if store {
+                let b = row_bytes(&row);
+                self.bytes += b;
+                d.uncommitted.push((row, b));
             }
         }
+        self.relay_records(key, records);
     }
 
-    /// `publish`: latest value wins.
-    pub fn publish(&mut self, p: StatePublish) {
-        self.set_connected(&p.device, true);
-        self.dev(&p.device).state.get_or_insert_with(State::default).apply(&p);
-        if !self.subs.is_empty() {
-            for item in state_items(p) {
-                self.emit(item);
-            }
+    /// Adds an event made by the datalogger itself (`records_lost` after
+    /// an unclean stop) to `device`'s uncommitted rows.
+    pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, stamp: Stamp) {
+        let times = RowTimes {
+            t_wall: stamp.t_wall,
+            t_mono: stamp.t_mono,
+            boot_id: self.boot_id.clone(),
+            t_exp: None,
+            t_tentative: self.tentative(),
+            segment: None,
+            slot: None,
+        };
+        let d = self.devs.entry(device.clone()).or_insert_with(|| Dev::new(1));
+        let seq = d.next_seq;
+        d.next_seq += 1;
+        let row = Row { seq, times, body: RowBody::Event { source: SOURCE_DATALOGGER.into(), event: event.into(), data } };
+        let rec = record_of(&row);
+        let b = row_bytes(&row);
+        self.bytes += b;
+        d.uncommitted.push((row, b));
+        self.relay_records(device, vec![rec]);
+    }
+
+    fn relay_records(&mut self, key: &DevKey, records: Vec<Record>) {
+        for item in chibio_cq::batch::events_items(key.clone(), records).unwrap_or_default() {
+            self.relay(item);
         }
     }
 
-    /// `publish_system`: the supervisor's health and list. A device that left
-    /// the list is `Gone`: its state is dropped (its records stay until they
-    /// are committed).
-    pub fn publish_system(&mut self, s: SystemPublish) {
-        let listed: BTreeSet<DeviceId> = s.reactors.iter().map(|r| r.device_id.clone()).collect();
-        let gone: Vec<DeviceId> = self.listed.difference(&listed).cloned().collect();
-        self.listed = listed;
-        for d in gone {
-            if let Some(dev) = self.devices.get_mut(&d) {
-                dev.state = None;
-                dev.connected = false;
-            }
-            self.emit(StreamItem::Gone { device: d });
-        }
-        self.system = Some(s.clone());
-        self.emit(StreamItem::System(Box::new(s)));
-    }
-
-    /// The reactor's link came up or dropped (from the transport; also
-    /// implied by any `append` or `publish`).
-    pub fn set_connected(&mut self, device: &DeviceId, connected: bool) {
-        let dev = self.dev(device);
-        if dev.connected != connected {
-            dev.connected = connected;
-            self.emit(StreamItem::Connection { device: device.clone(), connected });
-        }
-    }
-
-    // ---- commits ----------------------------------------------------------------
-
-    /// What a commit writes now: per device the uncommitted records and the
-    /// newest checkpoint, if the records up to it (or their gap marker) are
-    /// in the database or in this commit. A checkpoint ahead of the records
-    /// waits (the records or their marker come with the next batch).
-    pub fn plan(&self) -> Vec<PlanItem> {
-        let mut out = Vec::new();
-        for (d, dev) in &self.devices {
-            let upto = dev.uncommitted.last().map_or(dev.committed_seq, RecordsLost::covered_by);
-            let checkpoint = dev.checkpoint.clone().filter(|(_, c)| c.run.last_flushed_seq <= upto);
-            if dev.uncommitted.is_empty() && checkpoint.is_none() {
+    fn checkpoint(&mut self, key: &DevKey, conn: ConnId, args: CheckpointArgs, stamp: Stamp) {
+        let Some(c) = self.conns.get_mut(&conn) else { return };
+        let pending = std::mem::take(&mut c.pending);
+        let coordinator = c.coordinator;
+        self.tick += 1;
+        let tick = self.tick;
+        let d = self.devs.get_mut(key).expect("on the board");
+        let others: BTreeSet<ConnId> = d.conns.iter().copied().filter(|x| *x != conn).collect();
+        // Merge: newest version per key.
+        let mut changed: Vec<Entry> = Vec::new();
+        for (k, e) in pending {
+            let cur = d.state.get(&k);
+            if cur.is_some_and(|s| s.version > e.version) {
                 continue;
             }
-            out.push(PlanItem { device: d.clone(), records: dev.uncommitted.clone(), checkpoint, run_config: None });
+            let meta = e.meta.clone().or_else(|| cur.and_then(|s| s.meta.clone()));
+            let waiting = if e.value.is_none() { others.clone() } else { BTreeSet::new() };
+            d.state.insert(k.clone(), KeyState { value: e.value.clone(), version: e.version, meta, waiting });
+            d.dirty.insert(k.clone(), tick);
+            changed.push(e);
         }
-        out
+        // This connection has checkpointed: its removals can't be undone by
+        // an older value from it any more.
+        d.state.retain(|_, s| {
+            s.waiting.remove(&conn);
+            s.value.is_some() || !s.waiting.is_empty()
+        });
+        d.has_state = true;
+        d.writable |= coordinator;
+        let device = key.clone().expect("a reactor");
+        for item in chibio_cq::batch::values_items(Some(device.clone()), changed.clone()).unwrap_or_default() {
+            self.relay(item);
+        }
+        // History.
+        let ctx = self.consistent_context(key);
+        let times = self.times(&ctx, stamp);
+        if ctx.experiment.is_some() {
+            self.history(key, &changed, &ctx, &times);
+        }
+        let d = self.devs.get_mut(key).expect("on the board");
+        let ck = CheckpointItem {
+            device: device.clone(),
+            seq: d.next_seq - 1,
+            t_wall: stamp.t_wall,
+            t_mono: stamp.t_mono,
+            commit: args.commit,
+            sync: args.sync,
+        };
+        d.last_checkpoint = Some(ck.clone());
+        d.commit_stamp = Some(StateCommit {
+            seq: d.next_seq - 1,
+            t_wall: stamp.t_wall,
+            t_mono: stamp.t_mono,
+            boot_id: times.boot_id.clone(),
+            t_exp: times.t_exp,
+            t_tentative: times.t_tentative,
+        });
+        self.relay(StreamItem::Checkpoint(ck));
+        if args.commit {
+            self.commit_hold(key, args.sync);
+        }
     }
 
-    /// A forced commit's records, accepted against the board without taking
-    /// them (they go on the board only when the commit succeeds, or fails
-    /// without a run configuration), and a generation for its checkpoint.
-    pub fn plan_forced(&mut self, device: &DeviceId, records: Vec<Record>) -> (Vec<Record>, u64) {
-        let seen = self.seen.contains(device);
-        let mut next = self.dev(device).next_expected;
-        let accepted = accept(device, &mut next, seen, records);
-        self.next_checkpoint_gen += 1;
-        (accepted, self.next_checkpoint_gen)
+    fn history(&mut self, key: &DevKey, changed: &[Entry], ctx: &Context, times: &RowTimes) {
+        let store = ctx.experiment == self.open;
+        let d = self.devs.get_mut(key).expect("on the board");
+        let new_segment = d.hist_segment != Some(ctx.segment);
+        d.hist_segment = Some(ctx.segment);
+        let all = d.hist_all || new_segment;
+        d.hist_all = false;
+        let is_record = |s: &KeyState| s.meta.as_ref().is_some_and(|m| m.record);
+        let candidates: Vec<String> = if all {
+            d.state.iter().filter(|(k, s)| k.starts_with(keys::VAR) && is_record(s) && s.value.is_some()).map(|(k, _)| k.clone()).collect()
+        } else {
+            changed.iter().filter(|e| e.key.starts_with(keys::VAR)).map(|e| e.key.clone()).collect()
+        };
+        let mut values = Vec::new();
+        for k in candidates {
+            let Some(s) = d.state.get(&k).or_else(|| None) else {
+                // Removed and already forgotten: a null row if it had a value.
+                let name = k[keys::VAR.len()..].to_string();
+                if matches!(d.hist_prev.get(&name), Some(Some(_))) {
+                    d.hist_prev.insert(name.clone(), None);
+                    values.push((name, None));
+                }
+                continue;
+            };
+            if !is_record(s) {
+                continue;
+            }
+            let name = k[keys::VAR.len()..].to_string();
+            match &s.value {
+                None => {
+                    if matches!(d.hist_prev.get(&name), Some(Some(_))) {
+                        d.hist_prev.insert(name.clone(), None);
+                        values.push((name, None));
+                    }
+                }
+                Some(v) => match v.as_scalar() {
+                    None => tracing::error!(var = %name, "a record variable with a non-scalar value: no history row for it"),
+                    Some(x) => {
+                        if all || d.hist_prev.get(&name) != Some(&Some(x.clone())) {
+                            d.hist_prev.insert(name.clone(), Some(x.clone()));
+                            values.push((name, Some(x)));
+                        }
+                    }
+                },
+            }
+        }
+        if values.is_empty() {
+            return;
+        }
+        let seq = d.next_seq;
+        d.next_seq += 1;
+        let row = Row { seq, times: times.clone(), body: RowBody::History { values } };
+        let items = history_items(key.as_ref().expect("a reactor"), &row);
+        if store {
+            let b = row_bytes(&row);
+            self.bytes += b;
+            d.uncommitted.push((row, b));
+        }
+        for i in items {
+            self.relay(i);
+        }
     }
 
-    /// After a forced commit: its records go on the board (committed or not)
-    /// and are sent on; a checkpoint that failed to commit is kept if it is
-    /// the newest.
-    pub fn forced_done(&mut self, device: &DeviceId, records: Vec<Record>, failed_checkpoint: Option<(u64, CheckpointData)>) {
-        self.insert(device, records);
-        if let Some((generation, ck)) = failed_checkpoint {
-            let dev = self.dev(device);
-            if dev.checkpoint.as_ref().is_none_or(|(g, _)| *g < generation) {
-                dev.checkpoint = Some((generation, ck));
+    /// A commit checkpoint (or a connection's end): if the device's state
+    /// names the open experiment, its items are held until a commit after
+    /// now is done.
+    fn commit_hold(&mut self, key: &DevKey, sync: bool) {
+        let ctx = self.consistent_context(key);
+        if ctx.experiment.is_none() || ctx.experiment != self.open {
+            return;
+        }
+        let ticket = self.request(sync);
+        self.devs.get_mut(key).expect("on the board").hold = Some(ticket);
+    }
+
+    fn end(&mut self, key: &DevKey, conn: ConnId) {
+        let Some(c) = self.conns.remove(&conn) else { return };
+        drop(c.pending);
+        let d = self.devs.get_mut(key).expect("on the board");
+        d.conns.remove(&conn);
+        d.state.retain(|_, s| {
+            s.waiting.remove(&conn);
+            s.value.is_some() || !s.waiting.is_empty()
+        });
+        let stale = !d.connected();
+        if key.is_some() {
+            self.commit_hold(key, false);
+            if stale {
+                self.relay(StreamItem::Connection { device: key.clone().expect("a reactor"), connected: false });
             }
         }
     }
 
-    /// A commit of `plan` succeeded: the committed records move to the
-    /// window, the subscribers learn the new `committed_seq`, the window is
-    /// trimmed.
-    pub fn committed(&mut self, plan: &[PlanItem], reports: &[CommitReport], now: MonoTime, wall: EpochMs) {
-        for (item, rep) in plan.iter().zip(reports) {
-            let dev = self.dev(&item.device);
-            dev.committed_seq = dev.committed_seq.max(rep.last_seq);
-            let committed_seq = dev.committed_seq;
-            let n = dev.uncommitted.partition_point(|r| r.seq <= committed_seq);
-            dev.window.extend(dev.uncommitted.drain(..n).map(|r| (now, r)));
-            if let (Some((planned, _)), Some((held, _))) = (&item.checkpoint, &dev.checkpoint) {
-                if held <= planned {
-                    dev.checkpoint = None;
+    // ---- the system state ---------------------------------------------------
+
+    fn system_values(&mut self, entries: Vec<Entry>) {
+        let mut changed = Vec::new();
+        let mut trust = None;
+        let sys = self.devs.get_mut(&None).expect("system");
+        for e in entries {
+            if sys.state.get(&e.key).is_some_and(|s| s.version > e.version && !e.key.starts_with(keys::DATALOGGER)) {
+                continue;
+            }
+            if e.key == "system/time" {
+                trust = Some(time_trusted(e.value.as_ref()));
+            }
+            match &e.value {
+                Some(v) => {
+                    let meta = e.meta.clone().or_else(|| sys.state.get(&e.key).and_then(|s| s.meta.clone()));
+                    sys.state.insert(
+                        e.key.clone(),
+                        KeyState { value: Some(v.clone()), version: e.version, meta, waiting: BTreeSet::new() },
+                    );
+                }
+                None => {
+                    sys.state.remove(&e.key);
                 }
             }
-            self.emit(StreamItem::Committed { device: item.device.clone(), committed_seq });
+            changed.push(e);
         }
-        for dev in self.devices.values_mut() {
-            while dev.window.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > self.window) {
-                if let Some((_, r)) = dev.window.pop_front() {
-                    dev.evicted_upto = RecordsLost::covered_by(&r);
+        if let Some(t) = trust {
+            self.set_trusted(t);
+        } else if self.trusted.is_none() && !changed.is_empty() {
+            // The first system state says nothing about the clock: it
+            // isn't trusted.
+            self.trusted = Some(false);
+        }
+        for item in chibio_cq::batch::values_items(None, changed).unwrap_or_default() {
+            self.relay(item);
+        }
+    }
+
+    /// The clock trust changed. Turning trusted, the tentative rows of this
+    /// boot get their wall time from the trusted clock (in memory now, in
+    /// the database at the next commit).
+    fn set_trusted(&mut self, trusted: bool) {
+        let was = self.trusted;
+        self.trusted = Some(trusted);
+        if trusted && was != Some(true) {
+            self.correction = Some((EpochMs(0), 0)); // filled by the caller's stamp
+        }
+    }
+
+    /// Applies a pending tentative-time correction with `now`.
+    pub fn correct_tentative(&mut self, now: Stamp) {
+        if self.correction.is_none() {
+            return;
+        }
+        self.correction = Some((now.t_wall, now.t_mono));
+        for d in self.devs.values_mut() {
+            for (r, _) in &mut d.uncommitted {
+                if r.times.t_tentative && r.times.boot_id == self.boot_id {
+                    r.times.t_wall = EpochMs(now.t_wall.0 - (now.t_mono - r.times.t_mono) / 1_000_000);
+                    r.times.t_tentative = false;
+                }
+            }
+            if let Some(c) = &mut d.commit_stamp {
+                if c.t_tentative && c.boot_id == self.boot_id {
+                    c.t_wall = EpochMs(now.t_wall.0 - (now.t_mono - c.t_mono) / 1_000_000);
+                    c.t_tentative = false;
                 }
             }
         }
-        self.last_commit = Some(wall);
-        self.commit_failure = None;
     }
 
-    /// A commit failed: everything stays for the next one; the health
-    /// reports it.
-    pub fn commit_failed(&mut self, error: String) {
-        let n = self.commit_failure.as_ref().map_or(0, |(n, _)| *n) + 1;
-        self.commit_failure = Some((n, error));
+    /// Sets one of the datalogger's own keys (`datalogger/…`) in the system
+    /// state and relays it.
+    pub fn set_own(&mut self, key: String, value: Option<PlainValue>) {
+        let sys = self.devs.get_mut(&None).expect("system");
+        let same = match (&value, sys.state.get(&key)) {
+            (None, None) => true,
+            (Some(v), Some(s)) => s.value.as_ref() == Some(v),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.own_version += 1;
+        let mut e = Entry { key, value, version: self.own_version, meta: None };
+        if !sys.state.contains_key(&e.key) {
+            e.meta = Some(Meta::new(KeyKind::Status));
+        }
+        self.system_values(vec![e]);
     }
 
-    /// The highest `seq` seen for `device` (committed or not).
-    pub fn last_seq(&self, device: &DeviceId) -> u64 {
-        self.devices.get(device).map_or(0, Dev::last_seq)
-    }
-
-    // ---- subscriptions ----------------------------------------------------------
-
-    /// The opening of a subscription: `Start`, the state snapshot if asked
-    /// for, and the backlog above `after`.
-    pub fn opening(&self, req: &ListenRequest) -> Vec<StreamItem> {
-        let wanted = |d: &DeviceId| req.devices.as_ref().is_none_or(|ds| ds.contains(d));
-        let mut out = Vec::new();
-        let devices = self
-            .devices
+    /// Updates the `datalogger/device/<id>` keys and the queue alert.
+    pub fn publish_own(&mut self) {
+        let devs: Vec<(DeviceId, PlainValue)> = self
+            .devs
             .iter()
-            .filter(|(d, _)| wanted(d))
-            .map(|(d, dev)| {
-                let after = req.after.get(d).copied().unwrap_or(0);
-                DeviceStart {
-                    device: d.clone(),
-                    first_seq_held: dev.held().next().map_or(dev.next_expected, |r| r.seq),
-                    last_seq: dev.last_seq(),
-                    committed_seq: dev.committed_seq,
-                    connected: dev.connected,
-                    covered: after >= dev.evicted_upto,
-                }
+            .filter_map(|(k, d)| {
+                let k = k.clone()?;
+                let mut m = BTreeMap::new();
+                m.insert("connected".to_string(), PlainValue::Bool(d.connected()));
+                m.insert("last_seq".to_string(), PlainValue::Int((d.next_seq - 1) as i64));
+                m.insert("committed_seq".to_string(), PlainValue::Int(d.committed_seq as i64));
+                m.insert("uncommitted".to_string(), PlainValue::Int(d.uncommitted.len() as i64));
+                Some((k, PlainValue::Map(m)))
             })
             .collect();
-        out.push(StreamItem::Start { incarnation: self.incarnation, devices });
-        if req.state {
-            if let Some(s) = &self.system {
-                out.push(StreamItem::System(Box::new(s.clone())));
+        for (d, v) in devs {
+            self.set_own(format!("{}device/{d}", keys::DATALOGGER), Some(v));
+        }
+        let full = self.paused().then_some(PlainValue::Bool(true));
+        self.set_own(format!("{}alert/queue_full", keys::DATALOGGER), full);
+        let err = self.commit_error.clone().map(PlainValue::String);
+        self.set_own(format!("{}alert/commit", keys::DATALOGGER), err);
+        let exp = self.open.clone().map(PlainValue::String);
+        self.set_own(format!("{}experiment", keys::DATALOGGER), exp);
+        let lc = self.last_commit.map(|t| PlainValue::Int(t.0));
+        self.set_own(format!("{}last_commit", keys::DATALOGGER), lc);
+    }
+
+    // ---- experiments -----------------------------------------------------------
+
+    /// `open_experiment`: `last` the database's highest `seq` per device.
+    /// Every device's state is written whole at its next write.
+    pub fn open_experiment(&mut self, folder: &str, last: &BTreeMap<DeviceId, u64>) {
+        self.open = Some(folder.to_string());
+        let sys = system_device();
+        for (device, &seq) in last {
+            let key = if *device == sys { None } else { Some(device.clone()) };
+            let d = self.devs.entry(key).or_insert_with(|| Dev::new(1));
+            if d.next_seq <= seq {
+                d.next_seq = seq + 1;
+                d.committed_seq = d.committed_seq.max(seq);
             }
-            for (d, dev) in self.devices.iter().filter(|(d, _)| wanted(d)) {
-                if let Some(s) = &dev.state {
-                    out.extend(state_items(s.snapshot(d)));
+        }
+        for d in self.devs.values_mut() {
+            d.replace_all = true;
+            d.written_generation = None;
+        }
+    }
+
+    pub fn close_experiment(&mut self) {
+        self.open = None;
+    }
+
+    // ---- commits ---------------------------------------------------------------
+
+    /// What a commit writes now: every device's uncommitted rows, and the
+    /// consistent state of each device whose state names the open
+    /// experiment and may be written.
+    pub fn plan(&self) -> Plan {
+        let ticket = self.requested;
+        let mut writes = Vec::new();
+        let mut marks = Vec::new();
+        let open = self.open.clone();
+        for (key, d) in &self.devs {
+            let rows: Vec<Row> = d.uncommitted.iter().map(|(r, _)| r.clone()).collect();
+            let top = rows.last().map(|r| r.seq);
+            let device = key.clone().unwrap_or_else(system_device);
+            let mut w = DeviceWrite { device, replace_all: false, upserts: vec![], deletes: vec![], rows, commit: None };
+            let mut dirty = BTreeMap::new();
+            let mut generation = None;
+            let names = key.is_some() && open.is_some() && d.value(keys::RUN_EXPERIMENT).and_then(as_str) == open.as_deref();
+            if names && d.writable && d.has_state {
+                let generation_now = d.value(keys::RUN_GENERATION).cloned();
+                let replace = d.replace_all || generation_now != d.written_generation;
+                w.replace_all = replace;
+                if replace {
+                    w.upserts = d
+                        .state
+                        .iter()
+                        .filter_map(|(k, s)| s.value.as_ref().map(|v| (k.clone(), v.clone(), s.meta.clone())))
+                        .collect();
+                } else {
+                    for k in d.dirty.keys() {
+                        match d.state.get(k) {
+                            Some(KeyState { value: Some(v), meta, .. }) => w.upserts.push((k.clone(), v.clone(), meta.clone())),
+                            _ => w.deletes.push(k.clone()),
+                        }
+                    }
+                }
+                dirty = d.dirty.clone();
+                generation = Some(generation_now);
+                w.commit = d.commit_stamp.clone();
+            }
+            if w.rows.is_empty() && w.commit.is_none() {
+                continue;
+            }
+            writes.push(w);
+            marks.push((key.clone(), top, dirty, generation));
+        }
+        let correction = self.correction.filter(|(w, _)| w.0 != 0).map(|(w, m)| (self.boot_id.clone(), w, m));
+        Plan { ticket, sync: self.sync_upto > self.done, writes, marks, correction }
+    }
+
+    /// The plan is committed (`now`: the monotonic time). Moves the rows to
+    /// the window, releases the devices holding behind it (applying their
+    /// held items in order) and answers the flushes it completes.
+    pub fn committed(&mut self, plan: &Plan, now: Stamp) {
+        if plan.correction.is_some() {
+            self.correction = None;
+        }
+        for (key, top, dirty, generation) in &plan.marks {
+            let Some(d) = self.devs.get_mut(key) else { continue };
+            if let Some(top) = *top {
+                let n = d.uncommitted.iter().take_while(|(r, _)| r.seq <= top).count();
+                for (r, b) in d.uncommitted.drain(..n) {
+                    self.bytes -= b;
+                    d.window.push_back((now.t_mono, r));
+                }
+                d.committed_seq = d.committed_seq.max(top);
+            }
+            for (k, t) in dirty {
+                if d.dirty.get(k) == Some(t) {
+                    d.dirty.remove(k);
                 }
             }
-        }
-        for (d, dev) in self.devices.iter().filter(|(d, _)| wanted(d)) {
-            let after = req.after.get(d).copied().unwrap_or(0);
-            let backlog: Vec<Record> = dev.held().filter(|r| r.seq > after).cloned().collect();
-            out.extend(records_items(d, &backlog));
-        }
-        out
-    }
-
-    /// Opens a subscription: delivers its opening, then registers it for the
-    /// live items. `None` if the subscriber refused part of the opening (it
-    /// is dropped; the client listens again from what it got).
-    pub fn listen(&mut self, req: &ListenRequest, mut sink: Box<dyn Subscriber>) -> Option<SubscriberId> {
-        for item in self.opening(req) {
-            let item = Item::new(item);
-            let d = sink.deliver(&item);
-            if d != Delivery::Sent {
-                tracing::info!("a subscriber took only part of its backlog ({d:?}); dropped");
-                return None;
+            if let Some(g) = generation {
+                d.written_generation = g.clone();
+                d.replace_all = false;
+            }
+            if let Some(device) = key.clone() {
+                let committed_seq = d.committed_seq;
+                self.relay(StreamItem::Committed { device, committed_seq });
             }
         }
-        self.next_sub += 1;
-        let id = SubscriberId(self.next_sub);
-        let devices = req.devices.as_ref().map(|ds| ds.iter().cloned().collect());
-        self.subs.push(Sub { id, devices, state: req.state, sink });
-        Some(id)
+        // The window: at least its duration.
+        let cutoff = now.t_mono - self.window_ns;
+        for d in self.devs.values_mut() {
+            while d.window.front().is_some_and(|(t, _)| *t < cutoff) {
+                d.window.pop_front();
+            }
+        }
+        self.done = self.done.max(plan.ticket);
+        self.last_commit = Some(now.t_wall);
+        self.commit_error = None;
+        self.release();
+        self.finish_flushes();
     }
 
-    pub fn unlisten(&mut self, id: SubscriberId) {
-        self.subs.retain(|s| s.id != id);
+    /// A commit failed: flushes waiting for it fail.
+    pub fn commit_failed(&mut self, error: String) {
+        self.commit_error = Some(error.clone());
+        let done = self.requested;
+        let mut keep = Vec::new();
+        for mut w in std::mem::take(&mut self.flushes) {
+            if w.ticket <= done && w.markers == 0 {
+                if let Some(f) = w.done.take() {
+                    f(Err(error.clone()));
+                }
+            } else {
+                keep.push(w);
+            }
+        }
+        self.flushes = keep;
     }
 
-    /// Sends a live item to every subscriber that wants it; drops those that
-    /// don't take it.
-    fn emit(&mut self, item: StreamItem) {
+    /// Applies the held items of the devices whose commit is done, until one
+    /// holds again.
+    fn release(&mut self) {
+        let keys: Vec<DevKey> = self.devs.keys().cloned().collect();
+        for key in keys {
+            loop {
+                let d = self.devs.get_mut(&key).expect("on the board");
+                match d.hold {
+                    Some(t) if t <= self.done => d.hold = None,
+                    Some(_) => break,
+                    None => {}
+                }
+                let Some(h) = d.held.pop_front() else { break };
+                self.bytes -= h.bytes;
+                self.apply(&key, h.conn, h.input, h.stamp);
+            }
+        }
+    }
+
+    // ---- flush -----------------------------------------------------------------
+
+    /// `flush`, after every connection was read to its current end: a
+    /// marker into each holding device's queue, then a commit; `done` is
+    /// called when everything read before is committed.
+    pub fn flush(&mut self, done: Box<dyn FnOnce(Result<FlushReport, String>) + Send>) {
+        let id = self.next_flush;
+        self.next_flush += 1;
+        let mut markers = 0;
+        let mut report = FlushReport::default();
+        for (key, d) in &mut self.devs {
+            let Some(device) = key else { continue };
+            if d.hold.is_some() {
+                d.held.push_back(Held { conn: 0, input: Input::Barrier(id), stamp: Stamp { t_wall: EpochMs(0), t_mono: 0 }, bytes: 0 });
+                markers += 1;
+            }
+            if report.devices.len() < MAX_BOARD_DEVICES {
+                report.devices.insert(device.clone(), if d.has_state { FlushState::Committed } else { FlushState::NoState });
+            } else {
+                report.more += 1;
+            }
+        }
+        let ticket = self.request(false);
+        self.flushes.push(FlushWaiter { id, markers, ticket, report, done: Some(done) });
+    }
+
+    fn finish_flushes(&mut self) {
+        let done = self.done;
+        let mut keep = Vec::new();
+        for mut w in std::mem::take(&mut self.flushes) {
+            if w.markers == 0 && w.ticket <= done {
+                if let Some(f) = w.done.take() {
+                    f(Ok(std::mem::take(&mut w.report)));
+                }
+            } else {
+                keep.push(w);
+            }
+        }
+        self.flushes = keep;
+    }
+
+    // ---- subscriptions -----------------------------------------------------------
+
+    fn relay(&mut self, item: StreamItem) {
         if self.subs.is_empty() {
             return;
         }
@@ -492,49 +1002,221 @@ impl Board {
             if !s.wants(&item) {
                 return true;
             }
-            match s.sink.deliver(&item) {
-                Delivery::Sent => true,
-                d => {
-                    tracing::info!("dropping subscriber {:?}: {d:?}", s.id);
-                    false
+            match &mut s.sink {
+                None => {
+                    s.queued.push(item.clone());
+                    true
                 }
+                Some(sink) => sink.deliver(&item) == Delivery::Sent,
             }
         });
     }
 
-    /// Shared parts of the health; the caller adds the database's.
-    pub fn health(&self) -> DataloggerHealth {
-        let mut alerts = Vec::new();
-        if let Some((n, e)) = &self.commit_failure {
-            alerts.push(format!("writing data failed ({n} attempts): {e}"));
+    /// The start of a stream (`Reset`, `Start`, the `DeviceStart`s, the
+    /// state snapshot, the backlog), and a subscriber registered without
+    /// its sink: live items queue for it until
+    /// [`attach`](Self::attach).
+    pub fn listen(&mut self, req: &ListenRequest) -> (u64, Vec<StreamItem>) {
+        let id = self.next_sub;
+        self.next_sub += 1;
+        self.subs.push(Sub { id, devices: req.devices.clone(), sink: None, queued: Vec::new() });
+        (id, self.opening(req))
+    }
+
+    /// The opening items of `req`.
+    pub fn opening(&self, req: &ListenRequest) -> Vec<StreamItem> {
+        let mut out = vec![StreamItem::Reset, StreamItem::Start { incarnation: self.incarnation }];
+        let wanted = |d: &DeviceId| req.devices.as_ref().is_none_or(|ds| ds.contains(d));
+        let sys = system_device();
+        for (key, d) in &self.devs {
+            let Some(device) = key else { continue };
+            if !wanted(device) {
+                continue;
+            }
+            let first = d.window.front().map(|(_, r)| r.seq).or_else(|| d.uncommitted.first().map(|(r, _)| r.seq)).unwrap_or(d.next_seq);
+            let after = req.after.get(device).copied().unwrap_or(0);
+            out.push(StreamItem::DeviceStart(DeviceStart {
+                device: device.clone(),
+                first_seq_held: first,
+                last_seq: d.next_seq - 1,
+                committed_seq: d.committed_seq,
+                connected: d.connected(),
+                covered: after + 1 >= first,
+            }));
         }
-        DataloggerHealth {
-            incarnation: self.incarnation,
-            experiment: self.experiment.clone(),
-            last_commit: self.last_commit,
-            alerts,
-            devices: self
-                .devices
+        // The state snapshot.
+        for (key, d) in &self.devs {
+            if key.as_ref().is_some_and(|k| !wanted(k)) {
+                continue;
+            }
+            let entries: Vec<Entry> = d
+                .state
                 .iter()
-                .map(|(d, dev)| DeviceHealth {
-                    device: d.clone(),
-                    connected: dev.connected,
-                    last_seq: dev.last_seq(),
-                    committed_seq: dev.committed_seq,
-                    uncommitted: dev.uncommitted.len(),
+                .filter_map(|(k, s)| {
+                    s.value.as_ref().map(|v| Entry { key: k.clone(), value: Some(v.clone()), version: s.version, meta: s.meta.clone() })
                 })
-                .collect(),
-            subscribers: self.subs.len(),
+                .collect();
+            if !entries.is_empty() {
+                out.extend(chibio_cq::batch::values_items(key.clone(), entries).unwrap_or_default());
+            }
+            if let Some(c) = &d.last_checkpoint {
+                out.push(StreamItem::Checkpoint(c.clone()));
+            }
         }
+        // The backlog.
+        for (key, d) in &self.devs {
+            let did = key.clone().unwrap_or_else(|| sys.clone());
+            if key.as_ref().is_some_and(|k| !wanted(k)) {
+                continue;
+            }
+            let after = req.after.get(&did).copied().unwrap_or(0);
+            let rows = d.window.iter().map(|(_, r)| r).chain(d.uncommitted.iter().map(|(r, _)| r)).filter(|r| r.seq > after);
+            let mut events = Vec::new();
+            for r in rows {
+                match &r.body {
+                    RowBody::Event { .. } => events.push(record_of(r)),
+                    RowBody::History { .. } => {
+                        out.extend(chibio_cq::batch::events_items(key.clone(), std::mem::take(&mut events)).unwrap_or_default());
+                        if let Some(device) = key {
+                            out.extend(history_items(device, r));
+                        }
+                    }
+                }
+            }
+            out.extend(chibio_cq::batch::events_items(key.clone(), events).unwrap_or_default());
+        }
+        out
+    }
+
+    /// The start of subscription `id` was sent: its queued live items go to
+    /// `sink` (non-blocking; a full buffer drops it) and it gets the live
+    /// items from now on.
+    pub fn attach(&mut self, id: u64, mut sink: Box<dyn Subscriber>) {
+        let Some(i) = self.subs.iter().position(|s| s.id == id) else { return };
+        let queued = std::mem::take(&mut self.subs[i].queued);
+        for item in &queued {
+            if sink.deliver(item) != Delivery::Sent {
+                self.subs.remove(i);
+                return;
+            }
+        }
+        self.subs[i].sink = Some(sink);
+    }
+
+    /// Ends subscription `id`.
+    pub fn unlisten(&mut self, id: u64) {
+        self.subs.retain(|s| s.id != id);
+    }
+
+    // ---- for tests -------------------------------------------------------------
+
+    /// The consistent state of `device` (values only).
+    pub fn state_of(&self, device: &DevKey) -> BTreeMap<String, PlainValue> {
+        self.devs
+            .get(device)
+            .map(|d| d.state.iter().filter_map(|(k, s)| s.value.clone().map(|v| (k.clone(), v))).collect())
+            .unwrap_or_default()
+    }
+
+    /// The number of items `device` holds.
+    pub fn held_of(&self, device: &DevKey) -> usize {
+        self.devs.get(device).map_or(0, |d| d.held.len())
+    }
+
+    /// Whether `device` holds behind a commit.
+    pub fn holding(&self, device: &DevKey) -> bool {
+        self.devs.get(device).is_some_and(|d| d.hold.is_some())
     }
 }
 
-/// For the tests: the records the board holds for `device`.
-#[cfg(test)]
-impl Board {
-    pub fn held(&self, device: &DeviceId) -> (Vec<u64>, Vec<u64>) {
-        self.devices.get(device).map_or_else(Default::default, |d| {
-            (d.window.iter().map(|(_, r)| r.seq).collect(), d.uncommitted.iter().map(|r| r.seq).collect())
-        })
+fn as_str(v: &PlainValue) -> Option<&str> {
+    match v {
+        PlainValue::String(s) => Some(s),
+        _ => None,
     }
+}
+
+fn context_of<'a>(get: impl Fn(&str) -> Option<&'a PlainValue>) -> Context {
+    let experiment = get(keys::RUN_EXPERIMENT).and_then(as_str).map(str::to_string);
+    let segment = match get(keys::RUN_SEGMENT) {
+        Some(PlainValue::Int(i)) => u32::try_from(*i).ok(),
+        _ => None,
+    };
+    let slot = get(keys::RUN_SLOT).and_then(as_str).map(str::to_string);
+    let time_base = match get(keys::RUN_TIME_BASE) {
+        Some(PlainValue::Map(m)) => {
+            let exp = match m.get("exp") {
+                Some(PlainValue::Float(f)) => Some(*f),
+                Some(PlainValue::Int(i)) => Some(*i as f64),
+                _ => None,
+            };
+            let mono = match m.get("mono_ns") {
+                Some(PlainValue::Int(i)) => Some(*i),
+                _ => None,
+            };
+            let boot = m.get("boot_id").and_then(as_str).map(str::to_string);
+            match (exp, mono, boot) {
+                (Some(e), Some(m), Some(b)) => Some((e, m, b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    Context { experiment, segment, slot, time_base }
+}
+
+/// `system/time`'s value says the clock is trusted: `true`, or a map with
+/// `trusted: true`.
+fn time_trusted(v: Option<&PlainValue>) -> bool {
+    match v {
+        Some(PlainValue::Bool(b)) => *b,
+        Some(PlainValue::Map(m)) => matches!(m.get("trusted"), Some(PlainValue::Bool(true))),
+        _ => false,
+    }
+}
+
+fn slot_of(s: &Option<String>) -> Option<Slot> {
+    s.as_deref().and_then(|s| s.parse().ok())
+}
+
+/// The stream record of an event row.
+fn record_of(r: &Row) -> Record {
+    let (source, event, data) = match &r.body {
+        RowBody::Event { source, event, data } => (source.clone(), event.clone(), data.clone()),
+        RowBody::History { .. } => ("reactor".into(), String::new(), serde_json::Value::Null),
+    };
+    Record {
+        seq: r.seq,
+        source,
+        event,
+        data,
+        t_wall: r.times.t_wall,
+        t_mono: r.times.t_mono,
+        boot_id: r.times.boot_id.clone(),
+        t_exp: r.times.t_exp,
+        t_tentative: r.times.t_tentative,
+        segment: r.times.segment,
+        slot: slot_of(&r.times.slot),
+    }
+}
+
+/// The `History` items of a history row, one per value.
+fn history_items(device: &DeviceId, r: &Row) -> Vec<StreamItem> {
+    let RowBody::History { values } = &r.body else { return Vec::new() };
+    values
+        .iter()
+        .filter_map(|(name, v)| {
+            Some(StreamItem::History(HistoryItem {
+                device: device.clone(),
+                seq: r.seq,
+                t_wall: r.times.t_wall,
+                t_exp: r.times.t_exp,
+                t_tentative: r.times.t_tentative,
+                segment: r.times.segment,
+                slot: slot_of(&r.times.slot),
+                var: VarName::new(name).ok()?,
+                value: v.clone(),
+            }))
+        })
+        .collect()
 }

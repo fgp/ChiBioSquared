@@ -1,59 +1,56 @@
 //! The datalogger on the command queue: [`DataloggerService`], the generated
 //! `datalogger::Ops` (`chibio_cq::services::datalogger`) over [`Datalogger`].
 //!
-//! * `health` runs on the dispatcher (it takes only the board's lock).
-//! * `append`, `publish`, `publish_system` (one-way) run on the dispatcher,
-//!   in the order they arrived on each connection.
-//! * `open`, `commit`, `open_experiment`, `close_experiment` run on the
-//!   `store` lane: they wait for the database.
-//! * `listen` registers a [`Subscriber`] that pushes each item's cached
-//!   encoding into the connection without ever blocking; a full buffer ends
-//!   the subscription (the client catches up and listens again).
-//!
-//! **A reactor's link.** The datalogger has no session with a reactor: the
-//! reactor's `append` and `publish` go one way, each on the connection of
-//! the thread that sends it. A device counts as connected while at least
-//! one open connection has carried its `append` or `publish`; when the last
-//! one closes, it becomes stale (`set_connected(false)`, a `Connection`
-//! item for the subscribers). Both the messages and the close are handled
-//! on the dispatcher in the order they happened, so the close of a
-//! connection is never seen before a message it carried.
+//! * `health` runs on the dispatcher.
+//! * `value`, `event`, `checkpoint` (one-way) run on `cq-dispatch`, in the
+//!   order they arrived on each connection. A commit checkpoint first has
+//!   the dispatcher read the device's other connections to their current
+//!   end (a [`Drain`] after the message); a new connection of a sender
+//!   whose old one is still open, or of a restarted sender, has the old
+//!   ones read to their end and closed first (a [`Drain`] at its hello).
+//!   While the queue is full the dispatcher doesn't read the senders
+//!   ([`Ops::paused`]).
+//! * `flush` (from `cq-dispatch-ext`) is posted to `cq-dispatch`, which
+//!   reads every connection to its current end and then puts the barrier
+//!   in; it answers when the commit after it is done.
+//! * `open_experiment`, `close_experiment` run on the `store` lane.
+//! * `listen` sends the start of the stream with retries, then registers a
+//!   [`Subscriber`] that pushes each live item's cached encoding without
+//!   ever blocking; a full buffer ends the subscription.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use chibio_api::control::ControlError;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
-use chibio_api::ids::DeviceId;
+use chibio_api::stream::{CheckpointArgs, DataloggerLiveness, FlushReport, StreamItem};
 use chibio_cq::service::{Call, Reply, Sink};
 use chibio_cq::services::datalogger::{self as wire, Ops};
-use chibio_cq::{ConnId, Server, ServerBuilder, StreamError, StreamSink};
-use chibio_store_read::{CommitReport, DataloggerHealth, DbReader, Loaded, StreamItem};
+use chibio_cq::{ConnId, Drain, Poster, Server, ServerBuilder, StreamError, StreamSink};
+use chibio_store_read::DbReader;
 
-use crate::{Datalogger, DataloggerError, Delivery, Item, Subscriber, SubscriberId};
+use crate::{Datalogger, DataloggerError, Delivery, Item, Subscriber};
 
-/// What is tied to the connections.
-#[derive(Default)]
-struct Links {
-    /// Per connection, the devices whose `append`/`publish` it carried.
-    carried: HashMap<ConnId, BTreeSet<DeviceId>>,
-    /// Per device, how many open connections carried it.
-    open: HashMap<DeviceId, usize>,
-    /// The subscription of a listening connection.
-    subs: HashMap<ConnId, SubscriberId>,
-}
+/// The start of a stream: retry interval and give-up time (proposal 5.2).
+pub const START_RETRY: Duration = Duration::from_millis(10);
+pub const START_GIVE_UP: Duration = Duration::from_secs(5);
 
 /// The datalogger's command-queue service. See the module docs.
 pub struct DataloggerService {
     ds: Arc<Datalogger>,
-    links: Mutex<Links>,
+    /// The subscription of a listening connection.
+    subs: Mutex<HashMap<ConnId, u64>>,
+    /// The drain a one-way message asked for.
+    drain: Mutex<Option<Drain>>,
+    poster: OnceLock<Poster>,
 }
 
 impl DataloggerService {
     /// Serves `ds`.
     pub fn new(ds: Arc<Datalogger>) -> Arc<DataloggerService> {
-        Arc::new(DataloggerService { ds, links: Mutex::new(Links::default()) })
+        Arc::new(DataloggerService { ds, subs: Mutex::new(HashMap::new()), drain: Mutex::new(None), poster: OnceLock::new() })
     }
 
     /// The datalogger served.
@@ -61,31 +58,17 @@ impl DataloggerService {
         &self.ds
     }
 
-    fn links(&self) -> MutexGuard<'_, Links> {
-        self.links.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Runs `input` (an `append` or `publish` of `device`) and notes that
-    /// `conn` carries `device`. Under the links' lock, so that a close on
-    /// the other listener's dispatcher can't mark the device stale between
-    /// the input (which marks it connected) and the note. Lock order:
-    /// links, then the board.
-    fn carried(&self, conn: ConnId, device: DeviceId, input: impl FnOnce()) {
-        let mut l = self.links();
-        input();
-        if l.carried.entry(conn).or_default().insert(device.clone()) {
-            *l.open.entry(device).or_insert(0) += 1;
-        }
+    fn subs(&self) -> MutexGuard<'_, HashMap<ConnId, u64>> {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// The domain error of a failed datalogger request.
 pub fn control_error(e: DataloggerError) -> ControlError {
     match e {
-        DataloggerError::NotOpen { .. } | DataloggerError::OtherOpen { .. } => {
-            ControlError::InvalidState { message: e.to_string() }
-        }
+        DataloggerError::OtherOpen { .. } | DataloggerError::Ended(_) => ControlError::InvalidState { message: e.to_string() },
         DataloggerError::BadFolder(_) => ControlError::InvalidArgument { message: e.to_string() },
+        DataloggerError::Commit(_) => ControlError::Unavailable { message: e.to_string() },
         DataloggerError::Db(e) => ControlError::Io { message: e.to_string() },
     }
 }
@@ -93,31 +76,48 @@ pub fn control_error(e: DataloggerError) -> ControlError {
 type R<T> = Reply<T, ControlError>;
 
 impl Ops for DataloggerService {
-    fn health(&self, _call: Call<wire::health::Request>, reply: R<DataloggerHealth>) {
+    fn health(&self, _call: Call<wire::health::Request>, reply: R<DataloggerLiveness>) {
         reply.ok(self.ds.health());
     }
 
-    fn append(&self, call: Call<wire::append::Request>) {
-        let batch = call.args.batch;
-        self.carried(call.conn, batch.device.clone(), || self.ds.append(batch));
+    fn event(&self, call: Call<wire::event::Request>) {
+        self.ds.event(call.conn, call.args.batch);
     }
 
-    fn publish(&self, call: Call<wire::publish::Request>) {
-        let state = call.args.state;
-        self.carried(call.conn, state.device.clone(), || self.ds.publish(state));
+    fn value(&self, call: Call<wire::value::Request>) {
+        self.ds.value(call.conn, call.args.batch);
     }
 
-    fn publish_system(&self, call: Call<wire::publish_system::Request>) {
-        self.ds.publish_system(call.args.system);
+    fn checkpoint(&self, call: Call<wire::checkpoint::Request>) {
+        let conn = call.conn;
+        let args = CheckpointArgs { commit: call.args.commit, sync: call.args.sync };
+        let others = self.ds.checkpoint(conn, args);
+        if !others.is_empty() {
+            let ds = self.ds.clone();
+            *self.drain.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Drain { conns: others, close: false, then: Some(Box::new(move || ds.finish_checkpoint(conn))) });
+        }
     }
 
-    fn open(&self, call: Call<wire::open::Request>, reply: R<Loaded>) {
-        let a = call.args;
-        reply.send(self.ds.open(&a.device, &a.folder).map_err(control_error));
+    fn after_oneway(&self) -> Option<Drain> {
+        self.drain.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn commit(&self, call: Call<wire::commit::Request>, reply: R<CommitReport>) {
-        reply.send(self.ds.commit(call.args.commit).map_err(control_error));
+    fn connection_opened(&self, conn: ConnId, client: &str, instance_id: u64) -> Option<Drain> {
+        let (old, start_over) = self.ds.hello(conn, client, instance_id);
+        if old.is_empty() {
+            if start_over {
+                self.ds.start_over(conn);
+            }
+            return None;
+        }
+        let ds = self.ds.clone();
+        let then: Option<Box<dyn FnOnce() + Send>> = start_over.then(|| Box::new(move || ds.start_over(conn)) as Box<dyn FnOnce() + Send>);
+        Some(Drain { conns: old, close: true, then })
+    }
+
+    fn paused(&self) -> bool {
+        self.ds.paused()
     }
 
     fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<()>) {
@@ -128,36 +128,44 @@ impl Ops for DataloggerService {
         reply.send(self.ds.close_experiment(&call.args.folder).map_err(control_error));
     }
 
+    fn flush(&self, _call: Call<wire::flush::Request>, reply: R<FlushReport>) {
+        let ds = self.ds.clone();
+        let done: Box<dyn FnOnce() + Send> =
+            Box::new(move || ds.flush(Box::new(move |r| reply.send(r.map_err(control_error)))));
+        match self.poster.get() {
+            Some(p) => p.drain_all(done),
+            // Not served (in-process): nothing to read.
+            None => done(),
+        }
+    }
+
     fn listen(&self, call: Call<wire::listen::Request>, sink: Sink<StreamItem>) {
         let sink = sink.into_inner();
-        // `None`: the opening didn't fit into the buffer; the subscriber was
-        // dropped, which closed the connection.
         if let Some(id) = self.ds.listen(&call.args.request, Box::new(SinkSubscriber { sink })) {
-            self.links().subs.insert(call.conn, id);
+            self.subs().insert(call.conn, id);
         }
     }
 
     fn connection_closed(&self, conn: ConnId) {
-        let mut l = self.links();
-        if let Some(id) = l.subs.remove(&conn) {
+        if let Some(id) = self.subs().remove(&conn) {
             self.ds.unlisten(id);
         }
-        for device in l.carried.remove(&conn).unwrap_or_default() {
-            let n = l.open.get_mut(&device).expect("a carried device is counted");
-            *n -= 1;
-            if *n == 0 {
-                l.open.remove(&device);
-                tracing::info!(%device, "the reactor's last connection closed: its state is stale");
-                self.ds.set_connected(&device, false);
-            }
-        }
+        self.ds.closed(conn);
     }
 }
 
-/// One subscription's end in the transport. `deliver` runs under the
-/// board's lock: it only sends without blocking.
+/// One subscription's end in the transport.
 struct SinkSubscriber {
     sink: StreamSink,
+}
+
+fn encoded(item: &Item) -> &[u8] {
+    item.encoded(|i| {
+        chibio_cq::encode(i).unwrap_or_else(|e| {
+            tracing::error!("stream item doesn't encode: {e}");
+            Vec::new()
+        })
+    })
 }
 
 impl Subscriber for SinkSubscriber {
@@ -165,25 +173,28 @@ impl Subscriber for SinkSubscriber {
         if self.sink.is_closed() {
             return Delivery::Closed;
         }
-        // Encoded once per item; the same bytes go to every subscriber.
-        let bytes = item.encoded(|i| {
-            chibio_cq::encode(i).unwrap_or_else(|e| {
-                tracing::error!("stream item doesn't encode: {e}");
-                Vec::new()
-            })
-        });
+        let bytes = encoded(item);
         if bytes.is_empty() {
             return Delivery::Sent;
         }
         match self.sink.push(bytes) {
             Ok(()) => Delivery::Sent,
-            // The connection was open a moment ago: it is the full buffer
-            // that closed it (or the client left at this very moment).
             Err(StreamError::Closed) => Delivery::Full,
-            // The board splits items far below the limit; only a single
-            // record above 64 KiB could get here. Skipping it, rather than
-            // ending the subscription, avoids a client that re-listens
-            // hitting it in the backlog again and again.
+            Err(StreamError::TooLarge) => {
+                tracing::error!(len = bytes.len(), "stream item larger than a message; not sent");
+                Delivery::Sent
+            }
+        }
+    }
+
+    fn deliver_start(&mut self, item: &Arc<Item>) -> Delivery {
+        let bytes = encoded(item);
+        if bytes.is_empty() {
+            return Delivery::Sent;
+        }
+        match self.sink.push_retrying(bytes, START_RETRY, START_GIVE_UP) {
+            Ok(()) => Delivery::Sent,
+            Err(StreamError::Closed) => Delivery::Full,
             Err(StreamError::TooLarge) => {
                 tracing::error!(len = bytes.len(), "stream item larger than a message; not sent");
                 Delivery::Sent
@@ -211,7 +222,10 @@ pub fn server_builder(socket_dir: &Path) -> ServerBuilder {
 /// Serves `ds` with `builder` (from [`server_builder`], or one of its own in
 /// tests).
 pub fn serve(builder: ServerBuilder, ds: Arc<Datalogger>) -> std::io::Result<Server> {
-    wire::serve(builder, DataloggerService::new(ds))
+    let svc = DataloggerService::new(ds);
+    let server = wire::serve(builder, svc.clone())?;
+    let _ = svc.poster.set(server.poster());
+    Ok(server)
 }
 
 /// The supervisor's current-experiment pointer under the data root.

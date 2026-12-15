@@ -5,16 +5,14 @@
 //! in a crate of its own, so that it can be used without linking the control
 //! runtime (docs/design.md, "Readers"). The write side
 //! (`SupervisorDb`, `ReactorDb`, the schema) is in `chibio-datalogger`'s
-//! `db` module. The datalogger's protocol types are here ([`datalogger`]), so
-//! that its clients need not link it.
+//! `db` module. The datalogger's protocol types are in `chibio_api::stream`.
 //!
 //! | Item | Content |
 //! |---|---|
 //! | [`DbReader`] | a read-only connection: experiment row, devices, records (filtered, forward or backward), segments, run configuration |
 //! | [`corrections`] | [`ClockCorrections`]: applying `clock_confirmed` / `clock_unresolved` |
-//! | [`checkpoint`] | the stored controller checkpoint (compressed JSON, one row per device): [`read_checkpoint`] |
-//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range; [`history_with`]: the same plus records held in memory |
-//! | [`datalogger`] | the datalogger's protocol types: [`AppendBatch`], [`StreamItem`], [`Loaded`], ... |
+//! | [`state`] | the stored state of the devices (`state`, `state_commits`): [`read_state`] |
+//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range, filled forward (history rows hold changes only); [`history_with`]: the same plus records held in memory |
 //!
 //! # Reader rules (docs/design.md, "Readers")
 //! A reader must never hold up the writers or let the WAL grow: every query
@@ -25,13 +23,12 @@
 //! [`DbError::UnsupportedVersion`]). The `-shm` file of a WAL database
 //! must be writable: the reader needs write access to the experiment folder.
 
-pub mod checkpoint;
 pub mod corrections;
 mod convert;
-pub mod datalogger;
 pub mod history;
 mod read;
 pub mod scripts;
+pub mod state;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,12 +39,8 @@ pub use convert::{
     KIND_CLOCK_CONFIRMED, KIND_CLOCK_UNRESOLVED, KIND_EVENT, KIND_SAMPLE, RECORD_COLUMNS, RecordRow, VType, kind_of_name,
     value_from,
 };
-pub use checkpoint::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint, read_checkpoint};
 pub use corrections::{ClockCorrections, CorrectedTime, TimeState};
-pub use datalogger::{
-    AppendBatch, CommitReport, DataloggerHealth, DeviceHealth, DeviceStart, ForcedCommit, ListenRequest, Loaded,
-    LoadedCheckpoint, ScriptStateMap, StatePublish, StreamItem, SystemPublish,
-};
+pub use state::{StoredCommit, StoredEntry, read_state, read_state_commit};
 pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
@@ -63,7 +56,7 @@ pub const APPLICATION_ID: i32 = 0x4348_4942;
 
 /// The schema version (`PRAGMA user_version`) this build writes and reads; any
 /// other version is refused.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// How long a connection waits for a lock before the call fails with a busy
 /// error (writers retry at the next flush, readers report it).
