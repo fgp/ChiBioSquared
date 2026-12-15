@@ -17,6 +17,11 @@ chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
 chibio-hal-core = { workspace = true }
 chibio-sim = { workspace = true }
+# `history`, `records`, `updates`, `watch`: the datastore's subscription and
+# the experiment databases (read-only).
+# MERGE (WP5): add `features = ["datastore"]` once chibio-cq has it.
+chibio-cq = { workspace = true }
+chibio-store-read = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true }
@@ -28,6 +33,8 @@ tempfile = { workspace = true }
 [dev-dependencies]
 # End-to-end tests of `fault` / `sim snapshot` against an in-process sim HAL.
 chibio-hal = { path = "../chibio-hal" }
+# The data commands against a real datastore on cq with a test database.
+chibio-datastore = { workspace = true }
 
 [lints]
 workspace = true

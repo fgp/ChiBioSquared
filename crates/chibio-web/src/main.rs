@@ -12,7 +12,8 @@ struct Args {
     /// Address to listen on.
     #[arg(long, default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
-    /// Socket directory (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
+    /// Socket directory: the supervisor's and the datastore's sockets
+    /// (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
     socket_dir: Option<PathBuf>,
     /// Serve the frontend from this directory instead of the copy embedded
@@ -28,11 +29,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let socket_dir = chibio_rpc::socket_dir(args.socket_dir.as_deref());
-    let state = chibio_web::AppState::with_options(
-        chibio_rpc::control_socket(&socket_dir),
-        chibio_web::stream::POLL_INTERVAL,
-        args.web_root.clone(),
-    );
+    let cfg = chibio_web::Config { web_root: args.web_root.clone(), ..chibio_web::Config::in_dir(&socket_dir) };
+    let state = chibio_web::AppState::new(cfg);
     let app = chibio_web::router(state);
     let listener = tokio::net::TcpListener::bind(args.listen).await.with_context(|| format!("bind {}", args.listen))?;
     tracing::info!("chibio-web {} listening on {}, sockets in {}", env!("CARGO_PKG_VERSION"),

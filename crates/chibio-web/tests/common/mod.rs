@@ -18,6 +18,12 @@ use chibio_api::ids::*;
 use chibio_api::safety::SafetyConfig;
 use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
 use chibio_api::vars::*;
+use chibio_clock::SystemClock;
+use chibio_cq::Server;
+use chibio_cq::services::datastore::{ReactorDatastore, SendFailure, SupervisorDatastore};
+use chibio_datastore::db::SupervisorDb;
+use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish, SystemPublish};
 use chibio_rpc::runtime::global_handle;
 use chibio_rpc::server::{serve_reactor, serve_supervisor};
 use chibio_rpc::sock;
@@ -56,9 +62,6 @@ pub struct ReactorState_ {
     pub scripts: Vec<ScriptStatus>,
     pub heater_lock: Option<chibio_api::safety::HeaterLock>,
     pub log: Vec<String>,
-    pub last_history: Option<HistoryQuery>,
-    pub last_records: Option<RecordQuery>,
-    pub record_queries: Vec<RecordQuery>,
     pub configured: Option<RunConfig>,
     pub delay: Duration,
     /// `status` takes this long.
@@ -67,11 +70,9 @@ pub struct ReactorState_ {
     pub started_once: bool,
     /// `start` fails with `ClockUnconfirmed` (first start, untrusted clock).
     pub clock_unconfirmed: bool,
-    /// Records 1..=`rec_last` exist (default 5).
-    pub rec_last: u64,
     /// `VarSnapshot::version`; bumped by every write.
     pub var_version: u64,
-    /// Calls of `status` / `variables` (for the stream's poll count).
+    /// Calls of `status` / `variables` (the stream must make none).
     pub status_calls: u64,
     pub variables_calls: u64,
 }
@@ -175,15 +176,11 @@ impl FakeReactor {
                 scripts: vec![],
                 heater_lock: None,
                 log: vec![],
-                last_history: None,
-                last_records: None,
-                record_queries: vec![],
                 configured: None,
                 delay: Duration::ZERO,
                 status_delay: Duration::ZERO,
                 started_once: false,
                 clock_unconfirmed: false,
-                rec_last: 5,
                 var_version: 1,
                 status_calls: 0,
                 variables_calls: 0,
@@ -261,6 +258,68 @@ impl FakeReactor {
         let e = st.vars.iter_mut().find(|e| e.meta.name.as_str() == name).unwrap();
         e.value = v;
         e.updated = Some(EpochMs(updated));
+    }
+
+    /// What the reactor publishes to the datastore: its whole state.
+    pub fn state_publish(&self) -> StatePublish {
+        let status = self.status_of();
+        let st = self.st.lock().unwrap();
+        StatePublish {
+            device: self.id.clone(),
+            version: st.var_version,
+            full: true,
+            variables: st.vars.clone(),
+            status: Some(status),
+            script_states: vec![],
+        }
+    }
+
+    /// A delta with the variables `names` only.
+    pub fn vars_publish(&self, names: &[&str]) -> StatePublish {
+        let st = self.st.lock().unwrap();
+        StatePublish {
+            device: self.id.clone(),
+            version: st.var_version,
+            full: false,
+            variables: st.vars.iter().filter(|e| names.contains(&e.meta.name.as_str())).cloned().collect(),
+            status: None,
+            script_states: vec![],
+        }
+    }
+
+    /// A delta with the status only.
+    pub fn status_publish(&self) -> StatePublish {
+        let status = self.status_of();
+        StatePublish {
+            device: self.id.clone(),
+            version: self.st.lock().unwrap().var_version,
+            full: false,
+            variables: vec![],
+            status: Some(status),
+            script_states: vec![],
+        }
+    }
+
+    /// The script library with its declarations (the supervisor's, after
+    /// WP5; the same for every reactor).
+    pub fn library_scripts(&self) -> Vec<LibraryScript> {
+        stdvars::STD_SCRIPTS
+            .iter()
+            .map(|(name, path)| {
+                let d = &stdvars::all_decls()[*name];
+                LibraryScript {
+                    name: name.to_string(),
+                    path: path.to_string(),
+                    title: name.to_string(),
+                    description: String::new(),
+                    standard: true,
+                    needs: if *name == "od" { vec!["chemostat".into(), "thermostat".into()] } else { vec![] },
+                    owns: d.owns.clone(),
+                    exports: d.vars.clone(),
+                    error: None,
+                }
+            })
+            .collect()
     }
 
     fn status_of(&self) -> ReactorStatus {
@@ -343,24 +402,10 @@ impl ReactorControl for FakeReactor {
         held.dedup();
         Ok(held)
     }
+    // MERGE (WP5): `library`, `history`, `variable_updates` and `records`
+    // leave `ReactorControl`; delete these four. The web must not call them.
     fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        Ok(stdvars::STD_SCRIPTS
-            .iter()
-            .map(|(name, path)| {
-                let d = &stdvars::all_decls()[*name];
-                LibraryScript {
-                    name: name.to_string(),
-                    path: path.to_string(),
-                    title: name.to_string(),
-                    description: String::new(),
-                    standard: true,
-                    needs: if *name == "od" { vec!["chemostat".into(), "thermostat".into()] } else { vec![] },
-                    owns: d.owns.clone(),
-                    exports: d.vars.clone(),
-                    error: None,
-                }
-            })
-            .collect())
+        unreachable!("the web takes the library from the supervisor")
     }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         self.st.lock().unwrap().log.push(format!("validate {}", config.scripts.len()));
@@ -453,39 +498,14 @@ impl ReactorControl for FakeReactor {
         self.st.lock().unwrap().log.push("all_off".into());
         Ok(())
     }
-    fn history(&self, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        let mut st = self.st.lock().unwrap();
-        st.last_history = Some(query.clone());
-        Ok(fake_range(&query, st.rec_last))
+    fn history(&self, _: HistoryQuery) -> ControlResult<HistoryRange> {
+        unreachable!("the web reads history from the database and the datastore")
     }
-    fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates> {
-        let st = self.st.lock().unwrap();
-        let last = st.rec_last;
-        let updates = (after_seq.saturating_add(1)..=last)
-            .take(limit as usize)
-            .map(|seq| VariableUpdate { seq, t_exp: seq as f64, t_tentative: false, name: "od.value".into(), value: Value::Float(0.5) })
-            .filter(|u| names.is_empty() || names.contains(&u.name))
-            .collect();
-        // As the reactor: never below `after_seq`, so a new stream does not show here.
-        Ok(VariableUpdates { updates, last_seq: last.max(after_seq), truncated: false })
+    fn variable_updates(&self, _: u64, _: Vec<String>, _: u32) -> ControlResult<VariableUpdates> {
+        unreachable!("the web's updates come from the datastore")
     }
-    fn records(&self, query: RecordQuery) -> ControlResult<RecordPage> {
-        let mut st = self.st.lock().unwrap();
-        st.last_records = Some(query.clone());
-        st.record_queries.push(query.clone());
-        let rec = |seq: u64| Record {
-            seq,
-            body: RecordBody::Sample { values: BTreeMap::from([("od.value".to_string(), Value::Float(0.5))]) },
-            source: "od".into(),
-            slot: Some(self.slot),
-            t_wall: EpochMs(1_796_743_800_000),
-            t_exp: seq as f64,
-            t_tentative: false,
-            segment: 0,
-        };
-        let last = st.rec_last;
-        let records: Vec<Record> = (query.after_seq.saturating_add(1)..=last).take(query.limit as usize).map(rec).collect();
-        Ok(RecordPage { records, last_seq: last })
+    fn records(&self, _: RecordQuery) -> ControlResult<RecordPage> {
+        unreachable!("the web reads records from the database and the datastore")
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.st.lock().unwrap().log.push(format!("measure {request:?}"));
@@ -542,32 +562,32 @@ pub struct SupState {
     pub export_dir: PathBuf,
     pub export_files: Vec<String>,
     pub hal_up: bool,
-    /// The last experiment_history call.
-    pub last_history: Option<(Option<String>, DeviceId, HistoryQuery)>,
 }
 
-/// A history of `od.value` = 0.5 at t_exp 1..=last (one bucket per second).
-pub fn fake_range(q: &HistoryQuery, last: u64) -> HistoryRange {
-    let series = q
-        .names
-        .iter()
-        .map(|n| RangeSeries {
-            name: n.clone(),
-            points: if n == "od.value" {
-                (1..=last)
-                    .map(|i| RangePoint { t_exp: i as f64, min: 0.5, max: 0.5, mean: 0.5, n: 1, tentative: false, unresolved: false })
-                    .collect()
-            } else {
-                vec![]
-            },
-        })
-        .collect();
-    HistoryRange { from_t_exp: q.from_t_exp.unwrap_or(0.0), to_t_exp: q.to_t_exp.unwrap_or(last as f64), bucket_s: 1.0, series, last_seq: last }
-}
+/// The datastore of the stack; replaced when it "restarts".
+pub type DsSlot = Arc<Mutex<Arc<Datastore>>>;
 
 pub struct FakeSupervisor {
     pub st: Mutex<SupState>,
     pub reactors: Vec<Arc<FakeReactor>>,
+    /// As the real supervisor: a new experiment gets its database and is
+    /// opened in the datastore; an ended one is closed.
+    pub ds: DsSlot,
+}
+
+/// Creates the database of an experiment.
+pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let meta = ExperimentMeta {
+        folder: folder.into(),
+        name: name.into(),
+        created: EpochMs(created),
+        created_clock: ClockTrust::UserConfirmed,
+        ended: None,
+        notes: String::new(),
+        default_config: None,
+    };
+    drop(SupervisorDb::create(path, &meta).unwrap());
 }
 
 pub const NOW: i64 = 1_796_743_800_000; // 2026-12-08T15:30:00Z
@@ -593,7 +613,7 @@ impl FakeSupervisor {
                 notes: String::new(),
                 default_config: None,
             },
-            db_path: path.join(&folder).join("experiment.db").to_string_lossy().into_owned(),
+            db_path: chibio_datastore::db::db_path(&path.join(&folder)).to_string_lossy().into_owned(),
             path: path.join(&folder).to_string_lossy().into_owned(),
             current,
         }
@@ -697,6 +717,12 @@ impl ControlService for FakeSupervisor {
         drop(st);
         let mut info = self.info(&request.name, created, &dir, None, true);
         info.file.default_config = request.default_config;
+        create_db(Path::new(&info.db_path), &info.file.folder, &info.file.name, created);
+        let ds = self.ds.lock().unwrap().clone();
+        if let Some(open) = ds.health().experiment {
+            ds.close_experiment(&open).unwrap();
+        }
+        ds.open_experiment(&info.file.folder).unwrap();
         for r in &self.reactors {
             r.join_experiment(ExperimentRef {
                 folder: info.file.folder.clone(),
@@ -735,24 +761,9 @@ impl ControlService for FakeSupervisor {
         };
         Ok(ExperimentState { experiment, reactors: vec![] })
     }
-    fn experiment_history(&self, experiment: Option<String>, device: &DeviceId, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        let mut st = self.st.lock().unwrap();
-        st.last_history = Some((experiment.clone(), device.clone(), query.clone()));
-        if query.from_t_exp.zip(query.to_t_exp).is_some_and(|(a, b)| a > b) {
-            return Err(ControlError::InvalidArgument { message: "from_t_exp after to_t_exp".into() });
-        }
-        if experiment.as_deref().is_some_and(|f| f.is_empty() || f.contains(['/', '\\']) || f.starts_with('.')) {
-            return Err(ControlError::InvalidArgument { message: "experiment: a folder name".into() });
-        }
-        match &experiment {
-            None if st.experiment.is_none() => return Err(ControlError::NoExperiment),
-            Some(f) if st.experiment.as_ref().is_none_or(|e| &e.file.folder != f) && !st.ended.iter().any(|e| &e.file.folder == f) => {
-                return Err(ControlError::NotFound { what: format!("experiment {f}") });
-            }
-            _ => {}
-        }
-        let last = self.reactors.iter().find(|r| &r.id == device).map_or(0, |r| r.st.lock().unwrap().rec_last);
-        Ok(fake_range(&query, last))
+    // MERGE (WP5): `experiment_history` leaves `ControlService`; delete it.
+    fn experiment_history(&self, _: Option<String>, _: &DeviceId, _: HistoryQuery) -> ControlResult<HistoryRange> {
+        unreachable!("the web reads history from the database and the datastore")
     }
     fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
         if notes.len() > 64 * 1024 {
@@ -777,6 +788,8 @@ impl ControlService for FakeSupervisor {
         for r in &self.reactors {
             r.leave_experiment()?;
         }
+        let ds = self.ds.lock().unwrap().clone();
+        ds.close_experiment(&cur.file.folder).unwrap();
         let mut st = self.st.lock().unwrap();
         let mut done = cur;
         done.current = false;
@@ -820,6 +833,11 @@ impl ControlService for FakeSupervisor {
 // The stack
 // ---------------------------------------------------------------------------
 
+/// The stack: fake supervisor and reactors served over tarpc as today, and a
+/// **real** datastore (`chibio-datastore`, served on the command queue) with
+/// real experiment databases in the temp dir. The fakes feed the datastore
+/// the way the reactors and the supervisor will (WP5): `append`, `publish`
+/// and `publish_system` from a [`Feeder`] thread.
 pub struct Stack {
     pub dir: tempfile::TempDir,
     pub app: Router,
@@ -827,6 +845,103 @@ pub struct Stack {
     pub sup: Arc<FakeSupervisor>,
     pub a: Arc<FakeReactor>,
     pub b: Arc<FakeReactor>,
+    pub ds: DsSlot,
+    pub ds_cfg: DatastoreConfig,
+    server: Mutex<Option<Server>>,
+    /// The open experiment of a stopped datastore.
+    stopped: Mutex<Option<String>>,
+    stream_buffer: Option<usize>,
+    pub feeder: Feeder,
+}
+
+/// The experiment the datastore has open when a stack starts (the fake
+/// supervisor reports none: the stream works without one).
+pub const BOOT: &str = "2026-12-08T15-00-00_boot";
+
+/// How long the live thread lingers, and its reconnect back-off, in tests.
+pub const LINGER: Duration = Duration::from_millis(300);
+pub const BACKOFF: Duration = Duration::from_millis(100);
+
+type FeedOp = Box<dyn FnOnce(&ReactorDatastore, &SupervisorDatastore) + Send>;
+
+/// One thread that sends everything the fakes send to the datastore: one
+/// connection, so the datastore receives it in order (as a reactor's
+/// `ds-send` thread), and it stays open, so the devices stay connected.
+pub struct Feeder {
+    tx: Mutex<std::sync::mpsc::Sender<(FeedOp, std::sync::mpsc::Sender<()>)>>,
+}
+
+impl Feeder {
+    fn new(sock: PathBuf) -> Feeder {
+        let (tx, rx) = std::sync::mpsc::channel::<(FeedOp, std::sync::mpsc::Sender<()>)>();
+        std::thread::spawn(move || {
+            let reactor = ReactorDatastore::new(&sock, "fake-reactors");
+            let sup = SupervisorDatastore::new(&sock, "fake-supervisor");
+            for (op, done) in rx {
+                op(&reactor, &sup);
+                let _ = done.send(());
+            }
+        });
+        Feeder { tx: Mutex::new(tx) }
+    }
+
+    /// Runs `op` on the feeder thread and waits for it.
+    pub fn run(&self, op: impl FnOnce(&ReactorDatastore, &SupervisorDatastore) + Send + 'static) {
+        let (done, wait) = std::sync::mpsc::channel();
+        self.tx.lock().unwrap().send((Box::new(op), done)).unwrap();
+        wait.recv().unwrap();
+    }
+}
+
+/// A sample record: `od.value` = seq / 10 at `t_exp` = seq.
+pub fn sample(seq: u64) -> Record {
+    Record {
+        seq,
+        body: RecordBody::Sample { values: BTreeMap::from([("od.value".to_string(), Value::Float(seq as f64 / 10.0))]) },
+        source: "od".into(),
+        slot: Some(Slot::M0),
+        t_wall: EpochMs(NOW + seq as i64 * 1000),
+        t_exp: seq as f64,
+        t_tentative: false,
+        segment: 0,
+    }
+}
+
+/// Retries `f` until it is true, at most 10 s.
+pub fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The script library of the tests: the real standard scripts' declarations.
+pub struct TestLibrary(pub Arc<FakeReactor>);
+
+impl chibio_web::library::ScriptLibrary for TestLibrary {
+    fn library(&self) -> futures::future::BoxFuture<'_, ControlResult<Vec<LibraryEntry>>> {
+        let v = self.0.library_scripts().into_iter().map(|s| LibraryEntry { path: s.path, name: s.name, mtime: EpochMs(NOW) }).collect();
+        Box::pin(async move { Ok(v) })
+    }
+    fn script_info(&self, path: String) -> futures::future::BoxFuture<'_, ControlResult<ScriptInfo>> {
+        let r = self
+            .0
+            .library_scripts()
+            .into_iter()
+            .find(|s| s.path == path)
+            .map(|s| ScriptInfo {
+                title: s.title,
+                description: s.description,
+                standard: s.standard,
+                needs: s.needs,
+                owns: s.owns,
+                exports: s.exports,
+                error: s.error,
+            })
+            .ok_or(ControlError::NotFound { what: path });
+        Box::pin(async move { r })
+    }
 }
 
 fn entry_for(r: &FakeReactor, socket: &Path) -> ReactorEntry {
@@ -874,7 +989,24 @@ impl Stack {
     }
 
     pub fn with_time(time: TimeStatus) -> Stack {
+        Stack::with_options(time, None)
+    }
+
+    /// With the datastore's per-subscriber send buffer set (a small one
+    /// drops a slow subscriber quickly).
+    pub fn with_stream_buffer(bytes: usize) -> Stack {
+        Stack::with_options(synced(), Some(bytes))
+    }
+
+    pub fn with_options(time: TimeStatus, stream_buffer: Option<usize>) -> Stack {
         let dir = tempfile::tempdir().unwrap();
+        // The datastore: never commits by itself (the tests commit), so its
+        // window holds everything.
+        let ds_cfg = DatastoreConfig { commit_interval: Duration::from_secs(3600), ..DatastoreConfig::new(dir.path().join("data")) };
+        create_db(&ds_cfg.db_path(BOOT), BOOT, "boot", NOW);
+        let ds = Datastore::new(SystemClock::shared(), ds_cfg.clone());
+        ds.open_experiment(BOOT).unwrap();
+        let ds: DsSlot = Arc::new(Mutex::new(ds));
         let h = global_handle();
         let a = FakeReactor::new(A, Slot::M0);
         let b = FakeReactor::new(B, Slot::M2);
@@ -895,20 +1027,131 @@ impl Stack {
                 ended: vec![],
                 names: BTreeMap::new(),
                 log: vec![],
-                export_dir: dir.path().join("experiments"),
+                export_dir: ds_cfg.data_root.join("experiments"),
                 export_files: vec![A.to_string(), B.to_string()],
                 hal_up: true,
-                last_history: None,
             }),
             reactors: vec![a.clone(), b.clone()],
+            ds: ds.clone(),
         });
         let sup_sock = dir.path().join("control.sock");
         let l = sock::bind(&sup_sock).unwrap();
         let ctl: Arc<dyn ControlService> = sup.clone();
         std::mem::forget(serve_supervisor(&h, l, ctl).unwrap());
-        // A fast live stream for the tests.
-        let state = chibio_web::AppState::with_poll_interval(&sup_sock, Duration::from_millis(100));
-        Stack { app: chibio_web::router(state.clone()), state, dir, sup, a, b }
+        let cfg = chibio_web::Config { linger: LINGER, backoff: BACKOFF, ..chibio_web::Config::in_dir(dir.path()) };
+        let ds_sock = cfg.datastore_socket.clone();
+        let state = chibio_web::AppState::with_library(cfg, Arc::new(TestLibrary(a.clone())));
+        let s = Stack {
+            app: chibio_web::router(state.clone()),
+            state,
+            sup,
+            a,
+            b,
+            ds,
+            ds_cfg,
+            server: Mutex::new(None),
+            stopped: Mutex::new(None),
+            stream_buffer,
+            feeder: Feeder::new(ds_sock),
+            dir,
+        };
+        s.serve_datastore();
+        // What the supervisor and the reactors publish once they run, and a
+        // few records of A.
+        s.publish_system();
+        s.publish(s.a.state_publish());
+        s.publish(s.b.state_publish());
+        s.append(A, 1..=5);
+        s
+    }
+
+    fn serve_datastore(&self) {
+        let mut b = chibio_datastore::serve::server_builder(self.dir.path());
+        if let Some(n) = self.stream_buffer {
+            b = b.stream_buffer(n);
+        }
+        let ds = self.datastore();
+        *self.server.lock().unwrap() = Some(chibio_datastore::serve::serve(b, ds).unwrap());
+    }
+
+    /// The datastore (the current one: it may have restarted).
+    pub fn datastore(&self) -> Arc<Datastore> {
+        self.ds.lock().unwrap().clone()
+    }
+
+    /// The experiment the datastore has open.
+    pub fn ds_folder(&self) -> String {
+        self.datastore().health().experiment.expect("an open experiment")
+    }
+
+    /// The datastore crashes (what it holds uncommitted is lost) and a new
+    /// one starts on the same data and sockets, with the same experiment.
+    pub fn restart_datastore(&self) {
+        self.stop_datastore();
+        self.start_datastore();
+    }
+
+    /// The datastore stops serving (it crashed).
+    pub fn stop_datastore(&self) {
+        *self.stopped.lock().unwrap() = Some(self.ds_folder());
+        self.server.lock().unwrap().take().unwrap().shutdown();
+    }
+
+    /// A new datastore starts with the experiment the stopped one had open.
+    pub fn start_datastore(&self) {
+        let folder = self.stopped.lock().unwrap().take().expect("stopped");
+        let ds = Datastore::new(SystemClock::shared(), self.ds_cfg.clone());
+        ds.open_experiment(&folder).unwrap();
+        *self.ds.lock().unwrap() = ds;
+        self.serve_datastore();
+    }
+
+    /// The supervisor publishes its health and reactor list.
+    pub fn publish_system(&self) {
+        let health = self.sup.health().unwrap();
+        let system = SystemPublish { reactors: health.reactors.clone(), health };
+        self.feeder.run(move |_, sup| sup.publish_system(&system).unwrap());
+    }
+
+    /// A reactor publishes (part of) its state.
+    pub fn publish(&self, p: StatePublish) {
+        self.feeder.run(move |r, _| r.publish(&p).unwrap());
+    }
+
+    /// Device `d` appends samples `seqs` to the open experiment; returns
+    /// once the datastore has them.
+    pub fn append(&self, d: &str, seqs: std::ops::RangeInclusive<u64>) {
+        let last = *seqs.end();
+        let folder = self.ds_folder();
+        let device = dev(d);
+        let records: Vec<Record> = seqs.map(sample).collect();
+        self.feeder.run(move |r, _| {
+            for chunk in records.chunks(50) {
+                let batch = AppendBatch { device: device.clone(), folder: folder.clone(), records: chunk.to_vec(), checkpoint: None };
+                // A full buffer (a datastore busy with a slow subscriber):
+                // as a reactor, keep the batch and retry.
+                loop {
+                    match r.append(&batch) {
+                        Ok(()) => break,
+                        Err(SendFailure::Busy) => std::thread::sleep(Duration::from_millis(1)),
+                        Err(e) => panic!("append: {e}"),
+                    }
+                }
+            }
+        });
+        self.wait_last_seq(d, last);
+    }
+
+    /// Waits until the datastore has seen `seq` of `d`.
+    pub fn wait_last_seq(&self, d: &str, seq: u64) {
+        wait_until(&format!("{d} at seq {seq}"), || {
+            self.datastore().health().devices.iter().any(|h| h.device.as_str() == d && h.last_seq >= seq)
+        });
+    }
+
+    /// Commits what the datastore holds.
+    pub fn commit(&self) {
+        self.datastore().commit_now().unwrap();
     }
 
     pub async fn call(&self, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, Json) {

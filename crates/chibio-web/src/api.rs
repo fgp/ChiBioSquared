@@ -15,7 +15,7 @@
 //! | `PUT  /reactors/{id}/variables/{name}` `{"value": v}` | `set_variable` |
 //! | `PUT  /reactors/{id}/manual/{name}` `{"session", "value"}` | `manual_set` (raw variables; the session of an open stream connection) |
 //! | `POST /reactors/{id}/release/{resource}` `{"session"}` | `release_manual` |
-//! | `GET  /reactors/{id}/library` | `library` (the reactor's script library with declarations) |
+//! | `GET  /reactors/{id}/library` | supervisor `library` and `script_info` of each script (the script library with declarations; the same for every reactor, [`crate::library`]) |
 //! | `POST /reactors/{id}/validate` (`RunConfig`; empty body: the standard set) | `validate_config` |
 //! | `GET  /reactors/{id}/scripts` | `status().scripts` |
 //! | `GET  /reactors/{id}/scripts/{name}/state` | `script_state` |
@@ -32,7 +32,7 @@
 //! | `POST /experiments/export` (`ExportRequest`) | `export_csv` |
 //! | `DELETE /experiments/{folder}` | `delete_experiment` (past experiments only) |
 //! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | `set_experiment_notes` (also after the end; ≤ 64 KiB) |
-//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | `experiment_history` (`current` or a folder; everything up to now, committed or not; `last_seq` joins the stream's `updates`) |
+//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | the experiment database (read-only), and for the current experiment the records the datastore holds ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `updates` |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
 //! | `GET  /experiments/{folder}/data.zip` | `export_csv` and `experiment_state`, as one archive |
 //! | `GET  /experiments/{folder}/export.csv?device=` | `export_csv`, then streams the file |
@@ -344,10 +344,16 @@ async fn experiment_state(State(s): S, Path(folder): Path<String>) -> ApiResult<
     Ok(Json(s.backend.sup().await?.experiment_state(experiment).await?))
 }
 
-/// History of a reactor's variables in an experiment:
-/// everything up to now, committed or not, from the supervisor, which asks
-/// the reactor for the current experiment and reads the database for ended
-/// ones. `last_seq` is where the stream's `updates` continue.
+/// History of a reactor's variables in an experiment: everything up to now,
+/// committed or not. `last_seq` is where the stream's `updates` continue.
+///
+/// The committed samples come from the experiment database (read-only,
+/// `chibio-store-read`, its reader rules); for the current experiment the
+/// records the datastore holds above the database's highest `seq` are merged
+/// into the same buckets (`history_with`, a library function: the web adds
+/// no data logic of its own). They are read with a short `listen` *before*
+/// the database (see `history_with`): a commit in between neither loses nor
+/// doubles a value.
 async fn history_range(
     State(s): S,
     Path(folder): Path<String>,
@@ -358,9 +364,48 @@ async fn history_range(
     if names.is_empty() {
         return Err(ApiError::bad_request("names: at least one variable"));
     }
-    let experiment = (folder != "current").then_some(folder);
+    if folder.is_empty() || folder.contains(['/', '\\']) || folder.starts_with('.') {
+        return Err(ApiError::bad_request("experiment: a folder name"));
+    }
     let query = HistoryQuery { names, from_t_exp: q.from, to_t_exp: q.to, max_points: q.points.unwrap_or(500) };
-    Ok(Json(s.backend.sup().await?.experiment_history(experiment, device, query).await?))
+    let info = experiment_info(&s, &folder).await?;
+    let socket = s.live.socket().to_path_buf();
+    let r = tokio::task::spawn_blocking(move || -> ControlResult<HistoryRange> {
+        let db = std::path::PathBuf::from(&info.db_path);
+        let recent = if info.current { recent_records(&socket, &db, &device) } else { Vec::new() };
+        chibio_store_read::history_with(&db, &device, &query, &recent).map_err(db_error)
+    })
+    .await
+    .map_err(|e| ControlError::Internal { message: format!("history: {e}") })?;
+    Ok(Json(r?))
+}
+
+/// The records of the current experiment that the datastore holds above
+/// what the database had a moment ago. Asking above that, not from 0, keeps
+/// the read short; records committed in between are in both and split by
+/// `seq` (`history_with`). Without the datastore, the database alone (its
+/// newest records are then missing until it is back; the live updates of an
+/// open page have them).
+fn recent_records(socket: &std::path::Path, db: &std::path::Path, device: &DeviceId) -> Vec<chibio_api::data::Record> {
+    let after = chibio_store_read::DbReader::open(db).and_then(|r| r.last_seq(device)).unwrap_or(0);
+    match crate::datastore::held_records(socket, device, after) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("history of {device}: the datastore's records are missing: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// The HTTP meaning of a database error.
+fn db_error(e: chibio_store_read::DbError) -> ControlError {
+    use chibio_store_read::DbError;
+    match e {
+        DbError::Invalid(message) => ControlError::InvalidArgument { message },
+        DbError::NotFound(p) => ControlError::NotFound { what: p.display().to_string() },
+        DbError::Timeout(d) => ControlError::Timeout { message: format!("history query timed out after {d:?}") },
+        e => ControlError::Io { message: e.to_string() },
+    }
 }
 
 // --- reactors -------------------------------------------------------------
@@ -434,9 +479,11 @@ async fn release_manual(
     Ok(ok())
 }
 
+/// The library is the same for every reactor; the device only has to be a
+/// valid ID (the route stays as the set-up page knows it).
 async fn library(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<LibraryScript>>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.library().await?))
+    device_id(&id)?;
+    Ok(Json(crate::library::listing(s.library.as_ref()).await?))
 }
 
 async fn validate(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<ConfigCheck>> {
