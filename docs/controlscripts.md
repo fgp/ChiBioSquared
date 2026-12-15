@@ -93,7 +93,7 @@ Rules; a violation is a load error, reported with line and column:
 
 * **No `let` at the top level.** A value there would silently not be kept.
   Use `const`, `persist.x` or `state.x`.
-* **No hardware, no writes.** Measurements, `record`, `emit`, `pump_run`,
+* **No hardware, no writes.** Measurements, `emit`, `pump_run`,
   `pulse`, `now()` and writes to device variables are not available while
   loading. Only the declarations above, `log`, `log_warn`, `log_error` and
   `clamp` are.
@@ -144,7 +144,7 @@ time it needs it.
 | `unit` | string | none | display unit (`"°C"`, `"s"`, `"OD"`); also used in range error messages |
 | `min`, `max` | number | none | inclusive range, numbers only; enforced on every write |
 | `direction` | `"input"`, `"output"` or `"bidirectional"` | `"output"` | who sets the variable, see above |
-| `record` | bool | `false` | the value is part of the sample records (section 5, "Recording") |
+| `record` | bool | `false` | the variable gets a history (section 5.4, "Recording") |
 | `persist` | bool | `true` | with `false` an output or bidirectional variable goes back to its default when its script is switched off, and an input after a restart of the reactor process (section 6) |
 | `role` | string | none | only `"temperature_setpoint"`: the variable must be a float, and its range and default are clamped into the set-point cap (0 to 65 °C, hard-coded). A write above the cap is rejected, from scripts and from the API alike |
 | `description` | string | none | a sentence for the UI |
@@ -154,7 +154,7 @@ time it needs it.
 | `choices` | array of strings or ints | none | the allowed values, of the same type as `default`, which must be one of them. **Enforced** on every write; the UI shows a selector |
 | `step` | number > 0 | none | step of a numeric input, numbers only |
 | `precision` | int 0..9 | none | decimals shown, numbers only |
-| `plot` | string | none | the Dashboard chart that shows the variable (`"OD"`, `"Pumps"`), numbers only. Variables of the same chart should have the same unit. Only recorded values are plotted (`record: true`, or a `record()` with the variable's name). The charts `"Temperature"` and `"Heater"` show the device's own values; a script can add its set-point |
+| `plot` | string | none | the Dashboard chart that shows the variable (`"OD"`, `"Pumps"`), numbers only. Variables of the same chart should have the same unit. Only variables with `record: true` are plotted, from their history. The charts `"Temperature"` and `"Heater"` show the device's own values; a script can add its set-point |
 | `overview` | bool | `false` | one of the few values that sum up the reactor: shown on the Overview page and at the top of the Dashboard |
 
 `label`, `group`, `advanced`, `step`, `precision`, `plot` and `overview` do
@@ -381,7 +381,6 @@ A handler run is a transaction. Its **effects** are
 * writes to device variables (raw outputs and the script's exports),
 * changes to `persist` and `state`,
 * one-shots scheduled with `on(after(..))`,
-* `record()` rows,
 * events from `emit` / `emit_after`,
 * timed actions from `pump_run` / `pulse`,
 * measurements started with `measure`,
@@ -390,10 +389,16 @@ A handler run is a transaction. Its **effects** are
 
 They take effect **together, when the handler returns normally**, in this
 order: memory and variable writes (all outputs change in one step),
-one-shots and events, records, then the timed actions in call order, then
+one-shots and events, then the timed actions in call order, then
 the measurements, then a self-deactivation (no measurement is started in a
 run that deactivates the script). A run that ends with an error (a
 `throw`, the time limit, a deactivation in the middle) has **no effects at all**. Only log messages are written at once.
+
+The history of recorded variables follows from this: the runtime marks
+a consistent state after the effects of one or more runs (a
+checkpoint), and each checkpoint gives recorded variables that changed
+one history row (section 5.4). A failed run changes nothing, so it adds
+nothing to the history.
 
 Consequences:
 
@@ -581,8 +586,8 @@ values above are the defaults. Raw variables are saved in checkpoints and
 re-applied after a restart of the reactor process and after a power loss
 of the reactor board.
 
-"Recorded" means `record: true`: the value is part of every sample record
-(section 5). The differences between this table and what legacy logged are
+"Recorded" means `record: true`: the variable gets a history (section
+5.4, "Recording"). The differences between this table and what legacy logged are
 listed in [looseends.md](looseends.md), "Control deviations from legacy".
 
 ### 4.3 Ownership
@@ -793,7 +798,6 @@ whole reactor process dies in the meantime. This is what replaces
 
 | Function | Notes |
 |---|---|
-| `record(map)` | adds one sample record with the keys `<script>.<key>`. Keys are identifiers; values are finite numbers, bools or strings. Written when the run returns successfully |
 | `log(msg)` | a line in the reactor process's log |
 | `log_warn(msg)`, `log_error(msg)` | the same, and a `script_log` event in the experiment's records. Not transactional: written at once, also by a run that fails afterwards |
 | `print(x)`, `debug(x)` | like `log` |
@@ -801,19 +805,25 @@ whole reactor process dies in the meantime. This is what replaces
 Pass a string to `log`: `log(x)` with a *number* is Rhai's logarithm.
 `log*` are also allowed at the top level (without the event record).
 
-**Recording.** A script's data reaches the experiment's records in two
-ways:
+**Recording.** A variable's history comes only from its declaration:
+every variable with `record: true` (the temperatures, the recorded raw
+outputs, recorded exports) has one. There is no recording call.
 
-* **Variables with `record: true`.** After every successful handler run of
-  any script the runtime writes one sample with the current values of
-  *all* recorded variables of the reactor (the temperatures, the recorded
-  raw outputs, recorded exports). Use it for values that have
-  a meaning at any time: a set-point, a status, a controller output.
-* **`record(#{..})` rows.** One row per call, with exactly the keys given.
-  Use it for the results of one step that belong together.
+* The runtime marks a consistent state after the effects of one or more
+  handler runs, at the latest about a second after a change (a
+  checkpoint, [proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1).
+* At each checkpoint the recorded variables that changed since the
+  previous one get one history row, with that checkpoint's time: one
+  value per variable and checkpoint. A variable that changed twice
+  between two checkpoints keeps only its last value; one that didn't
+  change gets no row, and readers carry its last value forward.
+* So record what has a meaning at any time (a set-point, a status, a
+  controller output) and the results of a step, each as its own
+  exported variable written in the step's run. Results written in one
+  run land in the same row.
 
-Both end up in the same sample stream, the history plots of the web UI and
-the CSV export ([design.md](design.md), "Experiments and data").
+The history plots of the web UI and the CSV export read these rows
+([design.md](design.md), "Experiments and data").
 
 ---
 
@@ -917,7 +927,7 @@ the software is not upgraded during an experiment.
 
 | Limit | Value |
 |---|---|
-| Script, variable, field, event and record-key names | `[a-z][a-z0-9_]{0,31}` |
+| Script, variable, field and event names | `[a-z][a-z0-9_]{0,31}` |
 | `every(p)` | `p` ≥ 1.0 s |
 | `emit_after(d, ..)` | 0 ≤ `d` ≤ 86 400 s |
 | `hold` | (0, 86 400] s |
@@ -1360,8 +1370,9 @@ of the hardware or the biology that is not written down anywhere.
 
 **Recording**
 
-* `record: true` for set-points and status values that should appear in
-  every sample; `record()` for one row per step with the step's results.
+* `record: true` for set-points, status values and a step's results
+  that should have a history; write a step's results in one run, so
+  they share a history row.
 * Record what the analysis of an experiment needs, including the
   controller's outputs (the chemostat's pump rates are recorded).
 * Temperatures are recorded by the runtime; scripts do not record them.
@@ -1528,18 +1539,19 @@ one, then stays. A calibration can be repeated at any time.
 
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
-| `true_od` | input | 0 | the OD of what is in the vial; used by the calibration only |
+| `true_od` | input, recorded | 0 | the OD of what is in the vial; used by the calibration only |
 | `calibrate` | event | | starts the calibration |
 | `max_error` | input | 0.01 OD | the largest allowed `error` |
 | `max_drift` | input | 0.0005 OD/min | the largest allowed `drift`, up or down |
 | `window` | input | 20 | how many readings are taken for the calibration |
 | `value` | output, recorded | 0 | the OD |
-| `calibrated`, `zero` | exports | false, 0 | the result of the calibration |
+| `raw` | output, recorded | 0 | the mean raw reading of the last measurement |
+| `calibrated`, `zero` | exports (`zero` recorded) | false, 0 | the result of the calibration |
 | `status` | output | | what it is doing, in words |
 | `readings`, `error`, `drift`, `drifting` | exports | | the progress of the calibration |
 
-Each measurement adds a row with `od.raw`, the mean raw reading; the end of
-the calibration one with `od.zero` and `od.true_od`.
+`raw`, `zero` and `true_od` are recorded, so the raw readings and each
+calibration are in the history.
 
 | Deviation from legacy | Reason |
 |---|---|
@@ -1646,7 +1658,7 @@ One cycle:
 | `start_cycle` | every 60 s, or later if the last cycle took longer | light off, stirrer off |
 | `handle_settled` | 5 s later | starts the measurement: 4 OD readings, temperatures, fluorescence |
 | `handle_measured` | when it has ended | OD regulation, both pumps start, light on |
-| `handle_pumped_out` | after pump 2's on-time + 0.5 s | stirrer on, records the cycle |
+| `handle_pumped_out` | after pump 2's on-time + 0.5 s | stirrer on, ends the cycle |
 | `handle_cycle_due` | at the end of the 60 s, but not before the stirrer has spun up | `start_cycle` |
 
 Separately from that, the thermostat does a control step every 30 s
@@ -1664,7 +1676,7 @@ chain of steps that has broken off.
 | `light_on`, `light_led`, `light_level` | input | off, `LEDD`, 0.1 | the light, on from the measurement to the end of the cycle |
 | `calibrate_od`, `od_zero` | bidirectional | −1, 65 000 | the calibration |
 | `fpN_on`, `fpN_led`, `fpN_level`, `fpN_base_band`, `fpN_emit1_band`, `fpN_emit2_band`, `fpN_gain` | input | off, .. | three fluorescence channels, N = 1 to 3 |
-| `od`, `od_raw`, `growth_rate`, `pump1_rate`, `pump2_rate`, `cycles`, `fpN_base`, `fpN_emit1`, `fpN_emit2` | output | | the results |
+| `od`, `od_raw`, `growth_rate`, `pump1_rate`, `pump2_rate`, `cycles`, `fpN_base`, `fpN_emit1`, `fpN_emit2` | output, recorded | | the results |
 
 ### 10.9 What the scripts guarantee, and how
 

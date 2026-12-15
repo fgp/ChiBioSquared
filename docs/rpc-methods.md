@@ -155,8 +155,8 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
 * **`stop`**, from any phase, in this order: every script thread shut
   down, manual sessions ended, leases released (outputs off); its last
   values and events sent, then a checkpoint with `commit` and `sync`
-  (not waited for; the manager `flush`es after `stop` for a leave and an
-  end); only then the run state removed (`run/experiment`,
+  (not waited for; the manager `flush`es after the `stop`s of an end);
+  only then the run state removed (`run/experiment`,
   `run/generation`, …); `idle`.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
@@ -207,11 +207,14 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   `hal/…` from its liveness poll of the HAL's `health`, `system/…` its
   own (processes, reactors, clock trust, alerts). States are sent when
   they change, counters (`hal/counters`) at most every 10 s, everything
-  after a new connection, in slices. Latest value wins in the sender, so
-  an `EAGAIN` merges into the next send. Events worth keeping (a fault,
-  an alert, a reactor process restart) go as `event` with source
-  `system`, kept up to the byte cap and retried like a reactor's. The
-  supervisor never waits on the datalogger.
+  after a new connection, in slices. Events worth keeping (a fault, an
+  alert, a reactor process restart) go as `event` with source `system`,
+  kept up to the byte cap like a reactor's. On `EAGAIN` `sup-publish`
+  sleeps 10 ms and retries the same message; after 5 s without progress
+  it gives up (drops and counts events, closes, reconnects with the full
+  state), like a reactor's `ds-send` (5.1, "Full buffers"). Only that
+  thread waits; the rest of the supervisor never waits on the
+  datalogger.
 
 ### Datalogger (`datalogger.sock`, `datalogger.ext.sock`)
 
@@ -226,13 +229,15 @@ the data stream are in 5.1–5.3.
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
-| 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes) |
-| 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after `stop` for a leave and an end |
+| 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
+| 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
 | 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | manager only (`datalogger.ext.sock`) |
 
 Removed from phase A (ids free): `publish_system` (4; the supervisor
 uses `value` and `event`), `open` (10), `commit` (11; a checkpoint with
-`commit`). `append` (2) is `event`, `publish` (3) is `value`.
+`commit`). `append` (2) is `event`, `publish` (3) is `value`. The
+table replaces phase A's in one step, together with every sender
+(proposal 13, WP13b1), so old and new never meet on the wire.
 
 * **One connection per sender.** A reactor's `ds-send` thread carries
   its `event`, `value` and `checkpoint` on one connection; it names
@@ -247,8 +252,11 @@ uses `value` and `event`), `open` (10), `commit` (11; a checkpoint with
   `device/<device>`).
 * **`flush`** is a barrier (5.1): the ext dispatcher posts it to
   `cq-dispatch`, which reads each sender's connection to its current end
-  with a bounded amount of work per connection, then the commit; the
-  answer comes when it is done. `FlushReport {devices:
+  with a bounded amount of work per connection, puts the barrier into
+  each device's held queue as a marker and queues a commit. The answer
+  comes when every item read before the barrier is applied and
+  committed (for a device holding behind a commit checkpoint: after its
+  marker comes out of the held queue). `FlushReport {devices:
   BTreeMap<DeviceId, Committed | NoState>, more: u32}`: `NoState` for a
   device with no checkpoint since the datalogger's start; at most 32
   devices listed, the rest counted. `flush` never waits for a
@@ -324,9 +332,8 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
 | Method | Deadline | Meaning |
 |---|---|---|
 | `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current, `ClockUnconfirmed` as in phase A |
-| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member (a failing one gets `restart_reactor` and comes back `idle`); `flush`; end written; `close_experiment`; pointer cleared |
-| `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment: a new `members` row, then the join as for a late device |
-| `leave_device(device) -> ()` | LONG | marks the device left in `members`, `stop` to its reactor, `flush`, then deletes its `state` and `state_commits` rows (6.2) |
+| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member (a failing one gets `restart_reactor` and comes back `idle`); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
+| `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
 | `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (6.2); `discard` of a half-ended one is refused (`InvalidState`) |
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder; refused for the current one |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
@@ -380,7 +387,8 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
 ### Experiment database, phase B additions
 
 * **`members`**: per chosen device, its first start's scripts (name,
-  path, SHA-256), which to activate, and `left_at` (null while a member).
+  path, SHA-256) and which to activate. No leave: a member stays one
+  until the end.
 * **The "ending" mark**: one row (or column of `experiment`), written
   first by `end_experiment`.
 * **`state (dev, key, value, meta)`** and **`state_commits (dev, seq,
@@ -403,15 +411,17 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   Option<String>, generation: Option<u64>}`: the answer of
   `lifecycle_state` only, not streamed; the `status/` keys carry no
   phase, experiment or join flag.
-* Size bounds (4.2; WP13b1 and WP13b2 set the exact numbers):
+* Size bounds (4.2: WP2b defines them as constants in `chibio-api`;
+  the size test of WP13b3 measures every message type against them):
   `MAX_MESSAGE` 4 KiB, header included; `MAX_VALUE_BYTES` about 2 KiB
   (one encoded value); `MAX_KEY_BYTES` 128 B; `MAX_META_TEXT` 512 B (a
   key's metadata texts together); `MAX_EVENT_TEXT` 1 KiB (every free
   text, cut where made; an event's texts together);
   `MAX_SCRIPTS_PER_REACTOR` 16; `MAX_KEYS_PER_SCRIPT` 256;
   `MAX_PENDING_PER_SCRIPT` 100; the byte caps `MAX_UNSENT_EVENT_BYTES`
-  (reactor, 256 KiB) and `MAX_HELD_BYTES` (datalogger, per device,
-  512 KiB); `CHECKPOINT_DELAY`, the longest time from a change to its
+  (per sender, 256 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
+  queue of held and uncommitted items, 4 MiB; when full it stops
+  reading the senders, 5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
   checkpoint (about 1 s). Every message type is below `MAX_MESSAGE` by
   construction; a test asserts each type's largest encoding.
 * `Entry {key: String, value: Option<Value>, meta: Option<Meta>}`: one

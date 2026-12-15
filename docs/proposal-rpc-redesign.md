@@ -34,10 +34,12 @@ Related:
   executor, `hal-maint`, `hal-safety`, the event hub) or queues it on a
   fixed lane thread. Any thread can send the reply. Nothing blocks in the
   dispatcher.
-* **Sends never block.** A full socket buffer (`EAGAIN`) is an error: on
-  a request the caller gets `Unavailable`; on a reply or a stream item the
-  server closes the connection. The buffers are sized so that this
-  doesn't happen in normal operation.
+* **Sends never block.** At the queue's level a full socket buffer
+  (`EAGAIN`) is an error: on a request the caller gets `Unavailable`; on
+  a reply or a stream item the server closes the connection. The one-way
+  senders of the data stream wait briefly and retry instead, within a
+  time limit (5.1). The buffers are sized so that this doesn't happen in
+  normal operation.
 * **One connection per calling thread**, made lazily and local to the
   thread: no lock and no receiver thread.
 * **One job per process:**
@@ -91,7 +93,9 @@ removed that polling.
 **Host measurements** (x86 desktop, several cores). The empty tarpc call
 took 43 µs there against 1.6 ms on the device (37×). That factor comes
 from thread hand-offs on several cores against one, so it doesn't carry
-over to codec CPU or to a socket round trip; V0 measures the device.
+over to codec CPU or to a socket round trip. The device spike V0 (phase
+A, 13) measures these on the device; its numbers aren't copied into this
+document yet, so every device figure below is marked as an estimate.
 
 * **Transport.** A blocking round trip of a 64-byte request and a 32-byte
   reply over a connected `SOCK_SEQPACKET` pair: **9.4 µs median, 11.3 µs
@@ -117,8 +121,8 @@ over to codec CPU or to a socket round trip; V0 measures the device.
   - **JSON loses float precision.** 12 % of 100 000 floats came back
     different in the last bit (serde_json's `float_roundtrip` is off).
     MessagePack is exact.
-* **Socket limits** (default send buffer 212 992 B on the host; probably
-  163 840 B on the device, V0 checks):
+* **Socket limits** (default send buffer 212 992 B on the host; on the
+  device an estimated 163 840 B, V0's number replaces it):
   - 26 messages of 4 KiB queued before `EAGAIN`; a send never wrote part
     of a message;
   - a 300 KB message failed at once with `EMSGSIZE`;
@@ -224,8 +228,9 @@ not tokio.
 Unix sockets of type `SOCK_SEQPACKET`:
 * **Whole messages.** Each `send` is one message and each `recv` returns
   exactly one. A non-blocking send queues the whole message or fails with
-  `EAGAIN`; it never writes part of one. That keeps "`EAGAIN` is an
-  error" simple: a stream socket would be left mid-message.
+  `EAGAIN`; it never writes part of one. That keeps `EAGAIN` simple to
+  handle, whether as an error or by retrying the same message: a stream
+  socket would be left mid-message.
 * **Concurrent sends.** Several threads may send on one connection; each
   message arrives whole. Executors send replies directly.
 * **Peer death** is seen at once (EOF, `POLLHUP`). `SO_PEERCRED` gives the
@@ -270,9 +275,16 @@ connection is closed.
   Device ids are at most 64 B, experiment folder names about 90 B
   (timestamp and a sanitised name of at most 64 characters).
 
+  **Who sets the numbers.** WP2b defines every bound and `MAX_MESSAGE`
+  as constants in `chibio-api`; the packages that check a bound use
+  those constants. The size test ("Message sizes", WP13b3; the earlier
+  packages add their message types to it) measures the encoded size of
+  every message type against them. The values in this section are the
+  proposed ones until that test has run (14).
+
   **Size per message** (MessagePack with named fields; "estimate"
-  means computed from the types, not measured; WP13b3's test measures
-  them):
+  means computed from the types, not measured; the size test replaces
+  them with measured sizes):
 
   | Message | Estimate | Bounded by |
   |---|---|---|
@@ -415,14 +427,18 @@ There are no retries (design.md §3.5).
   message, then only receives stream items until it is dropped.
 * **One-way senders** (`ds-send`, `sup-presence`, `sup-publish`) each use
   one thread and one connection, so their messages arrive in order, and
-  never wait for the receiver.
+  never wait for an answer. The cq send itself reports `EAGAIN` as an
+  error; what follows is the sender's policy: the data stream's senders
+  sleep briefly and retry the same message within a time limit (5.1,
+  "Full buffers"), `sup-presence` retries about once a second (7).
 
 **Connection counts.** Per reactor about 10 connections to the HAL
 (adapters, coordinator, one per script, measure threads) and one to the
 datalogger; none to the supervisor: fewer than 100 for 8 reactors. Idle
 connections cost almost nothing. A thread that calls once and ends would
 reconnect each time (connect and hello, an estimated 0.2–0.5 ms on the
-device); requests are therefore answered by long-lived threads.
+device; V0 didn't measure it, V3 does); requests are therefore answered
+by long-lived threads.
 
 ### 4.5 Server side
 
@@ -674,7 +690,8 @@ only, without checkpoints.
   (`event`, below); there is no gap detection by numbers.
 * **The datalogger numbers** what it receives, per device (the system
   sender counts as one): each event and each history row gets the next
-  `seq` of the device's counter. At start the counter continues from the
+  `seq` of the device's counter when it is applied (below: an item held
+  behind a commit checkpoint is applied after that commit). At start the counter continues from the
   highest `seq` stored for the device in the open experiment; within one
   incarnation it never goes back, also across experiments. The database
   key is `(dev, seq)`. Uncommitted items in the stream (5.2) carry these
@@ -684,11 +701,13 @@ only, without checkpoints.
   `Reset` item (5.2) is all the handling this needs.
 * **The datalogger stamps the times**: every event and every checkpoint
   gets the wall time and the monotonic time at which the datalogger
-  reads it from the connection. The experiment time is computed from the
-  monotonic time and the device's time base (below); the experiment,
-  the segment and the slot come from the device's state as it stands
-  when the item is read (pending updates included), so an event belongs
-  to the experiment its device's `run/experiment` names at that moment.
+  reads it from the connection, also when it is then held. Everything
+  else is resolved when the item is applied: its `seq`, and the
+  experiment, the segment, the slot and the time base from the device's
+  state as it stands then (pending updates included), so an event
+  belongs to the experiment its device's `run/experiment` names at that
+  point of the stream. The experiment time is computed from the
+  monotonic stamp and that time base (below).
   The wall time is tentative while the supervisor's `system/time` says
   the clock isn't trusted, and until the first system state after the
   datalogger's start says anything. A timestamp is late by the time the
@@ -770,12 +789,30 @@ state, keys not in the full set removed. The supervisor's system state
 is dropped at a new connection and rebuilt from its full set. A lost
 send closes the connection, so every connection starts with a full set.
 
+**Full buffers.** A full state can be larger than the socket buffer, and
+the datalogger runs below the RT senders. So a sender (`ds-send`,
+`sup-publish`) that gets `EAGAIN` sleeps briefly (10 ms, which yields
+the CPU to the datalogger) and sends the same message again. Only after
+a total time limit (5 s) without any message going through does it give
+up: the message is lost, it closes the connection, keeps its unsent
+events within their cap (the rest dropped and counted, `event` below)
+and reconnects about once a second, each new connection starting with a
+full set. While it waits, nothing else waits on it: the reactor's
+threads hand their items to `ds-send` and go on.
+
 **The end of a connection** (EOF, also of a process that has ended)
 counts as a commit checkpoint of the device's last consistent state: the
-updates after its last checkpoint are dropped, and that state, with the
-records received before it, is committed like at any commit checkpoint
-(below). It is written, never discarded when the sender reconnects; a
-reactor crash loses only its updates after its last checkpoint.
+value updates after its last checkpoint are dropped, and that state is
+committed like at any commit checkpoint (below), with every event
+received on the connection, those after the last checkpoint included.
+It is written, never discarded when the sender reconnects; a reactor
+crash loses only its value updates after its last checkpoint.
+
+**Two connections of one device.** A restarted reactor may connect
+while its old connection still has unread messages. At a hello for a
+device that still has a connection, the datalogger first reads the old
+connection to its end (everything queued on it, then it closes it; that
+end is a commit checkpoint, above), then reads the new one.
 
 **Checkpoints are the reactor's job.** A reactor sends its events,
 values and checkpoints from its `ds-send` thread over one connection. It
@@ -818,17 +855,20 @@ and at `stop`. Periodic commits never sync.
   checkpoints) but holds it back, unapplied and unrelayed; then it
   applies the held items in order. So the commit holds exactly the
   state of that checkpoint, never a later update.
-* The held items count toward the device's byte cap (below).
+* A commit checkpoint whose consistent state names no open experiment
+  (an idle reactor, or another experiment) has nothing to write: it
+  completes at once and holds nothing.
+* The held items count toward the datalogger's one byte bound
+  (`MAX_HELD_BYTES`, "Memory bounds", below).
 * SQLite runs in WAL mode with `synchronous=NORMAL`: every commit is
   atomic, but the last ones may be lost at a power cut. A `sync` commit
   runs with `synchronous=FULL`, so the WAL is synced to flash when it
   commits.
 
 It is one-way: the reactor never waits for the datalogger, and nothing
-answers. A commit that fails (database busy) is retried (below), the
-device's items held meanwhile within the cap; while the datalogger
-stops, the drain writes it (5.3); with the datalogger down it is lost
-like any item. Whoever needs certainty that a state is committed asks
+answers. A commit that fails is retried each second, the device's items
+held meanwhile; while the datalogger stops, the drain writes it (5.3);
+with the datalogger down it is lost like any item. Whoever needs certainty that a state is committed asks
 the datalogger with `flush` (the manager, 6.2, 6.4).
 
 **History comes from the checkpoints.** At each checkpoint whose
@@ -879,12 +919,25 @@ into the device's row of `state_commits`.
   held.
 * A datalogger crash loses at most the last commit interval.
 
-**Memory bounds.** Per device, the held and uncommitted items count
-toward a byte cap (`MAX_HELD_BYTES`, e.g. 512 KiB; a counter of encoded
-bytes). Beyond it, new records (events, history rows) are dropped and
-counted, and a `records_lost` event with the count is written once
-there is room again; values only ever replace older values of the same
-key, so they never grow beyond the device's state.
+**Memory bounds.** The datalogger's queue, every device's held items
+and everything not yet committed (events, history rows), has one byte
+bound (`MAX_HELD_BYTES`, e.g. 4 MiB; a counter of encoded bytes).
+Applied values only replace older values of the same key, so the state
+never grows beyond the devices' keys. When the queue is full, the
+datalogger stops reading all senders' connections (one counter and one
+rule: the usual cause, a database that can't be written, affects every
+device alike) and sets `datalogger/alert/queue_full`; it reads again
+once a commit has made room. The senders then find their buffers full
+and, after their wait limit ("Full buffers", above), drop and count
+their events, close and reconnect as usual. The stack keeps running;
+the updates of that time are lost, and the senders' `records_lost`
+events mark the lost events.
+
+**A commit that can't be made** (disk full, I/O error, a database busy
+for long) is only retried, each second after a commit checkpoint and at
+the interval otherwise, with `datalogger/alert/commit` set while it
+fails. Nothing else is done about it: if the database can't be written,
+the data are lost once the queue is full. Accepted.
 
 **The tables:** `state (dev, key, value, meta)`, one row per key;
 `value` holds scalars as SQLite values and arrays and maps as JSON text;
@@ -898,11 +951,11 @@ only and only when they change, so the tables aren't bloated;
 
 | Call | Class | What |
 |---|---|---|
-| `event` | `OneWay` | event records, without number, device or times. On `EAGAIN`, or while the datalogger is down, nothing was delivered: the sender keeps its unsent events, in order, up to a byte cap (`MAX_UNSENT_EVENT_BYTES`, e.g. 256 KiB), and retries. Beyond the cap it drops new events and counts them, closes the connection, and the next connection starts with a `records_lost` event (the count, and the time range if known), then the full state and, from a reactor, a checkpoint. From the supervisor: its `system` events |
-| `value` | `OneWay` | changed keyed entries: a reactor's, or the supervisor's system state (no device). A `value` or checkpoint lost on `EAGAIN` closes the connection, so the datalogger never merges an incomplete set (above: full state, end of a connection) |
+| `event` | `OneWay` | event records, without number, device or times. On `EAGAIN` the sender waits and retries ("Full buffers", above). While a send is given up or the datalogger is down, the sender keeps its unsent events, in order, up to a byte cap (`MAX_UNSENT_EVENT_BYTES`, e.g. 256 KiB), and sends them on the next connection. Beyond the cap it drops new events and counts them, and the next connection starts with a `records_lost` event (the count, and the time range if known), then the full state and, from a reactor, a checkpoint. From the supervisor: its `system` events |
+| `value` | `OneWay` | changed keyed entries: a reactor's, or the supervisor's system state (no device). A `value` or checkpoint whose send is given up closes the connection, so the datalogger never merges an incomplete set (above: full state, end of a connection) |
 | `checkpoint` | `OneWay` | `checkpoint(commit: bool, sync: bool)`, a reactor's checkpoint (above) |
-| `flush` | `Deferred` | a barrier: commit everything received up to now, answer when committed (below); from the manager before it reads a resume state, after `stop` for a leave and an end (6.2) |
-| `open_experiment`, `close_experiment` | lane `store` | from the manager; `open_experiment` is idempotent; `close_experiment` commits, runs a `TRUNCATE` WAL checkpoint and closes the database |
+| `flush` | `Deferred` | a barrier: commit everything received up to now, answer when committed (below); from the manager before it reads a resume state and after the `stop`s of an end (6.2) |
+| `open_experiment`, `close_experiment` | lane `store` | from the manager; `open_experiment` is idempotent; `close_experiment` commits, runs a `TRUNCATE` WAL checkpoint and closes the database. A `TRUNCATE` that finds a reader is not an error: it is logged, the database is closed anyway, and the next WAL checkpoint on that database finishes the job |
 | `listen` | `Listen` | the subscription (5.2), the manager's only |
 | `health` | `Inline` | from the supervisor: liveness only (incarnation, healthy); the health data are `datalogger/…` keys in its own stream |
 
@@ -919,8 +972,12 @@ thread reads each connection to its current end, with a bounded amount
 of work per connection (what was queued on it when the barrier
 arrived), so the last events and checkpoints of a reactor (a commit
 checkpoint sent just before included, also from a process that has
-ended) are on the board; then it queues the commit on the committer,
-after any held commits. The reply goes out when that commit is done.
+ended) are read. Then it puts the barrier into each device's held queue
+as a marker, behind everything read before it, and queues a commit on
+the committer. `flush` answers only when every item read before the
+barrier is applied and committed: for a device that is holding behind a
+commit checkpoint, once its marker comes out of the held queue and the
+commit after it is done.
 
 **The system state, health included,** is keyed state like a reactor's:
 one small value per key, only changes sent, everything after a
@@ -952,7 +1009,7 @@ the flash.
 timeout of 1 s. A commit that still finds the database locked fails; the
 committer keeps the records on the board and tries again at the next
 interval (the board grows by about 25 records per reactor and minute,
-within the byte cap), a commit checkpoint each second; `flush` fails
+within the byte bound), a commit checkpoint each second; `flush` fails
 with `Unavailable` (the manager retries). A long read
 elsewhere doesn't block it, but the WAL can't be checkpointed past it
 and grows until it ends.
@@ -981,7 +1038,9 @@ reply, no request id. The items, in order:
 
 1. **`reset`**, first on every new stream: "everything uncommitted you
    saw before may come again or be replaced". The subscriber drops what
-   it holds above each device's committed `seq` (6.6);
+   it holds above each device's committed `seq` (`device_start`, 6.6);
+   from then on that committed `seq` is its position for the device,
+   the `after` of its next `listen` unless it receives more;
 2. **`start`**, once: the datalogger's `incarnation` (random per start);
    then one `device_start` item per device: `first_seq_held`,
    `last_seq`, `committed_seq`, connected or stale, and `covered`
@@ -1007,13 +1066,21 @@ reply, no request id. The items, in order:
 | `connection` | device, connected or stale (its reactor's link dropped or came back); connected means the device's state starts over, and a full set and a checkpoint follow |
 
 **Rules:**
-* **Too slow:** on `EAGAIN` the datalogger closes the subscription. It
-  never slows down, buffers more or waits for a subscriber. The client
-  waits 1 s, then sends `listen` again with the last `seq` it got per
-  device. A slow client only sees stale data for a while.
-* **No livelock:** a backlog that overflows the buffer closes the
-  connection too, but the client keeps what it received, so each attempt
-  progresses. The backlog is small anyway: at most the window, about 400
+* **The start of a stream** (`reset`, `start`, the snapshot, the
+  backlog) is sent like a sender's full state (5.1, "Full buffers"): on
+  `EAGAIN` the datalogger sleeps 10 ms and sends the same item again,
+  and closes the subscription only after 5 s without progress. (Chosen
+  over continuing on `EPOLLOUT`, which would need a cursor into a
+  snapshot that changes meanwhile.)
+* **Too slow:** on `EAGAIN` for a live item the datalogger closes the
+  subscription. It never buffers more or waits for a subscriber there.
+  The client waits 1 s, then sends `listen` again with the last `seq` it
+  got per device. A slow client only sees stale data for a while.
+* **No livelock:** the start of a stream waits for the subscriber
+  instead of failing, so a snapshot or backlog larger than the buffer
+  is delivered as long as the subscriber reads at all; a closed
+  subscription costs the client only a re-`listen`, and it keeps what it
+  received. The backlog is small anyway: at most the window, about 400
   records or 140 KB for 8 reactors, against a 1 MiB buffer.
 * **The window moved past it:** if `covered` is false, the client reads
   that device's records from the database up to `committed_seq`, then
@@ -1127,7 +1194,8 @@ only the manager drives a reactor's lifecycle.
 The current-experiment pointer (a file in the data root) is written only
 by the manager. The experiment database holds a `members` table: per
 chosen device, the scripts of its first start (names, paths, hashes,
-which to activate) and whether it has left.
+which to activate). A device stays a member until the experiment ends;
+there is no leave.
 
 **Create**, in this order:
 1. build the experiment in a temporary folder: the database, the copy of
@@ -1143,12 +1211,10 @@ which to activate) and whether it has left.
 background, their errors in each reactor's status and the device's join
 status (6.4).
 
-**Leave** (`leave_device`): mark the device left in `members`, `stop`
-its reactor, then `flush`, so the device's final events and history are
-committed; then delete the device's `state` and `state_commits` rows
-(its records stay), so a later `add_device` of it is a first start.
-**Add** (`add_device`): a new `members` row, then the join as for a late
-device.
+**Add** (`add_device`), at any time while the experiment runs: a new
+`members` row, then the join as for a late device. A device that is
+already a member is refused (`InvalidState`). A device's reactor is
+stopped only at the end.
 
 **End**, in this order:
 1. write an "ending" mark into the database; from now on no reactor is
@@ -1157,7 +1223,11 @@ device.
    commit checkpoint with `sync`). A device whose `stop` fails gets
    `restart_reactor` (the supervisor's), which brings it back `idle`;
    the end goes on;
-3. `flush` at the datalogger, so those final states are committed;
+3. `flush` at the datalogger, so those final states are committed. A
+   `flush` answered `Unavailable` (database busy, datalogger down or
+   stopping) is sent again each second until the call's deadline; if it
+   still fails, `end_experiment` fails with that error and leaves a
+   half-ended experiment (below);
 4. write the end;
 5. `close_experiment`: the datalogger commits, runs its `TRUNCATE` WAL
    checkpoint and closes the database. A datalogger that restarts after
@@ -1252,14 +1322,14 @@ subscription.
 **On every `present` notice** the manager asks the reactor its
 `lifecycle_state` and acts on what it says:
 * `idle`, and the device is a member of the current experiment (not
-  left, experiment not ending): `flush`, read, `join`, the resume chunks,
+  ending): `flush`, read, `join`, the resume chunks,
   `run`;
 * `loaded`: `stop`, then as for `idle` (a manager that died during a
   resume leaves a reactor here);
 * `running` the current experiment: nothing; the manager keeps the
   generation for later messages;
-* `running` an experiment the device no longer belongs to (it left, or
-  the experiment is neither current nor half-ended): `stop`;
+* `running` an experiment that is neither current nor half-ended:
+  `stop`;
 * `idle` otherwise: nothing.
 
 The manager acts on the reactor's answer, not on the notice, so repeated
@@ -1327,7 +1397,7 @@ doesn't use it. Its help text and the docs say so.
 
 The client calls are listed in rpc-methods.md (manager, "Its tarpc API
 to clients"): lifecycle (`create_experiment`, `end_experiment`,
-`add_device`, `leave_device`, `cleanup`, `delete_experiment`,
+`add_device`, `cleanup`, `delete_experiment`,
 `set_notes`, `set_name`), queries (`sysconfig`, `scripts`,
 `experiment_scripts`, `experiment_config`, `validate_config`,
 `experiments`, `experiment`, `current_experiment`, `experiment_state`,
@@ -1414,8 +1484,10 @@ same retry.
 
 **System state** (`sup-publish`): `value` and `event` to the datalogger
 (5.1), without a device and without checkpoints, one-way and
-non-blocking. Latest value wins in the sender, so a value lost on
-`EAGAIN` merges into the next send.
+non-blocking for the rest of the supervisor. On `EAGAIN` it waits and
+retries like a reactor's `ds-send` (5.1, "Full buffers"); latest value
+wins in the sender, so values that change meanwhile merge into the next
+send.
 
 **Children die with it**, also outside systemd, through a pipe.
 (`PR_SET_PDEATHSIG` doesn't fit: it fires when the *thread* that started
@@ -1663,13 +1735,14 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 | the supervisor dies | every child shuts down through the pipe; the HAL switches off and the reactors lose power (accepted, 7) | the whole stack restarts; the manager's ping brings the presence; every member reactor resumes from its stored state |
 | the manager dies or hangs | outside cut off; no create, end or resume; running reactors go on | the supervisor restarts it (non-RT: by exit or the long timeout of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
 | a reactor restarts while the manager is down | it stays `idle` (accepted) | the notice is retried each second; joined after the manager's start |
-| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes, leaves and ends wait (`flush` retried with back-off); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; the reactors' `ds-send` and the supervisor's `sup-publish` see EOF, reconnect about once a second and re-send their full state, a reactor's ending with a checkpoint; the manager's live state for a device is replaced at its first checkpoint; nothing stored for a device before that checkpoint, `flush` reports it and the manager resumes from what is stored |
-| a reactor's unsent events exceed their cap (`EAGAIN`, datalogger down) | new events are dropped and counted; the connection is closed | on the new connection a `records_lost` event with the count, then the full state and a checkpoint |
-| a device's held and uncommitted items in the datalogger exceed their cap (database busy for long) | new records dropped and counted; values still replace older ones | a `records_lost` event with the count once there is room |
+| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes and ends wait (`flush` retried); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; the reactors' `ds-send` and the supervisor's `sup-publish` see EOF, reconnect about once a second and re-send their full state, a reactor's ending with a checkpoint; the manager's live state for a device is replaced at its first checkpoint; nothing stored for a device before that checkpoint, `flush` reports it and the manager resumes from what is stored |
+| a reactor's sends fail for 5 s (`EAGAIN` without progress), or the datalogger is down | the connection is closed; unsent events are kept up to their cap, new ones beyond it dropped and counted | on the new connection the kept events, a `records_lost` event with the count if any were dropped, then the full state and a checkpoint |
+| the datalogger's queue (held and uncommitted items) reaches its byte bound (database busy for long, or not writable) | it stops reading the senders' connections; `datalogger/alert/queue_full` set; the senders give up after 5 s, drop and count their events and reconnect; the stack keeps running, the updates of that time are lost | reading resumes once a commit makes room; the senders' `records_lost` events mark the lost events |
+| a commit can't be made (disk full, I/O error) | retried; `datalogger/alert/commit` set | none beyond the retry: if the database stays unwritable, the data are lost (accepted) |
 | an `end_experiment` `stop` fails | the device gets `restart_reactor` and comes back `idle` | the end goes on |
 | the datalogger is stopped | the last events and checkpoints, commit checkpoints included, written as they arrive, up to 30 s | — |
-| the database is busy (manager write, `query`) | commits fail after 1 s; after a commit checkpoint the device's later items are held; `flush` `Unavailable`; the board grows within the caps | the committer retries (commit checkpoints each second, the rest at the next interval); the manager retries `flush` |
-| a cq send finds a full buffer | request: `Unavailable`, not delivered; reply or stream item: the connection is closed | the client reconnects; a subscriber re-sends `listen` with its last `seq`s |
+| the database is busy (manager write, `query`) | commits fail after 1 s; after a commit checkpoint the device's later items are held; `flush` `Unavailable`; the board grows within the byte bound | the committer retries (commit checkpoints each second, the rest at the next interval); the manager retries `flush` |
+| a cq send finds a full buffer | request: `Unavailable`, not delivered; reply or live stream item: the connection is closed; a data-stream sender's message, or the start of a subscription: retried every 10 ms, closed after 5 s without progress | the client reconnects; a subscriber re-sends `listen` with its last `seq`s |
 | a stale "on" arrives after a newer request | dropped if expired; refused by the per-lease number | — |
 | a stale "off" arrives after a newer "on" | applied (the safe direction) | the reactor's next request |
 | a script copy is missing or altered | the join is refused; the reactor stays `idle` with the error in its status | by hand; the manager doesn't retry the join |
@@ -1690,7 +1763,9 @@ priorities report (§6, §8), coordinated with its owner. Rules:
   cover both, including floats JSON can't carry.
 * **`EAGAIN` closes connections.** A stalled server doesn't build up a
   queue that drains later: a slow client loses its connection when a
-  reply finds the buffer full, a slow subscriber its subscription. Call
+  reply finds the buffer full, a slow subscriber its subscription. (The
+  data stream's senders and the start of a subscription wait up to 5 s
+  first, 5.1, 5.2.) Call
   connections hold one call at a time, so they are hardly affected, but
   every closed connection makes the outcome of its pending calls unknown.
   The lock-up tests must show this causes no storms of reconnects or
@@ -1768,26 +1843,36 @@ themselves. **WP0b**, the phase B method tables, is signed off.
 
 ### Phase B
 
-**The web and `chibioctl` are broken from WP13b1 until WP13c.** WP13b1
-changes the data stream they read in phase A, and WP13c moves them onto
-the manager. Their tests don't block the "done" of WP13b1, WP13b2 and
-WP13b3; each of those packages says which of them it leaves failing.
+**The web and `chibioctl` are broken from WP13a until WP13c.** WP13a
+removes the supervisor's `health` and changes the processes they talk
+to, WP13b1 the data stream they read in phase A, and WP13c moves them
+onto the manager. Their tests don't block the "done" of WP13a to WP13b3;
+each of those packages says which of them it leaves failing. WP7 runs
+only the command part of `chibio-web/tests`.
+
+**No interim resume code.** Between WP13b1 and WP13b3 the resume path
+(phase A's `open` and checkpoint blob are gone, the manager's resume
+isn't there yet) and the stack tests that depend on it may fail;
+WP13b1, WP13b2 and WP13b3 each say which. Nothing is written to bridge
+the gap.
 
 **WP2b the wire types.** Opus. After WP0b, before every package that
 uses them (WP13a, WP13b1 and later). In `chibio-api` and `chibio-cq`,
-types and codecs only, with round-trip tests:
+types and codecs only, beside phase A's, with round-trip tests. It
+changes no method table and no caller: the datalogger keeps phase A's
+methods until WP13b1 switches them. Old and new never coexist on the
+wire, so WP13b1 may reuse ids.
 * `Entry {key, value, meta}`, `Meta`, the key namespaces (5.1, with
   `run/pending/<id>`); `ValueBatch`, `EventBatch` and `EventRecord`
-  without device, number or times;
-* the one-way methods `value`, `event` and `checkpoint(commit, sync)`
-  in the datalogger's table, replacing phase A's `append`, `publish`,
-  `publish_system` and `commit`;
+  without device, number or times; the arguments of `checkpoint(commit,
+  sync)`;
 * the datalogger's numbered and stamped items: the stored `Record` with
   `seq`, `t_wall`, `t_mono`, `boot_id`, `t_exp`, `t_tentative`,
   segment and slot; the stream items `Reset`, `Start`, `DeviceStart`,
   `Values`, `Events`, `Checkpoint`, `History`, `Committed`,
   `Connection`; `ListenRequest` without the `state` flag;
-* the bounds as constants (4.2).
+  `FlushReport`; `DataloggerLiveness`;
+* the bounds and `MAX_MESSAGE` as constants (4.2).
 
 **WP3 HAL on cq.** Opus.
 * `HalCore`: the per-lease sequence number with the lease-holder check
@@ -1809,9 +1894,9 @@ types and codecs only, with round-trip tests:
   `scan` as `DeviceSummary` per slot. WP3 owns the change of `health`
   (trimmed, paged by slot, the supervisor's only) and the new `hal_info`
   (static configuration), types and callers included: the reactor reads
-  `started_at` and the `SafetyConfig` from `hal_info`. Its size test
-  (WP13b3, "Message sizes") for every HAL message, asserting 4 KiB
-  already while phase A's transport still allows 64 KiB.
+  `started_at` and the `SafetyConfig` from `hal_info`. It adds every HAL
+  message to the size test (4.2), asserting 4 KiB already while phase
+  A's transport still allows 64 KiB.
 * Done when: `chibio-hal` tests (`server_sim.rs`) and hal-core tests pass,
   the virtual-clock tests included; the lease-holder check is written
   down, the manager's forwarding included.
@@ -1823,23 +1908,17 @@ types and codecs only, with round-trip tests:
 * The unit: `KillMode=mixed`; start order HAL, datalogger, reactors,
   manager, stop order the reverse (7); the web stays its own unit.
 * The datastore renamed `chibio-datalogger`, with its stop sequence
-  (5.3); the reactor's final values and a commit checkpoint as its last
-  messages.
-* Health as keyed state (5.1): the supervisor publishes `hal/…` (from
-  its liveness poll of the HAL's `health`: WP3's trimmed one, phase A's
-  until WP3 lands) and `system/…`, the datalogger its `datalogger/…`
-  keys into its own stream; counters at most every 10 s; texts cut to
-  `MAX_EVENT_TEXT`. The supervisor's `health` and `list_reactors` go,
-  and so does `SystemHealth`; the datalogger's `health` is liveness
-  only. `flush` lists capped; the `Start` item split into `DeviceStart`
-  items. Their size tests, asserting 4 KiB already.
+  (5.3), still on phase A's methods; the reactor's final records and
+  phase A's `commit` as its last messages.
+* The supervisor keeps publishing its system state over phase A's
+  `publish_system`; health as keyed state is WP13b1's. The supervisor's
+  `health` and `list_reactors` go here (the web and `chibioctl` broken
+  from here on, above).
 * No experiment state in the supervisor's process management; a reactor
   process for every present device. Its phase A experiment code
   (lifecycle, SQLite, Rhai) stays only as the interim caller of the
   reactors until WP13b3 moves it to the manager and deletes it.
-* The presence notices and `presence_ping` (7); the system state via
-  `sup-publish` (5.1) as `value` and `event` without a device, health
-  included; `publish_system` goes.
+* The presence notices and `presence_ping` (7).
 * Non-RT children judged by exit or the long timeout of their liveness
   call (the manager's `ping` from WP7 on).
 * Tests: supervisor `SIGKILL`ed: every child exits through the pipe, the
@@ -1847,15 +1926,11 @@ types and codecs only, with round-trip tests:
   manager listener: one per start, restart and end, in order; with the
   listener absent nothing blocks and the newest state per device arrives
   within about a second once it appears; a ping brings every reactor's
-  presence; with the datalogger absent `sup-publish` never blocks, and
-  the full state arrives once it appears; a fault published with no
-  experiment open is relayed and not stored, with one open it is
-  committed; the datalogger stopped under load (8 simulated reactors
+  presence; the datalogger stopped under load (8 simulated reactors
   sending): nothing that reached it before the end of its stream is
-  lost, and it exits within the bound; a commit checkpoint during the
-  drain is written by the shutdown writer.
+  lost, and it exits within the bound.
 * Done when: these tests and the supervisor's and datalogger's existing
-  tests pass on the host.
+  tests pass on the host (not the web's and `chibioctl`'s).
 
 **WP6 reactor and supervisor on cq.** Opus. After WP13a, alongside WP3,
 against a fake HAL until WP3 lands.
@@ -1873,7 +1948,9 @@ manager's `scripts()`, `experiment_scripts()` and the experiment's
 creation use it (the supervisor until WP13b3). Measure the manager's
 binary size with Rhai.
 
-**WP7 manager.** Opus. After WP2 and WP12.
+**WP7 manager.** Opus. After WP3, WP6, WP12 and WP13a: it forwards
+over cq to the HAL, the reactors and the supervisor, and is a
+supervised child with `ping`.
 * `chibio-manager` (`chibio-rpc` renamed): the generated tarpc servers
   over `CqMux` clients for the HAL, the reactors and the supervisor's
   remaining calls; `reactors.json.sock` with the device argument;
@@ -1882,12 +1959,28 @@ binary size with Rhai.
   the supervisor as a non-RT child; `manager.sock` with `ping`.
 * The web and `chibioctl` point at the manager's sockets for commands;
   their routes are unchanged.
-* Tests: `chibio-web/tests` against fakes served over cq through the
-  manager; the manager stopped (`SIGSTOP`) with a `manual_set` buffered:
+* Tests: the command part of `chibio-web/tests` against fakes served
+  over cq through the manager (the rest waits for WP13c); the manager stopped (`SIGSTOP`) with a `manual_set` buffered:
   it expires; the manager killed while the web streams; the supervisor
   sees a hung manager by its `ping`.
 
 **WP13b1 the data stream and the datalogger.** Opus. After WP2b and WP6.
+* The datalogger's method table switched to phase B's: `event`,
+  `value` and `checkpoint(commit, sync)` replace `append`, `publish`,
+  `publish_system` and `commit`, together with all their senders (the
+  reactor's `ds-send`, the supervisor's `sup-publish`), so old and new
+  never coexist. The datalogger's `health` becomes liveness only,
+  `flush` comes with its capped `FlushReport`, the `Start` item is split
+  into `DeviceStart` items.
+* Health as keyed state (5.1): the supervisor publishes `hal/…` (from
+  its liveness poll of the HAL's `health`: WP3's trimmed one, phase A's
+  until WP3 lands) and `system/…` through `sup-publish` as `value` and
+  `event` without a device; the datalogger its `datalogger/…` keys into
+  its own stream; counters at most every 10 s; texts cut to
+  `MAX_EVENT_TEXT`. `SystemHealth` goes. These messages join the size
+  test (4.2).
+* The senders' handling of full buffers (5.1, "Full buffers") and the
+  start of a subscription sent the same way (5.2).
 * The reactor's side of 5.1: its keyed view over its own structures,
   changed entries only, metadata in the first set and on change; the
   full state as slices on a new connection (also the supervisor's);
@@ -1897,12 +1990,15 @@ binary size with Rhai.
   `run/experiment` and a random `run/generation` at phase A's join.
   Phase A's sample building, the reactor's `seq`, `run/next_seq`,
   `run/last_flushed_seq`, its separate checkpoint data, dirty flag and
-  checkpoint timer go.
+  checkpoint timer go. The resume path may fail from here until WP13b3
+  (above); this package lists the tests that do.
 * The datalogger of 5.1–5.3: consistent and pending state per device;
   the end of a connection and commit checkpoints (held items, `sync`
-  with `synchronous=FULL`); the per-device byte cap; numbers and times
+  with `synchronous=FULL`); two connections of one device; the queue's
+  byte bound, reading stopped while it is full; numbers and times
   (device from the hello, the counter continued from the database,
-  stamps at reading, tentative stamps and their correction); history
+  stamps at reading, `seq` and run context when applied, tentative
+  stamps and their correction); history
   rows from checkpoints with the index `(dev, var, seq)`, and filling
   forward in `chibio-store-read`'s history and the CSV export; the
   `state` and `state_commits` tables, replacing phase A's checkpoint
@@ -1915,9 +2011,29 @@ binary size with Rhai.
     the committed state is exactly the checkpoint's; the later items are
     applied and relayed after the commit, in order;
   - with `sync` the transaction runs with `synchronous=FULL`;
-  - the database locked: the held items stay within the byte cap;
-    beyond it events are dropped and a `records_lost` with the count is
-    written; values only replace older ones;
+  - the database locked until the queue is full: the datalogger stops
+    reading, the senders give up after their wait limit, drop and count
+    their events and reconnect, the stack keeps running; once the
+    database is free, the senders' `records_lost` events carry the
+    counts;
+  - a commit checkpoint whose state names no open experiment completes
+    at once and holds nothing;
+  - a restarted reactor connects while its old connection still has
+    unread messages: the old one is read to its end and committed
+    first;
+  - a full state larger than the socket buffer is delivered (the
+    sender waits and retries, it doesn't give up), and so is a
+    subscription's snapshot larger than its buffer;
+  - `flush` with a device holding behind a commit checkpoint answers
+    only after the items read before it are applied and committed;
+  - the events after a reactor's last checkpoint are committed at the
+    end of its connection;
+  - with the datalogger absent `sup-publish` never blocks, and the full
+    system state arrives once it appears; a fault published with no
+    experiment open is relayed and not stored, with one open it is
+    committed;
+  - a commit checkpoint during the datalogger's drain (5.3) is written
+    by the shutdown writer;
   - a reactor killed between a checkpoint and later updates: its last
     consistent state is committed at the end of its connection and not
     discarded when it reconnects;
@@ -1956,11 +2072,12 @@ binary size with Rhai.
     middle of a reactor's full set: the partial set is never stored;
     restarted after an experiment's end was written: it doesn't reopen
     it;
-  - a `value` lost on `EAGAIN`: the connection is closed and the stored
-    state never holds an incomplete set;
+  - a `value` whose send is given up (5 s of `EAGAIN`): the connection
+    is closed and the stored state never holds an incomplete set;
   - the relayed items' sizes, built from maximal incoming messages.
 * Done when: these tests and the datalogger's, reactor's and
-  supervisor's tests pass on the host (not the web's and `chibioctl`'s).
+  supervisor's tests pass on the host (not the web's and `chibioctl`'s,
+  nor the resume-dependent tests it lists).
 
 **WP13b2 the reactor's lifecycle.** Opus. After WP13b1.
 * The state machine of 8: `join`, `resume`, `run`, `stop`,
@@ -2013,15 +2130,16 @@ binary size with Rhai.
     exactly (no gap, no new segment); a resume with another boot ID
     starts a new segment at `run/continue_exp`.
 * Done when: these tests and the reactor's and script tests pass on the
-  host.
+  host (not the resume-dependent stack tests it lists; the reactor's own
+  resume tests above drive its messages directly and pass).
 
 **WP13b3 the experiment lifecycle in the manager.** Opus. After WP13b2
 and WP7.
-* Create, leave, add, end, notes, names, delete, export, lists,
+* Create, add, end, notes, names, delete, export, lists,
   `experiment_state` in the manager (6.2); the pointer; `members` and the
-  ending mark; leave deletes the device's `state` rows after its
-  `flush`; end with `restart_reactor` for a failing `stop`, and the end
-  written before `close_experiment`.
+  ending mark; `add_device` refused for a member; end with
+  `restart_reactor` for a failing `stop`, its `flush` retried while
+  `Unavailable`, and the end written before `close_experiment`.
 * The presence listener, the start ping, the state query and what
   follows (6.4); `flush`, the device's `state` rows, sent as chunks of
   entries below `MAX_MESSAGE`; `run/continue_exp` from `time_status`;
@@ -2032,7 +2150,7 @@ and WP7.
   so the constant can't change earlier. `MAX_SCRIPTS_PER_REACTOR` and
   the encoded size of a script set checked by the manager
   (`validate_config`, create, `add_device`).
-* **Message sizes** (with WP3, WP13a and WP13b1 for their parts): one
+* **Message sizes** (with WP3 and WP13b1 for their parts): one
   test in `chibio-cq` per message type that travels on the queue
   (requests, replies, one-way messages, stream items), building the
   largest value the bounds allow and asserting that its encoded size
@@ -2056,8 +2174,10 @@ and WP7.
     one, and both clean-up actions work;
   - an end whose `stop` fails for one device: `restart_reactor`, the
     device comes back `idle`, the end completes;
-  - a device that left and is added again starts afresh (no stored
-    state from before);
+  - `add_device` of a device that is already a member is refused;
+  - the datalogger busy at an end's `flush`: retried each second, the
+    end completes once it answers; still failing at the deadline: the
+    experiment is half-ended and `cleanup(finish)` completes it;
   - presence lost while the manager is down: a reactor restarted
     meanwhile is joined after the manager's start ping;
   - a late device: joined as a first start when its reactor appears;
@@ -2179,11 +2299,13 @@ Device steps only with the user's OK for each, following the
 phase A (done): V0 ─► WP0 ─► WP1 ─► WP2, WP4 ─► WP5 ─► WP8 ─► WP9a, WP11a ─► V1 ─► V2
 
 phase B:
-                 ┌─► WP3 ────────────────────────────────────────────────────┐
-WP0b ─► WP2b ────┼─► WP13a ─► WP6 ─► WP13b1 ─► WP13b2 ─┐                     ├─► WP14 ─► WP9b, WP11b ─► V3 ─► V4
-                 └─► WP12 ──► WP7 ─────────────────────┴─► WP13b3 ─► WP13c ──┘
+WP0b ─► WP2b ─┬─► WP3 ─────────────────────────┐
+              ├─► WP12 ────────────────────────┤
+              └─► WP13a ─► WP6 ─┬──────────────┴─► WP7 ──┐
+                                └─► WP13b1 ─► WP13b2 ────┴─► WP13b3 ─► WP13c ─► WP14 ─► WP9b, WP11b ─► V3 ─► V4
 
-the web and chibioctl broken from WP13b1 until WP13c
+WP7 after WP3, WP6, WP12 and WP13a; WP13b1 after WP6; WP13b3 after WP7 and WP13b2
+the web and chibioctl broken from WP13a until WP13c; the resume path from WP13b1 until WP13b3
 
 WP10 alongside both phases
 ```
@@ -2196,9 +2318,10 @@ WP10 alongside both phases
 * The exact `MAX_VALUE_BYTES` (2 KiB proposed), `MAX_KEY_BYTES`
   (128 B), `MAX_META_TEXT` (512 B), `MAX_EVENT_TEXT` (1 KiB),
   `MAX_KEYS_PER_SCRIPT` (256), `MAX_PENDING_PER_SCRIPT` (100) and
-  `CHECKPOINT_DELAY` (about 1 s), WP13b2 after the size test measures
-  the encodings; the byte caps `MAX_UNSENT_EVENT_BYTES` (256 KiB) and
-  `MAX_HELD_BYTES` (512 KiB), WP13b1.
+  `CHECKPOINT_DELAY` (about 1 s): defined by WP2b (4.2), settled once
+  the size test (WP13b3) has measured the encodings; the byte bounds
+  `MAX_UNSENT_EVENT_BYTES` (256 KiB, per sender) and `MAX_HELD_BYTES`
+  (4 MiB, the datalogger's queue), WP13b1.
 * The exact keys of the system state (`hal/…`, `system/…`,
   `datalogger/…`); WP13a.
 * A reactor's readable name (`set_name`) is the manager's, per
@@ -2246,7 +2369,7 @@ Decided by the user, December 2026.
 * The senders number and stamp nothing; the datalogger numbers events and history rows per device and stamps times on reading; no duplicate or gap detection; the reactor reports dropped events with `records_lost`. Accepted: timestamps late by the socket wait.
 * No sample records and no script `record(map)`: history rows are derived at checkpoints for changed `record: true` variables and filled forward by readers. Accepted: one value per variable and checkpoint.
 * Legacy's control is replicated, not its CSV layout.
-* The `state` table holds the stored state, written at each commit only for the open experiment that `run/experiment` names; a device's rows are replaced when `run/generation` changes and deleted when it leaves.
+* The `state` table holds the stored state, written at each commit only for the open experiment that `run/experiment` names; a device's rows are replaced when `run/generation` changes.
 * The datalogger corrects tentative wall times of the current boot once the clock is trusted; experiment time is never corrected.
 * Health is keyed state in the stream (`hal/…`, `system/…`, `datalogger/…`); liveness calls are separate; static HAL configuration comes from `hal_info`.
 * The system state goes through the datalogger, in memory only; nobody polls the supervisor.
@@ -2254,7 +2377,8 @@ Decided by the user, December 2026.
 * `flush` is a barrier and the only way to know a state is committed.
 * The datalogger commits as much as it can on stop and runs the WAL checkpoints.
 * The datalogger offers no queries to others; `query` is an expert interface without safeguards.
-* Memory is bounded by byte caps with `records_lost` and by the per-script key and pending limits.
+* Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger stops reading, the senders drop and count after their wait limit, and the stack keeps running. A database that can't be written loses data (accepted).
+* Senders of the data stream wait briefly on `EAGAIN` (10 ms steps, up to 5 s) before giving up; at the cq level `EAGAIN` stays an error.
 
 **Reactors and the manager**
 * The reactor states `idle`, `loaded`, `running`, with `join`, chunked `resume`, `run` and `stop`, each with experiment and generation; `lifecycle_state` is a direct call.
@@ -2274,4 +2398,4 @@ Decided by the user, December 2026.
 * HAL `devices()` and `scan()` return a `DeviceSummary` per slot; the detail is only in `info(device)`.
 
 **Plan**
-* The wire types first (WP2b); WP13b split into WP13b1 (wire and datalogger), WP13b2 (reactor lifecycle) and WP13b3 (manager lifecycle); the web and `chibioctl` broken from WP13b1 until WP13c; WP3 owns `health` and `hal_info`; the `RLIMIT_RTTIME` hard-limit test is WP14's.
+* The wire types first (WP2b); WP13b split into WP13b1 (wire and datalogger), WP13b2 (reactor lifecycle) and WP13b3 (manager lifecycle); the web and `chibioctl` broken from WP13a until WP13c, the resume path from WP13b1 until WP13b3, without interim code; WP2b adds types only, WP13b1 switches the datalogger's methods and all senders at once; WP7 after WP3, WP6, WP12 and WP13a; WP3 owns `health` and `hal_info`; the `RLIMIT_RTTIME` hard-limit test is WP14's.
