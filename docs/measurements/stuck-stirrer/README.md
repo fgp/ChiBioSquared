@@ -536,3 +536,15 @@ stopping during the settled measurement (see "Idea (user)" above). Whether the
 OD at 0.14 still reads like settled medium is not yet measured; the earlier
 level sweeps in water showed no OD effect at 0.05–0.1, but there the bar may
 not have been turning.
+
+## Run 23: idle stirring at 0.17 on every second stop (2026-12-15)
+
+Experiment `2026-12-15T10-34-15_stirring-monitor-0.9-run-23-idle-0.17-on-every-second-stop`,
+from 19:34 JST, M0, M3, M4, M7 (water, M4's and M7's vials swapped), the same
+scripts and settings as run 22 (stir 0.9, `stir_s` 10) plus
+`chemostat.stir_idle` 0.17: the test chemostat alternates a full stop (0) with
+idling at 0.17 (0.14 is this bar's lowest turning level, plus a margin; the
+level sweeps showed no vortex and settled-like readings at 0.05–0.3). The
+recorded `hw.stir.level` tells which kind of stop preceded each stirring
+phase. Question: do bars get stuck after idling as often as after full stops,
+and does the trouble follow the swapped vial (M7) or stay with M4?
