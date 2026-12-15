@@ -649,8 +649,13 @@ manager:
   next write. Two exceptions: the actuator variables (kind `Raw` and
   `RawConfig`, `hw.*`) are set only through `manual_set`, with its
   session, dead-man switch and owner rules, and the heater is refused
-  there as today; `status/…` is derived and refused. The web's HTTP API
-  keeps its own, narrower rules.
+  there as today. Ephemeral keys such as `status/…` need no rule: the
+  manager forwards `set_value` to the device's reactor, whose keyed view
+  maps `var/`, `script/` and `run/` onto its structures; a `status/` key
+  has nothing behind it, so the write finds no target and is refused
+  (`NotFound`). The same holds for the supervisor's system state, which
+  has no writer at all. The web's HTTP API keeps its own, narrower
+  rules.
 
 **Full state as slices.** When a sender's connection is new (its start,
 a datalogger restart, a connection closed after a failed send), the
