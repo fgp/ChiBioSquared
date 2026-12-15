@@ -12,6 +12,18 @@ use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 
 crate::supervisor_methods!(crate::service);
 
+/// The supervisor's stack socket in `socket_dir` (`control.sock`: the
+/// reactors).
+pub fn socket_path(socket_dir: &Path) -> PathBuf {
+    socket_dir.join("control.sock")
+}
+
+/// The supervisor's external socket in `socket_dir` (`control.ext.sock`:
+/// the outside clients, later the manager).
+pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
+    socket_dir.join("control.ext.sock")
+}
+
 fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
     r.map_err(CqCallError::into_domain)
 }
@@ -113,8 +125,8 @@ impl ControlService for SupervisorClient {
 
 /// [`Ops`] over a blocking [`ControlService`]: answers each method on its
 /// lane's thread, with the deadline handling of
-/// [`run_sync`](crate::service::run_sync). For tests and in-process fakes,
-/// and a starting point for the supervisor's server (WP6).
+/// [`run_sync`](crate::service::run_sync). The supervisor serves itself
+/// through it; also for tests and in-process fakes.
 pub struct SyncSupervisor {
     inner: Arc<dyn ControlService>,
 }

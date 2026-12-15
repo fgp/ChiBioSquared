@@ -16,7 +16,6 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-rpc = { workspace = true }
 chibio-store-read = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-datalogger = { workspace = true }
@@ -31,7 +30,7 @@ rusqlite = { workspace = true }
 # chibio-reactor binary
 clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
-tokio = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 chibio-hal = { path = "../chibio-hal" }

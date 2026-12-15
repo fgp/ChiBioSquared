@@ -6,21 +6,28 @@
 //!   back, re-applying outputs after a `boot_epoch` change).
 //! * Joins the current experiment from `state/current_experiment.json`
 //!   (resuming a run that was running).
-//! * Serves `ReactorControl` on `<socket-dir>/reactor-<device-id>.sock`.
+//! * Serves its method table on the command queue:
+//!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and
+//!   `reactor-<device-id>.ext.sock` (outside clients), with the lanes
+//!   `api`, `lifecycle` and `measure` (`coordinator::serve`).
 //! * Sends its records, checkpoints and current state to the datalogger
 //!   (`<socket-dir>/datalogger.sock`), and loads a run from it.
-//! * Clock trust: the supervisor's `time_status`, or systemd-timesyncd's flag
-//!   file when the supervisor is unreachable.
+//! * Clock trust: the supervisor's `time_status` over the command queue
+//!   (interim, until the reactor's clock trust goes in WP13b2), or
+//!   systemd-timesyncd's flag file when the supervisor is unreachable.
 //! * `--parent-pipe 3` (from the supervisor): end of file there is a
 //!   SIGTERM (`chibio_cq::parent_pipe`).
 //! * SIGTERM / SIGINT: stop serving, stop the scripts, send the records,
 //!   write a forced checkpoint (the run resumes after a restart), release the
 //!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
-//!   and exits 1 without the final checkpoint.
+//!   and exits 1 without the final checkpoint. Signals are counted by a
+//!   plain handler; the process links no tokio.
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chibio_api::hal::Controller;
@@ -28,26 +35,26 @@ use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
 use chibio_control::coordinator::trust::{ClockTrustSource, SupervisorTrust, TimesyncFile};
 use chibio_control::coordinator::datalink::DataloggerLink;
-use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig, Served};
+use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig};
+use chibio_control::storage::DEFAULT_DATA_DIR;
 use chibio_cq::service::CallOptions;
 use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
-use chibio_control::storage::DEFAULT_DATA_DIR;
 use chibio_cq::services::hal::HalClient;
-use chibio_rpc::client::SupervisorClient;
-use chibio_rpc::runtime::RpcRuntime;
+use chibio_cq::services::reactor as reactor_wire;
+use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 use clap::Parser;
 
 /// Deadline of the reactor's polls of the HAL (`info`, `hal_info`).
-const HAL_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+const HAL_POLL_DEADLINE: Duration = Duration::from_secs(3);
 /// How long a clean shutdown may take before the process leaves anyway.
 /// Must stay below the supervisor's `stop_grace` (30 s), which sends SIGKILL.
-const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(25);
+const SHUTDOWN_BOUND: Duration = Duration::from_secs(25);
 /// How long the hurried exit waits for the leases to be released.
-const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+const RELEASE_BOUND: Duration = Duration::from_secs(5);
 /// Deadline of the datalogger's `open` and `commit` (a commit of everything
 /// held): with the send queue's drain it stays within the coordinator's
 /// wait for a forced point (`sink::FORCED_WAIT`) and the shutdown bound.
-const DATALOGGER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+const DATALOGGER_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -102,14 +109,32 @@ fn install_panic_hook() {
     }));
 }
 
+/// SIGTERM and SIGINT received so far (counted by [`on_signal`]).
+static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: installing a handler that only touches an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
+    // Before the parent pipe's watcher, which raises SIGTERM.
+    install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the control loops.
     let log = chibio_cq::logging::init("info");
     let args = Args::parse();
     let device =
         DeviceId::new(args.device.clone()).map_err(|e| anyhow::anyhow!("--device: {e}"))?;
-    let socket_dir = chibio_rpc::socket_dir(args.socket_dir.as_deref());
+    let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     let hal_socket = args
         .hal_socket
         .clone()
@@ -123,23 +148,17 @@ fn main() -> anyhow::Result<()> {
     );
 
     // One process per device: held for our whole life, before any file of
-    // the device is touched. The supervisor adopts the holder.
-    let lock_path = chibio_rpc::reactor_lock(&socket_dir, &device);
+    // the device is touched.
+    let lock_path = reactor_wire::lock_path(&socket_dir, &device);
     std::fs::create_dir_all(&socket_dir).with_context(|| format!("creating {}", socket_dir.display()))?;
-    let _lock = chibio_rpc::pidlock::PidLock::try_acquire(&lock_path).map_err(|e| {
-        let holder = chibio_rpc::pidlock::holder(&lock_path);
+    let _lock = chibio_cq::pidlock::PidLock::try_acquire(&lock_path).map_err(|e| {
+        let holder = chibio_cq::pidlock::holder(&lock_path);
         anyhow::anyhow!(
             "another chibio-reactor serves {device} ({}): {e}",
             holder.map_or("pid unknown".to_string(), |p| format!("pid {p}"))
         )
     })?;
 
-    let rt = RpcRuntime::new().context("RPC runtime")?;
-    // The signal handlers first: the pipe watcher raises SIGTERM.
-    let (mut term, mut int) = rt.handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        (signal(SignalKind::terminate()).expect("SIGTERM handler"), signal(SignalKind::interrupt()).expect("SIGINT handler"))
-    });
     if let Some(fd) = args.parent_pipe {
         chibio_cq::parent_pipe::watch(fd).context("the parent pipe")?;
     }
@@ -170,10 +189,7 @@ fn main() -> anyhow::Result<()> {
         Arc::new(TimesyncFile::default())
     } else {
         Arc::new(SupervisorTrust {
-            supervisor: SupervisorClient::with_runtime(
-                chibio_rpc::control_socket(&socket_dir),
-                rt.handle(),
-            ),
+            supervisor: SupervisorClient::new(supervisor_wire::socket_path(&socket_dir), format!("reactor-{device}/trust")),
             fallback,
         })
     };
@@ -187,48 +203,46 @@ fn main() -> anyhow::Result<()> {
         Err(e) => tracing::error!("joining the current experiment: {e}"),
     }
 
-    let socket = chibio_rpc::reactor_socket(&socket_dir, &device);
-    let listener =
-        chibio_rpc::sock::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
-    let server = chibio_rpc::server::serve_reactor(
-        &rt.handle(),
-        listener,
-        Arc::new(Served(coordinator.clone())),
-    )
-    .context("serving ReactorControl")?;
-    tracing::info!(socket = %socket.display(), "serving");
+    let server = chibio_control::coordinator::serve(&socket_dir, &device, coordinator.clone())
+        .with_context(|| format!("serving in {}", socket_dir.display()))?;
+    tracing::info!(paths = ?server.paths(), "serving");
 
     // Wait for a signal; then shut down on a helper thread, bounded: a second
     // signal or `SHUTDOWN_BOUND` ends the wait. Either way the leases are
     // released (outputs go safe) before the process exits.
-    rt.handle().block_on(async {
-        tokio::select! {
-            _ = term.recv() => tracing::info!("SIGTERM"),
-            _ = int.recv() => tracing::info!("SIGINT"),
-        }
-    });
+    while SIGNALS.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!("SIGTERM or SIGINT: shutting down");
 
-    server.shutdown();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let c = coordinator.clone();
     std::thread::Builder::new()
         .name("shutdown".into())
         .spawn(move || {
+            // Stop serving first (a lane busy with a measurement is waited
+            // for, within the bound below), then the coordinator's shutdown.
+            server.shutdown();
             c.shutdown();
             let _ = done_tx.send(());
         })
         .context("spawning the shutdown thread")?;
-    let clean = rt.handle().block_on(async {
-        tokio::select! {
-            _ = done_rx => true,
-            _ = term.recv() => { tracing::warn!("second SIGTERM: leaving at once"); false }
-            _ = int.recv() => { tracing::warn!("second SIGINT: leaving at once"); false }
-            _ = tokio::time::sleep(SHUTDOWN_BOUND) => {
-                tracing::error!("shutdown took longer than {SHUTDOWN_BOUND:?}: leaving");
-                false
-            }
+    let t0 = Instant::now();
+    let clean = loop {
+        match done_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => break true,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-    });
+        if SIGNALS.load(Ordering::SeqCst) >= 2 {
+            tracing::warn!("second signal: leaving at once");
+            break false;
+        }
+        if t0.elapsed() >= SHUTDOWN_BOUND {
+            tracing::error!("shutdown took longer than {SHUTDOWN_BOUND:?}: leaving");
+            break false;
+        }
+    };
     if clean {
         tracing::info!("checkpoint written; exiting");
         return Ok(());

@@ -12,6 +12,24 @@ use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 
 crate::reactor_methods!(crate::service);
 
+/// The stack's socket of `device`'s reactor process in `socket_dir`
+/// (`reactor-<id>.sock`: the supervisor).
+pub fn socket_path(socket_dir: &Path, device: &DeviceId) -> PathBuf {
+    socket_dir.join(format!("reactor-{device}.sock"))
+}
+
+/// The external socket of `device`'s reactor process in `socket_dir`
+/// (`reactor-<id>.ext.sock`: the outside clients, later the manager).
+pub fn ext_socket_path(socket_dir: &Path, device: &DeviceId) -> PathBuf {
+    socket_dir.join(format!("reactor-{device}.ext.sock"))
+}
+
+/// The lock file a reactor process holds for its whole life, with its pid
+/// inside ([`crate::pidlock`]): at most one process per device.
+pub fn lock_path(socket_dir: &Path, device: &DeviceId) -> PathBuf {
+    socket_dir.join(format!("reactor-{device}.lock"))
+}
+
 fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
     r.map_err(CqCallError::into_domain)
 }
@@ -110,8 +128,8 @@ impl ReactorControl for ReactorClient {
 /// [`Ops`] over a blocking [`ReactorControl`]: answers each method on the
 /// thread that dispatches it (the dispatcher for `Inline`, the lane's
 /// thread for `Lane`), with the deadline handling of
-/// [`run_sync`](crate::service::run_sync). For tests and in-process fakes,
-/// and a starting point for the reactor's server (WP6).
+/// [`run_sync`](crate::service::run_sync). For tests and in-process fakes
+/// (the reactor process serves its own `Ops`, `chibio_control`'s `Served`).
 pub struct SyncReactor {
     inner: Arc<dyn ReactorControl>,
 }

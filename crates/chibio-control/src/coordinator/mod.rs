@@ -129,7 +129,7 @@ mod library;
 mod manual;
 mod publisher;
 mod served;
-pub use served::Served;
+pub use served::{Served, serve};
 pub mod sink;
 pub mod trust;
 

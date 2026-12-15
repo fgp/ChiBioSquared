@@ -1,12 +1,13 @@
 //! The reactor process wiring over real RPC, in real time: a simulated HAL
 //! (`HalCore<SimBackend>`, watchdog off) served on the command queue
 //! (`chibio_hal::ops::HalServer`), the coordinator using it through the
-//! command queue's `HalClient`, and `ReactorControl` served
-//! through `Served` and called with `ReactorClient`, and the datalogger
+//! command queue's `HalClient`, the reactor's table served on the command
+//! queue through `Served` (`coordinator::serve`) and called with the cq
+//! `ReactorClient` on the external socket, and the datalogger
 //! served on the command queue (`chibio-datalogger`) with the coordinator
 //! sending to it through `ReactorDatalogger` — as `chibio-reactor` does it.
-//! Includes calls that reach the HAL from the RPC thread (measurements),
-//! which must not run inside the tokio context, and the round trip of the
+//! Includes calls that reach the HAL from a lane's thread (measurements),
+//! and the round trip of the
 //! data: records and checkpoints in, the run loaded back with `open`.
 
 use std::collections::BTreeMap;
@@ -27,12 +28,11 @@ use chibio_control::coordinator::trust::FixedTrust;
 use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{DbReader, ListenRequest, StreamItem};
-use chibio_control::coordinator::{Coordinator, CoordinatorConfig, Served};
+use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_cq::services::hal::{self as hal_wire, HalClient};
-use chibio_rpc::client::ReactorClient;
-use chibio_rpc::runtime::RpcRuntime;
+use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_sim::SimBuilder;
 
 const PROBE: &str = r#"
@@ -82,7 +82,6 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         .unwrap(),
     );
     let id = hal.devices().unwrap()[0].device_id.clone();
-    let rt = RpcRuntime::new().unwrap();
     let hal_sock = hal_wire::socket_path(&sock_dir);
     let hal_srv = hal_wire::serve(
         hal_wire::server_builder().listener(&hal_sock),
@@ -121,14 +120,9 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     )
     .unwrap();
     assert_eq!(c.join_current().unwrap().unwrap().folder, e.folder);
-    let rsock = chibio_rpc::reactor_socket(&sock_dir, &id);
-    let srv = chibio_rpc::server::serve_reactor(
-        &rt.handle(),
-        chibio_rpc::sock::bind(&rsock).unwrap(),
-        Arc::new(Served(c.clone())),
-    )
-    .unwrap();
-    let client = ReactorClient::with_runtime(&rsock, rt.handle());
+    let srv = chibio_control::coordinator::serve(&sock_dir, &id, c.clone()).unwrap();
+    assert!(reactor_wire::socket_path(&sock_dir, &id).exists());
+    let client = ReactorClient::new(reactor_wire::ext_socket_path(&sock_dir, &id), "test");
 
     wait_for("idle", || {
         matches!(client.status().unwrap().run_state, RunState::Idle { .. })
@@ -144,7 +138,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         c.store().get_f64("probe.n").unwrap_or(0.0) >= 3.0
     });
 
-    // HAL-reaching calls from the RPC handler thread.
+    // HAL-reaching calls from the `measure` lane.
     let t = client.measure(MeasureRequest::Temperatures).unwrap();
     assert!(matches!(t, MeasureResult::Temperatures { temperatures } if temperatures.ir.is_some()));
     let od = client.measure(MeasureRequest::Od { n: 1 }).unwrap();
