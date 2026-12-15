@@ -860,8 +860,12 @@ HAL. Two calls give the declarations (user, 2026-12-15):
   scripts, each parsed with `chibio-script` on every call. There is no
   persistent cache, because invalidating one is hard; an in-process cache
   that compares each file's modification time is allowed.
-* `experiment_scripts(experiment) -> [{path, sha256, info}]` (RPC service):
-  the scripts of an experiment, read from its database. The supervisor
+* `experiment_scripts(experiment, include_sources) -> [{path, sha256,
+  info, source}]` (RPC service): the scripts of an experiment, read from
+  its database. With `include_sources`, `source` is the text of the
+  experiment's copy, read from its `scripts/` folder and checked against
+  the hash (a mismatch is an error). This is a tarpc call to outside
+  clients, not a command-queue message, so it has no size limit. The supervisor
   writes them there when it creates the experiment: it copies the library
   into the experiment's `scripts/` folder, parses each copy and stores its
   path, hash and declarations (or the compile error). The source text is
