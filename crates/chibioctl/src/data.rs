@@ -1,10 +1,10 @@
 //! Records, history and the live stream (docs/proposal-rpc-redesign.md,
-//! 7.3): the experiment database, read-only, plus the datastore's
+//! 7.3): the experiment database, read-only, plus the datalogger's
 //! subscription. Nothing here asks a reactor.
 //!
-//! * The database holds what is committed; the datastore holds the rest
+//! * The database holds what is committed; the datalogger holds the rest
 //!   (and a window of committed records). For the current experiment a
-//!   one-off `listen` reads what the datastore holds above the database's
+//!   one-off `listen` reads what the datalogger holds above the database's
 //!   highest `seq`, *before* the database is read: a commit in between then
 //!   neither loses nor doubles a record (the split is by `seq`, as in
 //!   `chibio_store_read::history_with`).
@@ -20,14 +20,14 @@ use chibio_api::control::{
 };
 use chibio_api::data::{Record, RecordBody, RecordsLost};
 use chibio_api::ids::DeviceId;
-use chibio_cq::services::datastore::DatastoreListen;
+use chibio_cq::services::datalogger::DataloggerListen;
 use chibio_store_read::{DbReader, DeviceStart, ListenRequest, StreamItem};
 
 use crate::Ctx;
 
 /// A one-off read gives up after this long.
 const ONE_OFF_TIMEOUT: Duration = Duration::from_secs(10);
-/// `watch` and `--follow` listen again after this long when the datastore
+/// `watch` and `--follow` listen again after this long when the datalogger
 /// closed the subscription.
 const BACKOFF: Duration = Duration::from_secs(1);
 
@@ -36,7 +36,7 @@ const BACKOFF: Duration = Duration::from_secs(1);
 pub struct Exp {
     pub folder: String,
     pub db: PathBuf,
-    /// The current experiment: the datastore holds its newest records.
+    /// The current experiment: the datalogger holds its newest records.
     pub current: bool,
 }
 
@@ -81,7 +81,7 @@ pub fn locate(ctx: &Ctx, experiment: Option<String>, data_dir: Option<PathBuf>) 
 }
 
 /// Per device, the `seq` the backlog must reach, for the devices that have
-/// records above `after` (`DatastoreListen` has no end-of-backlog marker).
+/// records above `after` (`DataloggerListen` has no end-of-backlog marker).
 fn targets(devices: &[DeviceStart], after: &BTreeMap<DeviceId, u64>) -> BTreeMap<DeviceId, u64> {
     devices
         .iter()
@@ -93,13 +93,13 @@ fn targets(devices: &[DeviceStart], after: &BTreeMap<DeviceId, u64>) -> BTreeMap
 /// Reads the opening of `l` (Start, the state if asked for, then the
 /// backlog; state items come first) and passes each item to `f`; returns
 /// when every device's records reached the `last_seq` of its Start.
-fn read_opening(l: &mut DatastoreListen, after: &BTreeMap<DeviceId, u64>, mut f: impl FnMut(StreamItem)) -> Result<(), ControlError> {
+fn read_opening(l: &mut DataloggerListen, after: &BTreeMap<DeviceId, u64>, mut f: impl FnMut(StreamItem)) -> Result<(), ControlError> {
     let deadline = Instant::now() + ONE_OFF_TIMEOUT;
     let mut pending: Option<BTreeMap<DeviceId, u64>> = None;
     while pending.as_ref().is_none_or(|p| !p.is_empty()) {
         let item = l
             .next(deadline.saturating_duration_since(Instant::now()))?
-            .ok_or_else(|| ControlError::Timeout { message: "reading the datastore's backlog".into() })?;
+            .ok_or_else(|| ControlError::Timeout { message: "reading the datalogger's backlog".into() })?;
         match &item {
             StreamItem::Start { devices, .. } => pending = Some(targets(devices, after)),
             StreamItem::Records { device, records } => {
@@ -116,8 +116,8 @@ fn read_opening(l: &mut DatastoreListen, after: &BTreeMap<DeviceId, u64>, mut f:
     Ok(())
 }
 
-/// The records the datastore holds for `device` above `after`, in `seq`
-/// order. A subscription the datastore drops during its backlog (too slow)
+/// The records the datalogger holds for `device` above `after`, in `seq`
+/// order. A subscription the datalogger drops during its backlog (too slow)
 /// is opened again after what arrived.
 pub fn held(socket: &Path, device: &DeviceId, after: u64) -> Result<Vec<Record>, ControlError> {
     let mut out: Vec<Record> = Vec::new();
@@ -126,7 +126,7 @@ pub fn held(socket: &Path, device: &DeviceId, after: u64) -> Result<Vec<Record>,
         let from = out.last().map_or(after, RecordsLost::covered_by);
         let after_map = BTreeMap::from([(device.clone(), from)]);
         let req = ListenRequest { devices: Some(vec![device.clone()]), after: after_map.clone(), state: false };
-        let mut l = DatastoreListen::connect(socket, "chibioctl", req)?;
+        let mut l = DataloggerListen::connect(socket, "chibioctl", req)?;
         let r = read_opening(&mut l, &after_map, |item| {
             if let StreamItem::Records { records, .. } = item {
                 out.extend(records);
@@ -141,7 +141,7 @@ pub fn held(socket: &Path, device: &DeviceId, after: u64) -> Result<Vec<Record>,
 }
 
 /// A device's records of one experiment: the database plus, for the current
-/// experiment, what the datastore holds above it.
+/// experiment, what the datalogger holds above it.
 pub struct Records {
     db: DbReader,
     device: DeviceId,
@@ -154,14 +154,14 @@ pub struct Records {
 impl Records {
     pub fn open(ctx: &Ctx, exp: &Exp, device: &DeviceId) -> Result<Records> {
         let read_db = || DbReader::open(&exp.db).with_context(|| format!("experiment {}", exp.folder));
-        // The datastore first (see the module docs), from just below what the
+        // The datalogger first (see the module docs), from just below what the
         // database has: a short read.
         let recent = if exp.current {
             let before = read_db()?.last_seq(device)?;
-            match held(&ctx.datastore_socket(), device, before) {
+            match held(&ctx.datalogger_socket(), device, before) {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("note: the datastore is not reachable ({e}); records not committed yet are missing");
+                    eprintln!("note: the datalogger is not reachable ({e}); records not committed yet are missing");
                     Vec::new()
                 }
             }
@@ -224,14 +224,14 @@ impl Records {
             }
         }
         let last_seq = recs.last().map_or(self.last_seq().max(after), |r| r.seq);
-        // Nothing is ever cut off: the database has what left the datastore.
+        // Nothing is ever cut off: the database has what left the datalogger.
         Ok(VariableUpdates { updates, last_seq, truncated: false })
     }
 }
 
-/// Prints the subscription to the datastore until interrupted (or, with
+/// Prints the subscription to the datalogger until interrupted (or, with
 /// `once`, until the end of its backlog), starting above `after` per device.
-/// When the datastore closes it (too slow, restarted), listens again after
+/// When the datalogger closes it (too slow, restarted), listens again after
 /// the last record printed.
 pub fn watch(
     socket: &Path,
@@ -244,7 +244,7 @@ pub fn watch(
     let mut incarnation = None;
     loop {
         let req = ListenRequest { devices: devices.clone(), after: after.clone(), state };
-        let mut l = match DatastoreListen::connect(socket, "chibioctl-watch", req) {
+        let mut l = match DataloggerListen::connect(socket, "chibioctl-watch", req) {
             Ok(l) => l,
             Err(e) if once => return Err(e.into()),
             Err(e) => {
@@ -275,7 +275,7 @@ pub fn watch(
             match &item {
                 StreamItem::Start { incarnation: i, devices } => {
                     if incarnation.is_some_and(|old| old != *i) {
-                        eprintln!("note: the datastore restarted (incarnation {i}); uncommitted records may be lost");
+                        eprintln!("note: the datalogger restarted (incarnation {i}); uncommitted records may be lost");
                     }
                     incarnation = Some(*i);
                     let restarted: Vec<&DeviceId> =

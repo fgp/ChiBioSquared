@@ -33,7 +33,7 @@ pub fn process_name(p: Process) -> String {
         Process::Reactor(i) => format!("reactor{i}"),
         Process::Supervisor => "supervisor".into(),
         Process::Web => "web".into(),
-        Process::Datastore => "datastore".into(),
+        Process::Datalogger => "datalogger".into(),
     }
 }
 

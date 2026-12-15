@@ -243,7 +243,7 @@ dependencies = [
  "chibio-api",
  "chibio-clock",
  "chibio-cq",
- "chibio-datastore",
+ "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
  "chibio-rpc",
@@ -280,7 +280,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "chibio-datastore"
+name = "chibio-datalogger"
 version = "0.1.0"
 dependencies = [
  "chibio-api",
@@ -378,7 +378,7 @@ dependencies = [
  "chibio-clock",
  "chibio-control",
  "chibio-cq",
- "chibio-datastore",
+ "chibio-datalogger",
  "chibio-rpc",
  "chibio-store-read",
  "clap",
@@ -398,7 +398,7 @@ dependencies = [
  "chibio-clock",
  "chibio-control",
  "chibio-cq",
- "chibio-datastore",
+ "chibio-datalogger",
  "chibio-hal-core",
  "chibio-rpc",
  "chibio-sim",
@@ -422,7 +422,7 @@ dependencies = [
  "chibio-clock",
  "chibio-control",
  "chibio-cq",
- "chibio-datastore",
+ "chibio-datalogger",
  "chibio-rpc",
  "chibio-store-read",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
  "chibio-clock",
  "chibio-control",
  "chibio-cq",
- "chibio-datastore",
+ "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
  "chibio-rpc",

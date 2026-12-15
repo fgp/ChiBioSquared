@@ -1,6 +1,6 @@
 //! The write side of the experiment database (docs/design.md, "The
-//! experiment database"), without the control runtime: the datastore, the
-//! reactor (until it sends to the datastore) and the supervisor use it.
+//! experiment database"), without the control runtime: the datalogger, the
+//! reactor (until it sends to the datalogger) and the supervisor use it.
 //!
 //! One shared database `experiments/<folder>/experiment.sqlite` per
 //! experiment ([`db_path`]):
@@ -8,7 +8,7 @@
 //! | Handle | Process | Writes |
 //! |---|---|---|
 //! | [`SupervisorDb`] | supervisor | creates the file; the `experiment` row, `devices.name`; the durability tick |
-//! | [`ExperimentDb`] | the datastore | the device rows of every device in one transaction: device registration, run config, scripts, records, segments, checkpoints |
+//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, run config, scripts, records, segments, checkpoints |
 //! | [`ReactorDb`] | one reactor process per device (until WP5) | the same rows of its own device |
 //! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!

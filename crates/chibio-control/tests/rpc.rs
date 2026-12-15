@@ -2,9 +2,9 @@
 //! (`HalCore<SimBackend>`, watchdog off) served on the command queue
 //! (`chibio_hal::ops::HalServer`), the coordinator using it through the
 //! command queue's `HalClient`, and `ReactorControl` served
-//! through `Served` and called with `ReactorClient`, and the datastore
-//! served on the command queue (`chibio-datastore`) with the coordinator
-//! sending to it through `ReactorDatastore` — as `chibio-reactor` does it.
+//! through `Served` and called with `ReactorClient`, and the datalogger
+//! served on the command queue (`chibio-datalogger`) with the coordinator
+//! sending to it through `ReactorDatalogger` — as `chibio-reactor` does it.
 //! Includes calls that reach the HAL from the RPC thread (measurements),
 //! which must not run inside the tokio context, and the round trip of the
 //! data: records and checkpoints in, the run loaded back with `open`.
@@ -22,10 +22,10 @@ use chibio_api::ids::Slot;
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::{Clock, SystemClock};
-use chibio_control::coordinator::datalink::DatastoreLink;
+use chibio_control::coordinator::datalink::DataloggerLink;
 use chibio_control::coordinator::trust::FixedTrust;
-use chibio_cq::services::datastore::{ReactorDatastore, socket_path};
-use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
+use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{DbReader, ListenRequest, StreamItem};
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig, Served};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
@@ -103,11 +103,11 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         .unwrap();
     exps.set_current(&e.folder, clock.wall()).unwrap();
 
-    // The datastore, with the experiment open (the supervisor's part).
-    let ds = Datastore::new(clock.clone(), DatastoreConfig::new(&data_dir));
+    // The datalogger, with the experiment open (the supervisor's part).
+    let ds = Datalogger::new(clock.clone(), DataloggerConfig::new(&data_dir));
     ds.open_experiment(&e.folder).unwrap();
-    let ds_srv = chibio_datastore::serve::serve(chibio_datastore::serve::server_builder(&sock_dir), ds.clone()).unwrap();
-    let link = || -> Arc<dyn DatastoreLink> { Arc::new(ReactorDatastore::new(socket_path(&sock_dir), "reactor")) };
+    let ds_srv = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock_dir), ds.clone()).unwrap();
+    let link = || -> Arc<dyn DataloggerLink> { Arc::new(ReactorDatalogger::new(socket_path(&sock_dir), "reactor")) };
 
     let hal_client: Arc<dyn Controller> = Arc::new(HalClient::new(&hal_sock, "reactor"));
     let mut ccfg = CoordinatorConfig::new(id.clone(), &data_dir);
@@ -161,10 +161,10 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
 
     client.deactivate_all().unwrap();
 
-    // The records reached the datastore (not committed yet: it holds them).
+    // The records reached the datalogger (not committed yet: it holds them).
     c.sync_data().unwrap();
     let st = client.status().unwrap();
-    let held = |ds: &Datastore| {
+    let held = |ds: &Datalogger| {
         let (_, items) = ds.snapshot(&ListenRequest { devices: None, after: BTreeMap::new(), state: true });
         let mut recs = Vec::new();
         let mut state = false;

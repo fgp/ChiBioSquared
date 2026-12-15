@@ -1,29 +1,29 @@
-//! The send queue and the state publisher against a datastore that is
+//! The send queue and the state publisher against a datalogger that is
 //! slow, unreachable or restarts ([`FlakyLink`] around the rig's in-process
-//! datastore). The round trip over real sockets is in `tests/rpc.rs`.
+//! datalogger). The round trip over real sockets is in `tests/rpc.rs`.
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use chibio_api::control::ControlResult;
-use chibio_cq::services::datastore::SendFailure;
+use chibio_cq::services::datalogger::SendFailure;
 use chibio_store_read::{AppendBatch, CommitReport, ForcedCommit, Loaded, StatePublish};
 
 use super::*;
 use crate::coordinator::sink::BUSY_RETRY;
 
-/// The rig's datastore behind a switch: while `busy`, one-way sends fail
-/// as on a full send buffer. Logs what reached the datastore, in order.
+/// The rig's datalogger behind a switch: while `busy`, one-way sends fail
+/// as on a full send buffer. Logs what reached the datalogger, in order.
 struct FlakyLink {
-    ds: Mutex<Arc<Datastore>>,
+    ds: Mutex<Arc<Datalogger>>,
     busy: AtomicBool,
     log: Mutex<Vec<String>>,
     publishes: Mutex<Vec<StatePublish>>,
 }
 
 impl FlakyLink {
-    fn new(ds: Arc<Datastore>) -> Arc<FlakyLink> {
+    fn new(ds: Arc<Datalogger>) -> Arc<FlakyLink> {
         Arc::new(FlakyLink {
             ds: Mutex::new(ds),
             busy: AtomicBool::new(false),
@@ -31,18 +31,18 @@ impl FlakyLink {
             publishes: Mutex::default(),
         })
     }
-    fn ds(&self) -> Arc<Datastore> {
+    fn ds(&self) -> Arc<Datalogger> {
         self.ds.lock().unwrap().clone()
     }
-    fn local(&self) -> LocalDatastore {
-        LocalDatastore(self.ds())
+    fn local(&self) -> LocalDatalogger {
+        LocalDatalogger(self.ds())
     }
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
 }
 
-impl DatastoreLink for FlakyLink {
+impl DataloggerLink for FlakyLink {
     fn append(&self, batch: &AppendBatch) -> Result<(), SendFailure> {
         if self.busy.load(Ordering::SeqCst) {
             return Err(SendFailure::Busy);
@@ -104,7 +104,7 @@ fn a_forced_commit_never_overtakes_queued_records() {
     rig.run_for(125.0);
     c.sync_data().unwrap();
 
-    // The datastore stalls; records pile up in the queue.
+    // The datalogger stalls; records pile up in the queue.
     link.busy.store(true, Ordering::SeqCst);
     let sink = &c.inner.sink;
     let first = sink.event("test", "queued", serde_json::json!({ "n": 1 })).unwrap();
@@ -134,11 +134,11 @@ fn a_forced_commit_never_overtakes_queued_records() {
     assert_gaps_marked(&recs);
 }
 
-/// A datastore that cannot take a batch: kept and retried, then dropped
-/// after `BUSY_RETRY`; the datastore marks the gap, and the alert goes once
+/// A datalogger that cannot take a batch: kept and retried, then dropped
+/// after `BUSY_RETRY`; the datalogger marks the gap, and the alert goes once
 /// records arrive again.
 #[test]
-fn a_busy_datastore_costs_a_marked_gap_not_a_stall() {
+fn a_busy_datalogger_costs_a_marked_gap_not_a_stall() {
     let rig = Rig::new();
     let (c, link) = flaky_run(&rig);
     rig.run_for(61.0);
@@ -146,14 +146,14 @@ fn a_busy_datastore_costs_a_marked_gap_not_a_stall() {
     link.busy.store(true, Ordering::SeqCst);
     let sink = &c.inner.sink;
     let lost = sink.event("test", "lost", serde_json::json!({})).unwrap();
-    // Recording never waits for the datastore.
+    // Recording never waits for the datalogger.
     let t0 = Instant::now();
     // One batch (fewer than `BATCH_RECORDS`).
     for _ in 0..20 {
         sink.event("test", "lost", serde_json::json!({}));
     }
     assert!(t0.elapsed() < Duration::from_secs(1));
-    // Still kept within the retry time: delivered when the datastore is back.
+    // Still kept within the retry time: delivered when the datalogger is back.
     std::thread::sleep(BUSY_RETRY / 5);
     assert!(sink.last_flushed_seq() < lost);
     wait_real("the batch to be dropped", || {
@@ -176,10 +176,10 @@ fn a_busy_datastore_costs_a_marked_gap_not_a_stall() {
     assert!(recs.iter().any(|r| r.seq == kept));
 }
 
-/// The datastore restarts: what it held is lost (the next records show the
+/// The datalogger restarts: what it held is lost (the next records show the
 /// gap), and the state publisher sends the whole state again.
 #[test]
-fn after_a_datastore_restart_the_state_is_sent_whole_and_the_gap_marked() {
+fn after_a_datalogger_restart_the_state_is_sent_whole_and_the_gap_marked() {
     let rig = Rig::new();
     let (c, link) = flaky_run(&rig);
     rig.run_for(61.0);
@@ -188,11 +188,11 @@ fn after_a_datastore_restart_the_state_is_sent_whole_and_the_gap_marked() {
     wait_real("the first publish", || link.publishes.lock().unwrap().iter().any(|p| p.full));
     wait_real("a delta", || link.publishes.lock().unwrap().iter().any(|p| !p.full));
 
-    // Records the old datastore holds but never commits.
+    // Records the old datalogger holds but never commits.
     let lost = c.inner.sink.event("test", "lost", serde_json::json!({})).unwrap();
     c.sync_data().unwrap();
     // The restart: a new instance on the same data, the experiment open.
-    let ds2 = Datastore::new(rig.clock.clone(), DatastoreConfig::new(rig.dir.path()));
+    let ds2 = Datalogger::new(rig.clock.clone(), DataloggerConfig::new(rig.dir.path()));
     ds2.open_experiment(&rig.exp.folder).unwrap();
     let n = link.publishes.lock().unwrap().len();
     *link.ds.lock().unwrap() = ds2.clone();
@@ -225,10 +225,10 @@ impl DbReaderFor<'_> {
     }
 }
 
-/// The datastore is not reachable when the reactor starts: the run is
+/// The datalogger is not reachable when the reactor starts: the run is
 /// loaded once it is, and resumes.
 #[test]
-fn the_run_is_loaded_once_the_datastore_answers() {
+fn the_run_is_loaded_once_the_datalogger_answers() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);

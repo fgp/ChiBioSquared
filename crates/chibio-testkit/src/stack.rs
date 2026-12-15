@@ -268,7 +268,7 @@ fn bin_dir() -> PathBuf {
         }
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "-q", "--message-format=json-render-diagnostics"]);
-        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datastore", "-p", "chibio-web", "--bins"]);
+        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datalogger", "-p", "chibio-web", "--bins"]);
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }
@@ -541,7 +541,7 @@ impl StackRig {
         cmd.args(self.supervisor_args())
             .env("RUST_LOG", "info")
             // The rig reads the records from the database: commit often
-            // (inherited by the supervisor's datastore child).
+            // (inherited by the supervisor's datalogger child).
             .env("CHIBIO_COMMIT_INTERVAL", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| err("log", e))?)
@@ -754,12 +754,12 @@ impl StackRig {
         line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("bad response {line:?}"))
     }
 
-    /// The datastore's own health (its alerts: a commit that keeps failing).
-    pub fn datastore_health(&self) -> Result<chibio_store_read::DatastoreHealth, RigError> {
-        use chibio_cq::services::datastore::{SupervisorDatastore, socket_path};
+    /// The datalogger's own health (its alerts: a commit that keeps failing).
+    pub fn datalogger_health(&self) -> Result<chibio_store_read::DataloggerHealth, RigError> {
+        use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path};
         let opts = chibio_cq::service::CallOptions { deadline: Some(self.opts.rpc_deadline), ..Default::default() };
-        let ds = SupervisorDatastore::new(socket_path(self.sock.path()), "testkit").with_options(opts);
-        ds.health().map_err(|e| err("datastore health", e))
+        let ds = SupervisorDatalogger::new(socket_path(self.sock.path()), "testkit").with_options(opts);
+        ds.health().map_err(|e| err("datalogger health", e))
     }
 
     /// Starts reading the web's live stream, as a browser would (needs
@@ -778,7 +778,7 @@ impl StackRig {
     /// Sets the file-size limit of process `p` (`None`: unlimited). Writes
     /// beyond it fail with `EFBIG` (the stack runs with SIGXFSZ ignored):
     /// "data directory full" without root. The experiment databases are
-    /// written by the datastore ([`Process::Datastore`]).
+    /// written by the datalogger ([`Process::Datalogger`]).
     #[cfg(target_os = "linux")]
     pub fn set_fsize_limit(&self, p: Process, bytes: Option<u64>) -> Result<(), RigError> {
         let pid = self.pid(p).ok_or_else(|| RigError::Failed(format!("no pid for {}", process_name(p))))?;
@@ -835,7 +835,7 @@ impl StackRig {
             Process::Supervisor => self.sup.child.as_ref().map(|c| c.id()),
             Process::Web => self.web.child.as_ref().map(|c| c.id()),
             // The lock's holder right now (none between a death and the respawn).
-            Process::Datastore => chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")),
+            Process::Datalogger => chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")),
             _ => {
                 self.refresh_pids(false);
                 self.pids.get(&name).copied()
@@ -888,13 +888,13 @@ impl StackRig {
         if let Some(c) = &self.web.child {
             self.pids.insert("web".into(), c.id());
         }
-        // The datastore holds its lock (with its pid) for its whole life;
+        // The datalogger holds its lock (with its pid) for its whole life;
         // the supervisor's health does not report it. Read without calling
-        // anything, so also while the datastore or the supervisor is stopped.
+        // anything, so also while the datalogger or the supervisor is stopped.
         // Between a death and the respawn the old pid stays (V11 sees the
         // change once the new one holds the lock).
-        if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")) {
-            self.pids.insert("datastore".into(), pid);
+        if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")) {
+            self.pids.insert("datalogger".into(), pid);
         }
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
@@ -1298,7 +1298,7 @@ impl Rig for StackRig {
                     let db = self.db_path().ok();
                     let c = &mut self.caches[i];
                     // A new process continues after the highest seq the
-                    // datastore has seen, and the rig reads committed
+                    // datalogger has seen, and the rig reads committed
                     // records only: nothing to rewind.
                     c.pid = pid;
                     c.status = s;
@@ -1379,7 +1379,7 @@ impl Rig for StackRig {
 }
 
 /// Reads the committed records after `*after` from the experiment
-/// database into `out` (the datastore commits every second here).
+/// database into `out` (the datalogger commits every second here).
 fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_wall: i64, reactor: usize, out: &mut Vec<ObsRecord>) {
     let Some(db) = db else { return };
     let Ok(recs) = chibio_control::storage::db::DbReader::open(db).and_then(|r| r.records(device, *after, None)) else {

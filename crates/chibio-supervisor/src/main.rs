@@ -3,7 +3,7 @@
 //!
 //! Start-up: clock trust → current experiment (pointer repaired before any
 //! reactor reads it) → serve `ControlService` on `<socket-dir>/control.sock`
-//! → spawn `chibio-datastore` (opened on the current experiment) and
+//! → spawn `chibio-datalogger` (opened on the current experiment) and
 //! `chibio-hal`, wait until the HAL answers → `scan` → one
 //! `chibio-reactor --device <id>` per present device. Children that survive
 //! an earlier supervisor (found by their sockets) are adopted instead of
@@ -11,7 +11,7 @@
 //! docs/DEVELOPMENT.md ("Running the full stack").
 //!
 //! SIGTERM / SIGINT: stop the reactor processes (they write their final
-//! checkpoints), then the datastore (it commits them), then the HAL
+//! checkpoints), then the datalogger (it commits them), then the HAL
 //! (all-off, watchdog stop), stop serving, exit 0.
 
 mod children;
@@ -55,7 +55,7 @@ struct Args {
     #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_control::storage::DEFAULT_DATA_DIR)]
     data_dir: PathBuf,
     /// Directory of the `chibio-hal`, `chibio-reactor` and
-    /// `chibio-datastore` binaries (default: the directory of this
+    /// `chibio-datalogger` binaries (default: the directory of this
     /// executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,

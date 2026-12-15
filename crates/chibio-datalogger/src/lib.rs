@@ -1,20 +1,20 @@
-//! The datastore (docs/proposal-rpc-redesign.md, section 6;
+//! The datalogger (docs/proposal-rpc-redesign.md, section 6;
 //! docs/proposal-data-collector.md, section 3), without its transport.
 //!
-//! The reactors send their records ([`Datastore::append`], one-way) and
-//! their state ([`Datastore::publish`], latest value wins); the supervisor
-//! its health and reactor list ([`Datastore::publish_system`]). The
-//! datastore keeps them on its **board** (memory), commits the records of
+//! The reactors send their records ([`Datalogger::append`], one-way) and
+//! their state ([`Datalogger::publish`], latest value wins); the supervisor
+//! its health and reactor list ([`Datalogger::publish_system`]). The
+//! datalogger keeps them on its **board** (memory), commits the records of
 //! all devices of the open experiment in one transaction every
 //! `commit_interval` (the **committer**), and hands out what the database
-//! doesn't have yet to **subscribers** ([`Datastore::listen`]). It runs no
+//! doesn't have yet to **subscribers** ([`Datalogger::listen`]). It runs no
 //! queries.
 //!
 //! | Module | Content |
 //! |---|---|
 //! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::ReactorDb`], [`db::SupervisorDb`], the schema |
 //! | [`items`] | stream items as subscribers get them: [`Item`], [`Subscriber`], the splitting below the message limit |
-//! | [`serve`] | the datastore on the command queue: [`serve::DatastoreService`], start-up helpers |
+//! | [`serve`] | the datalogger on the command queue: [`serve::DataloggerService`], start-up helpers |
 //!
 //! # Locks
 //! Two mutexes, always taken in this order: `writer` (the open
@@ -27,10 +27,10 @@
 //!
 //! # `seq` and gaps
 //! Per device the next expected `seq` is the highest received + 1 (after a
-//! start of the datastore: the database's highest + 1). A record above it
+//! start of the datalogger: the database's highest + 1). A record above it
 //! opens a gap, marked on receipt with a `records_lost` event (reason
-//! `datastore_restart` for a device's first gap in this process, else
-//! `datastore_unreachable`); a record at or below it is a duplicate and
+//! `datalogger_restart` for a device's first gap in this process, else
+//! `datalogger_unreachable`); a record at or below it is a duplicate and
 //! dropped with a log line. A record the database cannot store becomes
 //! `record_dropped` on receipt.
 
@@ -50,7 +50,7 @@ use std::time::Duration;
 use chibio_api::ids::DeviceId;
 use chibio_clock::{Clock, EpochMs, Signal, WaitOutcome};
 use chibio_store_read::{
-    AppendBatch, CommitReport, DatastoreHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
+    AppendBatch, CommitReport, DataloggerHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
     SystemPublish,
 };
 
@@ -60,7 +60,7 @@ use db::{Commit, DbError, ExperimentDb, TickReport};
 pub use items::{Delivery, Item, MAX_ITEM_BYTES, MAX_MESSAGE, Subscriber};
 
 /// Default data root: the supervisor's (`chibio_control::storage::
-/// DEFAULT_DATA_DIR`, not linked here: the datastore doesn't depend on the
+/// DEFAULT_DATA_DIR`, not linked here: the datalogger doesn't depend on the
 /// control runtime). Both take `CHIBIO_DATA_DIR`.
 pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
 
@@ -71,9 +71,9 @@ pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
 /// durability").
 pub const DEFAULT_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Settings of a datastore.
+/// Settings of a datalogger.
 #[derive(Clone, Debug)]
-pub struct DatastoreConfig {
+pub struct DataloggerConfig {
     /// The data root: experiment databases are
     /// `<data_root>/experiments/<folder>/experiment.sqlite`.
     pub data_root: PathBuf,
@@ -83,10 +83,10 @@ pub struct DatastoreConfig {
     pub wal_checkpoint_interval: Duration,
 }
 
-impl DatastoreConfig {
+impl DataloggerConfig {
     /// The defaults for `data_root`.
-    pub fn new(data_root: impl Into<PathBuf>) -> DatastoreConfig {
-        DatastoreConfig {
+    pub fn new(data_root: impl Into<PathBuf>) -> DataloggerConfig {
+        DataloggerConfig {
             data_root: data_root.into(),
             commit_interval: DEFAULT_COMMIT_INTERVAL,
             wal_checkpoint_interval: DEFAULT_WAL_CHECKPOINT_INTERVAL,
@@ -106,9 +106,9 @@ impl DatastoreConfig {
     }
 }
 
-/// Errors of the datastore's requests.
+/// Errors of the datalogger's requests.
 #[derive(Debug, thiserror::Error)]
-pub enum DatastoreError {
+pub enum DataloggerError {
     /// The request is for an experiment that is not open.
     #[error("experiment {asked:?} is not open (open: {open:?})")]
     NotOpen { asked: String, open: Option<String> },
@@ -121,7 +121,7 @@ pub enum DatastoreError {
     Db(#[from] DbError),
 }
 
-pub type Result<T> = std::result::Result<T, DatastoreError>;
+pub type Result<T> = std::result::Result<T, DataloggerError>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -134,9 +134,9 @@ struct Writer {
 }
 
 /// See the module docs.
-pub struct Datastore {
+pub struct Datalogger {
     clock: Arc<dyn Clock>,
-    config: DatastoreConfig,
+    config: DataloggerConfig,
     incarnation: u64,
     writer: Mutex<Option<Writer>>,
     board: Mutex<Board>,
@@ -144,11 +144,11 @@ pub struct Datastore {
     committer: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Datastore {
-    /// A datastore with no experiment open and a new random incarnation.
-    pub fn new(clock: Arc<dyn Clock>, config: DatastoreConfig) -> Arc<Datastore> {
+impl Datalogger {
+    /// A datalogger with no experiment open and a new random incarnation.
+    pub fn new(clock: Arc<dyn Clock>, config: DataloggerConfig) -> Arc<Datalogger> {
         let incarnation = random_incarnation();
-        Arc::new(Datastore {
+        Arc::new(Datalogger {
             board: Mutex::new(Board::new(incarnation, config.window())),
             clock,
             config,
@@ -164,7 +164,7 @@ impl Datastore {
         self.incarnation
     }
 
-    pub fn config(&self) -> &DatastoreConfig {
+    pub fn config(&self) -> &DataloggerConfig {
         &self.config
     }
 
@@ -192,7 +192,7 @@ impl Datastore {
     }
 
     /// `health`.
-    pub fn health(&self) -> DatastoreHealth {
+    pub fn health(&self) -> DataloggerHealth {
         lock(&self.board).health()
     }
 
@@ -231,7 +231,7 @@ impl Datastore {
         let open = w.as_ref().map(|w| w.folder.clone());
         match w {
             Some(w) if w.folder == folder => Ok(w),
-            _ => Err(DatastoreError::NotOpen { asked: folder.into(), open }),
+            _ => Err(DataloggerError::NotOpen { asked: folder.into(), open }),
         }
     }
 
@@ -242,7 +242,7 @@ impl Datastore {
         let mut w = lock(&self.writer);
         match &*w {
             Some(open) if open.folder == folder => return Ok(()),
-            Some(open) => return Err(DatastoreError::OtherOpen { open: open.folder.clone() }),
+            Some(open) => return Err(DataloggerError::OtherOpen { open: open.folder.clone() }),
             None => {}
         }
         let db = ExperimentDb::open(&self.config.db_path(folder))?;
@@ -269,9 +269,9 @@ impl Datastore {
         Ok(())
     }
 
-    /// `open`: at a join or resume. Commits what the datastore holds, then
+    /// `open`: at a join or resume. Commits what the datalogger holds, then
     /// loads the device from the database. `last_seq` is the highest the
-    /// datastore has seen, committed or not. A failing commit doesn't stop
+    /// datalogger has seen, committed or not. A failing commit doesn't stop
     /// the load (the reactor resumes from what the database has).
     pub fn open(&self, device: &DeviceId, folder: &str) -> Result<Loaded> {
         let mut wg = lock(&self.writer);
@@ -482,7 +482,7 @@ fn check_folder(folder: &str) -> Result<()> {
     let plain = !folder.is_empty()
         && p.components().count() == 1
         && matches!(p.components().next(), Some(std::path::Component::Normal(_)));
-    if plain { Ok(()) } else { Err(DatastoreError::BadFolder(folder.into())) }
+    if plain { Ok(()) } else { Err(DataloggerError::BadFolder(folder.into())) }
 }
 
 /// A random 64-bit id (from `/dev/urandom`; time and pid if that fails).
@@ -497,7 +497,7 @@ fn random_incarnation() -> u64 {
 
 /// For the tests: records the board holds per device.
 #[cfg(test)]
-impl Datastore {
+impl Datalogger {
     fn held(&self, device: &DeviceId) -> (Vec<u64>, Vec<u64>) {
         lock(&self.board).held(device)
     }

@@ -482,7 +482,7 @@ fn counted(series: &serde_json::Value) -> (u64, f64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn experiment_history_from_the_database_and_the_datastore() {
+async fn experiment_history_from_the_database_and_the_datalogger() {
     let s = Stack::new();
     let h = |q: &str| format!("/api/v2/experiments/{q}");
     let (st, e) = s.get(&h(&format!("current/history?device={A}&names=od.value"))).await;
@@ -493,7 +493,7 @@ async fn experiment_history_from_the_database_and_the_datastore() {
     let (st, _) = s.get(&h(&format!("current/history?device={A}&names=od.value&from=10&to=0"))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 1..=3 committed, 4..=5 only in the datastore: all of them.
+    // 1..=3 committed, 4..=5 only in the datalogger: all of them.
     s.append(A, 1..=3);
     s.commit();
     s.append(A, 4..=5);
@@ -560,17 +560,17 @@ async fn history_and_live_updates_join_without_duplicates_or_holes() {
     assert!((sum - (1..=30).map(|q| q as f64 / 10.0).sum::<f64>()).abs() < 1e-9, "{sum}");
 }
 
-/// The order the web uses (the datastore's records first, then the
+/// The order the web uses (the datalogger's records first, then the
 /// database) neither loses nor doubles a record when a commit falls in
 /// between.
 #[test]
-fn a_commit_between_the_datastore_and_the_database_read() {
+fn a_commit_between_the_datalogger_and_the_database_read() {
     let s = Stack::new();
     s.append(A, 6..=10);
     let db = s.ds_cfg.db_path(BOOT);
     let after = chibio_store_read::DbReader::open(&db).unwrap().last_seq(&dev(A)).unwrap();
     assert_eq!(after, 0);
-    let recent = chibio_web::datastore::held_records(s.state.live.socket(), &dev(A), after).unwrap();
+    let recent = chibio_web::datalogger::held_records(s.state.live.socket(), &dev(A), after).unwrap();
     assert_eq!(recent.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
     s.commit();
     let q = chibio_api::control::HistoryQuery { names: vec!["od.value".into()], from_t_exp: Some(0.0), to_t_exp: Some(100.0), max_points: 100 };

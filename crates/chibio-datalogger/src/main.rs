@@ -1,9 +1,9 @@
-//! `chibio-datastore` — the datastore process (docs/proposal-rpc-redesign.md,
+//! `chibio-datalogger` — the datalogger process (docs/proposal-rpc-redesign.md,
 //! section 6): takes the reactors' records and state over the command
 //! queue, commits the records every `--commit-interval`, and serves
-//! subscriptions. Serves `<socket-dir>/datastore.sock` (the stack) and
-//! `<socket-dir>/datastore.ext.sock` (the RPC service), and holds
-//! `<socket-dir>/datastore.lock` (with its pid) for its whole life.
+//! subscriptions. Serves `<socket-dir>/datalogger.sock` (the stack) and
+//! `<socket-dir>/datalogger.ext.sock` (the RPC service), and holds
+//! `<socket-dir>/datalogger.lock` (with its pid) for its whole life.
 //!
 //! At start it opens the experiment the supervisor's current-experiment
 //! pointer names, if that hasn't ended. On SIGTERM or SIGINT it stops
@@ -20,19 +20,19 @@ use std::time::Duration;
 
 use chibio_clock::SystemClock;
 use chibio_cq::pidlock::{self, PidLock};
-use chibio_datastore::{Datastore, DatastoreConfig, serve};
+use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "chibio-datastore", version, about = "Chi.Bio datastore: records and state of the reactors")]
+#[command(name = "chibio-datalogger", version, about = "Chi.Bio datalogger: records and state of the reactors")]
 struct Args {
-    /// Socket directory: `datastore.sock`, `datastore.ext.sock`,
-    /// `datastore.lock` (default: $CHIBIO_SOCKET_DIR or /tmp/chibio, as
+    /// Socket directory: `datalogger.sock`, `datalogger.ext.sock`,
+    /// `datalogger.lock` (default: $CHIBIO_SOCKET_DIR or /tmp/chibio, as
     /// the rest of the stack).
     #[arg(long)]
     socket_dir: Option<PathBuf>,
     /// Data root (`state/`, `experiments/`), as the supervisor's.
-    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_datastore::DEFAULT_DATA_ROOT)]
+    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_datalogger::DEFAULT_DATA_ROOT)]
     data_root: PathBuf,
     /// Seconds between commits of all devices.
     #[arg(long, env = "CHIBIO_COMMIT_INTERVAL", default_value = "60", value_parser = parse_seconds)]
@@ -93,7 +93,7 @@ fn run(args: &Args) -> Result<(), String> {
         socket_dir = %socket_dir.display(),
         data_root = %args.data_root.display(),
         commit_interval = ?args.commit_interval,
-        "chibio-datastore starting"
+        "chibio-datalogger starting"
     );
     let dir = &socket_dir;
     if !dir.exists() {
@@ -102,16 +102,16 @@ fn run(args: &Args) -> Result<(), String> {
         let mode = std::fs::Permissions::from_mode(chibio_cq::sock::DIR_MODE);
         std::fs::set_permissions(dir, mode).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    // One datastore per socket directory, held before anything is served
+    // One datalogger per socket directory, held before anything is served
     // or opened; the supervisor finds (and adopts) the holder by it.
-    let lock_path = dir.join("datastore.lock");
+    let lock_path = dir.join("datalogger.lock");
     let _lock = PidLock::try_acquire(&lock_path).map_err(|e| {
         let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
-        format!("another chibio-datastore runs ({holder}): {}: {e}", lock_path.display())
+        format!("another chibio-datalogger runs ({holder}): {}: {e}", lock_path.display())
     })?;
 
-    let cfg = DatastoreConfig { commit_interval: args.commit_interval, ..DatastoreConfig::new(&args.data_root) };
-    let ds = Datastore::new(SystemClock::shared(), cfg);
+    let cfg = DataloggerConfig { commit_interval: args.commit_interval, ..DataloggerConfig::new(&args.data_root) };
+    let ds = Datalogger::new(SystemClock::shared(), cfg);
     match serve::resume_current_experiment(&ds) {
         Some(folder) => tracing::info!("current experiment {folder} open"),
         None => tracing::info!("no current experiment open"),
@@ -125,9 +125,9 @@ fn run(args: &Args) -> Result<(), String> {
     }
     tracing::info!("signal received: shutting down");
     // Stop taking input first (whatever was already read is dispatched), so
-    // the final commit holds everything the datastore accepted.
+    // the final commit holds everything the datalogger accepted.
     server.shutdown();
     ds.shutdown().map_err(|e| format!("final commit: {e}"))?;
-    tracing::info!("chibio-datastore stopped");
+    tracing::info!("chibio-datalogger stopped");
     Ok(())
 }

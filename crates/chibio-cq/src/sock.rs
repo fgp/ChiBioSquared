@@ -31,7 +31,7 @@ const LISTEN_BACKLOG: libc::c_int = 256;
 /// The stack's default socket directory, as `chibio_rpc::DEV_SOCKET_DIR`
 /// (the systemd units pass `/run/chibio` explicitly). The same rule as
 /// `chibio_rpc::socket_dir`, copied so that processes that don't link
-/// tarpc (the datastore) resolve the directory the same way.
+/// tarpc (the datalogger) resolve the directory the same way.
 pub const DEFAULT_SOCKET_DIR: &str = "/tmp/chibio";
 /// The environment variable naming the socket directory.
 pub const SOCKET_DIR_ENV: &str = "CHIBIO_SOCKET_DIR";

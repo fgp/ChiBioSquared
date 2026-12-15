@@ -10,7 +10,7 @@
 //!   [`FlushReport`] and [`DataloggerLiveness`];
 //! * the key namespaces ([`keys`]).
 //!
-//! These live beside phase A's types (`data::Record`, the datastore's
+//! These live beside phase A's types (`data::Record`, the datalogger's
 //! protocol in `chibio-store-read`) until WP13b1 switches the datalogger's
 //! methods to them. The bounds are in [`crate::limits`]; splitting lists
 //! into messages below `MAX_MESSAGE` is in `chibio-cq` (`batch`).

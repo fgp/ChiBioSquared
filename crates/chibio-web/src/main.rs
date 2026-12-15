@@ -12,7 +12,7 @@ struct Args {
     /// Address to listen on.
     #[arg(long, env = "CHIBIO_LISTEN", default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
-    /// Socket directory: the supervisor's and the datastore's sockets
+    /// Socket directory: the supervisor's and the datalogger's sockets
     /// (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
     socket_dir: Option<PathBuf>,

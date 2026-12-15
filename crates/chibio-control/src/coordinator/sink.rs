@@ -1,34 +1,34 @@
 //! The data side of a reactor run: experiment time, segments, the record
-//! stream (seq, timestamps, slot), and the send queue to the datastore
+//! stream (seq, timestamps, slot), and the send queue to the datalogger
 //! (docs/proposal-rpc-redesign.md, section 6; proposal-data-collector 3.2,
 //! 3.3).
 //!
 //! Records get their `seq` when they are produced (`fast.next_seq`, which
-//! continues the datastore's sequence for the device) and go into the send
+//! continues the datalogger's sequence for the device) and go into the send
 //! queue. One long-lived thread, `ds-send`, drains it: records (and the
-//! newest periodic checkpoint) go to the datastore as one-way `append`
+//! newest periodic checkpoint) go to the datalogger as one-way `append`
 //! batches, without acknowledgement. The thread keeps one
-//! [`DatastoreLink`] for its whole life: its connection is the reactor's
-//! link, and the datastore marks the device's state stale when it drops.
+//! [`DataloggerLink`] for its whole life: its connection is the reactor's
+//! link, and the datalogger marks the device's state stale when it drops.
 //!
-//! * **Busy**: the datastore is slow (the connection's send buffer is full)
+//! * **Busy**: the datalogger is slow (the connection's send buffer is full)
 //!   or unreachable. The batch is kept and retried for [`BUSY_RETRY`], then
-//!   dropped; the datastore marks the gap (`records_lost`) when the next
-//!   records arrive. The reactor never waits for the datastore here.
+//!   dropped; the datalogger marks the gap (`records_lost`) when the next
+//!   records arrive. The reactor never waits for the datalogger here.
 //! * **Forced points** (the join with its run configuration, the `open` of
 //!   a resume, the leave and the clean shutdown) run on the same thread,
-//!   after the queue is drained: on one connection the datastore takes the
+//!   after the queue is drained: on one connection the datalogger takes the
 //!   messages in order, so a forced `commit` can never overtake an earlier
 //!   `append`.
 //! * **The join is atomic**: until the join's commit succeeded, the records
 //!   of a new run are held back and go inline with the commit, so a failed
-//!   join leaves nothing behind (the datastore's `commit` guarantees that
+//!   join leaves nothing behind (the datalogger's `commit` guarantees that
 //!   for a commit with a run configuration).
 //!
 //! [`DataSink`] has one lock, `fast`, for the time context and the queue;
 //! held only for in-memory work, so script threads (through the
 //! [`Recorder`](crate::runtime::Recorder)), store hooks and API threads
-//! never wait for the datastore.
+//! never wait for the datalogger.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,33 +43,33 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::TimeSource;
 use chibio_api::vars::Value;
 use chibio_clock::{Clock, EpochMs, MonoTime};
-use chibio_cq::services::datastore::SendFailure;
+use chibio_cq::services::datalogger::SendFailure;
 use chibio_store_read::{AppendBatch, CommitReport, ForcedCommit, Loaded};
 
-use super::datalink::DatastoreLink;
+use super::datalink::DataloggerLink;
 use crate::runtime::Recorder;
 use crate::storage::db::{CheckpointData, RunConfig as DbRunConfig};
 use crate::store::Store;
 
 /// Alerts kept for the UI banner.
 pub const MAX_ALERTS: usize = 20;
-/// Records per `append` (halved while the datastore refuses a batch as too
+/// Records per `append` (halved while the datalogger refuses a batch as too
 /// large): small enough that a batch of samples stays far below the
 /// command queue's largest message.
 pub const BATCH_RECORDS: usize = 64;
-/// How long a batch the datastore cannot take (busy, unreachable) is kept
+/// How long a batch the datalogger cannot take (busy, unreachable) is kept
 /// and retried before it is dropped.
 pub const BUSY_RETRY: Duration = Duration::from_secs(5);
 /// Pause between retries of a kept batch.
 const RETRY_TICK: Duration = Duration::from_millis(50);
 /// How long a forced point waits for the `ds-send` thread: the queue's
-/// drain (at most [`BUSY_RETRY`]) plus the datastore call's deadline (the
+/// drain (at most [`BUSY_RETRY`]) plus the datalogger call's deadline (the
 /// reactor sets 15 s for `open` and `commit`). Below the reactor's
 /// shutdown bound (25 s).
 pub const FORCED_WAIT: Duration = Duration::from_secs(22);
 /// The alert raised while records are not delivered; it goes with the next
 /// delivery.
-const UNDELIVERED_ALERT: &str = "data not delivered to the datastore";
+const UNDELIVERED_ALERT: &str = "data not delivered to the datalogger";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -126,7 +126,7 @@ struct Fast {
     samples: bool,
     slot: Option<Slot>,
     next_seq: u64,
-    /// Not handed to the datastore yet, oldest first.
+    /// Not handed to the datalogger yet, oldest first.
     pending: VecDeque<Record>,
     /// The newest periodic checkpoint, sent with the batch that holds its
     /// `last_flushed_seq`.
@@ -172,13 +172,13 @@ pub struct DataSink {
     device: DeviceId,
     clock: Arc<dyn Clock>,
     store: Arc<Store>,
-    link: Arc<dyn DatastoreLink>,
+    link: Arc<dyn DataloggerLink>,
     fast: Mutex<Fast>,
     tx: Mutex<Option<mpsc::Sender<Cmd>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// A `Wake` is queued (one is enough).
     woken: AtomicBool,
-    /// Highest `seq` handed to the datastore.
+    /// Highest `seq` handed to the datalogger.
     sent: AtomicU64,
     last_checkpoint: Mutex<Option<CheckpointInfo>>,
     dirty: AtomicBool,
@@ -194,7 +194,7 @@ impl DataSink {
         device: DeviceId,
         clock: Arc<dyn Clock>,
         store: Arc<Store>,
-        link: Arc<dyn DatastoreLink>,
+        link: Arc<dyn DataloggerLink>,
         checkpoint_interval: Duration,
     ) -> ControlResult<Arc<DataSink>> {
         let (tx, rx) = mpsc::channel();
@@ -241,7 +241,7 @@ impl DataSink {
     // ---- attach / detach -------------------------------------------------------
 
     /// Attaches the run of `folder`: records continue after `last_seq` (the
-    /// datastore's `open`). `hold`: a new run, whose records wait for the
+    /// datalogger's `open`). `hold`: a new run, whose records wait for the
     /// join's commit.
     pub fn attach(&self, folder: &str, last_seq: u64, hold: bool) {
         let mut f = lock(&self.fast);
@@ -429,7 +429,7 @@ impl DataSink {
         Some(c)
     }
 
-    /// Test hook: appends a hand-made record that the datastore will
+    /// Test hook: appends a hand-made record that the datalogger will
     /// refuse (a non-finite `t_exp`), with the next `seq`.
     #[cfg(test)]
     pub(crate) fn push_unwritable(&self) {
@@ -460,7 +460,7 @@ impl DataSink {
         lock(&self.fast).next_seq.saturating_sub(1)
     }
 
-    /// The last checkpoint handed to the datastore (`seq`: its
+    /// The last checkpoint handed to the datalogger (`seq`: its
     /// `last_flushed_seq`).
     pub fn last_checkpoint(&self) -> Option<CheckpointInfo> {
         lock(&self.last_checkpoint).clone()
@@ -525,7 +525,7 @@ impl DataSink {
     }
 
     /// [`drain`](Self::drain), then a call on the same connection: once it
-    /// returns, the datastore has taken in everything sent before (tests).
+    /// returns, the datalogger has taken in everything sent before (tests).
     pub fn sync(&self) -> ControlResult<()> {
         self.request(Op::Drain { barrier: true }).map(|_| ())
     }
@@ -538,7 +538,7 @@ impl DataSink {
         match rrx.recv_timeout(FORCED_WAIT) {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => Err(ControlError::Timeout {
-                message: format!("the datastore did not answer within {FORCED_WAIT:?}"),
+                message: format!("the datalogger did not answer within {FORCED_WAIT:?}"),
             }),
             Err(RecvTimeoutError::Disconnected) => Err(stopped()),
         }
@@ -647,7 +647,7 @@ impl DataSink {
                         self.requeue(b);
                     } else {
                         let what = if b.records.is_empty() { "a checkpoint" } else { "a record" };
-                        tracing::error!("{what} is larger than the largest message to the datastore: dropped");
+                        tracing::error!("{what} is larger than the largest message to the datalogger: dropped");
                         self.alert(format!("{UNDELIVERED_ALERT}: {what} too large"));
                         out.checkpoint_alone = false;
                     }
@@ -677,7 +677,7 @@ impl DataSink {
         self.clear_alerts(UNDELIVERED_ALERT);
     }
 
-    /// Drops a batch the datastore could not take in time. The datastore
+    /// Drops a batch the datalogger could not take in time. The datalogger
     /// marks the gap when the next records arrive; a dropped checkpoint is
     /// replaced by the next one.
     fn give_up(&self, b: AppendBatch, e: &SendFailure) {
@@ -685,8 +685,8 @@ impl DataSink {
             (Some(a), Some(z)) => format!("records {}..={}", a.seq, z.seq),
             _ => "no records".into(),
         };
-        tracing::warn!("datastore: {e}; dropping {range} after {BUSY_RETRY:?}");
-        // One alert while the datastore stays unreachable, not one per batch.
+        tracing::warn!("datalogger: {e}; dropping {range} after {BUSY_RETRY:?}");
+        // One alert while the datalogger stays unreachable, not one per batch.
         self.clear_alerts(UNDELIVERED_ALERT);
         self.alert(format!("{UNDELIVERED_ALERT}: {e}"));
         if b.checkpoint.is_some() {

@@ -1,18 +1,18 @@
-//! Crash test of the datastore (docs/proposal-rpc-redesign.md, WP4): a child
-//! process runs the datastore (committer every 20 ms) and takes the records
+//! Crash test of the datalogger (docs/proposal-rpc-redesign.md, WP4): a child
+//! process runs the datalogger (committer every 20 ms) and takes the records
 //! of three simulated reactors from its stdin; the parent plays the
-//! reactors, which run on across datastore restarts (their `seq` keeps
+//! reactors, which run on across datalogger restarts (their `seq` keeps
 //! counting), kills the child at random with SIGKILL between and during
 //! commits, restarts it, and after every kill checks `integrity_check` and:
 //! * per device, `seq` is strictly increasing from 1, with gaps only after a
-//!   `records_lost` marker (reason `datastore_restart`: what the killed
-//!   datastore held is lost), and every record has the content its reactor
+//!   `records_lost` marker (reason `datalogger_restart`: what the killed
+//!   datalogger held is lost), and every record has the content its reactor
 //!   produced (nothing duplicated: the primary key, and no `seq` twice);
 //! * every record the child reported as committed is present;
 //! * the checkpoint row is consistent (`last_record_seq` = its
 //!   `last_flushed_seq`, not above the records).
 //!
-//! Sometimes a reactor also "restarts while the datastore is down": it
+//! Sometimes a reactor also "restarts while the datalogger is down": it
 //! continues after the database's highest `seq` (proposal-data-collector
 //! 3.2, "Both restart").
 //!
@@ -34,7 +34,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::{FOLDER, data_root};
 use crate::db::tests::{ckpt_after, dev};
-use crate::{Datastore, DatastoreConfig};
+use crate::{Datalogger, DataloggerConfig};
 
 const ENV_CHILD: &str = "CHIBIO_DS_CRASH_CHILD";
 const DEVICES: [&str; 3] = ["11111111111111111111", "22222222222222222222", "33333333333333333333"];
@@ -70,12 +70,12 @@ fn expected(device: usize, seq: u64) -> Record {
     r
 }
 
-/// The child: a datastore fed from stdin (`a <device index> <from> <to>
+/// The child: a datalogger fed from stdin (`a <device index> <from> <to>
 /// <ck>`), reporting `c <device index> <committed_seq>` on stdout.
 fn child(root: &Path) {
-    let mut cfg = DatastoreConfig::new(root);
+    let mut cfg = DataloggerConfig::new(root);
     cfg.commit_interval = Duration::from_millis(20);
-    let ds = Datastore::new(SystemClock::shared(), cfg);
+    let ds = Datalogger::new(SystemClock::shared(), cfg);
     ds.open_experiment(FOLDER).unwrap();
     ds.spawn_committer().unwrap();
     let reporter = ds.clone();
@@ -159,7 +159,7 @@ fn check(db: &Path, acked: &[AtomicU64]) -> Vec<(u64, usize)> {
             assert_eq!(r.seq, covered + 1, "{d}: gap without a records_lost marker before {}", r.seq);
             match RecordsLost::of(r) {
                 Some(g) => {
-                    assert_eq!((g.from, g.reason), (r.seq, RecordsLostReason::DatastoreRestart), "{d}: {g:?}");
+                    assert_eq!((g.from, g.reason), (r.seq, RecordsLostReason::DataloggerRestart), "{d}: {g:?}");
                     markers += 1;
                 }
                 None => assert_eq!(*r, expected(i, r.seq), "{d}: record {} differs", r.seq),
@@ -178,14 +178,14 @@ fn check(db: &Path, acked: &[AtomicU64]) -> Vec<(u64, usize)> {
 }
 
 #[test]
-fn datastore_killed_at_random() {
+fn datalogger_killed_at_random() {
     let iters: usize = std::env::var("CHIBIO_DS_CRASH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
     let db: PathBuf = cfg.db_path(FOLDER);
     let mut rng = Rng(0x5eed_da7a_0000_0001);
     let acked: Arc<Vec<AtomicU64>> = Arc::new(DEVICES.iter().map(|_| AtomicU64::new(0)).collect());
-    // The reactors' next seq: they run on across datastore restarts.
+    // The reactors' next seq: they run on across datalogger restarts.
     let next = Mutex::new([1u64; 3]);
     let started = Instant::now();
     let mut proc = spawn(tmp.path(), &acked);
@@ -200,15 +200,15 @@ fn datastore_killed_at_random() {
             let line = format!("a {i} {} {} {ck}\n", nx[i], nx[i] + n - 1);
             nx[i] += n;
             drop(nx);
-            // A write to a dying datastore fails: those records are lost (a gap).
+            // A write to a dying datalogger fails: those records are lost (a gap).
             let _ = proc.stdin.write_all(line.as_bytes()).and_then(|_| proc.stdin.flush());
             std::thread::sleep(Duration::from_millis(1 + rng.below(3)));
         }
         proc.child.kill().unwrap(); // SIGKILL
         let status = proc.child.wait().unwrap();
-        assert!(status.code().is_none(), "the datastore exited by itself: {status}");
+        assert!(status.code().is_none(), "the datalogger exited by itself: {status}");
         last = check(&db, &acked);
-        // Sometimes a reactor restarted too while the datastore was down: it
+        // Sometimes a reactor restarted too while the datalogger was down: it
         // continues after the database's highest seq.
         if rng.below(5) == 0 {
             let i = rng.below(3) as usize;

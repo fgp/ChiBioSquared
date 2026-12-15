@@ -32,7 +32,7 @@
 //! | `POST /experiments/export` (`ExportRequest`) | `export_csv` |
 //! | `DELETE /experiments/{folder}` | `delete_experiment` (past experiments only) |
 //! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | `set_experiment_notes` (also after the end; ≤ 64 KiB) |
-//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | the experiment database (read-only), and for the current experiment the records the datastore holds ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `updates` |
+//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | the experiment database (read-only), and for the current experiment the records the datalogger holds ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `updates` |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
 //! | `GET  /experiments/{folder}/data.zip` | `export_csv`, `experiment_state` and the experiment's scripts (its folder and database, read-only), as one archive |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library, as text (a warning line on top if it differs from the recorded hash) |
@@ -389,7 +389,7 @@ async fn experiment_state(State(s): S, Path(folder): Path<String>) -> ApiResult<
 ///
 /// The committed samples come from the experiment database (read-only,
 /// `chibio-store-read`, its reader rules); for the current experiment the
-/// records the datastore holds above the database's highest `seq` are merged
+/// records the datalogger holds above the database's highest `seq` are merged
 /// into the same buckets (`history_with`, a library function: the web adds
 /// no data logic of its own). They are read with a short `listen` *before*
 /// the database (see `history_with`): a commit in between neither loses nor
@@ -420,18 +420,18 @@ async fn history_range(
     Ok(Json(r?))
 }
 
-/// The records of the current experiment that the datastore holds above
+/// The records of the current experiment that the datalogger holds above
 /// what the database had a moment ago. Asking above that, not from 0, keeps
 /// the read short; records committed in between are in both and split by
-/// `seq` (`history_with`). Without the datastore, the database alone (its
+/// `seq` (`history_with`). Without the datalogger, the database alone (its
 /// newest records are then missing until it is back; the live updates of an
 /// open page have them).
 fn recent_records(socket: &std::path::Path, db: &std::path::Path, device: &DeviceId) -> Vec<chibio_api::data::Record> {
     let after = chibio_store_read::DbReader::open(db).and_then(|r| r.last_seq(device)).unwrap_or(0);
-    match crate::datastore::held_records(socket, device, after) {
+    match crate::datalogger::held_records(socket, device, after) {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!("history of {device}: the datastore's records are missing: {e}");
+            tracing::warn!("history of {device}: the datalogger's records are missing: {e}");
             Vec::new()
         }
     }

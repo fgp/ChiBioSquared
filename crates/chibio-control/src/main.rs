@@ -7,8 +7,8 @@
 //! * Joins the current experiment from `state/current_experiment.json`
 //!   (resuming a run that was running).
 //! * Serves `ReactorControl` on `<socket-dir>/reactor-<device-id>.sock`.
-//! * Sends its records, checkpoints and current state to the datastore
-//!   (`<socket-dir>/datastore.sock`), and loads a run from it.
+//! * Sends its records, checkpoints and current state to the datalogger
+//!   (`<socket-dir>/datalogger.sock`), and loads a run from it.
 //! * Clock trust: the supervisor's `time_status`, or systemd-timesyncd's flag
 //!   file when the supervisor is unreachable.
 //! * SIGTERM / SIGINT: stop serving, stop the scripts, send the records,
@@ -25,10 +25,10 @@ use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
 use chibio_control::coordinator::trust::{ClockTrustSource, SupervisorTrust, TimesyncFile};
-use chibio_control::coordinator::datalink::DatastoreLink;
+use chibio_control::coordinator::datalink::DataloggerLink;
 use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig, Served};
 use chibio_cq::service::CallOptions;
-use chibio_cq::services::datastore::{ReactorDatastore, socket_path};
+use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
 use chibio_control::storage::DEFAULT_DATA_DIR;
 use chibio_cq::services::hal::HalClient;
 use chibio_rpc::client::SupervisorClient;
@@ -42,10 +42,10 @@ const HAL_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3)
 const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(25);
 /// How long the hurried exit waits for the leases to be released.
 const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-/// Deadline of the datastore's `open` and `commit` (a commit of everything
+/// Deadline of the datalogger's `open` and `commit` (a commit of everything
 /// held): with the send queue's drain it stays within the coordinator's
 /// wait for a forced point (`sink::FORCED_WAIT`) and the shutdown bound.
-const DATASTORE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+const DATALOGGER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -66,9 +66,9 @@ struct Args {
     /// HAL socket (default: <socket-dir>/hal.sock).
     #[arg(long)]
     hal_socket: Option<PathBuf>,
-    /// Datastore socket (default: <socket-dir>/datastore.sock).
+    /// Datalogger socket (default: <socket-dir>/datalogger.sock).
     #[arg(long)]
-    datastore_socket: Option<PathBuf>,
+    datalogger_socket: Option<PathBuf>,
     /// Do not ask the supervisor for the clock trust state; use only
     /// /run/systemd/timesync/synchronized.
     #[arg(long)]
@@ -141,10 +141,10 @@ fn main() -> anyhow::Result<()> {
     };
     let hal: Arc<dyn Controller> =
         Arc::new(HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options));
-    let ds_socket = args.datastore_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
-    let datastore: Arc<dyn DatastoreLink> = Arc::new(
-        ReactorDatastore::new(&ds_socket, format!("reactor-{device}")).with_options(CallOptions {
-            method_deadlines: [("open", DATASTORE_DEADLINE), ("commit", DATASTORE_DEADLINE)]
+    let ds_socket = args.datalogger_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
+    let datalogger: Arc<dyn DataloggerLink> = Arc::new(
+        ReactorDatalogger::new(&ds_socket, format!("reactor-{device}")).with_options(CallOptions {
+            method_deadlines: [("open", DATALOGGER_DEADLINE), ("commit", DATALOGGER_DEADLINE)]
                 .into_iter()
                 .map(|(m, d)| (m.to_string(), d))
                 .collect(),
@@ -165,7 +165,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut cfg = CoordinatorConfig::new(device.clone(), &args.data_dir);
     cfg.boot = BootClock::kernel();
-    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, datastore)
+    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, datalogger)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
     match coordinator.join_current() {
         Ok(Some(e)) => tracing::info!(experiment = %e.folder, "joined the current experiment"),

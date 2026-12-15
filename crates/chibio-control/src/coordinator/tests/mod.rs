@@ -1,12 +1,12 @@
 //! Coordinator tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
-//! a temporary data directory, an in-process datastore
-//! ([`LocalDatastore`]), inline scripts. Every thread that does
+//! a temporary data directory, an in-process datalogger
+//! ([`LocalDatalogger`]), inline scripts. Every thread that does
 //! simulated work (HAL core, adapters, scripts, monitor, coordinator) is a
 //! clock participant; the test thread drives time with `run_until`.
 
 mod api;
 mod concurrency;
-mod datastore;
+mod datalogger;
 mod hal_poll;
 mod library;
 mod lifecycle;
@@ -29,11 +29,11 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::{Clock, EpochMs, VirtualClock};
-use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
-use super::datalink::{DatastoreLink, LocalDatastore};
+use super::datalink::{DataloggerLink, LocalDatalogger};
 use super::trust::FixedTrust;
 use super::{BootClock, Coordinator, CoordinatorConfig};
 use crate::storage::{ExperimentStore, Io, Layout};
@@ -151,9 +151,9 @@ pub(super) struct Rig {
     /// The current boot of the machine; 0: not known (then every restart
     /// counts as a reboot).
     pub boot: Arc<AtomicU64>,
-    /// The datastore, with the rig's experiment open (as the supervisor
+    /// The datalogger, with the rig's experiment open (as the supervisor
     /// opens it). No committer thread: tests commit with `commit_now`.
-    pub ds: Arc<Datastore>,
+    pub ds: Arc<Datalogger>,
 }
 
 impl Rig {
@@ -206,7 +206,7 @@ impl Rig {
             folder: e.folder.clone(),
             name: e.name,
         };
-        let ds = Datastore::new(clock.clone(), DatastoreConfig::new(dir.path()));
+        let ds = Datalogger::new(clock.clone(), DataloggerConfig::new(dir.path()));
         ds.open_experiment(&exp.folder).unwrap();
         Rig {
             ds,
@@ -250,9 +250,9 @@ impl Rig {
         RunConfig { scripts }
     }
 
-    /// The link to the rig's datastore.
-    pub fn link(&self) -> Arc<dyn DatastoreLink> {
-        Arc::new(LocalDatastore(self.ds.clone()))
+    /// The link to the rig's datalogger.
+    pub fn link(&self) -> Arc<dyn DataloggerLink> {
+        Arc::new(LocalDatalogger(self.ds.clone()))
     }
 
     pub fn config(&self) -> CoordinatorConfig {
@@ -351,7 +351,7 @@ impl Drop for Rig {
     }
 }
 
-/// Every record of the rig's device in the database, after the datastore
+/// Every record of the rig's device in the database, after the datalogger
 /// committed what it holds.
 pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
     rig.ds.commit_now().unwrap();

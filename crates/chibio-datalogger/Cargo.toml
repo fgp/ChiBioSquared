@@ -1,6 +1,6 @@
 [package]
-name = "chibio-datastore"
-description = "The datastore (docs/proposal-rpc-redesign.md, section 6): receives the reactors' records and state, commits the records in batches, serves what is not in the database yet; and the write side of the experiment database"
+name = "chibio-datalogger"
+description = "The datalogger (docs/proposal-rpc-redesign.md, section 6): receives the reactors' records and state, commits the records in batches, serves what is not in the database yet; and the write side of the experiment database"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +10,13 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [[bin]]
-name = "chibio-datastore"
+name = "chibio-datalogger"
 path = "src/main.rs"
 
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-cq = { workspace = true, features = ["datastore"] }
+chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-store-read = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 libc = { workspace = true }

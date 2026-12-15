@@ -1,6 +1,6 @@
 //! Full-stack tests (docs/design.md, "Testing"): the real binaries
 //! (`chibio-supervisor`, `chibio-hal --backend sim`, `chibio-reactor`,
-//! `chibio-datastore`) as
+//! `chibio-datalogger`) as
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
@@ -18,7 +18,7 @@
 //!
 //! The binaries of other packages are built on demand (`cargo build`).
 //! Records are read from the experiment database, as the web does; the
-//! datastore commits every second here (`CHIBIO_COMMIT_INTERVAL`, inherited
+//! datalogger commits every second here (`CHIBIO_COMMIT_INTERVAL`, inherited
 //! from the supervisor).
 
 use std::path::{Path, PathBuf};
@@ -62,7 +62,7 @@ fn bin_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// Builds `chibio-hal`, `chibio-reactor` and `chibio-datastore` next to the
+/// Builds `chibio-hal`, `chibio-reactor` and `chibio-datalogger` next to the
 /// supervisor binary.
 fn build_children() {
     static ONCE: Once = Once::new();
@@ -77,7 +77,7 @@ fn build_children() {
             "-p",
             "chibio-control",
             "-p",
-            "chibio-datastore",
+            "chibio-datalogger",
             "--bins",
         ]);
         if release {
@@ -331,8 +331,8 @@ impl Drop for Stack {
                 v
             })
             .unwrap_or_default();
-        // The datastore is not in the health; it holds its lock with its pid.
-        let ds = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock"));
+        // The datalogger is not in the health; it holds its lock with its pid.
+        let ds = chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock"));
         let pids: Vec<u32> = pids.into_iter().chain(ds).collect();
         if let Some(mut c) = self.sup.take() {
             let _ = c.kill();

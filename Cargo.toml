@@ -17,7 +17,7 @@ members = [
     "crates/chibio-hal",
     "crates/chibio-sim",
     "crates/chibio-store-read",
-    "crates/chibio-datastore",
+    "crates/chibio-datalogger",
     "crates/chibio-control",
     "crates/chibio-supervisor",
     "crates/chibio-web",
@@ -41,7 +41,7 @@ chibio-hal-core = { path = "crates/chibio-hal-core" }
 chibio-sim = { path = "crates/chibio-sim" }
 chibio-control = { path = "crates/chibio-control" }
 chibio-store-read = { path = "crates/chibio-store-read" }
-chibio-datastore = { path = "crates/chibio-datastore" }
+chibio-datalogger = { path = "crates/chibio-datalogger" }
 
 # --- RPC (tarpc over Unix sockets, JSON codec). tarpc is pre-1.0: keep it pinned. ---
 tarpc = { version = "=0.38.0", features = ["serde1", "tokio1", "serde-transport", "serde-transport-json", "unix"] }

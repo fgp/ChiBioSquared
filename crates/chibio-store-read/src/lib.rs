@@ -4,8 +4,8 @@
 //! The read code that the CSV export and the reactor's record queries use,
 //! in a crate of its own, so that it can be used without linking the control
 //! runtime (docs/design.md, "Readers"). The write side
-//! (`SupervisorDb`, `ReactorDb`, the schema) is in `chibio-datastore`'s
-//! `db` module. The datastore's protocol types are here ([`datastore`]), so
+//! (`SupervisorDb`, `ReactorDb`, the schema) is in `chibio-datalogger`'s
+//! `db` module. The datalogger's protocol types are here ([`datalogger`]), so
 //! that its clients need not link it.
 //!
 //! | Item | Content |
@@ -14,7 +14,7 @@
 //! | [`corrections`] | [`ClockCorrections`]: applying `clock_confirmed` / `clock_unresolved` |
 //! | [`checkpoint`] | the stored controller checkpoint (compressed JSON, one row per device): [`read_checkpoint`] |
 //! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range; [`history_with`]: the same plus records held in memory |
-//! | [`datastore`] | the datastore's protocol types: [`AppendBatch`], [`StreamItem`], [`Loaded`], ... |
+//! | [`datalogger`] | the datalogger's protocol types: [`AppendBatch`], [`StreamItem`], [`Loaded`], ... |
 //!
 //! # Reader rules (docs/design.md, "Readers")
 //! A reader must never hold up the writers or let the WAL grow: every query
@@ -28,7 +28,7 @@
 pub mod checkpoint;
 pub mod corrections;
 mod convert;
-pub mod datastore;
+pub mod datalogger;
 pub mod history;
 mod read;
 pub mod scripts;
@@ -44,8 +44,8 @@ pub use convert::{
 };
 pub use checkpoint::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint, read_checkpoint};
 pub use corrections::{ClockCorrections, CorrectedTime, TimeState};
-pub use datastore::{
-    AppendBatch, CommitReport, DatastoreHealth, DeviceHealth, DeviceStart, ForcedCommit, ListenRequest, Loaded,
+pub use datalogger::{
+    AppendBatch, CommitReport, DataloggerHealth, DeviceHealth, DeviceStart, ForcedCommit, ListenRequest, Loaded,
     LoadedCheckpoint, ScriptStateMap, StatePublish, StreamItem, SystemPublish,
 };
 pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};

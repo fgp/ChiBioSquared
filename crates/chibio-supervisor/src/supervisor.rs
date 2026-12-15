@@ -16,14 +16,14 @@
 //!   `leave_experiment`).
 //! * **time** — the clock trust state every 2 s (NTP flag, wall-clock
 //!   steps), newest commit time of the current experiment every 60 s.
-//! * **datastore** — spawns (or adopts, by the holder of its
-//!   `datastore.lock`) `chibio-datastore`, polls its `health`, respawns it
+//! * **datalogger** — spawns (or adopts, by the holder of its
+//!   `datalogger.lock`) `chibio-datalogger`, polls its `health`, respawns it
 //!   with back-off, and opens the current experiment in it whenever it
 //!   (re)starts. `create_experiment` opens the new experiment in it before
 //!   the reactors join; `end_experiment` closes it after they left, then
 //!   truncates the WAL.
 //! * **publish** — the supervisor's health and reactor list to the
-//!   datastore (`publish_system`, decision Q3) when they change, at most
+//!   datalogger (`publish_system`, decision Q3) when they change, at most
 //!   every [`SYSTEM_PUBLISH_INTERVAL`].
 //!
 //! # Locks
@@ -55,7 +55,7 @@ use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
 use chibio_control::storage::db::WAL_ALERT_BYTES;
 use chibio_control::library::ScriptLibrary;
 use chibio_control::storage::{ExperimentStore, Io, Layout, StorageError};
-use chibio_cq::services::datastore::{SupervisorDatastore, socket_path as datastore_socket};
+use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path as datalogger_socket};
 use chibio_store_read::SystemPublish;
 use chibio_cq::services::hal::HalClient;
 use chibio_rpc::client::ReactorClient;
@@ -68,12 +68,12 @@ use crate::trust::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_millis(250);
-/// The supervisor's health and reactor list go to the datastore at most
+/// The supervisor's health and reactor list go to the datalogger at most
 /// this often (decision Q3: "a few seconds").
 pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(3);
-/// Deadline of the datastore's `open_experiment` / `close_experiment`
+/// Deadline of the datalogger's `open_experiment` / `close_experiment`
 /// (`close_experiment` commits what is held first).
-const DATASTORE_OP_DEADLINE: Duration = Duration::from_secs(20);
+const DATALOGGER_OP_DEADLINE: Duration = Duration::from_secs(20);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -121,7 +121,7 @@ pub struct Config {
     pub socket_dir: PathBuf,
     pub data_dir: PathBuf,
     /// Directory holding `chibio-hal`, `chibio-reactor` and
-    /// `chibio-datastore`.
+    /// `chibio-datalogger`.
     pub bin_dir: PathBuf,
     /// The script library (`None`: `<data-dir>/scripts`): listed by
     /// `library`, and copied into each new experiment
@@ -208,7 +208,7 @@ struct HalChild {
     last_poll: Option<Instant>,
 }
 
-/// The datastore process.
+/// The datalogger process.
 struct DsChild {
     proc: Option<Proc>,
     state: ProcessState,
@@ -220,7 +220,7 @@ struct DsChild {
     /// When SIGTERM was sent to an unresponsive process (see [`Escalation`]).
     term_sent: Option<Instant>,
     last_poll: Option<Instant>,
-    /// The datastore instance the current experiment was opened in (a new
+    /// The datalogger instance the current experiment was opened in (a new
     /// instance, or another experiment: open it again).
     opened: Option<(u64, Option<String>)>,
 }
@@ -269,7 +269,7 @@ pub struct Supervisor {
     stopping: AtomicBool,
     ds_child: Mutex<DsChild>,
     ds_op: Mutex<()>,
-    datastore: SupervisorDatastore,
+    datalogger: SupervisorDatalogger,
     library: Arc<ScriptLibrary>,
 }
 
@@ -343,11 +343,11 @@ impl Supervisor {
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
         let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
-        let datastore = SupervisorDatastore::new(datastore_socket(&cfg.socket_dir), "supervisor").with_options(
+        let datalogger = SupervisorDatalogger::new(datalogger_socket(&cfg.socket_dir), "supervisor").with_options(
             chibio_cq::service::CallOptions {
                 method_deadlines: ["open_experiment", "close_experiment"]
                     .into_iter()
-                    .map(|m| (m.to_string(), DATASTORE_OP_DEADLINE))
+                    .map(|m| (m.to_string(), DATALOGGER_OP_DEADLINE))
                     .collect(),
                 ..Default::default()
             },
@@ -372,7 +372,7 @@ impl Supervisor {
                 opened: None,
             }),
             ds_op: Mutex::new(()),
-            datastore,
+            datalogger,
             library,
             hal_child: Mutex::new(HalChild {
                 proc: None,
@@ -430,10 +430,10 @@ impl Supervisor {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Starts the worker threads (datastore, HAL, scan, time, publish).
+    /// Starts the worker threads (datalogger, HAL, scan, time, publish).
     pub fn start(self: &Arc<Self>) {
         let s = self.clone();
-        spawn_thread("sup-datastore", move || s.ds_loop());
+        spawn_thread("sup-datalogger", move || s.ds_loop());
         let s = self.clone();
         spawn_thread("sup-publish", move || s.publish_loop());
         let s = self.clone();
@@ -604,7 +604,7 @@ impl Supervisor {
     }
 
     // -----------------------------------------------------------------
-    // Datastore
+    // Datalogger
     // -----------------------------------------------------------------
 
     fn ds_args(&self) -> Vec<String> {
@@ -627,9 +627,9 @@ impl Supervisor {
         }
     }
 
-    /// As [`hal_tick`](Self::hal_tick) for the datastore: exit, (re)spawn or
+    /// As [`hal_tick`](Self::hal_tick) for the datalogger: exit, (re)spawn or
     /// adoption, `health`; then the current experiment is opened in a
-    /// datastore that does not have it yet.
+    /// datalogger that does not have it yet.
     fn ds_tick(&self) {
         let _op = lock(&self.ds_op);
         if self.stopping() {
@@ -642,7 +642,7 @@ impl Supervisor {
             let d = &mut *guard;
             if let Some(desc) = d.proc.as_mut().and_then(Proc::try_exited) {
                 let delay = d.backoff.next_delay(d.spawned_at.elapsed());
-                tracing::error!("chibio-datastore exited ({desc}); respawning in {delay:?}");
+                tracing::error!("chibio-datalogger exited ({desc}); respawning in {delay:?}");
                 d.proc = None;
                 d.ready = false;
                 d.opened = None;
@@ -654,18 +654,18 @@ impl Supervisor {
                 };
             }
             if d.proc.is_none() && now >= d.next_spawn {
-                // One datastore per socket directory: it holds its lock for
+                // One datalogger per socket directory: it holds its lock for
                 // its whole life, so the holder is the one to adopt.
-                let lock_path = self.cfg.socket_dir.join("datastore.lock");
+                let lock_path = self.cfg.socket_dir.join("datalogger.lock");
                 let adopt = chibio_cq::pidlock::holder(&lock_path)
-                    .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-datastore")));
+                    .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-datalogger")));
                 let spawned = match adopt {
                     Some(pid) => {
-                        tracing::info!(pid, "adopting the running chibio-datastore");
+                        tracing::info!(pid, "adopting the running chibio-datalogger");
                         Ok(Proc::adopt(pid))
                     }
                     None => {
-                        let bin = self.cfg.bin_dir.join("chibio-datastore");
+                        let bin = self.cfg.bin_dir.join("chibio-datalogger");
                         let args = self.ds_args();
                         tracing::info!("spawning {} {}", bin.display(), args.join(" "));
                         Proc::spawn(&bin, &args)
@@ -682,7 +682,7 @@ impl Supervisor {
                     }
                     Err(e) => {
                         let delay = d.backoff.next_delay(Duration::ZERO);
-                        tracing::error!("cannot spawn chibio-datastore: {e}; retrying in {delay:?}");
+                        tracing::error!("cannot spawn chibio-datalogger: {e}; retrying in {delay:?}");
                         d.next_spawn = now + delay;
                         d.state = ProcessState::Restarting {
                             attempt: d.backoff.attempt,
@@ -700,7 +700,7 @@ impl Supervisor {
         }
         if poll_due {
             let health = self
-                .datastore
+                .datalogger
                 .with_options(chibio_cq::service::CallOptions {
                     deadline: Some(chibio_rpc::deadlines::LIVENESS),
                     ..Default::default()
@@ -717,7 +717,7 @@ impl Supervisor {
                     if !d.ready {
                         d.ready = true;
                         d.state = ProcessState::Running { pid };
-                        tracing::info!(pid, "chibio-datastore ready");
+                        tracing::info!(pid, "chibio-datalogger ready");
                     }
                 }
                 Err(e) => {
@@ -725,16 +725,16 @@ impl Supervisor {
                     if d.ready {
                         d.failures += 1;
                         tracing::warn!(
-                            "chibio-datastore health failed ({}/{}): {e}",
+                            "chibio-datalogger health failed ({}/{}): {e}",
                             d.failures,
                             self.cfg.max_poll_failures
                         );
                         if d.failures >= self.cfg.max_poll_failures {
-                            signal_unresponsive("chibio-datastore", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
+                            signal_unresponsive("chibio-datalogger", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
                         }
                     } else if d.spawned_at.elapsed() > self.cfg.hal_ready_timeout {
-                        tracing::error!("chibio-datastore not ready after {:?}", self.cfg.hal_ready_timeout);
-                        signal_unresponsive("chibio-datastore", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
+                        tracing::error!("chibio-datalogger not ready after {:?}", self.cfg.hal_ready_timeout);
+                        signal_unresponsive("chibio-datalogger", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
                     }
                 }
             }
@@ -742,12 +742,12 @@ impl Supervisor {
         self.ds_open_current();
     }
 
-    /// Opens the current experiment in a ready datastore that has not got
-    /// it (a new or restarted one; the datastore also reopens the pointer's
+    /// Opens the current experiment in a ready datalogger that has not got
+    /// it (a new or restarted one; the datalogger also reopens the pointer's
     /// experiment itself at start). Not while an experiment operation runs:
     /// that one opens or closes it.
     fn ds_open_current(&self) {
-        let Some(instance) = self.datastore.instance_id() else { return };
+        let Some(instance) = self.datalogger.instance_id() else { return };
         let Some(_r) = self.exp_read() else { return };
         let folder = lock(&self.current).as_ref().map(|c| c.folder.clone());
         let want = Some((instance, folder.clone()));
@@ -758,10 +758,10 @@ impl Supervisor {
             }
         }
         if let Some(f) = &folder {
-            match self.datastore.open_experiment(f) {
-                Ok(()) => tracing::info!(folder = %f, "experiment open in the datastore"),
+            match self.datalogger.open_experiment(f) {
+                Ok(()) => tracing::info!(folder = %f, "experiment open in the datalogger"),
                 Err(e) => {
-                    tracing::warn!(folder = %f, "opening the experiment in the datastore: {e} (retrying)");
+                    tracing::warn!(folder = %f, "opening the experiment in the datalogger: {e} (retrying)");
                     return;
                 }
             }
@@ -771,7 +771,7 @@ impl Supervisor {
 
     /// `publish_system` whenever the health or the reactor list changed (the
     /// supervisor's uptime aside), at most every
-    /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datastore.
+    /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datalogger.
     fn publish_loop(self: Arc<Self>) {
         let mut sent: Option<(SystemHealth, Option<u64>)> = None;
         while !self.stopping() {
@@ -789,15 +789,15 @@ impl Supervisor {
             let health = self.health_now();
             let mut key = health.clone();
             key.supervisor_uptime_s = 0.0;
-            let instance = self.datastore.instance_id();
+            let instance = self.datalogger.instance_id();
             if sent.as_ref().is_some_and(|(k, i)| *k == key && *i == instance && instance.is_some()) {
                 continue;
             }
             let p = SystemPublish { reactors: health.reactors.clone(), health };
-            sent = match self.datastore.publish_system(&p) {
+            sent = match self.datalogger.publish_system(&p) {
                 // The send learned the instance from the hello's answer:
                 // one that only shows now gets the next send as well.
-                Ok(()) => (self.datastore.instance_id() == instance).then_some((key, instance)),
+                Ok(()) => (self.datalogger.instance_id() == instance).then_some((key, instance)),
                 Err(e) => {
                     tracing::debug!("publishing the system state: {e}");
                     None
@@ -1338,15 +1338,15 @@ impl Supervisor {
                 });
             }
         });
-        // The datastore after the reactors (it commits their final
+        // The datalogger after the reactors (it commits their final
         // checkpoints), before the HAL.
         {
             let _op = lock(&self.ds_op);
             let mut d = lock(&self.ds_child);
             if let Some(mut p) = d.proc.take() {
-                tracing::info!(pid = p.pid(), "stopping chibio-datastore");
+                tracing::info!(pid = p.pid(), "stopping chibio-datalogger");
                 let desc = p.terminate(Duration::from_secs(30));
-                tracing::info!("chibio-datastore stopped ({desc})");
+                tracing::info!("chibio-datalogger stopped ({desc})");
             }
             d.state = ProcessState::Stopped;
             d.ready = false;
@@ -1372,7 +1372,7 @@ impl Supervisor {
         reactors.iter().map(|r| self.reactor_entry(r, &names)).collect()
     }
 
-    /// `ControlService::health` (also what goes to the datastore).
+    /// `ControlService::health` (also what goes to the datalogger).
     fn health_now(&self) -> SystemHealth {
         // Well inside the caller's deadline, so a hung HAL shows up as "HAL
         // not reachable" instead of a timeout of this call.
@@ -1627,15 +1627,15 @@ impl ControlService for Served {
         s.store.set_current(&exp.folder, created).map_err(io_err)?;
         *lock(&s.current) = Some(exp.clone());
         tracing::info!(folder = %exp.folder, name = %exp.name, "experiment created");
-        // Before the reactors join: their `open` needs it. A datastore that
+        // Before the reactors join: their `open` needs it. A datalogger that
         // is down gets it when it is back (`ds_open_current`); the reactors
         // retry their `open` until then.
-        match s.datastore.open_experiment(&exp.folder) {
+        match s.datalogger.open_experiment(&exp.folder) {
             Ok(()) => {
-                let instance = s.datastore.instance_id();
+                let instance = s.datalogger.instance_id();
                 lock(&s.ds_child).opened = instance.map(|i| (i, Some(exp.folder.clone())));
             }
-            Err(e) => tracing::warn!(folder = %exp.folder, "opening the experiment in the datastore: {e} (retrying)"),
+            Err(e) => tracing::warn!(folder = %exp.folder, "opening the experiment in the datalogger: {e} (retrying)"),
         }
         let r = s.exp_ref(&exp);
         let reactors = s.running_reactors();
@@ -1710,12 +1710,12 @@ impl ControlService for Served {
                 ),
             });
         }
-        // The reactors have recorded their final state: the datastore
+        // The reactors have recorded their final state: the datalogger
         // commits what it holds and stops taking records; then complete the
         // device list, mark the experiment ended, clear the pointer.
-        s.datastore.close_experiment(&cur.folder).map_err(|e| {
+        s.datalogger.close_experiment(&cur.folder).map_err(|e| {
             ControlError::Unavailable {
-                message: format!("closing the experiment in the datastore: {e}; the experiment is still current"),
+                message: format!("closing the experiment in the datalogger: {e}; the experiment is still current"),
             }
         })?;
         lock(&s.ds_child).opened = None;
@@ -2026,17 +2026,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Datastore: child, experiments, library
+    // Datalogger: child, experiments, library
     // -----------------------------------------------------------------
 
-    /// An in-process datastore answering on the supervisor's socket
-    /// directory (the fake `chibio-datastore` processes below cannot).
-    fn serve_datastore(s: &Supervisor) -> (Arc<chibio_datastore::Datastore>, chibio_cq::server::Server) {
-        let ds = chibio_datastore::Datastore::new(
+    /// An in-process datalogger answering on the supervisor's socket
+    /// directory (the fake `chibio-datalogger` processes below cannot).
+    fn serve_datalogger(s: &Supervisor) -> (Arc<chibio_datalogger::Datalogger>, chibio_cq::server::Server) {
+        let ds = chibio_datalogger::Datalogger::new(
             chibio_clock::SystemClock::shared(),
-            chibio_datastore::DatastoreConfig::new(&s.cfg.data_dir),
+            chibio_datalogger::DataloggerConfig::new(&s.cfg.data_dir),
         );
-        let server = chibio_datastore::serve::serve(chibio_datastore::serve::server_builder(&s.cfg.socket_dir), ds.clone())
+        let server = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&s.cfg.socket_dir), ds.clone())
             .unwrap();
         (ds, server)
     }
@@ -2058,15 +2058,15 @@ mod tests {
         }
     }
 
-    /// A fake `chibio-datastore` takes `datastore.lock` as the real one
+    /// A fake `chibio-datalogger` takes `datalogger.lock` as the real one
     /// does, counts its starts, and idles.
     #[test]
     #[cfg(target_os = "linux")] // needs flock(1)
-    fn the_datastore_is_started_restarted_and_adopted() {
+    fn the_datalogger_is_started_restarted_and_adopted() {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
-        let lock_path = s.cfg.socket_dir.join("datastore.lock");
+        let lock_path = s.cfg.socket_dir.join("datalogger.lock");
         let starts = d.path().join("starts");
         let script = format!(
             "#!/bin/bash\n\
@@ -2078,13 +2078,13 @@ mod tests {
             starts = starts.display(),
             lock = lock_path.display(),
         );
-        let bin = s.cfg.bin_dir.join("chibio-datastore");
+        let bin = s.cfg.bin_dir.join("chibio-datalogger");
         std::fs::write(&bin, script).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let (_ds, server) = serve_datastore(&s);
+        let (_ds, server) = serve_datalogger(&s);
         let n_starts = || std::fs::read_to_string(&starts).unwrap_or_default().lines().count();
         let holder = || chibio_cq::pidlock::holder(&lock_path);
 
@@ -2100,7 +2100,7 @@ mod tests {
         assert_eq!(holder(), Some(pid));
 
         // It dies: respawned (after the back-off).
-        // SAFETY: kill(2) on the fake datastore this test started.
+        // SAFETY: kill(2) on the fake datalogger this test started.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         tick_until(&s, "restarted", |s| ds_pid(s).is_some_and(|p| p != pid) && n_starts() == 2);
         let pid = ds_pid(&s).unwrap();
@@ -2119,11 +2119,11 @@ mod tests {
     }
 
     #[test]
-    fn experiments_are_opened_and_closed_in_the_datastore() {
+    fn experiments_are_opened_and_closed_in_the_datalogger() {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
-        let (ds, server) = serve_datastore(&s);
+        let (ds, server) = serve_datalogger(&s);
         let served = Served(s.clone());
         let create = |name: &str| {
             served
@@ -2142,14 +2142,14 @@ mod tests {
         let wal = PathBuf::from(format!("{}-wal", ended.db_path));
         assert!(std::fs::metadata(&wal).map_or(true, |m| m.len() == 0), "the WAL is truncated");
 
-        // A datastore that (re)starts without it gets the current one.
+        // A datalogger that (re)starts without it gets the current one.
         let e = create("two");
         server.shutdown();
         drop(ds);
-        let (ds, server) = serve_datastore(&s);
+        let (ds, server) = serve_datalogger(&s);
         assert_eq!(ds.health().experiment, None);
         lock(&s.ds_child).ready = true;
-        s.datastore.health().unwrap(); // learns the new instance
+        s.datalogger.health().unwrap(); // learns the new instance
         s.ds_open_current();
         assert_eq!(ds.health().experiment.as_deref(), Some(e.file.folder.as_str()));
         server.shutdown();

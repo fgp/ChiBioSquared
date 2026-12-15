@@ -1,5 +1,5 @@
-//! The board: the datastore's memory (docs/proposal-rpc-redesign.md, 6.1).
-//! No I/O and no lock of its own: [`Datastore`](crate::Datastore) keeps it
+//! The board: the datalogger's memory (docs/proposal-rpc-redesign.md, 6.1).
+//! No I/O and no lock of its own: [`Datalogger`](crate::Datalogger) keeps it
 //! behind one mutex, which nothing holds while it writes to the database.
 //!
 //! Per device it holds the records of the open experiment (uncommitted ones,
@@ -15,14 +15,14 @@ use chibio_api::ids::DeviceId;
 use chibio_api::vars::VarEntry;
 use chibio_clock::{EpochMs, MonoTime};
 use chibio_store_read::{
-    CheckpointData, CommitReport, DatastoreHealth, DeviceHealth, DeviceStart, ListenRequest, RunConfig,
+    CheckpointData, CommitReport, DataloggerHealth, DeviceHealth, DeviceStart, ListenRequest, RunConfig,
     ScriptStateMap, StatePublish, StreamItem, SystemPublish,
 };
 
 use crate::db::sanitize_record;
 use crate::items::{Delivery, Item, Subscriber, records_items, state_items};
 
-/// Identifies a subscription ([`Datastore::unlisten`](crate::Datastore::unlisten)).
+/// Identifies a subscription ([`Datalogger::unlisten`](crate::Datalogger::unlisten)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SubscriberId(u64);
 
@@ -151,7 +151,7 @@ pub(crate) struct PlanItem {
 /// accounted for) dropped with a log line, bad records replaced by
 /// `record_dropped`, every gap preceded by its `records_lost` marker.
 /// `seen`: the device sent records before in this incarnation (else a gap is
-/// what the datastore's restart lost).
+/// what the datalogger's restart lost).
 fn accept(device: &DeviceId, next_expected: &mut u64, seen: bool, records: Vec<Record>) -> Vec<Record> {
     let mut out = Vec::with_capacity(records.len());
     let mut dropped = 0usize;
@@ -164,7 +164,7 @@ fn accept(device: &DeviceId, next_expected: &mut u64, seen: bool, records: Vec<R
         sanitize_record(&mut r);
         if r.seq > *next_expected {
             let reason =
-                if seen { RecordsLostReason::DatastoreUnreachable } else { RecordsLostReason::DatastoreRestart };
+                if seen { RecordsLostReason::DataloggerUnreachable } else { RecordsLostReason::DataloggerRestart };
             let gap = RecordsLost { from: *next_expected, to: r.seq - 1, reason };
             tracing::warn!("{device}: records {}..={} were lost ({reason:?}); marking the gap", gap.from, gap.to);
             out.push(gap.marker(&r));
@@ -503,12 +503,12 @@ impl Board {
     }
 
     /// Shared parts of the health; the caller adds the database's.
-    pub fn health(&self) -> DatastoreHealth {
+    pub fn health(&self) -> DataloggerHealth {
         let mut alerts = Vec::new();
         if let Some((n, e)) = &self.commit_failure {
             alerts.push(format!("writing data failed ({n} attempts): {e}"));
         }
-        DatastoreHealth {
+        DataloggerHealth {
             incarnation: self.incarnation,
             experiment: self.experiment.clone(),
             last_commit: self.last_commit,

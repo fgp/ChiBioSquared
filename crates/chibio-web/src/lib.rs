@@ -3,11 +3,11 @@
 //! * [`api`]: `/api/v2`, the JSON interface, a thin layer over the
 //!   supervisor's `ControlService` and the reactors' `ReactorControl`
 //!   (async chibio-rpc clients, see [`backend`]) for commands, and the
-//!   experiment databases (read-only, `chibio-store-read`) plus the datastore
+//!   experiment databases (read-only, `chibio-store-read`) plus the datalogger
 //!   for history.
 //! * [`assets`]: the frontend (`web/`), embedded or from `--web-root`.
 //! * [`stream`]: the live stream (`/api/v2/stream`, SSE) and state snapshot
-//!   (`/api/v2/state`), fed by one subscription to the datastore
+//!   (`/api/v2/state`), fed by one subscription to the datalogger
 //!   ([`live`]).
 //! * [`library`]: the script library (from the supervisor).
 //!
@@ -17,7 +17,7 @@ pub mod api;
 mod archive;
 pub mod assets;
 pub mod backend;
-pub mod datastore;
+pub mod datalogger;
 pub mod error;
 pub mod library;
 pub mod live;
@@ -36,8 +36,8 @@ pub struct Config {
     /// The supervisor's socket (`control.sock`); the reactors' sockets come
     /// from its reactor list.
     pub supervisor_socket: PathBuf,
-    /// The datastore's socket (`datastore.sock`).
-    pub datastore_socket: PathBuf,
+    /// The datalogger's socket (`datalogger.sock`).
+    pub datalogger_socket: PathBuf,
     /// Serve the frontend from this directory instead of the embedded copy.
     pub web_root: Option<PathBuf>,
     /// The live thread outlives its last client this long.
@@ -51,7 +51,7 @@ impl Config {
     pub fn in_dir(socket_dir: &Path) -> Config {
         Config {
             supervisor_socket: chibio_rpc::control_socket(socket_dir),
-            datastore_socket: chibio_cq::services::datastore::socket_path(socket_dir),
+            datalogger_socket: chibio_cq::services::datalogger::socket_path(socket_dir),
             web_root: None,
             linger: live::LINGER,
             backoff: live::BACKOFF,
@@ -83,7 +83,7 @@ impl AppState {
     pub fn with_library(cfg: Config, library: Arc<dyn library::ScriptLibrary>) -> Arc<Self> {
         Arc::new(AppState {
             backend: backend::Backend::new(&cfg.supervisor_socket),
-            live: live::Live::new(&cfg.datastore_socket, cfg.linger, cfg.backoff),
+            live: live::Live::new(&cfg.datalogger_socket, cfg.linger, cfg.backoff),
             library,
             sessions: manual::Sessions::default(),
             web_root: cfg.web_root,

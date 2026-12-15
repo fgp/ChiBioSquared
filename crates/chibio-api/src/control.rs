@@ -413,14 +413,14 @@ pub struct HistoryRange {
     /// One entry per requested name, in the order requested.
     pub series: Vec<RangeSeries>,
     /// The highest record `seq` of the device that the result includes
-    /// (committed or not). Live records (the datastore's stream) with a higher
+    /// (committed or not). Live records (the datalogger's stream) with a higher
     /// `seq` continue the series exactly.
     pub last_seq: u64,
 }
 
 /// One value of a variable at a time, from a `sample` record
 /// (live updates for a client that charts the history; derived from the
-/// datastore's records by the reader).
+/// datalogger's records by the reader).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariableUpdate {
     /// `seq` of the record the value comes from.

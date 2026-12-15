@@ -1,11 +1,11 @@
-# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datastore
+# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger
 # and one chibio-reactor per device). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
 #
 # * KillMode=process: only the supervisor gets the stop signal. It stops its
-#   children itself in order (reactors: final checkpoint; the datastore: its
+#   children itself in order (reactors: final checkpoint; the datalogger: its
 #   last commit; then the HAL: all-off, watchdog stop). If the supervisor
 #   crashes, systemd restarts it and the new supervisor ADOPTS the
-#   still-running HAL, datastore and reactor processes
+#   still-running HAL, datalogger and reactor processes
 #   (docs/design.md, "Supervisor"); their sockets must survive, hence
 #   RuntimeDirectoryPreserve=yes.
 # * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive

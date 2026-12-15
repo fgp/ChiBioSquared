@@ -154,25 +154,25 @@ pub mod events {
     pub const RECORD_DROPPED: &str = "record_dropped";
     /// Records were lost before they reached the database: a gap in `seq`
     /// (`data`: [`RecordsLost`](super::RecordsLost); `source`:
-    /// [`SOURCE_DATASTORE`](super::SOURCE_DATASTORE)). Its own `seq` is the
+    /// [`SOURCE_DATALOGGER`](super::SOURCE_DATALOGGER)). Its own `seq` is the
     /// first missing one.
     pub const RECORDS_LOST: &str = "records_lost";
 }
 
-/// `source` of the records the datastore writes itself (the
+/// `source` of the records the datalogger writes itself (the
 /// [`events::RECORDS_LOST`] markers).
-pub const SOURCE_DATASTORE: &str = "datastore";
+pub const SOURCE_DATALOGGER: &str = "datalogger";
 
 /// Why records were lost ([`RecordsLost::reason`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordsLostReason {
-    /// The datastore restarted and lost what it had not committed yet: the
-    /// first gap of a device after the datastore's start.
-    DatastoreRestart,
-    /// The datastore was not reachable (or too slow) and the reactor dropped
-    /// records it could not send: a later gap while the datastore runs.
-    DatastoreUnreachable,
+    /// The datalogger restarted and lost what it had not committed yet: the
+    /// first gap of a device after the datalogger's start.
+    DataloggerRestart,
+    /// The datalogger was not reachable (or too slow) and the reactor dropped
+    /// records it could not send: a later gap while the datalogger runs.
+    DataloggerUnreachable,
     /// Found by the database writer itself, without an explanation.
     Unknown,
 }
@@ -198,7 +198,7 @@ impl RecordsLost {
                 event: events::RECORDS_LOST.into(),
                 data: serde_json::to_value(self).unwrap_or(serde_json::Value::Null),
             },
-            source: SOURCE_DATASTORE.into(),
+            source: SOURCE_DATALOGGER.into(),
             slot: next.slot,
             t_wall: next.t_wall,
             t_exp: next.t_exp,

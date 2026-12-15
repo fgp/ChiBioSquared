@@ -21,7 +21,7 @@
 //! * Typed services (proposal 5.6): the [`service!`] macro generates a
 //!   service's wire layer from its method table ([`mod@service`] has its
 //!   run-time pieces); [`services`] holds the stack's tables (HAL, reactor,
-//!   supervisor, datastore) and the adapters onto the `chibio-api` traits.
+//!   supervisor, datalogger) and the adapters onto the `chibio-api` traits.
 //! * Phase B's data stream: [`batch`] splits lists of entries, events and
 //!   records into messages below phase B's `MAX_MESSAGE`
 //!   ([`chibio_api::limits`]); the types are in [`chibio_api::stream`].

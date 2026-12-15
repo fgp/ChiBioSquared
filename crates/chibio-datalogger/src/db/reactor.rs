@@ -1,7 +1,7 @@
 //! The writers of the device rows: [`ExperimentDb`] (any number of devices,
-//! one transaction for all of them: the datastore's committer) and
+//! one transaction for all of them: the datalogger's committer) and
 //! [`ReactorDb`] (one device: the reactor process until it sends to the
-//! datastore). They write a device's registration, run configuration,
+//! datalogger). They write a device's registration, run configuration,
 //! records (with sample values and segments) and checkpoint together, and
 //! load them for a resume.
 
@@ -78,8 +78,8 @@ struct Prepared<'c> {
 }
 
 /// A read-write connection for the device rows of any number of devices.
-/// Single owner: one writer per device at a time (the datastore, or the
-/// reactor process before it sends to the datastore) is the caller's rule,
+/// Single owner: one writer per device at a time (the datalogger, or the
+/// reactor process before it sends to the datalogger) is the caller's rule,
 /// not checked here.
 pub struct ExperimentDb {
     conn: Connection,

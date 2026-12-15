@@ -27,11 +27,11 @@ crates/
                         `chibio-hal-client`, `chibio-hal-diag`             (lib + bins)
   chibio-sim/           simulator backend with fault injection             (lib)
   chibio-store-read/    read-only access to experiment databases (records,
-                        samples, history, checkpoints); the datastore's
+                        samples, history, checkpoints); the datalogger's
                         protocol types                                     (lib)
-  chibio-datastore/     the write side of experiment databases (`db`);
-                        the datastore's core (board, committer,
-                        subscriptions); bin `chibio-datastore` (a stub
+  chibio-datalogger/     the write side of experiment databases (`db`);
+                        the datalogger's core (board, committer,
+                        subscriptions); bin `chibio-datalogger` (a stub
                         until it is wired to the command queue)            (lib + bin)
   chibio-control/       the reactor process: variable store, adapters,
                         Rhai runtime, storage; bin `chibio-reactor`        (lib + bin)
@@ -204,7 +204,7 @@ in-process server on the simulator.
 
 The supervisor is the main process ([design.md](design.md),
 "Supervisor"): it spawns
-`chibio-hal`, `chibio-datastore` and one `chibio-reactor --device <id>` per present device, from
+`chibio-hal`, `chibio-datalogger` and one `chibio-reactor --device <id>` per present device, from
 `--bin-dir` (default: its own directory), and serves `ControlService` on
 `<socket-dir>/control.sock`.
 

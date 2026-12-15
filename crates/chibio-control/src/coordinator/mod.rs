@@ -81,11 +81,11 @@
 //! `ownership_changed` (store hook), `device_unavailable`, `device_ready`,
 //! `slot_changed`, `outputs_reapplied`, `heater_locked/unlocked`,
 //! `variable_set`. Every record carries the slot from the
-//! latest HAL `info`. Records go to the datastore as they are produced
+//! latest HAL `info`. Records go to the datalogger as they are produced
 //! (the send queue, [`sink`]).
 //!
 //! # Checkpoints and durability
-//! Records and checkpoints go to the datastore (`chibio-datastore`), which
+//! Records and checkpoints go to the datalogger (`chibio-datalogger`), which
 //! commits them to the experiment database (`experiment.sqlite`); the
 //! reactor never opens the database. A periodic checkpoint is queued while
 //! dirty, at most every `flush_interval` (60 s; the active set travels with
@@ -93,13 +93,13 @@
 //! batch that holds its `last_flushed_seq`. Forced commits (answered once
 //! in the database) at the join (with the run configuration and the join's
 //! records, in one transaction), the resume, the leave and the clean
-//! shutdown. The join and a resume load the run with the datastore's
-//! `open`; if the datastore cannot be reached then, the coordinator retries
+//! shutdown. The join and a resume load the run with the datalogger's
+//! `open`; if the datalogger cannot be reached then, the coordinator retries
 //! it every poll. On clean shutdown the active set stays in the checkpoint
 //! (the scripts resume after the restart) and the desired outputs are taken
 //! *before* the scripts stop, so they are re-applied at the resume. The
 //! reactor's current state (variables, status, script states) goes to the
-//! datastore through the state publisher ([`publisher`]).
+//! datalogger through the state publisher ([`publisher`]).
 //!
 //! # Supervisor integration
 //! * `chibio-reactor` joins the current experiment at start-up by reading
@@ -110,7 +110,7 @@
 //! * `status().joined` turns true at the join (its commit registers
 //!   the device in the database's `devices` table, which the supervisor and
 //!   the CSV exporter read).
-//! * The supervisor opens the experiment in the datastore before the
+//! * The supervisor opens the experiment in the datalogger before the
 //!   reactors join it, and closes it at its end.
 //! * Clock trust is asked from the supervisor (`time_status`) with
 //!   systemd-timesyncd's flag file as the fallback ([`trust`]).
@@ -118,7 +118,7 @@
 //! # Crash semantics
 //! Dropping a `Coordinator` without [`Coordinator::shutdown`] behaves like a
 //! crash: threads stop, leases are released, nothing more is sent (records
-//! still in the send queue are lost; what the datastore has, it commits).
+//! still in the send queue are lost; what the datalogger has, it commits).
 //! Tests use that to simulate crashes.
 
 mod boot;
@@ -165,7 +165,7 @@ use crate::adapters::{
 use crate::runtime::{Hardware, Limits, RestoreData, RuntimeEnv, ScriptHost, StartOptions};
 use crate::storage::db::{CheckpointData, LoadedCheckpoint, RunConfig as DbRunConfig, ScriptRow};
 use crate::storage::{ExperimentStore, Io, Layout, StorageConfig, StorageError};
-use datalink::DatastoreLink;
+use datalink::DataloggerLink;
 use publisher::Publisher;
 use crate::store::{Store, StoreEvent, Writer};
 use sink::{Anchor, DataSink, RunRecorder, Stream};
@@ -245,7 +245,7 @@ struct Run {
     base: Option<Base>,
     /// Highest segment found in the records.
     max_segment: Option<u32>,
-    /// `last_seq` the datastore had when the run was opened.
+    /// `last_seq` the datalogger had when the run was opened.
     data_seq: u64,
     unresolved: Vec<u32>,
     last_ckpt_mono: Option<MonoTime>,
@@ -268,7 +268,7 @@ struct Life {
     host_started: bool,
     /// Joined in an earlier process; resumes when the device is Ready.
     resume_pending: bool,
-    /// The datastore could not be reached to `open` the run: retried every
+    /// The datalogger could not be reached to `open` the run: retried every
     /// poll; nothing can start until then.
     open_pending: Option<String>,
     /// Why the run cannot start / resume (e.g. no valid checkpoint).
@@ -356,14 +356,14 @@ impl Coordinator {
     /// Builds the store (safety from the HAL's `hal_info`, the defaults if the HAL
     /// is unreachable), adapters, runtime and sink, and starts the adapter,
     /// maintenance, `ds-send` and state-publisher threads. Does not join an
-    /// experiment. `datastore`: the link the records and the state go
+    /// experiment. `datalogger`: the link the records and the state go
     /// through.
     pub fn new(
         cfg: CoordinatorConfig,
         clock: Arc<dyn Clock>,
         hal: Arc<dyn Controller>,
         trust_src: Arc<dyn ClockTrustSource>,
-        datastore: Arc<dyn DatastoreLink>,
+        datalogger: Arc<dyn DataloggerLink>,
     ) -> ControlResult<Arc<Coordinator>> {
         let device = cfg.device_id.clone();
         let reactor = hal.reactor(&device);
@@ -411,7 +411,7 @@ impl Coordinator {
             device.clone(),
             clock.clone(),
             store.clone(),
-            datastore.clone(),
+            datalogger.clone(),
             cfg.storage.flush_interval(),
         )?;
         sink.set_slot(info.as_ref().and_then(|i| i.slot));
@@ -487,7 +487,7 @@ impl Coordinator {
                 message: format!("spawning the coordinator thread: {e}"),
             })?;
         let _ = reg_rx.recv();
-        let publisher = Publisher::spawn(Arc::downgrade(&inner), datastore).map_err(|e| ControlError::Internal {
+        let publisher = Publisher::spawn(Arc::downgrade(&inner), datalogger).map_err(|e| ControlError::Internal {
             message: format!("spawning the state publisher: {e}"),
         })?;
         Ok(Arc::new(Coordinator {
@@ -564,8 +564,8 @@ impl Coordinator {
     }
 
 
-    /// Sends everything recorded so far to the datastore and waits until it
-    /// has taken it in (tests; a datastore that is not reachable is an
+    /// Sends everything recorded so far to the datalogger and waits until it
+    /// has taken it in (tests; a datalogger that is not reachable is an
     /// error).
     pub fn sync_data(&self) -> ControlResult<()> {
         self.inner.sink.sync()
@@ -1029,9 +1029,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Loads this device's run from the datastore (`open`). A run means
+    /// Loads this device's run from the datalogger (`open`). A run means
     /// this reactor had joined: it resumes with the scripts that were active
-    /// (returns `true`). If the datastore cannot be reached (or has not
+    /// (returns `true`). If the datalogger cannot be reached (or has not
     /// opened the experiment yet), the open is retried every poll
     /// ([`retry_open`](Self::retry_open)).
     fn open_run(&self, folder: &str, life: &mut Life) -> bool {
@@ -1053,7 +1053,7 @@ impl Inner {
             // start.
             Ok(_) => {}
             Err(e @ (ControlError::Unavailable { .. } | ControlError::Timeout { .. } | ControlError::InvalidState { .. })) => {
-                let msg = format!("loading the run from the datastore: {e}");
+                let msg = format!("loading the run from the datalogger: {e}");
                 tracing::warn!("{msg} (retrying)");
                 life.open_pending = Some(msg);
             }
@@ -1080,7 +1080,7 @@ impl Inner {
             return;
         };
         if self.open_run(&folder, life) {
-            tracing::info!(experiment = %folder, "run loaded from the datastore: resuming");
+            tracing::info!(experiment = %folder, "run loaded from the datalogger: resuming");
             let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
             st.joined = life.run.as_ref().is_some_and(Run::joined);
             st.run_config = life.config.clone();

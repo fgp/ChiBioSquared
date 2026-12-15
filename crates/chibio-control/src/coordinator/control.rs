@@ -2,7 +2,7 @@
 //!
 //! Read-only calls are served from memory (status cell, store snapshot,
 //! sink) without the lifecycle lock (the data itself is read from the
-//! datastore and the database, not from here); writes go straight to the store;
+//! datalogger and the database, not from here); writes go straight to the store;
 //! manual measurements run on the calling thread directly against the HAL.
 //! Nothing here waits for a script thread.
 
