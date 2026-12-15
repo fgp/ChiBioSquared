@@ -485,14 +485,19 @@ impl StackRig {
         }
         rig.safety = rig.hal_ctl.hal_info().map_err(|e| err("hal_info", e))?.safety;
         rig.sup_ctl
-            .create_experiment(CreateExperiment { name: "stack rig".into(), confirm_time: None, default_config: None })
+            .create_experiment(CreateExperiment {
+                name: "stack rig".into(),
+                confirm_time: None,
+                default_config: rig.config.clone(),
+            })
             .map_err(|e| err("create_experiment", e))?;
         for i in 0..n {
             let r = rig.reactors_ctl[i].clone();
-            wait_until("the reactor joined the experiment", Duration::from_secs(30), || r.status().ok()?.experiment.map(|_| ()))?;
-            if let Some(cfg) = &rig.config {
-                r.join(cfg.clone()).map_err(|e| err("join", e))?;
-            }
+            // (The supervisor joins it with the experiment's default
+            // configuration and starts the run.)
+            wait_until("the reactor runs in the experiment", Duration::from_secs(30), || {
+                (r.lifecycle_state().ok()?.phase == chibio_api::control::LifecyclePhase::Running).then_some(())
+            })?;
             let status = r.status().map_err(|e| err("status", e))?;
             let vars = r.variables().map_err(|e| err("variables", e))?;
             let last_seq = rig.db_path().ok().and_then(|db| newest_committed_seq(&db, &rig.devices[i])).unwrap_or(0);
@@ -1232,8 +1237,10 @@ impl Rig for StackRig {
         }
         match action {
             Action::Set { reactor, name, value } => {
-                let var = VarName::new(name.clone()).map_err(|e| err("variable name", e))?;
-                self.reactors_ctl[*reactor].set_variable(&var, value.clone()).map_err(|e| err(&format!("set {name}"), e))?;
+                VarName::new(name.clone()).map_err(|e| err("variable name", e))?;
+                self.reactors_ctl[*reactor]
+                    .set_value(&format!("var/{name}"), chibio_api::stream::PlainValue::from(value.clone()))
+                    .map_err(|e| err(&format!("set {name}"), e))?;
             }
             Action::Activate { reactor, script } => {
                 self.reactors_ctl[*reactor].activate_script(script).map_err(|e| err(&format!("activate {script}"), e))?;
@@ -1245,7 +1252,13 @@ impl Rig for StackRig {
                 self.reactors_ctl[*reactor].deactivate_all().map_err(|e| err("all-off", e))?;
             }
             Action::End { reactor } => {
-                self.reactors_ctl[*reactor].leave_experiment().map_err(|e| err("leave experiment", e))?;
+                // (Until WP13b3 the supervisor starts a new run while the
+                // experiment is current.)
+                let r = &self.reactors_ctl[*reactor];
+                let l = r.lifecycle_state().map_err(|e| err("lifecycle state", e))?;
+                if let (Some(e), Some(g)) = (l.experiment, l.generation) {
+                    r.stop(&e, g).map_err(|e| err("stop", e))?;
+                }
             }
             Action::SimOd { reactor, od } => {
                 self.hal_ctl.sim_set_od(&self.devices[*reactor], *od).map_err(|e| err("sim_set_od", e))?;

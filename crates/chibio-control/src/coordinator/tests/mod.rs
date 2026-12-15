@@ -12,17 +12,18 @@ mod library;
 mod lifecycle;
 mod manual;
 mod nextgen;
+mod phases;
 mod standard;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RunConfig, RunState, ScriptSpec,
+    ExperimentRef, JoinRequest, LifecyclePhase, ReactorControl, ResumeChunk, RunRequest, RunState, ScriptRow,
 };
-use chibio_api::data::{BootTime, Record, RecordBody};
+use chibio_api::data::{Record, RecordBody};
+use chibio_api::stream::{Entry, PlainValue};
 use chibio_api::hal::{Controller, HalConfig};
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
@@ -33,8 +34,7 @@ use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
-use super::trust::FixedTrust;
-use super::{BootClock, Coordinator, CoordinatorConfig};
+use super::{Coordinator, CoordinatorConfig, random_generation};
 use crate::storage::{ExperimentStore, Io, Layout};
 
 /// 2026-12-08T15:30:00Z.
@@ -45,7 +45,6 @@ pub(super) const PROBE: &str = r#"
 export("n", #{ default: 0, record: true });
 export("dt", #{ default: 0.0, record: true });
 export("missed", #{ default: 0, record: true });
-export("reliable", #{ default: true, record: true });
 export("first", #{ default: false, record: true });
 on(every(60.0), "tick");
 persist.n = 0;
@@ -54,7 +53,6 @@ fn tick(info) {
     probe.n = persist.n;
     probe.dt = info.dt;
     probe.missed = info.missed;
-    probe.reliable = info.dt_reliable;
     probe.first = info.first;
 }
 "#;
@@ -142,14 +140,10 @@ pub(super) struct Rig {
     pub sim: SimBackend,
     pub hal: Arc<HalCore<SimBackend>>,
     pub dir: tempfile::TempDir,
-    pub trust: Arc<FixedTrust>,
     pub id: DeviceId,
     pub exp: ExperimentRef,
     pub exps: ExperimentStore,
     pub poll: Duration,
-    /// The current boot of the machine; 0: not known (then every restart
-    /// counts as a reboot).
-    pub boot: Arc<AtomicU64>,
     /// The datalogger, with the rig's experiment open (as the supervisor
     /// opens it), served on `sock_dir`.
     pub ds: Arc<Datalogger>,
@@ -217,40 +211,94 @@ impl Rig {
             sim,
             hal: Arc::new(hal),
             dir,
-            trust: FixedTrust::new(ClockTrust::Synced),
             id,
             exp,
             exps,
             poll,
-            boot: Arc::default(),
         }
     }
 
-    /// A configuration of the given scripts (name, source). The tests' own
+    /// The rows of the given scripts (name, source). The tests' own
     /// scripts are not in the library the experiment was created from: they
-    /// are added to its copy here as if they had been (file and `scripts`
-    /// row, path `test/<name>-<hash>.rhai`), and the configuration names
-    /// them by path like any other.
-    pub fn scripts(&self, scripts: &[(&str, &str)]) -> RunConfig {
+    /// are added to its copy here as if they had been (path
+    /// `test/<name>-<hash>.rhai`), and the join names them by path and hash
+    /// like any other.
+    pub fn scripts(&self, scripts: &[(&str, &str)]) -> Vec<ScriptRow> {
         let dir = self.exps.layout().scripts_dir(&self.exp.folder).join("test");
         std::fs::create_dir_all(&dir).unwrap();
-        let db = db_rw(self);
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        let scripts = scripts
+        scripts
             .iter()
             .map(|(name, code)| {
                 let sha = crate::storage::sha256_hex(code.as_bytes());
                 let path = format!("test/{name}-{}.rhai", &sha[..12]);
                 std::fs::write(dir.join(format!("{name}-{}.rhai", &sha[..12])), code).unwrap();
-                db.execute(
-                    "INSERT OR IGNORE INTO scripts (path, sha256, error) VALUES (?1, ?2, 'not described (test)')",
-                    [&path, &sha],
-                )
-                .unwrap();
-                ScriptSpec { name: name.to_string(), path }
+                ScriptRow { name: name.to_string(), path, sha256: sha }
             })
-            .collect();
-        RunConfig { scripts }
+            .collect()
+    }
+
+    /// The rows of scripts of the experiment's copy of the library (name,
+    /// path), with their hashes.
+    pub fn library_rows(&self, specs: &[(&str, &str)]) -> Vec<ScriptRow> {
+        let dir = self.exps.layout().scripts_dir(&self.exp.folder);
+        specs
+            .iter()
+            .map(|(name, path)| {
+                let code = std::fs::read(dir.join(path)).unwrap();
+                ScriptRow { name: name.to_string(), path: path.to_string(), sha256: crate::storage::sha256_hex(&code) }
+            })
+            .collect()
+    }
+
+    /// A join of the rig's experiment with a new generation.
+    pub fn join_request(&self, scripts: Vec<ScriptRow>, activate: &[&str]) -> JoinRequest {
+        JoinRequest {
+            experiment: self.exp.clone(),
+            generation: random_generation(),
+            scripts,
+            activate: activate.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// `join` and a first start (`run` with no chunks).
+    pub fn join_and_run(&self, c: &Coordinator, scripts: Vec<ScriptRow>, activate: &[&str]) -> u64 {
+        let req = self.join_request(scripts, activate);
+        let generation = req.generation;
+        c.join(req).unwrap();
+        c.run(RunRequest { experiment: self.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+        self.settle();
+        generation
+    }
+
+    /// What the manager will do after a restart of the reactor (WP13b3):
+    /// joins with the stored configuration and sends the stored state of
+    /// the device (`state` rows but `status/`, then changed by `edit`) in
+    /// chunks of at most `chunk_bytes` (encoded entries), then `run`.
+    pub fn resume_with(
+        &self,
+        c: &Coordinator,
+        chunk_bytes: usize,
+        edit: impl FnOnce(&mut BTreeMap<String, PlainValue>),
+    ) -> u64 {
+        let mut state = db_state(self);
+        state.retain(|k, _| !k.starts_with("status/"));
+        edit(&mut state);
+        let generation = crate::coordinator::resume_stored(c, self.exp.clone(), state, chunk_bytes).unwrap();
+        self.settle();
+        generation
+    }
+
+    /// [`resume_with`](Self::resume_with) in chunks as large as a message allows.
+    pub fn resume(&self, c: &Coordinator) -> u64 {
+        self.resume_with(c, usize::MAX, |_| {})
+    }
+
+    /// `stop` with the reactor's current experiment and generation.
+    pub fn leave(&self, c: &Coordinator) {
+        let l = c.lifecycle_state().unwrap();
+        if let (Some(e), Some(g)) = (l.experiment, l.generation) {
+            self.drive(|| c.stop(&e, g).unwrap());
+        }
     }
 
     /// The datalogger's data-stream socket.
@@ -274,28 +322,14 @@ impl Rig {
     }
 
     pub fn config(&self) -> CoordinatorConfig {
-        let mut cfg = CoordinatorConfig::new(self.id.clone(), self.dir.path());
+        let mut cfg = CoordinatorConfig::new(self.id.clone());
         cfg.poll_interval = self.poll;
-        let (boot, clock) = (self.boot.clone(), self.clock.clone());
-        cfg.boot = BootClock::new(move || match boot.load(Ordering::SeqCst) {
-            0 => None,
-            n => Some(BootTime { id: n.to_string(), uptime_ms: clock.now().as_nanos() / 1_000_000 }),
-        });
         cfg
     }
 
-    /// A coordinator that has joined the experiment (as at process start).
+    /// A new coordinator (`idle`, as at process start).
     pub fn coordinator(&self) -> Arc<Coordinator> {
-        let c = Coordinator::new(
-            self.config(),
-            self.clock.clone(),
-            self.hal.clone(),
-            self.trust.clone(),
-            self.link(),
-        )
-        .unwrap();
-        let joined = c.join_current().unwrap();
-        assert_eq!(joined.map(|e| e.folder), Some(self.exp.folder.clone()));
+        let c = Coordinator::new(self.config(), self.clock.clone(), self.hal.clone(), self.link()).unwrap();
         self.settle();
         c
     }
@@ -343,7 +377,7 @@ impl Rig {
         });
     }
 
-    /// Every script off (the reactor stays joined).
+    /// Every script off (the reactor stays running).
     pub fn stop(&self, c: &Coordinator) {
         self.drive(|| {
             c.deactivate_all().unwrap();
@@ -351,10 +385,11 @@ impl Rig {
         });
     }
 
-    /// Joins (unless joined already) and switches the named scripts on.
+    /// Joins and runs (unless running already) and switches the named
+    /// scripts on.
     pub fn start(&self, c: &Coordinator, scripts: &[(&str, &str)]) {
-        if !c.status().unwrap().joined {
-            c.join(self.scripts(scripts)).unwrap();
+        if c.lifecycle_state().unwrap().phase == LifecyclePhase::Idle {
+            self.join_and_run(c, self.scripts(scripts), &[]);
         }
         for (n, _) in scripts {
             c.activate_script(n).unwrap();
@@ -398,6 +433,13 @@ pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
 }
 
 /// The stored state of the rig's device, key → value.
+/// The device's live state on the datalogger's board (also while idle,
+/// when nothing is written to the database).
+pub(super) fn live_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {
+    rig.flush();
+    rig.ds.inspect(|b| b.state_of(&Some(rig.id.clone())))
+}
+
 pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {
     rig.flush();
     crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
@@ -409,10 +451,6 @@ pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainV
         .collect()
 }
 
-/// A read-write connection to the experiment database (tests that damage it).
-pub(super) fn db_rw(rig: &Rig) -> rusqlite::Connection {
-    rusqlite::Connection::open(rig.exps.db_path(&rig.exp.folder)).unwrap()
-}
 
 /// Every record of the run: the coordinator's view is sent with a
 /// checkpoint and everything is committed first.
@@ -461,5 +499,6 @@ pub(super) fn assert_gaps_marked(recs: &[Record]) {
 }
 
 pub(super) fn running(c: &Coordinator) -> bool {
-    c.status().unwrap().run_state == RunState::Joined
+    c.status().unwrap().run_state == RunState::Running
 }
+

@@ -163,15 +163,15 @@ fn reactor_control_every_method() {
     }
     assert_eq!(client.variables(d()).unwrap(), var_snapshot());
     for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
-        assert_eq!(client.set_variable(d(), vn("thermostat.target"), v.clone()).unwrap(), v);
+        let p = chibio_api::stream::PlainValue::from(v);
+        assert_eq!(client.set_value(d(), "var/thermostat.target".into(), p.clone()).unwrap(), p);
     }
     let sess = ManualSession::new("sess-1").unwrap();
     assert_eq!(client.manual_set(d(), sess.clone(), vn("hw.heater.duty"), Value::Float(0.2)).unwrap(), Value::Float(0.2));
     assert_eq!(client.manual_keepalive(d(), sess.clone()).unwrap(), vec!["heater".to_string()]);
     client.release_manual(d(), sess, "heater".into()).unwrap();
     assert_eq!(client.script_state(d(), "thermostat".into()).unwrap(), script_state_map());
-    assert_eq!(client.validate_config(d(), run_config()).unwrap(), config_check());
-    client.join(d(), run_config()).unwrap();
+    assert_eq!(client.lifecycle_state(d()).unwrap().generation, Some(7));
     client.activate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_all(d()).unwrap();
@@ -181,8 +181,8 @@ fn reactor_control_every_method() {
 
     let calls = rc.beh.calls();
     assert_eq!(calls[0], "ping");
-    assert!(calls.contains(&"set_variable thermostat.target String(\"sträng \\\"q\\\"\")".to_string()));
-    assert!(calls.contains(&format!("join {:?}", run_config())));
+    assert!(calls.contains(&"set_value var/thermostat.target String(\"sträng \\\"q\\\"\")".to_string()));
+    assert!(calls.contains(&"lifecycle_state".to_string()));
     assert!(calls.contains(&"activate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_all".to_string()));

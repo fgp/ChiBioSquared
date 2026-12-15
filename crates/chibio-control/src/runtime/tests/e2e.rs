@@ -43,7 +43,6 @@ fn measured(info, result) {
     let sum = 0.0;
     for r in result.od { sum += r; }
     cycle.od = sum / 4.0;
-    record(#{ od: cycle.od });
     pump_run("pump1", 3.0);
     pump_run("pump2", 17.0);
     hw.stir.level = 0.5;
@@ -153,7 +152,6 @@ fn standard_scripts_against_hal_core_and_simulator() {
     assert!(st["cycles"].as_i64().unwrap() >= 19, "{st:?}");
     let od = s.store.get_f64("cycle.od").unwrap();
     assert!(od > 0.0, "od {od}");
-    assert!(s.rec.samples().len() >= 19);
     assert!(s.sim.output_level(Slot::M0, Output::Stir).unwrap() > 0.0);
     assert!(s.sim.op_count(Slot::M0, chibio_sim::OpKind::SetPump) > 0);
 

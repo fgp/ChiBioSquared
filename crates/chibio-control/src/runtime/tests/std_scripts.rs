@@ -77,7 +77,7 @@ impl Rig {
     /// first run (the declared defaults of the script are replaced). The
     /// target is 30 unless changed.
     fn new(integral: f64, last_target: f64) -> Rig {
-        let h = harness_full(Limits::default(), true, |rec, _| rec, SafetyConfig::default());
+        let h = harness_full(Limits::default(), |rec, _| rec, SafetyConfig::default());
         let code = THERMOSTAT
             .replace("persist.integral = 0.0;", &format!("persist.integral = {integral:?};"))
             .replace("persist.last_target = -1.0;", &format!("persist.last_target = {last_target:?};"));

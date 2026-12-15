@@ -302,7 +302,7 @@ pub struct VarMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
     pub default: Value,
-    /// Writable through the API / UI (`ReactorControl::set_variable`).
+    /// Writable through the API / UI (`ReactorControl::set_value`).
     pub writable: bool,
     /// Included in sample records.
     pub record: bool,

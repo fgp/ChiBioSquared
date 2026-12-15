@@ -115,7 +115,7 @@ pub fn first_healthy_after(rig: &StackRig, r: usize, t: f64) -> Option<f64> {
         .filter(|s| s.t >= t)
         .find(|s| {
             let x = &s.reactors[r];
-            s.hal_reachable && x.reachable && x.hal_state == Some(ReactorState::Ready) && x.run_state == Some(RunState::Joined)
+            s.hal_reachable && x.reachable && x.hal_state == Some(ReactorState::Ready) && x.run_state == Some(RunState::Running)
         })
         .map(|s| s.t)
 }

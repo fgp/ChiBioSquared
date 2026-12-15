@@ -62,10 +62,11 @@ fn manual_control_and_conflicts() {
         Err(ControlError::InvalidArgument { .. })
     ));
 
-    // Manual holds stir; the run's script takes it (manual yields).
+    // Manual holds stir; the join ends the session, the run's script takes it.
     c.manual_set(&sess(), &name("hw.stir.level"), Value::Float(0.5))
         .unwrap();
     rig.start(&c, &[("heat", HEAT), ("stirrer", STIRRER)]);
+    assert!(c.manual_keepalive(&sess()).unwrap().is_empty());
     assert_eq!(
         c.store().owner_of("stir"),
         Some(Owner::Script("stirrer".into()))
@@ -78,10 +79,10 @@ fn manual_control_and_conflicts() {
         }
         r => panic!("{r:?}"),
     }
-    // Sensors are read-only, ranges are checked.
+    // Actuator variables go through manual_set only; ranges are checked.
     assert!(matches!(
-        c.set_variable(&name("hw.temp.ir"), Value::Float(1.0)),
-        Err(ControlError::ReadOnly { .. })
+        c.set_value("var/hw.temp.ir", PlainValue::Float(1.0)),
+        Err(ControlError::InvalidArgument { .. })
     ));
     assert!(matches!(
         c.manual_set(&sess(), &name("hw.uv.level"), Value::Float(3.0)),
@@ -93,8 +94,9 @@ fn manual_control_and_conflicts() {
     rig.run_for(65.0);
     let recs = all_records(&rig, &c);
     let own = events(&recs, "ownership_changed");
+    // (The join's end of the session happened before the run: an idle
+    // reactor's events are not written.)
     assert!(own.iter().any(|r| event_data(r)["resource"] == "stir"
-        && event_data(r)["from"] == "manual:t1"
         && event_data(r)["to"] == "script:stirrer"));
     assert!(
         own.iter()
@@ -105,6 +107,7 @@ fn manual_control_and_conflicts() {
     // Manual sessions are not checkpointed: a restart ends them.
     rig.shutdown(c);
     let c = rig.coordinator();
+    rig.resume(&c);
     assert!(running(&c));
     assert_eq!(c.store().owner_of("led_a"), Some(Owner::None));
     assert_eq!(c.store().get_f64("hw.led_a.level"), Some(0.0));
@@ -146,11 +149,8 @@ fn api_calls_do_not_block_while_scripts_sleep_or_measure() {
     let c2 = c.clone();
     quick("variables", move || c2.variables().unwrap());
     let c2 = c.clone();
-    let v = quick("set_variable", move || {
-        c2.set_variable(&name("sleeper.knob"), Value::Float(2.5))
-            .unwrap()
-    });
-    assert_eq!(v, Value::Float(2.5));
+    let v = quick("set_value", move || c2.set_value("var/sleeper.knob", PlainValue::Float(2.5)).unwrap());
+    assert_eq!(v, PlainValue::Float(2.5));
     let c2 = c.clone();
     quick("script_state", move || c2.script_state("sleeper").unwrap());
     let c2 = c.clone();
@@ -175,31 +175,22 @@ fn status_reports_the_run() {
     let st = c.status().unwrap();
     assert_eq!(st.device_id, rig.id);
     assert_eq!(st.slot, Some(Slot::M0));
-    assert!(st.experiment.is_some());
-    assert!(!st.joined);
+    assert_eq!(st.run_state, RunState::Idle);
     assert!(st.t_exp.is_none());
-    rig.exps
-        .set_reactor_name(&rig.exp.folder, &rig.id, Some("R7"))
-        .unwrap();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(61.0);
     let st = c.status().unwrap();
-    assert_eq!(st.run_state, RunState::Joined);
-    assert!(st.joined);
+    assert_eq!(st.run_state, RunState::Running);
     assert_eq!(st.scripts.len(), 1);
     assert!((st.t_exp.unwrap() - 61.0).abs() < 0.5);
     assert_eq!(st.segment, Some(0));
     assert!(c.ping().unwrap().uptime_s >= 61.0);
     assert_eq!(c.script_state("probe").unwrap()["n"], 2);
-    // Joining the same experiment again is a no-op; another is refused while running.
-    c.join_experiment(rig.exp.clone()).unwrap();
-    let mut other = rig.exp.clone();
-    other.folder = "nope".into();
-    assert!(c.join_experiment(other).is_err());
-    // Names are refreshed on join (the supervisor re-joins after renames).
-    assert_eq!(
-        c.status().unwrap().name.as_deref(),
-        Some("R7"),
-        "names are re-read from the database"
-    );
+    let l = c.lifecycle_state().unwrap();
+    assert_eq!(l.phase, LifecyclePhase::Running);
+    assert_eq!(l.experiment.as_deref(), Some(rig.exp.folder.as_str()));
+    // The status keys carry no phase, experiment or join flag.
+    c.send_view();
+    let st = db_state(&rig);
+    assert!(st.keys().filter(|k| k.starts_with("status/")).all(|k| !k.contains("run_state") && !k.contains("experiment") && !k.contains("joined")), "{st:?}");
 }

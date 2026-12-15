@@ -9,7 +9,7 @@
 describe(#{ title: "OD", standard: true,
             description: "Measures the OD whenever the culture has settled. Calibrate it first." });
 needs(["chemostat", "thermostat"]);
-export("true_od",   #{ direction: "input", default: 0.0, min: 0.0, max: 10.0, unit: "OD", label: "True OD in the vial", group: "Calibration", precision: 3,
+export("true_od",   #{ direction: "input", default: 0.0, record: true, min: 0.0, max: 10.0, unit: "OD", label: "True OD in the vial", group: "Calibration", precision: 3,
                        description: "used by the calibration only" });
 export("calibrate",  #{ type: "event", label: "Calibrate", group: "Calibration",
                         description: "takes 20 minutes or more; set the true OD first" });
@@ -19,8 +19,10 @@ export("max_drift", #{ direction: "input", default: 0.0005, min: 0.00001, max: 1
                        description: "the readings must not drift faster than this, up or down" });
 export("window",    #{ direction: "input", default: 20, min: 3, max: 200, label: "Readings taken for calibration", group: "Calibration", advanced: true });
 export("value",      #{ default: 0.0, unit: "OD", record: true, label: "OD", group: "OD", plot: "OD", overview: true, precision: 3 });
+export("raw",        #{ default: 0.0, record: true, label: "Raw reading", group: "OD", precision: 0,
+                        description: "the mean of the last measurement's raw readings" });
 export("calibrated", #{ default: false, label: "Calibrated", group: "Calibration" });
-export("zero",       #{ default: 0.0, label: "Zero (raw reading at OD 0)", group: "Calibration", precision: 0 });
+export("zero",       #{ default: 0.0, record: true, label: "Zero (raw reading at OD 0)", group: "Calibration", precision: 0 });
 export("status",     #{ default: "", persist: false, label: "OD status", group: "OD", overview: true });
 export("readings",   #{ default: 0, persist: false, label: "Readings", group: "Calibration" });
 export("error",      #{ default: 0.0, persist: false, unit: "OD", label: "Error", group: "Calibration", precision: 4 });
@@ -83,7 +85,7 @@ fn handle_readings(info, result) {
     state.measuring = false;
     release("chemostat.settled");
     if result.od == () { failed(info.error); return; }
-    record(#{ raw: mean(result.od) });
+    od.raw = mean(result.od);
     if state.calibrating {
         calibrate(result.od);
     } else {
@@ -132,7 +134,6 @@ fn calibrate(readings) {
         od.calibrated = true;
         state.calibrating = false;
         od.status = "calibrated";
-        record(#{ zero: zero, true_od: od.true_od });
     }
 }
 

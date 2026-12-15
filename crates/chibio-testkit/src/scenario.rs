@@ -382,7 +382,7 @@ pub fn event(name: &str) -> Cond {
 pub fn run_joined() -> Cond {
     cond("run joined", |cx| {
         cx.reactor_obs(cx.reactor)
-            .is_some_and(|o| o.status.run_state == chibio_api::control::RunState::Joined)
+            .is_some_and(|o| o.status.run_state == chibio_api::control::RunState::Running)
     })
 }
 pub fn script_is(name: &str, is: ScriptIs) -> Cond {

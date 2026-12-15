@@ -4,7 +4,9 @@
 
 mod activation;
 mod basics;
+
 mod bench;
+mod bounds;
 mod concurrency;
 mod conditions;
 mod e2e;
@@ -50,26 +52,24 @@ pub(super) struct H {
 }
 
 pub(super) fn harness() -> H {
-    harness_with(Limits::default(), true)
+    harness_with(Limits::default())
 }
 
-pub(super) fn harness_with(limits: Limits, clock_confirmed: bool) -> H {
-    harness_rec(limits, clock_confirmed, |rec, _| rec)
+pub(super) fn harness_with(limits: Limits) -> H {
+    harness_rec(limits, |rec, _| rec)
 }
 
 /// Like [`harness_with`]; `wrap` may wrap the recorder handed to the runtime.
 pub(super) fn harness_rec(
     limits: Limits,
-    clock_confirmed: bool,
     wrap: impl FnOnce(Arc<MemoryRecorder>, Arc<dyn Clock>) -> Arc<dyn Recorder>,
 ) -> H {
-    harness_full(limits, clock_confirmed, wrap, SafetyConfig::default())
+    harness_full(limits, wrap, SafetyConfig::default())
 }
 
 /// Like [`harness_rec`] with another safety configuration.
 pub(super) fn harness_full(
     limits: Limits,
-    clock_confirmed: bool,
     wrap: impl FnOnce(Arc<MemoryRecorder>, Arc<dyn Clock>) -> Arc<dyn Recorder>,
     safety: SafetyConfig,
 ) -> H {
@@ -109,8 +109,7 @@ pub(super) fn harness_full(
         .with_wedged(Arc::new(move |what| w2.lock().unwrap().push(what.to_string())))
         .with_hardware(hw)
         .with_recorder(wrapped)
-        .with_limits(limits)
-        .with_clock_confirmed(Arc::new(move || clock_confirmed));
+        .with_limits(limits);
     H {
         clock,
         store,

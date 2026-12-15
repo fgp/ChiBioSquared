@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RunConfig, ScriptSpec,
+    ExperimentRef, JoinRequest, ReactorControl, RunConfig, RunRequest, ScriptRow, ScriptSpec,
 };
+use chibio_api::stream::PlainValue;
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
 use chibio_api::ids::{DeviceId, Output, PumpId, Slot};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
-use chibio_control::coordinator::trust::FixedTrust;
 use chibio_api::data::Record;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
@@ -119,7 +119,6 @@ pub struct InProcRig {
     hal: Arc<HalCore<Probed>>,
     shots: ShotLog,
     units: Vec<Unit>,
-    trust: Arc<FixedTrust>,
     /// Keeps the data directories alive.
     _dir: tempfile::TempDir,
     /// The run configuration of the rig's scripts (in every experiment's
@@ -281,7 +280,6 @@ impl InProcRig {
             hal,
             shots,
             units,
-            trust: FixedTrust::new(ClockTrust::Synced),
             _dir: dir,
             config,
             origin,
@@ -327,20 +325,31 @@ impl InProcRig {
 
     fn new_coordinator(&self, i: usize) -> Arc<Coordinator> {
         let u = &self.units[i];
-        let mut cfg = CoordinatorConfig::new(u.id.clone(), &u.dir);
+        let mut cfg = CoordinatorConfig::new(u.id.clone());
         cfg.poll_interval = self.poll;
         let c = Coordinator::new(
             cfg,
             self.clock.clone(),
             self.hal.clone(),
-            self.trust.clone(),
             chibio_cq::services::datalogger::socket_path(&u.sock),
         )
         .expect("coordinator");
-        let joined = c.join_current().expect("join the current experiment");
-        assert_eq!(joined.map(|e| e.folder), Some(u.exp.folder.clone()));
         self.settle();
         c
+    }
+
+    /// A restarted reactor resumes its stored (committed) state, as the
+    /// stack does it.
+    fn resume(&self, i: usize, c: &Coordinator) {
+        let u = &self.units[i];
+        let state = chibio_control::storage::db::DbReader::open(&u.db)
+            .and_then(|r| r.state(&u.id))
+            .expect("reading the stored state")
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        self.drive(|| chibio_control::coordinator::resume_stored(c, u.exp.clone(), state, usize::MAX))
+            .expect("resume the stored state");
     }
 
     /// The records of `reactor` after `after`, as the web reads them: what
@@ -361,7 +370,20 @@ impl InProcRig {
 
     fn join(&mut self, i: usize) {
         let c = self.new_coordinator(i);
-        c.join(self.config.clone()).expect("join the run");
+        let u = &self.units[i];
+        let hashes = chibio_control::storage::db::DbReader::open(&u.db)
+            .and_then(|r| r.experiment_script_hashes())
+            .expect("the experiment's script hashes");
+        let scripts = self
+            .config
+            .scripts
+            .iter()
+            .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: hashes[&s.path].clone() })
+            .collect();
+        let generation = chibio_control::coordinator::random_generation();
+        c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, activate: Vec::new() })
+            .expect("join the run");
+        c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
         self.settle();
         self.units[i].coord = Some(c);
     }
@@ -500,8 +522,9 @@ impl Rig for InProcRig {
                 value,
             } => {
                 let c = self.coordinator(*reactor).clone();
-                let var = VarName::new(name.clone()).map_err(|e| Self::err("variable name", e))?;
-                self.drive(|| c.set_variable(&var, value.clone()))
+                VarName::new(name.clone()).map_err(|e| Self::err("variable name", e))?;
+                let key = format!("var/{name}");
+                self.drive(|| c.set_value(&key, PlainValue::from(value.clone())))
                     .map_err(|e| Self::err(&format!("set {name}"), e))?;
             }
             Action::Activate { reactor, script } => {
@@ -521,8 +544,10 @@ impl Rig for InProcRig {
             }
             Action::End { reactor } => {
                 let c = self.coordinator(*reactor).clone();
-                self.drive(|| c.leave_experiment())
-                    .map_err(|e| Self::err("leave experiment", e))?;
+                let l = c.lifecycle_state().map_err(|e| Self::err("lifecycle state", e))?;
+                if let (Some(e), Some(g)) = (l.experiment, l.generation) {
+                    self.drive(|| c.stop(&e, g)).map_err(|e| Self::err("stop", e))?;
+                }
             }
             Action::SimOd { reactor, od } => self.sim.set_od(self.units[*reactor].slot, *od),
             Action::SimTemp { reactor, temp_c } => {
@@ -563,6 +588,7 @@ impl Rig for InProcRig {
                 // coordinator continues after the highest seq the datalogger
                 // has seen: nothing to rewind.
                 let c = self.new_coordinator(*reactor);
+                self.resume(*reactor, &c);
                 self.units[*reactor].coord = Some(c);
             }
         }

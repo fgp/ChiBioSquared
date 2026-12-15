@@ -12,14 +12,10 @@ fn standard_experiment_48h() {
     let hours = 48.0;
     let rig = Rig::with_poll(Duration::from_secs(10));
     let c = rig.coordinator();
-    assert!(matches!(
-        c.status().unwrap().run_state,
-        RunState::Idle { .. }
-    ));
+    assert_eq!(c.status().unwrap().run_state, RunState::Idle);
     rig.start(&c, &[("thermostat", THERMOSTAT), ("cycle", CYCLE)]);
     assert!(running(&c));
     let st = c.status().unwrap();
-    assert!(st.joined);
     assert_eq!(st.segment, Some(0));
 
     // Simulate in one-hour steps, watching the temperature.
@@ -38,15 +34,10 @@ fn standard_experiment_48h() {
     // latest.
     let st = db_state(&rig);
     assert_eq!(st["var/thermostat.target"], chibio_api::stream::PlainValue::Float(33.0));
-    let rc = crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
-        .unwrap()
-        .run_config(&rig.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(rc.scripts.len(), 2);
+    assert_eq!(st.keys().filter(|k| k.starts_with("run/config/")).count(), 2);
 
     rig.stop(&c);
-    assert_eq!(c.status().unwrap().run_state, RunState::Joined);
+    assert_eq!(c.status().unwrap().run_state, RunState::Running);
 
     // Data: every record, contiguous, with slot and segment.
     let recs = all_records(&rig, &c);
@@ -81,9 +72,9 @@ fn standard_experiment_48h() {
     .unwrap();
     assert!(!h.series[0].points.is_empty() && h.series[0].points.len() <= 200);
 
-    // Leaving the experiment flushes everything and writes the final
-    // checkpoint (no script active).
-    rig.drive(|| c.leave_experiment().unwrap());
+    // `stop` flushes everything and writes the final checkpoint (no
+    // script active: they were switched off before).
+    rig.leave(&c);
     assert!(!db_state(&rig).keys().any(|k| k.starts_with("run/active/")));
 
     // The database has every record (plus the end-of-experiment ones).

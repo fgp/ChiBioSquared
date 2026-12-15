@@ -192,7 +192,6 @@ fn top_level_rules() {
         ("let x = 1;", "top-level `let` is not allowed (x)"),
         ("sleep(1.0);", "sleep() is not available"),
         ("measure(#{ od: 4 }, \"x\");", "measure() is not available at the top level"),
-        ("record(#{a: 1});", "record() is not available at the top level"),
         ("hw.heater.duty = 0.5;", "writing 'hw.heater.duty' is not allowed at the top level"),
         ("on(every(1.0), \"nope\");", "handler 'nope' named in on(..) does not exist"),
         ("fn two(a, b, c, d, e, f) {} on(every(1.0), \"two\");", "handler 'two' must take the parameter info"),
@@ -286,7 +285,7 @@ fn slow_runs() -> Limits {
 
 #[test]
 fn missed_runs_execute_once_while_busy() {
-    let h = harness_with(slow_runs(), true);
+    let h = harness_with(slow_runs());
     h.run(&[(
         "m",
         r#"on(every(10.0), "fast");
@@ -307,7 +306,7 @@ fn missed_runs_execute_once_while_busy() {
 
 #[test]
 fn a_long_run_blocks_only_its_own_script() {
-    let h = harness_with(slow_runs(), true);
+    let h = harness_with(slow_runs());
     h.run(&[
         ("a", r#"on(every(100.0), "run"); state.done = false;
                  fn run(info) { test_block(50.0); state.done = true; }"#),
@@ -344,22 +343,23 @@ fn after_one_shots_top_level_and_chained() {
 }
 
 #[test]
-fn record_and_log() {
+fn log_and_no_record_or_wall_clock() {
     let h = harness();
     h.run(&[(
         "r",
         r#"on(every(60.0), "run");
            fn run(info) {
-               record(#{ a: 1.5, ok: clock_confirmed() });
                log_warn("hello");
                print("printed");
            }"#,
     )]);
     assert!(h.errors("r").is_empty(), "{:?}", h.errors("r"));
-    let s = h.rec.samples();
-    assert_eq!(s.len(), 1);
-    assert_eq!(s[0].1["r.a"], Value::Float(1.5));
-    assert_eq!(s[0].1["r.ok"], Value::Bool(true));
+    // `record(map)`, `wall_now()` and `clock_confirmed()` are gone.
+    for call in ["record(#{ a: 1 })", "wall_now()", "clock_confirmed()"] {
+        let h2 = harness();
+        h2.run(&[("x", &format!(r#"on(every(60.0), "run"); fn run(info) {{ let v = {call}; }}"#))]);
+        assert_eq!(h2.errors("x").len(), 1, "{call}");
+    }
     let logs = h.rec.events(chibio_api::data::events::SCRIPT_LOG);
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].1["message"], "hello");
@@ -368,7 +368,7 @@ fn record_and_log() {
 
 
 #[test]
-fn now_and_shift_of_experiment_time() {
+fn now_is_experiment_time() {
     let h = harness();
     h.load(&[("t", r#"on(every(10.0), "run"); state.n = []; fn run(info) { state.n.push(now()); }"#)])
         .unwrap();
@@ -381,10 +381,9 @@ fn now_and_shift_of_experiment_time() {
     super::activate_all(&h.host);
     h.settle();
     h.adv(10.0);
-    h.host.shift_exp_time(1000.0);
     h.adv(10.0);
-    assert_eq!(h.state("t")["n"], serde_json::json!([100.0, 110.0, 1120.0]));
-    assert!((h.host.t_exp() - 1120.0).abs() < 1e-6);
+    assert_eq!(h.state("t")["n"], serde_json::json!([100.0, 110.0, 120.0]));
+    assert!((h.host.t_exp() - 120.0).abs() < 1e-6);
 }
 
 #[test]
@@ -413,7 +412,6 @@ fn run_effects_apply_at_return() {
                hw.stir.level = 0.3;
                hw.heater.duty = 0.1;
                state.seen = hw.stir.level;      // reads its own write
-               record(#{ x: 1 });
                test_block(8.0);
                if info.first { return; }
                hw.stir.level = 0.9;
@@ -424,17 +422,14 @@ fn run_effects_apply_at_return() {
     // In the run: nothing applied yet.
     assert_eq!(h.f("hw.stir.level"), 0.0);
     assert_eq!(h.f("hw.heater.duty"), 0.0);
-    assert!(h.rec.samples().is_empty());
     h.adv(6.0);
     assert_eq!(h.f("hw.stir.level"), 0.3);
     assert_eq!(h.f("hw.heater.duty"), 0.1);
     assert_eq!(h.state("t")["seen"], 0.3);
-    assert_eq!(h.rec.samples().len(), 1);
-    // The second run fails: none of its writes or records apply.
+    // The second run fails: none of its writes apply.
     h.adv(100.0);
     assert_eq!(h.errors("t").len(), 1);
     assert_eq!(h.f("hw.stir.level"), 0.3);
-    assert_eq!(h.rec.samples().len(), 1);
 }
 
 #[test]

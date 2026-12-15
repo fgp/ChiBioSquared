@@ -156,8 +156,7 @@ fn status_does_not_wait_for_a_hal_call() {
         inner: rig.hal.clone(),
         gate: gate.clone(),
     });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone(), rig.link()).unwrap();
-    c.join_current().unwrap();
+    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.link()).unwrap();
     rig.settle();
 
     gate.close();
@@ -244,8 +243,9 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
         c.activate_script("probe"),
         Err(ControlError::Unavailable { .. })
     ));
+    let l = c.lifecycle_state().unwrap();
     assert!(matches!(
-        c.leave_experiment(),
+        c.stop(&rig.exp.folder, l.generation.unwrap()),
         Err(ControlError::Unavailable { .. })
     ));
     rig.crash(c);
@@ -260,12 +260,12 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
 fn expired_lifecycle_calls_do_nothing() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let cfg = rig.scripts(&[("probe", PROBE)]);
+    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["probe"]);
 
     let guard = c.inner.life.lock().unwrap();
     let by = Instant::now() + Duration::from_millis(50);
     let res = std::thread::scope(|s| {
-        let t = s.spawn(|| c.join_run_by(cfg.clone(), by));
+        let t = s.spawn(|| c.join_by(req.clone(), by));
         while Instant::now() < by {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -275,11 +275,11 @@ fn expired_lifecycle_calls_do_nothing() {
     assert!(matches!(res, Err(ControlError::Timeout { .. })), "{res:?}");
     rig.settle();
     assert!(!running(&c));
-    assert!(!c.status().unwrap().joined, "nothing was joined");
+    assert_eq!(c.lifecycle_state().unwrap().phase, LifecyclePhase::Idle, "nothing was joined");
 
     // A call within its deadline works as before.
-    c.join_run_by(cfg, Instant::now() + Duration::from_secs(600)).unwrap();
-    c.activate_script("probe").unwrap();
+    c.join_by(req.clone(), Instant::now() + Duration::from_secs(600)).unwrap();
+    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation: req.generation, chunks: 0 }).unwrap();
     rig.settle();
     assert!(running(&c));
     // A deactivation is never dropped, however long it waited.
@@ -293,27 +293,4 @@ fn expired_lifecycle_calls_do_nothing() {
     assert!(res.is_ok(), "{res:?}");
     rig.settle();
     assert!(c.host().active_scripts().is_empty());
-}
-
-/// A reactor process reading the current-experiment pointer never writes
-/// it: neither the recovery rewrite nor the deletion for an ended experiment.
-#[test]
-fn reactor_does_not_touch_the_current_pointer() {
-    let rig = Rig::new();
-    let pointer = rig.exps.layout().current_pointer();
-    // Pointer missing: the experiment is found by scan, the pointer not rewritten.
-    std::fs::remove_file(&pointer).unwrap();
-    let cur = rig.exps.peek_current_experiment().unwrap().unwrap();
-    assert!(cur.recovered);
-    assert!(!pointer.exists(), "peek must not repair the pointer");
-    let c = rig.coordinator();
-    assert!(!pointer.exists(), "join_current must not repair the pointer");
-    rig.crash(c);
-    // The supervisor's own call still repairs it.
-    assert!(rig.exps.current_experiment().unwrap().unwrap().recovered);
-    assert!(pointer.exists());
-    // Ended experiment: the pointer stays for the supervisor to clear.
-    rig.exps.end_experiment(&rig.exp.folder, T0).unwrap();
-    assert_eq!(rig.exps.peek_current_experiment().unwrap(), None);
-    assert!(pointer.exists());
 }

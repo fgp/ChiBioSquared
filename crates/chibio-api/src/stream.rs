@@ -474,6 +474,37 @@ impl Meta {
         }
     }
 
+    /// The metadata of a declared variable.
+    pub fn of_var(m: &crate::vars::VarMeta) -> Meta {
+        let kind = match m.kind {
+            VarKind::Output | VarKind::Bidirectional | VarKind::Raw | VarKind::RawConfig => {
+                KeyKind::Output { persist: m.persist }
+            }
+            _ => KeyKind::Input { persist: m.persist },
+        };
+        Meta {
+            kind,
+            ty: Some(m.ty),
+            direction: Some(m.kind),
+            owner: Some(m.owner.clone()),
+            controlled_by: m.controlled_by.clone(),
+            role: m.role,
+            record: m.record,
+            unit: m.unit.clone(),
+            description: m.description.clone(),
+            label: m.label.clone(),
+            group: m.group.clone(),
+            plot: m.plot.clone(),
+            min: m.min,
+            max: m.max,
+            step: m.step,
+            precision: m.precision,
+            choices: m.choices.clone(),
+            advanced: m.advanced,
+            overview: m.overview,
+        }
+    }
+
     /// Its free texts together, in bytes: unit, description, label, group,
     /// plot, `controlled_by`, the owner's string form, and each choice
     /// (its display length, at least 9 bytes, the most a number encodes

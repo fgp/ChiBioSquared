@@ -33,14 +33,15 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlService, CreateExperiment, ExportRequest, ReactorControl, RunConfig, RunState,
-    ScriptSpec,
+    ControlError, ControlService, CreateExperiment, ExportRequest, LifecyclePhase, ReactorControl, RunConfig,
+    RunState, ScriptSpec,
 };
+use chibio_api::stream::PlainValue;
 use chibio_api::hal::Controller;
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
-use chibio_api::vars::{Value, VarName};
+use chibio_api::vars::Value;
 use chibio_clock::{Clock, SystemClock};
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
@@ -417,7 +418,7 @@ fn var(r: &ReactorClient, name: &str) -> Option<Value> {
 }
 
 fn set(r: &ReactorClient, name: &str, v: Value) {
-    r.set_variable(&VarName::new(name).unwrap(), v).unwrap();
+    r.set_value(&format!("var/{name}"), PlainValue::from(v)).unwrap();
 }
 
 /// Activates the chemostat and `od`, which calibrates first: fast, 3 readings a minute apart
@@ -438,10 +439,11 @@ fn wait_calibrated(r: &ReactorClient) {
     });
 }
 
-/// Joins the experiment with the test's scripts, sets their options while
-/// they are inactive, and switches them on.
+/// Sets the options of the test's scripts (the supervisor joined the
+/// reactor with them, the experiment's default configuration) while they
+/// are inactive, and switches them on.
 fn join_and_activate(r: &ReactorClient) {
-    r.join(run_config()).unwrap();
+    wait_for("the reactor runs", Duration::from_secs(20), || running(r).then_some(()));
     set(r, "thermostat.target", Value::Float(30.0));
     for n in ["thermostat", "probe"] {
         r.activate_script(n).unwrap();
@@ -478,7 +480,7 @@ fn probe_n(r: &ReactorClient) -> i64 {
 }
 
 fn running(r: &ReactorClient) -> bool {
-    r.status().is_ok_and(|s| s.run_state == RunState::Joined)
+    r.status().is_ok_and(|s| s.run_state == RunState::Running)
 }
 
 /// Waits until the probe of `r` has advanced by `by` from now.
@@ -504,7 +506,7 @@ fn kill_tests() {
         .create_experiment(CreateExperiment {
             name: "full stack".into(),
             confirm_time: None,
-            default_config: None,
+            default_config: Some(run_config()),
         })
         .unwrap();
     assert!(exp.current);
@@ -514,7 +516,7 @@ fn kill_tests() {
         || {
             [&r0, &r2]
                 .iter()
-                .all(|r| r.status().is_ok_and(|s| s.experiment.is_some()))
+                .all(|r| r.lifecycle_state().is_ok_and(|s| s.experiment.is_some()))
                 .then_some(())
         },
     );
@@ -707,11 +709,11 @@ fn kill_tests() {
     for r in [&r0, &r2] {
         let s = r.status().unwrap();
         assert!(
-            matches!(s.run_state, RunState::Idle { .. }),
+            matches!(s.run_state, RunState::Idle),
             "{:?}",
             s.run_state
         );
-        assert!(s.experiment.is_none());
+        assert_eq!(r.lifecycle_state().unwrap().phase, LifecyclePhase::Idle);
     }
     assert!(!st.data.join("state/current_experiment.json").exists());
     let dir = PathBuf::from(&ended.path);
@@ -845,10 +847,10 @@ fn clock_trust_and_pointer_repair() {
     for r in &l {
         let rc = st.reactor(&r.device_id);
         wait_for("reactor joined", Duration::from_secs(20), || {
-            rc.status()
+            rc.lifecycle_state()
                 .ok()?
                 .experiment
-                .filter(|x| x.folder == e.file.folder)
+                .filter(|x| *x == e.file.folder)
                 .map(|_| ())
         });
     }
@@ -859,7 +861,7 @@ fn clock_trust_and_pointer_repair() {
         (sup.time_status().ok()?.trust == ClockTrust::Synced).then_some(())
     });
     let ended = sup.end_experiment().unwrap();
-    assert!(ended.file.devices.is_empty(), "nobody started a run");
+    // (Until WP13b3 the supervisor starts a run in each reactor.)
     // Notes stay editable after the end.
     let n = sup.set_experiment_notes(Some(ended.file.folder.clone()), "after the end".into()).unwrap();
     assert!(!n.current);

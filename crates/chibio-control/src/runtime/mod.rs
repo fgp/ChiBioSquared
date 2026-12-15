@@ -20,8 +20,8 @@
 //! Every wait goes through the [`Clock`] (script threads and the monitor are
 //! `VirtualClock` participants). Timers run on **experiment time** `t_exp`
 //! (seconds): the coordinator passes `t_exp` at start, and the host derives
-//! it from the monotonic clock afterwards ([`ScriptHost::t_exp`]); a clock
-//! confirmation shifts it ([`ScriptHost::shift_exp_time`]).
+//! it from the monotonic clock afterwards ([`ScriptHost::t_exp`]). There is
+//! no wall clock: scripts get `now()` only.
 //!
 //! # Liveness
 //! A failed run (error, time or operation limit) is diagnostic only: the
@@ -53,7 +53,7 @@ use crate::store::Store;
 
 pub use chibio_script::{Declarations, EventSpec, Limits, ScriptInfo};
 use chibio_script::ScriptEnv;
-pub use host::{RestoreData, ScriptHost, ScriptKeys, StartOptions};
+pub use host::{RestoreData, ScriptHost, ScriptKey, ScriptKeys, StartOptions};
 pub use recorder::{MemoryRecorder, NullRecorder, Recorded, Recorder};
 
 /// What measurements and timed actions run against.
@@ -127,8 +127,6 @@ pub struct RuntimeEnv {
     /// `None`: measurements and timed actions fail with a script error.
     pub hardware: Option<Arc<Hardware>>,
     pub recorder: Arc<dyn Recorder>,
-    /// Backs `clock_confirmed()` (the supervisor's trust state, docs/design.md, "Clock trust").
-    pub clock_confirmed: Arc<dyn Fn() -> bool + Send + Sync>,
     pub limits: Limits,
     /// Called (once per wedged script, from the monitor thread) with a
     /// description when a script thread is wedged and cannot be cancelled.
@@ -142,8 +140,7 @@ pub struct RuntimeEnv {
 pub const EXIT_WEDGED: i32 = 70;
 
 impl RuntimeEnv {
-    /// An environment without hardware, recording nothing, clock confirmed,
-    /// default limits.
+    /// An environment without hardware, recording nothing, default limits.
     pub fn new(store: Arc<Store>, clock: Arc<dyn Clock>, health: Arc<HealthRegistry>) -> Self {
         RuntimeEnv {
             store,
@@ -151,7 +148,6 @@ impl RuntimeEnv {
             health,
             hardware: None,
             recorder: Arc::new(NullRecorder),
-            clock_confirmed: Arc::new(|| true),
             limits: Limits::default(),
             wedged: Arc::new(|what| {
                 tracing::error!("{what}: restarting the process");
@@ -175,11 +171,6 @@ impl RuntimeEnv {
         self
     }
 
-    pub fn with_clock_confirmed(mut self, f: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        self.clock_confirmed = f;
-        self
-    }
-
     pub fn with_limits(mut self, l: Limits) -> Self {
         self.limits = l;
         self
@@ -200,10 +191,6 @@ impl Timeline {
 
     pub fn set(&self, t_exp: f64) {
         *self.base.lock().unwrap_or_else(|e| e.into_inner()) = (self.clock.now(), t_exp);
-    }
-
-    pub fn shift(&self, g: f64) {
-        self.base.lock().unwrap_or_else(|e| e.into_inner()).1 += g;
     }
 
     pub fn exp_now(&self) -> f64 {
@@ -242,7 +229,6 @@ impl Env {
             vars: e.store.clone(),
             hardware: e.hardware.is_some(),
             events: Arc::new(move |source, event, data| rec.event(source, event, data)),
-            clock_confirmed: e.clock_confirmed,
             #[cfg(not(test))]
             extend: None,
             #[cfg(test)]

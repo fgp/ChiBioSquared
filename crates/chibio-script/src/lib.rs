@@ -113,15 +113,13 @@ pub struct ScriptEnv {
     /// An event record of a script (source, event, data): its warnings and
     /// errors (`script_log`).
     pub events: EventSink,
-    /// Backs `clock_confirmed()`.
-    pub clock_confirmed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Registers further native functions on every engine (the reactor's
     /// tests: `test_block`).
     pub extend: Option<fn(&mut rhai::Engine, &Arc<engine::ScriptCtx>)>,
 }
 
 impl ScriptEnv {
-    /// An environment without hardware, recording nothing, clock confirmed.
+    /// An environment without hardware, recording nothing.
     pub fn new(clock: Arc<dyn Clock>, vars: Arc<dyn Vars>, limits: Limits) -> ScriptEnv {
         ScriptEnv {
             clock,
@@ -129,7 +127,6 @@ impl ScriptEnv {
             vars,
             hardware: false,
             events: Arc::new(|_, _, _| {}),
-            clock_confirmed: Arc::new(|| true),
             extend: None,
         }
     }

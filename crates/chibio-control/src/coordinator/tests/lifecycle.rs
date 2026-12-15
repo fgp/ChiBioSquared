@@ -1,4 +1,4 @@
-//! Lifecycle: start/stop, restart within the experiment, faults, leaving.
+//! Lifecycle: activation and deactivation, faults, stopping.
 
 use crate::adapters::testutil::sess;
 use super::*;
@@ -6,6 +6,10 @@ use chibio_api::control::{ControlError, ScriptState};
 
 fn n(c: &Coordinator) -> i64 {
     c.store().get("probe.n").unwrap().as_f64().unwrap() as i64
+}
+
+fn phase(c: &Coordinator) -> LifecyclePhase {
+    c.lifecycle_state().unwrap().phase
 }
 
 /// Deactivate and activate again within one cycle must neither
@@ -18,8 +22,8 @@ fn deactivate_activate_within_one_cycle() {
     assert_eq!(n(&c), 1, "first run at once");
     rig.run_for(1.0);
     rig.drive(|| c.deactivate_script("probe").unwrap());
-    // The reactor stays joined; only the script is off.
-    assert_eq!(c.status().unwrap().run_state, RunState::Joined);
+    // The reactor stays running; only the script is off.
+    assert_eq!(c.status().unwrap().run_state, RunState::Running);
     assert_eq!(c.status().unwrap().scripts[0].state, ScriptState::Inactive);
     rig.run_for(1.0);
     c.activate_script("probe").unwrap();
@@ -59,9 +63,9 @@ fn reactivation_within_experiment() {
     assert_eq!(c.script_state("probe").unwrap()["n"], 3);
     rig.run_for(600.0);
     assert_eq!(n(&c), 3, "nothing runs while inactive");
-    // Joining twice is refused: the snapshot is fixed.
+    // Joining twice is refused: the scripts are fixed.
     assert!(matches!(
-        c.join(rig.scripts(&[("probe", PROBE)])),
+        c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]), &[])),
         Err(ControlError::InvalidState { .. })
     ));
     c.activate_script("probe").unwrap();
@@ -81,21 +85,15 @@ fn reactivation_within_experiment() {
         last.t_exp
     );
 
-    // Leaving the experiment deactivates everything and writes the final
-    // checkpoint.
-    rig.drive(|| c.leave_experiment().unwrap());
-    let st = c.status().unwrap();
-    assert!(st.experiment.is_none());
-    assert!(!st.joined);
-    assert!(matches!(
-        c.join(rig.scripts(&[("probe", PROBE)])),
-        Err(ControlError::NoExperiment)
-    ));
+    // `stop` shuts the scripts down and commits; the final state keeps
+    // the active set (a later resume would continue it).
+    rig.leave(&c);
+    assert_eq!(phase(&c), LifecyclePhase::Idle);
+    assert_eq!(c.status().unwrap().run_state, RunState::Idle);
     let st = db_state(&rig);
-    assert!(!st.keys().any(|k| k.starts_with("run/active/")), "{st:?}");
-    let recs2 = db_records(&rig);
-    let off = events(&recs2, "script_deactivated");
-    assert_eq!(event_data(off.last().unwrap())["by"], "experiment_end");
+    // (SQLite has no booleans.)
+    assert_eq!(st.get("run/active/probe"), Some(&PlainValue::Int(1)), "{st:?}");
+    assert_eq!(st.get("script/probe/n"), Some(&PlainValue::Int(4)), "{st:?}");
 }
 
 /// A faulted / absent device pauses the scripts with their state kept; the
@@ -165,27 +163,18 @@ fn faulted_device_pauses_and_resumes() {
 }
 
 #[test]
-fn join_needs_a_trusted_clock_and_an_experiment() {
+fn a_first_start_activates_only_the_listed_scripts() {
     let rig = Rig::new();
-    rig.trust.set(ClockTrust::Unconfirmed);
     let c = rig.coordinator();
-    assert!(matches!(
-        c.join(rig.scripts(&[("probe", PROBE)])),
-        Err(ControlError::ClockUnconfirmed)
-    ));
-    assert!(!c.status().unwrap().joined);
-    rig.trust.set(ClockTrust::UserConfirmed);
-    rig.run_for(2.0);
-    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
-    assert!(c.status().unwrap().joined);
-    // Everything is inactive after the join; t_exp runs.
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("other", OTHER)]), &["other"]);
+    assert_eq!(phase(&c), LifecyclePhase::Running);
+    assert_eq!(c.host().active_scripts(), vec!["other".to_string()]);
     assert_eq!(c.status().unwrap().scripts[0].state, ScriptState::Inactive);
-    assert!(c.host().active_scripts().is_empty());
-    rig.drive(|| c.leave_experiment().unwrap());
-    assert!(matches!(
-        c.join(rig.scripts(&[("probe", PROBE)])),
-        Err(ControlError::NoExperiment)
-    ));
+    rig.leave(&c);
+    assert_eq!(phase(&c), LifecyclePhase::Idle);
+    // A join may name only its own scripts to activate.
+    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["nope"]);
+    assert!(matches!(c.join(req), Err(ControlError::InvalidArgument { .. })));
 }
 
 #[test]
@@ -194,24 +183,22 @@ fn bad_scripts_are_refused_without_side_effects() {
     let c = rig.coordinator();
     // Syntax error.
     assert!(matches!(
-        c.join(rig.scripts(&[("a", "fn (")])),
+        c.join(rig.join_request(rig.scripts(&[("a", "fn (")]), &[])),
         Err(ControlError::Script { .. })
     ));
     // A script that is not in the experiment's copy.
-    assert!(c.join(RunConfig { scripts: vec![ScriptSpec { name: "x".into(), path: "std/missing.rhai".into() }] }).is_err());
-    assert!(!c.status().unwrap().joined);
-    assert!(
-        crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
-            .ok()
-            .and_then(|r| r.run_config(&rig.id).ok().flatten())
-            .is_none()
-    );
-    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
-    c.activate_script("probe").unwrap();
-    rig.settle();
+    let missing = ScriptRow { name: "x".into(), path: "std/missing.rhai".into(), sha256: "00".repeat(32) };
+    assert!(matches!(c.join(rig.join_request(vec![missing], &[])), Err(ControlError::Script { .. })));
+    assert_eq!(phase(&c), LifecyclePhase::Idle);
+    // The refusal is published under `status/` (live: an idle reactor's
+    // state is not written).
+    c.send_view();
+    let st = live_state(&rig);
+    assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("missing")), "{st:?}");
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);
     let recs = all_records(&rig, &c);
-    assert_eq!(recs[0].seq, 1);
     assert_eq!(events(&recs, "joined").len(), 1);
+    assert!(!live_state(&rig).contains_key("status/join_error"));
 }
 
 /// Activation is refused when a resource has another owner; the owner is
@@ -220,12 +207,11 @@ fn bad_scripts_are_refused_without_side_effects() {
 fn ownership_conflicts_at_activation() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    c.join(rig.scripts(&[
-        ("a", "own([\"heater\"]);"),
-        ("b", "own([\"heater\"]);"),
-        ("s", "own([\"stir\"]);"),
-    ]))
-    .unwrap();
+    rig.join_and_run(
+        &c,
+        rig.scripts(&[("a", "own([\"heater\"]);"), ("b", "own([\"heater\"]);"), ("s", "own([\"stir\"]);")]),
+        &[],
+    );
     c.activate_script("a").unwrap();
     match c.activate_script("b") {
         Err(ControlError::ResourceBusy { owner, .. }) => assert!(owner.contains('a'), "{owner}"),
@@ -277,36 +263,39 @@ fn deactivation_while_paused() {
     assert_eq!(c.host().active_scripts(), vec!["probe".to_string()]);
 }
 
-/// `deactivate_all` leaves the reactor joined.
+/// `deactivate_all` leaves the reactor running; idle or loaded, it is a
+/// no-op.
 #[test]
-fn deactivate_all_keeps_the_reactor_joined() {
+fn deactivate_all_keeps_the_reactor_running() {
     let rig = Rig::new();
     let c = rig.coordinator();
+    c.deactivate_all().unwrap();
     rig.start(&c, &[("probe", PROBE)]);
     c.deactivate_all().unwrap();
-    assert!(c.status().unwrap().joined);
+    assert_eq!(phase(&c), LifecyclePhase::Running);
     assert!(c.host().active_scripts().is_empty());
     // Idempotent.
     c.deactivate_all().unwrap();
 }
 
 
+/// A run on a device that is not Ready starts paused and goes on when the
+/// device is back.
 #[test]
-fn join_needs_a_ready_device() {
+fn a_run_without_a_ready_device_starts_paused() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let key = rig.sim.unplug(Slot::M0).unwrap();
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
-    assert!(matches!(
-        c.join(rig.scripts(&[("probe", PROBE)])),
-        Err(ControlError::InvalidState { .. })
-    ));
-    assert!(!c.status().unwrap().joined);
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);
+    assert!(matches!(c.status().unwrap().run_state, RunState::Paused { .. }));
+    assert_eq!(phase(&c), LifecyclePhase::Running);
     rig.sim.plug_existing(key, Slot::M0);
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
-    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
+    assert!(running(&c));
+    assert_eq!(n(&c), 1);
 }
 
 /// `cycle` without `od_calibration` is refused at the join (no obscure
@@ -315,15 +304,16 @@ fn join_needs_a_ready_device() {
 fn cycle_without_od_calibration_is_refused_at_join() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let mut cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
-    match c.join(cfg.clone()) {
+    let cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
+    match c.join(rig.join_request(cfg, &[])) {
         Err(ControlError::InvalidArgument { message }) => {
             assert!(message.contains("od_calibration"), "{message}")
         }
         r => panic!("{r:?}"),
     }
-    assert!(!c.status().unwrap().joined);
+    assert_eq!(phase(&c), LifecyclePhase::Idle);
     // With it, the join works (the activation check of the real cycle is the script's).
-    cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
-    c.join(cfg).unwrap();
+    let cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
+    c.join(rig.join_request(cfg, &[])).unwrap();
+    assert_eq!(phase(&c), LifecyclePhase::Loaded);
 }

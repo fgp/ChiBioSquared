@@ -108,35 +108,97 @@ pub type ControlResult<T> = Result<T, ControlError>;
 // Reactor process DTOs
 // ---------------------------------------------------------------------------
 
-/// Lifecycle of a reactor process (docs/design.md, "Run states").
+/// What a reactor process does (proposal 8; its `status`).
 ///
 /// ```text
-/// WaitingForReactor ─(device Ready)─► Idle ─join─► Joined (until the experiment ends)
-///                                                   │   ▲
-///                       device Faulted/Absent/HAL ──┘   └── device Ready again
-///                       unavailable → Paused ─────────────── (resumes)
+/// Idle ──join──► Loaded ──resume × 0..n, run──► Running ⇄ Paused
+///  ▲               │                               │
+///  └──── stop ─────┴────────────── stop ───────────┘
 /// ```
-/// A process starts in `WaitingForReactor`; if the experiment has a
-/// checkpoint of this reactor (it had joined), it resumes into `Joined` as
-/// soon as the device is Ready (never waiting for the clock), with the
-/// scripts that were active.
+/// A new process starts `Idle`. The phase itself is the manager's to read
+/// ([`ReactorControl::lifecycle_state`]); the `status/` keys carry none of
+/// it, only a pause's reason.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
-    /// The device is not Ready yet (or the HAL is unreachable) and the
-    /// reactor has not joined the experiment (or is about to resume).
-    WaitingForReactor { resume_pending: bool },
-    /// Not joined: manual control only. `error` explains a refused resume
-    /// (e.g. no valid checkpoint).
-    Idle { error: Option<String> },
-    /// Joined the current experiment: scripts can be switched on and off
-    /// (`activate_script` / `deactivate_script`). There is no leaving before
-    /// the experiment ends.
-    Joined,
-    /// Joined, but the device is Faulted/Absent or the HAL is unreachable:
+    /// No experiment: manual control only.
+    Idle,
+    /// Joined: scripts checked and compiled, nothing runs; waits for the
+    /// resume chunks and `run`.
+    Loaded,
+    /// The scripts run: they can be switched on and off.
+    Running,
+    /// Running, but the device is Faulted/Absent or the HAL is unreachable:
     /// the active scripts are paused with their state kept; resumes by itself
     /// when the device is Ready (in any slot). Deactivation still works.
     Paused { reason: String },
+}
+
+/// The phase of a reactor's lifecycle (proposal 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecyclePhase {
+    /// No experiment.
+    Idle,
+    /// Joined: compiled, taking resume chunks, nothing runs.
+    Loaded,
+    /// The scripts run (also while paused).
+    Running,
+}
+
+/// The answer of [`ReactorControl::lifecycle_state`]: not streamed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleState {
+    pub phase: LifecyclePhase,
+    /// The experiment's folder name, outside `Idle`.
+    pub experiment: Option<String>,
+    /// The join generation, outside `Idle`.
+    pub generation: Option<u64>,
+}
+
+/// One script of a join: its name, its file in the experiment's copy of
+/// the library and the SHA-256 recorded at the copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRow {
+    pub name: String,
+    /// Path under `<experiment>/scripts/`.
+    pub path: String,
+    /// Lowercase hex SHA-256.
+    pub sha256: String,
+}
+
+/// `join` (proposal 8): the experiment, a random generation, the scripts
+/// (read from the experiment's copy and checked against their hashes) and
+/// the scripts to activate at a first start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub experiment: ExperimentRef,
+    /// Random per join: never repeats across manager restarts.
+    pub generation: u64,
+    pub scripts: Vec<ScriptRow>,
+    /// Used only at a first start (`run` with `chunks = 0`).
+    pub activate: Vec<String>,
+}
+
+/// `resume` (proposal 8): one chunk of the stored state, a plain slice of
+/// its entries (at least one).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResumeChunk {
+    /// The experiment's folder name.
+    pub experiment: String,
+    pub generation: u64,
+    pub index: u32,
+    pub entries: Vec<crate::stream::Entry>,
+}
+
+/// `run` (proposal 8): `chunks = 0` is a first start, else a resume from
+/// chunks `0..chunks`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRequest {
+    /// The experiment's folder name.
+    pub experiment: String,
+    pub generation: u64,
+    pub chunks: u32,
 }
 
 /// One handler run.
@@ -316,8 +378,6 @@ pub struct CheckpointInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorStatus {
     pub device_id: DeviceId,
-    /// Readable name from the current experiment, if set.
-    pub name: Option<String>,
     pub slot: Option<Slot>,
     /// Last known HAL state; `None` if the HAL was never reached.
     pub hal_state: Option<ReactorState>,
@@ -325,15 +385,10 @@ pub struct ReactorStatus {
     pub boot_epoch: u64,
     pub heater_lock: Option<HeaterLock>,
     pub run_state: RunState,
-    pub experiment: Option<ExperimentRef>,
-    /// Whether this device has joined the current experiment.
-    pub joined: bool,
-    pub run_config: Option<RunConfig>,
     pub scripts: Vec<ScriptStatus>,
-    /// Current experiment time and segment, while a run exists.
+    /// Current experiment time and segment, while running.
     pub t_exp: Option<f64>,
     pub segment: Option<u32>,
-    pub t_tentative: bool,
     /// Recent problems for the UI banner (newest last, ≤ 20).
     pub alerts: Vec<String>,
 }
@@ -604,20 +659,21 @@ pub trait ReactorControl: Send + Sync {
     /// snapshot).
     fn variables(&self) -> ControlResult<VarSnapshot>;
 
-    /// Writes a variable through the API; returns the stored (coerced) value.
+    /// Sets any key of the reactor's keyed state (proposal 5.1; a
+    /// debugging aid), ignoring direction and owner: a variable
+    /// (`var/<name>`, validated by type and range), a script field
+    /// (`script/<script>/<field>`, by the field's type) or a `run/` key the
+    /// runtime keeps (`run/active/…`, `run/timer/…`, `run/last_run/…`).
+    /// Returns the value as stored.
     ///
-    /// * Exported variables: only if `writable`. Options: always.
-    ///   Calibration: always.
-    /// * Raw variables (`hw.heater.duty`, `hw.pump1.dir`, `hw.led_v.scale`, …) are
-    ///   **not** written here: manual control goes through
-    ///   [`manual_set`](Self::manual_set) and this call rejects them
-    ///   (`ReadOnly`, the reason points to `manual_set`).
-    /// * Validates type and range (`TypeMismatch`, `OutOfRange`; setpoints are
-    ///   capped by the safety config). Sensors / info → `ReadOnly`.
-    ///
-    /// Returns as soon as the store is updated; scripts see the value at their
-    /// next read; hardware is applied asynchronously by the adapters.
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value>;
+    /// * An actuator variable (`Raw`, `RawConfig`): `InvalidArgument`, use
+    ///   [`manual_set`](Self::manual_set).
+    /// * A key with nothing behind it (`status/…`, an unknown key):
+    ///   `NotFound`.
+    /// * A value over `MAX_VALUE_BYTES`: `InvalidArgument`.
+    /// * An event variable takes `true` (its button).
+    /// * In `Loaded`: `InvalidState` (`run` restores the values).
+    fn set_value(&self, key: &str, value: crate::stream::PlainValue) -> ControlResult<crate::stream::PlainValue>;
 
     /// Manual control of a raw variable (`hw.heater.duty`, `hw.pump1.dir`,
     /// `hw.led_v.scale`, …; docs/design.md, "Manual control"), on behalf of a manual
@@ -629,10 +685,10 @@ pub trait ReactorControl: Send + Sync {
     ///   and `led_i` too.
     /// * Owned by a script, or by another manual session: `ResourceBusy`
     ///   naming the holder (`script:<name>` / `manual:<session>`).
-    /// * Not a raw variable: `InvalidArgument` (use `set_variable`).
+    /// * Not a raw variable: `InvalidArgument` (use `set_value`).
     /// * `hw.heater.*`: `InvalidArgument`; the heater is driven only by a
     ///   script (no manual heater, as in legacy).
-    /// * Validates like `set_variable`. Renews the session.
+    /// * Validates like `set_value`. Renews the session.
     ///
     /// The session lives while it is renewed (this call, `manual_keepalive`);
     /// after `manual_session_ttl` (default 10 s) without renewal the reactor
@@ -657,30 +713,34 @@ pub trait ReactorControl: Send + Sync {
     /// Committed `state` map of a script (read-only, for debugging).
     fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>>;
 
-    /// Adds this reactor to the current experiment, once (docs/design.md,
-    /// "Lifecycle of experiments and scripts"): reads the scripts from the
-    /// experiment's copy of the library (`<experiment>/scripts/<path>`),
-    /// checks each file against the SHA-256 recorded when the copy was made
-    /// and validates them, then writes the `devices` row, the run
-    /// configuration (names, paths, hashes), a `joined` event and the first
-    /// checkpoint in one transaction. All scripts are inactive afterwards;
-    /// `t_exp` starts now. Needs a current experiment (`NoExperiment`), the
-    /// device Ready (`InvalidState`) and a trusted clock (`ClockUnconfirmed`);
-    /// joined already → `InvalidState`. Script errors, also a missing or
-    /// altered copy → `Script`.
-    fn join(&self, config: RunConfig) -> ControlResult<()>;
+    /// The reactor's phase, experiment and generation (proposal 8), from
+    /// a snapshot under a leaf lock: never waits for a lifecycle call.
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState>;
 
-    /// Dry run of [`join`](Self::join)'s checks: reads and loads every
-    /// script from the experiment's copy (hash check included) and checks
-    /// the set as a whole (needed scripts, resources two scripts own,
-    /// names), without changing anything and in any reactor state. Needs a
-    /// current experiment (`NoExperiment`): the paths name files of its
-    /// copy. Problems are reported in the result, not as an error; an error
-    /// means the call itself failed. `join` runs the same checks and refuses
-    /// a configuration with errors.
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck>;
+    /// `Idle` → `Loaded` (proposal 8): ends every manual session, reads
+    /// each script from `<experiment>/scripts/<path>`, checks its SHA-256
+    /// and compiles the set. A missing file, a hash mismatch or a compile
+    /// error refuses it (`Script`) and the reactor stays `Idle`. Not in
+    /// `Idle`: `InvalidState`.
+    fn join(&self, request: JoinRequest) -> ControlResult<()>;
 
-    /// Switches a script on. Only while joined and not paused
+    /// In `Loaded`: stores one chunk of the stored state; nothing is
+    /// applied before [`run`](Self::run). A wrong phase, experiment or
+    /// generation: `InvalidState`.
+    fn resume(&self, chunk: ResumeChunk) -> ControlResult<()>;
+
+    /// `Loaded` → `Running` (proposal 8): a first start (`chunks = 0`) or a
+    /// resume from chunks `0..chunks`, each received exactly once (else
+    /// `InvalidState`, staying `Loaded`). Ends with a commit checkpoint.
+    fn run(&self, request: RunRequest) -> ControlResult<()>;
+
+    /// From any phase to `Idle` (proposal 8): scripts stopped, manual
+    /// sessions ended, leases released, the last values and events and a
+    /// commit checkpoint with `sync` sent, then the run state removed. In
+    /// `Idle`: `Ok`. Another experiment or generation: `InvalidState`.
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()>;
+
+    /// Switches a script on. Only while running and not paused
     /// (`InvalidState`); unknown name → `NotFound`. Runs the script's
     /// activation check (`on(activate, ..)`; a refusal is
     /// `ControlError::Script` with the script's message), then takes its
@@ -691,29 +751,19 @@ pub trait ReactorControl: Send + Sync {
 
     /// Switches a script off: its handler is interrupted, one-shots
     /// and queued events dropped, its resources released (outputs go safe);
-    /// `state` and exports are kept. Accepted in every state of a joined
-    /// reactor, including `Paused` and `WaitingForReactor`. Idempotent.
+    /// `state` and exports are kept. Accepted while running, also while
+    /// paused. Idempotent.
     fn deactivate_script(&self, name: &str) -> ControlResult<()>;
 
     /// Switches every script off ("stop" of one reactor, urgent). The reactor
-    /// stays in the experiment. Accepted in every state of a joined reactor.
+    /// stays in the experiment. Accepted while running; in `Idle` and
+    /// `Loaded` a no-op.
     fn deactivate_all(&self) -> ControlResult<()>;
 
     /// A manual measurement (atomic HAL operation, `exclusive_optics` for OD
     /// and FP). Its result is also recorded as a `manual` sample if a run is
     /// active.
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult>;
-
-    /// Supervisor → reactor: `experiment` is now current. The process loads
-    /// or creates its folder state lazily (at the join or a resume). Called at
-    /// supervisor start-up (for resume) and on `create_experiment`.
-    fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()>;
-
-    /// Supervisor → reactor: the current experiment ends. Deactivates every
-    /// script (`by: "experiment_end"`), writes the final checkpoint, flushes
-    /// data, releases the reactor and forgets the experiment. Returns when
-    /// done (deadline 120 s).
-    fn leave_experiment(&self) -> ControlResult<()>;
 }
 
 // ---------------------------------------------------------------------------

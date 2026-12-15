@@ -4,21 +4,18 @@
 //! * Connects to the HAL (`HalClient`, lazy reconnect; while the HAL is
 //!   unreachable the run pauses with its state kept and resumes when it is
 //!   back, re-applying outputs after a `boot_epoch` change).
-//! * Joins the current experiment from `state/current_experiment.json`
-//!   (resuming a run that was running).
+//! * Starts `idle`: the manager (until WP13b3, the supervisor) joins it
+//!   to an experiment and resumes a run (proposal 8).
 //! * Serves its method table on the command queue:
 //!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and
 //!   `reactor-<device-id>.ext.sock` (outside clients), with the lanes
 //!   `api`, `lifecycle` and `measure` (`coordinator::serve`).
 //! * Streams its keyed state, events and checkpoints to the datalogger
 //!   (`<socket-dir>/datalogger.sock`), each thread on its own connection.
-//! * Clock trust: the supervisor's `time_status` over the command queue
-//!   (interim, until the reactor's clock trust goes in WP13b2), or
-//!   systemd-timesyncd's flag file when the supervisor is unreachable.
 //! * `--parent-pipe 3` (from the supervisor): end of file there is a
 //!   SIGTERM (`chibio_cq::parent_pipe`).
-//! * SIGTERM / SIGINT: stop serving, stop the scripts, send the records,
-//!   write a forced checkpoint (the run resumes after a restart), release the
+//! * SIGTERM / SIGINT: stop serving, stop the scripts, send their last
+//!   values and a commit checkpoint (the run resumes after a restart), release the
 //!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
 //!   and exits 1 without the final checkpoint. Signals are counted by a
 //!   plain handler; the process links no tokio.
@@ -33,14 +30,11 @@ use anyhow::Context;
 use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
-use chibio_control::coordinator::trust::{ClockTrustSource, SupervisorTrust, TimesyncFile};
-use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig};
-use chibio_control::storage::DEFAULT_DATA_DIR;
+use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_cq::service::CallOptions;
 use chibio_cq::services::datalogger::socket_path;
 use chibio_cq::services::hal::HalClient;
 use chibio_cq::services::reactor as reactor_wire;
-use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 use clap::Parser;
 
 /// Deadline of the reactor's polls of the HAL (`info`, `hal_info`).
@@ -64,19 +58,12 @@ struct Args {
     /// Socket directory (default: $CHIBIO_SOCKET_DIR or /tmp/chibio).
     #[arg(long)]
     socket_dir: Option<PathBuf>,
-    /// Data root.
-    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
-    data_dir: PathBuf,
     /// HAL socket (default: <socket-dir>/hal.sock).
     #[arg(long)]
     hal_socket: Option<PathBuf>,
     /// Datalogger socket (default: <socket-dir>/datalogger.sock).
     #[arg(long)]
     datalogger_socket: Option<PathBuf>,
-    /// Do not ask the supervisor for the clock trust state; use only
-    /// /run/systemd/timesync/synchronized.
-    #[arg(long)]
-    no_supervisor: bool,
     /// The read end of the supervisor's pipe (proposal 7; the supervisor
     /// passes 3): at its end of file the process shuts down as on SIGTERM.
     #[arg(long)]
@@ -137,7 +124,6 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         device = %device,
-        data_dir = %args.data_dir.display(),
         socket_dir = %socket_dir.display(),
         "chibio-reactor starting"
     );
@@ -170,24 +156,9 @@ fn main() -> anyhow::Result<()> {
     let hal: Arc<dyn Controller> =
         Arc::new(HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options));
     let ds_socket = args.datalogger_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
-    let fallback = Box::new(TimesyncFile::default());
-    let trust: Arc<dyn ClockTrustSource> = if args.no_supervisor {
-        Arc::new(TimesyncFile::default())
-    } else {
-        Arc::new(SupervisorTrust {
-            supervisor: SupervisorClient::new(supervisor_wire::socket_path(&socket_dir), format!("reactor-{device}/trust")),
-            fallback,
-        })
-    };
-    let mut cfg = CoordinatorConfig::new(device.clone(), &args.data_dir);
-    cfg.boot = BootClock::kernel();
-    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, ds_socket)
+    let cfg = CoordinatorConfig::new(device.clone());
+    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, ds_socket)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
-    match coordinator.join_current() {
-        Ok(Some(e)) => tracing::info!(experiment = %e.folder, "joined the current experiment"),
-        Ok(None) => tracing::info!("no current experiment"),
-        Err(e) => tracing::error!("joining the current experiment: {e}"),
-    }
 
     let server = chibio_control::coordinator::serve(&socket_dir, &device, coordinator.clone())
         .with_context(|| format!("serving in {}", socket_dir.display()))?;

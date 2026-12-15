@@ -211,9 +211,33 @@ impl StateStore {
         self.working = self.committed.clone();
     }
 
-    /// Whether the working copy fits `max_bytes` serialised (the check of
-    /// [`commit`](Self::commit), without committing).
+    /// The declared field names.
+    pub fn fields(&self) -> Vec<String> {
+        self.fields.keys().cloned().collect()
+    }
+
+    /// Each field of the working copy is at most
+    /// [`MAX_VALUE_BYTES`](chibio_api::limits::MAX_VALUE_BYTES) encoded
+    /// (proposal 4.2: one value of the keyed state).
+    pub fn check_fields(&self) -> Result<(), String> {
+        for (k, j) in self.map_json(&self.working) {
+            let len = chibio_api::stream::PlainValue::from_json(&j).map_or(0, |v| v.encoded_len());
+            let max = chibio_api::limits::MAX_VALUE_BYTES;
+            if len > max {
+                let label = self.fields.get(&k).map_or("state", |(_, kind)| kind.label());
+                return Err(format!(
+                    "{label}.{k} is {len} bytes, at most {max} allowed (split it over several fields)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the working copy fits `max_bytes` serialised and each field
+    /// its bound (the check of [`commit`](Self::commit), without
+    /// committing).
     pub fn check_size(&self, max_bytes: usize) -> Result<(), String> {
+        self.check_fields()?;
         let json = serde_json::to_vec(&self.map_json(&self.working)).unwrap_or_default();
         if json.len() > max_bytes {
             return Err(format!(
@@ -228,6 +252,10 @@ impl StateStore {
     /// it exceeds `max_bytes` serialised (then it is discarded, error).
     pub fn commit(&mut self, max_bytes: usize) -> Result<(), String> {
         let json = serde_json::to_vec(&self.map_json(&self.working)).unwrap_or_default();
+        if let Err(e) = self.check_fields() {
+            self.working = self.committed.clone();
+            return Err(e);
+        }
         if json.len() > max_bytes {
             self.working = self.committed.clone();
             return Err(format!(
@@ -279,6 +307,12 @@ impl StateStore {
                 dropped.push((k.clone(), "no longer declared".to_string()));
                 continue;
             };
+            // (SQLite has no booleans: a stored top-level bool reads back
+            // as 0 or 1.)
+            let j = match (ty, j.as_i64()) {
+                (FieldType::Bool, Some(i @ (0 | 1))) => &serde_json::Value::Bool(i == 1),
+                _ => j,
+            };
             match self.check(k, ty, json_to_dynamic(j)) {
                 Ok(v) => {
                     self.committed.insert(k.as_str().into(), v);
@@ -289,6 +323,23 @@ impl StateStore {
         self.working = self.committed.clone();
         self.version = chibio_api::stream::next_version();
         dropped
+    }
+
+    /// Sets one committed field from outside (`set_value`): of its declared
+    /// type, at most [`MAX_VALUE_BYTES`](chibio_api::limits::MAX_VALUE_BYTES)
+    /// encoded. A run in progress continues from it.
+    pub fn set_committed(&mut self, field: &str, value: &serde_json::Value) -> Result<(), String> {
+        let (ty, kind) = *self.fields.get(field).ok_or_else(|| format!("no field {field}"))?;
+        let v = self.check(field, ty, json_to_dynamic(value))?;
+        let len = chibio_api::stream::PlainValue::from_json(value).map_or(0, |v| v.encoded_len());
+        let max = chibio_api::limits::MAX_VALUE_BYTES;
+        if len > max {
+            return Err(format!("{}.{field}: {len} bytes, at most {max} allowed", kind.label()));
+        }
+        self.committed.insert(field.into(), v.clone());
+        self.working.insert(field.into(), v);
+        self.version = chibio_api::stream::next_version();
+        Ok(())
     }
 
     /// The write version of the committed state.

@@ -1,22 +1,23 @@
-//! `impl ReactorControl for Coordinator` (docs/design.md, "The coordinator").
+//! `impl ReactorControl for Coordinator` (docs/rpc-methods.md, "Reactor").
 //!
 //! Read-only calls are served from memory (status cell, store snapshot,
-//! sink) without the lifecycle lock (the data itself is read from the
-//! datalogger and the database, not from here); writes go straight to the store;
-//! manual measurements run on the calling thread directly against the HAL.
-//! Nothing here waits for a script thread.
-
+//! sink) without the lifecycle lock; writes go straight to the store or the
+//! script's structures; manual measurements run on the calling thread
+//! directly against the HAL. Nothing here waits for a script thread but
+//! `stop`.
 
 use chibio_api::control::{
-    ConfigCheck, ControlError, ControlResult, ExperimentRef, MeasureRequest, MeasureResult, PingInfo, ReactorControl,
-    ReactorStatus, RunConfig,
+    ControlError, ControlResult, JoinRequest, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
+    ReactorControl, ReactorStatus, ResumeChunk, RunRequest,
 };
 use chibio_api::data::events;
 use chibio_api::ids::ManualSession;
-use chibio_api::vars::{Value, VarName, VarSnapshot};
+use chibio_api::stream::{PlainValue, keys};
+use chibio_api::vars::{Value, VarKind, VarName, VarSnapshot};
 use serde_json::json;
 
 use super::Coordinator;
+use crate::runtime::ScriptKey;
 use crate::store::Writer;
 
 impl ReactorControl for Coordinator {
@@ -49,30 +50,8 @@ impl ReactorControl for Coordinator {
         self.inner.manual_keepalive(session)
     }
 
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value> {
-        let i = &self.inner;
-        if let (Ok(m), Some((script, event))) = (i.store.meta(name.as_str()), name.as_str().split_once('.'))
-            && m.kind == chibio_api::vars::VarKind::Event
-        {
-            if value != Value::Bool(true) {
-                return Err(ControlError::InvalidArgument {
-                    message: format!("{name} is an event: write true to trigger it"),
-                });
-            }
-            i.host.press(script, event)?;
-            i.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": value}));
-            i.sink.send(super::keyed::Scope::default(), None, false);
-            return Ok(value);
-        }
-        let old = i.store.get(name.as_str()).ok();
-        let stored = i.store.write(name.as_str(), value, Writer::Api)?;
-        i.sink.event(
-            "manual",
-            events::VARIABLE_SET,
-            json!({"name": name, "value": stored, "old": old}),
-        );
-        i.sink.send(super::keyed::Scope::default(), None, false);
-        Ok(stored)
+    fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        self.inner.set_value(key, value)
     }
 
     fn release_manual(&self, session: &ManualSession, resource: &str) -> ControlResult<()> {
@@ -86,15 +65,24 @@ impl ReactorControl for Coordinator {
         self.inner.host.script_state(script)
     }
 
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        // The experiment from the status cell, not the lifecycle lock: the
-        // check runs in any state and must not wait for a join or resume.
-        let folder = self.inner.status_experiment().ok_or(ControlError::NoExperiment)?.folder;
-        Ok(self.inner.check_config(&folder, &config)?.check)
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
+        Ok(self.inner.lifecycle_state())
     }
 
-    fn join(&self, config: RunConfig) -> ControlResult<()> {
-        self.inner.join_run(config)
+    fn join(&self, request: JoinRequest) -> ControlResult<()> {
+        self.inner.join(request, None)
+    }
+
+    fn resume(&self, chunk: ResumeChunk) -> ControlResult<()> {
+        self.inner.resume(chunk, None)
+    }
+
+    fn run(&self, request: RunRequest) -> ControlResult<()> {
+        self.inner.run(request)
+    }
+
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+        self.inner.stop(experiment, generation)
     }
 
     fn activate_script(&self, name: &str) -> ControlResult<()> {
@@ -111,6 +99,11 @@ impl ReactorControl for Coordinator {
 
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         let i = &self.inner;
+        if i.is_loaded() {
+            return Err(ControlError::InvalidState {
+                message: "the reactor is loaded (joined, not running): no manual measurement".into(),
+            });
+        }
         let m = &i.hw.measure;
         Ok(match request {
             MeasureRequest::Temperatures => MeasureResult::Temperatures { temperatures: i.adapters.read_temperatures()? },
@@ -124,20 +117,83 @@ impl ReactorControl for Coordinator {
             MeasureRequest::Fp { led, bands, gain } => MeasureResult::Fp { counts: m.measure_fp(led, &bands, gain, None)? },
         })
     }
-
-    fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()> {
-        self.inner.join(experiment)
-    }
-
-    fn leave_experiment(&self) -> ControlResult<()> {
-        self.inner.leave()
-    }
 }
 
 impl super::Inner {
-    /// The current experiment as the status shows it.
-    pub(crate) fn status_experiment(&self) -> Option<ExperimentRef> {
-        self.status.read().unwrap_or_else(|e| e.into_inner()).experiment.clone()
+    /// `set_value(key, value)` (proposal 8): any key, ignoring direction
+    /// and owner, but the actuator variables (`InvalidArgument`: use
+    /// `manual_set`) and keys no writer stands behind (`status/…`:
+    /// `NotFound`). The run's identity and time (`run/experiment`, …,
+    /// `run/active`) are the lifecycle's: `InvalidArgument`. Refused while
+    /// `loaded`.
+    pub(crate) fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        let bad = |message: String| ControlError::InvalidArgument { message };
+        if self.is_loaded() {
+            return Err(ControlError::InvalidState {
+                message: "the reactor is loaded (joined, not running): run restores the values".into(),
+            });
+        }
+        value.check().map_err(|e| bad(format!("{key}: {e}")))?;
+        let not_found = || ControlError::NotFound { what: format!("key {key}") };
+        let split = |rest: &str| rest.split_once('/').map(|(a, b)| (a.to_string(), b.to_string()));
+        if let Some(name) = keys::var_name(key) {
+            return self.set_var(name, value);
+        }
+        let (script, what) = if let Some(rest) = key.strip_prefix("script/") {
+            let (s, f) = split(rest).ok_or_else(not_found)?;
+            self.host.set_script_key(&s, ScriptKey::Field(&f, &value.to_json()))?;
+            (s, "field")
+        } else if let Some(rest) = key.strip_prefix("run/timer/") {
+            let (s, h) = split(rest).ok_or_else(not_found)?;
+            let due = match &value {
+                PlainValue::Map(m) => m.get("next_due_exp_s").and_then(|v| v.as_scalar()).and_then(|v| v.as_f64()),
+                _ => None,
+            }
+            .ok_or_else(|| bad(format!("{key}: a map with next_due_exp_s is expected")))?;
+            self.host.set_script_key(&s, ScriptKey::NextDue(&h, due))?;
+            (s, "timer")
+        } else if let Some(rest) = key.strip_prefix("run/last_run/") {
+            let (s, h) = split(rest).ok_or_else(not_found)?;
+            let at = value.as_scalar().and_then(|v| v.as_f64()).ok_or_else(|| bad(format!("{key}: a number is expected")))?;
+            self.host.set_script_key(&s, ScriptKey::LastRun(&h, at))?;
+            (s, "last run")
+        } else if key.starts_with("run/") {
+            return Err(bad(format!("{key} is set by the lifecycle (join, run, activate_script)")));
+        } else {
+            return Err(not_found());
+        };
+        tracing::info!(%script, key, "set_value: {what} set");
+        self.sink.event("manual", events::VARIABLE_SET, json!({"key": key, "value": value.to_json()}));
+        self.sink.send(super::keyed::Scope { script: Some(script), ..Default::default() }, None, false);
+        Ok(value)
+    }
+
+    fn set_var(&self, name: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        let meta = self.store.meta(name)?;
+        if matches!(meta.kind, VarKind::Raw | VarKind::RawConfig) || name.starts_with("hw.") {
+            return Err(ControlError::InvalidArgument {
+                message: format!("{name} is an actuator variable: use manual_set (with a manual session)"),
+            });
+        }
+        let value = value.as_scalar().ok_or_else(|| ControlError::InvalidArgument {
+            message: format!("{name}: a variable holds a scalar"),
+        })?;
+        if let (VarKind::Event, Some((script, event))) = (meta.kind, name.split_once('.')) {
+            if value != Value::Bool(true) {
+                return Err(ControlError::InvalidArgument {
+                    message: format!("{name} is an event: write true to trigger it"),
+                });
+            }
+            self.host.press(script, event)?;
+            self.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": value}));
+            self.sink.send(super::keyed::Scope::default(), None, false);
+            return Ok(PlainValue::from(value));
+        }
+        let old = self.store.get(name).ok();
+        let stored = self.store.write(name, value, Writer::Runtime)?;
+        self.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": stored, "old": old}));
+        self.sink.send(super::keyed::Scope::default(), None, false);
+        Ok(PlainValue::from(stored))
     }
 
     /// `ReactorControl::status`; also what the state publisher sends.
@@ -147,13 +203,13 @@ impl super::Inner {
         // is collected first, and the cell is only cloned.
         let adapter_epoch = i.adapters.status().boot_epoch;
         let scripts = i.host.status();
-        let now = i.sink.now();
+        let t_exp = i.sink.t_exp();
+        let segment = i.sink.segment();
         let alerts = i.sink.alerts();
         let st = i.status.read().unwrap_or_else(|e| e.into_inner());
         let info = st.info.as_ref();
         ReactorStatus {
             device_id: i.device.clone(),
-            name: st.name.clone(),
             slot: info.and_then(|x| x.slot),
             hal_state: info.map(|x| x.state.clone()),
             led_version: info.and_then(|x| x.led_version),
@@ -162,13 +218,9 @@ impl super::Inner {
                 .unwrap_or(0),
             heater_lock: info.and_then(|x| x.heater_lock.clone()),
             run_state: st.run_state.clone(),
-            experiment: st.experiment.clone(),
-            joined: st.joined,
-            run_config: st.run_config.clone(),
             scripts,
-            t_exp: now.map(|n| n.1),
-            segment: now.map(|n| n.3),
-            t_tentative: now.is_some_and(|n| n.2),
+            t_exp,
+            segment,
             alerts,
         }
     }

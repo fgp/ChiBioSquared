@@ -26,8 +26,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use chibio_api::stream::next_version;
-use chibio_api::stream::{Entry, KeyKind, Meta, PlainValue, keys};
-use chibio_api::vars::{VarKind, VarMeta, VarName};
+use chibio_api::stream::{Entry, Meta, PlainValue, keys};
+use chibio_api::vars::{VarMeta, VarName};
 
 /// A key's current value, metadata and version.
 #[derive(Clone, Debug, PartialEq)]
@@ -214,30 +214,7 @@ fn same(a: &PlainValue, b: &PlainValue) -> bool {
 
 /// The metadata of a declared variable.
 pub fn var_meta(m: &VarMeta) -> Meta {
-    let kind = match m.kind {
-        VarKind::Output | VarKind::Bidirectional | VarKind::Raw | VarKind::RawConfig => KeyKind::Output { persist: m.persist },
-        _ => KeyKind::Input { persist: m.persist },
-    };
-    let mut meta = Meta::new(kind);
-    meta.ty = Some(m.ty);
-    meta.direction = Some(m.kind);
-    meta.owner = Some(m.owner.clone());
-    meta.controlled_by = m.controlled_by.clone();
-    meta.role = m.role;
-    meta.record = m.record;
-    meta.unit = m.unit.clone();
-    meta.description = m.description.clone();
-    meta.label = m.label.clone();
-    meta.group = m.group.clone();
-    meta.plot = m.plot.clone();
-    meta.min = m.min;
-    meta.max = m.max;
-    meta.step = m.step;
-    meta.precision = m.precision;
-    meta.choices = m.choices.clone();
-    meta.advanced = m.advanced;
-    meta.overview = m.overview;
-    meta
+    Meta::of_var(m)
 }
 
 /// A JSON value as plain data (`null`: none).
@@ -248,6 +225,7 @@ pub fn plain(j: &serde_json::Value) -> Option<PlainValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chibio_api::stream::KeyKind;
 
     fn kv(v: i64, version: u64) -> KeyValue {
         KeyValue { value: PlainValue::Int(v), meta: Meta::new(KeyKind::Run), version }

@@ -222,8 +222,10 @@ fn requests_round_trip_with_their_sequence_number() {
     };
     let back = bits(&r);
     assert_eq!((back.lease, back.seq, back.levels, back.ttl), (r.lease, r.seq, r.levels, r.ttl));
-    let r = reactor::set_variable::Request { name: vn("thermostat.target"), value: Value::String("sträng".into()) };
+    let r = reactor::set_value::Request { key: "var/thermostat.target".into(), value: "sträng".into() };
     assert_eq!(bits(&r).value, r.value);
+    let r = reactor::resume::Request { chunk: resume_chunk() };
+    assert_eq!(bits(&r).chunk, r.chunk);
 }
 
 // ---------------------------------------------------------------------
@@ -346,38 +348,41 @@ fn reactor_every_method() {
         assert_eq!(client.status().unwrap(), expected);
     }
     assert_eq!(client.variables().unwrap(), var_snapshot());
+    assert_eq!(client.lifecycle_state().unwrap(), lifecycle_state());
     for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
-        assert_eq!(client.set_variable(&vn("thermostat.target"), v.clone()).unwrap(), v);
+        let v = chibio_api::stream::PlainValue::from(v);
+        assert_eq!(client.set_value("var/thermostat.target", v.clone()).unwrap(), v);
     }
     let sess = ManualSession::new("sess-1").unwrap();
     assert_eq!(client.manual_set(&sess, &vn("hw.heater.duty"), Value::Float(0.2)).unwrap(), Value::Float(0.2));
     assert_eq!(client.manual_keepalive(&sess).unwrap(), vec!["heater".to_string()]);
     client.release_manual(&sess, "heater").unwrap();
     assert_eq!(client.script_state("thermostat").unwrap(), script_state_map());
-    assert_eq!(client.validate_config(run_config()).unwrap(), config_check());
-    client.join(run_config()).unwrap();
+    client.join(join_request()).unwrap();
+    client.resume(resume_chunk()).unwrap();
+    client.run(RunRequest { experiment: "2026-12-08_test".into(), generation: u64::MAX - 3, chunks: 3 }).unwrap();
     client.activate_script("thermostat").unwrap();
     client.deactivate_script("thermostat").unwrap();
     client.deactivate_all().unwrap();
     for req in measure_requests() {
         assert_eq!(client.measure(req.clone()).unwrap(), measure_result_for(&req));
     }
-    client.join_experiment(experiment_ref()).unwrap();
-    client.leave_experiment().unwrap();
+    client.stop("2026-12-08_test", u64::MAX - 3).unwrap();
 
     let calls = fake.beh.calls();
     let mut expect = vec!["ping".to_string()];
     expect.extend(std::iter::repeat_n("status".to_string(), status_variants().len()));
     expect.push("variables".into());
-    expect.push("set_variable thermostat.target Float(0.30000000000000004)".into());
+    expect.push("lifecycle_state".into());
+    expect.push("set_value var/thermostat.target Float(0.30000000000000004)".into());
     assert_eq!(calls[..expect.len()], expect[..]);
-    assert!(calls.contains(&"set_variable thermostat.target String(\"sträng \\\"q\\\"\")".to_string()));
+    assert!(calls.contains(&"set_value var/thermostat.target String(\"sträng \\\"q\\\"\")".to_string()));
     assert!(calls.contains(&"manual_set sess-1 hw.heater.duty Float(0.2)".to_string()));
     assert!(calls.contains(&"release_manual sess-1 heater".to_string()));
-    assert!(calls.contains(&format!("join {:?}", run_config())));
+    assert!(calls.contains(&format!("join {:?}", join_request())));
+    assert!(calls.contains(&format!("resume {:?}", resume_chunk())));
     assert!(calls.contains(&"deactivate_all".to_string()));
-    assert!(calls.contains(&format!("join_experiment {:?}", experiment_ref())));
-    assert_eq!(calls.last().unwrap(), "leave_experiment");
+    assert_eq!(calls.last().unwrap(), &format!("stop 2026-12-08_test {}", u64::MAX - 3));
 }
 
 #[test]
@@ -681,8 +686,11 @@ fn tables_expand_again_in_another_crate() {
     assert_eq!(hal_names::NAMES.len(), 26);
     assert!(hal_names::NAMES.contains(&(14, "set_outputs")) && hal_names::NAMES.contains(&(44, "sim_snapshot")));
     assert!(hal_names::NAMES.contains(&(4, "hal_info")));
-    assert_eq!(reactor_names::NAMES.len(), 16);
+    assert_eq!(reactor_names::NAMES.len(), 17);
     assert!(reactor_names::NAMES.contains(&(30, "measure")));
+    for row in [(4, "lifecycle_state"), (10, "set_value"), (20, "join"), (27, "resume"), (28, "run"), (29, "stop")] {
+        assert!(reactor_names::NAMES.contains(&row), "{row:?}");
+    }
     assert_eq!(supervisor_names::NAMES.len(), 18);
     assert!(supervisor_names::NAMES.contains(&(31, "script_info")));
     assert!(supervisor_names::NAMES.contains(&(40, "presence_ping")));

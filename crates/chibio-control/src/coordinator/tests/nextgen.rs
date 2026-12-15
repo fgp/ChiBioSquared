@@ -49,7 +49,7 @@ impl Run {
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, od);
         let c = rig.coordinator();
-        c.join(rig.scripts(scripts)).unwrap();
+        rig.join_and_run(&c, rig.scripts(scripts), &[]);
         if scripts.iter().any(|(n, _)| *n == "turbidostat") {
             let owner = if scripts.iter().any(|(n, _)| *n == "chemostat") { "chemostat" } else { "turbidostat" };
             c.store().write(&format!("{owner}.flow"), Value::Float(flow), crate::store::Writer::Api).unwrap();
@@ -67,7 +67,7 @@ impl Run {
     }
 
     fn calibrate(&self) {
-        self.c.set_variable(&chibio_api::vars::VarName::new("od.calibrate").unwrap(), Value::Bool(true)).unwrap();
+        self.c.set_value("var/od.calibrate", PlainValue::Bool(true)).unwrap();
     }
 
     fn is(&self, name: &str) -> bool {
@@ -355,7 +355,7 @@ fn nextgen_od_calibrates_first() {
     r.rig.sim.set_temp(Slot::M0, 30.0);
     r.c.deactivate_script("od").unwrap();
     assert!(matches!(
-        r.c.set_variable(&chibio_api::vars::VarName::new("od.calibrate").unwrap(), Value::Bool(true)),
+        r.c.set_value("var/od.calibrate", PlainValue::Bool(true)),
         Err(chibio_api::control::ControlError::InvalidState { .. })
     ));
     r.c.activate_script("od").unwrap();
@@ -504,14 +504,17 @@ fn nextgen_owned_variables_go_back() {
     let target = f(&c, "turbidostat.target");
     assert!(target != 0.45, "{target}");
     for n in ["turbidostat.target", "chemostat.pump1_rate", "chemostat.pump2_rate"] {
-        let name = chibio_api::vars::VarName::new(n).unwrap();
-        let e = c.set_variable(&name, Value::Float(0.3));
+        let e = c.store().write(n, Value::Float(0.3), Writer::Api);
         assert!(matches!(e, Err(chibio_api::control::ControlError::ResourceBusy { .. })), "{n}: {e:?}");
     }
 
+    // A clean shutdown switches the scripts off (the owned variables go
+    // back, also in the committed state); the resume switches them on
+    // again, and the zigzag sets the target at its next reading.
     rig.shutdown(c);
     let c = rig.coordinator();
-    rig.run_for(30.0);
+    rig.resume(&c);
+    rig.run_for(150.0);
     assert_eq!(c.store().script_owner_of("turbidostat.target").as_deref(), Some("zigzag"));
     assert!(f(&c, "turbidostat.target") != 0.45);
     c.deactivate_script("zigzag").unwrap();
@@ -565,7 +568,7 @@ fn nextgen_chemostat_after_a_pause() {
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, 0.7);
         let c = rig.coordinator();
-        c.join(rig.scripts(CHEMOSTAT)).unwrap();
+        rig.join_and_run(&c, rig.scripts(CHEMOSTAT), &[]);
         rig.start(&c, CHEMOSTAT);
         let r = Run { rig, c };
         r.set("od.zero", Value::Float(20_000.0));

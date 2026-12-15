@@ -6,8 +6,8 @@
 //!   `health` (the supervisor's only).
 //! * [`ReactorsApi`] (`reactors.json.sock`): every row of the reactor's
 //!   table, the device as an extra first argument; not the calls that only
-//!   the stack makes (today the supervisor's `join_experiment` and
-//!   `leave_experiment`).
+//!   the stack makes (the lifecycle: `join`, `resume`, `run`, `stop`;
+//!   until WP13b3 the supervisor's, then the manager's own).
 //! * [`ControlApi`] (`control.json.sock`): the supervisor's table, and the
 //!   manager's own calls ([`crate::local`]).
 //!
@@ -59,14 +59,20 @@ macro_rules! tarpc_rows {
         $crate::api::tarpc_rows!(@m $tag $h $acc $($rest)*);
     };
     // Not exposed: the HAL's health is the supervisor's; the reactor's
-    // experiment calls are the stack's.
+    // lifecycle calls are the stack's.
     (@m hal $h:tt $acc:tt $(#[$mm:meta])* $id:literal health $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
         $crate::api::tarpc_rows!(@m hal $h $acc $($rest)*);
     };
-    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal join_experiment $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal join $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
-    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal leave_experiment $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal resume $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+        $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
+    };
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal run $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+        $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
+    };
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal stop $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
     // A reactor's row: the device first.

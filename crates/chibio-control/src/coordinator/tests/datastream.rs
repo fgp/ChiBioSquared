@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use chibio_api::control::ReactorControl;
 use chibio_api::stream::{ListenRequest, PlainValue, StreamItem, keys};
 use chibio_api::vars::Value;
 use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
@@ -75,18 +74,27 @@ fn an_idle_reactors_state_is_relayed_and_never_written() {
     drop(c);
 }
 
+/// `stop` sends the last values and events and a commit checkpoint with
+/// `sync` before the run keys go: the final state is the committed one.
 #[test]
-fn the_leave_commits_and_then_removes_the_run_keys() {
+fn stop_commits_and_then_removes_the_run_keys() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
-    rig.drive(|| c.leave_experiment().unwrap());
+    rig.leave(&c);
     let st = db_state(&rig);
     assert_eq!(st[keys::RUN_EXPERIMENT], PlainValue::String(rig.exp.folder.clone()));
-    assert!(!st.contains_key("run/active/probe"), "the leave's state: every script off");
+    assert_eq!(st["var/probe.n"], PlainValue::Int(2), "{st:?}");
+    assert_eq!(st["script/probe/n"], PlainValue::Int(2));
+    assert!(st.contains_key("run/active/probe"), "{st:?}");
+    // The idle state follows, relayed and never written.
     let rel = relayed(&rig, Duration::from_millis(300));
     assert!(!rel.contains_key(keys::RUN_EXPERIMENT), "relayed: idle");
+    assert!(!rel.contains_key("var/probe.n"));
+    assert_eq!(db_state(&rig), st);
+    // A stale `stop` (another generation) is refused; in `idle` it is a no-op.
+    assert!(c.stop(&rig.exp.folder, 1).is_ok());
 }
 
 #[test]

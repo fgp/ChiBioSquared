@@ -10,18 +10,18 @@
 //! where they are, with the HAL client's own per-thread connection.
 //!
 //! **Deadlines.** `read` and `mutate` requests already past their deadline
-//! don't run ([`answer_sync`]). The lifecycle calls that start something
-//! (`join`, `join_experiment`) are `always`, and carry the caller's
-//! absolute deadline into the lifecycle lock (`life_by`): one that waited
-//! for the lock past its deadline (the caller was told `Timeout`) does
-//! nothing. Deactivations and `leave_experiment` switch things off and
-//! always run.
+//! don't run ([`answer_sync`]). `join` and `resume` are `always`, and carry
+//! the caller's absolute deadline into the lifecycle lock (`life_by`): one
+//! that waited for the lock past its deadline (the caller was told
+//! `Timeout`) does nothing. `run`, `stop` and the deactivations always run
+//! (the generation check stops a stale one).
 
 use std::path::Path;
 use std::sync::Arc;
 
-use chibio_api::control::{ConfigCheck, ControlError, MeasureResult, PingInfo, ReactorControl, ReactorStatus};
+use chibio_api::control::{ControlError, LifecycleState, MeasureResult, PingInfo, ReactorControl, ReactorStatus};
 use chibio_api::ids::DeviceId;
+use chibio_api::stream::PlainValue;
 use chibio_api::vars::{Value, VarSnapshot};
 use chibio_cq::service::{Call, Reply, answer_sync};
 use chibio_cq::services::reactor::{self as wire, Ops};
@@ -53,8 +53,11 @@ impl Ops for Served {
     fn variables(&self, call: Call<wire::variables::Request>, reply: R<VarSnapshot>) {
         answer_sync(call, reply, |_| self.0.variables())
     }
-    fn set_variable(&self, call: Call<wire::set_variable::Request>, reply: R<Value>) {
-        answer_sync(call, reply, |a| self.0.set_variable(&a.name, a.value))
+    fn lifecycle_state(&self, call: Call<wire::lifecycle_state::Request>, reply: R<LifecycleState>) {
+        answer_sync(call, reply, |_| self.0.lifecycle_state())
+    }
+    fn set_value(&self, call: Call<wire::set_value::Request>, reply: R<PlainValue>) {
+        answer_sync(call, reply, |a| self.0.set_value(&a.key, a.value))
     }
     fn manual_set(&self, call: Call<wire::manual_set::Request>, reply: R<Value>) {
         answer_sync(call, reply, |a| self.0.manual_set(&a.session, &a.name, a.value))
@@ -71,12 +74,22 @@ impl Ops for Served {
     fn join(&self, call: Call<wire::join::Request>, reply: R<()>) {
         let by = call.deadline_instant();
         answer_sync(call, reply, |a| match by {
-            Some(by) => self.0.join_run_by(a.config, by),
-            None => self.0.join(a.config),
+            Some(by) => self.0.join_by(a.request, by),
+            None => self.0.join(a.request),
         })
     }
-    fn validate_config(&self, call: Call<wire::validate_config::Request>, reply: R<ConfigCheck>) {
-        answer_sync(call, reply, |a| self.0.validate_config(a.config))
+    fn resume(&self, call: Call<wire::resume::Request>, reply: R<()>) {
+        let by = call.deadline_instant();
+        answer_sync(call, reply, |a| match by {
+            Some(by) => self.0.resume_by(a.chunk, by),
+            None => self.0.resume(a.chunk),
+        })
+    }
+    fn run(&self, call: Call<wire::run::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.0.run(a.request))
+    }
+    fn stop(&self, call: Call<wire::stop::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.0.stop(&a.experiment, a.generation))
     }
     fn activate_script(&self, call: Call<wire::activate_script::Request>, reply: R<()>) {
         // (Takes ownership and starts a thread: quick, so no deadline of
@@ -88,16 +101,6 @@ impl Ops for Served {
     }
     fn deactivate_all(&self, call: Call<wire::deactivate_all::Request>, reply: R<()>) {
         answer_sync(call, reply, |_| self.0.deactivate_all())
-    }
-    fn join_experiment(&self, call: Call<wire::join_experiment::Request>, reply: R<()>) {
-        let by = call.deadline_instant();
-        answer_sync(call, reply, |a| match by {
-            Some(by) => self.0.join_by(a.experiment, by),
-            None => self.0.join_experiment(a.experiment),
-        })
-    }
-    fn leave_experiment(&self, call: Call<wire::leave_experiment::Request>, reply: R<()>) {
-        answer_sync(call, reply, |_| self.0.leave_experiment())
     }
     fn measure(&self, call: Call<wire::measure::Request>, reply: R<MeasureResult>) {
         answer_sync(call, reply, |a| self.0.measure(a.request))

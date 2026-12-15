@@ -47,7 +47,6 @@ fn the_activation_check_is_read_only() {
         ("a persist write", "persist.m = 1;"),
         ("emit", "emit(\"hello\");"),
         ("a measurement", "measure(#{ od: 1 }, \"tick\");"),
-        ("record", "record(#{ a: 1.0 });"),
     ] {
         let src = format!(
             r#"export("x", #{{ default: 0.0 }}); own(["stir"]); state.n = 0; persist.m = 0;

@@ -1,26 +1,20 @@
 //! Where the runtime sends data: the [`Recorder`] trait. The coordinator's
 //! data sink implements it; [`MemoryRecorder`] is a test implementation.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use chibio_api::control::HandlerRun;
-use chibio_api::vars::Value;
 
 /// Receives what scripts and the runtime produce (docs/design.md, "Records").
 ///
 /// Called from script threads (and the runtime's monitor thread). Must be
 /// quick and must not block on a script (it may buffer).
 pub trait Recorder: Send + Sync {
-    /// A sample record: `values` are keyed `<script>.<key>` (from
-    /// `record(#{..})`). `source` is the script name.
-    fn sample(&self, source: &str, values: BTreeMap<String, Value>);
     /// An event record (`chibio_api::data::events`), e.g. `script_error`
     /// (source: the script).
     fn event(&self, source: &str, event: &str, data: serde_json::Value);
-    /// A handler run finished (ok or not). The coordinator uses this to mark
-    /// the checkpoint dirty (after a commit) and to write the `record`-flagged
-    /// variables of the script.
+    /// A handler run finished (ok or not). The coordinator sends the
+    /// script's changed keys and a checkpoint.
     fn run_finished(&self, _script: &str, _run: &HandlerRun) {}
 }
 
@@ -29,17 +23,12 @@ pub trait Recorder: Send + Sync {
 pub struct NullRecorder;
 
 impl Recorder for NullRecorder {
-    fn sample(&self, _source: &str, _values: BTreeMap<String, Value>) {}
     fn event(&self, _source: &str, _event: &str, _data: serde_json::Value) {}
 }
 
 /// One entry of a [`MemoryRecorder`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Recorded {
-    Sample {
-        source: String,
-        values: BTreeMap<String, Value>,
-    },
     Event {
         source: String,
         event: String,
@@ -85,17 +74,6 @@ impl MemoryRecorder {
             .collect()
     }
 
-    /// Samples.
-    pub fn samples(&self) -> Vec<(String, BTreeMap<String, Value>)> {
-        self.entries()
-            .into_iter()
-            .filter_map(|r| match r {
-                Recorded::Sample { source, values } => Some((source, values)),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Finished runs of `script`.
     pub fn runs(&self, script: &str) -> Vec<HandlerRun> {
         self.entries()
@@ -116,12 +94,6 @@ impl MemoryRecorder {
 }
 
 impl Recorder for MemoryRecorder {
-    fn sample(&self, source: &str, values: BTreeMap<String, Value>) {
-        self.push(Recorded::Sample {
-            source: source.into(),
-            values,
-        });
-    }
     fn event(&self, source: &str, event: &str, data: serde_json::Value) {
         self.push(Recorded::Event {
             source: source.into(),

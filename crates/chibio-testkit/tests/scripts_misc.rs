@@ -479,7 +479,7 @@ fn nothing_leased() -> Cond {
     cond("no HAL lease is held", |cx| lease_count(cx) == Some(0))
 }
 fn left_the_experiment() -> Cond {
-    cond("the reactor has left the experiment", |cx| cx.reactor_obs(cx.reactor).is_some_and(|o| !o.status.joined))
+    cond("the reactor has left the experiment", |cx| cx.reactor_obs(cx.reactor).is_some_and(|o| o.status.run_state == chibio_api::control::RunState::Idle))
 }
 
 #[test]

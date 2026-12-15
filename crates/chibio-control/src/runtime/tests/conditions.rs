@@ -64,7 +64,7 @@ fn released_waits_for_the_handlers_of_the_event() {
     let slow = r#"on(event("o.go"), "fire"); fn fire(info) { test_block(3.0); hold("o.go", 9.0); on(after(8.0), "end"); }
                   fn end(info) { release("o.go"); }"#;
     let limits = Limits { max_run: Duration::from_secs(100), ..Limits::default() };
-    let h = harness_with(limits, true);
+    let h = harness_with(limits);
     h.run(&[("o", OWNER), ("s", slow)]);
     h.adv(8.5);
     assert!(log(&h).is_empty(), "{:?}", log(&h));
@@ -192,10 +192,10 @@ fn a_hold_expires_during_a_pause() {
     assert_eq!(log(&h), [20.0]);
 }
 
-/// After a restart the holds are gone (what they waited for may be lost
-/// too), and the condition is released at once.
+/// After a restart the holds are gone, and so is the pending condition
+/// (it lives in memory like the events): no release handler runs.
 #[test]
-fn a_restart_releases() {
+fn a_restart_loses_holds_and_conditions() {
     let a = holder(9.0);
     let h = run(&[("o", OWNER), ("a", &a)]);
     h.adv(4.0);
@@ -203,11 +203,10 @@ fn a_restart_releases() {
     drop(h);
     let h = harness();
     h.load(&[("o", OWNER), ("a", &a)]).unwrap();
-    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap), clock_unconfirmed: false }).unwrap();
-    h.adv(30.0);
-    assert_eq!(log(&h), [5.0]);
-    h.adv(40.0); // and the next one works
-    assert_eq!(log(&h), [5.0, 70.0]);
+    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap) }).unwrap();
+    activate_all(&h.host);
+    h.adv(100.0);
+    assert!(log(&h).is_empty());
     assert!(h.errors("o").is_empty() && h.errors("a").is_empty());
 }
 
@@ -293,7 +292,7 @@ fn a_clearing_tick_drops_what_is_older() {
     drop(h);
     let h = harness();
     h.load(&[("a", a), ("o", O)]).unwrap();
-    h.host.start(StartOptions { t_exp: 600.0, restore: Some(snap), clock_unconfirmed: false }).unwrap();
+    h.host.start(StartOptions { t_exp: 600.0, restore: Some(snap) }).unwrap();
     h.adv(2.0);
     assert_eq!(h.state("o")["old"], 0);
     h.adv(5.0);

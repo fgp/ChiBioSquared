@@ -31,7 +31,7 @@ fn every_part_is_delivered() {
     h.reactor.set_spectrum_fn(|r| vec![6500; r.bands.len()]);
     h.run(&[(
         "m",
-        r#"on(every(60.0), "run");
+        r#"on(every(60.0), "run"); state.r = #{};
            fn run(info) {
                measure(#{
                    od: 2, temperatures: true,
@@ -44,28 +44,27 @@ fn every_part_is_delivered() {
            fn done(info, result) {
                let r = result;
                if info.error != () { throw info.error; }
-               record(#{ od: r.od[1], n: r.od.len(), ir: r.temperatures.ir, glitch: r.temperatures.ir_glitch,
+               state.r = #{ od: r.od[1], n: r.od.len(), ir: r.temperatures.ir, glitch: r.temperatures.ir_glitch,
                          base: r.fp.a[0], emission: r.fp.a[1], len: r.fp.b.len(),
                          nm510: r.spectra.dark.nm510, nir: r.spectra.lit.NIR,
-                         now: now(), time: info.time });
+                         now: now(), time: info.time };
            }"#,
     )]);
-    assert!(h.rec.samples().is_empty());
+    assert_eq!(h.state("m")["r"], serde_json::json!({}));
     assert_eq!(h.status("m").state, ScriptState::Idle, "the script does not wait");
     h.adv(1.0); // 0.25 s between the OD readings
     assert!(h.errors("m").is_empty(), "{:?}", h.errors("m"));
-    let s = h.rec.samples();
-    assert_eq!(s.len(), 1);
-    let v = |k: &str| s[0].1[&format!("m.{k}")].clone();
-    assert_eq!(v("od"), Value::Float(6500.0));
-    assert_eq!(v("n"), Value::Int(2));
-    assert_eq!(v("ir"), Value::Float(26.0));
-    assert_eq!(v("glitch"), Value::Bool(false));
-    assert_eq!(v("base"), Value::Float(6500.0));
-    assert_eq!(v("emission"), Value::Float(6500.0));
-    assert_eq!(v("len"), Value::Int(1));
-    assert_eq!(v("nm510"), Value::Int(6500));
-    assert_eq!(v("nir"), Value::Int(6500));
+    let r = h.state("m")["r"].clone();
+    let v = |k: &str| r[k].clone();
+    assert_eq!(v("od"), serde_json::json!(6500.0));
+    assert_eq!(v("n"), serde_json::json!(2));
+    assert_eq!(v("ir"), serde_json::json!(26.0));
+    assert_eq!(v("glitch"), serde_json::json!(false));
+    assert_eq!(v("base"), serde_json::json!(6500.0));
+    assert_eq!(v("emission"), serde_json::json!(6500.0));
+    assert_eq!(v("len"), serde_json::json!(1));
+    assert_eq!(v("nm510"), serde_json::json!(6500));
+    assert_eq!(v("nir"), serde_json::json!(6500));
     for k in ["now", "time"] {
         assert!((v(k).as_f64().unwrap() - 0.25).abs() < 1e-6, "{k} {:?}", v(k));
     }
@@ -266,24 +265,11 @@ fn a_restart_loses_the_result() {
     drop(h);
     let h = harness();
     h.load(&[("m", ONE)]).unwrap();
-    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap), clock_unconfirmed: false }).unwrap();
+    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap) }).unwrap();
     h.adv(90.0);
     assert!(log(&h).is_empty());
     h.adv(10.0); // the timer, at 100 s
     assert_eq!(log(&h).len(), 1);
-}
-
-/// A shift of experiment time moves a waiting result with the timers.
-#[test]
-fn a_time_shift_moves_a_waiting_result() {
-    let h = harness();
-    h.run(&[("m", ONE)]);
-    h.host.pause();
-    h.adv(5.0);
-    h.host.shift_exp_time(1000.0);
-    h.host.resume();
-    h.settle();
-    assert_eq!(log(&h), [serde_json::json!([1005.0, 1001.0, 5, null])]);
 }
 
 #[test]

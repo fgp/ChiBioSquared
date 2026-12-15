@@ -113,8 +113,10 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     assert!(h.errors("v")[0].contains("top level"), "{:?}", h.errors("v"));
 }
 
+/// Queued events live only in memory: a restart loses them (the `every`
+/// timers go on).
 #[test]
-fn pending_events_survive_a_restart() {
+fn pending_events_are_lost_at_a_restart() {
     let h = harness();
     h.load(&[("src", SRC), ("sub", SUB)]).unwrap();
     h.host.start(StartOptions::default()).unwrap();
@@ -122,10 +124,7 @@ fn pending_events_survive_a_restart() {
     h.activate("src");
     h.adv(2.0); // `later` (due at 5) is queued for `sub`
     let snap = h.host.snapshot();
-    let queued: Vec<_> = snap.timers["sub"].iter().filter(|t| t.event.is_some()).collect();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].event.as_deref(), Some("src.later"));
-    assert_eq!(queued[0].next_due_exp_s, 5.0);
+    assert!(snap.timers.values().flatten().all(|t| t.event.is_none()), "{:?}", snap.timers);
     drop(h);
 
     let h = harness();
@@ -135,13 +134,15 @@ fn pending_events_survive_a_restart() {
         .unwrap();
     h.settle();
     h.adv(1.0);
+    assert_eq!(h.state("sub")["log"].as_array().unwrap().len(), 1, "`later` is gone");
+    h.adv(35.0);
     let log = h.state("sub")["log"].clone();
-    // Delivered at once after the resume, 25 s late (now() − info.time).
-    assert_eq!(log[1], serde_json::json!(["later", "src.later", "src", 5.0, 30.0]));
+    assert_eq!(log[1], serde_json::json!(["ticked", "src.ticked", "src", 60.0, 60.0]));
+    assert_eq!(log[2], serde_json::json!(["later", "src.later", "src", 65.0, 65.0]));
 }
 
 /// Events and one-shots carry arguments. Each subscriber gets its own copy
-/// of as many as its handler takes; they wait in the checkpoint with the event.
+/// of as many as its handler takes.
 const ARGS: &str = r#"
 declare_event("full");
 declare_event("empty");
@@ -171,18 +172,7 @@ fn handle_shot(info, a, b, c, d) { state.log.push(["shot", info.time, a, b, c, d
 fn events_and_one_shots_carry_arguments() {
     let h = harness();
     h.run(&[("src", ARGS)]);
-    h.adv(1.0);
-    // The pending ones survive a restart with their arguments.
-    let snap = h.host.snapshot();
-    let json = serde_json::to_string(&snap.timers).unwrap();
-    let snap = RestoreData { timers: serde_json::from_str(&json).unwrap(), ..snap };
-    assert!(h.errors("src").is_empty(), "{:?}", h.errors("src"));
-    drop(h);
-    let h = harness();
-    h.load(&[("src", ARGS)]).unwrap();
-    h.host.start(StartOptions { t_exp: 1.0, restore: Some(snap), clock_unconfirmed: false }).unwrap();
-    h.settle();
-    h.adv(40.0);
+    h.adv(41.0);
     assert!(h.errors("src").is_empty(), "{:?}", h.errors("src"));
     assert_eq!(
         h.state("src")["log"],
@@ -218,7 +208,7 @@ fn event_arguments_are_checked() {
     for (call, want) in [
         (r#"emit("x", || 1)"#, "not plain data"),
         (r#"emit("x", 0.0 / 0.0)"#, "not a finite number"),
-        (r#"let s = "0123456789"; for i in 0..11 { s += s; } emit("x", s)"#, "at most 16384"),
+        (r#"let s = "0123456789"; for i in 0..11 { s += s; } emit("x", s)"#, "at most 2048"),
         (r#"own_pulse(#{ args: [1] })"#, "args go with the event"),
         (r#"own_pulse(#{ done: "x", args: 1 })"#, "args must be an array"),
         (r#"own_pulse(#{ done: "x", args: [1, 2, 3, 4, 5] })"#, "at most 4 arguments"),
@@ -248,15 +238,14 @@ fn event_arguments_are_checked() {
 #[test]
 fn time_stands_still_during_a_run() {
     let limits = Limits { max_run: Duration::from_secs(100), ..Limits::default() };
-    let h = harness_with(limits, true);
+    let h = harness_with(limits);
     h.run(&[(
         "t",
         r#"declare_event("x"); on(after(1.0), "run"); on(event("t.x"), "x"); state.log = [];
            fn run(info) {
                let a = now();
-               let w = wall_now();
                test_block(5.0);
-               state.log.push([a, now(), wall_now() - w, info.time]);
+               state.log.push([a, now(), info.time]);
                emit("x");
                on(after(2.0), "shot");
                on(after(8.0), "shot");
@@ -269,7 +258,7 @@ fn time_stands_still_during_a_run() {
     assert_eq!(
         h.state("t")["log"],
         serde_json::json!([
-            [1.0, 1.0, 0, 1.0],
+            [1.0, 1.0, 1.0],
             ["x", 1.0, 6.0],
             ["shot", 3.0, 6.0],
             ["shot", 9.0, 9.0],

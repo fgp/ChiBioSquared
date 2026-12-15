@@ -844,7 +844,7 @@ impl Invariant for V10 {
         let period = cx.cfg.cycle_period_s;
         for (i, r) in cx.obs.reactors.iter().enumerate() {
             let at = |m: String| viol(Inv::V10, Some(i), t_end, m);
-            if r.status.run_state != RunState::Joined {
+            if r.status.run_state != RunState::Running {
                 out.push(at(format!("run state {:?} after the faults ended at t={last_clear:.0}", r.status.run_state)));
             }
             if let (Some(base), Some(h)) = (self.baseline_leases[i], &r.hal) {
@@ -917,7 +917,7 @@ impl Invariant for V13 {
                     out.push(viol(Inv::V13, Some(i), t, format!("HAL state {:?} on a reactor no fault touched", h.state)));
                 }
             }
-            if cx.faults.first_inject.is_some() && !matches!(r.status.run_state, RunState::Joined) && self.reported.insert((i, "run")) {
+            if cx.faults.first_inject.is_some() && !matches!(r.status.run_state, RunState::Running) && self.reported.insert((i, "run")) {
                 out.push(viol(Inv::V13, Some(i), t, format!("run state {:?} on a reactor no fault touched", r.status.run_state)));
             }
         }

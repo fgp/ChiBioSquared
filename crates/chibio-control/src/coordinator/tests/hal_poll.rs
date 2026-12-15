@@ -145,8 +145,7 @@ fn flaky_run(rig: &Rig) -> (Arc<Coordinator>, Arc<Script>) {
         inner: rig.hal.clone(),
         script: script.clone(),
     });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone(), rig.link()).unwrap();
-    c.join_current().unwrap();
+    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.link()).unwrap();
     rig.settle();
     rig.start(&c, &[("probe", PROBE)]);
     (c, script)
@@ -168,7 +167,7 @@ fn failed_hal_polls_below_the_limit_do_not_pause() {
     assert!(script.info_errors.lock().unwrap().is_empty(), "polled");
     assert_eq!(unavailable_events(&rig, &c), 0);
     assert!(
-        matches!(c.status().unwrap().run_state, RunState::Joined),
+        matches!(c.status().unwrap().run_state, RunState::Running),
         "{:?}",
         c.status().unwrap().run_state
     );
@@ -192,7 +191,7 @@ fn three_failed_hal_polls_pause_and_the_run_resumes() {
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "device_unavailable").len(), 1);
     assert_eq!(events(&recs, "device_ready").len(), 1);
-    assert!(matches!(c.status().unwrap().run_state, RunState::Joined));
+    assert!(matches!(c.status().unwrap().run_state, RunState::Running));
     rig.crash(c);
 }
 
@@ -227,7 +226,7 @@ fn a_hal_restart_is_reapplied_once_with_or_without_a_pause() {
             .collect();
         assert_eq!(reapplied.len(), 1, "{failures} failed polls");
         assert_eq!(unavailable_events(&rig, &c), usize::from(failures >= 3));
-        assert!(matches!(c.status().unwrap().run_state, RunState::Joined));
+        assert!(matches!(c.status().unwrap().run_state, RunState::Running));
         rig.crash(c);
     }
 }

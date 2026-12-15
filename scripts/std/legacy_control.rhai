@@ -118,7 +118,7 @@ export("thermostat_target", #{ unit: "°C", min: 0.0, max: 65.0, default: 37.0, 
 // DEVIATION: legacy's "Experiment stop" also switches this off; a script cannot write its inputs.
 export("od_on", #{ direction: "input", default: false, label: "OD regulation", group: "Regulation",
                    description: "turbidostat, or chemostat if that is on too; off: pumps off" });
-export("od_target", #{ unit: "OD", min: 0.0, max: 10.0, default: 0.5, direction: "bidirectional", label: "OD target", plot: "OD", overview: true,
+export("od_target", #{ record: true, unit: "OD", min: 0.0, max: 10.0, default: 0.5, direction: "bidirectional", label: "OD target", plot: "OD", overview: true,
                        group: "Regulation", step: 0.05, precision: 3 });
 // DEVIATION: at least 1 ml; legacy accepted 0 and crashed (division by zero).
 export("volume", #{ direction: "input", unit: "ml", min: 1.0, max: 50.0, default: 20.0, label: "Culture volume", group: "Regulation", step: 1.0 });
@@ -138,13 +138,13 @@ export("zigzag_width", #{ direction: "input", min: 0.0, max: 1.0, default: 0.04,
 // motor from stalling (e.g. if it is started at an initial power of 0.3)". The HAL does this.
 export("stir_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.5, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
 
-export("od_zero", #{ min: 0.0, max: 100000.0, default: 65000.0, direction: "bidirectional", label: "OD zero (raw)", group: "OD calibration",
+export("od_zero", #{ record: true, min: 0.0, max: 100000.0, default: 65000.0, direction: "bidirectional", label: "OD zero (raw)", group: "OD calibration",
                      precision: 0, description: "raw reading at OD 0" });
 export("calibrate_od", #{ unit: "OD", min: -1.0, max: 100.0, default: -1.0, direction: "bidirectional", persist: false,
                           label: "Calibrate: OD now in the vial", group: "OD calibration", precision: 3,
                           description: "write the OD of the vial's content: od_zero is set from the last reading (then back to -1)" });
 
-export("light_on", #{ direction: "input", default: false, label: "Light", group: "Light",
+export("light_on", #{ record: true, direction: "input", default: false, label: "Light", group: "Light",
                       description: "on from the measurement to the end of the cycle" });
 export("light_led", #{ direction: "input", default: "LEDD", label: "LED", group: "Light",
                        choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LEDV", "LASER650"] });
@@ -178,23 +178,25 @@ export("fp3_emit2_band", #{ direction: "input", default: "nm670", label: "Emissi
 export("fp3_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 3" });
 
 // ---- results ----
+// DEVIATION: the history of a cycle comes from the variables marked `record: true` (the results,
+// the OD target, the OD zero and the light), not from legacy's CSV row (csvData, app.py:1809).
 
-export("od", #{ default: 0.0, unit: "OD", label: "OD", group: "Measurements", plot: "OD", overview: true, precision: 3 });
+export("od", #{ default: 0.0, record: true, unit: "OD", label: "OD", group: "Measurements", plot: "OD", overview: true, precision: 3 });
 export("od_raw", #{ default: 65000.0, label: "OD raw reading", group: "Measurements", precision: 0 });
-export("growth_rate", #{ default: 2.0, unit: "1/h", label: "Growth rate", plot: "Growth rate", group: "Measurements", precision: 3,
+export("growth_rate", #{ default: 2.0, record: true, unit: "1/h", label: "Growth rate", plot: "Growth rate", group: "Measurements", precision: 3,
                          description: "zigzag estimate" });
-export("pump1_rate", #{ default: 0.0, persist: false, label: "Pump 1 rate", plot: "Pumps", group: "Measurements", precision: 4 });
-export("pump2_rate", #{ default: 0.0, persist: false, label: "Pump 2 rate", plot: "Pumps", group: "Measurements", precision: 4 });
-export("cycles", #{ default: 0, label: "Cycles", group: "Measurements" });
-export("fp1_base", #{ default: 0.0, label: "FP 1 base", group: "FP 1", precision: 1 });
-export("fp1_emit1", #{ default: 0.0, label: "FP 1 emission 1", group: "FP 1", plot: "Fluorescence", precision: 4 });
-export("fp1_emit2", #{ default: 0.0, label: "FP 1 emission 2", group: "FP 1", plot: "Fluorescence", precision: 4 });
-export("fp2_base", #{ default: 0.0, label: "FP 2 base", group: "FP 2", precision: 1 });
-export("fp2_emit1", #{ default: 0.0, label: "FP 2 emission 1", group: "FP 2", plot: "Fluorescence", precision: 4 });
-export("fp2_emit2", #{ default: 0.0, label: "FP 2 emission 2", group: "FP 2", plot: "Fluorescence", precision: 4 });
-export("fp3_base", #{ default: 0.0, label: "FP 3 base", group: "FP 3", precision: 1 });
-export("fp3_emit1", #{ default: 0.0, label: "FP 3 emission 1", group: "FP 3", plot: "Fluorescence", precision: 4 });
-export("fp3_emit2", #{ default: 0.0, label: "FP 3 emission 2", group: "FP 3", plot: "Fluorescence", precision: 4 });
+export("pump1_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 1 rate", plot: "Pumps", group: "Measurements", precision: 4 });
+export("pump2_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 2 rate", plot: "Pumps", group: "Measurements", precision: 4 });
+export("cycles", #{ default: 0, record: true, label: "Cycles", group: "Measurements" });
+export("fp1_base", #{ default: 0.0, record: true, label: "FP 1 base", group: "FP 1", precision: 1 });
+export("fp1_emit1", #{ default: 0.0, record: true, label: "FP 1 emission 1", group: "FP 1", plot: "Fluorescence", precision: 4 });
+export("fp1_emit2", #{ default: 0.0, record: true, label: "FP 1 emission 2", group: "FP 1", plot: "Fluorescence", precision: 4 });
+export("fp2_base", #{ default: 0.0, record: true, label: "FP 2 base", group: "FP 2", precision: 1 });
+export("fp2_emit1", #{ default: 0.0, record: true, label: "FP 2 emission 1", group: "FP 2", plot: "Fluorescence", precision: 4 });
+export("fp2_emit2", #{ default: 0.0, record: true, label: "FP 2 emission 2", group: "FP 2", plot: "Fluorescence", precision: 4 });
+export("fp3_base", #{ default: 0.0, record: true, label: "FP 3 base", group: "FP 3", precision: 1 });
+export("fp3_emit1", #{ default: 0.0, record: true, label: "FP 3 emission 1", group: "FP 3", plot: "Fluorescence", precision: 4 });
+export("fp3_emit2", #{ default: 0.0, record: true, label: "FP 3 emission 2", group: "FP 3", plot: "Fluorescence", precision: 4 });
 
 // ---- private memory: `persist` is what legacy kept in sysData across a stop and start ----
 
@@ -541,7 +543,6 @@ fn handle_pumped_out(info, thread) {
     if persist.time_record.len() > 2 { persist.time_record.remove(0); }
     persist.pump1_record.push(state.pump1);
     if persist.pump1_record.len() > 10 { persist.pump1_record.remove(0); }
-    record_cycle();
 
     // legacy: "Now we run this function again if the automated experiment is still going."
     // QUIRK: no wait for mixing if the cycle took longer than 60 s.
@@ -599,24 +600,6 @@ fn export_fp(fp, counts) {
     legacy_control[fp + "_base"] = base;
     legacy_control[fp + "_emit1"] = emit1;
     legacy_control[fp + "_emit2"] = emit2;
-}
-
-// DEVIATION: the row holds the results only; legacy's CSV also logs the set-points of all LEDs etc.
-// The data row of a cycle (csvData, app.py:1809, and the records for plotting).
-fn record_cycle() {
-    let row = #{ od: legacy_control.od, cycles: legacy_control.cycles, pump1_rate: state.pump1, pump2_rate: state.pump2,
-                 od_target: 0.0, growth_rate: 0.0, zigzag_target: persist.zigzag_target,
-                 od_zero: legacy_control.od_zero, light: legacy_control.light_on };
-    if legacy_control.od_on { row.od_target = legacy_control.od_target; }
-    if legacy_control.zigzag_on { row.growth_rate = legacy_control.growth_rate; }
-    for k in 1..4 {
-        let on = legacy_control["fp" + k + "_on"];
-        for s in ["base", "emit1", "emit2"] {
-            let name = "fp" + k + "_" + s;
-            row[name] = if on { legacy_control[name] } else { 0.0 };
-        }
-    }
-    record(row);
 }
 
 // ---------------------------------------------------------------------------

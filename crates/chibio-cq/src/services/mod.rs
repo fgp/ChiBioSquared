@@ -49,8 +49,8 @@ pub mod prelude {
     pub use chibio_api::clock::EpochMs;
     pub use chibio_api::control::{
         ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-        ExportResult, LibraryEntry, MeasureRequest, MeasureResult, PingInfo, PresenceNotice, ReactorStatus, RunConfig,
-        ScriptInfo,
+        ExportResult, JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
+        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
@@ -60,7 +60,9 @@ pub mod prelude {
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
-    pub use chibio_api::stream::{DataloggerLiveness, EventBatch, FlushReport, ListenRequest, StreamItem, ValueBatch};
+    pub use chibio_api::stream::{
+        DataloggerLiveness, EventBatch, FlushReport, ListenRequest, PlainValue, StreamItem, ValueBatch,
+    };
 
     pub use crate::service::deadlines::*;
 
@@ -158,9 +160,12 @@ macro_rules! hal_methods {
     };
 }
 
-/// A reactor process's method table (docs/rpc-methods.md, "Reactor";
-/// sockets `reactor-<id>.sock`, `reactor-<id>.ext.sock`). Removed, ids
-/// free: `history`, `variable_updates`, `records`, `library`.
+/// A reactor process's method table (docs/rpc-methods.md, "Reactor",
+/// phase B; sockets `reactor-<id>.sock`, `reactor-<id>.ext.sock`).
+/// Removed, ids free: `history`, `variable_updates`, `records`, `library`,
+/// `validate_config` (21), `join_experiment` (25), `leave_experiment`
+/// (26). `status`, `variables` and `script_state` stay until the manager's
+/// `state` replaces them (WP13c).
 #[macro_export]
 macro_rules! reactor_methods {
     ($callback:path $(, $($extra:tt)*)?) => {
@@ -178,8 +183,11 @@ macro_rules! reactor_methods {
             2 status() -> ReactorStatus [Lane(api), read, DEFAULT];
             /// All variables.
             3 variables() -> VarSnapshot [Inline, read, DEFAULT];
-            /// Writes a variable.
-            10 set_variable(name: VarName, value: Value) -> Value [Lane(api), always, DEFAULT];
+            /// The phase, experiment and generation (a snapshot under a
+            /// leaf lock, never the lifecycle lock).
+            4 lifecycle_state() -> LifecycleState [Inline, read, DEFAULT];
+            /// Sets any key but the actuator variables and `status/` keys.
+            10 set_value(key: String, value: PlainValue) -> PlainValue [Lane(api), always, DEFAULT];
             /// Manual control of a raw variable.
             11 manual_set(session: ManualSession, name: VarName, value: Value) -> Value [Lane(api), mutate, DEFAULT];
             /// Gives a raw resource back from a manual session.
@@ -188,21 +196,22 @@ macro_rules! reactor_methods {
             13 manual_keepalive(session: ManualSession) -> Vec<String> [Inline, always, DEFAULT];
             /// A script's committed `state` map.
             14 script_state(script: String) -> JsonMap [Lane(api), read, DEFAULT];
-            /// Joins the current experiment (keeps its own deadline check
-            /// while it waits for the lifecycle lock).
-            20 join(config: RunConfig) -> () [Lane(lifecycle), always, DEFAULT];
-            /// Dry run of `join`'s checks (compiles: not inline).
-            21 validate_config(config: RunConfig) -> ConfigCheck [Lane(api), read, DEFAULT];
+            /// `idle` → `loaded`: reads, checks and compiles the scripts
+            /// (keeps its own deadline check while it waits for the
+            /// lifecycle lock).
+            20 join(request: JoinRequest) -> () [Lane(lifecycle), always, DEFAULT];
             /// Switches a script on.
             22 activate_script(name: String) -> () [Lane(lifecycle), always, DEFAULT];
             /// Switches a script off.
             23 deactivate_script(name: String) -> () [Lane(lifecycle), always, STOP];
             /// Switches every script off.
             24 deactivate_all() -> () [Lane(lifecycle), always, STOP];
-            /// Supervisor → reactor: the experiment is now current.
-            25 join_experiment(experiment: ExperimentRef) -> () [Lane(lifecycle), always, STOP];
-            /// Supervisor → reactor: the experiment ends.
-            26 leave_experiment() -> () [Lane(lifecycle), always, STOP];
+            /// One chunk of the stored state, in `loaded`.
+            27 resume(chunk: ResumeChunk) -> () [Lane(lifecycle), always, DEFAULT];
+            /// `loaded` → `running`: a first start or a resume.
+            28 run(request: RunRequest) -> () [Lane(lifecycle), always, STOP];
+            /// Any phase → `idle`.
+            29 stop(experiment: String, generation: u64) -> () [Lane(lifecycle), always, STOP];
             /// A manual measurement (up to 60 s: a lane of its own).
             30 measure(request: MeasureRequest) -> MeasureResult [Lane(measure), always, MEASURE];
         }

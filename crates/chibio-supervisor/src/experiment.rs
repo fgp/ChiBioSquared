@@ -7,8 +7,12 @@
 //! * the experiments (create, end, notes, delete, export, state), their
 //!   folders and SQLite metadata, the script library (Rhai);
 //! * the thread `sup-experiment`: every `ping_interval` it asks each
-//!   running reactor process for its `status` and brings its experiment in
-//!   line with the current one (`join_experiment` / `leave_experiment`);
+//!   running reactor process for its `status` and `lifecycle_state` and
+//!   brings its experiment in line with the current one, or `stop`s it: a
+//!   device with a stored state in the experiment resumes it
+//!   ([`resume_stored`]), else `join` with the experiment's default
+//!   configuration (else the standard set, nothing active) and a first
+//!   start (`run` without chunks). (The manager's from WP13b3.)
 //!   it opens the current experiment in a (re)started datalogger; every
 //!   60 s the durability tick (`wal_checkpoint(PASSIVE)`) and the newest
 //!   commit time for the clock trust.
@@ -26,16 +30,21 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{
     ControlError, ControlResult, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-    ExportResult, LibraryEntry, ReactorControl, ReactorStatus, RunState, ScriptInfo,
+    ExportResult, JoinRequest, LibraryEntry, LifecyclePhase, LifecycleState, ReactorControl, ReactorStatus,
+    RunConfig, RunRequest, RunState, ScriptInfo, ScriptRow,
 };
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
 use chibio_clock::{Clock, EpochMs};
 use chibio_script::library::ScriptLibrary;
+use chibio_control::coordinator::resume_stored;
 use chibio_control::storage::db::WAL_ALERT_BYTES;
 use chibio_control::storage::{ExperimentStore, Io, Layout, StorageError};
 
 use crate::supervisor::{Config, ReactorChild, Supervisor, lock};
+
+/// The largest `resume` chunk: as large as a message allows.
+const RESUME_CHUNK: usize = usize::MAX;
 
 /// Interval of the newest-commit scan (and the check of the durability
 /// tick).
@@ -47,6 +56,15 @@ fn io_err(e: StorageError) -> ControlError {
         StorageError::Invalid(m) if m == "no current experiment" => ControlError::NoExperiment,
         StorageError::Invalid(m) => ControlError::InvalidArgument { message: m },
         e => ControlError::Io { message: e.to_string() },
+    }
+}
+
+/// Stops the reactor's run if it is in `folder` (any phase but idle).
+fn stop_in(client: &impl ReactorControl, folder: &str) -> ControlResult<()> {
+    let st = client.lifecycle_state()?;
+    match (st.experiment, st.generation) {
+        (Some(e), Some(g)) if e == folder => client.stop(&e, g),
+        _ => Ok(()),
     }
 }
 
@@ -197,12 +215,18 @@ impl Experiments {
         let reactors = sup.running_reactors();
         std::thread::scope(|sc| {
             for r in &reactors {
-                sc.spawn(move || match r.client.with_deadline(chibio_cq::service::deadlines::LIVENESS).status() {
-                    Ok(st) => {
-                        lock(&self.statuses).insert(r.device.clone(), st.clone());
-                        self.reconcile(r, &st);
+                sc.spawn(move || {
+                    let client = r.client.with_deadline(chibio_cq::service::deadlines::LIVENESS);
+                    match client.status() {
+                        Ok(st) => {
+                            lock(&self.statuses).insert(r.device.clone(), st);
+                        }
+                        Err(e) => tracing::debug!(device = %r.device, "status failed: {e}"),
                     }
-                    Err(e) => tracing::debug!(device = %r.device, "status failed: {e}"),
+                    match client.lifecycle_state() {
+                        Ok(l) => self.reconcile(r, &l),
+                        Err(e) => tracing::debug!(device = %r.device, "lifecycle_state failed: {e}"),
+                    }
                 });
             }
         });
@@ -210,29 +234,63 @@ impl Experiments {
 
     /// Brings the process's experiment in line with the current one, and
     /// refreshes the cached device list when a device joined.
-    fn reconcile(&self, r: &ReactorChild, st: &ReactorStatus) {
-        if st.joined
+    fn reconcile(&self, r: &ReactorChild, st: &LifecycleState) {
+        if st.phase == LifecyclePhase::Running
             && let Some(e) = &st.experiment
         {
-            self.note_joined(&e.folder, &r.device);
+            self.note_joined(e, &r.device);
         }
         let Some(_g) = self.exp_read() else { return };
         let current = lock(&self.current).clone();
-        match (&current, &st.experiment) {
-            (Some(c), e) if e.as_ref().map(|e| &e.folder) != Some(&c.folder) => {
-                tracing::info!(device = %r.device, experiment = %c.folder, "telling the reactor to join the current experiment");
-                if let Err(e) = r.client.join_experiment(self.exp_ref(c)) {
-                    tracing::warn!(device = %r.device, "join_experiment failed: {e}");
-                }
+        let in_current = current.as_ref().is_some_and(|c| st.experiment.as_ref() == Some(&c.folder));
+        // Another experiment, an ended one, or a join that never ran
+        // (`loaded`): stop it.
+        if let (Some(e), Some(g)) = (&st.experiment, st.generation)
+            && (!in_current || st.phase == LifecyclePhase::Loaded)
+        {
+            tracing::info!(device = %r.device, experiment = %e, "stopping the reactor's run");
+            if let Err(err) = r.client.stop(e, g) {
+                tracing::warn!(device = %r.device, "stop failed: {err}");
+                return;
             }
-            (None, Some(e)) => {
-                tracing::info!(device = %r.device, experiment = %e.folder, "the reactor still has an ended experiment: leave");
-                if let Err(e) = r.client.leave_experiment() {
-                    tracing::warn!(device = %r.device, "leave_experiment failed: {e}");
-                }
-            }
-            _ => {}
         }
+        if let Some(c) = &current
+            && (!in_current || st.phase == LifecyclePhase::Loaded)
+        {
+            tracing::info!(device = %r.device, experiment = %c.folder, "starting the reactor in the current experiment");
+            if let Err(e) = self.start_reactor(&r.client, &r.device, c) {
+                tracing::warn!(device = %r.device, "starting the run failed: {e}");
+            }
+        }
+    }
+
+    /// Resumes the stored state of `device` in `e`, if it has one; else
+    /// `join` with the experiment's default configuration (else the
+    /// standard set), nothing active, and a first start.
+    fn start_reactor(&self, client: &impl ReactorControl, device: &DeviceId, e: &ExperimentFile) -> ControlResult<()> {
+        let stored = chibio_store_read::DbReader::open(&self.store.db_path(&e.folder))
+            .and_then(|db| db.state(device))
+            .map_err(|err| ControlError::Io { message: format!("reading the stored state of {device}: {err}") })?;
+        if !stored.is_empty() {
+            let state = stored.into_iter().map(|x| (x.key, x.value)).collect();
+            tracing::info!(%device, experiment = %e.folder, "resuming the stored state");
+            return resume_stored(client, self.exp_ref(e), state, RESUME_CHUNK).map(|_| ());
+        }
+        let config = e.default_config.clone().unwrap_or_else(RunConfig::standard);
+        let hashes = self.store.script_hashes(&e.folder).map_err(io_err)?;
+        let scripts = config
+            .scripts
+            .into_iter()
+            .map(|s| {
+                let sha256 = hashes.get(&s.path).cloned().ok_or_else(|| ControlError::NotFound {
+                    what: format!("script {} in the experiment's copy of the library", s.path),
+                })?;
+                Ok(ScriptRow { name: s.name, path: s.path, sha256 })
+            })
+            .collect::<ControlResult<Vec<_>>>()?;
+        let generation = chibio_control::coordinator::random_generation();
+        client.join(JoinRequest { experiment: self.exp_ref(e), generation, scripts, activate: Vec::new() })?;
+        client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0 })
     }
 
     /// The read side of `exp_op`, or `None` while `create_experiment` /
@@ -246,8 +304,8 @@ impl Experiments {
         }
     }
 
-    /// A reactor reports `joined`: its first commit registered it in the
-    /// database; refresh the cached device list.
+    /// A reactor runs in the experiment: its first commit registered it in
+    /// the database; refresh the cached device list.
     fn note_joined(&self, folder: &str, device: &DeviceId) {
         let known =
             lock(&self.current).as_ref().is_none_or(|c| c.folder != folder || c.devices.contains(device));
@@ -372,16 +430,15 @@ impl Experiments {
             }
             Err(e) => tracing::warn!(folder = %exp.folder, "opening the experiment in the datalogger: {e} (retrying)"),
         }
-        let r = self.exp_ref(&exp);
         let reactors = sup.live_reactors();
         std::thread::scope(|sc| {
             for rc in &reactors {
-                let r = r.clone();
+                let exp = &exp;
                 sc.spawn(move || {
                     // Inside the caller's DEFAULT deadline (30 s); a slower
-                    // join is finished by the reconciliation poll.
-                    if let Err(e) = rc.client.with_deadline(Duration::from_secs(10)).join_experiment(r) {
-                        tracing::warn!(device = %rc.device, "join_experiment failed: {e} (will retry)");
+                    // start is finished by the reconciliation poll.
+                    if let Err(e) = self.start_reactor(&rc.client.with_deadline(Duration::from_secs(10)), &rc.device, exp) {
+                        tracing::warn!(device = %rc.device, "starting the run failed: {e} (will retry)");
                     }
                 });
             }
@@ -413,24 +470,27 @@ impl Experiments {
         let cur = self.store.current_experiment().map_err(io_err)?.ok_or(ControlError::NoExperiment)?;
         tracing::info!(folder = %cur.folder, "ending the experiment");
         let reactors = sup.live_reactors();
+        let folder = cur.folder.as_str();
         let errors: Vec<String> = std::thread::scope(|sc| {
-            let hs: Vec<_> =
-                reactors.iter().map(|rc| sc.spawn(move || (rc.device.clone(), rc.client.leave_experiment()))).collect();
+            let hs: Vec<_> = reactors
+                .iter()
+                .map(|rc| sc.spawn(move || (rc.device.clone(), stop_in(&rc.client, folder))))
+                .collect();
             hs.into_iter()
                 .filter_map(|h| match h.join() {
                     Ok((_, Ok(()))) => None,
                     Ok((d, Err(ControlError::Unavailable { message }))) => {
-                        tracing::warn!(device = %d, "leave_experiment: process unreachable ({message}); continuing");
+                        tracing::warn!(device = %d, "stop: process unreachable ({message}); continuing");
                         None
                     }
                     Ok((d, Err(e))) => Some(format!("{d}: {e}")),
-                    Err(_) => Some("a leave_experiment thread panicked".into()),
+                    Err(_) => Some("a stop thread panicked".into()),
                 })
                 .collect()
         });
         if !errors.is_empty() {
             return Err(ControlError::Internal {
-                message: format!("leave_experiment failed ({}); the experiment is still current", errors.join("; ")),
+                message: format!("stop failed ({}); the experiment is still current", errors.join("; ")),
             });
         }
         // The reactors have recorded their final state: the datalogger
@@ -451,18 +511,6 @@ impl Experiments {
             *g = None;
             ended
         };
-        // A reactor process that (re)started meanwhile may have read the
-        // pointer before it was cleared: leave once more (best effort; the
-        // reconciliation poll catches the rest).
-        std::thread::scope(|sc| {
-            for rc in sup.live_reactors() {
-                sc.spawn(move || {
-                    if let Err(e) = rc.client.with_deadline(Duration::from_secs(5)).leave_experiment() {
-                        tracing::debug!(device = %rc.device, "leave_experiment after the end: {e}");
-                    }
-                });
-            }
-        });
         // Everything is committed: a truncating checkpoint leaves the ended
         // experiment's database without a WAL.
         self.store.close();

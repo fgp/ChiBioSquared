@@ -299,49 +299,6 @@ fn sample_at(seg: u32, tentative: bool, t_exp: f64, t_wall: i64, v: f64) -> Reco
 }
 
 #[test]
-fn corrections_apply_to_tentative_records_only() {
-    let t = tempfile::tempdir().unwrap();
-    let clock = vclock();
-    let s = estore(t.path(), &clock);
-    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
-    let d = dev("D1");
-    write_dev(
-        &s,
-        &e.folder,
-        &d,
-        vec![
-            sample_at(0, false, 10.0, T0.0, 1.0),
-            sample_at(1, true, 20.0, T0.0 + 10_000, 2.0),
-            sample_at(2, true, 30.0, T0.0 + 20_000, 3.0),
-            clock_unresolved(1, 30.0),
-            clock_confirmed(2, -4.5, EpochMs(T0.0 + 15_000), 31.0),
-            sample_at(2, false, 32.0, T0.0 + 22_000, 4.0),
-            sample_at(3, true, 40.0, T0.0 + 30_000, 5.0),
-        ],
-    );
-    let r = db::DbReader::open(&s.db_path(&e.folder)).unwrap();
-    let recs = r.records(&d, 0, None).unwrap();
-    let c = ClockCorrections::from_records(&recs);
-    assert_eq!(c.gap_s(2), Some(-4.5));
-    assert!(c.is_unresolved(1) && !c.is_unresolved(2));
-    // The segments table gives the same corrections.
-    let c2 = ClockCorrections::from_segments(&r.segments(&d).unwrap());
-    assert_eq!((c2.gap_s(2), c2.is_unresolved(1), c2.is_unresolved(2)), (Some(-4.5), true, false));
-    let tt: Vec<CorrectedTime> = recs.iter().filter(|r| r.kind() == "sample").map(|r| c.apply(r)).collect();
-    assert_eq!(tt[0].state, TimeState::Final);
-    assert_eq!(tt[1].state, TimeState::Unresolved);
-    assert_eq!(tt[1].t_exp, 20.0);
-    assert_eq!(tt[2].state, TimeState::Corrected);
-    assert_eq!(tt[2].t_exp, 25.5);
-    assert_eq!(tt[2].t_wall, EpochMs(T0.0 + 15_500));
-    assert_eq!(tt[3].state, TimeState::Final);
-    assert_eq!(tt[3].t_exp, 32.0);
-    assert_eq!(tt[4].state, TimeState::Tentative);
-    // Stored records keep their original timestamps.
-    assert_eq!(recs[2].t_exp, 30.0);
-}
-
-#[test]
 fn csv_export() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
@@ -404,9 +361,10 @@ fn csv_export() {
     );
     // seq 3 is in the unresolved segment 1: an epoch of its own, its time as stored.
     assert!(lines[2].contains(",D1,3,") && lines[2].contains(",7200,2,1,M2,"), "{}", lines[2]);
-    // seq 4 in segment 2 is corrected by +100 s.
-    assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:31:42.000Z,{},9100,", T0.0 + 102_000)), "{}", lines[3]);
-    assert!(lines[3].contains(",0,M2,reactor,0.7,37,,"));
+    // seq 4 in segment 2: its time as stored (the phase B rows carry no
+    // clock corrections).
+    assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:30:02.000Z,{},9000,", T0.0 + 2_000)), "{}", lines[3]);
+    assert!(lines[3].contains(",2,M2,reactor,0.7,37,,"));
     // History rows fill forward.
     assert!(lines[4].ends_with(",0,,reactor,0.7,37,\"a,b\"\"c\",true"), "{}", lines[4]);
     // D3 has no data: header only. D2 uses the sanitised readable name plus the id.

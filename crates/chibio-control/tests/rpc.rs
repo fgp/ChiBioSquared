@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    MeasureRequest, MeasureResult, ReactorControl, RunConfig, RunState, ScriptSpec,
+    ExperimentRef, JoinRequest, LifecyclePhase, MeasureRequest, MeasureResult, ReactorControl, RunRequest,
+    RunState, ScriptRow,
 };
 use chibio_api::data::RecordBody;
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
@@ -23,7 +24,6 @@ use chibio_api::ids::Slot;
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::{Clock, SystemClock};
-use chibio_control::coordinator::trust::FixedTrust;
 use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path, socket_path};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_api::stream::PlainValue;
@@ -109,32 +109,33 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     let ds_srv = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock_dir), ds.clone()).unwrap();
 
     let hal_client: Arc<dyn Controller> = Arc::new(HalClient::new(&hal_sock, "reactor"));
-    let mut ccfg = CoordinatorConfig::new(id.clone(), &data_dir);
+    let mut ccfg = CoordinatorConfig::new(id.clone());
     ccfg.poll_interval = Duration::from_millis(100);
-    let c = Coordinator::new(
-        ccfg,
-        clock.clone(),
-        hal_client,
-        FixedTrust::new(ClockTrust::Synced),
-        socket_path(&sock_dir),
-    )
-    .unwrap();
-    assert_eq!(c.join_current().unwrap().unwrap().folder, e.folder);
+    let c = Coordinator::new(ccfg, clock.clone(), hal_client, socket_path(&sock_dir)).unwrap();
     let srv = chibio_control::coordinator::serve(&sock_dir, &id, c.clone()).unwrap();
     c.set_poster(srv.poster());
     assert!(reactor_wire::socket_path(&sock_dir, &id).exists());
     let client = ReactorClient::new(reactor_wire::ext_socket_path(&sock_dir, &id), "test");
 
-    wait_for("idle", || {
-        matches!(client.status().unwrap().run_state, RunState::Idle { .. })
-    });
+    assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Idle);
+    let generation = 0x5eed_u64 << 40;
+    let experiment = ExperimentRef {
+        folder: e.folder.clone(),
+        path: exps.layout().experiment_dir(&e.folder).to_string_lossy().into_owned(),
+        name: e.name.clone(),
+    };
+    let sha256 = chibio_control::storage::sha256_hex(PROBE.as_bytes());
     client
-        .join(RunConfig {
-            scripts: vec![ScriptSpec { name: "probe".into(), path: "probe.rhai".into() }],
+        .join(JoinRequest {
+            experiment,
+            generation,
+            scripts: vec![ScriptRow { name: "probe".into(), path: "probe.rhai".into(), sha256 }],
+            activate: vec!["probe".into()],
         })
         .unwrap();
-    assert_eq!(client.status().unwrap().run_state, RunState::Joined);
-    client.activate_script("probe").unwrap();
+    assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Loaded);
+    client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0 }).unwrap();
+    assert_eq!(client.status().unwrap().run_state, RunState::Running);
     wait_for("three runs", || {
         c.store().get_f64("probe.n").unwrap_or(0.0) >= 3.0
     });

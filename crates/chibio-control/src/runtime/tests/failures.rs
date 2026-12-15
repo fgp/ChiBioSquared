@@ -61,7 +61,7 @@ fn a_run_that_takes_too_long_fails_and_runs_again() {
 #[test]
 fn a_run_that_computes_too_long_fails() {
     let limits = Limits { max_run: Duration::ZERO, ..Limits::default() };
-    let h = harness_with(limits, true);
+    let h = harness_with(limits);
     h.run(&[("w", r#"on(every(10.0), "run"); fn run(info) { loop {} }"#)]);
     assert!(h.errors("w")[0].contains("ran longer than 0 s"), "{:?}", h.errors("w"));
 }
@@ -141,7 +141,7 @@ fn state_size_limit_fails_the_run() {
         max_state_bytes: 100,
         ..Limits::default()
     };
-    let h = harness_with(limits, true);
+    let h = harness_with(limits);
     h.run(&[(
         "s",
         r#"on(every(10.0), "run"); state.l = [];

@@ -84,8 +84,11 @@ impl ReactorControl for ReactorClient {
     fn variables(&self) -> ControlResult<VarSnapshot> {
         domain(self.client.variables(None))
     }
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value> {
-        domain(self.client.set_variable(name.clone(), value, None))
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
+        domain(self.client.lifecycle_state(None))
+    }
+    fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        domain(self.client.set_value(key.to_string(), value, None))
     }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
         domain(self.client.manual_set(session.clone(), name.clone(), value, None))
@@ -99,11 +102,17 @@ impl ReactorControl for ReactorClient {
     fn script_state(&self, script: &str) -> ControlResult<JsonMap> {
         domain(self.client.script_state(script.to_string(), None))
     }
-    fn join(&self, config: RunConfig) -> ControlResult<()> {
-        domain(self.client.join(config, None))
+    fn join(&self, request: JoinRequest) -> ControlResult<()> {
+        domain(self.client.join(request, None))
     }
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        domain(self.client.validate_config(config, None))
+    fn resume(&self, chunk: ResumeChunk) -> ControlResult<()> {
+        domain(self.client.resume(chunk, None))
+    }
+    fn run(&self, request: RunRequest) -> ControlResult<()> {
+        domain(self.client.run(request, None))
+    }
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+        domain(self.client.stop(experiment.to_string(), generation, None))
     }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         domain(self.client.activate_script(name.to_string(), None))
@@ -116,12 +125,6 @@ impl ReactorControl for ReactorClient {
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         domain(self.client.measure(request, None))
-    }
-    fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()> {
-        domain(self.client.join_experiment(experiment, None))
-    }
-    fn leave_experiment(&self) -> ControlResult<()> {
-        domain(self.client.leave_experiment(None))
     }
 }
 
@@ -153,8 +156,11 @@ impl Ops for SyncReactor {
     fn variables(&self, call: Call<variables::Request>, reply: R<VarSnapshot>) {
         answer_sync(call, reply, |_| self.inner.variables())
     }
-    fn set_variable(&self, call: Call<set_variable::Request>, reply: R<Value>) {
-        answer_sync(call, reply, |a| self.inner.set_variable(&a.name, a.value))
+    fn lifecycle_state(&self, call: Call<lifecycle_state::Request>, reply: R<LifecycleState>) {
+        answer_sync(call, reply, |_| self.inner.lifecycle_state())
+    }
+    fn set_value(&self, call: Call<set_value::Request>, reply: R<PlainValue>) {
+        answer_sync(call, reply, |a| self.inner.set_value(&a.key, a.value))
     }
     fn manual_set(&self, call: Call<manual_set::Request>, reply: R<Value>) {
         answer_sync(call, reply, |a| self.inner.manual_set(&a.session, &a.name, a.value))
@@ -169,10 +175,16 @@ impl Ops for SyncReactor {
         answer_sync(call, reply, |a| self.inner.script_state(&a.script))
     }
     fn join(&self, call: Call<join::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.inner.join(a.config))
+        answer_sync(call, reply, |a| self.inner.join(a.request))
     }
-    fn validate_config(&self, call: Call<validate_config::Request>, reply: R<ConfigCheck>) {
-        answer_sync(call, reply, |a| self.inner.validate_config(a.config))
+    fn resume(&self, call: Call<resume::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.inner.resume(a.chunk))
+    }
+    fn run(&self, call: Call<run::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.inner.run(a.request))
+    }
+    fn stop(&self, call: Call<stop::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.inner.stop(&a.experiment, a.generation))
     }
     fn activate_script(&self, call: Call<activate_script::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.activate_script(&a.name))
@@ -182,12 +194,6 @@ impl Ops for SyncReactor {
     }
     fn deactivate_all(&self, call: Call<deactivate_all::Request>, reply: R<()>) {
         answer_sync(call, reply, |_| self.inner.deactivate_all())
-    }
-    fn join_experiment(&self, call: Call<join_experiment::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.inner.join_experiment(a.experiment))
-    }
-    fn leave_experiment(&self, call: Call<leave_experiment::Request>, reply: R<()>) {
-        answer_sync(call, reply, |_| self.inner.leave_experiment())
     }
     fn measure(&self, call: Call<measure::Request>, reply: R<MeasureResult>) {
         answer_sync(call, reply, |a| self.inner.measure(a.request))

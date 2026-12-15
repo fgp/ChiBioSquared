@@ -31,6 +31,8 @@ use crate::store::Writer;
 enum By {
     User,
     Expired,
+    /// `join` or `stop` ended the session.
+    Lifecycle,
 }
 
 impl Inner {
@@ -54,7 +56,7 @@ impl Inner {
             json!({
                 "session": session,
                 "resources": resources,
-                "by": match by { By::User => "user", By::Expired => "expired" },
+                "by": match by { By::User => "user", By::Expired => "expired", By::Lifecycle => "lifecycle" },
             }),
         );
         self.sink.send(super::keyed::Scope::default(), None, false);
@@ -73,6 +75,14 @@ impl Inner {
                 message: "the heater cannot be controlled manually; use a thermostat script".into(),
             });
         }
+        if self.is_loaded() {
+            return Err(chibio_api::control::ControlError::InvalidState {
+                message: "the reactor is loaded (joined, not running): no manual control".into(),
+            });
+        }
+        chibio_api::stream::PlainValue::from(value.clone()).check().map_err(|e| {
+            chibio_api::control::ControlError::InvalidArgument { message: format!("{name}: {e}") }
+        })?;
         // Renew first, so the session is not about to expire when it claims.
         self.manual_renew(session);
         let old = self.store.get(name.as_str()).ok();
@@ -111,6 +121,19 @@ impl Inner {
             self.record_manual_released(session, &[resource.to_string()], By::User);
         }
         Ok(())
+    }
+
+    /// Ends every manual session (`join`, `stop`): what they hold is
+    /// released (outputs safe).
+    pub(super) fn end_manual_sessions(&self) {
+        let sessions: Vec<ManualSession> = std::mem::take(&mut *lock(&self.manual)).into_keys().collect();
+        for s in sessions {
+            let held = self.manual_held(&s);
+            for ns in &held {
+                self.store.release(ns, &Owner::Manual(s.clone()));
+            }
+            self.record_manual_released(&s, &held, By::Lifecycle);
+        }
     }
 
     /// Releases every session that was not renewed by `now`. Returns the

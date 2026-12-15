@@ -858,15 +858,13 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn reactor_args(&self, device: &DeviceId) -> Vec<String> {
-        // No script directory: reactors read their scripts from the
-        // experiment's copy of the library.
+        // No data directory: a join names the experiment's folder, whose
+        // copy of the library the reactor reads its scripts from.
         vec![
             "--device".to_string(),
             device.to_string(),
             "--socket-dir".into(),
             self.cfg.socket_dir.display().to_string(),
-            "--data-dir".into(),
-            self.cfg.data_dir.display().to_string(),
         ]
     }
 
@@ -1414,7 +1412,7 @@ pub fn absolute(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chibio_api::control::{ExperimentRef, ReactorStatus};
+    use chibio_api::control::ReactorStatus;
     use std::sync::atomic::AtomicUsize;
 
     fn test_config(dir: &Path) -> Config {
@@ -1787,11 +1785,11 @@ mod tests {
         fn variables(&self) -> ControlResult<chibio_api::vars::VarSnapshot> {
             Err(stub_err())
         }
-        fn set_variable(
+        fn set_value(
             &self,
-            _: &chibio_api::vars::VarName,
-            _: chibio_api::vars::Value,
-        ) -> ControlResult<chibio_api::vars::Value> {
+            _: &str,
+            _: chibio_api::stream::PlainValue,
+        ) -> ControlResult<chibio_api::stream::PlainValue> {
             Err(stub_err())
         }
         fn manual_set(
@@ -1814,13 +1812,19 @@ mod tests {
         ) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
             Err(stub_err())
         }
-        fn validate_config(
-            &self,
-            _: chibio_api::control::RunConfig,
-        ) -> ControlResult<chibio_api::control::ConfigCheck> {
+        fn lifecycle_state(&self) -> ControlResult<chibio_api::control::LifecycleState> {
             Err(stub_err())
         }
-        fn join(&self, _: chibio_api::control::RunConfig) -> ControlResult<()> {
+        fn join(&self, _: chibio_api::control::JoinRequest) -> ControlResult<()> {
+            Err(stub_err())
+        }
+        fn resume(&self, _: chibio_api::control::ResumeChunk) -> ControlResult<()> {
+            Err(stub_err())
+        }
+        fn run(&self, _: chibio_api::control::RunRequest) -> ControlResult<()> {
+            Err(stub_err())
+        }
+        fn stop(&self, _: &str, _: u64) -> ControlResult<()> {
             Err(stub_err())
         }
         fn activate_script(&self, _: &str) -> ControlResult<()> {
@@ -1836,12 +1840,6 @@ mod tests {
             &self,
             _: chibio_api::control::MeasureRequest,
         ) -> ControlResult<chibio_api::control::MeasureResult> {
-            Err(stub_err())
-        }
-        fn join_experiment(&self, _: ExperimentRef) -> ControlResult<()> {
-            Err(stub_err())
-        }
-        fn leave_experiment(&self) -> ControlResult<()> {
             Err(stub_err())
         }
     }

@@ -61,7 +61,7 @@ pub enum Writer<'a> {
     /// A script (by name): may write what it owns (raw variables of owned
     /// namespaces, its own exports).
     Script(&'a str),
-    /// The API / UI (`ReactorControl::set_variable`): exports, options and
+    /// The API / UI (`ReactorControl::set_value`): exports, options and
     /// calibration. Raw variables are rejected (`ReadOnly`, pointing to
     /// `manual_set`).
     Api,
@@ -589,7 +589,7 @@ impl Store {
                 }
                 _ => {
                     return Err(ControlError::InvalidArgument {
-                        message: format!("{name} is not a raw variable: use set_variable"),
+                        message: format!("{name} is not a raw variable: use set_value"),
                     });
                 }
             },
@@ -600,7 +600,7 @@ impl Store {
                 VarKind::Raw | VarKind::RawConfig => {
                     return Err(ro(
                         "a raw output: manual control goes through manual_set (with a manual \
-                         session), not set_variable"
+                         session), not set_value"
                             .into(),
                     ));
                 }

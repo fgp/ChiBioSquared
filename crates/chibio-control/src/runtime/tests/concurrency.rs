@@ -2,12 +2,10 @@
 //! script-liveness check). They use the virtual clock and
 //! ordering assertions, not wall-clock bounds.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use chibio_api::control::HandlerRun;
-use chibio_api::vars::Value;
 
 use super::*;
 
@@ -31,88 +29,6 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
         assert!(t0.elapsed() < POLL, "timed out waiting for: {what}");
         thread::sleep(Duration::from_millis(2));
     }
-}
-
-/// Time shifts of +3600 s arrive while 2 s handlers fire and schedule
-/// `after(1)` one-shots: no handler may see a gap (`missed`), the one-shot
-/// fires exactly one second after its handler.
-#[test]
-fn shift_is_atomic_with_timer_evaluation() {
-    let h = harness();
-    h.run(&[(
-        "t",
-        r#"on(every(2.0), "run"); state.runs = 0; state.laters = 0; state.missed = 0;
-           fn run(info) { state.runs += 1; state.missed += info.missed; on(after(1.0), "later"); }
-           fn later(info) { state.laters += 1; state.missed += info.missed; }"#,
-    )]);
-    let stop = AtomicBool::new(false);
-    thread::scope(|sc| {
-        sc.spawn(|| {
-            while !stop.load(Ordering::SeqCst) {
-                h.host.shift_exp_time(3600.0);
-                thread::sleep(Duration::from_micros(200));
-            }
-        });
-        let _end = OnDrop(|| stop.store(true, Ordering::SeqCst));
-        for k in 1..=400 {
-            h.adv(1.0);
-            // After k s: `run` fired at 0, 2, .. and `later` at 1, 3, ..
-            assert!(!h.failed("t"), "run failed at {k} s: {:?}", h.status("t").last_error);
-            let s = h.state("t");
-            let (runs, laters) = (s["runs"].as_i64().unwrap(), s["laters"].as_i64().unwrap());
-            assert_eq!(runs, k / 2 + 1, "runs at {k} s");
-            assert_eq!(laters, (k + 1) / 2, "laters at {k} s");
-            assert_eq!(s["missed"], 0, "a handler saw a gap at {k} s");
-        }
-    });
-}
-
-// ---- snapshot ------------------------------------------------------------
-
-/// Every snapshot holds the state of the last commit together with exactly the
-/// `after` timers of the commits it contains.
-#[test]
-fn snapshot_is_atomic_with_commit_and_after_timers() {
-    let h = harness();
-    h.run(&[(
-        "t",
-        r#"on(every(1.0), "run"); state.n = 0; state.big = [];
-           for i in 0..200 { state.big.push(i); }
-           fn run(info) { state.n += 1; on(after(100000.0), "later"); }
-           fn later(info) {}"#,
-    )]);
-    let stop = AtomicBool::new(false);
-    thread::scope(|sc| {
-        let snappers: Vec<_> = (0..3)
-            .map(|_| {
-                sc.spawn(|| {
-                    let mut bad = Vec::new();
-                    let mut n_snaps = 0;
-                    while !stop.load(Ordering::SeqCst) {
-                        let snap = h.host.snapshot();
-                        n_snaps += 1;
-                        let n = snap.states["t"]["n"].as_i64().unwrap();
-                        let pending =
-                            snap.timers["t"].iter().filter(|t| t.period_s.is_none()).count();
-                        // `run` fired n times at 0, 1, ..: one one-shot per commit.
-                        if n != pending as i64 {
-                            bad.push((n, pending));
-                        }
-                    }
-                    (bad, n_snaps)
-                })
-            })
-            .collect();
-        let _end = OnDrop(|| stop.store(true, Ordering::SeqCst));
-        for _ in 0..1500 {
-            h.adv(1.0);
-        }
-        stop.store(true, Ordering::SeqCst);
-        for t in snappers {
-            let (bad, n) = t.join().unwrap();
-            assert!(bad.is_empty(), "inconsistent snapshots (state n, timers): {bad:?} of {n}");
-        }
-    });
 }
 
 // ---- lock order status -> timers ----------------------------------
@@ -239,9 +155,6 @@ struct Hooked {
 }
 
 impl Recorder for Hooked {
-    fn sample(&self, source: &str, values: BTreeMap<String, Value>) {
-        self.inner.sample(source, values)
-    }
     fn event(&self, source: &str, event: &str, data: serde_json::Value) {
         self.inner.event(source, event, data)
     }
@@ -254,7 +167,7 @@ impl Recorder for Hooked {
 }
 
 fn hooked(on_finish: impl Fn(&Arc<dyn Clock>) + Send + Sync + 'static) -> H {
-    harness_rec(Limits::default(), true, move |inner, clock| {
+    harness_rec(Limits::default(), move |inner, clock| {
         Arc::new(Hooked {
             inner,
             first: AtomicBool::new(true),

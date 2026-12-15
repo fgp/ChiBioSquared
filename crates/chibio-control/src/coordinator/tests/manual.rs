@@ -29,7 +29,7 @@ fn an_unrenewed_session_expires_and_the_output_goes_safe() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("page-a");
-    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
+    rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     rig.run_for(5.0);
     assert!(stir_level(&rig) > 0.0);
@@ -56,7 +56,7 @@ fn sessions_do_not_take_over_from_each_other() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let (a, b) = (session("a"), session("b"));
-    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
+    rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     match c.manual_set(&b, &name("hw.stir.level"), Value::Float(0.2)) {
         Err(ControlError::ResourceBusy { resource, owner }) => {
@@ -97,9 +97,12 @@ fn scripts_and_sessions() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("a");
+    // The join ends the sessions.
+    c.manual_set(&a, &name("hw.uv.level"), Value::Float(0.3)).unwrap();
+    rig.start(&c, &[("heat", HEAT)]);
+    assert!(c.manual_keepalive(&a).unwrap().is_empty());
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.3)).unwrap();
     c.manual_set(&a, &name("hw.led_a.level"), Value::Float(0.3)).unwrap();
-    rig.start(&c, &[("heat", HEAT)]);
     // A script-owned resource: ResourceBusy naming the script.
     match c.manual_set(&a, &name("hw.pump1.dir"), Value::Int(1)) {
         Err(ControlError::ResourceBusy { resource, owner }) => {
@@ -122,7 +125,7 @@ fn a_script_taking_a_resource_over_ends_the_sessions_claim() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("a");
-    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
+    rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.pump1.dir"), Value::Int(0)).unwrap();
     assert_eq!(c.store().owner_of("pump1"), Some(Owner::Manual(a.clone())));
     c.activate_script("heat").unwrap();
@@ -134,26 +137,23 @@ fn a_script_taking_a_resource_over_ends_the_sessions_claim() {
 }
 
 #[test]
-fn raw_variables_are_rejected_by_set_variable_and_others_by_manual_set() {
+fn raw_variables_are_rejected_by_set_value_and_others_by_manual_set() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    match c.set_variable(&name("hw.stir.level"), Value::Float(0.5)) {
-        Err(ControlError::ReadOnly { name, reason }) => {
-            assert_eq!(name, "hw.stir.level");
-            assert!(reason.contains("manual_set"), "{reason}");
-        }
+    match c.set_value("var/hw.stir.level", PlainValue::Float(0.5)) {
+        Err(ControlError::InvalidArgument { message }) => assert!(message.contains("manual_set"), "{message}"),
         r => panic!("{r:?}"),
     }
     assert!(matches!(
-        c.set_variable(&name("hw.led_v.scale"), Value::Float(0.3)),
-        Err(ControlError::ReadOnly { .. })
+        c.set_value("var/hw.led_v.scale", PlainValue::Float(0.3)),
+        Err(ControlError::InvalidArgument { .. })
     ));
     assert_eq!(c.store().owner_of("stir"), Some(Owner::None));
-    // Not raw: manual_set points back to set_variable.
-    match c.manual_set(&session("a"), &name("hw.temp.internal"), Value::Float(1.0)) {
-        Err(ControlError::InvalidArgument { message }) => assert!(message.contains("set_variable")),
-        r => panic!("{r:?}"),
-    }
+    // Not raw: manual_set refuses.
+    assert!(matches!(
+        c.manual_set(&session("a"), &name("hw.temp.internal"), Value::Float(1.0)),
+        Err(ControlError::InvalidArgument { .. })
+    ));
     assert!(matches!(
         c.manual_set(&session("a"), &name("hw.temp.ir"), Value::Float(1.0)),
         Err(ControlError::InvalidArgument { .. })
@@ -170,7 +170,6 @@ fn a_restart_ends_the_sessions() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("a");
-    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     rig.run_for(3.0);
     rig.shutdown(c);

@@ -7,7 +7,7 @@
 //! events run in one time order and persist the same way. So do the results of
 //! measurements, with their data; they are not persisted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chibio_api::control::TimerStatus;
 use chibio_api::data::TimerState;
@@ -47,7 +47,6 @@ pub(crate) struct Fire {
     pub dt: f64,
     pub missed: i64,
     pub first: bool,
-    pub dt_reliable: bool,
     /// A named event (full name); then `scheduled` is the event's time.
     pub event: Option<String>,
     pub args: Vec<Json>,
@@ -71,8 +70,6 @@ pub(crate) struct Timers {
     pub timers: Vec<Timer>,
     /// Start time of each handler's previous run.
     pub last_run: BTreeMap<String, f64>,
-    /// Handlers whose next run spans a resume with an unconfirmed clock.
-    pub unreliable: BTreeSet<String>,
     /// The measurement in flight for each handler: the signal that cancels
     /// it. Raised only with the lock on these timers held.
     measuring: BTreeMap<String, Signal>,
@@ -151,23 +148,6 @@ impl Timers {
         self.emitted.values().filter_map(|e| e.check_at).min_by(f64::total_cmp)
     }
 
-    /// Number of queued named events.
-    pub fn queued_events(&self) -> usize {
-        self.timers.iter().filter(|t| t.event.is_some()).count()
-    }
-
-    /// Drops the earliest queued named event; returns its name.
-    pub fn drop_oldest_event(&mut self) -> Option<String> {
-        let i = self
-            .timers
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.event.is_some())
-            .min_by(|(_, a), (_, b)| a.next_due.total_cmp(&b.next_due).then(a.seq.cmp(&b.seq)))
-            .map(|(i, _)| i)?;
-        self.timers.remove(i).event
-    }
-
     fn push(
         &mut self,
         handler: &str,
@@ -220,7 +200,6 @@ impl Timers {
                 dt: 0.0,
                 missed: 0,
                 first: false,
-                dt_reliable: true,
                 event: t.event,
                 args: t.args,
                 measured: t.measured,
@@ -238,11 +217,6 @@ impl Timers {
             }
         }
         let prev = self.last_run.insert(t.handler.clone(), now);
-        let dt_reliable = !self.unreliable.remove(&t.handler);
-        if !dt_reliable {
-            // The gap is unknown: it is assumed to be zero (docs/design.md, "Clock trust").
-            missed = 0;
-        }
         Fire {
             handler: t.handler,
             now,
@@ -250,31 +224,21 @@ impl Timers {
             dt: prev.map(|p| (now - p).max(0.0)).unwrap_or(0.0),
             missed,
             first: prev.is_none(),
-            dt_reliable,
             event: None,
             args: t.args,
             measured: None,
         }
     }
 
-    /// Shifts every time by `g` seconds (clock confirmation, docs/design.md, "Clock trust").
-    pub fn shift(&mut self, g: f64) {
-        for t in &mut self.timers {
-            t.next_due += g;
-        }
-        for v in self.last_run.values_mut() {
-            *v += g;
-        }
-        for v in self.holds.values_mut() {
-            *v += g;
-        }
-        for e in self.emitted.values_mut() {
-            e.time += g;
-            e.check_at = e.check_at.map(|t| t + g);
-        }
+    /// Pending one-shots and queued events (named events, released
+    /// conditions): bounded by `MAX_PENDING_PER_SCRIPT`, memory only
+    /// (proposal 8).
+    pub fn pending(&self) -> usize {
+        self.timers.iter().filter(|t| t.period.is_none() && t.measured.is_none()).count()
     }
 
-    /// For checkpoints. `last_run_exp_s` is the start of the handler's
+    /// The timers as saved (tests; the keyed view keeps only the `every`
+    /// timers, [`ScriptHost::script_keys`](super::ScriptHost::script_keys)). `last_run_exp_s` is the start of the handler's
     /// previous run. (The run history of a handler without a pending timer,
     /// e.g. a completed one-shot, is not persisted, nor are the results of
     /// measurements, nor holds: after a restart an emitted condition is
@@ -355,18 +319,5 @@ mod tests {
         let i = t.timers.iter().position(|x| x.handler == "c").unwrap();
         t.fire(i, 1.0);
         assert!(t.timers.iter().all(|x| x.handler != "c"));
-    }
-
-    #[test]
-    fn unreliable_first_run_after_resume() {
-        let mut t = Timers::default();
-        t.add("a", Some(10.0), 0.0);
-        t.last_run.insert("a".into(), -10.0);
-        t.unreliable.insert("a".into());
-        let f = t.fire(0, 25.0);
-        assert!(!f.dt_reliable);
-        assert_eq!(f.missed, 0);
-        let f = t.fire(0, 30.0);
-        assert!(f.dt_reliable);
     }
 }

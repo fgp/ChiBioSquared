@@ -899,7 +899,7 @@ impl StackDeviceRig {
 
     fn all_joined(&self) -> Result<(), String> {
         let o = self.last_obs().ok_or("no observation")?;
-        let bad: Vec<String> = o.reactors.iter().filter(|r| r.status.run_state != RunState::Joined).map(|r| format!("reactor {}: {:?}", r.index, r.status.run_state)).collect();
+        let bad: Vec<String> = o.reactors.iter().filter(|r| r.status.run_state != RunState::Running).map(|r| format!("reactor {}: {:?}", r.index, r.status.run_state)).collect();
         if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
     }
 

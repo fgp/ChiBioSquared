@@ -28,7 +28,7 @@
 //! in helpers), and re-declared at the start of every handler call so
 //! `global::NAME` works as in plain Rhai.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -151,8 +151,6 @@ pub struct RunInfo {
     /// Device-variable writes of this run (checked, coerced), in the order
     /// of their last write. Applied all at once when the run commits.
     pub pending_writes: Vec<(String, Value)>,
-    /// `record()` rows of this run, written when the run commits.
-    pub pending_records: Vec<BTreeMap<String, Value>>,
     /// `emit` / `emit_after` calls of this run (by full name). Published when
     /// the run commits.
     pub pending_emits: Vec<Later>,
@@ -176,7 +174,6 @@ pub struct RunInfo {
 pub struct RunEffects {
     pub afters: Vec<Later>,
     pub writes: Vec<(String, Value)>,
-    pub records: Vec<BTreeMap<String, Value>>,
     pub emits: Vec<Later>,
     pub actions: Vec<ActionReq>,
     pub measurements: Vec<Request>,
@@ -339,7 +336,6 @@ impl ScriptCtx {
         r.handler = handler.to_string();
         r.pending_after.clear();
         r.pending_writes.clear();
-        r.pending_records.clear();
         r.pending_emits.clear();
         r.pending_actions.clear();
         r.pending_measurements.clear();
@@ -357,7 +353,6 @@ impl ScriptCtx {
         RunEffects {
             afters: std::mem::take(&mut r.pending_after),
             writes: std::mem::take(&mut r.pending_writes),
-            records: std::mem::take(&mut r.pending_records),
             emits: std::mem::take(&mut r.pending_emits),
             actions: std::mem::take(&mut r.pending_actions),
             measurements: std::mem::take(&mut r.pending_measurements),
@@ -405,7 +400,7 @@ impl ScriptCtx {
     /// Entry check of runtime-only functions.
     pub fn runtime_call(&self, what: &str) -> RResult<()> {
         self.check_stop()?;
-        if self.in_check() && !matches!(what, "now" | "wall_now" | "clock_confirmed") {
+        if self.in_check() && what != "now" {
             return Err(rt(format!(
                 "{what}() is not allowed in the activation check (it may only read variables)"
             )));
@@ -451,6 +446,9 @@ impl ScriptCtx {
             _ => tracing::info!(script = %self.name, "{msg}"),
         }
         if level != "info" && !self.is_loading() {
+            // Texts are cut where they are made (proposal 4.2).
+            let mut msg = msg.to_string();
+            chibio_api::limits::cut_text(&mut msg, chibio_api::limits::MAX_EVENT_TEXT / 2);
             (self.env.events)(
                 &self.name,
                 events::SCRIPT_LOG,
@@ -529,6 +527,9 @@ fn ns_set(h: &mut NsHandle, key: &str, value: Dynamic) -> RResult<()> {
             type_name(&value)
         ))
     })?;
+    chibio_api::stream::PlainValue::from(v.clone())
+        .check()
+        .map_err(|e| rt(format!("'{full}': {e}")))?;
     // Checked now (errors at this line); applied when the run commits.
     let v = h
         .ctx
@@ -757,6 +758,10 @@ fn declare_var(ctx: &ScriptCtx, name: &str, meta: &Map) -> RResult<()> {
         return Err(rt("export() is only allowed at the top level"));
     }
     let m = meta_from_map(&ctx.name, name, meta).map_err(rt)?;
+    // The bounds of the keyed state (proposal 4.2).
+    chibio_api::stream::keys::check(&chibio_api::stream::keys::var(&m.name))
+        .and_then(|()| chibio_api::stream::Meta::of_var(&m).check())
+        .map_err(|e| rt(format!("export(\"{name}\"): {e}")))?;
     let mut d = lock(&ctx.decl);
     if d.vars.iter().any(|v| v.name == m.name) {
         return Err(rt(format!("'{}' is declared twice", m.name)));
@@ -776,7 +781,7 @@ fn packages() -> &'static [Shared<Module>] {
     static P: OnceLock<Vec<Shared<Module>>> = OnceLock::new();
     P.get_or_init(|| {
         // The standard package minus time (scripts get time only through
-        // `now()` / `wall_now()`) and blobs (not plain data).
+        // `now()`) and blobs (not plain data).
         vec![
             CorePackage::new().as_shared_module(),
             LogicPackage::new().as_shared_module(),
@@ -789,10 +794,10 @@ fn packages() -> &'static [Shared<Module>] {
     })
 }
 
-/// Most arguments of an event or one-shot, and their largest size, serialised
-/// (they are in every checkpoint while they wait).
+/// Most arguments of an event or one-shot, and their largest size,
+/// serialised (docs/controlscripts.md 3.1; they wait in memory).
 pub const MAX_ARGS: usize = 4;
-pub const MAX_ARGS_BYTES: usize = 16 * 1024;
+pub const MAX_ARGS_BYTES: usize = 2 * 1024;
 
 /// The arguments of an event or one-shot: plain data, kept as JSON.
 fn event_args(what: &str, args: &[Dynamic]) -> RResult<Vec<serde_json::Value>> {
@@ -1291,6 +1296,9 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
                         "on(after(..), \"{handler}\"): no function {handler}(info, ..)"
                     )));
                 }
+                // Its last run becomes a key (`run/last_run/<script>/<handler>`).
+                chibio_api::stream::keys::check(&chibio_api::stream::keys::run_last_run(&c.name, handler))
+                    .map_err(|e| rt(format!("on(after(..), \"{handler}\"): {e}")))?;
                 let args = event_args("on(after(..))", &args)?;
                 lock(&c.run).pending_after.push(Later { name: handler.to_string(), delay_s: d, args });
                 Ok(())
@@ -1337,18 +1345,6 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
         lock(&c.run).deactivate = true;
         Ok(())
     });
-    let c = ctx.clone();
-    engine.register_fn("wall_now", move || -> RResult<i64> {
-        c.runtime_call("wall_now")?;
-        // As of the start of the run, like `now()`.
-        let elapsed = c.env.clock.now() - lock(&c.run).started;
-        Ok(c.env.clock.wall().0 - elapsed.as_millis() as i64)
-    });
-    let c = ctx.clone();
-    engine.register_fn("clock_confirmed", move || -> RResult<bool> {
-        c.runtime_call("clock_confirmed")?;
-        Ok((c.env.clock_confirmed)())
-    });
     engine.register_fn("clamp", |x: Dynamic, lo: Dynamic, hi: Dynamic| -> RResult<f64> {
         match (num(&x), num(&lo), num(&hi)) {
             (Some(x), Some(lo), Some(hi)) if lo <= hi => Ok(x.clamp(lo, hi)),
@@ -1376,30 +1372,42 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
     }
     let c = ctx.clone();
     engine.register_fn("measure", move |r: Map, h: &str| measure(&c, r, h));
+}
 
-    // ---- records ----
-    let c = ctx.clone();
-    engine.register_fn("record", move |values: Map| -> RResult<()> {
-        c.runtime_call("record")?;
-        let mut out = BTreeMap::new();
-        for (k, v) in values {
-            if !is_identifier(&k) {
-                return Err(rt(format!("record(): key '{k}' must match [a-z][a-z0-9_]{{0,31}}")));
+/// The bounds of a script's keys (proposal 4.2) at load: each declared
+/// field's key and default, each `every` timer's and declared handler's
+/// keys, and at most [`MAX_KEYS_PER_SCRIPT`](chibio_api::limits::MAX_KEYS_PER_SCRIPT)
+/// of them (fields, timers, last runs).
+fn check_keys(name: &str, decl: &Declarations, state: &crate::state::StateStore) -> Result<(), ScriptError> {
+    use chibio_api::stream::keys;
+    let fail = |e: chibio_api::limits::BoundError, what: &str| ScriptError::plain(format!("{what}: {e}"));
+    let fields = state.fields();
+    for f in &fields {
+        keys::check(&keys::script(name, f)).map_err(|e| fail(e, &format!("the field {f}")))?;
+    }
+    state.check_fields().map_err(ScriptError::plain)?;
+    let mut timers = 0;
+    let mut handlers = BTreeSet::new();
+    for (spec, h) in &decl.events {
+        match spec {
+            EventSpec::Every { .. } => {
+                keys::check(&keys::run_timer(name, h)).map_err(|e| fail(e, &format!("on(every(..), \"{h}\")")))?;
+                timers += 1;
             }
-            let val = dynamic_to_value(&v.flatten_clone())
-                .filter(|x| !matches!(x, Value::Float(f) if !f.is_finite()))
-                .ok_or_else(|| {
-                    rt(format!(
-                        "record(): '{k}' must be a finite number, bool or string, not {}",
-                        type_name(&v)
-                    ))
-                })?;
-            out.insert(format!("{}.{k}", c.name), val);
+            EventSpec::After(_) => {}
+            EventSpec::Event(_) | EventSpec::Activate => continue,
         }
-        // Written when the run commits (a failed run records nothing).
-        lock(&c.run).pending_records.push(out);
-        Ok(())
-    });
+        keys::check(&keys::run_last_run(name, h)).map_err(|e| fail(e, &format!("handler {h}")))?;
+        handlers.insert(h.as_str());
+    }
+    let n = fields.len() + timers + handlers.len();
+    let max = chibio_api::limits::MAX_KEYS_PER_SCRIPT;
+    if n > max {
+        return Err(ScriptError::plain(format!(
+            "the script has {n} keys (fields, timers and handlers' last runs), at most {max} allowed"
+        )));
+    }
+    Ok(())
 }
 
 /// Words Rhai reserves for future use that scripts may use as names.
@@ -1661,6 +1669,7 @@ pub fn load(
         .compile(&src)
         .map_err(|e| ScriptError::plain(format!("internal error compiling constants: {e}")))?;
     let run_ast = cast.merge(&ast.clone_functions_only());
+    check_keys(name, &decl, &lock(&ctx.state))?;
     lock(&ctx.state).finish_loading();
     ctx.loading.store(false, Ordering::SeqCst);
     Ok(Compiled {

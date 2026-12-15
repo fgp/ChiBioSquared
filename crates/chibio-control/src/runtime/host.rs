@@ -54,7 +54,9 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct RestoreData {
     /// Committed `state` per script.
     pub states: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
-    /// Timers per script (experiment time).
+    /// The `every` timers per script (experiment time). Pending one-shots
+    /// and queued events are memory only (proposal 8): saved ones are
+    /// ignored.
     pub timers: BTreeMap<String, Vec<TimerState>>,
     /// The active set: re-activated by `start` without running the
     /// activation check.
@@ -70,6 +72,14 @@ pub struct RestoreData {
     pub saved: BTreeMap<VarName, Value>,
 }
 
+/// What [`ScriptHost::set_script_key`] sets.
+#[derive(Clone, Copy, Debug)]
+pub enum ScriptKey<'a> {
+    Field(&'a str, &'a serde_json::Value),
+    NextDue(&'a str, f64),
+    LastRun(&'a str, f64),
+}
+
 /// Options of [`ScriptHost::start`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StartOptions {
@@ -77,9 +87,6 @@ pub struct StartOptions {
     pub t_exp: f64,
     /// Restore (resume after a restart): state, timers, the active set.
     pub restore: Option<RestoreData>,
-    /// The resume happened while the clock was unconfirmed: the first run of
-    /// every handler gets `info.dt_reliable = false` and `info.missed = 0`.
-    pub clock_unconfirmed: bool,
 }
 
 struct SlotStatus {
@@ -131,9 +138,7 @@ enum Phase {
     Ended,
 }
 
-/// Most named events queued for one script; on overflow the oldest is
-/// dropped with a warning (docs/controlscripts.md, "Limits, deadlines and failures").
-const MAX_QUEUED_EVENTS: usize = 1000;
+use chibio_api::limits::{MAX_KEYS_PER_SCRIPT, MAX_PENDING_PER_SCRIPT};
 
 impl Slot {
     fn set_phase(&self, p: Phase, monitor: &Monitor) {
@@ -495,7 +500,10 @@ impl ScriptHost {
         }
         // The outputs with `persist: false` of a script that stays inactive
         // start at their defaults.
+        // Only what a restart keeps (`persist`, and the scripts' outputs
+        // with `persist: false`, docs/controlscripts.md 2.1).
         let mut values = restore.values.clone();
+        values.retain(|n, _| store.meta(n.as_str()).is_ok_and(|m| m.persist || crate::store::reset_when_off(&m)));
         for slot in slots.iter().filter(|s| !claimed.iter().any(|c| Arc::ptr_eq(c, s))) {
             for m in slot.info.decl.vars.iter().filter(|m| reset_when_off(m)) {
                 values.remove(&m.name);
@@ -506,12 +514,7 @@ impl ScriptHost {
         }
         store.restore_saved(&restore.saved);
         for slot in &claimed {
-            let t = self.make_timers(
-                slot,
-                restore.timers.get(&slot.info.name),
-                opts.t_exp,
-                opts.clock_unconfirmed,
-            );
+            let t = self.make_timers(slot, restore.timers.get(&slot.info.name), opts.t_exp);
             if let Err(message) = self.launch(&g, slot, t) {
                 drop(g);
                 self.stop_locked();
@@ -554,11 +557,10 @@ impl ScriptHost {
         slot: &Slot,
         saved: Option<&Vec<TimerState>>,
         now: f64,
-        unreliable: bool,
     ) -> Timers {
         let history = lock(&slot.timers).last_run.clone();
         let mut t = match lock(&slot.compiled).as_ref() {
-            Some(c) => build_timers(c, saved, now, unreliable),
+            Some(c) => build_timers(c, saved, now),
             None => Timers::default(),
         };
         for (h, l) in history {
@@ -648,7 +650,6 @@ impl ScriptHost {
             dt: 0.0,
             missed: 0,
             first,
-            dt_reliable: true,
             event: None,
             args: Vec::new(),
             measured: None,
@@ -696,7 +697,7 @@ impl ScriptHost {
         slot.ctx.reset_for_activation();
         self.run_check(&slot)?;
         self.claim_for(&slot)?;
-        let t = self.make_timers(&slot, None, self.env.timeline.exp_now(), false);
+        let t = self.make_timers(&slot, None, self.env.timeline.exp_now());
         if let Err(message) = self.launch(&g, &slot, t) {
             self.env.store.release_all(&slot.ctx.owner);
             return Err(ControlError::Internal { message });
@@ -865,24 +866,6 @@ impl ScriptHost {
         self.env.timeline.exp_now()
     }
 
-    /// Shifts experiment time by `g` seconds (clock confirmation, docs/design.md, "Clock trust"):
-    /// timers and run history move with it, so scheduling is unaffected.
-    pub fn shift_exp_time(&self, g: f64) {
-        let gi = lock(&self.inner);
-        // Atomic against timer evaluation: every `timers` lock is held while
-        // the timeline and the timers move (`timers` before `Timeline.base`),
-        // so a script thread sees either all unshifted or all shifted.
-        let mut timers: Vec<_> = gi.slots.iter().map(|s| lock(&s.timers)).collect();
-        self.env.timeline.shift(g);
-        for t in &mut timers {
-            t.shift(g);
-        }
-        drop(timers);
-        for s in gi.slots.iter() {
-            s.ctx.wake.raise();
-        }
-    }
-
     /// Status of every script (loaded scripts before the join).
     pub fn status(&self) -> Vec<ScriptStatus> {
         let g = lock(&self.inner);
@@ -936,15 +919,56 @@ impl ScriptHost {
             })
     }
 
+    /// `set_value` on a script's key (proposal 8): a committed field
+    /// (`script/<script>/<field>`), the next due time of an `every` timer
+    /// (`run/timer/<script>/<handler>`, a map with `next_due_exp_s`), or a
+    /// handler's last run (`run/last_run/<script>/<handler>`). The script's
+    /// thread is woken (a timer may be due).
+    pub fn set_script_key(&self, script: &str, what: ScriptKey<'_>) -> ControlResult<()> {
+        let slot = {
+            let g = lock(&self.inner);
+            g.slots.iter().find(|s| s.info.name == script).cloned()
+        };
+        let slot = slot.ok_or_else(|| ControlError::NotFound { what: format!("script '{script}' (not started)") })?;
+        let bad = |message: String| ControlError::InvalidArgument { message };
+        match what {
+            ScriptKey::Field(field, v) => {
+                lock(&slot.ctx.state).set_committed(field, v).map_err(|e| {
+                    if e.starts_with("no field") {
+                        ControlError::NotFound { what: format!("{script}: {e}") }
+                    } else {
+                        bad(e)
+                    }
+                })?;
+            }
+            ScriptKey::NextDue(handler, due) => {
+                let mut t = lock(&slot.timers);
+                let timer = t
+                    .timers
+                    .iter_mut()
+                    .find(|x| x.handler == handler && x.period.is_some() && x.event.is_none())
+                    .ok_or_else(|| ControlError::NotFound { what: format!("{script}: no every timer {handler}") })?;
+                timer.next_due = due;
+            }
+            ScriptKey::LastRun(handler, at) => {
+                let mut t = lock(&slot.timers);
+                t.last_run.insert(handler.to_string(), at);
+            }
+        }
+        slot.ctx.wake.raise();
+        Ok(())
+    }
+
     /// Every loaded script's committed `state` (the state publisher).
     pub fn script_states(&self) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
         let g = lock(&self.inner);
         g.slots.iter().map(|s| (s.info.name.clone(), lock(&s.ctx.state).committed_json())).collect()
     }
 
-    /// A consistent-enough snapshot for a checkpoint: committed states (never
-    /// a working copy), timers, failures and the store's persisted values.
-    /// Empty before the first start.
+    /// What the keyed view holds of the runtime, as [`RestoreData`] (tests:
+    /// a restart): committed states (never a working copy), the `every`
+    /// timers of the active scripts, the last runs and the store's persisted
+    /// values. Empty before the first start.
     pub fn snapshot(&self) -> RestoreData {
         let g = lock(&self.inner);
         let (values, saved) = self.env.store.persisted_values();
@@ -962,7 +986,7 @@ impl ScriptHost {
                     .insert(n.clone(), lock(&s.ctx.state).committed_json());
                 if s.is_active() {
                     r.active.push(n.clone());
-                    r.timers.insert(n.clone(), t.persist());
+                    r.timers.insert(n.clone(), t.persist().into_iter().filter(|x| x.period_s.is_some() && x.event.is_none()).collect());
                 } else {
                     r.timers.insert(n.clone(), Vec::new());
                 }
@@ -1046,72 +1070,30 @@ fn exports_of(d: &Declarations) -> Vec<VarName> {
     d.vars.iter().map(|m| m.name.clone()).collect()
 }
 
-fn build_timers(
-    c: &Compiled,
-    saved: Option<&Vec<TimerState>>,
-    now: f64,
-    unconfirmed: bool,
-) -> Timers {
+/// A script's timers at its activation: the saved `every` timers keep
+/// their schedule (a resume), the others are due at once; top-level
+/// `after` one-shots are scheduled afresh only at a fresh activation
+/// (pending one-shots are memory only, proposal 8). Saved last runs are
+/// kept.
+fn build_timers(c: &Compiled, saved: Option<&Vec<TimerState>>, now: f64) -> Timers {
     let mut t = Timers::default();
-    match saved {
-        None => {
-            for (ev, h) in &c.decl.events {
-                match ev {
-                    EventSpec::Every { period, clear_events } => t.add_every(h, *period, now, *clear_events),
-                    EventSpec::After(d) => t.add(h, None, now + d),
-                    EventSpec::Event(_) | EventSpec::Activate => {}
-                }
+    for (ev, h) in &c.decl.events {
+        match ev {
+            EventSpec::Every { period, clear_events } => {
+                let due = saved
+                    .and_then(|v| v.iter().find(|s| &s.handler == h && s.period_s.is_some() && s.event.is_none()))
+                    .map_or(now, |s| s.next_due_exp_s);
+                t.add_every(h, *period, due, *clear_events);
             }
-        }
-        Some(saved) => {
-            let every: Vec<(&String, f64, bool)> = c
-                .decl
-                .events
-                .iter()
-                .filter_map(|(e, h)| match e {
-                    EventSpec::Every { period, clear_events } => Some((h, *period, *clear_events)),
-                    _ => None,
-                })
-                .collect();
-            for (h, p, clear) in &every {
-                match saved
-                    .iter()
-                    .find(|s| &&s.handler == h && s.period_s.is_some())
-                {
-                    Some(s) => t.add_every(h, *p, s.next_due_exp_s, *clear),
-                    None => t.add_every(h, *p, now, *clear),
-                }
-            }
-            for s in saved {
-                if s.period_s.is_none() && c.ctx.has_handler(&s.handler) {
-                    match &s.event {
-                        // A queued event, still subscribed with this handler.
-                        Some(e) => {
-                            if c.decl.events.iter().any(|(spec, h)| {
-                                h == &s.handler && matches!(spec, EventSpec::Event(n) if n == e)
-                            }) {
-                                t.add_event(&s.handler, e, s.next_due_exp_s, s.args.clone());
-                            }
-                        }
-                        None => t.add_after(&s.handler, s.next_due_exp_s, s.args.clone()),
-                    }
-                }
-            }
-            for s in saved {
-                if let Some(l) = s.last_run_exp_s {
-                    let e = t.last_run.entry(s.handler.clone()).or_insert(l);
-                    *e = e.max(l);
-                }
-            }
+            EventSpec::After(d) if saved.is_none() => t.add(h, None, now + d),
+            EventSpec::After(_) | EventSpec::Event(_) | EventSpec::Activate => {}
         }
     }
-    if unconfirmed {
-        t.unreliable = t
-            .timers
-            .iter()
-            .filter(|x| x.event.is_none())
-            .map(|x| x.handler.clone())
-            .collect();
+    for s in saved.into_iter().flatten() {
+        if let Some(l) = s.last_run_exp_s {
+            let e = t.last_run.entry(s.handler.clone()).or_insert(l);
+            *e = e.max(l);
+        }
     }
     t
 }
@@ -1176,8 +1158,12 @@ fn reset_memory(env: &Env, slot: &Slot) {
 /// (cleared by its next successful run), a `script_error` event and the
 /// alert. The script stays active; nothing is released or reset.
 fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
+    // Texts are cut where they are made (proposal 4.2).
+    let mut message = e.message.clone();
+    chibio_api::limits::cut_text(&mut message, chibio_api::limits::MAX_EVENT_TEXT / 2);
+    let e = &ScriptError { message: message.clone(), ..e.clone() };
     lock(&slot.status).last_error = Some(ScriptErrorInfo {
-        message: e.message.clone(),
+        message,
         handler: Some(handler.to_string()),
         line: e.line,
         column: e.column,
@@ -1316,7 +1302,6 @@ fn info_map(f: &Fire) -> Map {
     m.insert("dt".into(), Dynamic::from_float(f.dt));
     m.insert("missed".into(), Dynamic::from_int(f.missed));
     m.insert("first".into(), Dynamic::from_bool(f.first));
-    m.insert("dt_reliable".into(), Dynamic::from_bool(f.dt_reliable));
     m
 }
 
@@ -1338,19 +1323,73 @@ pub(super) fn deliver_into(
     let mut any = false;
     for (spec, h) in &target.ctx.decl_events() {
         if matches!(spec, EventSpec::Event(n) if n == name) {
-            if t.queued_events() >= MAX_QUEUED_EVENTS {
-                if let Some(old) = t.drop_oldest_event() {
-                    tracing::warn!(script = %target.info.name, "event queue full: dropped {old}");
-                    target.ctx.log_warn_now(&format!(
-                        "event queue full ({MAX_QUEUED_EVENTS}): dropped the oldest event {old}"
-                    ));
-                }
+            if t.pending() >= MAX_PENDING_PER_SCRIPT {
+                // Only an event that no run made gets here (a run checks
+                // the room first): it is dropped (proposal 8).
+                tracing::warn!(script = %target.info.name, "{MAX_PENDING_PER_SCRIPT} items pending: dropped the event {name}");
+                continue;
             }
             t.add_event(h, name, time, args.to_vec());
             any = true;
         }
     }
     any
+}
+
+/// The handlers of `target` subscribed to event `name` (each gets one
+/// queued item), if it is active.
+fn subscribers(target: &Slot, name: &str) -> usize {
+    if !target.is_active() {
+        return 0;
+    }
+    target.ctx.decl_events().iter().filter(|(spec, _)| matches!(spec, EventSpec::Event(n) if n == name)).count()
+}
+
+/// The bounds of a run's effects (proposal 4.2, 8): the pending one-shots
+/// and queued events of every script it adds to, and the keys of its own
+/// script (a one-shot's handler that never ran gets a last-run key). `ts`:
+/// every script's timers (or only its own, `own`, without emits).
+fn check_room(
+    slot: &Slot,
+    all: &[Arc<Slot>],
+    ts: &[MutexGuard<'_, Timers>],
+    own: usize,
+    afters: &[chibio_script::engine::Later],
+    emits: &[chibio_script::engine::Later],
+) -> Result<(), ScriptError> {
+    let mut added = vec![0usize; ts.len()];
+    added[own] += afters.len();
+    if ts.len() > 1 {
+        for e in emits {
+            for (k, target) in all.iter().enumerate() {
+                added[k] += subscribers(target, &e.name);
+            }
+        }
+    }
+    for (k, n) in added.iter().enumerate() {
+        if *n > 0 && ts[k].pending() + n > MAX_PENDING_PER_SCRIPT {
+            let who = if ts.len() > 1 { all[k].info.name.as_str() } else { slot.info.name.as_str() };
+            return Err(ScriptError::plain(format!(
+                "more than {MAX_PENDING_PER_SCRIPT} one-shots and events would be pending for the script {who}"
+            )));
+        }
+    }
+    let t = &ts[own];
+    let mut new: Vec<&str> = afters.iter().map(|a| a.name.as_str()).filter(|h| !t.last_run.contains_key(*h)).collect();
+    new.sort();
+    new.dedup();
+    if !new.is_empty() {
+        let fields = lock(&slot.ctx.state).fields().len();
+        let timers = t.timers.iter().filter(|x| x.period.is_some()).count();
+        let n = fields + timers + t.last_run.len() + new.len();
+        if n > MAX_KEYS_PER_SCRIPT {
+            return Err(ScriptError::plain(format!(
+                "on(after(..), \"{}\"): the script would have {n} keys (fields, timers and handlers' last runs), at most {MAX_KEYS_PER_SCRIPT} allowed",
+                new[0]
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Publishes event `name` outside a script's commit (completion events):
@@ -1554,22 +1593,26 @@ fn run_handler(
             }
             conds.push(&e.name);
         }
+        // With events to publish, every script's timers are locked (in slot
+        // order), so the publication is atomic with this commit for
+        // `snapshot`.
+        let me = all.iter().position(|s| Arc::ptr_eq(s, slot));
+        let publish = !effects.emits.is_empty() && me.is_some();
+        let lock_timers = || -> Vec<MutexGuard<'_, Timers>> {
+            if publish { all.iter().map(|s| lock(&s.timers)).collect() } else { vec![lock(&slot.timers)] }
+        };
+        let own = if publish { me.unwrap_or(0) } else { 0 };
+        // The room for its one-shots and events, before anything applies
+        // (the writes go first, without the timers locks: the store's hook
+        // delivers `updated` events. Items that arrive in between may
+        // exceed the bound a little; deliveries beyond it are dropped).
+        check_room(slot, all, &lock_timers(), own, &effects.afters, &effects.emits)?;
         if !ctx.stopped() {
             env.store
                 .write_many(effects.writes, crate::store::Writer::Script(&ctx.name))
                 .map_err(|e| ScriptError::plain(format!("applying the run's writes: {e}")))?;
         }
-        // With events to publish, every script's timers are locked (in slot
-        // order, as `shift_exp_time` does), so the publication is atomic
-        // with this commit for `snapshot`.
-        let me = all.iter().position(|s| Arc::ptr_eq(s, slot));
-        let publish = !effects.emits.is_empty() && me.is_some();
-        let mut ts: Vec<MutexGuard<'_, Timers>> = if publish {
-            all.iter().map(|s| lock(&s.timers)).collect()
-        } else {
-            vec![lock(&slot.timers)]
-        };
-        let own = if publish { me.unwrap_or(0) } else { 0 };
+        let mut ts = lock_timers();
         lock(&ctx.state)
             .commit(env.limits.max_state_bytes)
             .map_err(ScriptError::plain)?;
@@ -1621,9 +1664,6 @@ fn run_handler(
         drop(ts);
         for k in woken {
             all[k].ctx.wake.raise();
-        }
-        for row in effects.records {
-            env.recorder.sample(&ctx.name, row);
         }
         Ok(())
     });

@@ -4,9 +4,10 @@
 use std::time::Duration;
 
 use chibio_api::control::{
-    ConfigCheck, ControlError, ControlResult, ExperimentRef, MeasureRequest, MeasureResult, PingInfo, ReactorControl,
-    ReactorStatus, RunConfig,
+    ControlError, ControlResult, JoinRequest, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
+    ReactorControl, ReactorStatus, ResumeChunk, RunRequest,
 };
+use chibio_api::stream::PlainValue;
 use chibio_api::ids::{DeviceId, ManualSession};
 use chibio_api::vars::{Value, VarName, VarSnapshot};
 
@@ -52,8 +53,8 @@ impl ReactorControl for DeviceReactor {
     fn variables(&self) -> ControlResult<VarSnapshot> {
         self.client.variables(self.d())
     }
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value> {
-        self.client.set_variable(self.d(), name.clone(), value)
+    fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        self.client.set_value(self.d(), key.to_string(), value)
     }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
         self.client.manual_set(self.d(), session.clone(), name.clone(), value)
@@ -67,11 +68,20 @@ impl ReactorControl for DeviceReactor {
     fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
         self.client.script_state(self.d(), script.to_string())
     }
-    fn join(&self, config: RunConfig) -> ControlResult<()> {
-        self.client.join(self.d(), config)
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
+        self.client.lifecycle_state(self.d())
     }
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        self.client.validate_config(self.d(), config)
+    fn join(&self, _request: JoinRequest) -> ControlResult<()> {
+        Err(stack_only("join"))
+    }
+    fn resume(&self, _chunk: ResumeChunk) -> ControlResult<()> {
+        Err(stack_only("resume"))
+    }
+    fn run(&self, _request: RunRequest) -> ControlResult<()> {
+        Err(stack_only("run"))
+    }
+    fn stop(&self, _experiment: &str, _generation: u64) -> ControlResult<()> {
+        Err(stack_only("stop"))
     }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         self.client.activate_script(self.d(), name.to_string())
@@ -84,11 +94,5 @@ impl ReactorControl for DeviceReactor {
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.client.measure(self.d(), request)
-    }
-    fn join_experiment(&self, _experiment: ExperimentRef) -> ControlResult<()> {
-        Err(stack_only("join_experiment"))
-    }
-    fn leave_experiment(&self) -> ControlResult<()> {
-        Err(stack_only("leave_experiment"))
     }
 }

@@ -15,7 +15,7 @@
 //!   reactor's `cq-dispatch` watches its connection (`EPOLLRDHUP`) and
 //!   wakes it when the datalogger goes, so it reconnects and sends;
 //! * any thread an event as it happens (without a checkpoint);
-//! * commit checkpoints (join, leave, shutdown, the restart for a wedged
+//! * commit checkpoints (`run`, `stop`, shutdown, the restart for a wedged
 //!   script) from the thread that makes them, after the whole view.
 //!
 //! A thread whose connection is new sends the whole keyed view as last
@@ -32,9 +32,8 @@ use std::time::Duration;
 
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::stream::{CheckpointArgs, EventRecord, KeyKind, Meta, PlainValue, keys};
-use chibio_api::time::TimeSource;
 use chibio_api::vars::VarName;
-use chibio_clock::{Clock, EpochMs, MonoTime};
+use chibio_clock::Clock;
 use chibio_cq::Poster;
 use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions, Sent};
 
@@ -54,43 +53,61 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A resume made with an unconfirmed clock (docs/design.md, "Clock trust"): the zero-gap assumption
-/// starts here.
+/// The time base of a run (proposal 8, `run/time_base` and
+/// `run/segment`): experiment time `exp` at the monotonic instant
+/// `mono_ns` of boot `boot_id`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Anchor {
-    /// Monotonic time of the resume.
-    pub mono: MonoTime,
-    /// `last_commit_wall` of the checkpoint resumed from: the tentative wall
-    /// time at the resume.
-    pub wall_before: EpochMs,
-    /// Segments opened since (all tentative, all corrected by the same gap,
-    /// since monotonic time is continuous within the process).
-    pub segments: Vec<u32>,
-}
-
-/// The time context of a live run (docs/design.md, "Experiment time and segments").
-#[derive(Clone, Debug, PartialEq)]
-pub struct Stream {
-    /// `t_exp = base_exp + (now − mono_base)`.
-    pub mono_base: MonoTime,
-    pub base_exp: f64,
+pub struct TimeBase {
+    pub exp: f64,
+    pub mono_ns: i64,
+    pub boot_id: String,
     pub segment: u32,
-    /// `Some` while the current segment is tentative.
-    pub anchor: Option<Anchor>,
 }
 
-impl Stream {
-    pub fn tentative(&self) -> bool {
-        self.anchor.is_some()
+impl TimeBase {
+    /// A first start: experiment time 0 now, segment 0.
+    pub fn fresh(clock: &dyn Clock) -> TimeBase {
+        TimeBase { exp: 0.0, mono_ns: clock.mono_ns(), boot_id: chibio_clock::boot_id().to_string(), segment: 0 }
     }
-}
 
-/// What a clock confirmation did.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Confirmation {
-    pub gap_s: f64,
-    pub segments: Vec<u32>,
-    pub true_resume_wall: EpochMs,
+    /// A stored `run/time_base` (segment 0; the segment is its own key).
+    pub fn from_plain(v: &PlainValue) -> Option<TimeBase> {
+        let PlainValue::Map(m) = v else { return None };
+        let exp = match m.get("exp")? {
+            PlainValue::Float(x) => *x,
+            PlainValue::Int(x) => *x as f64,
+            _ => return None,
+        };
+        let PlainValue::Int(mono_ns) = m.get("mono_ns")? else { return None };
+        let PlainValue::String(boot_id) = m.get("boot_id")? else { return None };
+        Some(TimeBase { exp, mono_ns: *mono_ns, boot_id: boot_id.clone(), segment: 0 })
+    }
+
+    /// The base of a resume: the stored one within the same boot (time
+    /// continues exactly); after a reboot a new segment at `continue_exp`
+    /// (the stored base's time if the manager gave none).
+    pub fn resumed(stored: Option<TimeBase>, segment: Option<u32>, continue_exp: Option<f64>, clock: &dyn Clock) -> TimeBase {
+        match stored {
+            Some(b) if b.boot_id == chibio_clock::boot_id() => TimeBase { segment: segment.unwrap_or(0), ..b },
+            b => {
+                let exp = continue_exp.unwrap_or_else(|| {
+                    tracing::warn!("resume after a reboot without run/continue_exp: continuing at the stored time base");
+                    b.as_ref().map_or(0.0, |b| b.exp)
+                });
+                TimeBase {
+                    exp,
+                    mono_ns: clock.mono_ns(),
+                    boot_id: chibio_clock::boot_id().to_string(),
+                    segment: segment.map_or(0, |s| s + 1),
+                }
+            }
+        }
+    }
+
+    /// Experiment time now.
+    pub fn t_exp(&self, clock: &dyn Clock) -> f64 {
+        self.exp + (clock.mono_ns() - self.mono_ns) as f64 / 1e9
+    }
 }
 
 /// The run a joined reactor belongs to: `run/experiment`,
@@ -98,7 +115,7 @@ pub struct Confirmation {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunCtx {
     pub experiment: String,
-    /// Random per join (until WP13b2, at phase A's join).
+    /// Random per join (stored as an `i64`).
     pub generation: i64,
     /// Script name → (path, SHA-256).
     pub config: BTreeMap<String, (String, String)>,
@@ -106,10 +123,8 @@ pub struct RunCtx {
 
 #[derive(Default)]
 struct Fast {
-    stream: Option<Stream>,
-    /// `run/time_base`: (experiment time, raw monotonic ns), taken
-    /// when the stream was set or shifted.
-    time_base: Option<(f64, i64)>,
+    /// The time base of a running reactor.
+    time: Option<TimeBase>,
     slot: Option<Slot>,
     run: Option<RunCtx>,
     /// The write version of the run context (each change takes one).
@@ -226,12 +241,11 @@ impl DataSink {
 
     // ---- run and time --------------------------------------------------------
 
-    /// The run of a join (`None`: idle).
+    /// The run of a join (`None`: idle; the time base goes too).
     pub fn set_run(&self, run: Option<RunCtx>) {
         let mut f = lock(&self.fast);
         if run.is_none() {
-            f.stream = None;
-            f.time_base = None;
+            f.time = None;
         }
         f.run = run;
         f.version = next_version();
@@ -241,30 +255,15 @@ impl DataSink {
         lock(&self.fast).run.clone()
     }
 
-    pub fn stream(&self) -> Option<Stream> {
-        lock(&self.fast).stream.clone()
-    }
-
-    pub fn set_stream(&self, s: Option<Stream>) {
+    /// The time base of the run.
+    pub fn set_time(&self, t: Option<TimeBase>) {
         let mut f = lock(&self.fast);
-        f.stream = s;
-        self.take_time_base(&mut f);
-    }
-
-    /// Changes the live stream in place (`None` if there is none).
-    pub fn with_stream<R>(&self, g: impl FnOnce(&mut Stream) -> R) -> Option<R> {
-        let mut f = lock(&self.fast);
-        let r = f.stream.as_mut().map(g);
-        self.take_time_base(&mut f);
-        r
-    }
-
-    fn take_time_base(&self, f: &mut Fast) {
-        f.time_base = f.stream.as_ref().map(|s| {
-            let (_, t_exp) = self.times(s);
-            (t_exp, self.clock.mono_ns())
-        });
+        f.time = t;
         f.version = next_version();
+    }
+
+    pub fn time(&self) -> Option<TimeBase> {
+        lock(&self.fast).time.clone()
     }
 
     pub fn set_slot(&self, slot: Option<Slot>) {
@@ -277,28 +276,14 @@ impl DataSink {
         lock(&self.fast).slot
     }
 
-    fn times(&self, s: &Stream) -> (EpochMs, f64) {
-        let now = self.clock.now();
-        let t_exp = s.base_exp + now.saturating_duration_since(s.mono_base).as_secs_f64();
-        let t_wall = match &s.anchor {
-            Some(a) => a.wall_before.plus(now.saturating_duration_since(a.mono)),
-            None => self.clock.wall(),
-        };
-        (t_wall, t_exp)
-    }
-
-    /// `(t_wall, t_exp, tentative, segment)` now, if a stream is live.
-    pub fn now(&self) -> Option<(EpochMs, f64, bool, u32)> {
-        let f = lock(&self.fast);
-        f.stream.as_ref().map(|s| {
-            let (w, e) = self.times(s);
-            (w, e, s.tentative(), s.segment)
-        })
-    }
-
-    /// Experiment time now.
+    /// Experiment time now, if running.
     pub fn t_exp(&self) -> Option<f64> {
-        self.now().map(|(_, e, _, _)| e)
+        lock(&self.fast).time.as_ref().map(|t| t.t_exp(&*self.clock))
+    }
+
+    /// The segment, if running.
+    pub fn segment(&self) -> Option<u32> {
+        lock(&self.fast).time.as_ref().map(|t| t.segment)
     }
 
     /// The `run/` keys of the run context (`run/active`, timers and last
@@ -321,48 +306,16 @@ impl DataSink {
                 put(keys::run_config(s), PlainValue::Map(m.into()));
             }
         }
-        if let (Some(s), Some((exp, mono_ns))) = (&f.stream, f.time_base) {
-            put(keys::RUN_SEGMENT.into(), PlainValue::Int(s.segment as i64));
+        if let Some(t) = &f.time {
+            put(keys::RUN_SEGMENT.into(), PlainValue::Int(t.segment as i64));
             let m = [
-                ("exp".to_string(), PlainValue::Float(exp)),
-                ("mono_ns".to_string(), PlainValue::Int(mono_ns)),
-                ("boot_id".to_string(), PlainValue::from(chibio_clock::boot_id())),
+                ("exp".to_string(), PlainValue::Float(t.exp)),
+                ("mono_ns".to_string(), PlainValue::Int(t.mono_ns)),
+                ("boot_id".to_string(), PlainValue::from(t.boot_id.as_str())),
             ];
             put(keys::RUN_TIME_BASE.into(), PlainValue::Map(m.into()));
         }
         (out, version)
-    }
-
-    /// `clock_unresolved` for an earlier tentative segment.
-    pub fn unresolved(&self, segment: u32) {
-        self.event("runtime", "clock_unresolved", serde_json::json!({"segment": segment}));
-    }
-
-    /// The clock became trusted: shifts experiment time by the gap, sends
-    /// one `clock_confirmed` per tentative segment. The caller shifts the
-    /// script runtime by the same gap.
-    pub fn confirm(&self, source: TimeSource) -> Option<Confirmation> {
-        let c = {
-            let mut f = lock(&self.fast);
-            let s = f.stream.as_mut()?;
-            let a = s.anchor.take()?;
-            let now = self.clock.now();
-            let wall = self.clock.wall();
-            let since = now.saturating_duration_since(a.mono);
-            let true_resume_wall = EpochMs(wall.0 - since.as_millis() as i64);
-            let gap_s = true_resume_wall.seconds_since(a.wall_before);
-            s.base_exp += gap_s;
-            self.take_time_base(&mut f);
-            Confirmation { gap_s, segments: a.segments, true_resume_wall }
-        };
-        for seg in &c.segments {
-            self.event(
-                source.as_str(),
-                "clock_confirmed",
-                serde_json::json!({"segment": seg, "gap_s": c.gap_s, "true_resume_wall": c.true_resume_wall}),
-            );
-        }
-        Some(c)
     }
 
     // ---- sends -------------------------------------------------------------
@@ -468,15 +421,13 @@ impl DataSink {
 
 /// The runtime's [`Recorder`] for a reactor: events go out at once; a
 /// finished handler run sends its script's keys and the variables the
-/// thread wrote, with a checkpoint. `record(map)` rows are no longer sent
-/// (history comes from the `record` variables at checkpoints).
+/// thread wrote, with a checkpoint (history comes from the `record`
+/// variables at checkpoints).
 pub struct RunRecorder {
     pub sink: Arc<DataSink>,
 }
 
 impl Recorder for RunRecorder {
-    fn sample(&self, _source: &str, _values: BTreeMap<String, chibio_api::vars::Value>) {}
-
     fn event(&self, source: &str, event: &str, data: serde_json::Value) {
         use chibio_api::data::events;
         if event == events::SCRIPT_ERROR {

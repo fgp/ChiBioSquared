@@ -367,10 +367,9 @@ pub fn script_statuses() -> Vec<ScriptStatus> {
 /// One `ReactorStatus` per `RunState` variant.
 pub fn status_variants() -> Vec<ReactorStatus> {
     let states = vec![
-        RunState::WaitingForReactor { resume_pending: true },
-        RunState::Idle { error: Some("no HAL".into()) },
-        RunState::Idle { error: None },
-        RunState::Joined,
+        RunState::Idle,
+        RunState::Loaded,
+        RunState::Running,
         RunState::Paused { reason: "HAL down".into() },
     ];
     states
@@ -378,20 +377,15 @@ pub fn status_variants() -> Vec<ReactorStatus> {
         .enumerate()
         .map(|(i, run_state)| ReactorStatus {
             device_id: m0(),
-            name: if i % 2 == 0 { Some("Reactor 1".into()) } else { None },
             slot: Some(Slot::M0),
             hal_state: Some(if i == 0 { ReactorState::Faulted { reason: faults().remove(4) } } else { ReactorState::Ready }),
             led_version: Some(LedVersion::V1),
             boot_epoch: 3,
             heater_lock: if i == 1 { Some(heater_locks().remove(1)) } else { None },
             run_state,
-            experiment: Some(experiment_ref()),
-            joined: true,
-            run_config: Some(run_config()),
             scripts: script_statuses(),
             t_exp: Some(12.5),
             segment: Some(2),
-            t_tentative: true,
             alerts: vec!["clock unconfirmed".into()],
         })
         .collect()
@@ -769,8 +763,8 @@ impl ReactorControl for FakeReactorControl {
         self.beh.enter("variables".into())?;
         Ok(var_snapshot())
     }
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value> {
-        self.beh.enter(format!("set_variable {name} {value:?}"))?;
+    fn set_value(&self, key: &str, value: chibio_api::stream::PlainValue) -> ControlResult<chibio_api::stream::PlainValue> {
+        self.beh.enter(format!("set_value {key} {value:?}"))?;
         Ok(value)
     }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
@@ -788,12 +782,21 @@ impl ReactorControl for FakeReactorControl {
         self.beh.enter(format!("script_state {script}"))?;
         Ok(script_state_map())
     }
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        self.beh.enter(format!("validate_config {config:?}"))?;
-        Ok(config_check())
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
+        self.beh.enter("lifecycle_state".into())?;
+        Ok(LifecycleState { phase: LifecyclePhase::Running, experiment: Some(experiment_ref().folder), generation: Some(7) })
     }
-    fn join(&self, config: RunConfig) -> ControlResult<()> {
-        self.beh.enter(format!("join {config:?}"))
+    fn join(&self, request: JoinRequest) -> ControlResult<()> {
+        self.beh.enter(format!("join {request:?}"))
+    }
+    fn resume(&self, chunk: ResumeChunk) -> ControlResult<()> {
+        self.beh.enter(format!("resume {}", chunk.index))
+    }
+    fn run(&self, request: RunRequest) -> ControlResult<()> {
+        self.beh.enter(format!("run {request:?}"))
+    }
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+        self.beh.enter(format!("stop {experiment} {generation}"))
     }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         self.beh.enter(format!("activate_script {name}"))
@@ -807,12 +810,6 @@ impl ReactorControl for FakeReactorControl {
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.beh.enter(format!("measure {request:?}"))?;
         Ok(measure_result_for(&request))
-    }
-    fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()> {
-        self.beh.enter(format!("join_experiment {experiment:?}"))
-    }
-    fn leave_experiment(&self) -> ControlResult<()> {
-        self.beh.enter("leave_experiment".into())
     }
 }
 

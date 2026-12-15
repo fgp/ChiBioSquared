@@ -140,7 +140,7 @@ fn boot_epoch_ge(n: u64) -> Cond {
 fn run_paused() -> Cond {
     cond("run not joined", |cx| {
         cx.reactor_obs(cx.reactor)
-            .is_some_and(|o| o.status.run_state != RunState::Joined)
+            .is_some_and(|o| o.status.run_state != RunState::Running)
     })
 }
 
