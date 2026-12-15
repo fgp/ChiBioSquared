@@ -1,0 +1,214 @@
+# Method tables of the command queue
+
+The contract of every service on the command queue (cq): command ids,
+classes, kinds and deadline groups. Written for WP0 of
+[proposal-rpc-redesign.md](proposal-rpc-redesign.md) (section 11) and
+signed off with it (user, 2026-12-15). The macro of WP2 takes these tables
+as they are. A change here is a contract change.
+
+## Columns
+
+* **Id:** the `command` field of the header. Unique per service, never
+  reused within one build. Ids have gaps on purpose: removed methods leave
+  their number free.
+* **Class** (design §5.4):
+  - `Inline`: answered by the dispatcher;
+  - `Deferred(thread)`: answered by an existing thread of the HAL;
+  - `Lane(name)`: answered by that lane's thread;
+  - `OneWay`: no reply;
+  - `Listen`: a subscription.
+* **Kind:** `read`, `mutate`, `always` or `safety`.
+  - `read` and `mutate` are dropped once their deadline has passed:
+    by the dispatcher, by a lane when the request's turn comes, and by an
+    executor when the job starts.
+  - `always` and `safety` are never dropped.
+  - `safety` jobs go to the front of the executor queue.
+  - A `switch(...)` entry decides the kind per request: `safety` if the
+    request only switches something off, otherwise `mutate`.
+* **Deadline:** the default group of the caller's deadline (design §3.3).
+  Callers may override it.
+* **Seq:** the request carries the per-lease sequence number (design 12.1).
+
+`Inline` handlers take only leaf locks, make no cq call and wait for
+nothing. The lock audit of every `Inline` method is in the last section.
+
+## HAL (`hal.sock`, `hal.ext.sock`)
+
+Today's `HalService`, unchanged in content. There are no lanes: everything
+is `Inline` or `Deferred` (design §5.4, "Why the HAL needs no lane").
+
+| Id | Method | Class | Kind | Deadline | Seq |
+|---|---|---|---|---|---|
+| 1 | `devices() -> Vec<ReactorInfo>` | Inline | read | DEFAULT | |
+| 2 | `scan() -> ScanResult` | Deferred(hal-maint) | mutate | SCAN | |
+| 3 | `health() -> HalHealth` | Inline | read | DEFAULT | |
+| 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
+| 11 | `acquire(device, holder, resources, duration) -> LeaseGrant` | Inline | mutate | DEFAULT | |
+| 12 | `renew(device, lease, duration) -> LeaseGrant` | Deferred(executor) | mutate | DEFAULT | |
+| 13 | `release(device, lease) -> ()` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 14 | `set_outputs(device, lease, levels, ttl) -> ()` | Deferred(executor) | switch(all levels 0) | DEFAULT | yes |
+| 15 | `run_pump(device, lease, pump, direction, duration, tag) -> ()` | Deferred(executor) | switch(duration 0) | DEFAULT | yes |
+| 16 | `pulse(device, lease, output, level, duration, tag) -> ()` | Deferred(executor) | mutate | DEFAULT | yes |
+| 17 | `wait_events(device, after_seq, max_wait) -> ActionEvents` | Deferred(event hub; expiry on hal-safety) | read | `max_wait` + EVENT_WAIT_MARGIN | |
+| 18 | `stop_pumps(device, lease) -> ()` | Deferred(executor) | safety | DEFAULT | yes |
+| 19 | `read_temperatures(device) -> Temperatures` | Deferred(executor) | read | DEFAULT | |
+| 20 | `measure_spectrum(device, request) -> Spectrum` | Deferred(executor) | read | DEFAULT | |
+| 30 | `force_release(device, holder_prefix) -> u32` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 31 | `all_off(device) -> ()` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 32 | `all_off_everywhere() -> ()` | Deferred(executors, join counter) | safety | DEFAULT | |
+| 33 | `reset_fault(device) -> ReactorInfo` | Deferred(hal-maint) | mutate | SCAN | |
+| 34 | `reset_heater_lock(device) -> ()` | Deferred(executor) | mutate | DEFAULT | |
+| 35 | `reprobe_slot(slot) -> SlotStatus` | Deferred(hal-maint) | mutate | SCAN | |
+| 40 | `sim_set_od(device, od) -> ()` | Inline (sim state only; see audit) | mutate | DEFAULT | |
+| 41 | `fault_inject(spec) -> FaultId` | Deferred(hal-maint) | mutate | DEFAULT | |
+| 42 | `fault_clear(id) -> u32` | Deferred(hal-maint) | mutate | DEFAULT | |
+| 43 | `fault_list() -> Vec<ActiveFault>` | Inline | read | DEFAULT | |
+| 44 | `sim_snapshot(device) -> SimSnapshot` | Inline | read | DEFAULT | |
+
+## Reactor (`reactor-<id>.sock`, `reactor-<id>.ext.sock`)
+
+Today's `ReactorService` without `history`, `variable_updates`, `records`
+and `library`. Those go in WP5 (phase A), when the datastore and the
+supervisor take them over. Lanes: `api`, `lifecycle`, `measure`.
+
+| Id | Method | Class | Kind | Deadline |
+|---|---|---|---|---|
+| 1 | `ping() -> PingInfo` | Inline | read | LIVENESS (supervisor) / DEFAULT |
+| 2 | `status() -> ReactorStatus` | Lane(api) | read | DEFAULT |
+| 3 | `variables() -> VarSnapshot` | Inline | read | DEFAULT |
+| 10 | `set_variable(name, value) -> Value` | Lane(api) | always | DEFAULT |
+| 11 | `manual_set(session, name, value) -> Value` | Lane(api) | mutate | DEFAULT |
+| 12 | `release_manual(session, resource) -> ()` | Lane(api) | always | DEFAULT |
+| 13 | `manual_keepalive(session) -> Vec<String>` | Inline | always | DEFAULT |
+| 14 | `script_state(script) -> Map<String, JSON>` | Lane(api) | read | DEFAULT |
+| 20 | `join(config) -> ()` | Lane(lifecycle) | always | DEFAULT |
+| 21 | `validate_config(config) -> ConfigCheck` | Lane(api) | read | DEFAULT |
+| 22 | `activate_script(name) -> ()` | Lane(lifecycle) | always | DEFAULT |
+| 23 | `deactivate_script(name) -> ()` | Lane(lifecycle) | always | STOP |
+| 24 | `deactivate_all() -> ()` | Lane(lifecycle) | always | STOP |
+| 25 | `join_experiment(experiment) -> ()` | Lane(lifecycle) | always | STOP |
+| 26 | `leave_experiment() -> ()` | Lane(lifecycle) | always | STOP |
+| 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE |
+
+Removed (ids free): `history`, `variable_updates`, `records`, `library`.
+
+* **Deadlines that stay with the callee.** `join` and `join_experiment`
+  keep their own deadline check while they wait for the lifecycle lock
+  (`life_by`). They don't run if the deadline passed while they waited,
+  as today.
+* **Fixed later.** The lane assignment of `status` and `script_state` is
+  until `Host::start` no longer holds `host.inner` across a compile
+  (docs/todos.md).
+
+## Supervisor (`control.sock`, `control.ext.sock`)
+
+Today's `SupervisorService` without `experiment_history`, with `library`
+as paths and `script_info`. `experiment_state` moves to the RPC service in
+phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
+
+| Id | Method | Class | Kind | Deadline |
+|---|---|---|---|---|
+| 1 | `list_reactors() -> Vec<ReactorEntry>` | Inline | read | DEFAULT |
+| 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN |
+| 3 | `health() -> SystemHealth` | Lane(api) | read | DEFAULT |
+| 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT |
+| 5 | `time_status() -> TimeStatus` | Inline | read | DEFAULT |
+| 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT |
+| 7 | `set_reactor_name(device, name) -> ()` | Lane(api) | always | DEFAULT |
+| 10 | `create_experiment(request) -> ExperimentInfo` | Lane(experiment) | always | DEFAULT |
+| 11 | `current_experiment() -> Option<ExperimentInfo>` | Inline | read | DEFAULT |
+| 12 | `list_experiments() -> Vec<ExperimentInfo>` | Lane(api) | read | DEFAULT |
+| 13 | `end_experiment() -> ExperimentInfo` | Lane(experiment) | always | LONG |
+| 14 | `set_experiment_notes(experiment, notes) -> ExperimentInfo` | Lane(api) | always | DEFAULT |
+| 15 | `delete_experiment(experiment) -> ()` | Lane(experiment) | always | DEFAULT |
+| 16 | `experiment_state(experiment) -> ExperimentState` | Lane(api) | read | DEFAULT; phase B: moves to the RPC service |
+| 17 | `export_csv(request) -> ExportResult` | Lane(experiment) | always | LONG |
+| 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
+| 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
+| 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT |
+
+Removed (ids free): `experiment_history`.
+
+**New types.**
+* `LibraryEntry {path, name, mtime}`: the library's system scripts first,
+  then the user's, as paths under the library root.
+* `ScriptInfo`: today's `LibraryScript` without `path` and `name` (title,
+  description, standard, needs, owns, exports, error).
+
+## Datastore (`datastore.sock`, `datastore.ext.sock`)
+
+New (design §6, collector proposal §3). One lane, `store`. The committer is
+the datastore's own thread, not a lane.
+
+| Id | Method | Class | Kind | Deadline | Caller |
+|---|---|---|---|---|---|
+| 1 | `health() -> DatastoreHealth` | Inline | read | DEFAULT | supervisor |
+| 2 | `append(AppendBatch)` | OneWay | — | — | reactor |
+| 3 | `publish(StatePublish)` | OneWay | — | — | reactor |
+| 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor |
+| 10 | `open(device, folder) -> Loaded` | Lane(store) | always | STOP | reactor |
+| 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor |
+| 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | supervisor |
+| 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | supervisor |
+| 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | web, chibioctl |
+
+**Types** (in `chibio-store-read`, beside `RunConfig`, `CheckpointData`
+and `SegmentInfo`, which they use):
+
+* **`AppendBatch {device, folder, records: Vec<Record>, checkpoint:
+  Option<CheckpointData>}`**: records in `seq` order. The checkpoint's
+  `last_record_seq` is the last record the reactor produced before it.
+  The datastore keeps the batch in memory until the next commit.
+* **`StatePublish {device, version, full: bool, variables: Vec<VarEntry>
+  (changed only, or all if full), status: Option<ReactorStatus>,
+  script_states: Vec<(String, Map)>}`**: latest value wins. `full` after a
+  (re)connect.
+* **`SystemPublish {health: SystemHealth, reactors: Vec<ReactorEntry>}`**
+  (decision Q3).
+* **`Loaded`, `CommitReport`, `LoadedCheckpoint`**: today's, from
+  `storage/db/reactor.rs`, moved to `chibio-store-read`. `Loaded.last_seq`
+  is the highest `seq` the datastore has seen for the device, committed or
+  not.
+* **`ForcedCommit {device, folder, records, checkpoint, run_config:
+  Option<RunConfig>, now: EpochMs}`**: the forced points (join, resume,
+  leave, clean shutdown). The answer comes after the commit.
+* **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
+  BTreeMap<DeviceId, u64>, state: bool}`**.
+* **Stream items**, an enum:
+  - `Start {incarnation, devices: Vec<DeviceStart {device, first_seq_held,
+    last_seq, committed_seq, connected, covered}>}`;
+  - `State {device, StatePublish}`;
+  - `System(SystemPublish)`;
+  - `Records {device, records}`;
+  - `Committed {device, committed_seq}`;
+  - `Connection {device, connected}`;
+  - `Gone {device}`.
+
+**`seq` with gaps** (collector proposal §3.3). `Record.seq` is strictly
+increasing per device and stream, and may have gaps. A gap is marked by a
+`records_lost` event:
+* `source` = `datastore`;
+* its own `seq` is the first missing one;
+* `data` = `{from, to, reason}`.
+
+Duplicates are dropped with a log line.
+
+## RPC service (`chibio-rpc`; phase B)
+
+`chibio-rpc` serves the three services above over tarpc/JSON on
+`control.json.sock`, `hal.json.sock` and `reactors.json.sock`. On
+`reactors.json.sock` every method takes the device as a first argument.
+Every generated tarpc method takes the caller's absolute deadline
+(`CLOCK_MONOTONIC` ns) as an extra argument.
+
+The RPC service adds its own `Locate` service:
+
+| Method | Content |
+|---|---|
+| `locate() -> Location` | `{data_root, current_experiment: Option<{folder, database}>, datastore_socket, reactors: Vec<DeviceId>}` |
+| `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC service itself |
+
+## Lock audit of the `Inline` methods
+
+Filled in from the audit of WP0; see the next commit.
