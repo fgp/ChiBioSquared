@@ -483,6 +483,8 @@ fn the_binary_resumes_the_current_experiment_and_commits_on_sigterm() {
     wait_until("the records", || {
         sup.health().unwrap().devices.iter().any(|d| d.device == dev(DEV_A) && d.last_seq == 5)
     });
+    // The reactor's stream ends (its process exits): the stop doesn't wait.
+    drop(reactor);
     // SAFETY: plain kill(2) of our child.
     assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let status = wait_exit(&mut proc);
@@ -492,6 +494,142 @@ fn the_binary_resumes_the_current_experiment_and_commits_on_sigterm() {
     let recs = DbReader::open(&cfg.db_path(FOLDER)).unwrap().records(&dev(DEV_A), 0, None).unwrap();
     assert_eq!(seqs(&recs), vec![1, 2, 3, 4, 5]);
     assert!(!sock.exists(), "the socket was not removed");
+    assert_eq!(clean_stop_marks(&cfg), 1, "every stream ended: the clean-stop mark");
+}
+
+fn clean_stop_marks(cfg: &DataloggerConfig) -> i64 {
+    let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
+    c.query_row("SELECT count(*) FROM clean_stop", [], |r| r.get(0)).unwrap()
+}
+
+fn set_pointer(cfg: &DataloggerConfig) {
+    let pointer = serve::current_pointer(&cfg.data_root);
+    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    let p = CurrentExperimentFile { schema: SCHEMA_VERSION, folder: FOLDER.into(), set_at: EpochMs(1_796_800_000_000) };
+    std::fs::write(&pointer, serde_json::to_string(&p).unwrap()).unwrap();
+}
+
+fn wait_serving(sock: &Path) -> SupervisorDatalogger {
+    let sup = SupervisorDatalogger::new(sock, "supervisor-test");
+    wait_until("the binary to serve", || sup.health().is_ok_and(|h| h.experiment.is_some()));
+    sup
+}
+
+fn wait_exit_within(p: &mut Proc, bound: Duration) -> (std::process::ExitStatus, Duration) {
+    let t0 = Instant::now();
+    loop {
+        if let Some(s) = p.0.try_wait().unwrap() {
+            return (s, t0.elapsed());
+        }
+        assert!(t0.elapsed() < bound, "the process didn't exit within {bound:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Proposal 5.3, WP13a: the datalogger stopped under load. Eight simulated
+/// reactors keep sending through the stop, then send their last records
+/// with a `commit` (phase A's last message) and end their streams, as
+/// reactors that see the supervisor's pipe close at the same moment do.
+/// Nothing that reached the datalogger before the end of its stream is
+/// lost, the clean-stop mark is written, and it exits well within the
+/// bound; the next start removes the mark.
+#[test]
+fn stopped_under_load_nothing_that_reached_it_is_lost() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    let sock = socket_path(&tmp.path().join("sock"));
+    wait_serving(&sock);
+
+    let ending = Arc::new(AtomicBool::new(false));
+    let devices: Vec<String> = (0..8).map(|i| format!("4916362302172915779{i}")).collect();
+    let senders: Vec<_> = devices
+        .iter()
+        .map(|d| {
+            let (d, sock, ending) = (d.clone(), sock.clone(), ending.clone());
+            std::thread::spawn(move || {
+                let reactor = ReactorDatalogger::new(&sock, format!("reactor-{d}"));
+                let mut next = 1u64;
+                while !ending.load(Ordering::SeqCst) {
+                    match reactor.append(&batch(&d, next..next + 5)) {
+                        Ok(()) => next += 5,
+                        Err(SendFailure::Busy) => {}
+                        Err(e) => panic!("{d}: {e}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // The reactor's last message: its final records in a commit.
+                let fc = ForcedCommit {
+                    device: dev(&d),
+                    folder: FOLDER.into(),
+                    records: (next..next + 3).map(sample).collect(),
+                    checkpoint: None,
+                    run_config: None,
+                    now: EpochMs(1_796_800_100_000),
+                };
+                let rep = reactor.commit(fc).expect("the final commit is answered during the stop");
+                assert_eq!(rep.last_seq, next + 2);
+                // Dropping the client ends this thread's stream.
+                next + 2
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    // The reactors go on for a moment: what they send still reaches it.
+    std::thread::sleep(Duration::from_millis(500));
+    ending.store(true, Ordering::SeqCst);
+    let last: Vec<u64> = senders.into_iter().map(|t| t.join().unwrap()).collect();
+    let (status, took) = wait_exit_within(&mut proc, chibio_datalogger::STOP_WAIT + Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+    assert!(took < Duration::from_secs(5), "every stream ended: no wait for the bound ({took:?})");
+    let r = DbReader::open(&cfg.db_path(FOLDER)).unwrap();
+    for (d, last) in devices.iter().zip(&last) {
+        assert!(*last > 20, "{d} sent under load");
+        let recs = r.records(&dev(d), 0, None).unwrap();
+        assert_eq!(seqs(&recs), (1..=*last).collect::<Vec<_>>(), "{d}: everything that reached it");
+    }
+    drop(r);
+    assert_eq!(clean_stop_marks(&cfg), 1);
+
+    // The next start finds the mark and removes it.
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    wait_serving(&sock);
+    assert_eq!(clean_stop_marks(&cfg), 0);
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    assert!(wait_exit(&mut proc).success());
+}
+
+/// A reactor whose stream doesn't end: the datalogger writes what it got,
+/// gives up waiting after 30 s, writes no clean-stop mark and exits.
+#[test]
+fn a_stream_that_does_not_end_bounds_the_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    let sock = socket_path(&tmp.path().join("sock"));
+    let sup = wait_serving(&sock);
+    let reactor = ReactorDatalogger::new(&sock, "reactor-test");
+    reactor.append(&batch(DEV_A, 1..=5)).unwrap();
+    wait_until("the records", || {
+        sup.health().unwrap().devices.iter().any(|d| d.device == dev(DEV_A) && d.last_seq == 5)
+    });
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    reactor.append(&batch(DEV_A, 6..=7)).unwrap();
+    let (status, took) = wait_exit_within(&mut proc, chibio_datalogger::STOP_WAIT + Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+    assert!(took >= chibio_datalogger::STOP_WAIT - Duration::from_secs(1), "it waited for the stream ({took:?})");
+    let recs = DbReader::open(&cfg.db_path(FOLDER)).unwrap().records(&dev(DEV_A), 0, None).unwrap();
+    assert_eq!(seqs(&recs), (1..=7).collect::<Vec<_>>());
+    assert_eq!(clean_stop_marks(&cfg), 0, "no clean-stop mark");
+    drop(reactor);
 }
 
 #[test]

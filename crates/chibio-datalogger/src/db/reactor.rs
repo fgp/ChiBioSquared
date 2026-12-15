@@ -339,6 +339,22 @@ impl ExperimentDb {
         wal_checkpoint(&self.conn, "PASSIVE")
     }
 
+    /// Writes the clean-stop mark (proposal 5.3).
+    pub fn mark_clean_stop(&self, at: EpochMs) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO clean_stop (id, at) VALUES (1, ?1)", [at.0])?;
+        Ok(())
+    }
+
+    /// Removes the clean-stop mark and returns when it was written (`None`:
+    /// there was none).
+    pub fn take_clean_stop(&self) -> Result<Option<EpochMs>> {
+        let at: Option<i64> = self.conn.query_row("SELECT at FROM clean_stop WHERE id = 1", [], |r| r.get(0)).optional()?;
+        if at.is_some() {
+            self.conn.execute("DELETE FROM clean_stop", [])?;
+        }
+        Ok(at.map(EpochMs))
+    }
+
     /// The connection, for tests and ad-hoc queries.
     pub fn connection(&self) -> &Connection {
         &self.conn

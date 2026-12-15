@@ -67,6 +67,11 @@ pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
 /// Default commit interval (proposal-data-collector 3.5: today's power-loss
 /// behaviour).
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
+/// How long the datalogger waits at its stop for every reactor's
+/// connection to end (proposal 5.3).
+pub const STOP_WAIT: Duration = Duration::from_secs(30);
+/// The shutdown writer's interval.
+pub const SHUTDOWN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval of the WAL checkpoint (`PASSIVE`; docs/design.md, "Writes and
 /// durability").
 pub const DEFAULT_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -247,6 +252,14 @@ impl Datalogger {
         }
         let db = ExperimentDb::open(&self.config.db_path(folder))?;
         let last = db.last_seqs()?;
+        match db.take_clean_stop()? {
+            Some(at) => tracing::info!("{folder}: the last stop was clean ({at:?}): nothing was lost"),
+            None if !last.is_empty() => tracing::warn!(
+                "{folder}: no clean-stop mark: records not committed by the last run are lost (a reactor's \
+                 further records mark the gap)"
+            ),
+            None => {}
+        }
         lock(&self.board).open_experiment(folder, &last);
         tracing::info!("experiment {folder} open");
         *w = Some(Writer { folder: folder.to_string(), db });
@@ -440,8 +453,70 @@ impl Datalogger {
         }
     }
 
-    /// Clean shutdown: stops the committer, commits what is held and
-    /// checkpoints the WAL.
+    // ---- the stop sequence (proposal 5.3) -------------------------------------------
+
+    /// Step 1: stops the committer and commits everything held. A failed
+    /// commit keeps it held for the shutdown writer.
+    pub fn begin_stop(&self) {
+        self.stop.raise();
+        if let Some(h) = lock(&self.committer).take() {
+            let _ = h.join();
+        }
+        if let Err(e) = self.commit_now() {
+            tracing::error!("stop: the commit of everything held failed: {e} (retried)");
+        }
+    }
+
+    /// Step 2: the shutdown writer. Until `done` is raised it writes what
+    /// still arrives (the reactors' last records, their `commit`s are
+    /// written by the `store` lane as they come), each round in a
+    /// transaction of its own, every [`SHUTDOWN_WRITE_INTERVAL`]; then once
+    /// more.
+    pub fn spawn_shutdown_writer(self: &Arc<Self>, done: Arc<Signal>) -> std::io::Result<JoinHandle<()>> {
+        let me = Arc::clone(self);
+        std::thread::Builder::new().name("ds-shutdown-writer".into()).spawn(move || {
+            loop {
+                let stop = me.clock.wait_until(Some(me.clock.now() + SHUTDOWN_WRITE_INTERVAL), Some(&*done))
+                    == WaitOutcome::Signalled;
+                if let Err(e) = me.commit_now() {
+                    tracing::warn!("stop: writing what arrived failed: {e}");
+                }
+                if stop {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Whether a reactor's connection is still open (some device's
+    /// `append`/`publish` came on a connection that hasn't ended).
+    pub fn reactors_connected(&self) -> bool {
+        lock(&self.board).health().devices.iter().any(|d| d.connected)
+    }
+
+    /// Steps 3 and 4: with `clean` (every reactor's connection reached its
+    /// end and everything was written) the clean-stop mark goes into the
+    /// open experiment's database; then a `PASSIVE` WAL checkpoint.
+    pub fn finish_stop(&self, clean: bool) -> Result<()> {
+        let wg = lock(&self.writer);
+        let Some(w) = wg.as_ref() else { return Ok(()) };
+        let held = lock(&self.board).plan().iter().any(|p| !p.records.is_empty() || p.checkpoint.is_some());
+        if clean && !held {
+            w.db.mark_clean_stop(self.clock.wall())?;
+            tracing::info!("{}: clean-stop mark written", w.folder);
+        } else {
+            tracing::warn!(
+                "{}: no clean-stop mark ({})",
+                w.folder,
+                if held { "not everything was written" } else { "a reactor's stream did not end in time" }
+            );
+        }
+        w.db.checkpoint_wal()?;
+        Ok(())
+    }
+
+    /// Clean shutdown without waiting for anybody: stops the committer,
+    /// commits what is held and checkpoints the WAL.
     pub fn shutdown(&self) -> Result<()> {
         self.stop.raise();
         if let Some(h) = lock(&self.committer).take() {

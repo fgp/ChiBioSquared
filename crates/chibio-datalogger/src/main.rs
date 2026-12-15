@@ -6,21 +6,25 @@
 //! `<socket-dir>/datalogger.lock` (with its pid) for its whole life.
 //!
 //! At start it opens the experiment the supervisor's current-experiment
-//! pointer names, if that hasn't ended. On SIGTERM or SIGINT it stops
-//! serving, commits what it holds, checkpoints the WAL and exits; a second
-//! signal exits at once (what is held is then lost, marked as a gap later).
+//! pointer names, if that hasn't ended. On SIGTERM, SIGINT or the end of
+//! its parent pipe (`--parent-pipe`) it runs the stop sequence of proposal
+//! 5.3: it commits what it holds, writes what still arrives until every
+//! reactor's connection has ended (at most 30 s), writes the clean-stop
+//! mark if they all did, checkpoints the WAL and exits. A second signal
+//! exits at once (what is held is then lost, marked as a gap later).
 //!
 //! Exit codes: 0 after a clean shutdown; 1 if it could not start (lock held,
 //! socket in use) or the final commit failed.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chibio_clock::SystemClock;
+use chibio_clock::{Signal, SystemClock};
 use chibio_cq::pidlock::{self, PidLock};
-use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
+use chibio_datalogger::{Datalogger, DataloggerConfig, STOP_WAIT, serve};
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -41,6 +45,10 @@ struct Args {
     /// `RUST_LOG` overrides it.
     #[arg(long, default_value = "info")]
     log_level: String,
+    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// passes 3): at its end of file the datalogger stops as on SIGTERM.
+    #[arg(long)]
+    parent_pipe: Option<i32>,
 }
 
 fn parse_seconds(s: &str) -> Result<Duration, String> {
@@ -87,6 +95,9 @@ fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     install_signal_handlers();
+    if let Some(fd) = args.parent_pipe {
+        chibio_cq::parent_pipe::watch(fd).map_err(|e| format!("the parent pipe: {e}"))?;
+    }
     let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -123,11 +134,28 @@ fn run(args: &Args) -> Result<(), String> {
     while SIGNALS.load(Ordering::SeqCst) == 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    tracing::info!("signal received: shutting down");
-    // Stop taking input first (whatever was already read is dispatched), so
-    // the final commit holds everything the datalogger accepted.
+    tracing::info!("signal received: stopping");
+    // The stop sequence (proposal 5.3): commit what is held; keep reading
+    // and write what still arrives (the reactors' last records and
+    // commits); when every reactor's connection has ended, or after
+    // STOP_WAIT, stop reading, write the rest and the clean-stop mark (only
+    // if every stream ended), checkpoint the WAL, exit.
+    ds.begin_stop();
+    let done = Arc::new(Signal::new());
+    let writer = ds.spawn_shutdown_writer(done.clone()).map_err(|e| format!("starting the shutdown writer: {e}"))?;
+    let t0 = Instant::now();
+    while ds.reactors_connected() && t0.elapsed() < STOP_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let clean = !ds.reactors_connected();
+    if !clean {
+        tracing::warn!("a reactor's connection is still open after {STOP_WAIT:?}: giving up waiting");
+    }
+    // Whatever was read is dispatched before the server stops.
     server.shutdown();
-    ds.shutdown().map_err(|e| format!("final commit: {e}"))?;
-    tracing::info!("chibio-datalogger stopped");
+    done.raise();
+    let _ = writer.join();
+    ds.finish_stop(clean).map_err(|e| format!("final commit: {e}"))?;
+    tracing::info!(clean, "chibio-datalogger stopped");
     Ok(())
 }

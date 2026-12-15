@@ -125,6 +125,15 @@ CREATE TABLE checkpoints (
   data BLOB NOT NULL
 ) STRICT;
 
+-- The datalogger's clean-stop mark (proposal 5.3): written when it stopped
+-- after every reactor's last messages were written; removed when it opens
+-- the experiment again. Without it at an open, uncommitted records of the
+-- last run may have been lost.
+CREATE TABLE clean_stop (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  at INTEGER NOT NULL
+) STRICT;
+
 -- Sample values with the clock corrections applied and the epoch, as in the
 -- CSV export: 0 if the time is known, else the number (1, 2, ...) of the
 -- segment among those whose times are provisional.
