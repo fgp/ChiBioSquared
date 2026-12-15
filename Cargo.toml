@@ -47,6 +47,8 @@ futures = "0.3.34"
 # --- serialisation ---
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
+# The command queue's body codec (docs/proposal-rpc-redesign.md 5.2), named-field mode.
+rmp-serde = "1.3"
 toml = "1.2"
 
 # --- scripting. Pinned exactly: the device-variable resolver relies on
