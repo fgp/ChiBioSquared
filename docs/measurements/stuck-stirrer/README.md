@@ -485,3 +485,25 @@ The on-time is random, so within one effort this is a small randomized
 comparison: short pulses did better (18/18 by chance would be about 0.4 %).
 From run 22 wiggle on-times are log-uniform in 0.05–0.1 s whatever the
 effort, and a train has as many whole pulses as fit (rounded down; user).
+
+## Run 22: a second hard-stuck episode (2026-12-15)
+
+M4 entered stuck mode at about 09:07 JST. The stuck-mode sweep (0.02–0.1 s,
+30 × 1 s per round) ran 25 rounds (about 4 passes) in 17 min without a
+vortex.
+
+- **The long sweep that freed M4 in run 17** (`monitor/sweep.rhai`, 1000
+  trains of 2 s, 0.02–1 s): 09:27–09:48, 445 trains up to 0.114 s, through
+  the 0.053–0.060 s band that worked before. Still stuck at every check.
+  Stopped early (longer pulses have never freed a bar).
+- **PWM-frequency sweep** (`chibio-hal-diag pwm-sweep --slots M4`, stack
+  stopped, everything but the stirrer off): 10:13–10:39, prescales 3–255
+  (1526–24 Hz), duty 0.5 for 5 s each, a check at the legacy prescale every
+  10. All 26 checks still (OD at 0.9 = 0.99–1.00 of the reading with the
+  stirrer off, about 22 800). One transient bus timeout selecting M4
+  (recovered), no failed bursts; prescale restored to 0x03.
+
+So neither a regular sweep nor the PWM frequency frees a hard-stuck bar
+reliably. After the stack restart all scripts had to be activated again
+(an experiment's scripts do not resume when the stack restarts); M4's
+monitor went straight back into stuck mode.
