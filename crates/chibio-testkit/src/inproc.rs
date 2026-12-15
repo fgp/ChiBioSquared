@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RecordQuery, RunConfig, ScriptSource, ScriptSpec,
+    ExperimentRef, ReactorControl, RunConfig, ScriptSource, ScriptSpec,
 };
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
 use chibio_api::ids::{DeviceId, Output, PumpId, Slot};
@@ -18,7 +18,10 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_control::coordinator::trust::FixedTrust;
+use chibio_api::data::Record;
+use chibio_control::coordinator::datalink::LocalDatastore;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
+use chibio_datastore::{Datastore, DatastoreConfig};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{ReactorKey, SimBackend, SimBuilder};
@@ -80,6 +83,10 @@ struct Unit {
     id: DeviceId,
     exp: ExperimentRef,
     dir: std::path::PathBuf,
+    /// The unit's own datastore, in process (no committer thread: the rig
+    /// commits before it reads the database).
+    ds: Arc<Datastore>,
+    db: std::path::PathBuf,
     coord: Option<Arc<Coordinator>>,
     last_seq: u64,
     unplugged: Option<ReactorKey>,
@@ -193,6 +200,9 @@ impl InProcRig {
                     .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new())
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
+                let ds = Datastore::new(c.clone(), DatastoreConfig::new(&udir));
+                ds.open_experiment(&e.folder).expect("open the experiment in the datastore");
+                let db = exps.db_path(&e.folder);
                 let exp = ExperimentRef {
                     path: exps
                         .layout()
@@ -207,6 +217,8 @@ impl InProcRig {
                     id: d.device_id.clone(),
                     exp,
                     dir: udir,
+                    ds,
+                    db,
                     coord: None,
                     last_seq: 0,
                     unplugged: None,
@@ -273,12 +285,28 @@ impl InProcRig {
             self.clock.clone(),
             self.hal.clone(),
             self.trust.clone(),
+            Arc::new(LocalDatastore(u.ds.clone())),
         )
         .expect("coordinator");
         let joined = c.join_current().expect("join the current experiment");
         assert_eq!(joined.map(|e| e.folder), Some(u.exp.folder.clone()));
         self.settle();
         c
+    }
+
+    /// The records of `reactor` after `after`, as the web reads them: what
+    /// the coordinator produced is sent and committed first.
+    pub fn records_after(&self, reactor: usize, after: u64) -> Vec<Record> {
+        let u = &self.units[reactor];
+        if let Some(c) = &u.coord {
+            if let Err(e) = c.sync_data() {
+                panic!("sending the records of reactor {reactor}: {e}");
+            }
+        }
+        u.ds.commit_now().expect("commit");
+        chibio_control::storage::db::DbReader::open(&u.db)
+            .and_then(|r| r.records(&u.id, after, None))
+            .expect("reading the records")
     }
 
     fn join(&mut self, i: usize, scripts: &[(String, String)]) {
@@ -480,25 +508,10 @@ impl Rig for InProcRig {
                         });
                     }
                 }
+                // The rig reads only committed records, and the restarted
+                // coordinator continues after the highest seq the datastore
+                // has seen: nothing to rewind.
                 let c = self.new_coordinator(*reactor);
-                // The restarted coordinator continues the stream after what
-                // was committed; a crash loses the unflushed tail, so the
-                // numbering may restart below what the rig has read.
-                let newest = c
-                    .records(RecordQuery {
-                        limit: 1,
-                        before_seq: Some(0),
-                        ..Default::default()
-                    })
-                    .map_err(|e| Self::err("records", e))?
-                    .records
-                    .first()
-                    .map(|r| r.seq)
-                    .unwrap_or(0);
-                // (A clean shutdown flushes records the rig has not read yet:
-                // keep reading from where it was.)
-                let u = &mut self.units[*reactor];
-                u.last_seq = u.last_seq.min(newest);
                 self.units[*reactor].coord = Some(c);
             }
         }
@@ -519,26 +532,10 @@ impl Rig for InProcRig {
             let truth = self.truth(self.units[i].slot);
             // New records.
             let mut after = self.units[i].last_seq;
-            loop {
-                let page = c
-                    .records(RecordQuery {
-                        after_seq: after,
-                        limit: 1000,
-                        ..Default::default()
-                    })
-                    .map_err(|e| Self::err("records", e))?;
-                if page.records.is_empty() {
-                    break;
-                }
-                after = page.records.last().map(|r| r.seq).unwrap_or(after);
-                for r in page.records {
-                    let rt = (r.t_wall.0 - self.origin_wall.0) as f64 / 1000.0;
-                    new_records.push(ObsRecord {
-                        t: rt,
-                        reactor: i,
-                        record: r,
-                    });
-                }
+            for r in self.records_after(i, after) {
+                after = r.seq;
+                let rt = (r.t_wall.0 - self.origin_wall.0) as f64 / 1000.0;
+                new_records.push(ObsRecord { t: rt, reactor: i, record: r });
             }
             self.units[i].last_seq = after;
             reactors.push(ReactorObs {

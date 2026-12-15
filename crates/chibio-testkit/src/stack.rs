@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::control::{
-    ControlService, CreateExperiment, ProcessState, ReactorControl, RecordQuery, ReactorStatus, RunConfig, RunState, ScriptSource,
+    ControlService, CreateExperiment, ProcessState, ReactorControl, ReactorStatus, RunConfig, RunState, ScriptSource,
     ScriptSpec,
 };
 use chibio_api::fault::{self, FaultId, FaultKind, FaultSpec, FaultTarget, Schedule};
@@ -252,7 +252,7 @@ fn bin_dir() -> PathBuf {
         }
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "-q", "--message-format=json-render-diagnostics"]);
-        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-web", "--bins"]);
+        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datastore", "-p", "chibio-web", "--bins"]);
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }
@@ -469,7 +469,7 @@ impl StackRig {
             }
             let status = r.status().map_err(|e| err("status", e))?;
             let vars = r.variables().map_err(|e| err("variables", e))?;
-            let last_seq = r.records(RecordQuery { limit: 1, before_seq: Some(0), ..Default::default() }).map(|p| p.last_seq).unwrap_or(0);
+            let last_seq = rig.db_path().ok().and_then(|db| newest_committed_seq(&db, &rig.devices[i])).unwrap_or(0);
             rig.caches.push(Cache { status, vars, last_seq, pid: None });
         }
         rig.start = Instant::now();
@@ -518,6 +518,9 @@ impl StackRig {
         let mut cmd = Command::new(bin_dir().join("chibio-supervisor"));
         cmd.args(self.supervisor_args())
             .env("RUST_LOG", "info")
+            // The rig reads the records from the database: commit often
+            // (inherited by the supervisor's datastore child).
+            .env("CHIBIO_COMMIT_INTERVAL", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| err("log", e))?)
             .stderr(log);
@@ -1131,28 +1134,26 @@ impl Rig for StackRig {
                 let pid = self.pids.get(&format!("reactor{i}")).copied();
                 if let Ok(s) = self.reactors_obs[i].status() {
                     reachable = true;
+                    let db = self.db_path().ok();
                     let c = &mut self.caches[i];
-                    if c.pid != pid {
-                        // A new process: its stream continues after what was committed.
-                        if c.pid.is_some() {
-                            c.last_seq = c.last_seq.min(s.last_flushed_seq);
-                        }
-                        c.pid = pid;
-                    }
+                    // A new process continues after the highest seq the
+                    // datastore has seen, and the rig reads committed
+                    // records only: nothing to rewind.
+                    c.pid = pid;
                     c.status = s;
                     // Records, then the variables, then the records again until
                     // nothing new shows up: the variables then belong to the
                     // records read.
                     let mut after = c.last_seq;
-                    let flushed = c.status.last_flushed_seq;
                     let cl = &self.reactors_obs[i];
+                    let dev = &self.devices[i];
                     for _ in 0..4 {
-                        fetch_records(cl, &mut after, flushed, self.origin_wall, i, &mut new_records);
+                        fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);
                         if let Ok(v) = cl.variables() {
                             c.vars = v;
                         }
                         let n = new_records.len();
-                        fetch_records(cl, &mut after, flushed, self.origin_wall, i, &mut new_records);
+                        fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);
                         if new_records.len() == n {
                             break;
                         }
@@ -1204,25 +1205,24 @@ impl Rig for StackRig {
     }
 }
 
-/// Reads the records after `*after` (all pages) into `out`. A stream that
-/// restarted below `*after` (a new process, which lost its unflushed tail)
-/// is read from what it kept.
-fn fetch_records(cl: &ReactorClient, after: &mut u64, flushed: u64, origin_wall: i64, reactor: usize, out: &mut Vec<ObsRecord>) {
-    loop {
-        let Ok(page) = cl.records(RecordQuery { after_seq: *after, limit: 1000, ..Default::default() }) else {
-            return;
-        };
-        if page.last_seq < *after {
-            *after = flushed.min(page.last_seq);
-            continue;
-        }
-        let Some(last) = page.records.last() else { return };
-        *after = last.seq;
-        for r in page.records {
-            let rt = (r.t_wall.0 - origin_wall) as f64 / 1000.0;
-            out.push(ObsRecord { t: rt, reactor, record: r });
-        }
+/// Reads the committed records after `*after` from the experiment
+/// database into `out` (the datastore commits every second here).
+fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_wall: i64, reactor: usize, out: &mut Vec<ObsRecord>) {
+    let Some(db) = db else { return };
+    let Ok(recs) = chibio_control::storage::db::DbReader::open(db).and_then(|r| r.records(device, *after, None)) else {
+        return;
+    };
+    for r in recs {
+        *after = r.seq;
+        let rt = (r.t_wall.0 - origin_wall) as f64 / 1000.0;
+        out.push(ObsRecord { t: rt, reactor, record: r });
     }
+}
+
+/// The highest committed seq of `device`.
+pub fn newest_committed_seq(db: &Path, device: &DeviceId) -> Option<u64> {
+    let r = chibio_control::storage::db::DbReader::open(db).ok()?;
+    r.records(device, 0, None).ok()?.last().map(|r| r.seq)
 }
 
 fn truth_of(s: &fault::SimSnapshot) -> Truth {
