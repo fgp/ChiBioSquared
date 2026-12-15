@@ -402,7 +402,7 @@ slow work. Every method's class is in rpc-methods.md.
 * **`Inline`** handlers take only leaf locks (never held across I/O, a
   compile or a script run), make no cq call and wait for nothing. A debug
   build asserts they take less than 5 ms. The lock audit is in
-  rpc-methods.md. Reactor `status` and `script_state` are on the `api`
+  rpc-methods.md. Reactor `status` is on the `api`
   lane because `Host::start` holds `host.inner` across `compile_all`
   (narrowing that lock is a todo); `validate_config` compiles, so it is
   on a lane too.
@@ -1001,11 +1001,13 @@ to clients"): lifecycle (`create_experiment`, `end_experiment`,
 `current_experiment`, `experiment_state`, `variables`, `history`,
 `records`, `export`, `watch_next`, `query`) and the forwarded calls.
 
-**`variables(device)` is answered by the manager**, from the newest
+**`variables(device)` and `script_state(device, script)` are answered by
+the manager**, from the newest
 state its datalogger subscription holds, not by the reactor. The reactor
-has no `variables` call: a full snapshot was by far the largest message
-on the queue (14 KB for 60 variables) and kept a real-time process busy
-for a display. The reactor publishes only what changed (and everything
+has no `variables` or `script_state` call: a full variable snapshot was
+by far the largest message on the queue (14 KB for 60 variables), a
+script's memory has no bound on its number of keys, and both kept a
+real-time process busy for a display. The reactor publishes only what changed (and everything
 after a reconnect), so the values have one path. Accepted: while the
 datalogger is down, clients see no current variables either, as for
 everything else live.
@@ -1615,8 +1617,8 @@ WP10 alongside both phases
   measures; the user decides).
 * Who runs the periodic durability checkpoint of the WAL (design.md §5.5,
   today the supervisor's), now that the supervisor links no SQLite.
-* Narrowing `host.inner` so reactor `status` and `script_state` can become
-  `Inline` (a todo).
+* Narrowing `host.inner` so reactor `status` can become `Inline` (a
+  todo).
 
 ## 15. Decisions
 
@@ -1673,8 +1675,8 @@ The user's choices (all 2026-12-15):
   between values.
 * The phase B method tables in rpc-methods.md, with the decisions listed
   there.
-* The reactor has no `variables` call; the manager answers it from the
-  datalogger stream (the largest message off the queue).
+* The reactor has no `variables` or `script_state` call; the manager
+  answers both from the datalogger stream.
 * `MAX_MESSAGE` stays 64 KiB. A full state goes as slices.
 * Checkpoints are built by the datalogger from the state publishes and
   the reactor's `checkpoint` markers, written at each commit; forced
