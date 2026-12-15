@@ -114,13 +114,16 @@ pub struct Observation {
 }
 
 /// Script events that are not records themselves but can be derived from
-/// one: `od.measured` is the `record(...)` sample with `od.raw` that the `od` script
-/// writes once per measurement. Returns the names a record stands for.
+/// one: `od.measured` is the history row with `od.value` that a
+/// measurement of the `od` script writes (a measurement with exactly the
+/// previous value writes none). Returns the names a record stands for.
 pub fn derived_events(r: &Record) -> Vec<String> {
     let mut out = Vec::new();
     match &r.body {
         RecordBody::Event { event, .. } => out.push(event.clone()),
-        RecordBody::Sample { values } if r.source == "od" && values.contains_key("od.raw") => {
+        // A history row with the OD script's recorded value (phase B: rows
+        // come from checkpoints, one per change of a `record` variable).
+        RecordBody::Sample { values } if values.contains_key("od.value") => {
             out.push("od.measured".to_string());
         }
         _ => {}

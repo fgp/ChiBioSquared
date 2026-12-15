@@ -47,13 +47,14 @@ fn ci_turbidostat_two_zigzags() {
     let samps: Arc<Mutex<Vec<Samp>>> = Arc::default();
     let (tap, tap2) = (samps.clone(), samps.clone());
     let seen = Mutex::new(None);
-    // Always true; takes a sample whenever `od` has recorded a reading.
+    // Always true; takes a sample whenever `od` has a new reading (its
+    // history row of `od.value`).
     let tap = cond("tap", move |cx| {
         let mut seen = seen.lock().unwrap();
         // (What is there at the start is from the calibration.)
         for r in &cx.log[seen.unwrap_or(cx.log.len())..] {
             let RecordBody::Sample { values } = &r.record.body else { continue };
-            if !values.contains_key("od.raw") {
+            if !values.contains_key("od.value") {
                 continue;
             }
             let o = cx.reactor_obs(0).unwrap();
