@@ -1279,7 +1279,7 @@ everything that happened. The API type is `chibio_api::data::Record`:
 
 | Field | Content |
 |---|---|
-| `seq` | per device and experiment, from 1, contiguous (the database refuses a gap) |
+| `seq` | per device and experiment, from 1, strictly increasing. A gap is marked by a `records_lost` event (source `datastore`, `data` = `{from, to, reason}`) at the first missing `seq`; a record at or below one already stored is dropped |
 | `kind` | `sample`, `event`, `clock_confirmed` or `clock_unresolved`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`; for `clock_confirmed`: `ntp` or `user` |
 | `slot` | the slot the reactor was plugged into (null if absent) |
@@ -1499,7 +1499,7 @@ atomic increment per step.
 The database cannot be tested this way. Its crash test runs three reactor
 writers and a supervisor as separate processes on one database, kills them
 at random with SIGKILL and checks the file's integrity and the invariants
-after every kill (contiguous `seq`, every acknowledged commit present with
+after every kill (`seq` strictly increasing with every gap marked, every acknowledged commit present with
 its exact content, the checkpoint consistent with its commit). The database
 file is created atomically too: built as `experiment.sqlite.tmp` with a
 rollback journal and `synchronous=FULL`, renamed into place, the folder
