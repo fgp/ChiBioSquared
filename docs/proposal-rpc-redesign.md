@@ -952,6 +952,67 @@ When the RPC service is down, `chibioctl` can't reach the stack (no
 `--direct` mode for now, decision Q2). `chibio-hal-client` talks to the
 HAL over cq for diagnosis.
 
+### 7.4 Phase B restructure: datalogger, RPC server, small supervisor
+
+Decided with the user on 2026-12-15. Where it differs from 6, 7.1–7.3 or
+`docs/rpc-methods.md`, this section wins; those are brought in line when
+the package below is implemented.
+
+**One job per process.**
+
+| Process | Job | SQLite |
+|---|---|---|
+| `chibio-datalogger` (today's datastore, renamed) | the stream of experimental data only: appends, state publishes, commits, the live subscription | writes |
+| `chibio-rpc` (the RPC server) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts; the outside clients' only backend | reads and writes |
+| `chibio-supervisor` | launches and monitors the processes (HAL, reactors, datalogger, RPC server, web); clock trust | none |
+| `chibio-web`, `chibioctl` | UI and command line, only through the RPC server | none |
+
+The supervisor shrinks to what a monitoring process that must not fail
+needs: no SQLite, no Rhai, no experiment lifecycle.
+
+**The experiment lifecycle runs in the RPC server.**
+* *Create:* the RPC server creates the database, copies the library into
+  the experiment's `scripts/`, parses each copy (`chibio-script`) and
+  stores path, hash and declarations, sets the current-experiment pointer,
+  tells the datalogger to open the experiment, has the reactors join, and
+  informs the supervisor, which only learns what it needs to run and watch
+  the processes.
+* *End:* the RPC server has the reactors leave (their forced commits), tells
+  the datalogger to close the experiment, then writes the end.
+* *Restart:* nobody reopens anything; the datalogger reads the
+  current-experiment pointer itself.
+* *RPC server down:* no experiment can be created or ended and the UI is
+  cut off; running experiments go on.
+
+**Two writers on the experiment database:** the datalogger (records,
+checkpoints) and the RPC server (metadata: creation, notes, names, end).
+SQLite serialises them; the RPC server's writes are short single-row
+transactions, so a commit never waits long behind one.
+
+**The calls for clients** (tarpc/JSON, specialised):
+`experiments()`, `experiment(folder)`, `experiment_state`,
+`experiment_scripts(experiment, include_sources)`, `scripts()`,
+`sysconfig()`, `experiment_config`, `records(device, after, limit,
+filter)`, `history(device, query)`, `export(...)`, and the writing calls
+`create_experiment`, `end_experiment`, `set_notes`, `set_name`,
+`delete_experiment`; commands to the HAL and reactors as before.
+
+**Live data: `watch_next(cursor, max_wait) -> {items, cursor}`**, a long
+poll, since tarpc has no server-side streams. The RPC server is the
+datalogger's one subscriber and keeps a short window of recent items; it
+holds no state per client. The cursor (per device a `seq`, plus the
+datalogger's incarnation) continues from where `history` or the last
+batch ended, so the joining of committed and live data happens in one
+place. A new incarnation tells the client to reload. The web keeps its
+SSE events to the browser unchanged on top of it.
+
+**`query(sql, params) -> {columns, rows}`**, an expert interface, exposed
+as `chibioctl db query` (the device's own `sqlite3` is too old to open the
+databases). It runs the SQL as given on a normal read-write connection,
+with no limits and no safeguards; careful use is up to whoever runs it
+(user, 2026-12-15). The web doesn't use it. Its help text and the docs say
+so.
+
 ## 8. Threads, before and after
 
 | Process | Today | After |
@@ -1341,6 +1402,16 @@ tests pass unchanged). The RPC service's `scripts()` and
 copies with it at creation. Measure the RPC service's binary size with
 Rhai.
 
+**WP13 the phase B restructure (7.4).** Opus. Phase B, after WP12, with
+WP7. The datastore is renamed `chibio-datalogger` and loses everything
+but the data stream; the RPC server takes over experiment management
+(create, end, notes, names, delete, export, lists, state, scripts), the
+specialised read calls, `watch_next` and `query`; the supervisor loses
+SQLite, Rhai and the experiment lifecycle; the web and `chibioctl` drop
+SQLite and the command-queue client and use only the RPC server
+(`chibioctl db query`). Measure the supervisor's binary size and RSS
+before and after.
+
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
 * design.md, hal.md;
@@ -1406,8 +1477,10 @@ hashes go into the database; `sysconfig` holds only system-wide settings,
 `experiment_config` the per-experiment ones; script parsing moves into
 its own crate `chibio-script`; the library's declarations come from the
 RPC service's `scripts()` (parsed on every call), an experiment's from
-`experiment_scripts()`, written into its database by the supervisor at
-creation.
+`experiment_scripts()`, written into its database at creation (by the
+RPC server after WP13); the datalogger handles only the data stream, the
+RPC server all other database work and the experiment lifecycle, the
+supervisor only processes (7.4).
 
 ### 12.1 The per-lease sequence number
 

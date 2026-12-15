@@ -1,5 +1,11 @@
 # Method tables of the command queue
 
+> Phase B restructure (docs/proposal-rpc-redesign.md 7.4, decided
+> 2026-12-15): the datastore becomes `chibio-datalogger`, the RPC server
+> takes over experiment management and all client queries, and the
+> supervisor keeps only process management. The tables below are updated
+> when WP13 is implemented.
+
 The contract of every service on the command queue (cq): command ids,
 classes, kinds and deadline groups. Written for WP0 of
 [proposal-rpc-redesign.md](proposal-rpc-redesign.md) (section 11) and
