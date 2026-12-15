@@ -39,7 +39,7 @@ mod supervisor;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
