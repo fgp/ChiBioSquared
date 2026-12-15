@@ -872,7 +872,11 @@ The experiment's export (zip) contains the whole `scripts/` folder of the
 experiment (user, 2026-12-15).
 
 **A copy whose hash doesn't match, or is missing** (user, 2026-12-15).
-Loading it to run fails hard: at a join the reactor can't join, and at a
+The rule: running a script fails hard; handing it out as documentation
+never fails. The UI's queries count as documentation, because what they
+need from a script (its declarations) was extracted into the database at
+creation; the text they show is for reading only. Loading it to run fails
+hard: at a join the reactor can't join, and at a
 resume (the reactor process restarted) it doesn't run; the copy might be
 truncated. The error shows in the reactor's status and log. Queries for
 the UI and the export never fail on it:
