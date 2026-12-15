@@ -466,8 +466,11 @@ board V1.3, the LaserMeasure board and the pump board **[traced]**.
   near the 6 V regulator **[files]**.
 * Digi-Key A98684-ND is TE/AMP **292207-5**: a vertical through-hole header
   with **male pins**, 1.50 mm pitch. The mating cable side is the receptacle
-  housing **353908-5** (from Digi-Key's related parts; its crimp contacts are
-  not looked up yet).
+  housing **353908-5** (from Digi-Key's related parts), with Mini CT
+  receptacle crimp contacts **353918-1** or **353907-1** (28–24 AWG, from
+  distributor listings; not tried). Ready-made: TE **2058943-4**, a 5-way
+  Mini CT receptacle with 158.8 mm unterminated leads (RS 686-1053 /
+  165-0488; wire gauge and fit not checked).
 * It is in the BOM, and in `SideTop.jpg` its five pins are soldered with
   the body presumably on the underside **[files]**.
 * Nothing in the standard assembly plugs into it.
