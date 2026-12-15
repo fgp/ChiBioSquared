@@ -892,7 +892,7 @@ fn datastore_kill_during_commit() {
     // Committed again after the restart: the database grows well past the gap.
     for r in 0..2 {
         let newest = chibio_testkit::stack::newest_committed_seq(&run.rig.db_path().unwrap(), run.rig.device(r)).unwrap_or(0);
-        if let Some(m) = markers.iter().filter(|m| m.0 == r).last() {
+        if let Some(m) = markers.iter().rfind(|m| m.0 == r) {
             if newest <= m.2 + 10 {
                 run.problem(format!("reactor {r}: the database stops at seq {newest}, just past the gap {}..={}", m.1, m.2));
             }
