@@ -725,12 +725,34 @@ impl StackRig {
         line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("bad response {line:?}"))
     }
 
-    /// Sets the file-size limit of reactor `i`'s process (`None`: unlimited).
-    /// Writes beyond it fail with `EFBIG` (the stack runs with SIGXFSZ
-    /// ignored): "data directory full" without root.
+    /// The datastore's own health (its alerts: a commit that keeps failing).
+    pub fn datastore_health(&self) -> Result<chibio_store_read::DatastoreHealth, RigError> {
+        use chibio_cq::services::datastore::{SupervisorDatastore, socket_path};
+        let opts = chibio_cq::service::CallOptions { deadline: Some(self.opts.rpc_deadline), ..Default::default() };
+        let ds = SupervisorDatastore::new(socket_path(self.sock.path()), "testkit").with_options(opts);
+        ds.health().map_err(|e| err("datastore health", e))
+    }
+
+    /// Starts reading the web's live stream, as a browser would (needs
+    /// [`StackOptions::web`]). Times are rig seconds.
+    pub fn watch_web_stream(&self) -> WebStream {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (e, s, port, start) = (events.clone(), stop.clone(), self.web_port, self.start);
+        let thread = std::thread::Builder::new()
+            .name("web-stream".into())
+            .spawn(move || read_stream(port, start, &e, &s))
+            .expect("spawning the web stream reader");
+        WebStream { events, stop, thread: Some(thread) }
+    }
+
+    /// Sets the file-size limit of process `p` (`None`: unlimited). Writes
+    /// beyond it fail with `EFBIG` (the stack runs with SIGXFSZ ignored):
+    /// "data directory full" without root. The experiment databases are
+    /// written by the datastore ([`Process::Datastore`]).
     #[cfg(target_os = "linux")]
-    pub fn set_fsize_limit(&self, i: usize, bytes: Option<u64>) -> Result<(), RigError> {
-        let pid = self.pid(Process::Reactor(i)).ok_or_else(|| RigError::Failed("no pid".into()))?;
+    pub fn set_fsize_limit(&self, p: Process, bytes: Option<u64>) -> Result<(), RigError> {
+        let pid = self.pid(p).ok_or_else(|| RigError::Failed(format!("no pid for {}", process_name(p))))?;
         let v = bytes.map(|b| b as libc::rlim_t).unwrap_or(libc::RLIM_INFINITY);
         let lim = libc::rlimit { rlim_cur: v, rlim_max: libc::RLIM_INFINITY };
         // SAFETY: prlimit(2) on a process of this stack; `lim` is a valid struct.
@@ -783,6 +805,8 @@ impl StackRig {
         let pid = match p {
             Process::Supervisor => self.sup.child.as_ref().map(|c| c.id()),
             Process::Web => self.web.child.as_ref().map(|c| c.id()),
+            // The lock's holder right now (none between a death and the respawn).
+            Process::Datastore => chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")),
             _ => {
                 self.refresh_pids(false);
                 self.pids.get(&name).copied()
@@ -834,6 +858,14 @@ impl StackRig {
         }
         if let Some(c) = &self.web.child {
             self.pids.insert("web".into(), c.id());
+        }
+        // The datastore holds its lock (with its pid) for its whole life;
+        // the supervisor's health does not report it. Read without calling
+        // anything, so also while the datastore or the supervisor is stopped.
+        // Between a death and the respawn the old pid stays (V11 sees the
+        // change once the new one holds the lock).
+        if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")) {
+            self.pids.insert("datastore".into(), pid);
         }
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
@@ -998,6 +1030,106 @@ pub fn to_spec(device: &DeviceId, f: &Fault) -> FaultSpec {
         }
     };
     FaultSpec { target, fault: kind, schedule }
+}
+
+// ---------------------------------------------------------------------------
+// The web's live stream
+// ---------------------------------------------------------------------------
+
+/// One event of the web's live stream (`GET /api/v2/stream`).
+#[derive(Clone, Debug)]
+pub struct SseEvent {
+    /// Rig seconds at which it was read.
+    pub t: f64,
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+/// A browser stand-in: reads the web's live stream in a thread for as long
+/// as it lives, and connects again (after 1 s, as the page does) when the
+/// connection ends or cannot be made. Connection attempts and ends are kept
+/// as events `_connected` / `_closed` (data: the reason).
+pub struct WebStream {
+    events: std::sync::Arc<std::sync::Mutex<Vec<SseEvent>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WebStream {
+    /// Everything read so far.
+    pub fn events(&self) -> Vec<SseEvent> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `(t, last_seq, reset)` of the `updates` events of `device`.
+    pub fn updates(&self, device: &DeviceId) -> Vec<(f64, u64, bool)> {
+        self.events()
+            .into_iter()
+            .filter(|e| e.event == "updates" && e.data["device"].as_str() == Some(device.as_str()))
+            .map(|e| (e.t, e.data["last_seq"].as_u64().unwrap_or(0), e.data["reset"].as_bool().unwrap_or(false)))
+            .collect()
+    }
+}
+
+impl Drop for WebStream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn read_stream(port: u16, start: Instant, events: &std::sync::Mutex<Vec<SseEvent>>, stop: &std::sync::atomic::AtomicBool) {
+    use std::io::BufRead;
+    let push = |event: &str, data: serde_json::Value| {
+        let e = SseEvent { t: start.elapsed().as_secs_f64(), event: event.to_string(), data };
+        events.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+    };
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let reason = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            Err(e) => format!("connect: {e}"),
+            Ok(mut s) => {
+                // Short reads, so that the stop flag is seen; HTTP/1.0, so
+                // that the body comes without chunked encoding.
+                s.set_read_timeout(Some(Duration::from_millis(500))).ok();
+                let req = "GET /api/v2/stream HTTP/1.0\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+                if let Err(e) = s.write_all(req.as_bytes()) {
+                    format!("request: {e}")
+                } else {
+                    push("_connected", serde_json::Value::Null);
+                    let mut r = std::io::BufReader::new(s);
+                    let mut line = Vec::new();
+                    let mut event = String::new();
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        // A timeout leaves the partial line in `line`.
+                        match r.read_until(b'\n', &mut line) {
+                            Ok(0) => break "end of stream".to_string(),
+                            Ok(_) if line.ends_with(b"\n") => {
+                                let l = String::from_utf8_lossy(&line).trim_end().to_string();
+                                line.clear();
+                                if let Some(v) = l.strip_prefix("event:") {
+                                    event = v.trim().to_string();
+                                } else if let Some(v) = l.strip_prefix("data:") {
+                                    let data = serde_json::from_str(v.trim()).unwrap_or(serde_json::Value::String(v.into()));
+                                    push(&event, data);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                            Err(e) => break format!("read: {e}"),
+                        }
+                    }
+                }
+            }
+        };
+        push("_closed", serde_json::Value::String(reason));
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,15 +1429,18 @@ pub fn epoch_now() -> EpochMs {
 }
 
 /// The standard scripts for T2 (real time): the std thermostat with its
-/// "thermalized" hold cut from 300 s to 10 s, so that the OD calibration
-/// preamble takes about 3 min instead of 8. Nothing else differs (the
-/// regulation, ownership and TTL handling are the std script's).
+/// "thermalized" hold cut from 300 s to 40 s, so that the OD calibration
+/// preamble takes minutes less. Not below the thermostat's period (30 s):
+/// the script also restarts the hold when no reading came for longer than
+/// the hold (`age > THERMALIZED_HOLD_S`), so a hold shorter than the period
+/// restarts on every run and `thermalized` never comes. Nothing else differs
+/// (the regulation, ownership and TTL handling are the std script's).
 pub fn fast_std_scripts() -> Vec<(String, String)> {
     std_scripts()
         .into_iter()
         .map(|(n, c)| {
             if n == "thermostat" {
-                let fast = c.replace("const THERMALIZED_HOLD_S = 300.0;", "const THERMALIZED_HOLD_S = 10.0;");
+                let fast = c.replace("const THERMALIZED_HOLD_S = 300.0;", "const THERMALIZED_HOLD_S = 40.0;");
                 assert_ne!(fast, c, "thermostat.rhai: THERMALIZED_HOLD_S not found");
                 (n, fast)
             } else {

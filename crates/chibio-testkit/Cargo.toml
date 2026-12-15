@@ -10,12 +10,14 @@ publish.workspace = true
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
+chibio-cq = { workspace = true, features = ["datastore"] }
 chibio-datastore = { workspace = true }
 chibio-hal-core = { workspace = true }
 chibio-rpc = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
 chibio-sim = { workspace = true }
+chibio-store-read = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

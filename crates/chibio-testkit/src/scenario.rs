@@ -45,6 +45,8 @@ pub enum Process {
     Reactor(usize),
     Supervisor,
     Web,
+    /// `chibio-datastore` (a child of the supervisor, found by its lock).
+    Datastore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

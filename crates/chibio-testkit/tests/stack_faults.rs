@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Storage faults without root: "data directory full" is the file-size limit
-//! (`RLIMIT_FSIZE`, set on the reactor process with `prlimit(2)`; the stack
+//! (`RLIMIT_FSIZE`, set on the datastore process, which writes the database, with `prlimit(2)`; the stack
 //! runs with SIGXFSZ ignored, so a write beyond the limit fails with `EFBIG`
 //! like `ENOSPC`); "database locked" is another connection holding the write
 //! lock; "reader with an open transaction" is a read transaction held open.
@@ -249,21 +249,24 @@ fn db_seqs(rig: &StackRig) -> Result<(i64, i64, i64), String> {
         .map_err(|e| e.to_string())
 }
 
-fn status_of(rig: &StackRig) -> Option<chibio_api::control::ReactorStatus> {
-    rig.reactor(0).status().ok()
+/// The newest `seq` the reactor has sent to the datastore.
+fn sent_seq(rig: &StackRig) -> Option<u64> {
+    rig.reactor(0).status().ok().map(|s| s.last_flushed_seq)
 }
 
-fn newest_seq(rig: &StackRig) -> Option<u64> {
+/// The newest `seq` of the reactor in the database.
+fn committed_seq(rig: &StackRig) -> Option<u64> {
     chibio_testkit::stack::newest_committed_seq(&rig.db_path().ok()?, rig.device(0))
 }
 
-/// D1: the data directory is full for 40 s (writes to the reactor's files fail
-/// with EFBIG). Control continues; the failure is alerted; once there is room,
-/// the backlog is flushed and the database has every record, with no seq gap.
-/// W5: the alert and the log must not flood.
+/// D1: the data directory is full for 40 s (the datastore's writes to the
+/// database fail with EFBIG). Control continues; the datastore keeps what it
+/// could not commit and says so in its health; once there is room, the
+/// backlog is committed and the database has every record, with no seq gap.
+/// W5: the log must not flood.
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "finding W5: no `writing data failed` alert while the data dir is full"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn data_dir_full_for_40s() {
     let sc = base("st-disk-full-40s").run_for(secs(300.0));
     let mut rig = StackRig::for_scenario(&sc);
@@ -275,18 +278,17 @@ fn data_dir_full_for_40s() {
         let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
         let limit = sz(&db).max(sz(&wal)) + 8192;
         note(&n1, format!("limit {limit} B (db {} B, wal {} B)", sz(&db), sz(&wal)));
-        rig.set_fsize_limit(0, Some(limit)).unwrap();
+        rig.set_fsize_limit(Process::Datastore, Some(limit)).unwrap();
     });
     let n2 = notes.clone();
     rig.at_activation("chemostat", secs(138.0), "probe", move |rig| {
-        let s = status_of(rig);
-        note(&n2, format!("t+138: alerts {:?}, flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.alerts.clone()), s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
+        let alerts = rig.datastore_health().map(|h| h.alerts);
+        note(&n2, format!("t+138: datastore alerts {alerts:?}, sent seq {:?}, committed seq {:?}", sent_seq(rig), committed_seq(rig)));
     });
-    rig.at_activation("chemostat", secs(140.0), "file size limit: lifted", |rig| rig.set_fsize_limit(0, None).unwrap());
+    rig.at_activation("chemostat", secs(140.0), "file size limit: lifted", |rig| rig.set_fsize_limit(Process::Datastore, None).unwrap());
     let n3 = notes.clone();
     rig.at_activation("chemostat", secs(230.0), "probe", move |rig| {
-        let s = status_of(rig);
-        note(&n3, format!("t+230: flushed seq {:?}, newest seq {:?}", s.as_ref().map(|s| s.last_flushed_seq), newest_seq(rig)));
+        note(&n3, format!("t+230: sent seq {:?}, committed seq {:?}", sent_seq(rig), committed_seq(rig)));
     });
     let r = sc.run(&mut rig);
     let t0 = rig.activated_at("chemostat").unwrap();
@@ -296,28 +298,35 @@ fn data_dir_full_for_40s() {
         problems.push(e);
     }
     // The database has everything, contiguously.
-    match (db_seqs(&rig), newest_seq(&rig)) {
-        (Ok((count, min, max)), Some(newest)) => {
-            eprintln!("database: {count} records, seq {min}..{max}; reactor newest seq {newest}");
-            if count != max - min + 1 {
-                problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
-            }
-            if (max as u64) + 30 < newest {
-                problems.push(format!("the backlog was not flushed after the disk had room again: database max seq {max}, reactor newest {newest}"));
-            }
-        }
-        (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),
-    }
+    all_committed(&rig, "the disk had room again", &mut problems);
     let log = rig.log_text();
-    let failed_lines = log.lines().filter(|l| l.contains("writing data failed") || l.contains("File too large")).count();
+    let failed_lines = log.lines().filter(|l| l.contains("commit failed") || l.contains("File too large")).count();
     eprintln!("log lines about the failed writes: {failed_lines}");
     if failed_lines > 200 {
         problems.push(format!("W5: {failed_lines} log lines for a 40 s write failure (flood)"));
     }
     if !notes.lock().unwrap().iter().any(|n| n.contains("writing data failed")) {
-        problems.push("no `writing data failed` alert during the 40 s the data directory was full".into());
+        problems.push("no `writing data failed` alert in the datastore's health while the data directory was full".into());
     }
     verdict(&r, &problems);
+}
+
+/// The database holds the reactor's records without a gap (no
+/// `records_lost`: the datastore keeps what it could not commit), up to
+/// about what the reactor has sent (`after`: what had to end first).
+fn all_committed(rig: &StackRig, after: &str, problems: &mut Vec<String>) {
+    match (db_seqs(rig), sent_seq(rig)) {
+        (Ok((count, min, max)), Some(sent)) => {
+            eprintln!("database: {count} records, seq {min}..{max}; the reactor has sent up to {sent}");
+            if count != max - min + 1 {
+                problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
+            }
+            if (max as u64) + 30 < sent {
+                problems.push(format!("not committed after {after}: database max seq {max}, sent up to {sent}"));
+            }
+        }
+        (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),
+    }
 }
 
 /// D1: a reader holds a read transaction on the database for 60 s. Writers are
@@ -337,11 +346,11 @@ fn reader_holds_a_transaction_for_60s() {
             std::thread::sleep(Duration::from_secs(60));
             let _ = c.execute_batch("COMMIT");
         });
-        note(&n1, format!("flushed seq at the start: {:?}", status_of(rig).map(|s| s.last_flushed_seq)));
+        note(&n1, format!("committed seq at the start: {:?}", committed_seq(rig)));
     });
     let n2 = notes.clone();
     rig.at_activation("chemostat", secs(158.0), "probe", move |rig| {
-        note(&n2, format!("flushed seq 58 s into the read transaction: {:?}", status_of(rig).map(|s| s.last_flushed_seq)));
+        note(&n2, format!("committed seq 58 s into the read transaction: {:?}", committed_seq(rig)));
     });
     let r = sc.run(&mut rig);
     let t0 = rig.activated_at("chemostat").unwrap();
@@ -349,9 +358,9 @@ fn reader_holds_a_transaction_for_60s() {
     if let Err(e) = period_ok(&rig, 0, t0 + 5.0, t0 + 300.0, 2.5, 4) {
         problems.push(e);
     }
-    let flushed: Vec<u64> = notes.lock().unwrap().iter().filter_map(|n| n.rsplit(": Some(").next().and_then(|x| x.trim_end_matches(')').parse().ok())).collect();
-    if flushed.len() == 2 && flushed[1] <= flushed[0] {
-        problems.push(format!("the reactor stopped committing while a reader held a transaction: flushed seq {} -> {}", flushed[0], flushed[1]));
+    let committed: Vec<u64> = notes.lock().unwrap().iter().filter_map(|n| n.rsplit(": Some(").next().and_then(|x| x.trim_end_matches(')').parse().ok())).collect();
+    if committed.len() != 2 || committed[1] <= committed[0] {
+        problems.push(format!("the datastore stopped committing while a reader held a transaction: committed seq {committed:?}"));
     }
     match db_seqs(&rig) {
         Ok((count, min, max)) if count != max - min + 1 => problems.push(format!("seq gap in the database: {count} records for {min}..{max}")),
@@ -384,18 +393,7 @@ fn database_write_locked_for_20s() {
     if let Err(e) = period_ok(&rig, 0, t0 + 5.0, t0 + 300.0, 2.5, 4) {
         problems.push(e);
     }
-    match (db_seqs(&rig), newest_seq(&rig)) {
-        (Ok((count, min, max)), Some(newest)) => {
-            eprintln!("database: {count} records, seq {min}..{max}; reactor newest seq {newest}");
-            if count != max - min + 1 {
-                problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
-            }
-            if (max as u64) + 30 < newest {
-                problems.push(format!("not flushed after the lock was released: database max seq {max}, reactor newest {newest}"));
-            }
-        }
-        (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),
-    }
+    all_committed(&rig, "the lock was released", &mut problems);
     verdict(&r, &problems);
 }
 

@@ -547,6 +547,7 @@ impl DeviceRig for RpcRig {
             Process::Hal => ("chibio-hal", None),
             Process::Supervisor => ("chibio-supervisor", None),
             Process::Web => ("chibio-web", None),
+            Process::Datastore => ("chibio-datastore", None),
             Process::Reactor(i) => {
                 let devs = self.client.with_deadline(Duration::from_secs(2)).devices().map_err(|e| e.to_string())?;
                 let id = devs.iter().filter(|d| d.slot.is_some()).nth(i).map(|d| d.device_id.to_string()).ok_or_else(|| format!("no reactor #{i}"))?;
