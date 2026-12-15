@@ -373,12 +373,26 @@ and the reactor's stops on the urgent lane, 6.1):
   it).
 * `AppendBatch {device, folder, records: Vec<Record>}`: records in
   `seq` order; no checkpoint.
-* `StatePublish {device, version, variables: Vec<VarEntry>, status:
-  Option<ReactorStatus>, script_states: Vec<(String, Map)>, run:
-  Option<RunCheckpoint>}`: changed parts only (`VarEntry` covers values,
-  saved and other; `run` is the active set, timers, experiment times,
-  segments); after a new connection the whole state in slices. No
-  `full` flag.
+* `StatePublish {device, version, entries: Vec<StateEntry>}`: a list of
+  small keyed entries, so a full state splits between any two entries
+  (user, 2026-12-15: a whole map per script in one field couldn't be
+  split). `StateEntry` is one of:
+  - `Var(VarEntry)`: one variable (values, saved, other; metadata only in
+    the first set after a new connection);
+  - `ScriptField {script, field, value}`: one `persist` or `state` field
+    of one script;
+  - `ScriptReset {script}`: the script's fields back to their defaults
+    (a deactivation), followed by the fields that differ;
+  - `Run(RunHead)`: the run part without the per-script lists (schema,
+    active set, elapsed time, boot, segment, unresolved segments, last
+    flushed `seq`);
+  - `Timers {script, timers}` and `LastRuns {script, runs}`: the run
+    part's per-script lists, one entry per script;
+  - `Status(ReactorStatus)`.
+  Changed entries only; after a new connection all of them, in slices.
+  No `full` flag. Every entry is bounded: a value by `MAX_VALUE_BYTES`,
+  a script's timers by `MAX_TIMERS_PER_SCRIPT` (WP13b), the status by
+  its fixed shape.
 * `CheckpointMarker {device, experiment: String, generation: u64,
   counter: u64, last_record_seq: u64}`: `counter` increases per reactor
   process; `last_record_seq` is the last record sent before the marker;

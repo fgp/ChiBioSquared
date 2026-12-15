@@ -608,7 +608,10 @@ else:
   start, a datalogger restart, a connection closed after a failed send),
   the datalogger drops whatever it still holds for that sender. The
   sender then sends its whole state as several ordinary publishes, each a
-  slice well below `MAX_MESSAGE`; the variables' metadata travels only in
+  slice well below `MAX_MESSAGE`. A publish is a list of small keyed
+  entries (one variable, one field of one script, the run part's head,
+  one script's timers, the status), so it splits between any two
+  entries; the variables' metadata travels only in
   this first set, later publishes carry the changed values. There is no
   `full` flag: nothing can go stale, since the state starts empty on
   every new connection, and a lost send closes the connection, so the
@@ -1148,7 +1151,9 @@ key of a script's persistent state) encodes to at most
 `MAX_VALUE_BYTES`, about 4 KiB. It is refused where it is set:
 `set_variable` and `manual_set` refuse a larger one, and a script that
 writes one gets a script error. So chunks and publish slices split only
-between values and always hold at least one.
+between values and always hold at least one. A script's timers are
+capped at `MAX_TIMERS_PER_SCRIPT` (WP13b), so its timer entry is bounded
+too.
 
 **Checkpoints come from the publishes** (5.1). The reactor publishes
 everything a checkpoint holds: the variables, each script's persistent
@@ -1684,3 +1689,6 @@ The user's choices (all 2026-12-15):
 * Forced commits go through `ds-send`, on the same connection as the
   updates and markers, so they can't overtake them. `flush` doesn't wait
   for markers; the manager resumes from the newest stored checkpoint.
+* A state publish is a list of small keyed entries (a variable, a script
+  field, the run head, a script's timers, the status), so a full state
+  splits between any two of them.
