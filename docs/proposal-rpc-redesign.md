@@ -1613,7 +1613,7 @@ WP10 alongside both phases
 ## 14. Open
 
 * How `system` records (source `system`, no reactor) are numbered.
-* The exact `MAX_VALUE_BYTES` (about 4 KiB); WP13b.
+* The exact `MAX_VALUE_BYTES` (about 4 KiB) and `MAX_TIMERS_PER_SCRIPT`; WP13b.
 * The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
   measured, WP14), and the non-RT children's health timeout (60 s to
   start).
