@@ -278,7 +278,9 @@ fn handle_dosed(info, seconds, dose) { log(`dose ${dose}: ${seconds} s`); }
 ```
 
 * At most 4 arguments of plain data, as in `persist` (section 6): numbers,
-  bools, strings, `()`, arrays and maps of those; at most 16 KiB serialised.
+  bools, strings, `()`, arrays and maps of those. While it waits, an
+  event or one-shot is saved as one entry (section 6.2), so its name,
+  arguments and due time together are at most 2 KiB serialised.
   They are a snapshot from the time of the call, and every subscriber gets
   its own copy.
 * A handler may take fewer arguments than it is sent (it gets the first
@@ -359,13 +361,18 @@ For the activation check, `info` has the timer fields with `dt` 0 and
   each due timer runs once (`info.missed`, `info.dt`), and due one-shots and
   events run, late.
 * **Restart of the reactor process:** the timers, pending one-shots and
-  queued events of the active scripts are part of the checkpoint (section
-  6) and continue; what became due in the meantime runs once.
+  queued events of the active scripts are part of the checkpoint, one
+  entry each (section 6.2), and continue; what became due in the
+  meantime runs once.
   Completions of timed actions that were in flight are **not** delivered
   after a restart (the HAL still stops the actions on time), and neither
   are the results of measurements.
-* **Queue limit:** at most 1000 events wait per script; on overflow the
-  oldest is dropped with a warning in the script's log.
+* **Pending limit:** at most 100 pending one-shots and queued events per
+  script. An `emit`, `emit_after` or `on(after(..))` that would exceed it
+  for any script is an error of the run that calls it (so the run has no
+  effects). An event that no run made (a `done` event of a timed action,
+  a user's button) and finds no room is dropped with a warning in the
+  log.
 
 ### 3.4 A run's effects apply when it returns
 
@@ -857,31 +864,42 @@ sequence from its beginning.
   normally the copy becomes the committed memory; when it fails or is
   stopped the copy is discarded. The handler then runs again from the top
   at its next event, with the memory as it was.
-* **Size.** The committed memory of a script (both maps together,
-  serialised) may not exceed 256 KiB; a run that would exceed it fails.
-  Keep histories bounded (`if h.len() > 10 { h.remove(0); }`).
+* **Size.** One field, serialised, may not exceed 2 KiB, and the
+  committed memory of a script (both maps together) 256 KiB; a run that
+  would exceed either fails. Split larger data over several fields, and
+  keep histories bounded (`if h.len() > 10 { h.remove(0); }`).
 
 ### 6.2 Checkpoints
 
-The runtime saves, per reactor, in one checkpoint:
+The runtime keeps a reactor's state as entries, a key with one value
+each ([proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1):
 
 * the set of active scripts;
-* each script's committed `persist` and `state`;
-* the timers, pending one-shots and queued events of the active scripts,
-  and when each handler last ran (for `info.dt` and `info.first`);
+* each field of each script's committed `persist` and `state`;
+* the timers, each pending one-shot and each queued event of the active
+  scripts, and when each handler last ran (for `info.dt` and
+  `info.first`);
 * the values of all variables with `persist: true`: exports, the
   raw outputs and their configuration.
 
-Every completed handler run marks the checkpoint as changed. A changed
-checkpoint is written with the next periodic commit of the experiment's
-records (every 60 s), and at once at a join, at the end of the experiment,
-at a resume and at a clean shutdown. A checkpoint always holds committed
-memory, never the working copy of a run in progress.
+A script has at most 256 such keys (its fields, timers, last runs and
+pending one-shots and events); one more is an error, at load for a
+declared field, else of the run that would create it.
 
-After a crash of the reactor process a script therefore continues from a
-state that is up to a minute old; after a power loss of the controller it
-can be older ([design.md](design.md), "Experiments and data", for when
-commits become durable). A script must tolerate being set back: it
+After a handler run the runtime sends the changed entries and a
+**checkpoint**: everything sent before it is a consistent state. It
+coalesces runs and sends the checkpoint within about a second. A
+checkpoint always holds committed memory, never the working copy of a run
+in progress. The datalogger writes the latest checkpoint into the
+experiment's database with its next periodic commit (every 60 s), and at
+once when the reactor starts or stops the experiment, restarts itself,
+or its process ends.
+
+After a crash of the reactor process a script therefore continues from
+its last checkpoint, normally about a second old; after a crash of the
+datalogger it can be up to a minute old, and after a power loss of the
+controller older ([design.md](design.md), "Experiments and data", for
+when commits become durable). A script must tolerate being set back: it
 re-reads the present from the hardware and the store instead of trusting a
 remembered output, and the "chains start at a timer" rule (section 3.5)
 covers lost steps.
@@ -906,13 +924,15 @@ the software is not upgraded during an experiment.
 | `pump_run` / `pulse` duration | (0, 86 400] s, and 0 for `pump_run` (stops the pump); HAL: pump run ≤ 300 s, pulse ≤ 3600 s |
 | OD readings of one measurement | 1 to 16 |
 | Events, timed actions and measurements issued by one run | 100 |
-| Events waiting in a script's queue | 1000 (the oldest is dropped) |
+| Pending one-shots and queued events of a script | 100 (more is an error of the run that calls `emit`, `emit_after` or `on(after(..))`) |
+| Keys of a script (fields, timers, last runs, pending items) | 256 |
 | Rhai operations of one handler run | 1 000 000 |
 | Call depth | 32 |
 | String length | 65 536 characters |
 | Array / map size | 10 000 elements |
+| One `persist` or `state` field, serialised | 2 KiB |
 | `persist` + `state`, serialised | 256 KiB |
-| Arguments of an event or one-shot | 4; 16 KiB serialised |
+| Arguments of an event or one-shot | 4; with its name and due time 2 KiB serialised |
 | Duration of a handler run | 10 s |
 | Script thread without progress | 30 s |
 
