@@ -113,3 +113,51 @@ impl Inspector {
         inspect(&self.env, name, src, others)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_top_level_declares_and_reads_the_standard_variables() {
+        let i = Inspector::new();
+        let src = r#"
+describe(#{ title: "T", standard: true });
+own(["heater"]);
+needs(["other"]);
+export("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional" });
+const MAX = hw.heater.duty + 1.0;
+on(every(5), "tick");
+on(updated("other.x"), "tick");
+fn tick(info) { hw.heater.duty = 0.1; }
+"#;
+        let info = i.inspect("t", src, &["other".into()]).unwrap();
+        assert_eq!(info.sha256, sha256_hex(src));
+        let d = info.decl;
+        assert_eq!((d.title.as_deref(), d.standard), (Some("T"), true));
+        assert_eq!(d.owns, ["heater"]);
+        assert_eq!(d.needs, ["other"]);
+        assert_eq!(d.vars.len(), 1);
+        assert_eq!(d.events.len(), 2);
+    }
+
+    #[test]
+    fn top_level_errors_are_load_errors() {
+        let i = Inspector::new();
+        let err = |src: &str| match i.inspect("t", src, &[]) {
+            Err(ControlError::Script { script, message }) => {
+                assert_eq!(script, "t");
+                message
+            }
+            r => panic!("{r:?}"),
+        };
+        assert!(err("let x = ;").starts_with("syntax error"));
+        assert!(err("let x = 1;").contains("top-level `let`"));
+        assert!(err("hw.heater.duty = 0.5;").contains("not allowed at the top level"));
+        assert!(err("const T = hw.temp.ir;").contains("no value yet"));
+        assert!(err("const T = hw.nothing.x;").contains("unknown variable"));
+        assert!(err("now();").contains("not available at the top level"));
+        assert!(err("on(every(1), \"missing\");").contains("does not exist"));
+        assert!(matches!(i.inspect("Bad", "", &[]), Err(ControlError::Script { .. })));
+    }
+}

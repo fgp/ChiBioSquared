@@ -21,10 +21,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use chibio_api::control::{ControlError, ControlResult, LibraryEntry, RunConfig, ScriptInfo};
+use chibio_api::control::{ControlError, ControlResult, LibraryEntry, RunConfig, ScriptInfo, ScriptSpec};
 use chibio_api::vars::is_identifier;
 use chibio_clock::EpochMs;
 
+use crate::check::{Checked, check_config};
 use crate::inspect::Inspector;
 
 /// Deepest directory level scanned below the library root (`std/custom/`).
@@ -159,11 +160,9 @@ impl ScriptLibrary {
         out
     }
 
-    /// `script_info`: one file's declarations. A file that does not load
-    /// answers with [`ScriptInfo::error`] set; `NotFound` for a path that is
-    /// not a library script, `InvalidArgument` for one that leaves the
-    /// library.
-    pub fn info(&self, path: &str) -> ControlResult<ScriptInfo> {
+    /// The file of library path `path`: `NotFound` for a path that is not a
+    /// library script, `InvalidArgument` for one that leaves the library.
+    fn resolve(&self, path: &str) -> ControlResult<(PathBuf, std::fs::Metadata)> {
         let rel = Path::new(path);
         if path.is_empty()
             || rel.is_absolute()
@@ -178,8 +177,33 @@ impl ScriptLibrary {
         if rel.extension().is_none_or(|x| x != "rhai") {
             return Err(not_found());
         }
-        let (full, meta) = self.file(rel).ok_or_else(not_found)?;
-        let name = stem(rel);
+        self.file(rel).ok_or_else(not_found)
+    }
+
+    /// `validate_config` against the library (before an experiment exists;
+    /// docs/proposal-rpc-redesign.md 6.3): the checks of
+    /// [`check_config`](crate::check::check_config) on the library's files.
+    pub fn check_config(&self, config: &RunConfig) -> Checked<()> {
+        let script = |spec: &ScriptSpec, message: String| ControlError::Script { script: spec.name.clone(), message };
+        check_config(
+            config,
+            |spec| {
+                let (full, _) = self.resolve(&spec.path).map_err(|e| script(spec, error_text(&e)))?;
+                let src = std::fs::read_to_string(&full)
+                    .map_err(|e| script(spec, format!("reading {}: {e}", full.display())))?;
+                Ok(((), src))
+            },
+            |name, src, others| self.inspector.inspect(name, src, others),
+        )
+    }
+
+    /// `script_info`: one file's declarations. A file that does not load
+    /// answers with [`ScriptInfo::error`] set; `NotFound` for a path that is
+    /// not a library script, `InvalidArgument` for one that leaves the
+    /// library.
+    pub fn info(&self, path: &str) -> ControlResult<ScriptInfo> {
+        let (full, meta) = self.resolve(path)?;
+        let name = stem(Path::new(path));
         // Every file's stem is a namespace the others may refer to.
         let mut others: Vec<String> = walk_roots(&self.roots)
             .iter()
@@ -400,5 +424,24 @@ mod tests {
         assert_eq!(lib.compilations(), 3);
         lib.info("a.rhai").unwrap();
         assert_eq!(lib.compilations(), 3);
+    }
+
+    #[test]
+    fn a_configuration_is_checked_against_the_library() {
+        let lib = std_library();
+        let spec = |name: &str, path: &str| ScriptSpec { name: name.into(), path: path.into() };
+        let ok = lib.check_config(&RunConfig::standard());
+        assert!(ok.check.errors.is_empty() && ok.refusal().is_none(), "{:?}", ok.check);
+        assert_eq!(ok.sources.len(), RunConfig::standard().scripts.len());
+
+        let od_alone = RunConfig { scripts: vec![spec("od", "std/od.rhai")] };
+        let c = lib.check_config(&od_alone);
+        assert!(c.check.errors.iter().any(|e| e.message.contains("needs the script `chemostat`")), "{:?}", c.check);
+        assert!(c.load_error.is_none());
+
+        let missing = RunConfig { scripts: vec![spec("x", "std/missing.rhai"), spec("y", "../x.rhai")] };
+        let c = lib.check_config(&missing);
+        assert_eq!(c.check.errors.len(), 2, "{:?}", c.check);
+        assert!(matches!(c.refusal(), Some(ControlError::Script { script, .. }) if script == "x"));
     }
 }

@@ -98,6 +98,9 @@ pub trait Vars: Send + Sync {
     fn owner_of(&self, ns: &str) -> Option<Owner>;
 }
 
+/// Where a script's event records go: `(source, event, data)`.
+pub type EventSink = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
+
 /// Everything a script's engine needs from its surroundings (shared by the
 /// scripts of one host).
 pub struct ScriptEnv {
@@ -109,7 +112,7 @@ pub struct ScriptEnv {
     pub hardware: bool,
     /// An event record of a script (source, event, data): its warnings and
     /// errors (`script_log`).
-    pub events: Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>,
+    pub events: EventSink,
     /// Backs `clock_confirmed()`.
     pub clock_confirmed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Registers further native functions on every engine (the reactor's
