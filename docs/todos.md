@@ -81,19 +81,14 @@ A script can deactivate itself (`deactivate()`), but cannot switch another
 script on (e.g. the turbidostat once the OD is calibrated).
 Not needed so far. (UI backend B1, 2026-12-09.)
 
-### Sample rows: none for a handler run that changed nothing
-Every successful handler run writes a sample row of all recorded variables
-(`crates/chibio-control/src/coordinator/sink.rs:595-600`). That makes several
-rows per minute per reactor, many of them repeats. They set the size
-of the database, the CSV, the history queries and the join. Write the
-automatic sample only for a run that wrote a variable or called
-`record()`. (Events review, minor 8, and UI backend spec review, minor 14,
-2026-12-09.)
-
 ### Events in the records
 Named events between scripts and timed-action completions are not written
 to the records (`crates/chibio-control/src/runtime/host.rs:1254-1264`), so
 a lost or late completion cannot be seen there. (Documentation clean-up, 2026-12-10.)
+Later, as a debugging and monitoring aid: send script events (emits,
+completions, one-shots run) to the data stream as `event` records, so
+they show in the log and the live view. Not for phase B (user,
+2026-12-16).
 
 ## Web UI and web service
 
