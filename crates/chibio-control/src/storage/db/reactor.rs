@@ -2,10 +2,11 @@
 //! configuration, records (with sample values and segments) and checkpoints,
 //! committed together; loading for resume.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use chibio_api::data::{Record, RecordBody};
+use chibio_api::data::{Record, RecordBody, RecordsLost, RecordsLostReason};
 use chibio_api::ids::DeviceId;
 use chibio_clock::EpochMs;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -35,7 +36,9 @@ pub struct Loaded {
     /// `None`: no checkpoint (the device has not joined; a run cannot be
     /// resumed without one).
     pub checkpoint: Option<LoadedCheckpoint>,
-    /// Highest record `seq` (0 = none); the next record gets `last_seq + 1`.
+    /// Highest record `seq` the database accounts for (0 = none; a
+    /// `records_lost` marker accounts for its whole gap): the next record
+    /// gets a higher one.
     pub last_seq: u64,
     pub segments: Vec<SegmentInfo>,
 }
@@ -50,9 +53,16 @@ pub struct Commit<'a> {
     pub now: EpochMs,
     /// Only at the first start; refused if the device already has one.
     pub run_config: Option<&'a RunConfig>,
-    /// New records, `seq` contiguous from [`ReactorDb::next_seq`].
+    /// New records in `seq` order, normally continuing at
+    /// [`ReactorDb::next_seq`]. A record at or below what the database
+    /// already has is a duplicate and dropped (with a log line); a record
+    /// above the next expected `seq` opens a gap, which is marked with a
+    /// `records_lost` event first (reason `unknown`) unless the record is
+    /// itself the marker of that gap.
     pub records: &'a [Record],
-    /// A checkpoint; its `last_record_seq` is the last `seq` of this commit.
+    /// A checkpoint. Its `run.last_flushed_seq` becomes the row's
+    /// `last_record_seq`: the last record produced before it. It must not be
+    /// above what the database has after this commit.
     pub checkpoint: Option<&'a CheckpointData>,
 }
 
@@ -133,6 +143,7 @@ impl ReactorDb {
         self.joined
     }
 
+    /// The highest `seq` the database accounts for (see [`Loaded::last_seq`]).
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }
@@ -198,16 +209,7 @@ impl ReactorDb {
             return Ok(CommitReport { last_seq: self.last_seq, checkpoint_seq: None });
         }
         // Validate and serialise before taking the lock.
-        for (i, r) in c.records.iter().enumerate() {
-            if r.seq != self.last_seq + 1 + i as u64 {
-                return Err(DbError::Invalid(format!(
-                    "record seq {} where {} was expected",
-                    r.seq,
-                    self.last_seq + 1 + i as u64
-                )));
-            }
-            validate_record(r)?;
-        }
+        let (records, new_last_seq) = plan_records(&self.device, self.last_seq, c.records)?;
         if c.run_config.is_some() && self.has_run_config {
             return Err(DbError::Invalid("the run configuration is written only once".into()));
         }
@@ -223,14 +225,19 @@ impl ReactorDb {
             None => None,
         };
         let checkpoint = match c.checkpoint {
-            Some(ck) => Some(encode_checkpoint(ck)?),
+            Some(ck) if ck.run.last_flushed_seq > new_last_seq => {
+                return Err(DbError::Invalid(format!(
+                    "the checkpoint follows record {}, but the database has only up to {new_last_seq}",
+                    ck.run.last_flushed_seq
+                )));
+            }
+            Some(ck) => Some((encode_checkpoint(ck)?, ck.run.last_flushed_seq)),
             None => None,
         };
-        let mut events = Vec::with_capacity(c.records.len());
-        for r in c.records {
+        let mut events = Vec::with_capacity(records.len());
+        for r in &records {
             events.push(event_data(&r.body)?);
         }
-        let new_last_seq = self.last_seq + c.records.len() as u64;
         let joined_at = c.run_config.map(|rc| rc.first_start).unwrap_or(c.now);
 
         let mut new_vars: Vec<((String, VType), i64)> = Vec::new();
@@ -255,17 +262,17 @@ impl ReactorDb {
                 st.execute(params![dev, s.name, s.origin, s.sha256, s.source])?;
             }
         }
-        insert_records(&tx, dev, c.records, &events, &self.vars, &mut new_vars)?;
+        insert_records(&tx, dev, &records, &events, &self.vars, &mut new_vars)?;
         let mut checkpoint_seq = None;
-        if let Some(blob) = &checkpoint {
+        if let Some((blob, seq)) = &checkpoint {
             // One row per device, overwritten in place.
             tx.execute(
                 "INSERT INTO checkpoints (dev, written_at, last_record_seq, data) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (dev) DO UPDATE SET written_at = excluded.written_at,
                    last_record_seq = excluded.last_record_seq, data = excluded.data",
-                params![dev, c.now.0, new_last_seq as i64, blob],
+                params![dev, c.now.0, *seq as i64, blob],
             )?;
-            checkpoint_seq = Some(new_last_seq);
+            checkpoint_seq = Some(*seq);
         }
         tx.commit()?;
         // Committed: update the in-memory state.
@@ -294,10 +301,39 @@ impl ReactorDb {
     }
 }
 
+/// The records a commit writes after the database's `last_seq`: duplicates
+/// (at or below what is already accounted for, also within the batch)
+/// dropped with a log line, every gap preceded by its `records_lost` marker
+/// (unless the record is that marker), each record validated. Returns them
+/// and the new `last_seq`.
+fn plan_records<'r>(device: &DeviceId, last_seq: u64, records: &'r [Record]) -> Result<(Vec<Cow<'r, Record>>, u64)> {
+    let mut out = Vec::with_capacity(records.len());
+    let mut covered = last_seq;
+    let mut dropped = 0usize;
+    for r in records {
+        if r.seq <= covered {
+            dropped += 1;
+            continue;
+        }
+        validate_record(r)?;
+        if r.seq > covered + 1 {
+            let gap = RecordsLost { from: covered + 1, to: r.seq - 1, reason: RecordsLostReason::Unknown };
+            tracing::warn!("{device}: records {}..={} are missing; marking the gap", gap.from, gap.to);
+            out.push(Cow::Owned(gap.marker(r)));
+        }
+        covered = RecordsLost::covered_by(r);
+        out.push(Cow::Borrowed(r));
+    }
+    if dropped > 0 {
+        tracing::warn!("{device}: dropped {dropped} records already in the database (duplicates; it has up to seq {last_seq})");
+    }
+    Ok((out, covered))
+}
+
 fn insert_records(
     tx: &Transaction<'_>,
     dev: i64,
-    records: &[Record],
+    records: &[Cow<'_, Record>],
     events: &[(Option<&str>, Option<String>)],
     known: &HashMap<(String, VType), i64>,
     new_vars: &mut Vec<((String, VType), i64)>,

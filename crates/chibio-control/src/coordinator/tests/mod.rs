@@ -388,13 +388,14 @@ pub(super) fn f(r: &Record, key: &str) -> f64 {
     val(r, key).as_f64().unwrap()
 }
 
-/// `seq` strictly increasing by 1.
-pub(super) fn assert_contiguous(recs: &[Record]) {
+/// `seq` strictly increasing, with gaps only after a `records_lost` marker
+/// (which accounts for the whole gap).
+pub(super) fn assert_gaps_marked(recs: &[Record]) {
     for w in recs.windows(2) {
         assert_eq!(
             w[1].seq,
-            w[0].seq + 1,
-            "gap or disorder between {:?} and {:?}",
+            chibio_api::data::RecordsLost::covered_by(&w[0]) + 1,
+            "unmarked gap or disorder between {:?} and {:?}",
             w[0],
             w[1]
         );

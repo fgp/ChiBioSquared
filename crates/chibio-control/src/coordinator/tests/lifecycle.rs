@@ -36,7 +36,7 @@ fn deactivate_activate_within_one_cycle() {
     assert!(c.host().active_scripts().contains(&"probe".to_string()));
 
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     assert_eq!(events(&recs, "joined").len(), 1);
     assert_eq!(events(&recs, "script_activated").len(), 7);
     assert_eq!(events(&recs, "script_deactivated").len(), 6);
@@ -72,7 +72,7 @@ fn reactivation_within_experiment() {
     assert_eq!(c.store().get("probe.missed").unwrap().as_f64().unwrap() as i64, 0);
     assert_eq!(c.store().get("probe.first").unwrap(), Value::Bool(false));
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     let last = samples(&recs, "probe").last().cloned().unwrap();
     assert_eq!(last.segment, 0);
     assert!(

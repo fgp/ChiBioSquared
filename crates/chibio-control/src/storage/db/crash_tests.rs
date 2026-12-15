@@ -2,8 +2,9 @@
 //! reactors and a supervisor) work on one database; the parent kills them at
 //! random with SIGKILL, restarts them, and after every kill checks
 //! `integrity_check` and the invariants:
-//! * per device, `seq` is contiguous from 1 and every record the child
-//!   reported as committed is present, with exactly the content it wrote;
+//! * per device, `seq` is strictly increasing from 1, with gaps only after a
+//!   `records_lost` marker, and every record the child reported as committed
+//!   is present, with exactly the content it wrote;
 //! * the newest checkpoint is consistent with its commit
 //!   (`last_record_seq` = the `last_flushed_seq` stored inside it), there is
 //!   at most one row per device, and its blob decodes;
@@ -201,7 +202,28 @@ fn check(db: &Path, procs: &[Proc], full: bool, checked: &mut BTreeMap<String, u
                 |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
             )
             .unwrap();
-        assert_eq!(count, max, "{}: seq not contiguous", p.role);
+        // Strictly increasing (the primary key), gaps only with a marker.
+        // (Read in the snapshot: the writers keep committing.)
+        let rows: Vec<(u64, Option<String>, Option<String>)> = c
+            .prepare(
+                "SELECT seq, event, data FROM records r JOIN devices d USING (dev) WHERE d.device_id = ?1 ORDER BY seq",
+            )
+            .unwrap()
+            .query_map([d.as_str()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len() as u64, count);
+        let mut covered = 0;
+        for (seq, event, data) in rows {
+            assert_eq!(seq, covered + 1, "{}: gap without a records_lost marker before {seq}", p.role);
+            covered = match (event.as_deref(), data) {
+                (Some(chibio_api::data::events::RECORDS_LOST), Some(data)) => {
+                    serde_json::from_str::<chibio_api::data::RecordsLost>(&data).unwrap().to
+                }
+                _ => seq,
+            };
+        }
         assert!(max >= acked, "{}: acknowledged {acked}, found {max}", p.role);
         let from = if full { 0 } else { checked.get(&p.role).copied().unwrap_or(0) };
         let recs = reader.records(&d, from, None).unwrap();

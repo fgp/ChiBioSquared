@@ -83,6 +83,13 @@ pub(crate) fn ckpt(last_commit_wall: i64, marker: i64) -> CheckpointData {
     }
 }
 
+/// [`ckpt`] taken after record `seq` (its `last_flushed_seq`).
+pub(crate) fn ckpt_after(seq: u64, last_commit_wall: i64, marker: i64) -> CheckpointData {
+    let mut c = ckpt(last_commit_wall, marker);
+    c.run.last_flushed_seq = seq;
+    c
+}
+
 pub(crate) fn run_config() -> RunConfig {
     RunConfig {
         first_start: EpochMs(1_796_800_001_000),
@@ -166,7 +173,7 @@ fn reactor_round_trip_and_resume() {
         no_slot,
     ];
     let rc = run_config();
-    let ck = ckpt(1_796_800_002_000, 1);
+    let ck = ckpt_after(7, 1_796_800_002_000, 1);
     let rep = r
         .commit(&Commit { now: now(), run_config: Some(&rc), records: &records, checkpoint: Some(&ck) })
         .unwrap();
@@ -207,8 +214,6 @@ fn invalid_records_are_refused_before_writing() {
     let tmp = tempfile::tempdir().unwrap();
     let (p, _s) = new_db(tmp.path());
     let mut r = ReactorDb::open(&p, &dev(DEV_A)).unwrap();
-    let gap = vec![sample(2, &[])];
-    assert!(matches!(r.commit(&Commit { records: &gap, ..Commit::at(now()) }), Err(DbError::Invalid(_))));
     let nan = vec![sample(1, &[("x.y", Value::Float(f64::NAN))])];
     assert!(matches!(r.commit(&Commit { records: &nan, ..Commit::at(now()) }), Err(DbError::Invalid(_))));
     let mut inf = sample(1, &[]);
@@ -237,7 +242,7 @@ fn checkpoint_is_one_row_per_device_overwritten_in_place() {
     let mut b = ReactorDb::open(&p, &dev(DEV_B)).unwrap();
     for i in 1..=5u64 {
         let recs = vec![sample(i, &[("a.b", Value::Int(i as i64))])];
-        let ck = ckpt(1_796_800_000_000 + i as i64, i as i64);
+        let ck = ckpt_after(i, 1_796_800_000_000 + i as i64, i as i64);
         let rep = a
             .commit(&Commit { records: &recs, checkpoint: Some(&ck), ..Commit::at(EpochMs(i as i64)) })
             .unwrap();
@@ -250,7 +255,7 @@ fn checkpoint_is_one_row_per_device_overwritten_in_place() {
     }
     let c = a.load().unwrap().checkpoint.unwrap();
     assert_eq!((c.last_record_seq, c.written_at, c.data.run.elapsed_s), (5, EpochMs(5), 5.0));
-    assert_eq!(c.data, ckpt(1_796_800_000_005, 5));
+    assert_eq!(c.data, ckpt_after(5, 1_796_800_000_005, 5));
     // The other device's row is untouched.
     assert_eq!(b.load().unwrap().checkpoint.unwrap().data.run.elapsed_s, 77.0);
     // The row is a compressed blob, not clear text.
@@ -262,7 +267,7 @@ fn checkpoint_is_one_row_per_device_overwritten_in_place() {
     assert!(len < serde_json::to_vec(&c.data).unwrap().len() as i64, "compressed");
     // A reopen continues; there is still one row.
     let mut a = ReactorDb::open(&p, &dev(DEV_A)).unwrap();
-    a.commit(&Commit { checkpoint: Some(&ckpt(1, 6)), ..Commit::at(EpochMs(6)) }).unwrap();
+    a.commit(&Commit { checkpoint: Some(&ckpt_after(5, 1, 6)), ..Commit::at(EpochMs(6)) }).unwrap();
     let n: i64 = a
         .connection()
         .query_row("SELECT count(*) FROM checkpoints WHERE dev = 1", [], |x| x.get(0))
@@ -505,4 +510,54 @@ fn notes_are_set_replaced_and_limited() {
     assert_eq!(s.experiment().unwrap().notes.len(), schema::MAX_NOTES_BYTES);
     let multibyte = "ü".repeat(schema::MAX_NOTES_BYTES / 2 + 1);
     assert!(s.set_notes(&multibyte).is_err());
+}
+
+/// Gaps in `seq` are accepted and marked; duplicates are dropped; a
+/// checkpoint cannot be ahead of the records (docs/proposal-data-collector.md,
+/// 3.3).
+#[test]
+fn gaps_are_marked_and_duplicates_dropped() {
+    use chibio_api::data::{RecordsLost, RecordsLostReason, SOURCE_DATASTORE, events};
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, _s) = new_db(tmp.path());
+    let mut r = ReactorDb::open(&p, &dev(DEV_A)).unwrap();
+    let first = vec![sample(1, &[]), sample(2, &[])];
+    r.commit(&Commit { run_config: Some(&run_config()), records: &first, ..Commit::at(now()) }).unwrap();
+    // 3 and 4 are missing; 2 is a duplicate, and so is the second 6.
+    let mut later = sample(5, &[("a.b", Value::Int(5))]);
+    later.t_exp = 99.0;
+    let batch = vec![sample(2, &[]), later.clone(), sample(6, &[]), sample(6, &[])];
+    let rep = r.commit(&Commit { records: &batch, ..Commit::at(now()) }).unwrap();
+    assert_eq!(rep.last_seq, 6);
+    let stored = r.records(0, None).unwrap();
+    assert_eq!(stored.iter().map(|x| x.seq).collect::<Vec<_>>(), vec![1, 2, 3, 5, 6]);
+    let marker = &stored[2];
+    assert_eq!(RecordsLost::of(marker), Some(RecordsLost { from: 3, to: 4, reason: RecordsLostReason::Unknown }));
+    assert_eq!(marker.source, SOURCE_DATASTORE);
+    assert!(matches!(&marker.body, RecordBody::Event { event, .. } if event == events::RECORDS_LOST));
+    assert_eq!(marker.t_exp, later.t_exp, "the marker takes the times of the record after the gap");
+    assert_eq!(stored[3], later);
+
+    // A marker sent by the datastore is taken as it is, and accounts for its
+    // whole gap, also after a reopen.
+    let lost = RecordsLost { from: 7, to: 9, reason: RecordsLostReason::DatastoreRestart };
+    let m = lost.marker(&sample(10, &[]));
+    r.commit(&Commit { records: std::slice::from_ref(&m), ..Commit::at(now()) }).unwrap();
+    assert_eq!(r.last_seq(), 9);
+    let r2 = ReactorDb::open(&p, &dev(DEV_A)).unwrap();
+    assert_eq!((r2.last_seq(), r2.load().unwrap().last_seq), (9, 9));
+    assert_eq!(DbReader::open(&p).unwrap().last_seq(&dev(DEV_A)).unwrap(), 9);
+    let mut r = r2;
+    // 8 is inside the marked gap: a duplicate.
+    r.commit(&Commit { records: &[sample(8, &[]), sample(10, &[])], ..Commit::at(now()) }).unwrap();
+    let seqs: Vec<u64> = r.records(0, None).unwrap().iter().map(|x| x.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 5, 6, 7, 10]);
+
+    // A checkpoint ahead of the records is refused.
+    assert!(matches!(
+        r.commit(&Commit { checkpoint: Some(&ckpt_after(11, 1, 1)), ..Commit::at(now()) }),
+        Err(DbError::Invalid(_))
+    ));
+    let rep = r.commit(&Commit { checkpoint: Some(&ckpt_after(10, 1, 1)), ..Commit::at(now()) }).unwrap();
+    assert_eq!(rep.checkpoint_seq, Some(10));
 }

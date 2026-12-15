@@ -89,9 +89,28 @@ pub fn dev_of(conn: &Connection, device: &DeviceId) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// The highest `seq` the database accounts for (0 = none): the newest
+/// record's `seq`, or, if that is a `records_lost` marker, the end of its gap
+/// (the marker's `seq` is the *first* missing one). The next record of the
+/// stream gets a higher `seq`.
 pub fn last_seq(conn: &Connection, dev: i64) -> Result<u64> {
-    let s: Option<i64> = conn.query_row("SELECT max(seq) FROM records WHERE dev = ?1", [dev], |r| r.get(0))?;
-    Ok(s.unwrap_or(0) as u64)
+    let row: Option<(i64, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT seq, event, data FROM records WHERE dev = ?1 ORDER BY seq DESC LIMIT 1",
+            [dev],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((seq, event, data)) = row else { return Ok(0) };
+    let seq = seq as u64;
+    if event.as_deref() != Some(chibio_api::data::events::RECORDS_LOST) {
+        return Ok(seq);
+    }
+    // A marker whose data does not parse covers only itself.
+    let to = data
+        .and_then(|d| serde_json::from_str::<chibio_api::data::RecordsLost>(&d).ok())
+        .map_or(seq, |g| g.to);
+    Ok(seq.max(to))
 }
 
 /// Records of `dev` with `seq > after`, in `seq` order, at most `limit`.
