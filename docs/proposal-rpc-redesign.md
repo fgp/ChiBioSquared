@@ -863,7 +863,7 @@ Until phase B there is no RPC service: the supervisor's `library` and
 
 * **Datastore calls.** The RPC service doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
-  `locate`) and read the database themselves.
+  `sysconfig`) and read the database themselves.
 * **Where it runs.** It is started and adopted by the supervisor, like the
   HAL. An RPC service that is down only cuts off the outside: the stack runs
   on.
