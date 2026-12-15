@@ -865,7 +865,10 @@ HAL. Two calls give the declarations (user, 2026-12-15):
   its database. With `include_sources`, `source` is the text of the
   experiment's copy, read from its `scripts/` folder and checked against
   the hash (a mismatch is an error). This is a tarpc call to outside
-  clients, not a command-queue message, so it has no size limit. The supervisor
+  clients, not a command-queue message, so it has no size limit.
+
+The experiment's export (zip) contains the whole `scripts/` folder of the
+experiment, each file checked against its hash (user, 2026-12-15). The supervisor
   writes them there when it creates the experiment: it copies the library
   into the experiment's `scripts/` folder, parses each copy and stores its
   path, hash and declarations (or the compile error). The source text is
