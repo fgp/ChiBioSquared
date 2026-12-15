@@ -3,9 +3,11 @@
 Status: **signed off by the user on 2026-12-15** (decisions in section 12),
 after an independent review (section 13). Implementation follows
 section 11. It works out the user's draft (`docs/rpc-redesign.txt`)
-and gives an implementation plan. It isn't implemented. It changes shared contracts (`chibio-api`, `chibio-rpc`,
-design.md §2, §3, §7, §9, hal.md), so it needs the user's sign-off before
-any work starts.
+and gives an implementation plan. Phase A's main packages are merged. Phase B was
+restructured on 2026-12-15 (section 7.4) and reviewed again the same day
+(13.2); its method tables (WP0b) need the user's sign-off before any
+phase B code. It changes shared contracts (`chibio-api`, `chibio-rpc`,
+design.md §2, §3, §7, §9, hal.md).
 
 Related:
 * `docs/proposal-data-collector.md` on the local branch
@@ -19,16 +21,20 @@ Related:
 
 ## 1. Summary
 
-* **Inside the stack** (HAL, reactors, datastore, supervisor) the processes
-  talk through a **command queue**: Unix sockets of type
-  `SOCK_SEQPACKET`, one binary message per request, reply or one-way
+This describes the end state after phase B. Phase A's intermediate state
+(the web reading SQLite and subscribing to the datastore itself) is in
+6.1, 7.2 and 7.3.
+
+* **Inside the stack** (HAL, reactors, datalogger, supervisor, RPC
+  server) the processes talk through a **command queue**: Unix sockets of
+  type `SOCK_SEQPACKET`, one binary message per request, reply or one-way
   message, with a fixed header and a MessagePack body. There is no tokio, no
   JSON, no blocking pool and no tarpc on these paths.
 * **Each serving process has one dispatcher thread.** It reads requests from
   all its connections, checks their deadlines and dispatches each one: it
   answers it at once, queues it on the existing thread that will answer
   it (in the HAL: an executor, `hal-maint`), or queues it on a fixed lane
-  thread for slow work (reactor, supervisor, datastore). No thread is ever
+  thread for slow work (reactor, supervisor, datalogger). No thread is ever
   created to answer a command. Any thread can send the reply when it is
   ready. Nothing ever blocks in the dispatcher.
 * **Sends never block.** A full socket buffer (`EAGAIN`) is an error. On a
@@ -41,32 +47,33 @@ Related:
   `send`, then `poll` and `recv` on the caller's own thread until the
   deadline. The reactor's script threads get their own HAL connection
   without any code noticing.
-* **A new process, the datastore** (`chibio-datastore`, the collector of
-  the collector proposal), receives the reactors' records and state as
-  one-way messages, commits them to SQLite and serves a live
-  **subscription**: a client sends one `listen` command, and from then on
-  only receives everything new, until it closes the connection. A
-  subscriber that can't keep up is disconnected and catches up from the
-  database.
+* **One job per process** (7.4):
+  - the **datalogger** (`chibio-datalogger`, phase A's datastore, the
+    collector of the collector proposal) receives the reactors' records
+    and state as one-way messages, commits them to SQLite and serves a
+    live **subscription**. It runs no queries;
+  - the **RPC server** (`chibio-rpc`) is the only backend of the outside
+    clients and does all other database work: the experiment lifecycle,
+    notes, names, lists, history, records, scripts, export;
+  - the **supervisor** only starts and watches the processes, holds the
+    reactors' joins in memory and keeps the clock trust. No SQLite, no
+    Rhai.
 * **Outside the stack** (`chibio-web`, `chibioctl`, tools) everything goes
-  through the **RPC service**, a process of its own (`chibio-rpc`, as
-  the draft names it). It serves today's
-  tarpc + JSON services and forwards each call over the command queue. It
-  doesn't relay data. It tells clients where the databases, the scripts and
-  the datastore's subscription socket are.
-* **The web** reads history from the database itself, read-only, and
-  subscribes to the datastore for live data with one thread per web
-  process. That thread starts with the first browser and stops after the
-  last. The web no longer polls the reactors.
+  through the RPC server, over today's tarpc + JSON. It forwards commands
+  over the command queue, answers the experiment and data calls itself,
+  and is the datalogger's one subscriber: clients get live data with a
+  long poll, `watch_next`. The web and `chibioctl` link neither SQLite nor
+  the command queue.
 * **One declaration per service.** The `chibio-api` traits stay the
   interface. One macro in `chibio-cq` generates the wire layer from a
   single method list: command ids, classes, deadline groups, codecs and
   the tarpc service. Thin hand-written adapters implement the traits on
-  top, for the cq client, the tarpc client and the RPC service.
+  top, for the cq client, the tarpc client and the RPC server.
 * **Order of work:** first the transport, the datastore and the web's
-  subscription, which removes the polling, the measured cost. The reactors
-  keep serving tarpc then. Second, the HAL, reactors and supervisor move to
-  the command queue, and the RPC service arrives (section 11).
+  subscription, which removes the polling, the measured cost (phase
+  A). Second, the HAL, reactors and supervisor move to the command
+  queue, the RPC server arrives and the processes are cut along 7.4
+  (phase B, section 11).
 
 ## 2. Today, in short
 
@@ -155,38 +162,50 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 
 ## 4. Processes and links
 
+After phase B (7.4):
+
 ```
   outside the stack
   ─────────────────
-  browser ── HTTP ──► chibio-web ──── tarpc/JSON ────► chibio-rpc ◄── tarpc/JSON ── chibioctl
-                       │      │                          │ (RPC service)
-     read-only SQLite ◄┘      │ live subscription (cq)   │ forwards every call (cq)
-                              │                          ▼
-  ────────────────────────────┼──── command queue (cq) ───────────────────────────────
-  inside the stack            │
-                              │      chibio-supervisor ◄──────► chibio-hal
-                              │          │   ▲                     ▲
-                              │          │   └── time_status ──┐   │ hardware ops
-                              ▼          ▼                     │   │
-                       chibio-datastore ◄── records, state ── chibio-reactor ×N
-                              │             (one-way)
-                              ▼
-                       experiment.sqlite
+  browser ── HTTP ──► chibio-web ── tarpc/JSON ──► chibio-rpc ◄── tarpc/JSON ── chibioctl
+                                                   │  (RPC server)    experiment.sqlite
+                                                   │  reads, metadata ──────►  ▲
+  ─────────────────────────────── command queue (cq) ─────────────────────────┼─────
+  inside the stack                                 │                          │
+          ┌──────── commands ──────────────────────┼─────── subscription ─┐   │
+          │                    join, leave, list,  │  open/close_experiment│   │
+          │                    health, restart     ▼                       ▼   │
+          │                            chibio-supervisor ◄─► chibio-hal   chibio-datalogger
+          │                             │  join, leave, ping      ▲         ▲   (records,
+          ▼                             ▼                         │         │    checkpoints)
+  chibio-reactor ×N ◄───────────────────┘                         │         │
+          ├── hardware ops ───────────────────────────────────────┘         │
+          ├── time_status ──► supervisor                                    │
+          └── records, state, commit (one-way and requests) ────────────────┘
 ```
 
 | Caller | Callee | Over | For |
 |---|---|---|---|
 | reactor | HAL | cq | the `Reactor` operations of its device; `health`; `wait_events` |
 | reactor | supervisor | cq | `time_status` every 2 s |
-| reactor | datastore | cq | `append`, `publish` (one-way); `open`, `commit` (request) |
+| reactor | datalogger | cq | `append`, `publish` (one-way); `commit` (request) |
 | supervisor | HAL | cq | `health`, `scan`, `devices`, `force_release`, `reset_*` |
-| supervisor | reactors | cq | `ping`, `status`, `join_experiment`, `leave_experiment` |
-| supervisor | datastore | cq | `health`; `open_experiment`, `close_experiment`, `wal_truncate` |
-| RPC service | all four | cq | forwarding the calls of outside clients |
-| web | RPC service | tarpc/JSON | commands, supervisor calls, `sysconfig`, `experiment_config` |
-| web | datastore | cq subscription | live records and state |
-| web | databases | SQLite, read-only | history, records |
-| chibioctl | RPC service | tarpc/JSON | all commands |
+| supervisor | reactors | cq | `ping`, `status`; `join`, `leave` (forwarded from the RPC server) |
+| supervisor | datalogger | cq | `health` |
+| RPC server | supervisor | cq | `join`, `leave`, `list_reactors`, `health`, `rescan`, `restart_reactor`, time, `reset_*` |
+| RPC server | HAL, reactors | cq | forwarding the outside clients' commands |
+| RPC server | datalogger | cq | `open_experiment`, `close_experiment`; `listen` (its one subscriber) |
+| RPC server | databases | SQLite | experiment metadata (writes), history, records, scripts, export, `query` |
+| datalogger | databases | SQLite | records and checkpoints (writes) |
+| web, chibioctl | RPC server | tarpc/JSON | everything |
+
+Nobody calls the RPC server from inside the stack: the supervisor never
+waits on it (7.4).
+
+In phase A the datastore takes the datalogger's place, the
+supervisor runs the experiment lifecycle and writes its own rows, and the
+web reads the databases read-only and subscribes to the datastore
+itself; the reactors still serve tarpc, and there is no RPC server.
 
 **The watchdog.** The draft says "the watchdog also communicates with the
 HAL". Today there is no watchdog process. The watchdog is the
@@ -200,7 +219,7 @@ process is open question Q1 (section 12).
 
 **Two listeners in each serving process.** Each process listens twice:
 * `<name>.sock` for the stack's own processes;
-* `<name>.ext.sock` for the RPC service, served by a second dispatcher.
+* `<name>.ext.sock` for the RPC server, served by a second dispatcher.
 
 The stack's dispatcher can then run at the stack's priority, including
 real time if the priorities report's §6 goes ahead. Outside requests are
@@ -223,8 +242,7 @@ Choice: **A**, Unix sockets, as `SOCK_SEQPACKET`.
   message is still delivered whole. Executor threads use this to send
   replies directly.
 * **Peer death.** The peer's death is seen at once (EOF, `POLLHUP`).
-  `SO_PEERCRED` gives the peer's pid for logs and for adoption (the
-  supervisor's adoption uses it today).
+  `SO_PEERCRED` gives the peer's pid for logs.
 * **Fits the existing code.** Same file permissions (directory 0700,
   socket 0600), the same stale-socket handling (`chibio_rpc::sock::bind`),
   and `epoll` and `poll` like any fd.
@@ -271,15 +289,14 @@ option 3).
   a reply.
 
   `experiment_state` is committed data, so it moves out of the queue in
-  phase B: the RPC service answers it itself, reading the database with
-  `chibio-store-read`, as the supervisor does today and as the web reads
-  history. It no longer carries script sources (decision of 2026-12-15,
+  phase B: the RPC server answers it itself, reading the database with
+  `chibio-store-read`. It no longer carries script sources (decision of 2026-12-15,
   section 12): only each script's path and hash in the experiment's copy.
 
   Scripts never travel over the queue (user, 2026-12-15, section 12): the
   library is transferred as paths (7.1), a `join` names scripts by path in
-  the experiment's copy of the library, and the run configuration in
-  `commit` and `open` carries names, paths and hashes. So no message grows
+  the experiment's copy of the library, with their hashes, and the run
+  configuration in `commit` carries names, paths and hashes. So no message grows
   towards the limit with the user's scripts.
 * **Buffers, per link** (`SO_SNDBUF`, with `SO_SNDBUFFORCE` as root, set
   on both the connecting and the accepted socket):
@@ -344,7 +361,7 @@ Two fields are added to the draft:
 
   Outside clients are covered too: the web and `chibioctl` put the same
   absolute deadline into their tarpc requests (a field the generated
-  tarpc methods carry, 5.6). An RPC service that stalls with a request buffered
+  tarpc methods carry, 5.6). An RPC server that stalls with a request buffered
   can't make it fresh either.
 * **The status byte** of the reply. It separates the server's domain
   answer from a refusal by the queue itself, with no extra envelope in
@@ -428,7 +445,7 @@ that the draft considers comes with it.
 There are no retries, as today (design.md §3.5).
 
 **A multiplexed connection** (`CqMux`), for the one client that needs many
-calls in flight: the RPC service, on tokio. It is `AsyncFd` around the
+calls in flight: the RPC server, on tokio. It is `AsyncFd` around the
 socket, and a map from request id to waiter.
 
 **A listener connection** (`CqListen`), for subscriptions. It sends the
@@ -436,8 +453,10 @@ socket, and a map from request id to waiter.
 items until it is dropped. It is blocking; the web's live thread owns
 one.
 
-The supervisor's parallel calls at experiment creation run on scoped
-threads today, and each of those simply gets its own connection.
+The supervisor's `join` lane keeps one connection per reactor and has at
+most one join in flight on each; it collects the answers with `poll` over
+those connections, so joins of different devices run in parallel on one
+thread (7.4).
 
 **Connection counts.** Per reactor: about 10 connections to the HAL
 (adapters, coordinator, one per script, measure threads), one to the
@@ -453,7 +472,7 @@ of the reactor's pool (5.4), which keeps its connections.
 ### 5.4 Server side
 
 **The dispatcher.** One thread per listener (`cq-dispatch`, and
-`cq-dispatch-ext` for the RPC service's listener, section 4). It runs `epoll`
+`cq-dispatch-ext` for the RPC server's listener, section 4). It runs `epoll`
 over the listening socket and its connections. Per connection it reads at
 most 16 messages per wake-up, round-robin, so one busy client can't starve
 the others. It checks the header and the hello, then dispatches by the
@@ -502,11 +521,16 @@ line), not only the examples here. A first assignment:
 | Process | `Inline` | `Deferred` | Lanes |
 |---|---|---|---|
 | HAL | `info`, `health`, `devices`, `acquire`, `fault_list`, `sim_snapshot` | on the executors: `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `reset_heater_lock`, `all_off`, `all_off_everywhere`, `force_release`, `sim_set_od`; on the event hub: `wait_events`; on `hal-maint`: `scan`, `reset_fault`, `reprobe_slot`, `fault_inject`, `fault_clear` | none |
-| reactor | `ping`, `variables`, `manual_keepalive` | — | `api` (short calls): `status`, `script_state`, `set_variable`, `manual_set`, `release_manual`, `validate_config`; `lifecycle`: `join`, `join_experiment`, `leave_experiment`, `activate_script`, `deactivate_script`, `deactivate_all`; `measure`: `measure` |
-| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `api`: `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `restart_reactor`, `reset_*`, `library`, `script_info`; `experiment`: `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
-| datastore | `health`, `listen` | — | `store`: `open`, `commit`, `open_experiment`, `close_experiment` |
+| reactor | `ping`, `variables`, `manual_keepalive` | — | `api` (short calls): `status`, `script_state`, `set_variable`, `manual_set`, `release_manual`, `validate_config`; `lifecycle`: `join`, `leave` (phase B: one `join` with the experiment in place of `join` and `join_experiment`), `activate_script`, `deactivate_script`, `deactivate_all`; `measure`: `measure` |
+| supervisor | — | — | `api`: `time_status`, `list_reactors`, `health`, `rescan`, `confirm_time`, `restart_reactor`, `reset_*`; `join`: `join`, `leave` (7.4) |
+| datalogger | `health`, `listen` | — | `store`: `commit`, `open_experiment`, `close_experiment` |
 
-The datastore's `append` and `publish` are `OneWay`.
+The datalogger's `append` and `publish` are `OneWay`. This is phase B's
+assignment. The supervisor's `time_status` and `list_reactors` are on the
+lane because of the locks they take (rpc-methods.md, lock audit). Phase A's
+supervisor (experiment lifecycle, names, notes, `library`,
+`script_info`, an `experiment` lane) and datastore (`open`) are in
+rpc-methods.md; WP0b writes the phase B tables.
 
 **Why the HAL needs no lane.** Every HAL operation already has a thread
 that does its work:
@@ -522,7 +546,8 @@ queued for `hal-maint`, which runs it and replies.
 **What a lane costs.** Requests on a lane wait for the ones in front of
 them, where today each got its own blocking-pool thread. That is intended:
 * the reactor's lifecycle calls serialise on the lifecycle lock anyway;
-* the supervisor's experiment operations serialise on `exp_op` anyway;
+* the supervisor's `join` lane has at most one join in flight per device,
+  and joins of one device must stay in order anyway (7.4);
 * the reactor's and supervisor's `api` lanes run only short calls.
 
 A `mutate` request that waited on a lane past its deadline is dropped when
@@ -559,7 +584,7 @@ This narrows the open issue "A stale 'on' can still overtake a newer
   before the next is made.
 * **Not fixed:** calls on different connections, for example:
   - two unserialised threads;
-  - the RPC service's ordinary and urgent lanes (a `manual_set` on, then a
+  - the RPC server's ordinary and urgent lanes (a `manual_set` on, then a
     `release_manual` on the urgent lane);
   - a stall shorter than the 30 s deadline.
 
@@ -582,18 +607,24 @@ reused number can't receive someone else's reply.
   keeps it open until then.
 
 **Stuck detection.** The dispatchers are not in the watchdog's gate
-(section 4). The supervisor's `health` and `ping` calls (both `Inline`)
-time out when a dispatcher hangs, and the supervisor restarts that
-process, as for any hung child today.
+(section 4). For the real-time children (HAL, reactors) the supervisor's
+`health` and `ping` calls (both `Inline`) time out when a dispatcher
+hangs, and the supervisor restarts that process, as for any hung child
+today. The non-RT children (datalogger, RPC server, web) can be starved of
+CPU by the RT processes for a while without being broken. The supervisor
+judges them by their exit, or by a health timeout much longer than the
+RT children's (WP14 sets it; 60 s as a start), so a starved child isn't
+killed in a loop.
 
-**Priority.** The stack's dispatcher (`cq-dispatch`) runs at the priority
-of the threads it serves: in the HAL, at the executors' priority, real time
-if the priorities report's §6 goes ahead. The RPC service's dispatcher
-(`cq-dispatch-ext`) and the workers run at normal priority.
+**Priority.** The stack's dispatcher (`cq-dispatch`) runs real time
+(WP14): in the HAL above every reactor thread, so a reactor can't starve
+the HAL's intake. The dispatcher for the RPC server's listener
+(`cq-dispatch-ext`) runs at normal priority. The full order is in WP14.
 
 **Start-up and shutdown** stay as they are: bind only once ready (the HAL
-after `HalCore::start`). On SIGTERM: stop accepting, `shutdown()` every
-connection, then the process's own shutdown (HAL: all-off, watchdog low).
+after `HalCore::start`). On SIGTERM, or on EOF of the supervisor's pipe
+(7.4): stop accepting, `shutdown()` every connection, then the process's
+own shutdown (HAL: all-off, watchdog low).
 Replies from lanes and `Deferred` jobs after that are dropped.
 
 ### 5.5 What the HAL core needs
@@ -668,7 +699,7 @@ chibio_service! {
   `Reactor` through `.device(id)`, `HalAdmin`) over the generated calls.
 * `HalServerOps` for `HalCore`: maps the flat methods onto the trait
   methods and the completion forms.
-* The RPC service's forwarding: one generic function per service, from tarpc
+* The RPC server's forwarding: one generic function per service, from tarpc
   request to cq request.
 
 Mapping flat methods with owned arguments onto `Controller`/`Reactor`/
@@ -686,7 +717,7 @@ adapter that needs it.
 | Crate | Content | Used by |
 |---|---|---|
 | `chibio-cq` | lib: the transport (5.1–5.4), the macro, the service tables and the wire types, the cq clients and servers; no tokio, no tarpc | every process |
-| `chibio-rpc` | lib: the tarpc services and their async clients, generated from the same tables; bin `chibio-rpc`: the RPC service | the web, `chibioctl`, the RPC service |
+| `chibio-rpc` | lib: the tarpc services and their async clients, generated from the same tables; bin `chibio-rpc`: the RPC server | the web, `chibioctl`, the RPC server |
 
 Each table is a `macro_rules!` list that both crates expand: `chibio-cq`
 into the cq side, `chibio-rpc` into the tarpc side. So the list exists
@@ -694,41 +725,67 @@ once, and the control processes don't link tarpc or tokio.
 
 **Values JSON can't carry.** MessagePack can carry NaN and infinity; JSON
 can't. The round-trip tests cover what crosses both transports, and the
-RPC service refuses a non-finite float it can't send on, with a clear error.
+RPC server refuses a non-finite float it can't send on, with a clear error.
 
-## 6. The datastore
+## 6. The datastore (phase B: the datalogger)
 
 `chibio-datastore` is the collector of the collector proposal, sections
-3.1–3.5, with the command queue as transport. That covers:
+3.1–3.5, with the command queue as transport. In phase B it is renamed
+`chibio-datalogger` and keeps only the stream of experimental data (7.4).
+That covers:
 * records sent without acknowledgement;
 * gaps in `seq`, marked with `records_lost`;
 * state published as "latest value wins";
-* one commit per interval for all devices;
-* the supervisor writing its own rows directly.
+* one commit per interval for all devices.
 
-The protocol of its §3.2 and §3.4 maps onto the queue as follows:
+In phase A the supervisor writes its own rows directly and sends its
+health and the reactor list through the datastore (`publish_system`,
+Q3). In phase B the RPC server writes the experiment's metadata, and
+gets the supervisor's health and reactor list from the supervisor itself;
+`publish_system` and the `system` item go (7.4).
+
+The protocol of its §3.2 and §3.4 maps onto the queue as follows (phase
+B):
 
 | Call | Class | Kind |
 |---|---|---|
 | `append(device, folder, records, checkpoint?)` | `OneWay` | one-way; on `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
-| `open(device, folder) -> Loaded` | lane `store` | request |
-| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points; `run_config` (only at the join) is names, paths and hashes, never script text |
+| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points; `run_config` (only at the join) is names, paths and hashes, never script text, stored as it comes |
 | `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
-| `health`, `open_experiment`, `close_experiment` | `Inline` / lane `store` | from the supervisor |
+| `health` | `Inline` | from the supervisor |
+| `open_experiment`, `close_experiment` | lane `store` | from the RPC server |
 
-The datastore runs no queries (collector proposal §3.1). Its threads are:
+**The datalogger runs no queries** (collector proposal §3.1; user,
+2026-12-15). Phase A's `open(device, folder) -> Loaded`, which reads a
+reactor's checkpoint, run configuration and last `seq` from the
+database, goes in phase B: the reactor gets them in its join message
+(7.4). The datalogger also checks nothing against the database: it
+stores the run configuration as it comes. Its threads are:
 * the dispatcher;
-* the lane `store`, for `open` and `commit`;
-* the committer, which commits every `commit_interval`, 60 s by default.
+* the lane `store`, for `commit`, `open_experiment` and
+  `close_experiment`;
+* the committer, which commits every `commit_interval`, 60 s by default;
+* in phase B, the shutdown writer (7.4).
 
 The committer copies what it commits out of the board under the board's
 lock. It never holds that lock while it writes or syncs, so `append`,
 `listen` and the stream are never delayed by the flash.
 
+**Another writer in the way** (phase B: the RPC server's metadata writes
+and `query`, 7.4). The datalogger's connections use a busy timeout of
+1 s. A commit that still finds the database locked fails; the committer
+keeps the records on the board and tries again at the next interval, and
+a forced `commit` from a reactor fails with `Unavailable` (its caller
+handles that as a datalogger that is down). The board grows meanwhile,
+by about 25 records per reactor and minute. A long read transaction
+elsewhere doesn't block the datalogger, but the WAL can't be
+checkpointed past it and grows until it ends.
+
 ### 6.1 The board and its subscriptions
 
-The draft's "board" is the datastore's memory:
+The subscribers are the web and `chibioctl` in phase A, and only the RPC
+server in phase B (7.4). The draft's "board" is the datastore's memory:
 * per device, the uncommitted records;
 * a **window** of committed records, kept for at least two commit
   intervals;
@@ -765,7 +822,7 @@ request id.
 | `state` | device, a state delta and its version (collector proposal §3.4) |
 | `committed` | device, `committed_seq`: everything up to it is in the database. Lets the web drop its copy of uncommitted records |
 | `connection` | device, connected or stale (its reactor's link dropped or came back) |
-| `gone` | device: no longer in the supervisor's list (Q3) |
+| `gone` | device: no longer in the supervisor's list (phase A only, Q3; in phase B the RPC server learns this from the supervisor) |
 
 **Rules:**
 
@@ -795,8 +852,10 @@ request id.
 * **Item size.** The datastore splits a batch of records into items below
   `MAX_MESSAGE`. A live batch is a single handler run's records, well below
   it. A state snapshot of 60 variables is 14 KB.
-* **One-off reads use the same command.** Examples: `chibioctl history`,
-  the web's first page load, `GET /reactors/{id}` without an open stream.
+* **One-off reads use the same command.** Examples in phase A:
+  `chibioctl history`, the web's first page load, `GET /reactors/{id}`
+  without an open stream. In phase B the RPC server answers these from
+  its own subscription.
   The client sends `listen`, reads up to the end of the backlog (the
   `last_seq` of `start`), and closes. There is no second kind of request
   for "what isn't committed yet" or "the current state".
@@ -813,63 +872,70 @@ These go away:
 * in the web: the per-second `status`, `variables` and `variable_updates`
   on every reactor.
 
-## 7. Outside clients: the RPC service and the web
+In phase B also: the datastore's `open`, `publish_system` and the
+`system` item, and the web's and `chibioctl`'s SQLite and cq client
+(7.4).
+
+## 7. Outside clients: the RPC server and the web
 
 ### 7.1 `chibio-rpc`
 
-A small process that serves today's tarpc services, generated (5.6), on its
-own tokio runtime:
-* `control.json.sock`: the supervisor;
+The RPC server (phase B). Its job and its share of the database work are
+in 7.4; this section covers the outside interface. Whether it should be
+renamed (`chibio-manager`?) is open (7.4).
+
+It serves tarpc services, generated (5.6), on its own tokio runtime:
+* `control.json.sock`: its own calls (experiments, scripts, data, 7.4)
+  and the supervisor's calls it forwards (`list_reactors`, `health`,
+  `rescan`, `restart_reactor`, time, `reset_*`);
 * `hal.json.sock`: the HAL;
 * `reactors.json.sock`: every reactor. Each method gets the device as an
-  extra argument, so the RPC service needs no socket per reactor, and no
+  extra argument, so the RPC server needs no socket per reactor, and no
   client needs the reactor list to open one.
 
-Every call is forwarded over a `CqMux` to the `.ext.sock` listener of the
+Forwarded calls go over a `CqMux` to the `.ext.sock` listener of the
 process that serves it (section 4), with the caller's absolute deadline
-(5.2). The RPC service learns the reactors' sockets from the supervisor's
-`list_reactors`, kept for 1 s as the web does today. It holds no other
-state.
+(5.2). The RPC server polls the supervisor's `list_reactors` every 1 s:
+for the reactors' sockets, for the live `system` items of `watch_next`,
+and to see when joins must be sent again (7.4).
 
 It adds two queries, one for the system and one for an experiment. They
 are kept apart: nothing per-experiment is in `sysconfig` (user,
 2026-12-15).
-* `sysconfig() -> {data_root, library_root, library: [{path, name, mtime}],
-  datastore_socket}`: the installation. `library` lists the script library
-  as paths under `library_root`, the system scripts first.
+* `sysconfig() -> {data_root, library_root, library: [{path, name,
+  mtime}]}`: the installation. `library` lists the script library as
+  paths under `library_root`, the system scripts first. (Phase A's
+  `datastore_socket` goes: no client subscribes itself.)
 * `experiment_config(experiment) -> {folder, database, scripts_dir,
   scripts: [{path, sha256}]}`: one experiment, read from its folder and
   database. `scripts` is the copy of the library made when the experiment
   was created (the scripts never go into the database, only their hashes).
 
-Which experiment is current, and the reactors, stay with the supervisor
-(`current_experiment`, `list_reactors`): they are state, not
-configuration.
-
 **The scripts: paths, as the draft says.** Script sources never cross the
-queue or the RPC service (user, 2026-12-15: "never"). Clients get paths
-from `sysconfig` and `experiment_config`. A script's declarations (title,
-description, standard flag, `needs`, `owns`, its variables) need it
-compiled; the set-up page needs them before an experiment exists, to show
-which scripts conflict. So the script parsing moves out of `chibio-control`
+queue (user, 2026-12-15: "never"). Clients get paths from `sysconfig` and
+`experiment_config`. A script's declarations (title, description,
+standard flag, `needs`, `owns`, its variables) need it compiled; the
+set-up page needs them before an experiment exists, to show which
+scripts conflict. So the script parsing moves out of `chibio-control`
 into a crate of its own, `chibio-script` (WP12): the Rhai engine and the
-loader of a script's top level, without the reactor's runtime, adapters or
-HAL. Two calls give the declarations (user, 2026-12-15):
-* `scripts() -> [{path, name, info}]` (RPC service): the library's
-  scripts, each parsed with `chibio-script` on every call. There is no
-  persistent cache, because invalidating one is hard; an in-process cache
-  that compares each file's modification time is allowed.
+loader of a script's top level, without the reactor's runtime, adapters
+or HAL. Two calls give the declarations (user, 2026-12-15):
+* `scripts() -> [{path, name, info}]`: the library's scripts, each parsed
+  with `chibio-script` on every call. There is no persistent cache,
+  because invalidating one is hard; an in-process cache that compares
+  each file's modification time is allowed.
 * `experiment_scripts(experiment, include_sources) -> [{path, sha256,
-  info, source}]` (RPC service): the scripts of an experiment, read from
-  its database. With `include_sources`, `source` is the text of the
-  experiment's copy, read from its `scripts/` folder and checked against
-  the hash (a mismatch adds a warning comment at the top, see below). This
-  is a tarpc call to outside
-  clients, not a command-queue message, so it has no size limit.
+  info, source}]`: the scripts of an experiment, read from its database.
+  With `include_sources`, `source` is the text of the experiment's copy,
+  read from its `scripts/` folder and checked against the hash (a
+  mismatch adds a warning comment at the top, see below). This is a tarpc
+  call to outside clients, not a command-queue message, so it has no size
+  limit.
 
-A reactor is joined with `ScriptSpec {name, path}`, a path in the
-experiment's copy; until phase B the supervisor's `library` and
-`script_info` list the library as before.
+`info` is a `ScriptInfo` or the compile error. The supervisor's `library`
+and `script_info` (phase A) go. In phase B the RPC server links
+`chibio-script` (to parse) and the reactor (to run); the supervisor
+doesn't.
 
 The experiment's export (zip) contains the whole `scripts/` folder of the
 experiment (user, 2026-12-15).
@@ -879,51 +945,45 @@ The rule: running a script fails hard; handing it out as documentation
 never fails. The UI's queries count as documentation, because what they
 need from a script (its declarations) was extracted into the database at
 creation; the text they show is for reading only. Loading it to run fails
-hard: at a join the reactor can't join, and at a
-resume (the reactor process restarted) it doesn't run; the copy might be
-truncated. The error shows in the reactor's status and log. Queries for
-the UI and the export never fail on it:
-* every query that hands out a script's text (the export,
-  `experiment_scripts` with sources) puts one comment line at the top of
-  that text, warning that the hash differs from the one recorded at
-  creation; a missing file in the export becomes a file with only such a
-  comment. The supervisor
-  writes them there when it creates the experiment: it copies the library
-  into the experiment's `scripts/` folder, parses each copy and stores its
-  path, hash and declarations (or the compile error). The source text is
-  never stored in the database.
+hard: at a first join the reactor can't join, and at a resume (a join
+with a checkpoint, 7.4) it doesn't run; the copy might be truncated. The
+error shows in the reactor's status and log. Queries for the UI and the
+export never fail on it: every query that hands out a script's text (the
+export, `experiment_scripts` with sources) puts one comment line at the
+top of that text, warning that the hash differs from the one recorded at
+creation; a missing file in the export becomes a file with only such a
+comment.
 
-`info` is a `ScriptInfo` or the compile error. The supervisor's `library`
-and `script_info` go; the supervisor and the RPC service link
-`chibio-script`, the reactor too (to run the scripts).
+Whoever creates the experiment (the supervisor in phase A, the RPC
+server in phase B) copies the library into the experiment's `scripts/`
+folder, parses each copy and stores its path, hash and declarations (or
+the compile error). The source text is never stored in the database.
 
-Until phase B there is no RPC service: the supervisor's `library` and
-`script_info` stay as they are and are removed in WP6/WP7.
-
-* **Datastore calls.** The RPC service doesn't forward reads to the datastore,
-  as the draft says. Clients subscribe to it directly (the socket is in
-  `sysconfig`) and read the database themselves.
-* **Where it runs.** It is started and adopted by the supervisor, like the
-  HAL. An RPC service that is down only cuts off the outside: the stack runs
-  on.
+* **Where it runs.** The supervisor starts it, as a non-RT child (7.4).
+  There is no adoption. An RPC server that is down cuts off the outside
+  and stops experiments from being created, ended or (after a supervisor
+  restart) resumed; running experiments go on.
 * **Load limits.** It runs in the web's scheduling class (priorities
   report layer 1: nice, autogroup), so outside load is held back before it
   reaches the stack. Towards the stack it allows at most 30 requests in
   flight per target. A burst of outside calls therefore never fills a cq
   buffer. On the tarpc side, tarpc's limit of 32 in flight per connection
-  still applies between the web and the RPC service, so the web keeps its
-  guards (`backend.rs`), unchanged.
+  still applies between the web and the RPC server, so the web keeps its
+  guards (`backend.rs`), unchanged. Long polls (`watch_next`, 7.4) count
+  against these limits like any call.
 * **The urgent lane.** Switch-off calls (class `safety`, and the reactor's
-  stops) bypass the RPC service's limits. On the cq side they use their own
+  stops) bypass the RPC server's limits. On the cq side they use their own
   connection per target, so they never wait behind a full ordinary
   connection. Ordinary and urgent calls are therefore not ordered against
-  each other (5.4, "Order").
+  each other (5.4, "Order"); 12.1 says what this means for the per-lease
+  sequence number.
 
 ### 7.2 The web
 
+**Phase A:**
 * **Commands** (set a variable, manual control, activate, measure, join,
-  experiments, time) go to the RPC service as today. The tarpc client is
-  generated, and the routes are unchanged.
+  experiments, time) go to the reactors and the supervisor over tarpc,
+  as before.
 * **History and records**: read-only from the databases, through
   `chibio-store-read`, the reader rules of design.md §7.11, and the
   collector proposal §3.6:
@@ -937,71 +997,219 @@ Until phase B there is no RPC service: the supervisor's `library` and
     `values`, `updates`, `gone`), once for all browsers;
   - it hands them to the tokio broadcast that exists today.
 
-  The per-second poller (`stream.rs`) goes. The supervisor's `health` and
-  the reactor list stay a poll through the RPC service, every 2 s, or come
-  through the board (Q3).
-* **Manual sessions.** The keep-alive every 3 s goes through the RPC service's
-  urgent lane, as today.
+  The per-second poller (`stream.rs`) is gone. The supervisor's health and
+  the reactor list come through the datastore (Q3).
+
+**Phase B** (7.4): the web talks only to the RPC server, over tarpc.
+* Commands go to the RPC server, which forwards them. The tarpc client is
+  generated, and the routes are unchanged.
+* History and records come from the RPC server's `history` (paged) and
+  `records`.
+* The live thread keeps its life cycle and its SSE events, but its source
+  is a loop of `watch_next` long polls instead of a `CqListen`. Health and
+  the reactor list arrive as `system` items in the same poll.
+* The web links neither SQLite nor the command queue.
+* **Manual sessions.** The keep-alive every 3 s goes through the RPC
+  server's urgent lane, as today.
+* **Its own process.** The web is a child of the supervisor (the 7.4
+  table), not a systemd unit of its own any more: `chibio-web.service`
+  goes. It is non-RT, starts after the RPC server and stops first.
 
 ### 7.3 `chibioctl`
 
-`chibioctl` talks to the RPC service; its commands are unchanged. Two
-exceptions:
-* `chibioctl history`, `records` and `updates` read the database (with
-  `--data-dir`, as `export` does) plus the subscription.
-* `chibioctl watch` (new) prints the subscription.
+`chibioctl` talks to the RPC server; its commands are unchanged except:
+* `history`, `records` and `updates`: in phase A they read the database
+  (with `--data-dir`, as `export` does) plus the subscription; in phase B
+  they are calls to the RPC server (`history` paged).
+* `watch` (new) prints the live data: the subscription in phase A, a loop
+  of `watch_next` in phase B.
+* `db query` (phase B, 7.4): the expert SQL interface.
 
-When the RPC service is down, `chibioctl` can't reach the stack (no
-`--direct` mode for now, decision Q2). `chibio-hal-client` talks to the
-HAL over cq for diagnosis.
+When the RPC server is down, `chibioctl` can't reach the stack (no
+`--direct` mode, decision Q2). `chibio-hal-client` talks to the HAL over
+cq for diagnosis.
+
+**Offline mode** (phase B). Some things must work without the stack:
+`export` and `db query` on the database file, for example after a crash
+or on a copied data folder. `chibioctl --offline <command>` runs the RPC
+server's binary as a one-shot, `chibio-rpc --offline <command> --data-dir
+…`, found next to `chibioctl`, and passes its output on. The one-shot does
+the work with the RPC server's own code and exits; it serves nothing. It
+refuses to run while the RPC server's lock file is held, so a running
+stack never gets a third writer this way. This keeps `chibioctl` free of
+SQLite and Rhai, and offline and online use one implementation. (Not
+chosen: linking SQLite into `chibioctl` for this mode only, a second copy
+of the export and query code.) Without `chibio-rpc` on the machine (a
+`chibioctl` copied elsewhere) there is no offline mode.
 
 ### 7.4 Phase B restructure: datalogger, RPC server, small supervisor
 
-Decided with the user on 2026-12-15. Where it differs from 6, 7.1–7.3 or
-`docs/rpc-methods.md`, this section wins; those are brought in line when
-the package below is implemented.
+Decided with the user on 2026-12-15, and revised after the review of
+phase B the same day (13.2; the user's decisions B1 and B2 there). Where
+it differs from older text or `docs/rpc-methods.md`, this section wins;
+WP0b writes the phase B method tables from it.
 
 **One job per process.**
 
-| Process | Job | SQLite |
-|---|---|---|
-| `chibio-datalogger` (today's datastore, renamed) | the stream of experimental data only: appends, state publishes, commits, the live subscription | writes |
-| `chibio-rpc` (the RPC server) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts; the outside clients' only backend | reads and writes |
-| `chibio-supervisor` | launches and monitors the processes (HAL, reactors, datalogger, RPC server, web); clock trust | none |
-| `chibio-web`, `chibioctl` | UI and command line, only through the RPC server | none |
+| Process | Job | SQLite | Real time (WP14) |
+|---|---|---|---|
+| `chibio-datalogger` (phase A's datastore, renamed) | the stream of experimental data only: appends, state publishes, commits, the live subscription. It runs no queries | writes | no |
+| `chibio-rpc` (the RPC server) | everything else about experiments and the database: create, list, notes, names, end, delete, export, history, records, scripts, `query`; the outside clients' only backend | reads and writes | no |
+| `chibio-supervisor` | launches and monitors the processes (HAL, reactors, datalogger, RPC server, web); holds the reactors' joins in memory; clock trust | none | yes |
+| `chibio-hal`, `chibio-reactor` | as before | none | yes |
+| `chibio-web` | UI, only through the RPC server; a child of the supervisor (7.2) | none | no |
+| `chibioctl` | command line, only through the RPC server (offline mode: 7.3) | none | no |
 
 The supervisor shrinks to what a monitoring process that must not fail
-needs: no SQLite, no Rhai, no experiment lifecycle.
+needs: no SQLite, no Rhai, no experiment lifecycle. It never calls the
+RPC server and never waits on it.
 
-**The experiment lifecycle runs in the RPC server.**
-* *Create:* the RPC server creates the database, copies the library into
-  the experiment's `scripts/`, parses each copy (`chibio-script`) and
-  stores path, hash and declarations, sets the current-experiment pointer,
-  tells the datalogger to open the experiment, has the reactors join, and
-  informs the supervisor, which only learns what it needs to run and watch
-  the processes.
-* *End:* the RPC server has the reactors leave (their forced commits), tells
-  the datalogger to close the experiment, then writes the end.
-* *Join* (user, 2026-12-15): the RPC server looks up each script's path
-  and hash (from the `scripts` table it wrote at creation) and sends the
-  supervisor a join message for the device: the scripts to load and
-  activate. The supervisor keeps it in memory and forwards it to the
-  reactor, which checks the files against the hashes, gets its checkpoint
-  and last `seq` from the datalogger (`open`), and starts its script
-  threads. The reactor receives only paths and hashes; the datalogger
-  stores the run configuration as it comes and looks nothing up.
-* *A reactor dies:* the supervisor restarts it and sends the same join
-  again; resume and join are one code path in the reactor.
+Open: rename the RPC server, now that it manages experiments
+(`chibio-manager`?). Until the user decides, it stays `chibio-rpc`.
+
+#### The experiment lifecycle runs in the RPC server
+
+The current-experiment pointer (a file in the data root) is written only
+by the RPC server.
+
+*Create*, in this order:
+1. the RPC server builds the experiment in a temporary folder: the
+   database, the copy of the library in `scripts/`, each copy parsed
+   (`chibio-script`) with its path, hash and declarations stored, and the
+   first join of every chosen device in the `joins` table (below); it
+   syncs the folder and renames it into place;
+2. it sets the current-experiment pointer. From here on the experiment
+   exists; the next steps are what reconciliation does anyway (below);
+3. it tells the datalogger to open the experiment (`open_experiment`,
+   idempotent);
+4. it sends the joins to the supervisor.
+
+*End*, in this order:
+1. the RPC server writes an "ending" mark into the database (one row);
+   from now on it sends no joins for this experiment;
+2. it sends the supervisor a leave for every device (the reactors make
+   their forced commits);
+3. it tells the datalogger to close the experiment;
+4. it writes the end;
+5. it clears the current-experiment pointer;
+6. it runs the WAL `TRUNCATE` checkpoint, now that the datalogger has
+   closed the database.
+
+*Half-created and half-ended experiments* (user, 2026-12-15). If the RPC
+server dies in the middle, the RPC server finds what is left at its next
+start, and whenever a client lists experiments:
+* *half-created:* a temporary folder, or an experiment folder in place
+  without an end that isn't current (died between steps 1 and 2);
+* *half-ended:* an experiment with the "ending" mark and no end, or with
+  an end that is still current.
+
+`experiments()` marks them, and the UI shows them with a clean-up action,
+`cleanup(experiment, finish | discard)`:
+* *finish* completes the cut-off operation: for a half-created
+  experiment, steps 2–4 of create (refused while another experiment is
+  current); for a half-ended one, the remaining steps of end, all of
+  which may be repeated;
+* *discard* deletes a half-created experiment. A half-ended one has data,
+  so it can only be finished; deleting it afterwards is the normal
+  `delete_experiment`.
+
+Nothing is repaired automatically. Until the user finishes a half-ended
+experiment, the reactors that haven't left yet go on running it.
+
+#### Joins go through the supervisor
+
+(User, 2026-12-15, review finding B2.)
+
+**The join message** names one device and carries:
+* the experiment's folder;
+* a generation number (below);
+* the scripts to load and those to activate at a first start: names,
+  paths in the experiment's copy, and hashes;
+* for a resume: the device's newest checkpoint and last `seq`, read by
+  the RPC server from the database. A first join has none.
+
+The reactor receives only these: it never opens the database and asks the
+datalogger for nothing. It checks the files against the hashes, then:
+* without a checkpoint, starts the scripts to activate (a first start);
+* with a checkpoint, resumes from it: the active scripts and their state
+  as checkpointed; the join's list only supplies paths and hashes. A crash
+  loses at most what happened since that checkpoint, as always.
+
+Resume and first join are one code path in the reactor. At a first join
+the reactor makes its forced `commit` with the run configuration, as
+before.
+
+**The path of a join.**
+* The RPC server sends the supervisor one join per device. The supervisor
+  keeps the newest join of each device in memory, forwards it to the
+  reactor and answers the RPC server with the reactor's answer, or with
+  `pending` if the device has no reactor process.
+* *Late device:* a join may name a device that is not (yet) present. The
+  supervisor keeps it and forwards it when the device's reactor process
+  appears.
+* *A reactor restarts:* the supervisor replays the join it holds,
+  verbatim (user, 2026-12-15).
+* *The supervisor restarts* (the whole stack restarts, below): its memory
+  is empty. The RPC server reads the database, including each device's
+  newest checkpoint and last `seq`, and sends fresh joins.
+* *Leave and end* go the same way: the supervisor clears its memory for
+  the device first, then forwards the leave to the reactor.
+* *Idempotent:* a reactor already running exactly the scripts of a join,
+  in that experiment, does nothing and answers success.
+
+**The `join` lane.** Joins and leaves have a lane of their own in the
+supervisor (`join`), so they never wait behind `api` calls, and a long
+join (a compile) doesn't hold up `health` or `list_reactors`.
+* At most one join or leave is in flight per device; the next one for
+  that device waits for its answer. The lane has one connection per
+  reactor and collects the answers with `poll`, so different devices are
+  joined in parallel on the one thread.
+* The replay after a reactor restart runs on this lane too.
+* *Generations.* The RPC server numbers the joins and leaves of each device
+  of an experiment (1, 2, …) and keeps the number with the message in the
+  experiment's `joins` table, so it survives its own restarts. The
+  supervisor keeps, per device, the experiment and generation of the last
+  message it took, also after a leave. It drops (answers `superseded`) a
+  message for that experiment with a lower generation, and answers one
+  with the same generation from memory. It refuses a join for another
+  experiment while the device is still joined to one. So an old join or
+  re-send can't overtake a newer join or a leave.
+
+**Reconciliation, without calls from the supervisor** (review I1). The
+RPC server polls `list_reactors` every 1 s (7.1). The answer carries the
+supervisor's `instance_id` and, per device (present or not), the
+experiment and generation of the join it holds. At its own start and
+whenever that differs from the newest row in its `joins` table, the RPC
+server sends that device's join again (for a half-ended experiment it
+sends nothing). After a supervisor restart this re-sends every join; after
+an RPC server restart, normally nothing.
+
+**Accepted consequences** (user, 2026-12-15): if the RPC server is badly
+broken, the stack can't start or resume experiments after a supervisor
+restart; a reactor crash may set things back to the last checkpoint.
+
+**Open question for the user: the state after a replayed join.** On a
+reactor restart the supervisor replays the join verbatim. Its checkpoint
+is as old as the join: none for a first join, or the one read at the last
+supervisor restart, possibly days old. So, with the replay as it is, a
+restarted reactor would start its scripts afresh, or go back days. Its
+last `seq` is just as old, so its new records would reuse numbers the
+database already holds, and the datalogger would drop them as
+duplicates. Something must give the restarted reactor its newest
+checkpoint and `seq` without the datalogger querying and without the
+supervisor calling the RPC server. Being asked.
+
+#### When processes die or stop
+
+* *A reactor dies:* the supervisor restarts it and replays its join
+  (above).
 * *The supervisor dies* (expected only if someone kills it): everything
-  restarts. No adoption: the unit runs with systemd's default
-  `KillMode=control-group`, so systemd stops every process of the stack
-  (the HAL switches all outputs off on SIGTERM) before it starts the new
-  supervisor; outside systemd the new supervisor first terminates the
-  holders of the stack's lock files. The new supervisor starts the
-  processes, then asks the RPC server to continue the current experiment,
-  and the RPC server sends the join messages as after a create. The outputs
-  are off for those few seconds and the stirrer goes through its spin-up
-  again; accepted. The adoption code goes. Because the HAL stops too, the
+  restarts. No adoption: the adoption code goes. The children shut down
+  through the pipe (below); outside systemd the new supervisor first
+  terminates the holders of the stack's lock files. The new supervisor
+  starts the processes; the RPC server sees the new `instance_id` and
+  sends fresh joins. The outputs are off for those seconds and the stirrer
+  goes through its spin-up again; accepted. Because the HAL stops too, the
   watchdog pin stops toggling and the reactors lose power (hal.md, "a
   clean HAL shutdown"): a supervisor death is a power cycle of all
   reactors, followed by boot-wait, scan and re-initialisation. Accepted
@@ -1010,81 +1218,128 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
   something that odd a harder reset is welcome. This is the one deliberate
   exception to "no new power cuts".
 * *Children die with the supervisor* (user, 2026-12-15), also outside
-  systemd: the supervisor creates one pipe at start and keeps its write
-  end; every child inherits the read end (and only that; `CLOEXEC` on
-  everything else) and watches it in its dispatcher's epoll set or a small
-  thread. When the supervisor is gone, for whatever reason, the read end
-  reports EOF and the child shuts down as on SIGTERM (the HAL switches all
-  outputs off first). Not `PR_SET_PDEATHSIG`: it fires when the *thread*
-  that started the child exits, and the supervisor starts children from
-  several threads (restarts, the API lane). Under systemd the unit's
-  `KillMode=control-group` stop does the same a second time.
+  systemd. Not `PR_SET_PDEATHSIG`: it fires when the *thread* that
+  started the child exits, and the supervisor starts children from
+  several threads. Instead a pipe:
+  - the supervisor creates it once at start with `pipe2(O_CLOEXEC)` and
+    keeps the write end, which no child ever inherits;
+  - for each child it `dup2`s the read end onto a fixed fd number (3) just
+    before `exec` and passes `--parent-pipe 3`; every other fd is
+    `CLOEXEC`;
+  - in the child a small thread of its own blocks in `poll` on that fd. It
+    doesn't depend on the dispatcher, which may be the thing that hangs.
+    On EOF it starts the same shutdown as SIGTERM (the HAL switches all
+    outputs off first).
+  A child that ignores the EOF (hung) is bounded by the unit's stop
+  timeout, then SIGKILL; for the HAL, a SIGKILL stops the watchdog pin, so
+  the reactors lose power.
+* *The unit* uses `KillMode=mixed`: systemd sends SIGTERM to the
+  supervisor only, and SIGKILL to whatever is left in the control group
+  after `TimeoutStopSec`. On SIGTERM the supervisor stops the children in
+  order: the web and the RPC server; the reactors, each sending its final
+  checkpoint; the datalogger; the HAL (all-off, watchdog low). Then it
+  exits. After a supervisor crash nobody sends the children a signal: the
+  pipe stops them. `RuntimeDirectoryPreserve=yes`, there for adoption,
+  goes.
+* *A reactor's last message* is its final checkpoint batch: an `append`
+  with the checkpoint, after its last records. It then closes its
+  connection. It makes no forced `commit` at shutdown: the datalogger may
+  already be stopping.
 * *The datalogger commits as much as it can when it is told to stop*
-  (SIGTERM or the pipe's EOF; user, 2026-12-15). All children learn of
-  the supervisor's end at the same moment, so the reactors' last appends
-  may still be on their way. The datalogger first commits everything it
-  holds, with the newest checkpoints; from then on it writes each append
-  batch as it arrives, in a transaction of its own (up to 64 records; with
-  WAL and `synchronous=NORMAL` a commit costs no fsync). When every
-  reactor connection has closed, or after 2 s, it runs a WAL checkpoint
-  (which syncs) and exits. The reactors, on their side, flush their send queue before
-  they close (no forced commit: the datalogger may already be going).
+  (SIGTERM or the pipe's EOF; user, 2026-12-15). After a crash all
+  children learn of it at the same moment, so the reactors' last appends
+  may still be on their way. The datalogger:
+  1. refuses any forced `commit` from then on at once (`Unavailable`), so
+     no caller hangs on it;
+  2. commits everything it holds, with the newest checkpoints;
+  3. hands each append batch that still arrives to a dedicated writer
+     thread, which writes it in a transaction of its own (up to 64
+     records; with WAL and `synchronous=NORMAL` a commit costs no fsync);
+  4. when every reactor's connection has reached its end, or after 30 s,
+     runs a `PASSIVE` WAL checkpoint, which doesn't wait for readers and
+     ignores busy, and exits.
 * *The datalogger restarts:* it reads the current-experiment pointer
-  itself; nobody reopens anything.
+  itself (a file, not a query); nobody reopens anything. Its uncommitted
+  records are lost and marked as a gap.
 * *RPC server down:* no experiment can be created or ended and the UI is
-  cut off; running experiments go on.
+  cut off; running experiments go on, and reactor restarts still replay
+  their joins. Only a supervisor restart then leaves the reactors idle
+  until the RPC server is back.
+
+#### The database
 
 **Two writers on the experiment database:** the datalogger (records,
-checkpoints) and the RPC server (metadata: creation, notes, names, end).
-SQLite serialises them; the RPC server's writes are short single-row
-transactions, so a commit never waits long behind one.
-
-**The calls for clients** (tarpc/JSON, specialised):
-`experiments()`, `experiment(folder)`, `experiment_state`,
-`experiment_scripts(experiment, include_sources)`, `scripts()`,
-`sysconfig()`, `experiment_config`, `records(device, after, limit,
-filter)`, `history(device, query)`, `export(...)`, and the writing calls
-`create_experiment`, `end_experiment`, `set_notes`, `set_name`,
-`delete_experiment`; commands to the HAL and reactors as before.
-
-**Live data: `watch_next(cursor, max_wait) -> {items, cursor}`**, a long
-poll, since tarpc has no server-side streams. The RPC server is the
-datalogger's one subscriber and keeps a short window of recent items; it
-holds no state per client. The cursor (per device a `seq`, plus the
-datalogger's incarnation) continues from where `history` or the last
-batch ended, so the joining of committed and live data happens in one
-place. A new incarnation tells the client to reload. The web keeps its
-SSE events to the browser unchanged on top of it.
-
-**The reactor links no SQLite** (user, 2026-12-15). It only ever
-receives script paths and hashes; it never opens the database, not even
-read-only. How the hashes reach it at join and at resume is in the WP13
-entry.
+checkpoints) and the RPC server (metadata: creation, notes, names, joins,
+end; and `query`). SQLite serialises them; the RPC server's own writes are
+short single-row transactions. What a longer one does to the datalogger is
+in section 6 ("Another writer in the way").
 
 **`query(sql, params) -> {columns, rows}`**, an expert interface, exposed
 as `chibioctl db query` (the device's own `sqlite3` is too old to open the
-databases). It runs the SQL as given on a normal read-write connection,
-with no limits and no safeguards; careful use is up to whoever runs it
-(user, 2026-12-15). The web doesn't use it. Its help text and the docs say
-so.
+databases). It runs the SQL as given, on tokio's blocking pool with a
+read-write connection of its own per call, with no limits and no
+safeguards; careful use is up to whoever runs it (user, 2026-12-15). A
+long write in it makes the datalogger's commits fail busy and its board
+grow; a long read grows the WAL (section 6). The web doesn't use it. Its
+help text and the docs say so.
+
+**The reactor links no SQLite** (user, 2026-12-15). It only ever receives
+script paths, hashes and, for a resume, a checkpoint, all in its join
+message; it never opens the database, not even read-only.
+
+#### The calls for clients
+
+tarpc/JSON, specialised: `experiments()`, `experiment(folder)`,
+`experiment_state`, `experiment_scripts(experiment, include_sources)`,
+`scripts()`, `sysconfig()`, `experiment_config`, `records(device, after,
+limit, filter)`, `history(device, query, page)`, `export(...)`, and the
+writing calls `create_experiment`, `end_experiment`, `set_notes`,
+`set_name`, `delete_experiment`, `cleanup`; commands to the HAL, the
+reactors and the supervisor forwarded as before.
+
+`history` is paged: each answer carries at most one page (WP0b sets its
+size) and a cursor for the next. V3 measures a page's time and CPU on the
+device.
+
+**Live data: `watch_next(cursor, max_wait) -> {items, cursor} | reload`**,
+a long poll, since tarpc has no server-side streams. The RPC server is the
+datalogger's one subscriber and keeps a short window of recent items
+(records, state, committed, connection) plus `system` items with the
+supervisor's health and reactor list, from its 1 s poll. It holds no state
+per client.
+* *The cursor:* per device the last `seq` delivered; a counter over all
+  items of the RPC server's window, which every item gets in turn; the RPC
+  server's epoch (random per start); and the datalogger's incarnation. It
+  continues from where `history` or the last batch ended, so the joining
+  of committed and live data happens in one place.
+* *Reload:* a cursor whose counter is older than the window, or with an
+  old epoch or incarnation, gets `reload`: the client reads `history`
+  from its per-device `seq`s and starts again with a fresh cursor.
+* *`max_wait`* is at most 10 s, well below the tarpc deadline of the call,
+  so an empty poll ends with an answer, not a timeout.
+* Long polls count against the in-flight limits (7.1).
+
+The web keeps its SSE events to the browser unchanged on top of it.
 
 ## 8. Threads, before and after
 
+After phase B:
+
 | Process | Today | After |
 |---|---|---|
-| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, executors, hal-safety, hal-maint, hal-watchdog |
-| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `lifecycle`, `measure`, coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
-| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `experiment`, sup-* |
-| datastore | — | `cq-dispatch`, `cq-dispatch-ext`, lane `store`, committer |
+| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, executors, hal-safety, hal-maint, hal-watchdog, pipe watcher |
+| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `lifecycle`, `measure`, coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datalogger), shutdown, pipe watcher |
+| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `join`, sup-* |
+| datalogger | — | `cq-dispatch`, `cq-dispatch-ext`, lane `store`, committer, shutdown writer, pipe watcher |
+| RPC server | — | tokio (2 workers, blocking pool for SQLite and `query`), pipe watcher |
+| web | tokio | tokio, live thread, pipe watcher |
 
-Every thread in the stack's four processes exists for the life of the
-process (or of its script or measurement, as today); none is created per
-request.
-| RPC service | — | tokio (2 workers) |
-| web | tokio | tokio, live thread |
+Every thread in the stack's control processes (HAL, reactors,
+supervisor, datalogger) exists for the life of the process (or of its
+script or measurement, as today); none is created per request.
 
 There is no tokio left in the HAL, the reactors, the supervisor or the
-datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
+datalogger. The reactor keeps `tokio::signal` only for SIGTERM; a
 `signal-hook` thread or a `signalfd` in the dispatcher replaces it.
 
 ## 9. What this design does worse than today
@@ -1131,7 +1386,7 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    reactor share one connection. Here they have about ten. Requests on
    different connections were never ordered, but on one shared
    connection they were at least read in the order they were sent. The
-   adapters are unaffected (`StepLock`); other callers and the RPC service's
+   adapters are unaffected (`StepLock`); other callers and the RPC server's
    two lanes are (5.4, "Order").
 6. **Lanes queue.** Today each request got a thread of its own; here
    requests on one lane wait for each other. The lanes are cut along the
@@ -1139,13 +1394,13 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    added. But a method on the wrong lane is a new way for a stop to be
    delayed, so the classification is part of the contract and reviewed in
    WP0.
-7. **More processes.** The datastore and the RPC service are two more processes
-   to supervise, adopt and restart: about 3–5 MB RSS each on a 483 MB
+7. **More processes.** The datalogger and the RPC server are two more
+   processes to supervise and restart: about 3–5 MB RSS each on a 483 MB
    board, two more binaries in the small flash (about 1 GB free), and two
-   more crash scenarios. The datastore is a single point of data loss: up
+   more crash scenarios. The datalogger is a single point of data loss: up
    to one commit interval of all reactors (collector proposal §6.2,
    accepted by the user).
-8. **An extra hop for the web's commands:** web → RPC service → reactor.
+8. **An extra hop for the web's commands:** web → RPC server → reactor.
    Estimated +0.5–1 ms on the device; invisible next to HTTP.
 9. **Message size.** Messages above 64 KiB fail, where tarpc accepted
    anything in one frame. Large new payloads must go through the database,
@@ -1157,9 +1412,18 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
     thread that ends closes its connection. Since requests are answered by
     long-lived threads, this only affects script and measure threads,
     which live for minutes or more.
-12. **The web reads SQLite.** Its reads must follow the reader rules, or a
-    read transaction left open grows the WAL. This is collector proposal
-    §3.6, not new here, but now the web carries that risk.
+12. **Two writers and a reader outside the datalogger.** The RPC server
+    writes metadata and runs `query` and the history reads; a long
+    transaction there makes the datalogger's commits fail busy or grows
+    the WAL (section 6). In phase A the web reads SQLite itself and
+    carries that risk (collector proposal §3.6).
+13. **A supervisor death is a power cycle** of all reactors (7.4, B1),
+    where today the children run on and are adopted. Accepted by the
+    user.
+14. **The RPC server is on the path to resuming experiments.** After a
+    supervisor restart, only the RPC server can send the joins; if it is
+    badly broken, the reactors stay idle (7.4, B2). Accepted by the
+    user.
 
 What it avoids from today:
 * tokio and JSON on the control path;
@@ -1176,12 +1440,12 @@ What it avoids from today:
 | Aspect | Today | After | |
 |---|---|---|---|
 | Transport code we own | glue around tarpc (~1800 lines, three hand-kept method lists) | `chibio-cq` (~2500) plus the macro (~300) and hand-written adapters, one method list | larger; more of it is real logic |
-| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the RPC service and web only; `rmp-serde` | fewer moving parts on the control path |
+| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the RPC server and web only; `rmp-serde` | fewer moving parts on the control path |
 | Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0: every request is answered by a thread that already exists | simpler |
 | Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue, worker, own thread | about the same, but explicit per method |
-| Processes | supervisor, HAL, N reactors, web | + datastore, + RPC service | more |
-| Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datastore → SQLite → web, datastore → web | different, not simpler: the collector proposal's trade-off |
-| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + RPC service down, + hello mismatch, + seq gaps, + `TooLarge`, + `ENOBUFS` | more |
+| Processes | supervisor, HAL, N reactors, web | + datalogger, + RPC server; the supervisor smaller, no adoption | more, each simpler |
+| Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datalogger → SQLite → RPC server → web, datalogger → RPC server → web | different, not simpler: the collector proposal's trade-off |
+| Failure cases to test | today's | + `EAGAIN` closes, + datalogger down, + RPC server down (also mid-create and mid-end), + hello mismatch, + seq gaps, + `TooLarge`, + `ENOBUFS` | more |
 
 **Overall:**
 * **Code:** a little larger.
@@ -1197,11 +1461,11 @@ What it avoids from today:
 
 **Order.** The review's advice (section 13) is taken:
 * **Phase A** adds the command queue, the datastore and the web's
-  subscription. The reactors still serve tarpc, and there is no RPC service.
+  subscription. The reactors still serve tarpc, and there is no RPC server.
   This removes the polling, the measured cost, and exercises the new
   transport off the safety path.
 * **Phase B** then moves the HAL, the reactors and the supervisor to the
-  command queue and adds the RPC service.
+  command queue, adds the RPC server and cuts the processes along 7.4.
 
 One large change at a time, each measured.
 
@@ -1215,8 +1479,8 @@ One large change at a time, each measured.
 
 **Models.**
 * **Opus** for every package with concurrency, safety or protocol logic:
-  WP1, WP2, WP3, WP4, WP5, WP6, WP7.
-* **Sonnet** for WP8 (chibioctl), WP10 (docs), WP11 (deploy), and for
+  WP1, WP2, WP3, WP4, WP5, WP6, WP7, WP12, WP13a–c, WP14.
+* **Sonnet** for WP8 and WP13c (chibioctl), WP10 (docs), WP11 (deploy), and for
   porting existing tests inside the packages. Opus reviews the failures.
 
 ### Before sign-off
@@ -1387,7 +1651,30 @@ Done when:
 * CPU at idle is lower (the polling is gone);
 * the flash writes are not higher.
 
-### Phase B: the stack on the command queue, and the RPC service
+### Phase B: the stack on the command queue, and the RPC server
+
+Phase B follows 7.4 as revised after the second review (13.2).
+
+**WP0b phase B contracts.** The coordinating session. First in phase B;
+no phase B code before the user signs it off. In `docs/rpc-methods.md`:
+* the reduced supervisor: `list_reactors` (with its `instance_id` and the
+  joins it holds per device), `health`, `rescan`, `restart_reactor`,
+  time, `reset_*`; the `join` lane with `join` and `leave`, their
+  generation rule and answers (`joined`, `pending`, `superseded`,
+  refused); what goes (experiment lifecycle, names, notes, `library`,
+  `script_info`, the `experiment` lane);
+* the reactor: one `join(JoinMessage)` and `leave` in place of `join`,
+  `join_experiment` and `leave_experiment`; the join message with its
+  optional checkpoint and last `seq`;
+* the datalogger: without `open` and `publish_system`; `commit` refused
+  while draining;
+* `validate_config`: the reactor can no longer read the hashes from the
+  database, so either the RPC server passes them or validates itself;
+* the RPC server's calls: the client calls of 7.4, `history` paging,
+  `watch_next` and its cursor, `query`, `cleanup`, the offline commands;
+* the `joins` table and the "ending" mark in the experiment database;
+* the open questions of 7.4 answered by the user.
+* Done when: the user signs the tables off.
 
 **WP3 HAL on cq.** Opus.
 * `HalCore`:
@@ -1406,37 +1693,141 @@ Done when:
     with an expired "on" and an "off" buffered on one connection; on
     resume the "on" is dropped and the "off" applied;
   - a switch-off sent on a fresh connection to a stopped HAL is applied
-    on resume.
+    on resume;
+  - a switch-off (`set_outputs` with all levels 0, `run_pump` with
+    duration 0, `stop_pumps`, `release`) is never refused as stale (12.1).
 * Done when: `chibio-hal` tests (`server_sim.rs`) and hal-core tests
-  pass, the virtual-clock tests included.
+  pass, the virtual-clock tests included; the lease-holder check of 12.1
+  is written down, the RPC server's forwarding included.
 
-**WP6 reactor and supervisor on cq.** Opus. Alongside WP3, against a fake
-HAL until WP3 lands.
+**WP13a the small supervisor.** Opus. After WP0b, before WP6.
+* Adoption removed; `RuntimeDirectoryPreserve` goes.
+* The pipe (7.4): `pipe2(O_CLOEXEC)`, the read end on fd 3 for every
+  child, a watcher thread in each child that doesn't depend on its
+  dispatcher.
+* The unit file: `KillMode=mixed`; the stop order web, RPC server,
+  reactors (final checkpoint batch), datalogger, HAL; `chibio-web.service`
+  goes, the web becomes a child.
+* The datastore renamed `chibio-datalogger`; its stop sequence (7.4):
+  forced commits refused while draining, the shutdown writer, the wait of
+  up to 30 s for every reactor's end of stream, the `PASSIVE` checkpoint.
+  The reactor's final checkpoint batch as its last message, no forced
+  commit at shutdown.
+* The `join` lane with in-memory joins, generations, late devices and the
+  replay after a reactor restart. The reactor's single `join` with the
+  checkpoint in the message. Until WP13b the supervisor's own experiment
+  code is the caller of the lane, and still reads the database for the
+  join (SQLite and Rhai stay in the supervisor until WP13b).
+* Non-RT children judged by exit or the long health timeout.
+* Tests: supervisor killed (`SIGKILL`): every child exits through the
+  pipe, the HAL switches off first, the stack comes back; a late device
+  gets its join when its reactor appears; a reactor killed after a
+  `deactivate_script` resumes per the user's answer to the open question
+  of 7.4, and the replayed join doesn't re-activate the script on its
+  own; the datalogger stopped under load (8 simulated reactors
+  appending): nothing that reached it before the end of its stream is
+  lost, and it exits within the bound; a forced `commit` during the drain
+  is refused at once.
+* Done when: these tests and the supervisor's and datalogger's existing
+  tests pass on the host.
+
+**WP6 reactor and supervisor on cq.** Opus. After WP13a, alongside WP3,
+against a fake HAL until WP3 lands.
 * Reactor:
   - `HalClient` and `SupervisorClient` over cq;
   - `serve_reactor` over cq with its classes and lanes,
     replacing the `api-hal` threads and the `off_runtime` helper;
   - signals without tokio.
-* Supervisor: its server and clients over cq; spawning and adopting the
-  RPC service.
+* Supervisor: its server (lanes `api` and `join`) and clients over cq.
 * Done when: `chibio-control/tests/rpc.rs` and the supervisor unit tests
   pass.
 
-**WP7 RPC service.** Opus. After WP2.
+**WP12 `chibio-script`.** Opus. Phase B, before WP7. The Rhai engine
+and the loader of a script's top level move out of `chibio-control` into
+`chibio-script`; the reactor uses it unchanged in behaviour (its script
+tests pass unchanged). The RPC server's `scripts()` and
+`experiment_scripts()` use it, and the experiment's creation (the
+supervisor until WP13b, then the RPC server). Measure the RPC server's
+binary size with Rhai.
+
+**WP7 RPC server.** Opus. After WP2 and WP12.
 * `chibio-rpc`:
-  - the generated tarpc servers over `CqMux` clients;
+  - the generated tarpc servers over `CqMux` clients, for the HAL, the
+    reactors and the supervisor's remaining calls;
   - `reactors.json.sock` with the device argument;
   - `sysconfig` and `experiment_config`;
   - the in-flight limits and the urgent lane;
   - the absolute deadline from the tarpc request;
-  - adoption by the supervisor.
-* The web and `chibioctl` point at the RPC service's sockets; their commands
-  and routes are unchanged.
+  - started by the supervisor as a non-RT child (no adoption).
+* The web and `chibioctl` point at the RPC server's sockets for commands;
+  their routes are unchanged.
 * Tests:
-  - `chibio-web/tests` against fakes served over cq through the RPC service;
-  - the RPC service stopped (`SIGSTOP`) with a `manual_set` buffered: it
+  - `chibio-web/tests` against fakes served over cq through the RPC server;
+  - the RPC server stopped (`SIGSTOP`) with a `manual_set` buffered: it
     expires;
-  - the RPC service killed while the web streams.
+  - the RPC server killed while the web streams.
+
+**WP13b the experiment lifecycle in the RPC server.** Opus. After WP6
+and WP7.
+* Create, end, notes, names, delete, export, lists, `experiment_state`
+  in the RPC server, in the order of 7.4; the current-experiment pointer;
+  the `joins` table and the "ending" mark; joins and leaves to the
+  supervisor; reconciliation from the 1 s `list_reactors` poll; fresh
+  joins with each device's newest checkpoint after a supervisor restart.
+* Half-created and half-ended detection; `cleanup(finish | discard)`.
+* The WAL `TRUNCATE` at the end, after the datalogger closed.
+* The supervisor loses SQLite, Rhai and its lifecycle code. Measure its
+  binary size and RSS before and after.
+* Tests: the RPC server killed after each step of create and of end: the
+  next start finds and marks the experiment, joins nothing for a
+  half-ended one, and both clean-up actions work; the supervisor killed
+  during an experiment: the RPC server re-sends every join, the reactors
+  resume from their newest checkpoints; the RPC server killed and
+  restarted with the supervisor holding every join: nothing is re-sent;
+  an old join re-sent after a newer leave is dropped as `superseded`.
+* Done when: these tests and the full-stack tests (`full_stack.rs`, with
+  the experiment calls now on the RPC server) pass on the host.
+
+**WP13c live data, reads and the clients.** Opus for the RPC server,
+Sonnet for `chibioctl`. After WP13b.
+* The RPC server as the datalogger's one subscriber; `watch_next` with its
+  window and cursor; the `system` items from the supervisor poll;
+  `publish_system` and the `system` stream item removed from the
+  datalogger, and `open`.
+* `history` (paged), `records`, `query`.
+* The web on the RPC server only: the live thread on `watch_next`, SSE
+  events unchanged, no SQLite, no cq client.
+* `chibioctl` on the RPC server only: `history`, `records`, `watch`, `db
+  query`; the offline mode through `chibio-rpc --offline`.
+* Tests: `watch_next` across a datalogger restart (new incarnation:
+  reload), an RPC server restart (new epoch: reload), a cursor older than
+  the window (reload), an empty poll (answer before the deadline); many
+  web clients' long polls against the in-flight limit; offline mode
+  refused while the stack runs.
+* Done when: these tests, `chibio-web/tests` and the browser app pass; the
+  browser app is checked by hand in the preview with the simulator
+  stack.
+
+**WP14 real-time priorities.** Opus. Phase B, after WP3, WP6 and WP13c.
+Following the priorities report (`docs/measurements/process-priorities.md`
+§8, branch `proposal-realtime-threads`): the supervisor, the HAL and the
+reactors run real-time; the datalogger, the RPC server, the web and
+`chibioctl` don't. None of the RT processes links tokio or SQLite (user,
+2026-12-15). Rules (review of phase B, 2026-12-15):
+* in the HAL, `hal-safety` at or above the watchdog and the executors;
+  the HAL's `cq-dispatch` above every reactor thread;
+* script threads are never RT: a user script stuck in a loop must not
+  starve the non-RT processes. Only the reactor's control and I/O threads
+  are RT;
+* then the supervisor's monitoring, then the reactors' RT threads;
+* the supervisor judges the non-RT children by their exit or a much
+  longer health timeout (5.4, "Stuck detection");
+* no priority inversion on the control path: RT processes wait only on RT
+  processes there; every RT process logs through the non-blocking writer;
+  the forced commits at join and leave wait on the datalogger, which is
+  acceptable off the control path;
+* the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
+  way out stay alive.
 
 **WP9b stack tests for phase B.**
 * All T2 suites again.
@@ -1444,52 +1835,21 @@ HAL until WP3 lands.
   - `SIGSTOP` of the HAL with full buffers;
   - `SIGSTOP` of a reactor while the HAL replies to it (`EAGAIN`, closed
     connection, reconnect without a storm);
-  - a reactor with a long `measure` in both workers while a stop arrives.
+  - a reactor with a long `measure` in both workers while a stop arrives;
+  - `SIGSTOP` of the RPC server and of the datalogger under RT load: not
+    killed in a loop.
 
-**WP11b deploy.** The RPC service in the deploy and campaign scripts, as
-WP11a.
-
-**WP12 `chibio-script`.** Opus. Phase B, before WP7. The Rhai engine
-and the loader of a script's top level move out of `chibio-control` into
-`chibio-script`; the reactor uses it unchanged in behaviour (its script
-tests pass unchanged). The RPC service's `scripts()` and
-`experiment_scripts()` use it; the supervisor parses the experiment's
-copies with it at creation. Measure the RPC service's binary size with
-Rhai.
-
-**WP13 the phase B restructure (7.4).** Opus. Phase B, after WP12, with
-WP7. The datastore is renamed `chibio-datalogger` and loses everything
-but the data stream; the RPC server takes over experiment management
-(create, end, notes, names, delete, export, lists, state, scripts), the
-specialised read calls, `watch_next` and `query`; the supervisor loses
-SQLite, Rhai and the experiment lifecycle; the web and `chibioctl` drop
-SQLite and the command-queue client and use only the RPC server
-(`chibioctl db query`). Measure the supervisor's binary size and RSS
-before and after.
-
-**WP14 real-time priorities.** Opus. Phase B, after WP13. Following the
-priorities report (`docs/measurements/process-priorities.md` §8, branch
-`proposal-realtime-threads`): the supervisor, the HAL and the reactors run
-real-time; the datalogger, the RPC server, the web and `chibioctl` don't.
-None of the RT processes links tokio or SQLite (user, 2026-12-15). To
-settle in the package, on the single core:
-* script threads: a user script stuck in a loop must not starve the
-  non-RT processes; only the reactor's control and I/O threads RT if its
-  structure allows, else the reactors at a low RT priority;
-* order: the HAL's executors and watchdog highest, then the supervisor's
-  monitoring, then the reactors;
-* no priority inversion on the control path: RT processes wait only on RT
-  processes there; every RT process logs through the non-blocking writer;
-  the forced commits at join, leave and resume wait on the datalogger,
-  which is acceptable off the control path;
-* the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
-  way out stay alive.
+**WP11b deploy.** The RPC server and the datalogger in the deploy and
+campaign scripts, as WP11a; the new unit file; `chibio-web.service`
+removed on deploy.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
 * design.md, hal.md;
-* DEVELOPMENT.md: new processes, `chibioctl cq-decode`, the subscription;
-* usermanual.md: configuration of the commit interval;
+* DEVELOPMENT.md: new processes, `chibioctl cq-decode`, the subscription,
+  `watch_next`, the offline mode;
+* usermanual.md: configuration of the commit interval; half-created and
+  half-ended experiments; `chibioctl db query`;
 * FAULT-TEST-PLAN.md: new failure cases;
 * openissues.md: the stale-on entry narrowed; the new entries from
   section 9.
@@ -1500,7 +1860,8 @@ Only with the user's OK for each step, following the
 `deploy-and-run-on-device` skill.
 
 * **V3** the simulator stack on the device for phase B: the device-sim set,
-  CPU and latency against phase A.
+  CPU and latency against phase A, and the time and CPU of a `history`
+  page and of `watch_next` with one browser.
 * **V4** real hardware:
   - the device-h0, h2 and h1 sets of the fault campaign;
   - then a supervised run with the standard scripts on all connected
@@ -1516,10 +1877,12 @@ Only with the user's OK for each step, following the
 ```
 V0 ─► WP0 ─► WP1 ─┬─► WP2 ─────────────┐
                   └─► WP4 ─► WP5 ─► WP8 ┴─► WP9a, WP11a ─► V1 ─► V2
-                                                                  │
-          WP3 ─┐                                                  │
-          WP6 ─┼─► WP9b, WP11b ─► V3 ─► V4   (phase B starts after V2)
-          WP7 ─┘
+
+phase B, after V2:
+         ┌─► WP3 ───────────────────────────────────────┐
+WP0b ────┼─► WP13a ─► WP6 ─┐                            ├─► WP14 ─► WP9b, WP11b ─► V3 ─► V4
+         └─► WP12 ──► WP7 ─┴─► WP13b ─► WP13c ──────────┘
+
 WP10 alongside both phases
 ```
 
@@ -1531,8 +1894,8 @@ answers:
 | # | Question | Decision |
 |---|---|---|
 | Q1 | A separate watchdog process? | No: the watchdog stays a thread in the HAL, unchanged, with no new gate condition |
-| Q2 | The RPC service as its own process; `chibioctl --direct`? | Its own process, `chibio-rpc`. No `--direct` mode for now |
-| Q3 | Supervisor health and reactor list through the datastore? | Yes |
+| Q2 | The RPC server as its own process; `chibioctl --direct`? | Its own process, `chibio-rpc`. No `--direct` mode for now. Phase B adds an offline mode for the database only, through `chibio-rpc --offline` (7.3) |
+| Q3 | Supervisor health and reactor list through the datastore? | Yes, in phase A. In phase B the datalogger carries experimental data only, and the RPC server gets them from the supervisor directly (7.4; review of phase B, 2026-12-15) |
 | Q4 | Codec | MessagePack with named fields |
 | Q5 | Order of work | Phase A (transport, datastore, subscription) first, measured, then phase B |
 | Q6 | Per-lease sequence number in the HAL | Yes, if it adds no new issues: see 12.1 |
@@ -1540,7 +1903,7 @@ answers:
 | — | The collector proposal in this branch | Copied as `docs/proposal-data-collector.md`; this document wins where they differ |
 
 Also decided while discussing the design (user, 2026-12-15): the RPC
-service is called `chibio-rpc`; a subscription is one `listen` command,
+server is called `chibio-rpc`; a subscription is one `listen` command,
 then a one-way stream; a slow web may show stale data; messages are capped
 at 64 KiB without fragments; the script library is served as paths; no
 thread is created to answer a command; the reactor's `api` lane may wait
@@ -1549,20 +1912,21 @@ scripts are copied into the experiment folder at creation and only their
 hashes go into the database; `sysconfig` holds only system-wide settings,
 `experiment_config` the per-experiment ones; script parsing moves into
 its own crate `chibio-script`; the library's declarations come from the
-RPC service's `scripts()` (parsed on every call), an experiment's from
+RPC server's `scripts()` (parsed on every call), an experiment's from
 `experiment_scripts()`, written into its database at creation (by the
 RPC server after WP13); the datalogger handles only the data stream, the
 RPC server all other database work and the experiment lifecycle, the
 supervisor only processes (7.4).
 
 **Scripts are never sent over the command queue, nor stored in the
-database** (user, 2026-12-15). When the supervisor creates an experiment
-it copies the whole script library into `<experiment>/scripts/` (paths
+database** (user, 2026-12-15). When an experiment is created (by the
+supervisor in phase A, by the RPC server in phase B), its creator copies the whole script library into `<experiment>/scripts/` (paths
 kept, files and directories synced) and records, in the new database and
 in the same creation step, each copied file's path, SHA-256 and
 declarations (`ScriptInfo`, or the load error). A reactor joins by naming
 scripts by path in that copy; it reads the files there and checks each
-against the hash in the database (read-only). Only a join and a resume
+against its hash (phase A: from the database, read-only; phase B: from the
+join message, 7.4). Only a join and a resume
 fail hard on a missing or altered file (the copy might be truncated): the
 join is refused, a resumed reactor does not run and shows the error in
 its status. Readers that hand out a script's text (the export, the web's
@@ -1573,6 +1937,18 @@ names, paths and hashes; `ScriptSource::Inline` is gone, and `chibioctl`
 names library paths. Scripts added to the library later are not available
 to a running experiment. The hash is for paranoia: it should never
 mismatch.
+
+**Decided for phase B** (user, 2026-12-15, with the review of phase B,
+13.2): a supervisor death power-cycles the reactors (B1); joins go
+through the supervisor, which keeps them in memory and replays them
+verbatim when a reactor restarts, while after a supervisor restart the
+RPC server reads the database, newest checkpoints included, and sends
+fresh joins (B2); a join may name a device not yet present; joins are
+idempotent; half-created and half-ended experiments are shown to the user
+with a clean-up action, never repaired automatically; leave and end go
+through the supervisor too; the datalogger runs no queries, so its `open`
+goes. Open: the state a reactor starts with from a replayed join, and the
+RPC server's name (7.4).
 
 ### 12.1 The per-lease sequence number
 
@@ -1598,16 +1974,27 @@ mismatch.
   their desired state: they record an output as applied only on success
   (`adapters/mod.rs:1018-1030`). A refused request is either superseded
   by the newer one or sent again.
-* **It closes the gap the deadline leaves.** A switch-off is never
-  expired, so without the number a stale off arriving after a newer on
-  would still be applied last. With the number it is refused, and the
-  newer request stands. That is also the reactor's latest intent.
+* **It closes the gap the deadline leaves, for switch-ons.** A stale on
+  arriving after a newer request is refused, and the newer request
+  stands. That is also the reactor's latest intent.
+
+**A switch-off is never refused as stale** (review of phase B,
+2026-12-15). `set_outputs` with all levels 0, `run_pump` with duration 0,
+`stop_pumps` and `release` are applied whatever their number, and don't
+lower the highest number applied. A stale off arriving after a newer on
+therefore still switches off, as without the number: the safe direction.
+It needs a caller that gave up on the off (5.4), and the output stays off
+until the reactor's next request for it. Refusing an off on a number is
+never worth the risk that the number is wrong.
 
 **The rule it depends on:** all output requests on one lease come from
 senders that are serialised, as the adapters are. `chibio-hal-client` and
-`chibioctl` hold leases of their own. WP3 checks every holder of a lease
-against this rule. If it finds one that isn't serialised, the number is
-left out and the user is told.
+`chibioctl` hold leases of their own; theirs reach the HAL through the
+RPC server's forwarding, whose ordinary and urgent connections are not
+ordered against each other (7.1). WP3 checks every holder of a lease,
+the RPC server's forwarding included, against this rule. If it finds one
+that isn't serialised, the number is left out for it and the user is
+told.
 
 ## 13. Review
 
@@ -1616,7 +2003,7 @@ code. Its verdict on the first version: the transport choice is sound
 (SEQPACKET, non-blocking sends, a connection per thread, absolute
 deadlines), but it wasn't ready for sign-off.
 
-### What it found, and what changed
+### 13.1 The first review: what it found, and what changed
 
 | # | Finding | Change |
 |---|---|---|
@@ -1626,7 +2013,7 @@ deadlines), but it wasn't ready for sign-off.
 | B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages, no fragments (the user: "plenty"); `experiment_state` read from the database; `ENOBUFS` means not delivered (5.1) |
 | B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are on the `api` lane; WP0 lists every `Inline` handler's locks (5.4) |
 | I1 | The stale-on fix was claimed too broadly | narrowed; the per-lease sequence number is Q6 (5.4) |
-| I2 | The tarpc leg rebuilds fresh deadlines in the RPC service | the absolute deadline is carried over tarpc too (5.2, 5.6) |
+| I2 | The tarpc leg rebuilds fresh deadlines in the RPC server | the absolute deadline is carried over tarpc too (5.2, 5.6) |
 | I3 | `thread_local::ThreadLocal` neither closes connections at thread exit nor protects a reused thread id | `std::thread_local!`, stale replies discarded, `SOCK_CLOEXEC` (5.1, 5.3) |
 | I4 | `EAGAIN` on a call connection practically can't happen; the "not delivered" benefit was oversold | corrected; buffers sized per link (5.1, 5.3) |
 | I5 | Responder and fd lifetime | `Arc<Conn>` with `OwnedFd`, removed from `epoll` at shutdown (5.4) |
@@ -1634,8 +2021,8 @@ deadlines), but it wasn't ready for sign-off.
 | I7 | Pushing the backlog at subscription start can livelock; no `committed` item; no history without a live thread | the backlog stays in the stream: the user wants one `listen` command and no back and forth. A closed connection still makes progress, and the backlog is small; a short `listen` serves one-off reads. New items; committer rule (6.1) |
 | I8 | Dispatcher priority not addressed | two listeners and dispatchers; priorities stated (section 4, 5.4) |
 | I9 | The 37× factor doesn't carry over; phase A's success test was wrong | measurement caveats; the V0 device spike; success criteria per phase (section 3, 11) |
-| I10 | Plan gaps: the RPC service isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
-| minor | The protocol hash is redundant; per-reactor RPC service sockets need the reactor list; `locate.script_dirs` duplicates `library`; NaN in JSON; `MSG_NOSIGNAL` and errno handling | each taken (5.1, 5.2, 5.6, 7.1) |
+| I10 | Plan gaps: the RPC server isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
+| minor | The protocol hash is redundant; per-reactor RPC server sockets need the reactor list; `locate.script_dirs` duplicates `library`; NaN in JSON; `MSG_NOSIGNAL` and errno handling | each taken (5.1, 5.2, 5.6, 7.1) |
 
 ### Suggestions taken over unchanged
 
@@ -1648,3 +2035,22 @@ deadlines), but it wasn't ready for sign-off.
 * One alternative from the review isn't taken: turning on serde_json's
   `float_roundtrip` and keeping JSON would give much of the codec's
   benefit. The draft asks for a binary format, so MessagePack stays.
+
+### 13.2 Review of phase B
+
+A second review (2026-12-15) read 7.4 and the plan for phase B. The user
+decided its two blocking findings; the rest were applied as fixes.
+
+| # | Finding | Change |
+|---|---|---|
+| B1 | A supervisor death stops the HAL, so it power-cycles every reactor | accepted and signed off by the user (7.4) |
+| B2 | Joins through the supervisor make the RPC server necessary to start or resume experiments | kept, by the user: the supervisor holds the joins and replays them on a reactor restart; after a supervisor restart the RPC server sends fresh joins read from the database; late devices; idempotent joins; half-created and half-ended experiments shown with a clean-up action. Open: the state after a replayed join (7.4) |
+| I1 | The supervisor called the RPC server ("continue the experiment") | removed; the RPC server reconciles from its `list_reactors` poll (7.4) |
+| I2 | Joins could overtake each other, and waited behind other calls | the `join` lane, one join in flight per device, generations (7.4) |
+| I3 | Priorities could starve the HAL's safety thread or kill starved non-RT children in a loop | `hal-safety` and the HAL's dispatcher placed; script threads never RT; non-RT children judged by exit or a long timeout (5.4, WP14) |
+| I4 | A switch-off could be refused as stale; the RPC server's forwarding wasn't in the lease-holder check | switch-offs never refused; the check includes the forwarding (12.1, WP3) |
+| I5 | `KillMode=control-group` signals every child at once; the datalogger's 2 s bound was too short; a forced commit to a stopping datalogger could hang | `KillMode=mixed` with an ordered stop; 30 s bound, a shutdown writer, the final checkpoint batch as the reactor's last message, forced commits refused while draining (7.4) |
+| I6 | The `watch_next` cursor couldn't detect an RPC server restart or a cursor outside the window | cursor with item counter, epoch and incarnation; `reload`; `max_wait` below the deadline; long polls count against the limits (7.4) |
+| I7 | The plan didn't match 7.4 | WP0b; WP13 split into WP13a–c with tests; WP6 and WP7 without adoption; new order (section 11) |
+| I8 | `history` unbounded; `chibioctl` lost its offline use | paged `history`, measured in V3; offline mode through `chibio-rpc --offline` (7.3) |
+| minor | the web's unit, `query`'s threads and its effect on the datalogger, the exit checkpoint, the WAL `TRUNCATE`, `publish_system`, a HAL ignoring EOF, pipe details | the web a supervisor child (7.2); section 6 and 7.4; `PASSIVE` exit checkpoint; `TRUNCATE` in the RPC server's end; health from the supervisor directly (Q3); bounded by the stop timeout; `pipe2`, fd 3, a watcher thread (7.4) |
