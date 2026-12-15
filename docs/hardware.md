@@ -44,7 +44,7 @@ Digi-Key numbers were resolved to manufacturer parts on digikey.com
 |---|---|
 | **[files]** | read from the manufacturing files or a datasheet; not measured on our device |
 | **[paper]** | stated in the paper or its supplement S1 Data |
-| **[traced]** | followed on the copper of `Side/Job1.PDF` by eye |
+| **[traced]** | followed on the copper: by eye in `Side/Job1.PDF`, or by a netlist computed from the Gerber copper layers and drill files (pads located from the pad labels in `Job1.PDF`, snapped to the Gerber pad flashes) |
 | **[device]** | observed on our device |
 | **[inferred]** | concluded from the above, not confirmed |
 | **[unverified]** | typical for this kind of part; no source for this exact part |
@@ -99,13 +99,24 @@ use in [hal.md 8](hal.md#8-watchdog). Additions:
   * 6 V ("max output 2A"): the visible LEDs, the fan and the pumps.
   * 12 V directly: the heater and the UV LED.
   * 3.3 V: the PCA9685 and the enable signals.
-* **Sensor cable `H6`** (six wires) is labelled SCL, SDA, GND, 3.3 V(?)
-  and 12 V on the silkscreen in `SideTop.jpg` (partly hidden by the wires).
-  So the sensor ring gets 12 V, from which its 5 V LDO feeds the laser
-  **[files]** (photo), **[inferred]**.
-* The paper also mentions **moisture rings** that disable the 3.3 V rail
-  **[paper]** (LaserMeasure has an "Overflow" connector `H5`). How they are
-  wired was not traced.
+* **Sensor cable `H6`** carries, in pin order, 12 V, GND, 3.3 V, SDA, OF
+  and SCL **[traced]**.
+  * OF is the power-enable net, described below.
+  * The LaserMeasure end is labelled "OF SDA 3.3V 12V / SCL GND".
+  * The sensor ring makes 5 V from the 12 V (LP2985-5.0). That 5 V feeds
+    the laser and the AS7341 and IR breakouts, which have their own LDOs
+    **[traced]**.
+* **Power enable and overflow.** Control micro-USB `H2` pin 5 is the
+  power-enable signal from the control board's latch. It goes through
+  38.3 kΩ (`R2-8`; `R2-9` 38.3 kΩ to GND) to the EN pin of `Reg1`, the
+  3.3 V LDO. It also goes out on `H6` pin 5 ("OF") to the overflow
+  connector `H5` ("OF", "GND") of LaserMeasure **[traced]**.
+  * The paper's **moisture rings** "disable the 3.3 V rail" **[paper]**.
+    So liquid bridging OF to GND pulls EN low, and the reactor loses its
+    3.3 V and, through `R1-4` and the 6 V regulator's EN, its 6 V
+    **[inferred]**.
+  * To the software this looks exactly like a watchdog power cut of that
+    one reactor **[inferred]**.
 
 ## 3. The I2C bus
 
@@ -114,12 +125,13 @@ BeagleBone I2C2 (P9_19 SCL, P9_20 SDA, /dev/i2c-2), 2.2 kΩ pull-ups
   │   on the control board, also: MCP9808 "external" thermometer 0x1b
   └─ TCA9548A @0x74 (control board, Mult1), RESET = P8_15 through 10 kΩ
        ├─ channel i (mask 1<<i) = slot Mi, 1.5 kΩ pull-ups per channel
-       │    └─ micro-USB cable T<i> → reactor Side/H2
-       │         └─ TCA9803 buffer (Side/B1, V1.3 only)   [inferred: in the path]
-       │              ├─ 0x60 PCA9685 (Side)     LEDs, UV, heater, stirrer
-       │              ├─ cable H5 → pump board:  0x61 PCA9685 (pumps)
-       │              └─ cable H6 → LaserMeasure: 0x48 DAC6571 (broadcast),
-       │                   0x18 MCP9808, 0x39 AS7341, 0x5a MLX90614
+       │    └─ micro-USB cable T<i> → reactor Side/H2 (pin 1 SDA, 2 SCL)
+       │         ├─ 0x60 PCA9685 (Side)       LEDs, UV, heater, stirrer
+       │         ├─ cable H6 → LaserMeasure:  0x48 DAC6571 (broadcast),
+       │         │      0x18 MCP9808, 0x39 AS7341, 0x5a MLX90614
+       │         ├─ H7 "Expansion" (unused, section 8)
+       │         └─ TCA9803 buffer (Side/B1, V1.3 only)
+       │              └─ cable H5 → pump board: 0x61 PCA9685 (pumps)
        └─ …8 channels
 ```
 
@@ -139,22 +151,30 @@ BeagleBone I2C2 (P9_19 SCL, P9_20 SDA, /dev/i2c-2), 2.2 kΩ pull-ups
   `0x04 = 0xE6` (`0x73`) and turns all-call (`0x70`) off in MODE1
   ([hal.md 4.2](hal.md#42-actuator-envelope)). `0x70`–`0x77` is the
   TCA9548A's address range **[files]**.
-* **The reactor-side buffer.** Each Side board V1.3 has `B1`, a TCA9803:
-  a 2-channel I2C buffer with level translation and an enable input
-  (pins: VCCA, SCLA, SDAA, GND, EN, SDAB, SCLB, VCCB) **[files]**. It is
-  **very probably in the I2C path** between the control cable and the
-  reactor's chips. The evidence:
-  * It is an I2C buffer, and the Side board has no other I2C circuit.
-  * It sits between the control socket `H2` and the pump socket `H5`, and
-    its signal pins go to vias toward them **[traced]**, partly.
-  * BOM9 (Side V1.0) lacks it. V1.3 adds exactly `B1`, its 0.1 µF
-    decoupling capacitor `C4-4` and a 10 kΩ resistor `R1-23` (probably its
-    EN pull-up), all next to each other **[files]**.
+* **The reactor-side buffer buffers only the pump board [traced].** Each
+  Side board V1.3 has `B1`, a TCA9803 2-channel I2C buffer.
+  * Its A side (pins 2 SCLA, 3 SDAA) is on the reactor's own bus: control
+    cable `H2`, PCA9685 `0x60`, sensor cable `H6`, expansion `H7`.
+  * Its B side (pins 7 SCLB, 6 SDAB) goes only to the pump cable `H5`
+    (pins 2 and 1).
+  * VCCA and VCCB are both 3.3 V. EN (pin 5) is pulled up to 3.3 V by
+    `R1-23` (10 kΩ), so it is always enabled.
+  * BOM9 (Side V1.0) has no `B1`, `C4-4` or `R1-23` **[files]**. There the
+    pump board presumably hangs directly on the reactor bus.
 
-  The copper through the vias was not followed to the connector pins, so
-  which side faces the cable is not confirmed. hal.md's "no buffer or level
-  shifter in between" holds for the control board; on a V1.3 reactor there
-  is one.
+  So the control board's bus reaches the PCA9685 and the sensor ring
+  unbuffered, as hal.md 1.2 says. Only the pump board, at the end of its
+  own cable, is behind a buffer.
+* **Micro-USB pin use [traced]** (only the five signal pads; the shell is
+  GND):
+
+  | Pin | `H2` control cable | `H5` pump cable |
+  |---|---|---|
+  | 1 | SDA | SDA (buffered) |
+  | 2 | SCL | SCL (buffered) |
+  | 3 | GND | GND |
+  | 4 | not connected | not connected |
+  | 5 | power enable (in) | 6 V (out) |
 * **GPIOs:** P8_11 / `gpio45` toggles the watchdog (reactor power), P8_15 /
   `gpio47` is the multiplexer RESET, P8_17 / `gpio27` is the latch's data
   input (control board V1.2). See
@@ -208,9 +228,14 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
 | 10 | `0x2E` | `LEDI` 550 nm | V2 only | | |
 | 12 | `0x36` | (`LEDJ`) | V2 only, "same colour as LEDI", never driven by legacy or the HAL | | |
 | 14 | `0x3E` | `HEAT` | Heater3 plate, 25 Ω | AO3420 low-side `TR1-1`, 4.99 Ω gate resistor `R5-1`, 10 kΩ pull-down | 12 V **[paper]** |
-| 15 | `0x42` | `UV` | `LED2`, 280 nm | NPN sink `TR2-8` with 40.2 Ω `R9-1` **[inferred]**, about 17 mA peak | 12 V **[paper]** |
+| 15 | `0x42` | `UV` | `LED2`, 280 nm | op-amp and NPN sink `TR2-8`, 40.2 Ω `R9-1`, about 80 mA peak **[traced]** | 12 V **[paper]**, **[traced]** |
 
-* Channels 9, 11 and 13 are unused. Channel 12 is unused on V1.
+* On the V1.3 Side board, PCA9685 pins 15–20 (channels 8–13) are bare pads
+  with no copper attached **[traced]** (section 8).
+  * So legacy's `LEDH`, `LEDI` and `LEDJ` (channels 8, 10 and 12) drive
+    nothing on this board.
+  * The V2 LED version must be a different, unpublished Side-board layout
+    (section 6).
 * The V1/V2 column comes from legacy `app.py`'s register-map comments
   ("Only Led1", "Only Led2", "Both LEDs common") **[files]**.
 * Which `TR2-x` serves which die was not traced; the software does not
@@ -228,8 +253,17 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
   * There are eight NPN transistors (`TR2-1`…`TR2-8`, ZXTN25100DG,
     100 V, 3 A), each driven by one op-amp channel (two AD8534 quads).
   * The PCA9685 output (3.3 V PWM) is divided by 38.3 kΩ (`R2-x`) and
-    10 kΩ to 3.3 × 10/48.3 = 0.68 V at duty 1. The paper: the PWM input is
-    "scaled to [0, 0.7] V".
+    10 kΩ (`R1-7`… to GND) to 3.3 × 10/48.3 = 0.68 V at duty 1
+    **[traced]** for channel 1. The paper: the PWM input is "scaled to
+    [0, 0.7] V".
+  * **`R4-x` (1 MΩ)** goes from the LED's supply into the op-amp's
+    inverting input, which is fed back from the emitter through 10 kΩ
+    **[traced]** (`R4-1`/`R1-15` on one visible channel, `R4-8`/`R1-22` on
+    the UV).
+    * This adds an offset of about supply × 10 k / 1 M: 0.06 V on the 6 V
+      channels, 0.12 V on the 12 V UV channel.
+    * The offset holds each sink firmly off at duty 0, and lowers the peak
+      current slightly, to about 0.6 A **[inferred]**.
   * The op-amp makes the emitter voltage follow this setpoint. The visible
     dies have 1 Ω emitter resistors (`R3-1`…`R3-7`), so they get **about
     0.68 A peak**; the paper says about 0.7 A.
@@ -240,18 +274,16 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     200 Hz to 1.5 KHz".
 * **UV.** `LED2` is a 280 nm (UV-C) RayVio LED with about 7 V forward
   voltage, powered "directly from the 12V rail" **[paper]**.
-  * The eighth sink `TR2-8` has a 40.2 Ω emitter resistor (`R9-1`) instead
-    of 1 Ω **[files]**.
-  * The UV LED cannot be on a 1 Ω sink: 0.68 A would far exceed what such
-    an LED takes and would put about 3 W into the transistor. So `TR2-8`
-    with `R9-1` is the UV sink, giving about 0.68 V / 40.2 Ω ≈ **17 mA
-    peak** **[inferred]**, by elimination and from the paper. Its setpoint
-    divider was not checked.
+  * The circuit **[traced]**:
+    * The anode is on 12 V and the cathode on the collector of `TR2-8`.
+    * The emitter has 40.2 Ω (`R9-1`) to GND.
+    * The setpoint is PCA9685 pin 22 (channel 15) **undivided** at the
+      op-amp's non-inverting input (OA1-2 pin 12), with only `R1-14` (10 kΩ)
+      as pull-down.
+  * Peak current ≈ (3.3 V − 0.1 V offset) / 40.2 Ω ≈ **80 mA**
+    **[inferred]** from the traced values. The mean is duty × 80 mA.
   * A 280 nm LED is **germicidal UV-C**, not the 365–405 nm "UV" one might
     assume.
-* What `R4-x` (1 MΩ, 8 pieces) does was not traced. It is probably
-  something at the op-amp inputs, e.g. defined levels while the PCA9685 is
-  unpowered **[inferred]**.
 
 ### 4.4 Stirrer
 
@@ -374,10 +406,12 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
 
 ## 5. Where docs and files disagree
 
-* **Buffer on the reactor.** hal.md 1.2 says there is no buffer between the
-  BeagleBone and the reactors. That holds for the control board, but a
-  V1.3 reactor has a TCA9803 buffer (`Side/B1`), very probably in its I2C
-  path (section 3).
+* **Buffer on the reactor.** hal.md 1.2's "no buffer" holds for the path
+  to the reactor's own chips. On a V1.3 reactor the pump board's PCA9685
+  `0x61` sits behind a TCA9803 buffer (`Side/B1`) (section 3).
+* **LEDs H, I, J.** Legacy and the HAL drive channels 8, 10 and 12 for
+  V2 boards. On the published V1.3 Side board these PCA9685 pins are not
+  connected (section 4.2).
 * **Stirrer driver.** The paper (S1C) says the fan is driven through an
   H-bridge. Both published Side boards (V1.0 and V1.3) drive it with one
   low-side MOSFET and a flyback diode. The pump board has H-bridges, the
@@ -396,8 +430,8 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
 | Board | Versions known | How to tell |
 |---|---|---|
 | Control board | V1.1 (BOM9), V1.2 (BOM13) | silkscreen on the underside, and `Sw1` next to P9 pins 1–4 on V1.2 ([hal.md 1.2](hal.md#control-board-versions)). Ours behaves like V1.2 **[device]** |
-| Side (reactor) board | V1.0 (BOM9), V1.3 (BOM13) | V1.3 has the 8-pin TCA9803 `B1` with `C4-4` and `R1-23` between the control and pump micro-USB sockets; V1.0 has none of them. The stirrer's Schottky changed from DSS16U (60 V) to DSS15U (50 V); nothing else in the BOM changed **[files]**. Software cannot tell them apart: the buffer is transparent |
-| LED version | V1 (LZ7-04M100: A–G), V2 (B, C, D, F plus H, I, J) | the LED is soldered on the Side board, so the "LED board version" is a Side-board variant. V2 is not in any published file **[files]**. Legacy, and the HAL ([hal.md 7.4](hal.md#74-initialisation-boot_epoch-and-power-loss)), flash LEDH and LEDG at 0.1 and look at `nm583`. All four of our reactors detected V1 **[device]** ([measurements/stuck-stirrer/README.md](measurements/stuck-stirrer/README.md), run 4) |
+| Side (reactor) board | V1.0 (BOM9), V1.3 (BOM13) | V1.3 has the 8-pin TCA9803 `B1` with `C4-4` and `R1-23` between the control and pump micro-USB sockets; V1.0 has none of them. The stirrer's Schottky changed from DSS16U (60 V) to DSS15U (50 V); nothing else in the BOM changed **[files]**. Software cannot tell them apart: the buffer (pump board only) is transparent |
+| LED version | V1 (LZ7-04M100: A–G), V2 (B, C, D, F plus H, I, J) | the LED is soldered on the Side board, so the "LED board version" is a Side-board variant. V1.3 does not route channels 8, 10 and 12 at all **[traced]**, so V2 is a different, unpublished Side layout **[inferred]**. Legacy, and the HAL ([hal.md 7.4](hal.md#74-initialisation-boot_epoch-and-power-loss)), flash LEDH and LEDG at 0.1 and look at `nm583`. All four of our reactors detected V1 **[device]** ([measurements/stuck-stirrer/README.md](measurements/stuck-stirrer/README.md), run 4) |
 
 * The V2 LED's H (600 nm, 80 nm FWHM) and I (550 nm, 105 nm FWHM) are much
   broader than LED dies. They look like phosphor-converted amber and lime
@@ -408,10 +442,67 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
 
 ## 7. Still open
 
-* The exact UV LED part, and the setpoint divider of its sink.
-* The transistor of each LED die. The software does not need it.
-* Whether `B1` faces the cable on its A or B side: the copper was not
-  traced to the connector pins.
+* The exact UV LED part.
+* The transistor of each visible LED die. The software does not need it.
 * The fan IC's real lock timing.
 * The heater power discrepancy against the paper.
-* What `R4-x` does, and how the moisture rings are wired.
+* The LED board V2 layout.
+
+## 8. Spare connectors and pins
+
+The netlist was computed from the Gerber copper and drill files of the Side
+board V1.3, the LaserMeasure board and the pump board **[traced]**.
+
+### Spare connector
+
+**`Side/H7` "Expansion" is the one unused connector.**
+* It is a 5-pin Mini CT, Digi-Key A98684-ND, at board position (9, 79) mm
+  near the 6 V regulator **[files]**.
+* It is in the BOM, and in `SideTop.jpg` its five pins are soldered with
+  the body presumably on the underside **[files]**.
+* Nothing in the standard assembly plugs into it.
+
+| `H7` pin | Net |
+|---|---|
+| 1 | 12 V (the reactor's supply input, unswitched) |
+| 2 | GND |
+| 3 | 3.3 V from `Reg1` (LP2985, 150 mA, shared with the reactor's chips), switched by the watchdog / overflow enable |
+| 4 | SDA of the reactor's own bus (unbuffered, same segment as `0x60`) |
+| 5 | SCL of the reactor's own bus |
+| (6th hole) | plated hole with no connection (footprint peg) |
+
+* So `H7` is an **I2C expansion port** on each reactor's multiplexer
+  channel, with 3.3 V and 12 V.
+* A device plugged in there appears at its own address in that reactor's
+  slot. It must not use `0x18`, `0x39`, `0x48`/`0x4C`, `0x5a`, `0x60`,
+  `0x61`, `0x70` (PCA9685 all-call, disabled by the HAL), `0x73`
+  (SUBADR3) or the multiplexer's `0x74` **[inferred]**.
+* It loses its 3.3 V with the reactor (watchdog, overflow), but not its
+  12 V **[inferred]**.
+
+### No other spare connectors
+
+* **Side `H2` / `H5` (micro-USB):** pin 4 is not connected on either
+  **[traced]**.
+* **Side `H6`:** all six pins are used (section 2).
+* **LaserMeasure `H1`–`H5`:** all pins are used **[traced]**:
+  * `H2`, laser: GND, DAC output, 5 V.
+  * `H3`, AS7341: SCL, SDA, GND, 5 V.
+  * `H4`, IR: 5 V, GND, SDA, SCL.
+  * `H5`, overflow: OF, GND.
+* **Breakouts and heater:** the AS7341 and IR breakouts have 4-pin headers
+  with only power, GND, SDA and SCL. Heater3 has two wires **[files]**.
+
+### Spare outputs: are they reachable?
+
+| Spare | Reachable on a connector or pad? |
+|---|---|
+| PCA9685 `0x60` channels 8–13 (pins 15–20) | **No.** Bare pads with no track or via **[traced]** |
+| PCA9685 `0x61` (pump) channels 8–15 (pins 15–22) | **No.** Bare pads **[traced]**. Channels 0–7 go to the two DRV8848s; the address pins are A0 = 3.3 V, A5 = 3.3 V, others GND, which gives `0x61` |
+| AS7341 INT / GPIO | **No.** The breakout's 4-pin header carries only power, GND, SDA and SCL **[files]** (pin count), **[traced]** (LaserMeasure side). The breakout copper itself was not traced |
+| MCP9808 `0x18` Alert (pin 3) | **No.** Unconnected pad on LaserMeasure **[traced]**. A2–A0 are on GND (`0x18`) |
+| DAC6571 A0 | on GND, so its own address is `0x4C` **[traced]** |
+
+The only way to get at a spare PWM channel would be soldering to the IC
+pin. The only spare interface is the I2C/power port `H7`.
+
