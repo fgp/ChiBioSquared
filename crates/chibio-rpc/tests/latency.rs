@@ -61,11 +61,11 @@ fn call_latency() {
     bench("HAL info() (ReactorInfo)", n, || {
         r.info().unwrap();
     });
-    bench("HAL devices() (8 x ReactorInfo)", n, || {
+    bench("HAL devices() (3 x DeviceSummary)", n, || {
         hc.devices().unwrap();
     });
     bench("HAL health()", n, || {
-        hc.health().unwrap();
+        hc.health(None).unwrap();
     });
     bench("HAL all_off()", n, || hc.all_off(&m0()).unwrap());
     bench("Reactor ping()", n, || {

@@ -89,13 +89,14 @@ passes through); on `hal.ext.sock` the manager's forwarding (not
   still refused. `pulse` is a switch-on and is checked. `seq` 0 means no
   number: never refused, and it doesn't change the highest number
   applied.
-* **The lease-holder check** (WP3 writes it down): every holder of a
+* **The lease-holder check** ([hal.md](hal.md) 2.10): every holder of a
   lease sends its output requests from serialised senders with one
-  counter. The reactors' adapters do (`StepLock`); `chibio-hal-client`
-  sends one call at a time. The manager's ordinary and urgent
-  connections are not ordered against each other (6.1), so it forwards
-  outside clients' output requests with `seq` 0; the user documentation
-  says so.
+  counter. The reactors' adapters do (`StepLock`; one `HalClient` per
+  process, whose clones share the counters); `chibio-hal-client` and
+  `chibioctl hal` send one call at a time. The manager's ordinary and
+  urgent connections are not ordered against each other (6.1), so it
+  forwards outside clients' output requests with `seq` 0 (never refused,
+  nothing checked); the user documentation says so.
 
 ### Reactor (`reactor-<id>.sock`, `reactor-<id>.ext.sock`)
 
@@ -184,7 +185,7 @@ its health and reactor list are keyed state in the stream (`hal/…`,
 
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
-| 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN | manager (forwarded) |
+| 2 | `rescan() -> Vec<DeviceSummary>` | Lane(api) | always | SCAN | manager (forwarded) |
 | 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT | manager (forwarded; at `end_experiment` for a failing `stop`) |
 | 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | manager (forwarded; at `create_experiment`; for `run/continue_exp` at a resume after a reboot) |
 | 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT | manager (forwarded; at `create_experiment` with `confirm_time`) |
@@ -496,14 +497,16 @@ part is the starting point those tables refer to. Columns as above.
 
 ### HAL (`hal.sock`, `hal.ext.sock`)
 
-Today's `HalService`, unchanged in content. There are no lanes: everything
-is `Inline` or `Deferred` (proposal 4.5, "The HAL has no lane").
+Served on the command queue since WP3 (`chibio-hal`, `HalServer`), with
+the phase B changes above. There are no lanes: everything is `Inline` or
+`Deferred` (proposal 4.5, "The HAL has no lane").
 
 | Id | Method | Class | Kind | Deadline | Seq |
 |---|---|---|---|---|---|
-| 1 | `devices() -> Vec<ReactorInfo>` | Inline | read | DEFAULT | |
-| 2 | `scan() -> ScanResult` | Deferred(hal-maint) | mutate | SCAN | |
-| 3 | `health() -> HalHealth` | Inline | read | DEFAULT | |
+| 1 | `devices() -> Vec<DeviceSummary>` | Inline | read | DEFAULT | |
+| 2 | `scan() -> Vec<DeviceSummary>` | Deferred(hal-maint) | mutate | SCAN | |
+| 3 | `health(from) -> HalHealth` | Inline | read | LIVENESS | |
+| 4 | `hal_info() -> HalInfo` | Inline | read | DEFAULT | |
 | 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
 | 11 | `acquire(device, holder, resources, duration) -> LeaseGrant` | Inline | mutate | DEFAULT | |
 | 12 | `renew(device, lease, duration) -> LeaseGrant` | Deferred(executor) | mutate | DEFAULT | |
@@ -580,7 +583,7 @@ says what becomes of each method in phase B.
 | Id | Method | Class | Kind | Deadline | Phase B |
 |---|---|---|---|---|---|
 | 1 | `list_reactors() -> Vec<ReactorEntry>` | Lane(api) | read | DEFAULT | goes (`system/reactor/…` keys) |
-| 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN | stays |
+| 2 | `rescan() -> Vec<DeviceSummary>` | Lane(api) | always | SCAN | stays |
 | 3 | `health() -> SystemHealth` | Lane(api) | read | DEFAULT | goes (`hal/…`, `system/…` keys) |
 | 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT | stays |
 | 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | stays |

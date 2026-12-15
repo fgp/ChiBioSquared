@@ -167,7 +167,7 @@ impl Invariant for V12 {
         };
         let t = cx.obs.t;
         // Without the HAL's own word, an unhealthy HAL counts as not toggling.
-        let kicking = cx.obs.hal.as_ref().map(|h| h.watchdog.kicking).unwrap_or(healthy);
+        let kicking = cx.obs.hal.as_ref().and_then(|h| h.watchdog.as_ref()).map(|w| w.kicking).unwrap_or(healthy);
         if let Some((t0, k0, h0, kicking0)) = self.prev {
             let dt = t - t0;
             if kicks < k0 {

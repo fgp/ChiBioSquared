@@ -23,9 +23,10 @@ fn hal_every_method() {
     let id = m0();
 
     // Controller
-    assert_eq!(client.devices().unwrap(), device_list());
-    assert_eq!(client.scan().unwrap(), scan_result());
-    assert_eq!(client.health().unwrap(), hal_health());
+    assert_eq!(client.devices().unwrap(), device_summaries());
+    assert_eq!(client.scan().unwrap(), device_summaries());
+    assert_eq!(client.hal_info().unwrap(), hal_info());
+    assert_eq!(client.health(None).unwrap(), hal_health());
 
     // Reactor, through the handle returned by Controller::reactor
     let r = client.reactor(&id);
@@ -68,7 +69,8 @@ fn hal_every_method() {
     let expect = vec![
         "devices".to_string(),
         "scan".into(),
-        "health".into(),
+        "hal_info".into(),
+        "health None".into(),
         format!("info {id}"),
         format!("acquire {id} m0/thermostat {res:?} 30.25s"),
         format!("renew {id} LeaseId(5) 20s"),
@@ -197,7 +199,7 @@ fn supervisor_every_method() {
     let id = m0();
 
     assert_eq!(client.list_reactors().unwrap(), reactor_entries());
-    assert_eq!(client.rescan().unwrap(), scan_result());
+    assert_eq!(client.rescan().unwrap(), device_summaries());
     assert_eq!(client.health().unwrap(), system_health());
     client.restart_reactor(&id).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
@@ -247,7 +249,7 @@ fn async_clients_work_too() {
     let id = m0();
     let (a, b) = h.rt.handle().block_on(async { (client.info(id.clone()).await, client.devices().await) });
     assert_eq!(a.unwrap(), full_info(&id));
-    assert_eq!(b.unwrap(), device_list());
+    assert_eq!(b.unwrap(), device_summaries());
 }
 
 /// Every DTO enum variant survives JSON on its own (guards against serde
@@ -262,7 +264,8 @@ fn dto_json_roundtrip() {
     for v in device_list() {
         rt(&v);
     }
-    rt(&scan_result());
+    rt(&device_summaries());
+    rt(&hal_info());
     rt(&hal_health());
     rt(&spectrum());
     rt(&spectrum_request());

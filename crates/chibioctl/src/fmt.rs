@@ -2,7 +2,7 @@
 
 use chibio_api::control::{ProcessState, RunState, ScriptState};
 use chibio_api::data::{Record, RecordBody};
-use chibio_api::hal::ReactorState;
+use chibio_api::hal::{DeviceState, ReactorState};
 use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
 
@@ -42,6 +42,14 @@ pub fn hal_state(s: &ReactorState) -> String {
             "faulted ({})",
             serde_json::to_string(reason).unwrap_or_default()
         ),
+    }
+}
+
+pub fn device_state(s: &DeviceState) -> String {
+    match s {
+        DeviceState::Ready => "ready".into(),
+        DeviceState::Absent => "absent".into(),
+        DeviceState::Faulted => "faulted".into(),
     }
 }
 

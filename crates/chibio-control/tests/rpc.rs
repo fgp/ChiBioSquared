@@ -1,6 +1,7 @@
 //! The reactor process wiring over real RPC, in real time: a simulated HAL
-//! (`HalCore<SimBackend>`, watchdog off) served on a Unix socket, the
-//! coordinator using it through `HalClient`, and `ReactorControl` served
+//! (`HalCore<SimBackend>`, watchdog off) served on the command queue
+//! (`chibio_hal::ops::HalServer`), the coordinator using it through the
+//! command queue's `HalClient`, and `ReactorControl` served
 //! through `Served` and called with `ReactorClient`, and the datastore
 //! served on the command queue (`chibio-datastore`) with the coordinator
 //! sending to it through `ReactorDatastore` — as `chibio-reactor` does it.
@@ -29,7 +30,8 @@ use chibio_store_read::{DbReader, ListenRequest, StreamItem};
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig, Served};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
-use chibio_rpc::client::{HalClient, ReactorClient};
+use chibio_cq::services::hal::{self as hal_wire, HalClient};
+use chibio_rpc::client::ReactorClient;
 use chibio_rpc::runtime::RpcRuntime;
 use chibio_sim::SimBuilder;
 
@@ -81,11 +83,10 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     );
     let id = hal.devices().unwrap()[0].device_id.clone();
     let rt = RpcRuntime::new().unwrap();
-    let hal_srv = chibio_rpc::server::serve_hal(
-        &rt.handle(),
-        chibio_rpc::sock::bind(&chibio_rpc::hal_socket(&sock_dir)).unwrap(),
-        hal.clone(),
-        hal.clone(),
+    let hal_sock = hal_wire::socket_path(&sock_dir);
+    let hal_srv = hal_wire::serve(
+        hal_wire::server_builder().listener(&hal_sock),
+        Arc::new(chibio_hal::ops::HalServer::new(hal.clone())),
     )
     .unwrap();
 
@@ -108,10 +109,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     let ds_srv = chibio_datastore::serve::serve(chibio_datastore::serve::server_builder(&sock_dir), ds.clone()).unwrap();
     let link = || -> Arc<dyn DatastoreLink> { Arc::new(ReactorDatastore::new(socket_path(&sock_dir), "reactor")) };
 
-    let hal_client: Arc<dyn Controller> = Arc::new(HalClient::with_runtime(
-        chibio_rpc::hal_socket(&sock_dir),
-        rt.handle(),
-    ));
+    let hal_client: Arc<dyn Controller> = Arc::new(HalClient::new(&hal_sock, "reactor"));
     let mut ccfg = CoordinatorConfig::new(id.clone(), &data_dir);
     ccfg.poll_interval = Duration::from_millis(100);
     let c = Coordinator::new(
@@ -203,7 +201,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     let c = Coordinator::new(
         ccfg,
         clock.clone(),
-        Arc::new(HalClient::with_runtime(chibio_rpc::hal_socket(&sock_dir), rt.handle())),
+        Arc::new(HalClient::new(&hal_sock, "reactor")),
         FixedTrust::new(ClockTrust::Synced),
         link(),
     )

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{ExperimentFile, Record};
 use crate::hal::{
-    DeviceState, DeviceSummary, HalError, HalHealth, LedVersion, ReactorState, Spectrum, SpectrumRequest, Temperatures,
+    DeviceState, DeviceSummary, HalError, HalHealth, HalInfo, LedVersion, ReactorState, Spectrum, SpectrumRequest, Temperatures,
 };
 use crate::ids::{Band, DeviceId, ManualSession, Output, Slot};
 use crate::safety::HeaterLock;
@@ -735,8 +735,11 @@ pub struct ReactorEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SystemHealth {
     pub hal_process: ProcessState,
-    /// `None` if the HAL is unreachable.
+    /// `None` if the HAL is unreachable. All pages in one (`next` is `None`).
     pub hal: Option<HalHealth>,
+    /// What the HAL is (backend, version, start time, safety limits);
+    /// `None` if the HAL is unreachable.
+    pub hal_info: Option<HalInfo>,
     pub reactors: Vec<ReactorEntry>,
     pub time: TimeStatus,
     pub experiment: Option<ExperimentInfo>,

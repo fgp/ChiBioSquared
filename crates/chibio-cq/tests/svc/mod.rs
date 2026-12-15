@@ -524,6 +524,7 @@ pub fn system_health() -> SystemHealth {
     SystemHealth {
         hal_process: ProcessState::Running { pid: 100 },
         hal: Some(hal_health()),
+        hal_info: Some(hal_info()),
         reactors: reactor_entries(),
         time: time_status(),
         experiment: Some(experiment_info(true)),

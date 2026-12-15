@@ -288,7 +288,7 @@ struct StatusCell {
     hal_ok: bool,
     /// Consecutive failed `info()` polls (see [`HAL_POLL_FAILURES`]).
     hal_poll_failures: u32,
-    /// `HalHealth::started_at` of the HAL process last talked to: a different
+    /// `HalInfo::started_at` of the HAL process last talked to: a different
     /// value after an outage means the HAL restarted (its `boot_epoch` starts
     /// at 1 again, so the epoch comparison alone can miss it).
     hal_started: Option<EpochMs>,
@@ -353,7 +353,7 @@ struct Threads {
 }
 
 impl Coordinator {
-    /// Builds the store (safety from the HAL's health, the defaults if the HAL
+    /// Builds the store (safety from the HAL's `hal_info`, the defaults if the HAL
     /// is unreachable), adapters, runtime and sink, and starts the adapter,
     /// maintenance, `ds-send` and state-publisher threads. Does not join an
     /// experiment. `datastore`: the link the records and the state go
@@ -367,9 +367,9 @@ impl Coordinator {
     ) -> ControlResult<Arc<Coordinator>> {
         let device = cfg.device_id.clone();
         let reactor = hal.reactor(&device);
-        let health0 = hal.health().ok();
-        let hal_started = health0.as_ref().map(|h| h.started_at);
-        let safety = health0.map(|h| h.safety).unwrap_or_default();
+        let hal_info0 = hal.hal_info().ok();
+        let hal_started = hal_info0.as_ref().map(|h| h.started_at);
+        let safety = hal_info0.map(|h| h.safety).unwrap_or_default();
         let info = reactor.info().ok();
         let store = Store::new(clock.clone());
         declare_standard(
@@ -434,7 +434,7 @@ impl Coordinator {
         let host = ScriptHost::new(env);
         subscribe_ownership(&store, &sink);
         let exps = ExperimentStore::new(Layout::new(&cfg.data_dir), Io::new(), clock.clone());
-        // Not ok until `health()` succeeded too: the first poll retries it
+        // Not ok until `hal_info()` succeeded too: the first poll retries it
         // and applies the real safety config.
         let hal_ok = info.is_some() && hal_started.is_some();
         let trust0 = trust_src.trust();
@@ -742,13 +742,13 @@ impl Inner {
         match res {
             Ok(info) => {
                 let mut hal_restarted = false;
-                // `hal_ok` only once `health()` succeeded, so a failed call is
+                // `hal_ok` only once `hal_info()` succeeded, so a failed call is
                 // retried at the next poll.
                 // Every poll: a HAL restarted between two polls is only
                 // visible through `started_at` (its `boot_epoch` starts at 1
                 // again, and the outage may fall between polls).
                 let mut health_ok = prev_ok;
-                if let Ok(h) = self.hal.health() {
+                if let Ok(h) = self.hal.hal_info() {
                     health_ok = true;
                     let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
                     let changed = st.hal_started != Some(h.started_at);

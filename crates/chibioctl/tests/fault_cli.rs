@@ -8,7 +8,7 @@ use chibio_api::fault::{FaultId, FaultKind, FaultTarget};
 use chibio_api::hal::{Controller, HalAdmin};
 use chibio_api::ids::Slot;
 use chibio_hal::server::{self, SimOptions};
-use chibio_rpc::client::HalClient;
+use chibio_cq::services::hal::HalClient;
 
 fn ctl(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_chibioctl")).arg("--socket-dir").arg(dir).args(args).output().unwrap()
@@ -24,9 +24,9 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 fn inject_list_snapshot_clear() {
     let dir = tempfile::tempdir().unwrap();
     let hal = server::start_sim(Default::default(), &SimOptions::default(), dir.path()).unwrap();
-    let client = HalClient::new(hal.socket().to_path_buf());
+    let client = HalClient::new(hal.socket().to_path_buf(), "test");
     // Wait for the scan so that M0 has a device.
-    while client.devices().map(|d| d.iter().all(|d| d.slot != Some(Slot::M0))).unwrap_or(true) {
+    while client.devices().map(|d| d.iter().all(|d| d.slot != Slot::M0)).unwrap_or(true) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let d = dir.path();

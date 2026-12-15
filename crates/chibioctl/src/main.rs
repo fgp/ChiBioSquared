@@ -25,7 +25,8 @@ use chibio_api::control::{
 use chibio_api::hal::{Controller, HalAdmin, Reactor};
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
 use chibio_api::vars::{Value, VarName};
-use chibio_rpc::client::{HalClient, ReactorClient, SupervisorClient};
+use chibio_cq::services::hal::HalClient;
+use chibio_rpc::client::{ReactorClient, SupervisorClient};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -356,7 +357,10 @@ enum ReactorCmd {
 #[derive(Subcommand)]
 enum HalCmd {
     Devices,
+    /// The HAL's health, every page.
     Health,
+    /// Backend, version, start time and safety limits of the HAL.
+    HalInfo,
     Scan,
     Info {
         device: String,
@@ -469,7 +473,7 @@ impl Ctx {
         SupervisorClient::new(chibio_rpc::control_socket(&self.socket_dir))
     }
     fn hal(&self) -> HalClient {
-        HalClient::new(chibio_rpc::hal_socket(&self.socket_dir))
+        HalClient::new(chibio_cq::services::hal::ext_socket_path(&self.socket_dir), "chibioctl")
     }
     fn datastore_socket(&self) -> PathBuf {
         chibio_cq::services::datastore::socket_path(&self.socket_dir)
@@ -497,7 +501,7 @@ impl Ctx {
             let devs = self.hal().devices().context("HAL devices")?;
             return devs
                 .into_iter()
-                .find(|d| d.slot == Some(slot))
+                .find(|d| d.slot == slot)
                 .map(|d| d.device_id)
                 .ok_or_else(|| anyhow!("no device in slot {slot}"));
         }
@@ -559,12 +563,12 @@ fn run(cli: Cli) -> Result<bool> {
         Cmd::Rescan => {
             let r = ctx.sup().rescan()?;
             ctx.print(&r, || {
-                for d in &r.devices {
+                for d in &r {
                     println!(
                         "{:<22} {:<4} {}",
                         d.device_id,
-                        opt_slot(d.slot),
-                        fmt::hal_state(&d.state)
+                        d.slot,
+                        fmt::device_state(&d.state)
                     );
                 }
             })?;
@@ -754,7 +758,7 @@ fn reactor_table(list: &[chibio_api::control::ReactorEntry]) {
             r.device_id,
             opt_slot(r.slot),
             r.name.as_deref().unwrap_or("-"),
-            fmt::hal_state(&r.hal_state),
+            fmt::device_state(&r.hal_state),
             fmt::process(&r.process),
             r.run_state
                 .as_ref()
@@ -772,9 +776,9 @@ fn status(ctx: &Ctx) -> Result<()> {
             Some(hh) => println!(
                 "HAL: {} ({:?}, healthy: {}, bus {:?})",
                 fmt::process(&h.hal_process),
-                hh.backend,
+                h.hal_info.as_ref().map(|i| i.backend),
                 hh.healthy,
-                hh.bus
+                hh.bus.as_ref().map(|b| b.state)
             ),
             None => println!("HAL: {} (unreachable)", fmt::process(&h.hal_process)),
         }
@@ -1184,18 +1188,27 @@ fn hal(ctx: &Ctx, cmd: HalCmd) -> Result<()> {
             ctx.print(&d, || {
                 for i in &d {
                     println!(
-                        "{:<22} {:<4} {:<10} boot_epoch {} leases {} outputs {}",
+                        "{:<22} {:<4} {:<10} led {}",
                         i.device_id,
-                        opt_slot(i.slot),
-                        fmt::hal_state(&i.state),
-                        i.boot_epoch,
-                        i.leases.len(),
-                        serde_json::to_string(&i.outputs).unwrap_or_default()
+                        i.slot,
+                        fmt::device_state(&i.state),
+                        i.led_version.map_or("-".into(), |v| format!("{v:?}")),
                     );
                 }
             })?;
         }
-        HalCmd::Health => println!("{}", serde_json::to_string_pretty(&hal.health()?)?),
+        HalCmd::Health => {
+            let mut from = None;
+            loop {
+                let page = hal.health(from)?;
+                println!("{}", serde_json::to_string_pretty(&page)?);
+                match page.next {
+                    Some(s) => from = Some(s),
+                    None => break,
+                }
+            }
+        }
+        HalCmd::HalInfo => println!("{}", serde_json::to_string_pretty(&hal.hal_info()?)?),
         HalCmd::Scan => println!("{}", serde_json::to_string_pretty(&hal.scan()?)?),
         HalCmd::Info { device } => {
             println!(

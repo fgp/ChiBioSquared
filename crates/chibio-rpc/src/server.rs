@@ -12,9 +12,7 @@
 //!   passed before it started (nothing queues up behind a stuck executor);
 //! * `Mutate` (actuators, leases, scans: operations a client would repeat
 //!   after a `Timeout`): the same, so a request the client has given up on
-//!   cannot act later. The deadline is also made
-//!   available to the implementation ([`chibio_api::clock::request_deadline`])
-//!   so it can drop the request from its own queues;
+//!   cannot act later;
 //! * `Always` (the control/supervisor lifecycle operations): never
 //!   abandoned; once started they complete;
 //! * `Safety` (HAL all-off, pump stops, release, force-release): like
@@ -126,7 +124,7 @@ where
         if Instant::now() >= deadline {
             return Err(E::timeout("deadline expired before the request was started".to_string()));
         }
-        chibio_api::clock::with_request_deadline(Some(deadline), f)
+        f()
     });
     match task.await {
         Ok(r) => r,
@@ -158,14 +156,17 @@ impl HalServer {
 }
 
 impl HalService for HalServer {
-    async fn devices(self, ctx: Context) -> HalResult<Vec<ReactorInfo>> {
+    async fn devices(self, ctx: Context) -> HalResult<Vec<DeviceSummary>> {
         blocking(&ctx, Run::Read, move || self.controller.devices()).await
     }
-    async fn scan(self, ctx: Context) -> HalResult<ScanResult> {
+    async fn scan(self, ctx: Context) -> HalResult<Vec<DeviceSummary>> {
         blocking(&ctx, Run::Mutate, move || self.controller.scan()).await
     }
-    async fn health(self, ctx: Context) -> HalResult<HalHealth> {
-        blocking(&ctx, Run::Read, move || self.controller.health()).await
+    async fn health(self, ctx: Context, from: Option<Slot>) -> HalResult<HalHealth> {
+        blocking(&ctx, Run::Read, move || self.controller.health(from)).await
+    }
+    async fn hal_info(self, ctx: Context) -> HalResult<HalInfo> {
+        blocking(&ctx, Run::Read, move || self.controller.hal_info()).await
     }
     async fn info(self, ctx: Context, device: DeviceId) -> HalResult<ReactorInfo> {
         blocking(&ctx, Run::Read, move || self.controller.reactor(&device).info()).await
@@ -377,7 +378,7 @@ impl SupervisorService for SupervisorServer {
     async fn list_reactors(self, ctx: Context) -> ControlResult<Vec<ReactorEntry>> {
         blocking(&ctx, Run::Read, move || self.inner.list_reactors()).await
     }
-    async fn rescan(self, ctx: Context) -> ControlResult<ScanResult> {
+    async fn rescan(self, ctx: Context) -> ControlResult<Vec<DeviceSummary>> {
         blocking(&ctx, Run::Always, move || self.inner.rescan()).await
     }
     async fn health(self, ctx: Context) -> ControlResult<SystemHealth> {

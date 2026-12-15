@@ -124,7 +124,7 @@ async fn health(State(s): S) -> ApiResult<Json<SystemHealth>> {
     Ok(Json(h))
 }
 
-async fn rescan(State(s): S) -> ApiResult<Json<chibio_api::hal::ScanResult>> {
+async fn rescan(State(s): S) -> ApiResult<Json<Vec<chibio_api::hal::DeviceSummary>>> {
     let r = s.backend.sup().await?.rescan().await?;
     s.backend.forget_entries();
     Ok(Json(r))

@@ -102,7 +102,7 @@ macro_rules! hal_methods {
             2 scan() -> Vec<DeviceSummary> [Deferred(hal_maint), mutate, SCAN];
             /// The HAL's health, one page: slots from `from` on (the
             /// first page, `from` = None, with bus and watchdog).
-            3 health(from: Option<Slot>) -> HalHealth [Inline, read, DEFAULT];
+            3 health(from: Option<Slot>) -> HalHealth [Inline, read, LIVENESS];
             /// What the HAL is: backend, version, start time, safety limits.
             4 hal_info() -> HalInfo [Inline, read, DEFAULT];
             // Reactor (the device as first argument)

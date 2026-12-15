@@ -23,9 +23,10 @@ use chibio_api::vars::{VarName, VarSnapshot, Value};
 #[tarpc::service]
 pub trait HalService {
     // Controller
-    async fn devices() -> HalResult<Vec<ReactorInfo>>;
-    async fn scan() -> HalResult<ScanResult>;
-    async fn health() -> HalResult<HalHealth>;
+    async fn devices() -> HalResult<Vec<DeviceSummary>>;
+    async fn scan() -> HalResult<Vec<DeviceSummary>>;
+    async fn health(from: Option<Slot>) -> HalResult<HalHealth>;
+    async fn hal_info() -> HalResult<HalInfo>;
     // Reactor
     async fn info(device: DeviceId) -> HalResult<ReactorInfo>;
     async fn acquire(device: DeviceId, holder: String, resources: Vec<Resource>, duration: Duration) -> HalResult<LeaseGrant>;
@@ -77,7 +78,7 @@ pub trait ReactorService {
 #[tarpc::service]
 pub trait SupervisorService {
     async fn list_reactors() -> ControlResult<Vec<ReactorEntry>>;
-    async fn rescan() -> ControlResult<ScanResult>;
+    async fn rescan() -> ControlResult<Vec<DeviceSummary>>;
     async fn health() -> ControlResult<SystemHealth>;
     async fn restart_reactor(device: DeviceId) -> ControlResult<()>;
     async fn time_status() -> ControlResult<TimeStatus>;

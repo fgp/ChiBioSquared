@@ -276,9 +276,10 @@ async_client! {
     /// Async client of the HAL (`hal.sock`); all `Controller`, `Reactor` and
     /// `HalAdmin` operations, the device as first argument where needed.
     AsyncHalClient, HalServiceClient, HalError;
-    devices() -> Vec<ReactorInfo> = DEFAULT;
-    scan() -> ScanResult = SCAN;
-    health() -> HalHealth = DEFAULT;
+    devices() -> Vec<DeviceSummary> = DEFAULT;
+    scan() -> Vec<DeviceSummary> = SCAN;
+    health(from: Option<Slot>) -> HalHealth = DEFAULT;
+    hal_info() -> HalInfo = DEFAULT;
     info(device: DeviceId) -> ReactorInfo = DEFAULT;
     acquire(device: DeviceId, holder: String, resources: Vec<Resource>, duration: Duration) -> LeaseGrant = DEFAULT;
     renew(device: DeviceId, lease: LeaseId, duration: Duration) -> LeaseGrant = DEFAULT;
@@ -339,7 +340,7 @@ async_client! {
     /// Async client of the supervisor (`control.sock`).
     AsyncSupervisorClient, SupervisorServiceClient, ControlError;
     list_reactors() -> Vec<ReactorEntry> = DEFAULT;
-    rescan() -> ScanResult = SCAN;
+    rescan() -> Vec<DeviceSummary> = SCAN;
     health() -> SystemHealth = DEFAULT;
     restart_reactor(device: DeviceId) -> () = DEFAULT;
     time_status() -> TimeStatus = DEFAULT;
@@ -461,17 +462,20 @@ impl HalClient {
 }
 
 impl Controller for HalClient {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.run(|c| async move { c.devices().await })
     }
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
         Arc::new(self.device(id))
     }
-    fn scan(&self) -> HalResult<ScanResult> {
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         self.run(|c| async move { c.scan().await })
     }
-    fn health(&self) -> HalResult<HalHealth> {
-        self.run(|c| async move { c.health().await })
+    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
+        self.run(move |c| async move { c.health(from).await })
+    }
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        self.run(|c| async move { c.hal_info().await })
     }
 }
 
@@ -688,7 +692,7 @@ impl ControlService for SupervisorClient {
     fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
         self.run(|c| async move { c.list_reactors().await })
     }
-    fn rescan(&self) -> ControlResult<ScanResult> {
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.run(|c| async move { c.rescan().await })
     }
     fn health(&self) -> ControlResult<SystemHealth> {

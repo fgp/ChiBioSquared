@@ -163,9 +163,8 @@ fn strip(v: &mut Json, path: &[&str]) {
 const SYSTEM_VOLATILE: &[&str] = &[
     "health/supervisor_uptime_s",
     "health/time/now",
-    "health/hal/uptime",
     "health/hal/watchdog/kicks",
-    "health/hal/executors/*/busy_for",
+    "health/hal/slots/*/stuck/busy_for",
     "health/hal/bus/transient_errors",
 ];
 const REACTOR_VOLATILE: &[&str] = &[
