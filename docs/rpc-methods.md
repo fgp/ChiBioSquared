@@ -435,8 +435,12 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   `MAX_VALUE_BYTES`, passed through unchanged; consumers that need
   scalars check.
 * `Meta {type, owner, role, direction, unit, description, record: bool,
-  kind: Input | Output {persist: bool} | Persist | State | Run |
-  Status}`: in the first set after a new connection and when it changes.
+  kind: Input {persist: bool} | Output {persist: bool} | Persist | State |
+  Run | Status}`, plus a declared variable's display fields (label,
+  group, plot, min, max, step, precision, choices, advanced, overview,
+  `controlled_by`): in the first set after a new connection and when it changes.
+  An input's `persist: false` resets it after a restart of the reactor
+  process (controlscripts.md 2.1).
   Its free texts together at most `MAX_META_TEXT`; no value of its own.
   `record` only selects the `var/` keys that get history rows.
 * `ValueBatch {entries: Vec<Entry>}` (method `value`): changed entries

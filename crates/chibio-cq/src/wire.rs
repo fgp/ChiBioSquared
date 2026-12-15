@@ -22,6 +22,10 @@ use serde::{Deserialize, Serialize};
 /// The largest message, header included. A unix datagram up to about 64 KiB
 /// lives in page fragments; anything larger needs one contiguous kernel
 /// allocation (proposal, section 3). There is no fragmentation.
+///
+/// Phase A's value. Phase B's is [`chibio_api::limits::MAX_MESSAGE`]
+/// (4 KiB), which [`crate::batch`] and the size test already use; WP13b1
+/// sets this constant to it once every message fits.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 /// Size of the request header (kinds 1, 2 and 5).
 pub const REQUEST_HEADER: usize = 32;

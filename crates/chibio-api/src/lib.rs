@@ -18,6 +18,8 @@
 //! | [`control`] | `ReactorControl`, `ControlService`, their DTOs, `ControlError` | docs/design.md, "Supervisor", "Reactor process" |
 //! | [`data`] | records, checkpoint, experiment metadata | docs/design.md, "Experiments and data" |
 //! | [`time`] | `ClockTrust`, `TimeStatus`, folder timestamps | docs/design.md, "Time" |
+//! | [`limits`] | phase B message bounds (`MAX_MESSAGE`, `MAX_VALUE_BYTES`, …) | docs/proposal-rpc-redesign.md 4.2 |
+//! | [`stream`] | phase B data stream: `Entry`, `Meta`, keys, batches, stored `Record`, stream items | docs/proposal-rpc-redesign.md 5.1–5.2; docs/rpc-methods.md, "Datalogger" |
 //!
 //! Time values come from [`chibio_clock`] (re-exported as [`clock`]).
 //!
@@ -47,8 +49,10 @@ pub mod error;
 pub mod fault;
 pub mod hal;
 pub mod ids;
+pub mod limits;
 pub mod safety;
 pub mod serde_util;
+pub mod stream;
 pub mod time;
 pub mod vars;
 
