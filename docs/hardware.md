@@ -464,6 +464,10 @@ board V1.3, the LaserMeasure board and the pump board **[traced]**.
 **`Side/H7` "Expansion" is the one unused connector.**
 * It is a 5-pin Mini CT, Digi-Key A98684-ND, at board position (9, 79) mm
   near the 6 V regulator **[files]**.
+* Digi-Key A98684-ND is TE/AMP **292207-5**: a vertical through-hole header
+  with **male pins**, 1.50 mm pitch. The mating cable side is the receptacle
+  housing **353908-5** (from Digi-Key's related parts; its crimp contacts are
+  not looked up yet).
 * It is in the BOM, and in `SideTop.jpg` its five pins are soldered with
   the body presumably on the underside **[files]**.
 * Nothing in the standard assembly plugs into it.
