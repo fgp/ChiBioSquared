@@ -70,6 +70,8 @@ pub struct ReactorSnapshot {
     pub led_version: LedVersion,
     pub od: f64,
     pub volume_ml: f64,
+    /// Total volume that overflowed so far (ml).
+    pub overflow_ml: f64,
     /// Vial temperature (what the IR thermometer measures).
     pub temp_c: f64,
     pub board_c: f64,
@@ -276,7 +278,8 @@ impl World {
     fn add_reactor(&mut self, slot: Slot, cfg: ReactorConfig, now: MonoTime) -> usize {
         let idx = self.reactors.len();
         let id = cfg.id.unwrap_or_else(|| generated_id(self.seed, slot, idx));
-        let state = ReactorState::new(&cfg.physics, cfg.initial_od, cfg.initial_temp_c, now);
+        let mut state = ReactorState::new(&cfg.physics, cfg.initial_od, cfg.initial_temp_c, now);
+        state.name = id.to_string();
         self.reactors.push(Reactor {
             id,
             led_version: cfg.led_version,
@@ -532,6 +535,7 @@ impl SimBackend {
             led_version: r.led_version,
             od: r.state.od,
             volume_ml: r.state.volume_ml,
+            overflow_ml: r.state.overflow_ml,
             temp_c: r.state.temp_c,
             board_c: r.state.board_c,
             ext_c: r.state.ext_c,

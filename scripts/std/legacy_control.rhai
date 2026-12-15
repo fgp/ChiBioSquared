@@ -102,6 +102,9 @@ for name in ["thermostat_on", "od_on", "zigzag_on", "light_on", "calibrate_od"] 
 }
 on(updated("legacy_control.stir_level"), "handle_stir_level");
 on(updated("legacy_control.light_level"), "handle_light_level");
+declare_event("started");                // the cycle has started
+declare_event("measured");               // the OD (and fluorescence) of this cycle is measured
+declare_event("pumped_out");             // the waste pump is done
 
 // ---- settings and set-points (the controls of the legacy UI) ----
 

@@ -286,6 +286,8 @@ fn a_restart_without_a_reboot_continues_the_segment() {
 fn restarts_after_an_unconfirmed_reboot_stay_resolvable() {
     let rig = Rig::new();
     rig.boot.store(1, Ordering::SeqCst);
+    // Not T0: virtual time runs freely while the rig's HAL starts.
+    let start = rig.clock.wall();
     run_then_crash(&rig, 130.0);
     rig.boot.store(2, Ordering::SeqCst);
     rig.trust.set(ClockTrust::Unconfirmed);
@@ -326,17 +328,10 @@ fn restarts_after_an_unconfirmed_reboot_stay_resolvable() {
         // None in the 900 s that the process was down.
         assert!(!walls.iter().any(|w| (1.0..890.0).contains(&w.seconds_since(crash))), "{walls:?}");
     }
-    // t_exp and wall time agree throughout. (Measured from the first sample,
-    // not from T0: the HAL's start-up runs on auto-advance, which takes a
-    // few virtual seconds more on a loaded machine.)
-    let probes = samples(&recs, "probe");
-    let offset = |r: &Record| {
+    // t_exp and wall time agree throughout.
+    for r in samples(&recs, "probe") {
         let t = corr.apply(r);
-        t.t_wall.seconds_since(T0) - t.t_exp
-    };
-    let first = offset(probes[0]);
-    for r in probes {
-        assert!((offset(r) - first).abs() < 5.0, "{r:?}");
+        assert!((t.t_wall.seconds_since(start) - t.t_exp).abs() < 5.0, "{r:?}");
     }
 }
 

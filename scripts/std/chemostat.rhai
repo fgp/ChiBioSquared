@@ -17,7 +17,8 @@ export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
-condition("settled");                    // still: measure now
+declare_condition("settled");            // still: measure now
+declare_event("pumped_out");             // the waste pump is done (its `done` event)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
 const FLUSH = 15.0;                      // s; as in legacy (0.25)

@@ -40,7 +40,7 @@ pub const H1_MAX_IR_AGE_S: f64 = 2.0;
 /// ... and at most `target + H1_IR_MARGIN_C`.
 pub const H1_IR_MARGIN_C: f64 = 1.0;
 /// F4: H1 targets are at most this (°C).
-pub const H1_MAX_TARGET_C: f64 = 30.0;
+pub const H1_MAX_TARGET_C: f64 = 37.0;
 /// F4 (H2): the injection is one `ETIMEDOUT` burst on exactly one executor.
 pub const H2_MAX_SECS: u64 = 60;
 
@@ -49,7 +49,7 @@ pub const H2_MAX_SECS: u64 = 60;
 pub enum HeaterClass {
     /// Heater off (asserted before each injection).
     H0,
-    /// Regulated heating (std thermostat, target <= 30 degC).
+    /// Regulated heating (std thermostat, target <= 37 degC).
     H1,
     /// The 1-second rule exception: emulated slot jam with the heater on.
     H2,
@@ -827,7 +827,7 @@ mod tests {
         assert!(tweak(&|o| o.ir_c = Some(30.9)).is_ok());
         assert!(tweak(&|o| o.heater_locked = true).is_err());
         assert!(tweak(&|o| o.heater_duty = 0.6).is_err());
-        assert!(tweak(&|o| o.target_c = 31.0).is_err());
+        assert!(tweak(&|o| o.target_c = 38.0).is_err());
         assert!(tweak(&|o| o.target_c = f64::NAN).is_err());
         // Short bursts and isolated failures do not need the duty condition.
         let mut c = cx(HeaterClass::H1);

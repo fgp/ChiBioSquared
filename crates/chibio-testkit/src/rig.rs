@@ -85,4 +85,7 @@ pub trait Rig {
     fn process_logs(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// The runner is in the calibration preamble (`on`), or has left it: script
+    /// activations there are not the scenario's (t = 0 comes after it).
+    fn preamble(&mut self, _on: bool) {}
 }

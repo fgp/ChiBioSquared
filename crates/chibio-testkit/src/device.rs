@@ -143,6 +143,8 @@ pub struct DeviceScenario {
     pub requires: Vec<String>,
     /// The scenario ends with the HAL or the stack restarted by a signal.
     pub has_hal_lockup: bool,
+    /// Runs only when `--only` names it exactly (it takes a day).
+    pub explicit: bool,
 }
 
 impl DeviceScenario {
@@ -184,6 +186,7 @@ fn sc(name: &str, set: Set, requires: &[&str], steps: Vec<Step>) -> DeviceScenar
         limit,
         requires: requires.iter().map(|s| s.to_string()).collect(),
         has_hal_lockup,
+        explicit: false,
     }
 }
 
@@ -208,7 +211,7 @@ fn stop(process: Process, hold: Duration) -> Step {
 const SETUP_H0: &str = "start-stack-stir-led";
 /// H2: the heater at duty 0.3 with a TTL of 1 s (the jam has to start within that).
 const H2_HEATER_ON: &str = "h2-heater-on-duty-0.3-ttl-1s";
-/// The std thermostat at 30 degC with the cycle in `mode off` (F4, H1).
+/// The std thermostat at 37 degC with the cycle in `mode off` (F4, H1).
 const SETUP_H1: &str = "start-stack-thermostat-30-cycle-off";
 /// How long an attachment waits for its H1 conditions.
 const H1_CONDITIONS: Duration = Duration::from_secs(600);
@@ -404,6 +407,16 @@ fn sim_scenarios() -> Vec<DeviceScenario> {
         }
         v.push(sc(&format!("sim-kill-{name}"), set, &[], vec![hook("start-stack-sim"), signal(p, Sig::Kill, secs(45)), check("recovered-v10")]));
     }
+    // Eight growing cultures, with all kinds of faults.
+    let mut s = sc("sim-experiment", set, &[], vec![hook("start-stack-sim-8"), hook("experiment-with-faults"), check("cultures-controlled")]);
+    s.limit = secs(2 * 3600);
+    v.push(s);
+    // The same for a day, the faults every hour on the next reactor; keeps its data.
+    // Only with `--only sim-day`.
+    let mut s = sc("sim-day", set, &[], vec![hook("start-stack-sim-8-keep"), hook("day-with-faults"), check("cultures-controlled")]);
+    s.limit = secs(26 * 3600);
+    s.explicit = true;
+    v.push(s);
     v
 }
 
@@ -696,7 +709,10 @@ impl<'a> Campaign<'a> {
                 result = Err(e);
                 break;
             }
-            let list: Vec<_> = catalogue(*set).into_iter().filter(|s| self.cfg.only.as_deref().is_none_or(|o| o.split(',').any(|o| s.name.contains(o.trim())))).collect();
+            let list: Vec<_> = catalogue(*set).into_iter().filter(|s| match self.cfg.only.as_deref() {
+                    None => !s.explicit,
+                    Some(o) => o.split(',').any(|o| if s.explicit { s.name == o.trim() } else { s.name.contains(o.trim()) }),
+                }).collect();
             self.say(format!("== {} ({} scenarios, mode {:?})", set.name(), list.len(), self.cfg.mode));
             for s in list {
                 let r = self.run_scenario(&s);

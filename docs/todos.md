@@ -8,19 +8,19 @@ from the text; those need the user's sign-off (CLAUDE.md).
 ## Before production use
 
 ### Cutover: retire the legacy stack on the device
-Partly done. The legacy service was renamed to `chibio-legacy.service` and
-disabled on 2026-12-10, so the device boots with neither stack running;
-`deploy/chibio-control.service` and `deploy/chibio-web.service` are
-installed there but disabled. Left to do, each step with the user's
-permission: enable the two units, test the rollback (disable the new units,
-enable the old one), update `/root/chibio` from `legacy` to `master`.
+Mostly done. The legacy service was renamed to `chibio-legacy.service` and
+disabled on 2026-12-10; `/root/chibio` holds the deployed software instead
+of a checkout of `legacy` since 2026-12-12; `chibiosq.service` and
+`chibiosq-web.service` are enabled since 2026-12-14, so the device boots
+into the new stack. Left to do, with the user's permission: test the
+rollback (disable the new units, enable the old one).
 The procedure is not written down yet;
 it belongs in docs/usermanual.md, "System setup notes". (Refactoring plan
 §8, 2026-12-09.)
 
-### Exercise set-points above 35 °C on the device
+### Exercise set-points above 37 °C on the device
 The limits are a cap of 65 °C and a cut-off at 70 °C,
-but set-points above 35 °C have not been exercised. They need the user
+but set-points above 37 °C have not been exercised. They need the user
 present.
 
 ### Device tests that need the user
@@ -231,6 +231,20 @@ the control API. The same file hard-codes the manual stir level 0.5
 (`:68`), the LED, band, gain and step lists and "about 10 s" (`:222`):
 serve them (measurement options, session TTL) from the backend.
 (Post-merge review, 2026-12-10.)
+
+### Show when an output was not applied
+The adapters keep the last error per output (`AdapterStatus.errors` in
+`crates/chibio-control/src/adapters/mod.rs`, e.g. `acquire`: "STIR is
+leased by …"), but nothing exports it: it only reaches the reactor's log as
+`adapter HAL operation failed`. Meanwhile the manual panel and the dashboard
+show the stored value ("manual (this page) 0.50") as if the hardware had it.
+Reproduced on the simulator by holding STIR with `chibio-hal-client set`
+while switching the stirrer on from the web UI: the store said 0.73 and the
+HAL kept the other holder's level until its lease ended. Export the per-output
+errors in `ReactorStatus` (a `chibio-api` contract change: needs sign-off)
+and show them next to the output in the web UI. Best done in or after the
+RPC redesign (WP8), which rewrites the web's backend connection.
+(fix-webui, 2026-12-15.)
 
 ### Overall health from the backend
 `web/app/main.js:67-76` ("System OK / n processes down"),

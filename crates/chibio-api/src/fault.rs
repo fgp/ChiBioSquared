@@ -413,6 +413,8 @@ pub struct SimSnapshot {
     /// True culture density.
     pub od: f64,
     pub volume_ml: f64,
+    /// Total volume that overflowed (spilled out of the vial) so far, ml.
+    pub overflow_ml: f64,
     /// True vial temperature (what the IR thermometer measures), °C.
     pub temp_c: f64,
     pub board_c: f64,

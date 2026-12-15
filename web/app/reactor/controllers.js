@@ -8,7 +8,7 @@
 
 import { html, useState } from '../lib.js';
 import { post, put, describe } from '../api.js';
-import { Action, Badge, Banner, KV, toast } from '../ui.js';
+import { Action, Badge, Banner, KV, toast, useDraft } from '../ui.js';
 import { val } from '../store.js';
 import { isActive, ScriptBadge } from '../states.js';
 import { href } from '../main.js';
@@ -22,15 +22,16 @@ const meta = (r, name) => r.vars?.[name]?.meta;
 
 /** An input for variable `name`, from its metadata; writes on change. */
 function Field({ r, name }) {
-  const [draft, setDraft] = useState(null); // hooks before any early return
+  const v = val(r, name);
+  const dr = useDraft(v); // hooks before any early return
+  const draft = dr.text;
+  const setDraft = (t) => (t == null ? dr.reset() : dr.edit(t));
   const m = meta(r, name);
   if (!m) return null;
-  const v = val(r, name);
   const lab = m.label || name;
   const write = async (x) => {
-    try { await put(`/reactors/${rid(r)}/variables/${name}`, { value: x }); }
-    catch (e) { toast(`${lab}: ${describe(e)}`, 'error'); }
-    finally { setDraft(null); }
+    try { const res = await put(`/reactors/${rid(r)}/variables/${name}`, { value: x }); dr.sent(res.value); }
+    catch (e) { toast(`${lab}: ${describe(e)}`, 'error'); dr.reset(); }
   };
   const unit = m.unit ? html`<span class="muted ct-unit">${m.unit}</span>` : null;
   const range = m.min != null && m.max != null ? `range ${m.min} … ${m.max}` : '';

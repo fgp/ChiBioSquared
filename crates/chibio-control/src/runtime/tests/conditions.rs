@@ -1,11 +1,12 @@
-//! Conditions (docs/controlscripts.md, "Conditions"): `condition`,
+//! Conditions (docs/controlscripts.md, "Conditions"): `declare_condition`,
 //! `hold`, `release`, `on(released(..))`.
 
 use super::*;
 
 /// Emits `o.go` at 1 s and then every minute; logs the releases.
 const OWNER: &str = r#"
-condition("go");
+declare_condition("go");
+declare_event("again");
 on(after(1.0), "handle_go");
 on(event("o.again"), "handle_go");
 on(released("go"), "handle_released");
@@ -165,7 +166,7 @@ fn emitting_a_held_condition_is_an_error() {
 
 #[test]
 fn a_condition_can_be_emitted_with_a_delay() {
-    let o = r#"condition("go"); on(after(1.0), "start"); on(released("go"), "end"); state.log = [];
+    let o = r#"declare_condition("go"); on(after(1.0), "start"); on(released("go"), "end"); state.log = [];
                fn start(info) { emit_after(5.0, "go", 1); }
                fn end(info) { state.log.push(now()); }"#;
     let h = run(&[("o", o)]);
@@ -214,25 +215,25 @@ fn a_restart_releases() {
 fn misuse_is_refused() {
     let h = harness();
     for (src, want) in [
-        (r#"condition("x");"#, "on(released(\"x\"), ..) is missing"),
-        (r#"on(released("x"), "h"); fn h(info) {}"#, "no such condition"),
-        (r#"condition("x"); condition("x");"#, "declared twice"),
-        (r#"condition("failed");"#, "not a valid event name"),
-        (r#"condition("x"); on(released("t.x"), "h"); fn h(info) {}"#, "short name"),
+        (r#"declare_condition("x");"#, "on(released(\"x\"), ..) is missing"),
+        (r#"on(released("x"), "h"); fn h(info) {}"#, "no such declare_condition"),
+        (r#"declare_condition("x"); declare_condition("x");"#, "declared twice"),
+        (r#"declare_condition("failed");"#, "not a valid event name"),
+        (r#"declare_condition("x"); on(released("t.x"), "h"); fn h(info) {}"#, "short name"),
         (r#"on(expired("x"), "h"); fn h(info) {}"#, "full name"),
     ] {
         let e = h.load(&[("t", src)]).unwrap_err().to_string();
         assert!(e.contains(want), "{src}: {e}");
     }
-    let owner = r#"condition("x"); own(["pump1"]); on(released("x"), "h"); on(after(1.0), "h"); on(event("t.plain"), "p");
+    let owner = r#"declare_condition("x"); declare_event("plain"); own(["pump1"]); on(released("x"), "h"); on(after(1.0), "h"); on(event("t.plain"), "p");
                    fn h(info) { CALL } fn p(info) { hold("t.plain", 1.0); }"#;
     for (call, want) in [
         (r#"hold("t.x", 1.0)"#, "only possible in a handler"),
         (r#"hold("t.x", 0)"#, "seconds must be"),
         (r#"emit("plain")"#, "only possible in a handler"), // in `p`
-        (r#"condition("y")"#, "top level"),
+        (r#"declare_condition("y")"#, "top level"),
         (r#"pump_run("pump1", 1.0, #{ done: "x" })"#, "is a condition"),
-        (r#"is_held("y")"#, "no such condition"),
+        (r#"is_held("y")"#, "no such declare_condition"),
         (r#"emit("x"); emit("x")"#, "has not been released"),
     ] {
         let h = run(&[("t", &owner.replace("CALL", call))]);
@@ -247,7 +248,8 @@ fn misuse_is_refused() {
 #[test]
 fn a_clearing_tick_drops_what_is_older() {
     const O: &str = r#"
-        condition("go");
+        declare_condition("go");
+        declare_event("plain");
         on(every(60.0), "tick", #{ clear_events: true });
         on(every(45.0), "other");
         on(released("go"), "done");

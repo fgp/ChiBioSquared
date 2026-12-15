@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

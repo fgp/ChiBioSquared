@@ -808,7 +808,7 @@ impl<B: Backend> Inner<B> {
     pub(crate) fn unconfirmed_after_paused_write(&self, st: &mut State, slot: Slot) {
         let now = self.now();
         let grace = self.cfg.watchdog.boot_wait + std::time::Duration::from_secs(10);
-        st.mark_unconfirmed(slot, now, Some(grace), "write completed during the watchdog pause");
+        st.mark_unconfirmed(slot, now, grace, "write completed during the watchdog pause");
     }
 
     /// The safety pass (front of the queue): interlock read if due, then
@@ -1007,7 +1007,7 @@ impl<B: Backend> Inner<B> {
                 if !matches!(e, BackendError::Mux { .. }) {
                     let _ = self.off_or_escalate(sb, slot, hazard, "init failed");
                 } else if let Some(g) = hazard {
-                    self.lock().mark_unconfirmed(slot, now, Some(g), "init failed (bus unusable)");
+                    self.lock().mark_unconfirmed(slot, now, g, "init failed (bus unusable)");
                 }
                 Err(HalError::Faulted {
                     device_id: id.clone(),
@@ -1061,15 +1061,11 @@ impl<B: Backend> Inner<B> {
             if inner.slot_jammed(slot) {
                 // The jam path saw only the bookkeeping left after this
                 // all-off dropped it, so it may have judged the slot cold.
-                // Outputs that were on are unconfirmed: keep the slot hot and
-                // escalate (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
+                // Outputs that were on are unconfirmed: escalate (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
                 if let Some(g) = hazard {
                     let now = inner.now();
                     let mut st = inner.lock();
-                    if let Some(crate::state::SlotKind::Jammed { hot, .. }) = st.slots.get_mut(&slot) {
-                        *hot = true;
-                    }
-                    st.mark_unconfirmed(slot, now, Some(g), "all-off skipped: the slot jammed meanwhile");
+                    st.mark_unconfirmed(slot, now, g, "all-off skipped: the slot jammed meanwhile");
                     return Err(HalError::Bus {
                         message: "the slot jammed before the all-off ran; outputs may be on (power cycle scheduled unless an off succeeds)".into(),
                     });

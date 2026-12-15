@@ -2,7 +2,7 @@
 // app.py:839-915 on `legacy`; cited in the block comments as "app.py:NNN").
 //
 // A PI controller, run every 30 s while the script is active; it also
-// reports `thermostat.thermalized` (the temperature has reached the target).
+// reports `thermostat.thermalized` (the temperature has reached the current target).
 //
 // Intended deviations from legacy:
 //   * The legacy on/off switch (`Thermostat.ON`) is the script's activation;
@@ -38,12 +38,13 @@ export("target", #{ unit: "°C", min: 0.0, max: 65.0, default: 37.0,
                     label: "Target temperature", group: "Temperature", plot: "Temperature", overview: true, step: 0.5, precision: 1,
                     description: "Culture temperature set-point" });
 export("thermalized", #{ default: false, persist: false, label: "At target", group: "Status",
-                         description: "the temperature has been at the target for the hold time" });
+                         description: "the temperature has reached the target" });
 
 const PERIOD = 30.0;         // control period = legacy `Thermostat.cycleTime` (s)
 const BLIND_DECAY = 0.02;    // integral decrease per run without a usable reading
 const THERMALIZED_TOL = 0.5;      // deg C
-const THERMALIZED_HOLD_S = 300.0; // s
+const THERMALIZED_READINGS = 3;   // readings in a row within the tolerance
+const THERMALIZED_GAP_S = 300.0;  // reset after this long without a usable reading, s
 const THERMALIZED_TAU_S = 120.0;  // time constant of the IR filter, s (0: no filter)
 on(every(PERIOD), "handle_tick");
 
@@ -53,7 +54,8 @@ state.reading = false;       // a reading has been started and has not arrived y
 state.last_good_t = -1.0;    // experiment time of the last usable reading (< 0: none)
 state.faults = 0;            // consecutive runs without a usable reading
 state.ir_smooth = 0.0;       // the filtered IR temperature (valid once last_good_t >= 0)
-state.in_since = -1.0;       // experiment time since which ir_smooth was within the tolerance (< 0: not)
+state.in_tolerance = 0;      // consecutive readings with ir_smooth within the tolerance of the target
+state.thermalized_target = -1.0; // the target that the temperature has reached (< 0: none)
 
 // Read the IR thermometer. Legacy: `MeasureTemp(M, 'IR')`, app.py:852.
 fn handle_tick(info) {
@@ -84,11 +86,13 @@ fn control(ir, glitch) {
     let have_last = state.last_good_t >= 0.0;
     let age = now() - state.last_good_t;  // since the last usable reading
 
-    // The temperature is unknown for too long: the hold restarts. A few missed readings,
-    // a pause or a restart do not matter.
-    if age > THERMALIZED_HOLD_S {
+    // Not thermalized any more: the target has changed, or the temperature is unknown for
+    // too long (a few missed readings, a pause or a restart do not matter). If the
+    // temperature fits the new target too, this run sets it again (see below).
+    if age > THERMALIZED_GAP_S { state.in_tolerance = 0; }
+    if thermostat.target != state.thermalized_target || age > THERMALIZED_GAP_S {
         thermostat.thermalized = false;
-        state.in_since = -1.0;
+        state.thermalized_target = -1.0;
     }
 
     // Blind run: no reading, or the HAL's glitch filter replaced it by the
@@ -157,15 +161,17 @@ fn control(ir, glitch) {
         state.ir_smooth = ir;
     }
 
-    // thermalized: the smoothed temperature has been within the tolerance of
-    // the target for the hold time. A target change needs no special case
-    // (the new target is far from ir_smooth). New in the rewrite
-    // (`od` waits for it to calibrate).
+    // thermalized: the smoothed temperature was within the tolerance of the
+    // target for a few readings in a row. It then stays true until the target
+    // changes, also if the temperature wanders off. New in the rewrite (`od` waits for
+    // it to calibrate).
     if (state.ir_smooth - target).abs() > THERMALIZED_TOL {
-        state.in_since = -1.0;
-        thermostat.thermalized = false;
-    } else {
-        if state.in_since < 0.0 { state.in_since = now(); }
-        thermostat.thermalized = now() - state.in_since >= THERMALIZED_HOLD_S;
+        state.in_tolerance = 0;
+    } else if state.in_tolerance < THERMALIZED_READINGS {
+        state.in_tolerance += 1;
+    }
+    if state.in_tolerance >= THERMALIZED_READINGS {
+        thermostat.thermalized = true;
+        state.thermalized_target = target;
     }
 }

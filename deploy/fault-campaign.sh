@@ -145,7 +145,7 @@ MODE=$1; D=$2; S=$3
 echo "host: $(hostname) $(date -Is)"
 # The legacy service is stopped at the start of the work and left stopped (skill, section 5).
 if systemctl is-active --quiet chibio-legacy; then echo "stopping the legacy service (chibio-legacy)"; systemctl stop chibio-legacy; fi
-if systemctl is-active --quiet chibio-control; then echo "STOP: chibio-control is active; stop it (or ask) first"; exit 20; fi
+if systemctl is-active --quiet chibiosq; then echo "STOP: chibiosq is active; stop it (or ask) first"; exit 20; fi
 # A running chibio-web (it never touches the bus) is left alone.
 others=$(pgrep -a 'chibio-|app.py|gunicorn' | grep -v "$D/bin/chibio-fault" | grep -v ' [^ ]*/chibio-web ' || true)
 if [ -n "$others" ]; then echo "STOP: other chibio processes are running:"; echo "$others"; exit 21; fi

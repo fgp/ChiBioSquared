@@ -176,23 +176,22 @@ fn dilution_lowers_od_in_proportion_to_pump_time() {
     }
     let mut a = open(&sim, Slot::M0);
     let mut b = open(&sim, Slot::M1);
-    // 4 s vs 8 s of medium inflow (0.5 ml/s into 20 ml), with waste out.
-    for (s, t) in [(&mut a, 4), (&mut b, 8)] {
+    // 1 s vs 2 s of medium inflow (4 ml/s into 20 ml), with waste out.
+    for s in [&mut a, &mut b] {
         s.set_pump(PumpId::P1, PumpDrive::Forward).unwrap();
         s.set_pump(PumpId::P2, PumpDrive::Forward).unwrap();
-        let _ = t;
     }
-    c.advance(secs(4));
+    c.advance(secs(1));
     a.set_pump(PumpId::P1, PumpDrive::Off).unwrap();
     a.set_pump(PumpId::P2, PumpDrive::Off).unwrap();
-    c.advance(secs(4));
+    c.advance(secs(1));
     b.set_pump(PumpId::P1, PumpDrive::Off).unwrap();
     b.set_pump(PumpId::P2, PumpDrive::Off).unwrap();
     let oa = sim.snapshot(Slot::M0).unwrap();
     let ob = sim.snapshot(Slot::M1).unwrap();
-    // Growth over 8 s is ~0.2 %, negligible; 2 ml in 20 ml -> ~0.9, 4 ml -> ~0.82.
-    assert!(oa.od < 0.95 && oa.od > 0.85, "{}", oa.od);
-    assert!(ob.od < oa.od - 0.05 && ob.od > 0.75, "{}", ob.od);
+    // Growth is negligible; 4 ml in 20 ml -> ~0.82, 8 ml -> ~0.67.
+    assert!(oa.od < 0.9 && oa.od > 0.75, "{}", oa.od);
+    assert!(ob.od < oa.od - 0.05 && ob.od > 0.6, "{}", ob.od);
     assert!(oa.volume_ml <= 20.0 + 1e-9 && ob.volume_ml >= 19.0 - 1e-9);
     // Pump drive is part of the truth snapshot.
     assert_eq!(oa.pumps, [PumpDrive::Off; 4]);
@@ -334,7 +333,7 @@ fn closed_loop_turbidostat_holds_od_for_24_hours() {
             pulses += 1;
             slot.set_pump(PumpId::P1, PumpDrive::Forward).unwrap();
             slot.set_pump(PumpId::P2, PumpDrive::Forward).unwrap();
-            clock.sleep(secs(2));
+            clock.sleep(Duration::from_millis(250)); // 1 ml
             slot.set_pump(PumpId::P1, PumpDrive::Off).unwrap();
             slot.set_pump(PumpId::P2, PumpDrive::Off).unwrap();
         }

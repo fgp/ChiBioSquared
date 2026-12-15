@@ -6,16 +6,27 @@ needs(["chemostat", "od"]);
 own(["chemostat.pump1_rate", "chemostat.pump2_rate"]);
 export("target", #{ direction: "bidirectional", default: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
 export("volume", #{ direction: "input", default: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
-
-const MAX_DOSE = 5.0;                    // ml of medium per cycle (legacy: 4.8). Against overflows when the OD is wrong.
+// At most 5 ml (legacy: 4.8): against overflows when the OD is wrong.
+export("dose_limit", #{ direction: "input", default: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
+                        description: "the most medium pumped per cycle" });
 
 state.last_od = 0.0;
 state.last_time = -1.0;                  // none yet
 state.integral1 = 0.0;
 state.integral2 = 0.0;
+state.od = 0.0;                          // the reading being regulated
+
+// A new OD goes out as the condition od_updated, and is regulated once that is
+// released: scripts that adjust the target for this reading (the zigzag) do so
+// first, as in legacy, where RegulateOD calls Zigzag before it regulates.
+// updated("od.value") alone would not do: the handlers of different scripts run
+// in parallel, so the new target might come before or after we read it. Only a
+// condition, not a plain event, tells us when every subscriber has handled it.
+declare_condition("od_updated");
 
 on(event("chemostat.settled"), "handle_settled");
 on(updated("od.value"),   "handle_od");
+on(released("od_updated"), "handle_regulate");
 
 fn handle_settled(info) {
     chemostat.pump1_rate = 0.0;          // no OD, no medium
@@ -24,12 +35,22 @@ fn handle_settled(info) {
 }
 
 fn handle_od(info, value) {
+    if is_held("od_updated") {           // the last reading is not regulated yet: skip this one
+        release("chemostat.settled");
+        return;
+    }
+    state.od = value;
+    emit("od_updated", value);
+}
+
+fn handle_regulate(info) {
     release("chemostat.settled");
+    let value = state.od;
     let full = 60.0 * chemostat.flow;    // ml/min when a pump runs all the time
     let rate = 0.0;
     let dt = now() - state.last_time;
     if state.last_time >= 0.0 && dt > 0.0 {
-        rate = clamp(regulate(value, value - state.last_od, dt) * full, 0.0, MAX_DOSE / chemostat.cycle);
+        rate = clamp(regulate(value, value - state.last_od, dt) * full, 0.0, turbidostat.dose_limit / chemostat.cycle);
     }
     state.last_od = value;
     state.last_time = now();

@@ -118,6 +118,15 @@ impl Rig {
         self.thermalized()
     }
 
+    /// After 15 readings of 30 at the target 30.
+    fn thermalized_at_30() -> Self {
+        let mut r = Rig::new(0.0, -1.0);
+        for _ in 0..15 {
+            r.step(Some(30.0));
+        }
+        assert!(r.thermalized());
+        r
+    }
     fn thermalized(&self) -> bool {
         self.h.get("thermostat.thermalized") == Value::Bool(true)
     }
@@ -224,70 +233,60 @@ fn thermostat_blind_runs_and_usable_readings() {
 }
 
 /// `thermalized` (the IIR-smoothed temperature within 0.5 deg C of the
-/// target for 300 s; tau 120 s), runs 30 s apart. The target is 30.
+/// target for 3 readings in a row; tau 120 s), runs 30 s apart. The target is 30.
 #[test]
-fn thermalized_hold_time_is_respected() {
+fn thermalized_after_three_readings() {
     let mut r = Rig::new(0.0, -1.0);
-    // The first usable reading initialises the filter and starts the hold.
+    // The first usable reading initialises the filter and counts.
     assert!(!r.step(Some(30.1)));
     assert_eq!(r.mem("ir_smooth"), 30.1);
-    for _ in 0..9 {
-        assert!(!r.step(Some(30.1))); // 30 .. 270 s
-    }
-    assert!(r.step(Some(30.1))); // 300 s: the hold is inclusive
-    assert!(r.step(Some(30.1)));
-}
-
-#[test]
-fn thermalized_survives_single_outliers() {
-    for outlier in [1.0, -1.0] {
-        let mut r = Rig::new(0.0, -1.0);
-        for _ in 0..15 {
-            r.step(Some(30.0));
-        }
-        assert!(r.thermalized());
-        // One reading 1 deg C off: a = 1 - exp(-30/120) = 0.22, smooth moves 0.22 < tol.
-        assert!(r.step(Some(30.0 + outlier)), "outlier {outlier}");
-        assert!((r.mem("ir_smooth") - 30.0).abs() < 0.25);
-        assert!(r.step(Some(30.0)));
-        // Two in a row (0.22 + 0.17 = 0.39) are still within 0.5.
-        assert!(r.step(Some(30.0 + outlier)));
-        assert!(r.step(Some(30.0 + outlier)));
-    }
-}
-
-#[test]
-fn thermalized_sustained_offset_clears_it() {
-    let mut r = Rig::new(0.0, -1.0);
-    for _ in 0..15 {
-        r.step(Some(30.0));
-    }
-    assert!(r.thermalized());
-    // +1 deg C for good: smooth goes 30 -> 30.22 -> 30.39 -> 30.52; the lag
-    // keeps it true for two runs.
-    assert!(r.step(Some(31.0)));
-    assert!(r.step(Some(31.0)));
-    assert!(!r.step(Some(31.0)));
-    assert_eq!(r.mem("in_since"), -1.0);
-    // Back at the target: false until smooth is within the tolerance again
-    // and has then held for the hold time.
+    // A reading that puts it out of bounds starts the count again ...
+    assert!(!r.step(Some(40.0)));
+    assert_eq!(r.mem("in_tolerance"), 0.0);
     let mut n = 0;
-    while !r.step(Some(30.0)) {
+    while r.mem("in_tolerance") == 0.0 {
+        assert!(!r.step(Some(29.0)));
         n += 1;
-        assert!(n < 40, "never recovers");
+        assert!(n < 20, "never within bounds");
     }
-    assert!(n >= 10, "recovered after {n} runs, the hold is 10 runs");
+    // ... and a missing one does not count.
+    assert!(!r.step(None));
+    assert!(!r.step(Some(30.0)));
+    assert!(r.step(Some(30.0)));
+    assert_eq!(r.mem("thermalized_target"), 30.0);
+}
+
+#[test]
+fn thermalized_stays_when_the_temperature_wanders_off() {
+    let mut r = Rig::thermalized_at_30();
+    for _ in 0..30 {
+        assert!(r.step(Some(33.0)));
+    }
+    assert_eq!(r.mem("in_tolerance"), 0.0);
+    // A new target counts from zero, also if it is changed back.
+    assert!(r.api("thermostat.target", 29.8));
+    assert!(!r.step(Some(33.0)));
+    assert!(r.api("thermostat.target", 30.0));
+    assert!(!r.step(Some(33.0)));
+}
+
+#[test]
+fn thermalized_survives_a_small_target_change() {
+    let mut r = Rig::thermalized_at_30();
+    assert!(r.api("thermostat.target", 30.4));
+    assert!(r.step(Some(30.0)), "still within bounds: true in the same run");
+    assert_eq!(r.mem("thermalized_target"), 30.4);
+    // Without a reading the change resets it; the next reading sets it again.
+    assert!(r.api("thermostat.target", 30.0));
+    assert!(!r.step(None));
+    assert!(r.step(Some(30.0)));
 }
 
 #[test]
 fn thermalized_after_a_target_change_needs_the_temperature_to_arrive() {
-    let mut r = Rig::new(0.0, -1.0);
-    for _ in 0..15 {
-        r.step(Some(30.0));
-    }
-    assert!(r.thermalized());
+    let mut r = Rig::thermalized_at_30();
     // Target 33 while the temperature is still 30: false at once, and the
-    // temperature rising to 33 takes the filter's lag plus the hold.
+    // temperature rising to 33 takes the filter's lag plus three readings.
     assert!(r.api("thermostat.target", 33.0));
     assert!(!r.step(Some(30.0)));
     let mut ir = 30.0;
@@ -297,10 +296,10 @@ fn thermalized_after_a_target_change_needs_the_temperature_to_arrive() {
         let th = r.step(Some(ir));
         if (r.mem("ir_smooth") - 33.0).abs() <= 0.5 && first_in.is_none() {
             first_in = Some(k);
-            assert!(!th, "not yet held");
+            assert!(!th, "only one reading");
         }
         if th {
-            assert!(k >= first_in.unwrap() + 10, "k {k}, first {first_in:?}");
+            assert!(k == first_in.unwrap() + 2, "k {k}, first {first_in:?}");
             assert!((r.mem("ir_smooth") - 33.0).abs() <= 0.5);
             return;
         }
@@ -310,26 +309,20 @@ fn thermalized_after_a_target_change_needs_the_temperature_to_arrive() {
 
 #[test]
 fn thermalized_on_a_blind_run() {
-    let mut r = Rig::new(0.0, -1.0);
-    for _ in 0..15 {
-        r.step(Some(30.0));
-    }
-    assert!(r.thermalized());
+    let mut r = Rig::thermalized_at_30();
     // A blind run changes nothing, a glitch (the HAL's replacement value) neither.
     assert!(r.step(None));
     assert!(r.step_g(Some(30.0), true));
-    assert_eq!((r.mem("ir_smooth"), r.mem("in_since"), r.faults()), (30.0, 0.0, 2.0));
+    assert_eq!((r.mem("ir_smooth"), r.mem("in_tolerance"), r.faults()), (30.0, 3.0, 2.0));
     assert!(r.step(Some(30.0)));
-    // Without a reading for longer than the hold time (300 s): false.
+    // Without a reading for longer than 300 s: false.
     for _ in 0..10 {
         assert!(r.step(None));
     }
     assert!(!r.step(None));
-    // The hold restarts with the next usable reading.
+    // It takes three readings again.
     assert!(!r.step(Some(30.0)));
-    for _ in 0..9 {
-        assert!(!r.step(Some(30.0)));
-    }
+    assert!(!r.step(Some(30.0)));
     assert!(r.step(Some(30.0)));
 }
 
@@ -560,6 +553,7 @@ fn timed_actions_report_their_end() {
     let s = sim(PhysicsParams::default(), 0.3, 21);
     let src = r#"
         own(["led_d", "uv", "pump3"]);
+        declare_event("lit"); declare_event("dosed"); declare_event("bad");
         export("log", #{ default: "" });
         on(after(1.0), "handle_tick");   // after the adapters took the lease
         on(event("t.lit"), "handle_lit");
@@ -630,6 +624,7 @@ fn a_timed_action_ending_early_warns() {
         "t",
         r#"
         own(["led_d"]);
+        declare_event("lit");
         export("n", #{ default: 0 });
         on(after(1.0), "handle_tick");
         on(event("t.lit"), "handle_lit");
@@ -678,16 +673,15 @@ fn thermalized_in_the_simulation() {
     s.sim.set_temp(Slot::M0, 30.0);
     s.start(&["thermostat"], &[("thermostat.target", Value::Float(30.0))]);
     let th = |s: &Sim| s.store.get("thermostat.thermalized").unwrap() == Value::Bool(true);
-    // The hold is 300 s: runs at 0 (starts false) ... 300.
-    s.run_for(250.0);
+    // Three readings: at 0, 30 and 60 s.
+    s.run_for(45.0);
     assert!(!th(&s));
-    s.run_for(100.0);
-    assert!(th(&s), "held for 300 s");
-    // Deactivation: false at once (not persisted) and the first run after the
+    s.run_for(30.0);
+    assert!(th(&s), "three readings");
+    // Deactivation: false at once (`persist: false`) and the first run after the
     // next activation starts from false although the temperature is fine.
     s.host.deactivate("thermostat", "user").unwrap();
     assert!(!th(&s));
-    assert!(!s.host.snapshot().values.contains_key(&"thermostat.thermalized".parse().unwrap()));
     s.host.activate("thermostat").unwrap();
     s.run_for(1.0);
     assert!(!th(&s));
@@ -700,7 +694,7 @@ fn thermalized_in_the_simulation() {
 /// changes. The approach is not a plateau
 /// but slow: the legacy PI constants (integral 0.0005/s, P 0.25) against a
 /// plant with a 300 s time constant need about 20 min to bring the IR within
-/// 0.5 C (it passes 34.4 C at about 10 min), plus the 300 s hold.
+/// 0.5 C (it passes 34.4 C at about 10 min), plus the filter's lag.
 #[test]
 fn a_fresh_simulation_thermalizes() {
     for seed in [1, 5, 9] {
@@ -810,7 +804,10 @@ fn legacy_control_regulation_matches_legacy_vectors() {
 #[test]
 fn zigzag_matches_legacy_vectors() {
     let od = r#"export("value", #{ default: 0.0, direction: "bidirectional" });"#;
-    let turbidostat = r#"export("target", #{ default: 0.5, direction: "bidirectional" });"#;
+    let turbidostat = r#"export("target", #{ default: 0.5, direction: "bidirectional" });
+        declare_condition("od_updated");
+        on(updated("od.value"), "od"); on(released("od_updated"), "done");
+        fn od(info, v) { emit("od_updated", v); } fn done(info) {}"#;
     let v = vectors("zigzag");
     let (mut errs, mut steps) = (Vec::new(), 0);
     for case in v["cases"].as_array().unwrap() {

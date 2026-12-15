@@ -78,7 +78,8 @@ process.
 | `needs(["name", ...])` | scripts that must be attached together with this one (2.2) |
 | `own(["ns", ...])` | the raw resource namespaces, and the variables of other scripts, that the script controls while it is active (section 4.3) |
 | `export("name", meta)` | declares the variable or event `<script>.<name>` (2.1) |
-| `condition("name")` | an event of this script that other scripts can hold (section 3.6) |
+| `declare_event("name")` | an event `<script>.<name>` that this script emits, with `emit` / `emit_after` or as the `done` event of a timed action (section 3.1) |
+| `declare_condition("name")` | an event of this script that other scripts can hold (section 3.6) |
 | `on(event, "handler")` | registers a handler for a timer or an event (section 3) |
 | `on(activate, "handler")` | declares the activation check (section 8); at most once |
 | `persist.x = default;` / `state.x = default;` | declares a field of the private memory (section 6) |
@@ -144,7 +145,7 @@ time it needs it.
 | `min`, `max` | number | none | inclusive range, numbers only; enforced on every write |
 | `direction` | `"input"`, `"output"` or `"bidirectional"` | `"output"` | who sets the variable, see above |
 | `record` | bool | `false` | the value is part of the sample records (section 5, "Recording") |
-| `persist` | bool | `true` | the value is saved in checkpoints and restored after a restart; with `false` an output or bidirectional variable also goes back to its default at every deactivation (section 6) |
+| `persist` | bool | `true` | with `false` an output or bidirectional variable goes back to its default when its script is switched off, and an input after a restart of the reactor process (section 6) |
 | `role` | string | none | only `"temperature_setpoint"`: the variable must be a float, and its range and default are clamped into the set-point cap (0 to 65 °C, hard-coded). A write above the cap is rejected, from scripts and from the API alike |
 | `description` | string | none | a sentence for the UI |
 | `label` | string | none | short display name ("OD target"); the UI falls back to the variable's name |
@@ -172,8 +173,13 @@ The standard scripts give every export a `label` and a `group`.
   set, so `chemostat.pump1_rate` is an error without it. `needs` does
   not order or activate anything.
 
-**The library** is every `*.rhai` file under the reactor's script directory
-(up to three directory levels, hidden files skipped), each loaded alone
+**The library** is every `*.rhai` file under the supervisor's two script
+directories, the system script directory (the shipped scripts; optional,
+`--system-script-dir` or `CHIBIO_SYSTEM_SCRIPT_DIR`) and the user's
+(`--script-dir`, default `<data-dir>/scripts`), up to three directory
+levels, hidden files skipped. A library path is looked up in the system
+directory first; a user file with the path of a system file is not listed
+and never used (nor copied into an experiment). Each file is loaded alone
 and without side effects. An entry carries the path, title, description,
 `standard`, `needs`, the owned resources, and the exports with
 their full metadata. A file that does not load is listed with its error.
@@ -191,6 +197,7 @@ experiment was created refuses the join.
 | no scripts; a name used twice | error |
 | a script that cannot be read or does not load (syntax, top-level rules, invalid name); a library path that is absolute or contains `..` | error |
 | a `needs` entry that is not in the set | error |
+| `on(event("<s>.<name>"), ..)` for a script `s` in the set that declares no such event (with `declare_event`, `declare_condition` or an event export); `on(expired("<s>.<name>"), ..)` where `name` is not a condition of `s` | error |
 | two or more scripts own the same resource | warning: only one of them can be active at a time |
 
 A join with errors is refused. Ownership conflicts are warnings because
@@ -242,7 +249,24 @@ Named events come from three places:
 In all cases the event is called `<script>.<name>` after the script that
 made the call or the export. `name` matches `[a-z][a-z0-9_]{0,31}`; `failed` and
 `stopped` are reserved. `emit` and `emit_after` are available in handlers
-only. There is no way to cancel a single event or one-shot; a timer can drop
+only.
+
+**Events are declared.** A script declares each event it emits, and each
+`done` event of its timed actions, at the top level:
+
+```rhai
+declare_event("pumped_out");      // a plain event
+declare_condition("settled");     // an event that others can hold (section 3.6)
+```
+
+Emitting an undeclared name, or naming one as `done`, is an error of
+that run. A name is declared once: as an event, a condition or an event
+export (`export("name", #{ type: "event" })`, the user's buttons; those are
+visible in the UI, declared events are not). Subscriptions are checked
+at the join: `on(event("<s>.<name>"), ..)` for a script `s` in the set
+that declares no such event is an error (section 2.2), so a typo does not
+leave a handler that never runs. Scripts that are not in the set may
+still be subscribed to. There is no way to cancel a single event or one-shot; a timer can drop
 all of them (section 3.7).
 
 **Events can carry arguments**, and so can one-shots: the handler gets them
@@ -399,7 +423,7 @@ each other. Here the stirrer pauses until everyone has measured:
 
 ```rhai
 // stirring.rhai
-condition("settled");                                    // top level
+declare_condition("settled");                            // top level
 on(released("settled"), "handle_measured");              // top level
 
 fn handle_settled(info)  { emit("settled"); }            // the stirrer has been off for 5 s
@@ -420,7 +444,7 @@ fn handle_od(info, result) {
 }
 ```
 
-* **Declaration.** `condition("name")` at the top level of the owner, with at
+* **Declaration.** `declare_condition("name")` at the top level of the owner, with at
   least one `on(released("name"), ..)`; either without the other is a load
   error. Only the owner emits it (`emit` or `emit_after`), and only the owner
   can react to its release.
@@ -717,6 +741,8 @@ reading of at most 0.001 gives OD 0.
 pump_run("pump2", 5.7, #{ dir: 1, done: "pumped_out" });    // pump 2 for 5.7 s
 pulse("led_d", 0.1, 12.0);                                   // LED D at 0.1 for 12 s
 pulse("uv", 1.0, 30.0, #{ done: "dose_done" });
+declare_event("pumped_out");                                 // (top level)
+declare_event("dose_done");                                  // (top level)
 on(event("chemostat.pumped_out"), "handle_pumped_out");      // (top level)
 ```
 
@@ -738,10 +764,15 @@ whole reactor process dies in the meantime. This is what replaces
   in this run's writes: otherwise it would
   fight the action. It stays 0 while the action runs.
 * The action starts **when the run returns** (section 3.4), in call order.
-  A failed run starts nothing.
+  A failed run starts nothing. If an action fails to start (the HAL
+  rejects it), the later actions of the same run are not started either:
+  each is an error in the script's log, and its `done` event occurs at once.
+  So a script that starts the waste pump before the medium pump pumps no
+  medium when the waste pump could not be started.
 * A new action on the same resource replaces the running one.
 * `done: "x"`: when the action ends, **for whatever reason**, the event
   `<script>.x` occurs, with `info.time` = the time the HAL stopped it.
+  `x` must be declared with `declare_event` (section 3.1).
 * An action that ends early (the HAL stopped it, the lease was lost, the
   device faulted or was removed, the HAL restarted) is a warning in the
   script's log, e.g. `pump2 ended early (fault) after 2.1 s of 5.7 s`. One
@@ -794,7 +825,7 @@ most of the design of a script.
 | Written by | the script or the user, by `direction` | the script | the script |
 | Recorded | if `record: true` | no | no |
 | At a deactivation (user, self, end of the experiment) | kept; outputs with `persist: false` go back to their default | **kept** | **reset to the defaults** |
-| After a restart of the reactor process | restored from the checkpoint; variables with `persist: false` start at their default | restored | restored if the script was active, otherwise at the defaults |
+| After a restart of the reactor process | restored from the checkpoint; outputs with `persist: false` only if the script was active, otherwise at their default | restored | restored if the script was active, otherwise at the defaults |
 | In a new experiment | defaults | defaults | defaults |
 | Typical use | set-points, user parameters, results, status | controller integrals, histories, counters, anything that must survive switching the controller off and on | bookkeeping of the current activation: the step of a sequence, the start time of a sequence, "warning already given" |
 
@@ -908,7 +939,10 @@ export it checks, and `deactivate()`); the runtime may later give scripts
 more power over their own activation.
 
 **A wedged script.** A script thread that makes no progress for 30 s (in a
-run that hangs in a native call, or late for a timer) is *wedged*. Its
+run that hangs in a native call, or late for a timer) is *wedged*. Starting
+a run's timed actions (`pump_run`, `pulse`, after the run) does not count:
+it waits for the HAL, which a slow bus can delay beyond 30 s (the call
+queues behind measurements), and the HAL's deadlines bound that wait. Its
 outputs are no longer renewed by the adapters (as if its owner were
 unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot
 be recovered in this process (a thread cannot be killed), so the reactor
@@ -1144,6 +1178,8 @@ sleep pump 2's on-time + 0.5 s; stirrer on; sleep until 60 s are over
 `chemostat.rhai` turns this into a few short handlers:
 
 ```rhai
+declare_condition("settled");                            // still: measure now
+declare_event("pumped_out");                             // pump 2's completion
 on(every(60.0), "handle_tick", #{ clear_events: true }); // the chain starts at a timer
 on(released("settled"), "handle_measured");              // nobody measures any more
 on(event("chemostat.pumped_out"), "handle_pumped_out");  // pump 2's completion
@@ -1347,7 +1383,7 @@ flowchart LR
     CH -- "condition chemostat.settled" --> TU
     CH -- "condition chemostat.settled" --> FL
     OD -- "variable od.value" --> TU
-    OD -- "variable od.value" --> ZI
+    TU -- "condition turbidostat.od_updated" --> ZI
     ZI -- "variable target" --> TU
     TU -- "variables pump1_rate and pump2_rate" --> CH
 ```
@@ -1357,8 +1393,8 @@ flowchart LR
 | `thermostat` | `heater` | | `every(30)` |
 | `chemostat` | `stir`, `pump1`, `pump2` | | `every(60)`; emits `chemostat.settled` |
 | `od` | | `chemostat`, `thermostat` | `chemostat.settled` |
-| `turbidostat` | | `chemostat`, `od` | `chemostat.settled`, updates of `od.value` |
-| `zigzag` | | `od`, `turbidostat` | updates of `od.value` |
+| `turbidostat` | | `chemostat`, `od` | `chemostat.settled`, updates of `od.value`; emits `turbidostat.od_updated` |
+| `zigzag` | | `od`, `turbidostat` | `turbidostat.od_updated` |
 | `fluorescence` | | `chemostat` | `chemostat.settled` |
 
 A normal experiment: the user sets `thermostat.target`, fills the vial with
@@ -1378,7 +1414,7 @@ Keeps the culture at `thermostat.target` with the heater. Port of legacy
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `target` | bidirectional, recorded, role `temperature_setpoint` | 37 °C | the set-point, 0 to 65 °C |
-| `thermalized` | output, `persist: false` | false | the temperature has been at the target for the hold time |
+| `thermalized` | output, `persist: false` | false | the temperature has reached the target |
 
 Each run reads the temperatures (`measure`), and when the reading arrives: P gain 0.25 within ±2 °C
 of the target and 0.5 outside; I gain 0.0005 per second, accumulated only
@@ -1388,10 +1424,11 @@ holds the integral and the last target; `state` the bookkeeping of the IR
 readings and of `thermalized`.
 
 `thermalized` is true once the smoothed IR temperature (first-order
-filter, time constant 120 s) has been within 0.5 °C of the target for
-300 s. These are constants of the script. It is false outside the
-tolerance, when there was no usable reading for 300 s, and whenever the
-script is inactive; a few missed readings or a pause do not change it.
+filter, time constant 120 s) was within 0.5 °C of the target for 3
+readings in a row. These are constants of the script. It then stays true,
+even if the temperature wanders off, until the target changes, there was no
+usable reading for 300 s, or the script is switched off. After a change of
+the target that leaves the temperature within the tolerance it stays true.
 
 | Deviation from legacy | Reason |
 |---|---|
@@ -1404,7 +1441,7 @@ script is inactive; a few missed readings or a pause do not change it.
 
 The legacy gains are kept. They are slow by design: from a cold start to
 35 °C the temperature is within 0.5 °C after 6 to 7 minutes on the device
-and `thermalized` after about 15 to 19 minutes
+and `thermalized` after about 12 to 13 minutes (the new rule applied to the recorded temperatures)
 ([measurements/thermostat-convergence-2026-12-10.md](measurements/thermostat-convergence-2026-12-10.md)).
 
 ### 10.3 `chemostat`
@@ -1467,7 +1504,7 @@ them have settled:
 
 Then the zero is computed from their mean, so that the vial reads as
 `true_od`. Until then there is no OD, and the turbidostat does not pump.
-While `thermalized` is false nothing is measured, but the readings are kept,
+While `thermalized` is false (e.g. after a change of the target) nothing is measured, but the readings are kept,
 also over failed measurements, pauses and a restart of the reactor process. Switching `od` off cancels a calibration; the last zero, if there is
 one, then stays. A calibration can be repeated at any time.
 
@@ -1494,10 +1531,16 @@ the calibration one with `od.zero` and `od.true_od`.
 ### 10.5 `turbidostat`
 
 Keeps the OD at `target` by setting the chemostat's pump rates after each OD
-measurement: legacy's PI controller (`RegulateOD`, app.py:1949-2062), with a
-maximum of 5 ml of medium per cycle (legacy: 4.8 ml, i.e. 1.2 s at 4 ml/s), and for
+measurement: legacy's PI controller (`RegulateOD`, app.py:1949-2062), with at
+most `dose_limit` ml of medium per cycle (at most 5 ml; legacy: 4.8 ml, i.e. 1.2 s at 4 ml/s), and for
 pump 2 4 times what pump 1 pumps plus 4.2 s, while pump 1 runs. The maximum protects against overflows when the
-OD is wrong, e.g. because of a biofilm. It uses the chemostat's `flow`. The rates are set to 0 when the culture has settled, so that
+OD is wrong, e.g. because of a biofilm. It uses the chemostat's `flow`.
+Each new OD is first emitted as the condition `od_updated` (with the OD as
+its argument); the turbidostat regulates once that is released, so that a
+script that sets the target for this reading (the zigzag) has done so. A
+plain `updated("od.value")` in both scripts would not do: their handlers
+run in parallel, in no defined order. A new OD that arrives while the last
+one is still not regulated is skipped. The rates are set to 0 when the culture has settled, so that
 without an OD no medium is pumped. The script owns the rates (section 4.3): when it
 is switched off, they go back to what they were before.
 
@@ -1505,20 +1548,23 @@ is switched off, they go back to what they were before.
 |---|---|---|---|
 | `target` | bidirectional, recorded | 0.5 | the OD set-point |
 | `volume` | input | 20 ml | the culture volume |
+| `dose_limit` | input, 0 to 5 ml | 5 ml | the most medium pumped per cycle |
 
 | Deviation from legacy | Reason |
 |---|---|
 | No pumping only after the first reading (legacy: the first two cycles); the flush cycles and the `pastpumping` rule are in `chemostat` | simpler |
 | The proportional term uses the time since the previous reading (legacy: the time between the previous two cycle starts) | a missed reading is taken into account |
 | The integrals start at 0 at every activation (legacy keeps them when OD regulation is switched off and on) | `state` |
-| The maximum is 5 ml per cycle whatever the `flow` (legacy: 1.2 s) | clearer |
+| The maximum is `dose_limit` ml per cycle (at most 5) whatever the `flow` (legacy: fixed, 1.2 s) | clearer; the user can limit the dilution rate |
 | A rise of the OD counts as a noisy jump (no medium) above 0.04 as in legacy, times the cycle in minutes, and above OD 0.5 times OD / 0.5 | growth is exponential: the fixed limit of legacy takes fast growth at a high OD for noise, and never dilutes |
 | No zigzag | a script of its own (10.6) |
 
 ### 10.6 `zigzag`
 
 Estimates the growth rate by moving the turbidostat's `target` up and down:
-legacy's `Zigzag` (app.py:2064-2097). The culture grows until two readings
+legacy's `Zigzag` (app.py:2064-2097). It runs on the turbidostat's condition
+`od_updated`, so that the new target applies to the same reading, as in
+legacy, where `RegulateOD` calls `Zigzag` first. The culture grows until two readings
 in a row are above `target + width`. Then the turbidostat's target is
 `target - 1.5 width`, until the OD is below `target - width`, and so on.
 While the culture grows, from the sixth reading after a change on, each
@@ -1535,7 +1581,6 @@ that goes back to what it was before.
 
 | Deviation from legacy | Reason |
 |---|---|
-| A new target is for the next reading, a minute later | a script of its own; the turbidostat handles the reading at the same time |
 | The target is `target + width + 0.15` while the culture grows (legacy: 5), which makes no difference to the pumps | from when the target remained set when the script was switched off |
 | The growth rate uses the actual time between two readings | legacy assumes a minute |
 
@@ -1633,12 +1678,12 @@ All of it rests on three things:
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
 | **The pumps don't run while the culture is stirred** | They start only in `handle_measured`, when the stirrer is off. It is switched on when pump 2 is done (`pumped_out`), and pump 1 is done by then, because it runs for less than a quarter of the time (at most for as long, if both run all the time) | `chemostat`: `handle_measured`, `handle_pumped_out` |
 | **More waste is removed than medium is added** | `pump2_rate` is raised to 4 × `pump1_rate` + 4.2 s of pumping per cycle if it is lower | `chemostat`: `handle_measured` |
-| **The turbidostat adds no medium without a new OD** | It sets both rates to 0 at every `settled`, and to something else only when `od.value` is updated. Without an OD they are still 0 when the chemostat pumps. The first OD after the turbidostat is switched on doesn't lead to pumping either, nor does one that is much higher than the last (noise; section 10.5) | `turbidostat`: `handle_settled`, `handle_od`, `regulate` |
-| **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_od` |
+| **The turbidostat adds no medium without a new OD** | It sets both rates to 0 at every `settled`, and to something else only when `od.value` is updated. Without an OD they are still 0 when the chemostat pumps. The first OD after the turbidostat is switched on doesn't lead to pumping either, nor does one that is much higher than the last (noise; section 10.5) | `turbidostat`: `handle_settled`, `handle_regulate`, `regulate` |
+| **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
 | **Only the turbidostat sets the pump rates while it is on** | It owns them (section 4.3). When it is switched off, they go back to what they were before | `turbidostat`: `own` |
-| **A wrong OD cannot flood the vial** | The turbidostat pumps at most 5 ml of medium per cycle | `turbidostat`: `MAX_DOSE` |
+| **A wrong OD cannot flood the vial** | The turbidostat pumps at most `dose_limit` ml of medium per cycle, which cannot be set above 5 ml | `turbidostat`: `dose_limit` |
 | **There is no OD without a calibration** | `od` measures only if it has a zero or is calibrating; `od.value` is not written during a calibration | `od`: `handle_settled` |
-| **The calibration uses only readings at the right temperature** | While it calibrates, `od` measures only if `thermostat.thermalized` | `od`: `handle_settled` |
+| **The calibration starts only once the temperature has reached the target** | While it calibrates, `od` measures only if `thermostat.thermalized` | `od`: `handle_settled` |
 | **A failed measurement changes nothing** | `od.value` is not updated, hence no pumping in this cycle. `od.status` says why | `od`: `failed` |
 | **The heater does not stay on without a temperature** | Without a usable reading its duty falls to 0 within 25 minutes | `thermostat`: `control` |
 
@@ -1779,7 +1824,7 @@ kinds of test: vectors from `app.py` for its control law, and a simulated
 run for its sequence.
 
 **On the device.** Only after the script behaves on the simulator, and
-only within the rules for the lab hardware: targets of at most 35 °C, stirring at 0.5, pumps for a few seconds with
+only within the rules for the lab hardware: targets of at most 37 °C, stirring at 0.5, pumps for a few seconds with
 the tubing unconnected ([DEVELOPMENT.md](DEVELOPMENT.md), "Running tests
 on the device"). `chibioctl` enforces these limits for the commands that
 drive outputs.

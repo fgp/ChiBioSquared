@@ -579,6 +579,7 @@ impl SimBackend {
             slot,
             od: r.od,
             volume_ml: r.volume_ml,
+            overflow_ml: r.overflow_ml,
             temp_c: r.temp_c,
             board_c: r.board_c,
             ext_c: r.ext_c,

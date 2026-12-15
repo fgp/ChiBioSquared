@@ -9,6 +9,12 @@
 //! time: compiling a script costs a noticeable fraction of a second on the
 //! BeagleBone, and the web asks for every script whenever it shows the
 //! library.
+//!
+//! The library may have two roots (docs/controlscripts.md, "The library"):
+//! the system script directory (the shipped scripts) and the user's. A path
+//! is looked up in the system root first; a user file with the path of a
+//! system file is not used (it is not listed, and not copied into an
+//! experiment).
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -33,6 +39,22 @@ pub const MAX_DEPTH: usize = 3;
 pub fn walk(root: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut out = Vec::new();
     walk_in(root, Path::new(""), 1, &mut out);
+    out
+}
+
+/// The `.rhai` files below several roots, as [`walk`] finds them, the
+/// earlier root winning for a path that is in more than one, sorted by
+/// path: `(full path, path under its root)`.
+pub fn walk_roots<P: AsRef<Path>>(roots: &[P]) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in roots {
+        for (full, rel) in walk(root.as_ref()) {
+            if !out.iter().any(|(_, r)| *r == rel) {
+                out.push((full, rel));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
     out
 }
 
@@ -73,6 +95,8 @@ fn mtime_ms(t: SystemTime) -> EpochMs {
 /// makes the entry stale.
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
+    /// The file the path resolved to (a system file can appear or go).
+    full: PathBuf,
     len: u64,
     mtime: Option<SystemTime>,
     /// The other scripts' names it may refer to (adding a file can make a
@@ -83,7 +107,8 @@ struct Key {
 /// See the module docs. Shared by the supervisor's servers; cheap to call
 /// concurrently (the cache lock is not held while compiling).
 pub struct ScriptLibrary {
-    root: PathBuf,
+    /// The roots, the system library first.
+    roots: Vec<PathBuf>,
     host: ScriptHost,
     cache: Mutex<HashMap<String, (Key, ScriptInfo)>>,
     /// Compilations done (tests: the cache works).
@@ -93,6 +118,12 @@ pub struct ScriptLibrary {
 impl ScriptLibrary {
     /// The library under `root` (`<data-root>/scripts`).
     pub fn new(root: impl Into<PathBuf>) -> ControlResult<Arc<ScriptLibrary>> {
+        Self::with_system(None, root.into())
+    }
+
+    /// The library of the system scripts under `system` (searched first)
+    /// and the user's under `user`.
+    pub fn with_system(system: Option<PathBuf>, user: PathBuf) -> ControlResult<Arc<ScriptLibrary>> {
         // A host without hardware: loading a script's top level only
         // declares; the standard variables are there so that a script that
         // refers to them loads as it would in a reactor.
@@ -102,22 +133,32 @@ impl ScriptLibrary {
         declare_standard(&store, &SafetyConfig::default(), &facts)?;
         let host = ScriptHost::new(RuntimeEnv::new(store, clock, HealthRegistry::new()));
         Ok(Arc::new(ScriptLibrary {
-            root: root.into(),
+            roots: system.into_iter().chain([user]).collect(),
             host,
             cache: Mutex::new(HashMap::new()),
             compiled: Default::default(),
         }))
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// The roots, the system library first (for
+    /// [`ExperimentStore::create_experiment`](crate::storage::ExperimentStore::create_experiment)).
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// The file of a library path: in the first root that has it.
+    fn file(&self, rel: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
+        self.roots.iter().find_map(|r| {
+            let full = r.join(rel);
+            std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| (full, m))
+        })
     }
 
     /// `library`: the standard set first (in the order of
     /// [`RunConfig::standard`]), then by path.
     pub fn list(&self) -> Vec<LibraryEntry> {
         let order: Vec<String> = RunConfig::standard().scripts.into_iter().map(|s| s.name).collect();
-        let mut out: Vec<LibraryEntry> = walk(&self.root)
+        let mut out: Vec<LibraryEntry> = walk_roots(&self.roots)
             .into_iter()
             .map(|(full, rel)| LibraryEntry {
                 name: stem(&rel),
@@ -149,21 +190,17 @@ impl ScriptLibrary {
         if rel.extension().is_none_or(|x| x != "rhai") {
             return Err(not_found());
         }
-        let full = self.root.join(rel);
-        let meta = std::fs::metadata(&full).map_err(|_| not_found())?;
-        if !meta.is_file() {
-            return Err(not_found());
-        }
+        let (full, meta) = self.file(rel).ok_or_else(not_found)?;
         let name = stem(rel);
         // Every file's stem is a namespace the others may refer to.
-        let mut others: Vec<String> = walk(&self.root)
+        let mut others: Vec<String> = walk_roots(&self.roots)
             .iter()
             .map(|(_, r)| stem(r))
             .filter(|s| is_identifier(s) && *s != name)
             .collect();
         others.sort();
         others.dedup();
-        let key = Key { len: meta.len(), mtime: meta.modified().ok(), others };
+        let key = Key { full: full.clone(), len: meta.len(), mtime: meta.modified().ok(), others };
         if let Some((k, info)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(path)
             && *k == key
         {
@@ -329,6 +366,25 @@ mod tests {
         assert!(matches!(lib.info("/etc/x.rhai"), Err(ControlError::InvalidArgument { .. })));
         assert!(matches!(lib.info("notes.txt"), Err(ControlError::NotFound { .. })));
         assert!(matches!(lib.info("missing.rhai"), Err(ControlError::NotFound { .. })));
+    }
+
+    #[test]
+    fn the_system_library_comes_first_and_cannot_be_shadowed() {
+        let sys = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        std::fs::create_dir(sys.path().join("std")).unwrap();
+        std::fs::write(sys.path().join("std/a.rhai"), "own([\"stir\"]);\n").unwrap();
+        std::fs::create_dir(user.path().join("std")).unwrap();
+        std::fs::write(user.path().join("std/a.rhai"), "own([\"heater\"]);\n").unwrap();
+        std::fs::create_dir(user.path().join("mine")).unwrap();
+        std::fs::write(user.path().join("mine/b.rhai"), "own([\"heater\"]);\n").unwrap();
+        let lib = ScriptLibrary::with_system(Some(sys.path().to_path_buf()), user.path().to_path_buf()).unwrap();
+        let paths: Vec<String> = lib.list().into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, ["mine/b.rhai", "std/a.rhai"], "the user's std/a.rhai is not listed");
+        assert_eq!(lib.info("std/a.rhai").unwrap().owns, ["stir"], "the system file wins");
+        assert_eq!(lib.info("mine/b.rhai").unwrap().owns, ["heater"]);
+        let files: Vec<PathBuf> = walk_roots(lib.roots()).into_iter().map(|(full, _)| full).collect();
+        assert_eq!(files, [user.path().join("mine/b.rhai"), sys.path().join("std/a.rhai")]);
     }
 
     #[test]

@@ -95,7 +95,10 @@ pub struct Declarations {
     pub owns: Vec<String>,
     /// `on(event, handler)` at the top level, in declaration order.
     pub events: Vec<(EventSpec, String)>,
-    /// `condition("name")`: the events of this script that can be held.
+    /// `declare_event("name")`: the plain events this script emits (also the
+    /// `done` events of its timed actions).
+    pub declared_events: Vec<String>,
+    /// `declare_condition("name")`: the events of this script that can be held.
     pub conditions: Vec<String>,
     /// Scripts that must be attached too (`needs([...])`).
     pub needs: Vec<String>,
@@ -743,8 +746,8 @@ fn declare_var(ctx: &ScriptCtx, name: &str, meta: &Map) -> RResult<()> {
     if d.vars.iter().any(|v| v.name == m.name) {
         return Err(rt(format!("'{}' is declared twice", m.name)));
     }
-    if m.kind == VarKind::Event && d.conditions.iter().any(|c| c == name) {
-        return Err(rt(format!("'{}' is a condition already", m.name)));
+    if m.kind == VarKind::Event && (d.conditions.iter().any(|c| c == name) || d.declared_events.iter().any(|c| c == name)) {
+        return Err(rt(format!("'{}' is a declared event already", m.name)));
     }
     d.vars.push(m);
     Ok(())
@@ -988,27 +991,34 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             ))),
         }
     });
-    // ---- conditions (docs/controlscripts.md, "Conditions") ----
-    let c = ctx.clone();
-    engine.register_fn("condition", move |name: &str| -> RResult<()> {
+    // ---- declared events and conditions (docs/controlscripts.md, "Events" and "Conditions") ----
+    fn declare(c: &ScriptCtx, what: &str, name: &str, condition: bool) -> RResult<()> {
         c.check_stop()?;
         if !c.is_loading() {
-            return Err(rt("condition() is only allowed at the top level"));
+            return Err(rt(format!("{what}() is only allowed at the top level")));
         }
         if !is_identifier(name) || RESERVED_EVENTS.contains(&name) {
-            return Err(rt(format!("condition(): '{name}' is not a valid event name")));
+            return Err(rt(format!("{what}(): '{name}' is not a valid event name")));
         }
         let mut d = lock(&c.decl);
-        if d.conditions.iter().any(|n| n == name) {
-            return Err(rt(format!("condition(\"{name}\") is declared twice")));
+        if d.conditions.iter().any(|n| n == name) || d.declared_events.iter().any(|n| n == name) {
+            return Err(rt(format!("{what}(\"{name}\"): '{name}' is declared twice")));
         }
         let full = format!("{}.{name}", c.name);
         if d.vars.iter().any(|v| v.kind == VarKind::Event && v.name.as_str() == full) {
-            return Err(rt(format!("condition(\"{name}\"): '{full}' is an exported event already")));
+            return Err(rt(format!("{what}(\"{name}\"): '{full}' is an exported event already")));
         }
-        d.conditions.push(name.to_string());
+        if condition {
+            d.conditions.push(name.to_string());
+        } else {
+            d.declared_events.push(name.to_string());
+        }
         Ok(())
-    });
+    }
+    let c = ctx.clone();
+    engine.register_fn("declare_event", move |name: &str| declare(&c, "declare_event", name, false));
+    let c = ctx.clone();
+    engine.register_fn("declare_condition", move |name: &str| declare(&c, "declare_condition", name, true));
     let c = ctx.clone();
     engine.register_fn("released", move |name: &str| -> RResult<EventSpec> {
         c.check_stop()?;
@@ -1049,7 +1059,7 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
     engine.register_fn("is_held", move |name: &str| -> RResult<bool> {
         c.runtime_call("is_held")?;
         if !lock(&c.decl).conditions.iter().any(|n| n == name) {
-            return Err(rt(format!("is_held(\"{name}\"): there is no such condition(..) in this script")));
+            return Err(rt(format!("is_held(\"{name}\"): there is no such declare_condition(..) in this script")));
         }
         Ok(lock(&c.run).held.contains(&format!("{}.{name}", c.name)))
     });
@@ -1068,6 +1078,14 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
         }
         if RESERVED_EVENTS.contains(&name) {
             return Err(rt(format!("{what}: '{name}' is reserved for the runtime")));
+        }
+        {
+            let decl = lock(&c.decl);
+            if !decl.declared_events.iter().any(|n| n == name) && !decl.conditions.iter().any(|n| n == name) {
+                return Err(rt(format!(
+                    "{what}: '{name}' is not declared: declare_event(\"{name}\") or declare_condition(\"{name}\") at the top level"
+                )));
+            }
         }
         if !(d.is_finite() && (0.0..=MAX_EMIT_DELAY_S).contains(&d)) {
             return Err(rt(format!(
@@ -1171,6 +1189,11 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
                     }
                     if lock(&c.decl).conditions.contains(&n) {
                         return Err(rt(format!("{what}: done: '{n}' is a condition, it must be emitted")));
+                    }
+                    if !lock(&c.decl).declared_events.contains(&n) {
+                        return Err(rt(format!(
+                            "{what}: done: '{n}' is not declared: declare_event(\"{n}\") at the top level"
+                        )));
                     }
                     done = Some(n);
                 }
@@ -1598,7 +1621,7 @@ pub(crate) fn load(
         let e = released_event(&format!("{name}.{n}"));
         if !handled(&e) {
             return Err(ScriptError::plain(format!(
-                "condition \"{n}\" has no handler: on(released(\"{n}\"), ..) is missing"
+                "declare_condition(\"{n}\") has no handler: on(released(\"{n}\"), ..) is missing"
             )));
         }
         known.push(e);
@@ -1607,7 +1630,7 @@ pub(crate) fn load(
         if let EventSpec::Event(n) = s {
             if n.ends_with(":released") && !known.contains(n) {
                 return Err(ScriptError::plain(format!(
-                    "on(released(..), \"{h}\"): there is no such condition(..) in this script"
+                    "on(released(..), \"{h}\"): there is no such declare_condition(..) in this script"
                 )));
             }
         }

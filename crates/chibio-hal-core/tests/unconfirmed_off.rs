@@ -271,3 +271,88 @@ fn long_uv_pulse_on_an_unreachable_slot_is_power_cycled_after_the_uv_ttl_cap() {
     );
     assert_eq!(r.w().r(Slot::M0).out(Output::Uv), 0.0);
 }
+
+fn all_offs(r: &Rig, s: Slot) -> usize {
+    r.w().calls(s).iter().filter(|c| **c == Call::AllOff).count()
+}
+
+/// Switches the heater of `d` on and makes all operations there fail until
+/// it faults; the all-off fails too.
+fn fault_with_heater_on(r: &Rig, d: &str, slot: Slot, ttl: Duration) {
+    let rx = r.hal.reactor(&id(d));
+    let g = rx
+        .acquire("dev/a", &[Resource::Output(Output::Heat)], Duration::from_secs(30))
+        .unwrap();
+    rx.set_outputs(g.lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(ttl))
+        .unwrap();
+    r.w().r(slot).fail_next = 1000;
+    for _ in 0..6 {
+        let _ = rx.read_temperatures();
+    }
+    assert!(matches!(rx.info().unwrap().state, ReactorState::Faulted { .. }));
+}
+
+#[test]
+fn a_reactor_that_answers_again_is_switched_off_instead_of_a_power_cycle() {
+    let r = two();
+    fault_with_heater_on(&r, ID0, Slot::M0, ms(2000));
+    r.w().r(Slot::M0).fail_next = 0; // the connection is back
+    // Only about 1 s before the deadline.
+    std::thread::sleep(ms(500));
+    assert_eq!(r.w().r(Slot::M0).out(Output::Heat), 0.3);
+    assert!(eventually(ms(1500), || r.w().r(Slot::M0).out(Output::Heat) == 0.0));
+    std::thread::sleep(ms(2000));
+    assert_eq!(power_cycles(&r), 0);
+    assert_eq!(r.hal.reactor(&id(ID1)).info().unwrap().boot_epoch, 1);
+}
+
+#[test]
+fn the_last_off_is_tried_once_and_does_not_delay_the_power_cycle() {
+    let r = two();
+    let t0 = std::time::Instant::now();
+    fault_with_heater_on(&r, ID0, Slot::M0, ms(2000));
+    assert_eq!(all_offs(&r, Slot::M0), 1);
+    assert!(eventually(ms(3000), || power_cycles(&r) == 1));
+    let t = t0.elapsed();
+    assert!(t > ms(1900) && t < ms(2700), "{t:?}");
+    assert_eq!(all_offs(&r, Slot::M0), 2);
+    assert_eq!(r.w().r(Slot::M0).out(Output::Heat), 0.0);
+}
+
+#[test]
+fn the_last_off_leaves_a_reactor_alone_that_is_in_use_again() {
+    let r = two();
+    fault_with_heater_on(&r, ID0, Slot::M0, ms(2000));
+    r.w().r(Slot::M0).fail_next = 0;
+    r.hal.scan().unwrap(); // initialises it
+    heat_on(&r, Duration::from_secs(20));
+    std::thread::sleep(ms(3000));
+    assert_eq!(r.w().r(Slot::M0).out(Output::Heat), 0.3);
+    assert_eq!(power_cycles(&r), 0);
+}
+
+#[test]
+fn every_reactor_has_its_own_deadline() {
+    // M0 (due first) is switched off in time; M1 is not, so the power is
+    // cut, but only at the deadline of M1.
+    let r = two();
+    let t0 = std::time::Instant::now();
+    fault_with_heater_on(&r, ID0, Slot::M0, ms(1500));
+    fault_with_heater_on(&r, ID1, Slot::M1, ms(4000));
+    r.w().r(Slot::M0).fail_next = 0;
+    assert!(eventually(ms(1500), || r.w().r(Slot::M0).out(Output::Heat) == 0.0));
+    assert!(eventually(ms(6000), || power_cycles(&r) == 1));
+    let t = t0.elapsed();
+    assert!(t > ms(3900), "power cut after {t:?}");
+    assert_eq!(r.w().r(Slot::M1).out(Output::Heat), 0.0);
+}
+
+#[test]
+fn a_jammed_reactor_gets_no_last_off() {
+    let r = two();
+    heat_on(&r, ms(1500));
+    r.w().r(Slot::M0).jam = true;
+    let _ = r.hal.reactor(&id(ID0)).read_temperatures();
+    assert!(eventually(ms(3000), || power_cycles(&r) == 1));
+    assert_eq!(all_offs(&r, Slot::M0), 0);
+}

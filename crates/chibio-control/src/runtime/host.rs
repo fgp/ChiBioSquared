@@ -19,7 +19,7 @@ use chibio_api::control::{
 };
 use chibio_api::data::{TimerState, events};
 use chibio_api::vars::{DEVICE_NAMESPACE, Owner, Value, VarKind, VarMeta, VarName};
-use crate::store::{StoreEvent, Writer};
+use crate::store::{reset_when_off, StoreEvent, Writer};
 use chibio_clock::Signal;
 use rhai::{Dynamic, Map};
 use sha2::{Digest, Sha256};
@@ -71,7 +71,7 @@ pub struct RestoreData {
     /// Per script and handler: experiment time of its last run (of inactive
     /// scripts too: `info.first` / `info.dt` survive a re-activation).
     pub last_runs: BTreeMap<String, BTreeMap<String, f64>>,
-    /// Variable values to restore (persisted exports, desired
+    /// Variable values to restore (the scripts' exports, desired
     /// outputs), written after ownership is taken. Unknown / invalid ones are
     /// skipped with a warning.
     pub values: BTreeMap<VarName, Value>,
@@ -129,6 +129,13 @@ enum Phase {
     /// Waiting for a timer due at this time (`None`: for an event, a resume
     /// or a stop): must wake within `Limits::stall` after it.
     Waiting(Option<chibio_clock::MonoTime>),
+    /// Starting a committed run's timed actions: waiting for the HAL (and
+    /// for the adapters' step lock, held across their own HAL calls). Not a
+    /// stall: a slow bus queues the call behind measurements, and the HAL's
+    /// own deadlines bound it (the RPC deadline, the executor's stuck
+    /// limit), so the thread comes back (docs/controlscripts.md, "A wedged
+    /// script").
+    Hal,
     /// The thread ended.
     Ended,
 }
@@ -519,7 +526,15 @@ impl ScriptHost {
                 }
             }
         }
-        for n in store.restore(&restore.values) {
+        // The outputs with `persist: false` of a script that stays inactive
+        // start at their defaults.
+        let mut values = restore.values.clone();
+        for slot in slots.iter().filter(|s| !claimed.iter().any(|c| Arc::ptr_eq(c, s))) {
+            for m in slot.info.decl.vars.iter().filter(|m| reset_when_off(m)) {
+                values.remove(&m.name);
+            }
+        }
+        for n in store.restore(&values) {
             tracing::warn!(variable = %n, "restored value skipped (unknown or invalid)");
         }
         store.restore_saved(&restore.saved);
@@ -1121,7 +1136,7 @@ fn deactivate_slot(env: &Env, slot: &Slot, all: &[Arc<Slot>], by: &str) -> bool 
 fn reset_memory(env: &Env, slot: &Slot) {
     lock(&slot.ctx.state).reset_session();
     for m in &slot.info.decl.vars {
-        if matches!(m.kind, VarKind::Output | VarKind::Bidirectional) && !m.persist {
+        if reset_when_off(m) {
             let _ = env
                 .store
                 .write(m.name.as_str(), m.default.clone(), Writer::Runtime);
@@ -1327,10 +1342,23 @@ fn publish(all: &[Arc<Slot>], name: &str, time: f64, args: &[serde_json::Value])
 /// Issues a committed run's `pump_run` / `pulse` calls (docs/controlscripts.md,
 /// "Timed actions"). A call the HAL rejects is logged as the script's error and ends at
 /// once (its `done` event is emitted), so the script's chain continues.
+/// Starts a run's timed actions in call order. Once one fails to start, the
+/// later ones are not started either (e.g. no medium if the waste pump did not
+/// start); each of them is an error in the script's log, and its `done` event
+/// occurs at once.
 fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<super::engine::ActionReq>) {
     let Some(hw) = &env.hardware else { return };
     let script = &slot.info.name;
+    let mut failed: Option<String> = None;
     for a in actions {
+        let what = if matches!(a.action, chibio_api::hal::TimedAction::Pump { .. }) { "pump_run" } else { "pulse" };
+        if let Some(first) = &failed {
+            slot.ctx.log_error_now(&format!("{what} on {}: not started, because {first} failed to start", a.ns));
+            if let Some(d) = &a.done {
+                publish(all, &format!("{script}.{d}"), env.timeline.exp_now(), &a.args);
+            }
+            continue;
+        }
         // `pump_run(.., 0)` stops the pump: no run whose end would be reported.
         let tag = (!a.duration.is_zero()).then(|| {
             lock(&hw.actions).register(super::PendingAction {
@@ -1346,8 +1374,8 @@ fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<super::
             lock(&hw.actions).pending.remove(tag);
         }
         if let Err(e) = &r {
-            let what = if matches!(a.action, chibio_api::hal::TimedAction::Pump { .. }) { "pump_run" } else { "pulse" };
             slot.ctx.log_error_now(&format!("{what} on {}: {e}", a.ns));
+            failed = Some(a.ns.clone());
         }
         if let (Some(d), true) = (&a.done, tag.is_none() || r.is_err()) {
             publish(all, &format!("{script}.{d}"), env.timeline.exp_now(), &a.args);
@@ -1573,7 +1601,9 @@ fn run_handler(
     });
     let ok = res.is_ok();
     if ok && !effects.actions.is_empty() {
+        slot.set_phase(Phase::Hal, monitor);
         start_actions(env, slot, all, effects.actions);
+        slot.set_phase(Phase::Busy(env.clock.now()), monitor);
     }
     if ok && !self_deactivate {
         for req in effects.measurements {
@@ -1650,7 +1680,7 @@ fn monitor_thread(
             }
             let phase = *lock(&s.phase);
             let why = match phase {
-                Phase::Waiting(None) => None,
+                Phase::Waiting(None) | Phase::Hal => None,
                 Phase::Ended => Some("the script thread ended unexpectedly".to_string()),
                 Phase::Busy(t) | Phase::Waiting(Some(t)) if now < t + stall => {
                     consider(t + stall);

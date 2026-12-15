@@ -4,6 +4,8 @@
 use super::*;
 
 const SRC: &str = r#"
+declare_event("ticked");
+declare_event("later");
 on(every(60.0), "handle_tick");
 export("fail", #{ direction: "input", default: false });
 state.n = 0;
@@ -62,7 +64,8 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     let h = harness();
     h.run(&[(
         "me",
-        r#"on(every(100.0), "handle_tick");
+        r#"declare_event("step");
+           on(every(100.0), "handle_tick");
            on(event("me.step"), "handle_step");
            state.steps = 0;
            fn handle_tick(info) { emit("step"); }
@@ -85,6 +88,29 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     )]);
     h.adv(1.0);
     assert!(h.errors("y")[0].contains("reserved"), "{:?}", h.errors("y"));
+    // Only declared events can be emitted, and a done event must be declared too.
+    let h = harness();
+    for (src, err) in [
+        (r#"declare_event("x"); declare_condition("x"); on(released("x"), "h"); fn h(info) {}"#, "declared twice"),
+        (r#"declare_event("x"); export("x", #{ type: "event" });"#, "declared event already"),
+        (r#"export("x", #{ type: "event" }); declare_event("x");"#, "exported event already"),
+    ] {
+        let e = h.load(&[("w", src)]).unwrap_err().to_string();
+        assert!(e.contains(err), "{src}: {e}");
+    }
+    h.run(&[(
+        "z",
+        r#"own(["led_d"]); on(every(100.0), "handle_tick"); on(after(50.0), "handle_pulse");
+           fn handle_tick(info) { emit("undeclared"); }
+           fn handle_pulse(info) { pulse("led_d", 0.1, 1.0, #{ done: "lit" }); }"#,
+    )]);
+    h.adv(60.0);
+    let e = h.errors("z");
+    assert!(e.len() == 2 && e[0].contains("'undeclared' is not declared") && e[1].contains("'lit' is not declared"), "{e:?}");
+    let h = harness();
+    h.run(&[("v", r#"on(after(1.0), "h"); fn h(info) { declare_event("x"); }"#)]);
+    h.adv(2.0);
+    assert!(h.errors("v")[0].contains("top level"), "{:?}", h.errors("v"));
 }
 
 #[test]
@@ -117,6 +143,9 @@ fn pending_events_survive_a_restart() {
 /// Events and one-shots carry arguments. Each subscriber gets its own copy
 /// of as many as its handler takes; they wait in the checkpoint with the event.
 const ARGS: &str = r#"
+declare_event("full");
+declare_event("empty");
+declare_event("late");
 on(after(0.0), "handle_start");
 on(event("src.full"), "handle_full");
 on(event("src.full"), "handle_plain");
@@ -174,7 +203,7 @@ fn events_and_one_shots_carry_arguments() {
 fn event_arguments_reach_other_scripts() {
     let h = harness();
     h.load(&[
-        ("src", r#"on(after(1.0), "fire"); fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
+        ("src", r#"declare_event("x"); on(after(1.0), "fire"); fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
         ("sub", r#"on(event("src.x"), "got"); state.od = 0.0; fn got(info, m) { state.od = m.od; }"#),
     ])
     .unwrap();
@@ -196,7 +225,7 @@ fn event_arguments_are_checked() {
     ] {
         let h = harness();
         let src = format!(
-            r#"own(["led_d"]); on(every(60.0), "run"); fn run(info) {{ {call}; }}
+            r#"own(["led_d"]); declare_event("x"); on(every(60.0), "run"); fn run(info) {{ {call}; }}
                fn own_pulse(o) {{ pulse("led_d", 0.1, 1.0, o); }}"#
         );
         h.run(&[("t", &src)]);
@@ -222,7 +251,7 @@ fn time_stands_still_during_a_run() {
     let h = harness_with(limits, true);
     h.run(&[(
         "t",
-        r#"on(after(1.0), "run"); on(event("t.x"), "x"); state.log = [];
+        r#"declare_event("x"); on(after(1.0), "run"); on(event("t.x"), "x"); state.log = [];
            fn run(info) {
                let a = now();
                let w = wall_now();

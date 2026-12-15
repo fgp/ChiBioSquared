@@ -9,6 +9,12 @@
 //! queue is full the line is dropped and counted; once the writer has caught
 //! up it writes one line saying how many were dropped.
 //!
+//! A line that cannot be written (stderr closed, a full disk behind it) is
+//! dropped as well: the writer ignores write errors, and the subscriber
+//! does not report its own errors (`log_internal_errors(false)`), because
+//! `eprintln!` panics when stderr fails, and a panic in some threads aborts
+//! the process (docs/design.md 7.3).
+//!
 //! ```no_run
 //! let _guard = chibio_cq::logging::init("info");
 //! tracing::info!("logged without blocking");
@@ -223,14 +229,25 @@ pub fn init(default_filter: &str) -> WriterGuard {
         Ok(w) => w,
         Err(e) => {
             // No thread: there is no non-blocking writer to give. Logging
-            // still goes somewhere, synchronously.
-            eprintln!("cannot start the log writer thread ({e}); logging synchronously");
-            let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(io::stderr).try_init();
+            // still goes somewhere, synchronously. (Not `eprintln!`, which
+            // panics if stderr cannot be written.)
+            let _ = writeln!(io::stderr(), "cannot start the log writer thread ({e}); logging synchronously");
+            let _ = tracing_subscriber::fmt()
+                .log_internal_errors(false)
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(io::stderr)
+                .try_init();
             let (tx, _rx) = mpsc::sync_channel(1);
             return WriterGuard { tx };
         }
     };
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(writer).try_init();
+    let _ = tracing_subscriber::fmt()
+        .log_internal_errors(false)
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .try_init();
     guard
 }
 

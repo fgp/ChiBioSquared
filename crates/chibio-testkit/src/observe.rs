@@ -22,6 +22,8 @@ pub struct Truth {
     pub ambient_c: f64,
     pub od: f64,
     pub volume_ml: f64,
+    /// Total volume that overflowed so far (ml).
+    pub overflow_ml: f64,
     pub powered: bool,
     /// Effective level of every output.
     pub outputs: Vec<(Output, f64)>,

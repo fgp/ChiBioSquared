@@ -296,8 +296,8 @@ pub fn print_faults(list: &[ActiveFault]) {
 pub fn print_snapshot(s: &SimSnapshot) {
     println!("{} in {}: {}", s.device, s.slot, if s.powered { "powered" } else { "UNPOWERED" });
     println!(
-        "  OD {:.4}  volume {:.2} ml  vial {:.2} C  board {:.2} C  external {:.2} C  ambient {:.2} C",
-        s.od, s.volume_ml, s.temp_c, s.board_c, s.ext_c, s.ambient_c
+        "  OD {:.4}  volume {:.2} ml  overflowed {:.2} ml  vial {:.2} C  board {:.2} C  external {:.2} C  ambient {:.2} C",
+        s.od, s.volume_ml, s.overflow_ml, s.temp_c, s.board_c, s.ext_c, s.ambient_c
     );
     let outs: Vec<String> =
         s.outputs.iter().filter(|o| o.level > 0.0).map(|o| format!("{}={:.3}", o.output, o.level)).collect();

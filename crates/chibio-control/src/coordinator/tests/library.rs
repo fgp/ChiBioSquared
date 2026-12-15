@@ -62,6 +62,23 @@ fn validate_config_reports_errors_and_warnings() {
     let r = c.validate_config(bad).unwrap();
     let scripts: Vec<_> = r.errors.iter().map(|e| e.script.clone().unwrap_or_default()).collect();
     assert_eq!(scripts, ["gone", "syn", "od", "up", "od", "od"], "{r:?}");
+    // A subscription to an event that its script does not declare (a typo);
+    // scripts that are not in the set may be subscribed to.
+    let r = c
+        .validate_config(rig.scripts(&[
+            ("a", r#"declare_event("done"); declare_condition("held"); on(released("held"), "h"); fn h(info) {}"#),
+            (
+                "b",
+                r#"on(event("a.done"), "h"); on(event("a.held"), "h"); on(event("a.failed"), "h");
+                   on(event("a.dnoe"), "h"); on(expired("a.done"), "h"); on(event("absent.x"), "h");
+                   fn h(info) {}"#,
+            ),
+        ]))
+        .unwrap();
+    let m = messages(&r.errors);
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert!(m[0].contains(r#"on(event("a.dnoe"), "h"): a does not declare `dnoe`"#), "{m:?}");
+    assert!(m[1].contains(r#"on(expired("a.done"), "h"): a does not declare `done` (declare_condition)"#), "{m:?}");
     let empty = c.validate_config(RunConfig { scripts: vec![] }).unwrap();
     assert_eq!(messages(&empty.errors), ["no scripts selected: choose at least one"]);
 }

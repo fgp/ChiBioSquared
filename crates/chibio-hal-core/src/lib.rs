@@ -89,6 +89,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// How long before the deadline of a slot without a confirmed off the last
+/// all-off is made (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
+pub(crate) const LAST_OFF_LEAD: Duration = Duration::from_secs(1);
+
 /// The reactors drop out about 1.5–1.9 s after the last watchdog toggle
 /// (measured, docs/hal.md "Watchdog"): a longer gap between toggles, or a
 /// jam later than this after the last toggle, may mean they lost power.
@@ -482,7 +486,7 @@ impl<B: Backend> Inner<B> {
             Err(e) => {
                 tracing::warn!(%slot, error = %e, why, "all-off failed");
                 if let Some(g) = hazard {
-                    st.mark_unconfirmed(slot, now, Some(g), why);
+                    st.mark_unconfirmed(slot, now, g, why);
                 }
             }
         }
@@ -531,20 +535,17 @@ impl<B: Backend> Inner<B> {
         let mut st = self.lock();
         let note = match &r {
             Ok(()) => {
-                if let Some(state::SlotKind::Jammed { hot, .. }) = st.slots.get_mut(&slot) {
-                    *hot = false;
-                }
+                // (A slot that was unconfirmed before stays so: the emergency
+                // off does not reach the pumps.)
                 tracing::warn!(%slot, "emergency off confirmed");
                 "emergency off confirmed".to_string()
             }
             Err(e) => {
-                let at = match info.grace {
-                    Some(g) => st.powercycle_at.map_or(now + g, |t| t.min(now + g)),
-                    None => st.powercycle_at.unwrap_or(now),
-                };
-                st.powercycle_at = Some(at);
-                tracing::error!(%slot, error = %e, in_s = (at - now).as_secs_f64(),
-                    "emergency off failed: controlled power cycle of all reactors scheduled");
+                tracing::error!(%slot, error = %e, "emergency off failed");
+                // Without a grace the slot is unconfirmed already.
+                if let Some(g) = info.grace {
+                    st.mark_unconfirmed(slot, now, g, "jammed, and the emergency off failed");
+                }
                 format!(
                     "HEAT/UV may be on; emergency off failed ({e}); controlled power cycle scheduled"
                 )

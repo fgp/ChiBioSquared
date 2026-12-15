@@ -96,7 +96,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
             clock.wall(),
             ClockTrust::Synced,
             BTreeMap::new(),
-            &library,
+            &[&library],
             &chibio_control::library::undescribed,
         )
         .unwrap();

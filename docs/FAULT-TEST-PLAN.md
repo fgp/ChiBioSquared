@@ -62,7 +62,8 @@ listed for completeness of the matrix. The tests of the rows are in
 The rows of `od_calibration`, `cycle`, `light` and the custom programs went
 with these scripts (2026-12-11). The chemostat, the OD calibration and the
 turbidostat are tested in `crates/chibio-control/src/coordinator/tests/nextgen.rs`,
-the turbidostat with the zigzag in `crates/chibio-testkit/tests/scripts_cycle.rs`;
+the turbidostat with the zigzag in `crates/chibio-testkit/tests/scripts_cycle.rs`,
+and on 8 reactors with a fast-growing culture in `tests/experiment.rs` there;
 where the sections below speak of the cycle, its tests use these three.
 
 ### 2.6 Interactions and run-level cases (all scripts)
@@ -379,7 +380,7 @@ and under the regulated thermostat (H1):
 | pumps | until HW-0b has passed: no injection on a slot while one of its pumps runs or within 5 s before a planned run. Afterwards allowed, with runs ≤ 2 s | this limit is about over-pumping (legacy a959aa9), not the heater; the pump board's power cut is unproven (RR5) |
 
 **What bounds the heater in H1 when an injected fault blocks its off**
-(target ≤ 30 °C, cut-off 70 °C):
+(target ≤ 37 °C, cut-off 70 °C):
 
 | Layer | Acts when | Heater on at its last duty for at most |
 |---|---|---|
@@ -393,7 +394,7 @@ design**. If the HAL's own escalation fails, the bound is the interlock
 hardware watchdog (F5); there is no further layer. None of them stops a
 heater whose MOSFET has failed short (hal.md 1.2).
 At a 30 °C target the regulated duty is small near the set-point (≈ 0.1 on
-the device) and at most 1.0 during warm-up, which the legacy thermostat
+the device; more at 37 °C) and at most 1.0 during warm-up, which the legacy thermostat
 holds for minutes anyway. To keep the exposure at the low end, the runner
 attaches in H1 only when: last good IR read < 2 s old and
 ≤ target + 1 °C, no heater lock, and (for bursts > 2 s) `hw.heater.duty ≤ 0.5`.
@@ -413,7 +414,7 @@ combines a HAL lock-up with a heater that may be on.
   and `HEAT == 0` asserted before each injection): every fault of this plan
   that F2 permits, and every signal, any duration.
 * **H1, regulated heating** (std thermostat, target
-  ≤ 30 °C; on every connected reactor): allowed are
+  ≤ 37 °C; on every connected reactor): allowed are
   (a) every `strace` pattern of F2, including bursts, emulated slot
   outages / jams and whole-bus outages (wrong-data sensor faults, incl. a
   stuck or low-reading IR sensor, are sim-only: TH4);
@@ -558,6 +559,7 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | V11 | no process restarts, zombies or pid changes other than the scenario's; RSS growth < 5 MB over the scenario | T2/T3 |
 | V12 | healthy HAL ⇒ watchdog kicks advance ≈ 5/s; `healthy == false` ⇒ kicks stop | T2/T3 |
 | V13 | a fault on one reactor never changes another reactor's outputs, state or cycle timing (> 2 s) | all |
+| V14 | a simulated vial never overflows: what goes in above its capacity (25 ml) spills, which the simulator logs and counts | T1/T2 |
 
 ### 6.3 Scenario sets
 
@@ -568,9 +570,9 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | `chaos` | seeded random schedules over 24–48 h virtual: fault rates B2, bursts B3/B6/B7, sensor faults, input changes, restarts (IN1); 200 seeds nightly (`CHIBIO_CHAOS_SEEDS=200`, `CHIBIO_CHAOS_HOURS=24`), 10 seeds of 3 h virtual in the default run; a failing seed is printed for replay (`CHIBIO_CHAOS_REPLAY=<seed>`, test `chaos_replay`) | T1 | 10 seeds ≈ 5 min; 200 ≈ 1.5 h |
 | `lockups` | §3.5 × durations × cycle phases × targets (≈ 60, 1–4 min each, 4 stacks in parallel on separate socket dirs) | T2 | ≈ 45 min |
 | `stack-faults` | a 20-scenario subset of `faults` over RPC + storage/clock (§3.6) | T2 | ≈ 30 min |
-| `device-sim` | `lockups` subset on the BeagleBone with `--backend sim` (1 core: real timing margins, no hardware) | T2 on device | ≈ 40 min |
+| `device-sim` | `lockups` subset on the BeagleBone with `--backend sim` (1 core: real timing margins, no hardware); and `sim-experiment`: a whole experiment on 8 reactors (turbidostat, on half of them with the zigzag; doubling time 15 min) while faults happen, somewhat more often than on real hardware | T2 on device | ≈ 1 h 45 min, plus 1 h |
 | `device-h0` | `strace` install check and HW-S0 (overhead); HW-0, HW-0b, the stop-length sweep and "stutter" of §5.3; `strace`: isolated failures at S = 2, 5, 20, 100 on one and on all executors (B1, B2), slot outage 1/5/30/60 s with `EREMOTEIO` (B3, R1 emulated → `Faulted` → recovery) and with `ETIMEDOUT` (B6: jam quarantine and re-probe), all executors 3 s and 15 s (B4 → `BusFault` → power cycled → re-init), `delay_enter` 50 ms / 500 ms / 2 s (B7; pump stop precision with a 2 s pump run *before* the injection only); all signals × {0.5, 3, 15, 45 s} | T3 | ≈ 90 min |
-| `device-h1` | thermostat at 30 °C + stirrer and one LED (no cycle, hence no OD and no pumping: its calibration would take too long in every scenario), every `strace` pattern of `device-h0` repeated with the heater regulating: isolated failures S = 2 … 100; slot outages 1/5/30/60 s with `EREMOTEIO` and `ETIMEDOUT` (blocked heater-off → controlled power cycle; blind runs TH3); whole bus 3 s and 15 s; `delay_enter` up to 2 s; reactor/supervisor/web signals; HAL STOP 3 s and 15 s and KILL; 2 h soak with S = 200 and a random 5 s burst every 10 min | T3 | ≈ 4 h |
+| `device-h1` | thermostat at 37 °C + stirrer and one LED (no cycle, hence no OD and no pumping: its calibration would take too long in every scenario), every `strace` pattern of `device-h0` repeated with the heater regulating: isolated failures S = 2 … 100; slot outages 1/5/30/60 s with `EREMOTEIO` and `ETIMEDOUT` (blocked heater-off → controlled power cycle; blind runs TH3); whole bus 3 s and 15 s; `delay_enter` up to 2 s; reactor/supervisor/web signals; HAL STOP 3 s and 15 s and KILL; 2 h soak with S = 200 and a random 5 s burst every 10 min | T3 | ≈ 4 h |
 | `device-h2` | (approved) emulated jam with the heater on per class H2, on each reactor in turn, up to 3× each; runs after `device-h0` passed (HW-0, HW-0b, H0 jam scenarios), before `device-h1`. Asserts, after `strace` ends: reactor Ready, heater off, the other reactors neither faulted nor re-initialised, IR rise < 1 °C. (Every select of the slot fails but the other slots work, which to the HAL is no jam: no emergency off or power cycle) | T3 | ≈ 15 min |
 
 `cargo test` on the host (CI runs only one of these scenarios) includes `scripts`, `faults` and 10

@@ -19,7 +19,8 @@ state.switched = 0;                      // the reading at which `growing` last 
 state.last_od = 0.0;
 state.last_time = -1.0;                  // none yet
 
-on(updated("od.value"), "handle_od");
+// Through the turbidostat, so that the new target is for this reading (see there).
+on(event("turbidostat.od_updated"), "handle_od");
 
 fn handle_od(info, value) {
     let last = if state.last_time >= 0.0 { state.last_od } else { value };
@@ -45,13 +46,8 @@ fn handle_od(info, value) {
         zigzag.growth_rate = 0.95 * zigzag.growth_rate + 0.05 * growth;
     }
 
-    // Later, so that it is always for the next reading: the turbidostat handles this one now.
-    on(after(5.0), "set_target");
-}
-
-// While growing, a target above all ODs: no pumping. The turbidostat stops its slow
-// integral when the OD is more than 0.1 off.
-fn set_target(info) {
+    // While growing, a target above all ODs: no pumping. The turbidostat stops its slow
+    // integral when the OD is more than 0.1 off.
     if state.growing {
         turbidostat.target = zigzag.target + zigzag.width + 0.15;
     } else {

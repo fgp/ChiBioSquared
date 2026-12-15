@@ -3,7 +3,7 @@
 
 Every 15 s: read IR/internal/external of the given slots through the HAL
 (`chibioctl hal temps`) and the heater output (`chibioctl hal devices`).
-ABORT -- `systemctl stop chibio-control` (the supervisor stops the reactors,
+ABORT -- `systemctl stop chibiosq` (the supervisor stops the reactors,
 then the HAL: all-off, watchdog stop), also SIGTERM to a hand-started
 supervisor, and if a chibio-hal process is still alive after 150 s, SIGKILL it
 (the watchdog lapses: the reactors lose power) -- when
@@ -38,7 +38,7 @@ def hal_alive():
 
 def abort(why):
     log("ABORT: " + why)
-    subprocess.call(["systemctl", "stop", "chibio-control"], timeout=200)
+    subprocess.call(["systemctl", "stop", "chibiosq"], timeout=200)
     subprocess.call(["pkill", "-TERM", "-x", "chibio-supervis"])  # a hand-started stack
     t = time.time()
     while time.time() - t < 150 and hal_alive():

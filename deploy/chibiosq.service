@@ -1,0 +1,50 @@
+# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datastore
+# and one chibio-reactor per device). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
+#
+# * KillMode=process: only the supervisor gets the stop signal. It stops its
+#   children itself in order (reactors: final checkpoint; the datastore: its
+#   last commit; then the HAL: all-off, watchdog stop). If the supervisor
+#   crashes, systemd restarts it and the new supervisor ADOPTS the
+#   still-running HAL, datastore and reactor processes
+#   (docs/design.md, "Supervisor"); their sockets must survive, hence
+#   RuntimeDirectoryPreserve=yes.
+# * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
+#   the I2C bus at the same time (starting one stops the other).
+# * Configuration: /etc/default/chibiosq (optional; example in
+#   deploy/chibiosq.default) overrides the defaults set with Environment=
+#   below. Both units read it.
+[Unit]
+Description=Chi.Bio control stack (supervisor, HAL, reactors)
+Conflicts=chibio-legacy.service
+After=network.target chibio-legacy.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/chibio
+Environment=RUST_LOG=info
+Environment=CHIBIO_SOCKET_DIR=/run/chibio
+# The data directory (state/, experiments/, and the user's script library
+# scripts/) and the system script library (the shipped scripts, std/). The
+# supervisor lists both libraries and copies them into each new experiment;
+# the reactors run the experiment's copy.
+Environment=CHIBIO_DATA_DIR=/var/lib/chibiosq
+Environment=CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
+EnvironmentFile=-/etc/default/chibiosq
+ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio
+RuntimeDirectory=chibio
+RuntimeDirectoryPreserve=yes
+KillMode=process
+KillSignal=SIGTERM
+# Reactors get 45 s for their final checkpoint, the HAL 30 s for all-off.
+TimeoutStopSec=120
+# Log rate limit (journald drops the excess and logs how many it dropped):
+# a bug that logs in a loop cannot push the older logs out of the journal's
+# size cap (deploy/journald-chibio.conf). Fault storms peak at about 500
+# lines a minute with eight reactors.
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=1000
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -11,7 +11,8 @@
 //! Evaluated lazily on the clock, per reactor:
 //! * logistic growth (temperature-dependent rate, optional stirring effect);
 //! * dilution from pump run time (inflow adds sterile medium, outflow removes
-//!   culture, overflow above the vessel volume);
+//!   culture down to the waste tube's end at 20 ml); the vial holds 25 ml,
+//!   anything above overflows, which is logged and counted (`overflow_ml`);
 //! * OD to laser transmission through the **legacy calibration**
 //!   (`OD = r·b + r²·a`, `r = log10(OD0 / counts)`), so a controller using
 //!   the legacy formulas recovers the true OD, with seeded noise;

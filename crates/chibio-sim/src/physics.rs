@@ -43,12 +43,14 @@ pub struct PhysicsParams {
     // --- fluidics ---
     /// Initial culture volume (ml).
     pub volume_ml: f64,
-    /// Overflow level (ml): anything above leaves through the waste tube.
-    pub max_volume_ml: f64,
-    /// Level (ml) below which a forward-driven outflow pump only draws air
-    /// (the waste tube sits at the surface), so it cannot empty the vessel.
-    pub outflow_floor_ml: f64,
-    /// Per-pump flow at full drive (ml/s), indexed P1..P4.
+    /// What the vial holds (ml): anything above overflows (spills), which
+    /// is logged and counted in [`ReactorState::overflow_ml`].
+    pub capacity_ml: f64,
+    /// The level (ml) of the waste tube's end: a forward-driven outflow pump
+    /// removes culture only down to it (below, it draws air), so it cannot
+    /// empty the vessel. Liquid leaves through it only while that pump runs.
+    pub waste_level_ml: f64,
+    /// Per-pump flow at full drive (ml/s), indexed P1..P4 (4: as legacy assumes).
     pub pump_flow_ml_s: [f64; 4],
     /// Per-pump role, indexed P1..P4 (legacy: P1 medium in, P2 waste out).
     pub pump_roles: [PumpRole; 4],
@@ -102,9 +104,9 @@ impl Default for PhysicsParams {
             stir_affects_growth: false,
             no_stir_growth_factor: 0.6,
             volume_ml: 20.0,
-            max_volume_ml: 20.0,
-            outflow_floor_ml: 19.0,
-            pump_flow_ml_s: [0.5, 1.0, 0.5, 0.5],
+            capacity_ml: 25.0,
+            waste_level_ml: 20.0,
+            pump_flow_ml_s: [4.0; 4],
             pump_roles: [PumpRole::Inflow, PumpRole::Outflow, PumpRole::Inflow, PumpRole::Inflow],
             ambient_c: 25.0,
             thermal_tau_s: 300.0,
@@ -213,6 +215,12 @@ pub struct ReactorState {
     pub pumps: [PumpDrive; 4],
     /// Total time each pump has been driven (either direction), seconds.
     pub pump_on_s: [f64; 4],
+    /// Total volume (ml) that overflowed (spilled out of the vial).
+    pub overflow_ml: f64,
+    /// What the logs call this reactor.
+    pub name: String,
+    /// The volume of the overflow going on (`None`: none).
+    spilling: Option<f64>,
     last_update: MonoTime,
 }
 
@@ -230,6 +238,9 @@ impl ReactorState {
             raw: [0; 13],
             pumps: [PumpDrive::Off; 4],
             pump_on_s: [0.0; 4],
+            overflow_ml: 0.0,
+            name: String::new(),
+            spilling: None,
             last_update: now,
         }
     }
@@ -294,15 +305,30 @@ impl ReactorState {
                 }
             }
         }
-        if rem > 0.0 {
-            // The waste tube sits at the surface: removal stops at its floor.
-            self.volume_ml = (self.volume_ml - rem * dt).max(0.0).max(p.outflow_floor_ml.min(self.volume_ml));
-        }
+        // Whatever comes in first, so that a waste pump running at the same
+        // time takes it away again.
         if add > 0.0 {
-            let vadd = add * dt;
-            let v1 = self.volume_ml + vadd;
+            let v1 = self.volume_ml + add * dt;
             self.od *= self.volume_ml / v1; // sterile medium dilutes the cells
-            self.volume_ml = v1.min(p.max_volume_ml.max(self.volume_ml));
+            self.volume_ml = v1;
+        }
+        if rem > 0.0 {
+            // The waste tube's end: removal stops there.
+            self.volume_ml = (self.volume_ml - rem * dt).max(p.waste_level_ml.min(self.volume_ml)).max(0.0);
+        }
+        let spilt = self.volume_ml - p.capacity_ml;
+        if spilt > 0.0 {
+            self.volume_ml = p.capacity_ml;
+            self.overflow_ml += spilt;
+            match &mut self.spilling {
+                Some(v) => *v += spilt,
+                None => {
+                    tracing::warn!(reactor = %self.name, capacity_ml = p.capacity_ml, "simulated reactor overflows");
+                    self.spilling = Some(spilt);
+                }
+            }
+        } else if let Some(v) = self.spilling.take() {
+            tracing::warn!(reactor = %self.name, spilt_ml = v, total_ml = self.overflow_ml, "simulated reactor no longer overflows");
         }
 
         // --- growth (exact logistic step) ---
@@ -443,11 +469,30 @@ mod tests {
         let p = PhysicsParams::default();
         let mut s = ReactorState::new(&p, 1.0, None, t(0));
         s.od = 1.0;
-        // Both pumps for 10 s: 5 ml in (overflow), culture replaced partially.
+        // Both pumps for 1 s: 4 ml in, culture replaced partially.
         s.pumps = [PumpDrive::Forward, PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off];
-        s.advance(&p, t(10));
+        s.advance(&p, t(1));
         assert!(s.od < 1.0 && s.od > 0.5, "{}", s.od);
-        assert!(s.volume_ml <= 20.0 + 1e-9);
+        assert!((s.volume_ml - 20.0).abs() < 1e-9, "{}", s.volume_ml);
+        assert_eq!(s.overflow_ml, 0.0);
+    }
+
+    #[test]
+    fn inflow_alone_fills_the_vial_and_then_overflows() {
+        let p = PhysicsParams::default();
+        let mut s = ReactorState::new(&p, 0.5, None, t(0));
+        s.pumps = [PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off, PumpDrive::Off];
+        s.advance(&p, t(1));
+        assert!((s.volume_ml - 24.0).abs() < 1e-9, "{}", s.volume_ml);
+        assert_eq!(s.overflow_ml, 0.0);
+        s.advance(&p, t(3));
+        assert!((s.volume_ml - 25.0).abs() < 1e-9, "{}", s.volume_ml);
+        assert!((s.overflow_ml - 7.0).abs() < 1e-9, "{}", s.overflow_ml);
+        // The waste pump alone takes it down to the tube's end, not below.
+        s.pumps = [PumpDrive::Off, PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off];
+        s.advance(&p, t(10));
+        assert!((s.volume_ml - 20.0).abs() < 1e-9, "{}", s.volume_ml);
+        assert!((s.overflow_ml - 7.0).abs() < 1e-9);
     }
 
     #[test]

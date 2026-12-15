@@ -20,14 +20,14 @@ units or clock — **load the `deploy-and-run-on-device` skill**
 ([.claude/skills/deploy-and-run-on-device/SKILL.md](.claude/skills/deploy-and-run-on-device/SKILL.md))
 and follow it. The non-negotiable core, in case you read nothing else:
 - **Heater:** never on for more than 1 s until regulation is proven; target
-  never above 35 °C; the software itself allows 65 °C (its 70 °C
+  never above 37 °C; the software itself allows 65 °C (its 70 °C
   cut-off, the heater TTL and the hardware watchdog are the backstops; no
   separate cut-off process is needed); heater off when a test ends; short TTL.
 - **All actuators:** only the legacy values and sequences (`app.py` on
   `legacy`); stirring 0.5 in tests with the legacy spin-up; never change PWM
   frequencies; pumps only a few seconds (tubing unconnected).
 - **Permissions:** nothing outside `/root/chibio`, `/tmp` and
-  `/etc/systemd/system/chibio-*.service` without the user's explicit,
+  `/etc/systemd/system/chibiosq*.service` without the user's explicit,
   per-change permission. Never touch `/root/chibio.old*`.
 - **Hardware lock:** anything touching I2C/GPIO holds `/tmp/chibio-hw.lock`;
   only one stack drives the bus at a time.

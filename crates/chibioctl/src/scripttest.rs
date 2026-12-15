@@ -140,7 +140,7 @@ pub fn run(o: Options) -> Result<bool> {
         start_wall,
         ClockTrust::Synced,
         BTreeMap::new(),
-        &library,
+        &[&library],
         &|root, path| loader.describe(root, path),
     )?;
     exps.set_current(&e.folder, start_wall)?;

@@ -834,11 +834,12 @@ impl Store {
 
     // ---- persistence helpers -----------------------------------------------------
 
-    /// Values of all `persist` variables, and what the variables that a
+    /// What a resume restores: the values of all `persist` variables and of
+    /// the scripts' outputs ([`reset_when_off`]), and what the variables that a
     /// script owns go back to (one read lock).
     pub fn persisted_values(&self) -> (BTreeMap<VarName, Value>, BTreeMap<VarName, Value>) {
         let g = self.read();
-        let values = g.vars.values().filter(|s| s.meta.persist);
+        let values = g.vars.values().filter(|s| s.meta.persist || reset_when_off(&s.meta));
         let saved = g.vars.values().filter_map(|s| Some((s.meta.name.clone(), s.saved.clone()?)));
         (values.map(|s| (s.meta.name.clone(), s.value.clone())).collect(), saved.collect())
     }
@@ -867,7 +868,7 @@ impl Store {
         self.read()
             .vars
             .values()
-            .filter(|s| !s.meta.persist && s.meta.kind != VarKind::Event)
+            .filter(|s| !s.meta.persist && !reset_when_off(&s.meta) && s.meta.kind != VarKind::Event)
             .map(|s| (s.meta.name.clone(), s.value.clone()))
             .collect()
     }
@@ -884,6 +885,13 @@ impl Store {
         }
         skipped
     }
+}
+
+/// An output (or bidirectional variable) with `persist: false`: it goes back
+/// to its default when its script is switched off, but survives a restart of
+/// the process.
+pub fn reset_when_off(m: &VarMeta) -> bool {
+    matches!(m.kind, VarKind::Output | VarKind::Bidirectional) && !m.persist
 }
 
 fn owner_in(g: &Inner, ns: &str) -> Option<Owner> {

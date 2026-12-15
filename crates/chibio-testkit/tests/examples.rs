@@ -142,20 +142,20 @@ fn bounds_and_ground_truth_violations_are_caught() {
 #[test]
 fn inline_script_with_heater_and_pump_passes_v1_to_v3() {
     let script = r#"
-        own(["heater", "pump1"]);
+        own(["heater", "pump2"]);
         on(every(10.0), "tick");
         fn tick(info) {
             hw.heater.duty = 0.2;
-            pump_run("pump1", 3.0, #{ dir: 1 });
+            pump_run("pump2", 3.0, #{ dir: 1 });   // the waste pump: medium alone would overflow (V14)
         }
     "#;
     let r = Scenario::new("inline-heater-pump")
         .scripts(Scripts::Inline(vec![("load".into(), script.into())]))
         .active(&["load"])
-        .at(secs(30.0), expect_within(secs(15.0), truth_pump_on(chibio_api::PumpId::P1)))
-        .at(secs(30.0), expect_within(secs(15.0), truth_off("pump1")))
+        .at(secs(30.0), expect_within(secs(15.0), truth_pump_on(chibio_api::PumpId::P2)))
+        .at(secs(30.0), expect_within(secs(15.0), truth_off("pump2")))
         .at(mins(2.0), deactivate("load"))
-        .at(mins(2.0), expect_within(secs(3.0), truth_off("heater").and(truth_off("pump1"))))
+        .at(mins(2.0), expect_within(secs(3.0), truth_off("heater").and(truth_off("pump2"))))
         .run_for(mins(3.0))
         .run_in_proc();
     r.assert_ok();

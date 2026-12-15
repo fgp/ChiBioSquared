@@ -25,7 +25,7 @@ the web interface:
 | HAL (`chibio-hal`) | The only program that touches the hardware. It enforces the safety limits (temperature, pump run times, stirrer start-up). |
 | Reactor process (`chibio-reactor`) | One per reactor. Runs the controllers (scripts) of that reactor and records its data. |
 | Supervisor (`chibio-supervisor`) | Starts and watches the others, owns experiments and the clock state. |
-| Web service (`chibio-web`) | Serves the web interface on port 80. |
+| Web service (`chibio-web`) | Serves the web interface (port 5000 unless configured otherwise, section 8.4). |
 | `chibioctl` | The command-line tool (section 3). |
 
 The old (legacy) Python software and this software must never run at the
@@ -136,8 +136,11 @@ flowchart TD
 
 ### 2.1 Opening it
 
-Open `http://<device-address>/` in a browser on any computer in the
-same network. The web service listens on all addresses, port 80. There is
+Open `http://<device-address>:5000/` in a browser on any computer in the
+same network. The web service listens on all addresses, by default on port
+5000; an installation may choose another port in `/etc/default/chibiosq`
+(section 8.4), for example port 80, the HTTP default, where the address is
+just `http://<device-address>/`. There is
 no login: anyone who can reach the port can control the reactors, so keep
 the device on a trusted network.
 
@@ -148,7 +151,7 @@ itself. The web service can be restarted without affecting running
 experiments.
 
 The control stack and the web service are two systemd units,
-`chibio-control.service` and `chibio-web.service`. Both start at boot.
+`chibiosq.service` and `chibiosq-web.service`. Both start at boot.
 
 ### 2.2 The top bar and navigation
 
@@ -569,10 +572,19 @@ turbidostat or chemostat. How to write one is in
 
 ### 4.1 Where scripts live
 
-The scripts the web interface offers are the `.rhai` files below the
-*script directory* of the device, `/root/chibio/scripts/` with the installed
-service. The files are searched up to three directory levels deep. Shipped
-with the software:
+The scripts the web interface offers are the `.rhai` files below two
+directories of the device, searched up to three directory levels deep:
+
+* the *system script directory*, with the scripts shipped with the software
+  (`/usr/lib/chibiosq/scripts/` by default, `CHIBIO_SYSTEM_SCRIPT_DIR`
+  in section 8.4);
+* the *user script directory*, `scripts/` in the data directory
+  (section 5.1), for your own scripts.
+
+A script is named by its path below its directory, for example
+`std/thermostat.rhai`. A path is looked up in the system script directory
+first: a file of your own with the same path as a shipped one is not used
+(the web interface does not list it). Shipped with the software:
 
 | File | Controller |
 |---|---|
@@ -584,8 +596,8 @@ with the software:
 | `std/fluorescence.rhai` | Fluorescence (standard set) |
 | `std/legacy_control.rhai` | Legacy control |
 
-To add a script of your own, copy a `.rhai` file anywhere under that
-directory, for example `/root/chibio/scripts/mine/pulse.rhai`. The file
+To add a script of your own, copy a `.rhai` file anywhere under the user
+script directory, for example `<data directory>/scripts/mine/pulse.rhai`. The file
 name (without `.rhai`) becomes the script's name, so use lower-case
 letters, digits and underscores, starting with a letter. It then appears
 under *More controllers* on the Setup tab of every reactor that has not joined
@@ -600,9 +612,11 @@ first.
 
 Keeps the culture at the target temperature with the heater: a PI controller that runs
 every 30 seconds on the IR (culture) temperature. It reports *At target*
-(`thermalized`): the smoothed temperature has been within 0.5 C of the
-target for 5 minutes. From a cold start expect the culture to reach the
-target in about 7 minutes and to be at target after about 15 to 20 minutes.
+(`thermalized`) once the smoothed temperature was within 0.5 C of the
+target for 3 readings in a row, and until the target changes, the thermostat
+is switched off or there is no usable reading for 5 minutes. From a cold
+start expect the culture to reach the target in about 7 minutes and to be at
+target after about 15 minutes.
 
 | Option | Meaning |
 |---|---|
@@ -642,8 +656,9 @@ whole experiment, including restarts.
 
 Holds the OD at the *OD target* (default 0.5) by setting the chemostat's pump
 rates after every OD measurement. Needs the chemostat and the OD. *Culture
-volume* sizes the pump rate, which is limited to
-5 ml of medium per cycle in case the OD is wrong. While it is on, you
+volume* sizes the pump rate. *Dose limit* is the most medium it pumps per
+cycle (at most and by default 5 ml), in case the OD is wrong; lower it to
+limit the dilution rate (dose limit ÷ culture volume per cycle). While it is on, you
 cannot change the chemostat's pump rates; when you switch it off, they go back
 to what they were before (normally 0, i.e. no pumping).
 
@@ -685,10 +700,11 @@ If an OD measurement fails, it shows an OD of about 14, as the legacy software d
 
 ### 5.1 Where data is stored
 
-Everything lives under the data directory, `/root/chibio` on the device:
+Everything lives under the data directory, `/var/lib/chibiosq` on the
+device unless configured otherwise (`CHIBIO_DATA_DIR`, section 8.4):
 
 ```
-/root/chibio/
+/var/lib/chibiosq/
   state/current_experiment.json      which experiment is current
   state/time_confirmation.json       a clock confirmation of this boot
   experiments/
@@ -696,7 +712,7 @@ Everything lives under the data directory, `/root/chibio` on the device:
       experiment.sqlite                 the experiment's database
       scripts/                          copy of the script directory, made at creation
       export/                           CSV files, written on request
-  scripts/                              the script directory (section 4.1)
+  scripts/                              the user script directory (section 4.1)
 ```
 
 The experiment folder name is the creation time in UTC plus the experiment
@@ -762,7 +778,7 @@ Copy the export folder, or the whole experiment folder, with `scp` or
 `rsync`:
 
 ```sh
-scp -r root@<device>:/root/chibio/experiments/<folder>/export .
+scp -r root@<device>:/var/lib/chibiosq/experiments/<folder>/export .
 ```
 
 The database `experiment.sqlite` can be copied too. For an experiment that
@@ -934,21 +950,87 @@ example `/sys/block/mmcblk1/stat`, field 7: sectors written).
 ### 8.2 Services
 
 The control stack and the web service are the systemd units
-`chibio-control.service` and `chibio-web.service` (installed in
+`chibiosq.service` and `chibiosq-web.service` (installed in
 `/etc/systemd/system/`). The control unit stops the legacy service
 `chibio-legacy.service` when it starts, and the other way round. Stopping the
 control unit stops its children in order (reactors write a final checkpoint,
-then the HAL switches everything off); allow up to two minutes. Logs are in
-journald (`journalctl -u chibio-control`, `-u chibio-web`). Software is
-updated only between experiments.
+then the HAL switches everything off); allow up to two minutes. Software is
+updated only between experiments. Their settings (web port, data directory,
+system script directory) are in section 8.4.
+
+### 8.3 Logs: a capped journal instead of rsyslog
+
+The services log to journald: `journalctl -u chibiosq` (the whole
+control stack: supervisor, HAL and reactors), `journalctl -u chibiosq-web`.
+Each unit has a log rate limit (`LogRateLimitIntervalSec`,
+`LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
+drops lines and logs how many it dropped. This needs no setup.
+
+*Optional.* The Chi.Bio software works with the logging setup the system
+comes with; nothing below is required. On a stock Debian image, though,
+rsyslog copies every log line to text files in `/var/log` on the flash,
+rotated by date only, with no size cap: a fault that logs in a loop could
+fill the flash within hours. If nothing on the controller needs those text
+files (no tool reads them; the logs are read with `journalctl`), we
+recommend replacing rsyslog with a capped journal.
+
+*Recommendation:* keep the journal on the flash with a fixed size cap of
+32 MB, and remove rsyslog. journald deletes the oldest logs to stay within
+the cap, so the logs cannot fill the flash; the cap holds weeks of normal
+operation, and the logs survive a reboot or power cut. Programs that log
+through syslog (`/dev/log`) still do: their lines go into the journal
+(`journalctl -t sshd`, `journalctl -k` for the kernel). Setup (once, as
+root; outside `/root/chibio`):
+1. Copy `deploy/journald-chibio.conf` to
+   `/etc/systemd/journald.conf.d/chibio.conf`.
+2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
+3. `systemctl restart systemd-journald`
+4. `systemctl disable --now rsyslog`, then `apt-get purge rsyslog`, and
+   delete its old files in `/var/log` (`syslog*`, `daemon.log*`,
+   `messages*`, `kern.log*`, `auth.log*`, `debug*`).
+
+The size cap is a setting of journald as a whole and cannot be set in a
+unit file; that is why it is a separate file.
+
+*Not applied by default.* These are system settings outside `/root/chibio`;
+the Chi.Bio software does not change them.
+
+### 8.4 Configuration: port, data and script directories
+
+The units read the optional file `/etc/default/chibiosq` (an example with
+comments is `deploy/chibiosq.default`). Without the file, or for a setting
+it leaves out, the defaults in the unit files apply:
+
+| Setting | Default | Read by |
+|---|---|---|
+| `CHIBIO_LISTEN` | `0.0.0.0:5000` | the web service: address and port of the web interface |
+| `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
+| `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
+
+For example, to serve the web interface on port 80:
+
+```sh
+echo 'CHIBIO_LISTEN=0.0.0.0:80' >> /etc/default/chibiosq
+systemctl restart chibiosq-web
+```
+
+The file has one `NAME=value` per line, without spaces around `=`; lines
+starting with `#` are comments. A changed setting takes effect when the unit
+that reads it restarts: `chibiosq-web` for the port (possible during an
+experiment), `chibiosq` for the directories. Change the data
+directory only when no experiment is current: the control stack looks for
+the current experiment there and does not find the old one. `chibioctl`
+does not read this file; its commands that read the data directory directly
+(`--data-dir`) take `CHIBIO_DATA_DIR` from the environment
+(`export CHIBIO_DATA_DIR=...`).
 
 ## 9. Troubleshooting
 
 | Symptom | Cause and remedy |
 |---|---|
-| Page does not load | The web service is down or the address is wrong: `systemctl status chibio-web`; port 80. |
-| "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibio-control`; wait a minute. Running experiments resume by themselves. |
-| "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibio-control`. |
+| Page does not load | The web service is down or the address is wrong: `systemctl status chibiosq-web`; the port is 5000 unless `/etc/default/chibiosq` sets another (section 8.4). |
+| "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibiosq`; wait a minute. Running experiments resume by themselves. |
+| "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibiosq`. |
 | "No reactors found" | Plug a reactor in and press **Rescan slots** (System page, up to 35 s). Check the slot table: "unidentified" means the board's ID cannot be read. |
 | Reactor `faulted` | Fix the cause (moisture, connector). It comes back by itself within a minute (after repeated jams up to five); **Reset fault** tries at once. |
 | Reactor `absent` / `paused` | It is unplugged or lost power. Reconnect; it resumes by itself. |

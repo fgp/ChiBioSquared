@@ -34,7 +34,7 @@ use chibio_api::time::ClockTrust;
 use chibio_clock::{Clock, EpochMs};
 
 use super::db::{DbError, DbReader, ExperimentMeta, ScriptFile, SupervisorDb, TickReport, db_path};
-use crate::library::walk;
+use crate::library::walk_roots;
 use super::io::{list_names, read_json, to_json_pretty};
 use super::{Io, Layout, Result, StorageError, io_err, sha256_hex};
 
@@ -163,8 +163,8 @@ impl ExperimentStore {
     // ----- experiments -----
 
     /// Creates `experiments/<created>_<name>[-n]/` with a copy of the script
-    /// library at `library` (`scripts/`, every script [`walk`] finds, paths
-    /// kept) and its database with the experiment row, the copied files'
+    /// library under the roots `library` (`scripts/`, every script
+    /// [`walk_roots`] finds, the earlier root winning, paths kept) and its database with the experiment row, the copied files'
     /// paths, SHA-256 and declarations (table `scripts`) and the given
     /// readable names. `describe(root, path)` loads the declarations of the
     /// copied script `path` under `root` (the supervisor's
@@ -184,7 +184,7 @@ impl ExperimentStore {
         created: EpochMs,
         created_clock: ClockTrust,
         reactor_names: BTreeMap<DeviceId, String>,
-        library: &Path,
+        library: &[impl AsRef<Path>],
         describe: &dyn Fn(&Path, &str) -> ScriptInfo,
     ) -> Result<ExperimentFile> {
         let base = experiment_folder_name(created, name);
@@ -220,18 +220,18 @@ impl ExperimentStore {
         self.read_experiment(&folder)
     }
 
-    /// Copies the scripts of `library` into the experiment's `scripts/`,
+    /// Copies the scripts of the `library` roots into the experiment's `scripts/`,
     /// each file and then each directory (deepest first, the experiment
     /// folder last) synced, and returns what the database records of them
     /// (without the declarations: loaded by the caller).
     /// The whole library (about 70 KB) rather than the scripts reactors will
     /// use: a reactor that joins later picks any of them.
-    fn copy_library(&self, library: &Path, folder: &str) -> Result<Vec<ScriptFile>> {
+    fn copy_library(&self, library: &[impl AsRef<Path>], folder: &str) -> Result<Vec<ScriptFile>> {
         let dest = self.layout.scripts_dir(folder);
         self.io.create_dir_all(&dest)?;
         let mut dirs = BTreeSet::new();
         let mut out = Vec::new();
-        for (full, rel) in walk(library) {
+        for (full, rel) in walk_roots(library) {
             let bytes = std::fs::read(&full).map_err(io_err(&full))?;
             let to = dest.join(&rel);
             if let Some(parent) = to.parent()

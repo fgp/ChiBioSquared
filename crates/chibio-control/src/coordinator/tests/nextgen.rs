@@ -118,7 +118,7 @@ fn nextgen_chemostat_turbidostat_holds_the_target() {
 }
 
 fn turbidostat_holds_the_target(scripts: Set) {
-    let r = Run::new(scripts, 0.3, 0.5); // (pump 1's flow in the simulator)
+    let r = Run::new(scripts, 0.3, 4.0); // (pump 1's flow in the simulator)
     let mut minutes = 0;
     while r.od() < 0.5 {
         r.rig.run_for(60.0);
@@ -156,8 +156,7 @@ fn turbidostat_holds_the_target(scripts: Set) {
     r.finish();
 }
 
-/// With the legacy assumption of 4 ml/s for pump 1 (the simulator's gives
-/// 0.5) the doses are too small: it regulates, but above the target.
+/// If pump 1 is thought to deliver 10 ml/s (the simulator's gives 4), the doses are too small: it regulates, but above the target.
 #[test]
 fn nextgen_turbidostat_with_a_wrong_flow_settles_above_the_target() {
     turbidostat_with_a_wrong_flow_settles_above_the_target(TWO_CONDITIONS);
@@ -166,10 +165,10 @@ fn nextgen_turbidostat_with_a_wrong_flow_settles_above_the_target() {
 /// The same with legacy's PI controller: its integrals make up for the flow.
 #[test]
 fn nextgen_chemostat_turbidostat_corrects_a_wrong_flow() {
-    let r = Run::new(CHEMOSTAT, 0.5, 4.0);
+    let r = Run::new(CHEMOSTAT, 0.5, 10.0);
     r.rig.run_for(3.0 * 3600.0);
     let (mean, lo, hi) = stats(&r.ods(120.0));
-    eprintln!("chemostat: flow 4 assumed: mean {mean:.4}, {lo:.4} .. {hi:.4}");
+    eprintln!("chemostat: flow 10 assumed: mean {mean:.4}, {lo:.4} .. {hi:.4}");
     assert!((mean - 0.5).abs() < 0.015 && hi - lo < 0.05, "{mean}, {lo} .. {hi}");
     r.finish();
 }
@@ -198,11 +197,11 @@ fn nextgen_chemostat_turbidostat_uses_the_time_between_runs() {
 }
 
 fn turbidostat_with_a_wrong_flow_settles_above_the_target(scripts: Set) {
-    let r = Run::new(scripts, 0.5, 4.0);
+    let r = Run::new(scripts, 0.5, 10.0);
     r.rig.run_for(3.0 * 3600.0);
     let (mean, lo, hi) = stats(&r.ods(120.0));
-    eprintln!("{}: flow 4 assumed: mean {mean:.4}, {lo:.4} .. {hi:.4}", scripts[1].0);
-    assert!((0.54..0.64).contains(&mean) && hi - lo < 0.04, "{mean}, {lo} .. {hi}");
+    eprintln!("{}: flow 10 assumed: mean {mean:.4}, {lo:.4} .. {hi:.4}", scripts[1].0);
+    assert!((0.51..0.53).contains(&mean) && hi - lo < 0.04, "{mean}, {lo} .. {hi}");
     r.finish();
 }
 
@@ -218,7 +217,7 @@ fn nextgen_chemostat_stirring_pauses_for_measuring_and_draining() {
 }
 
 fn stirring_pauses_for_measuring_and_draining(scripts: Set) {
-    let r = Run::new(scripts, 0.6, 0.5); // every pause drains and feeds
+    let r = Run::new(scripts, 0.6, 4.0); // above the target: drains and feeds
     let sim = &r.rig.sim;
     let mut pauses: Vec<(f64, f64)> = Vec::new(); // (drained, pause) in s
     let (mut pause, mut drained, mut fed) = (0.0, 0.0, 0.0);
@@ -257,7 +256,7 @@ fn stirring_pauses_for_measuring_and_draining(scripts: Set) {
         // 5 s to settle, the measurements, the drain, and little else.
         assert!((drained + 5.5..drained + 15.0).contains(pause), "a pause of {pause} s");
     }
-    assert!(fed > 4.0, "fed {fed} s");
+    assert!(fed > 0.3, "fed {fed} s");
     r.finish();
 }
 
@@ -266,10 +265,10 @@ fn stirring_pauses_for_measuring_and_draining(scripts: Set) {
 #[test]
 fn nextgen_no_medium_without_a_reading() {
     let scripts = TWO_CONDITIONS;
-    let r = Run::new(scripts, 0.6, 0.5);
+    let r = Run::new(scripts, 0.6, 4.0);
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     r.rig.run_for(300.0);
-    assert!(on(PumpId::P1) > 2.0);
+    assert!(on(PumpId::P1) > 0.3);
     r.c.deactivate_script("od").unwrap();
     r.rig.run_for(90.0);
     let before = (on(PumpId::P1), on(PumpId::P2));
@@ -286,13 +285,13 @@ fn nextgen_no_medium_without_a_reading() {
 /// The same for the chemostat, whose rates would stay as they are.
 #[test]
 fn nextgen_chemostat_no_medium_without_a_reading() {
-    let r = Run::new(CHEMOSTAT, 0.6, 0.5);
+    let r = Run::new(CHEMOSTAT, 0.6, 4.0);
     let on = || {
         let p = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
         (p(PumpId::P1), p(PumpId::P2))
     };
     r.rig.run_for(300.0);
-    assert!(on().0 > 2.0);
+    assert!(on().0 > 0.3);
     r.c.deactivate_script("od").unwrap();
     r.rig.run_for(90.0);
     let before = on();
@@ -309,7 +308,7 @@ fn nextgen_chemostat_no_medium_without_a_reading() {
 /// there is no OD and no pumping.
 #[test]
 fn nextgen_od_calibrates_first() {
-    let r = Run::uncalibrated(CHEMOSTAT, 0.0, 0.5);
+    let r = Run::uncalibrated(CHEMOSTAT, 0.0, 4.0);
     r.rig.sim.set_temp(Slot::M0, 25.0);
     let status = || r.c.store().get("od.status").unwrap().to_string();
     r.rig.run_for(120.0);
@@ -324,11 +323,11 @@ fn nextgen_od_calibrates_first() {
         assert!(status().contains("waiting for the temperature"), "{}", status());
     }
     let warm = minutes;
-    // While the temperature is wrong it waits, and keeps the readings.
+    // While the target is not reached it waits, and keeps the readings.
     r.rig.run_for(300.0);
     assert!(r.var("od.readings") >= 4.0, "{}", status());
-    r.rig.sim.set_temp(Slot::M0, 30.0);
-    r.rig.run_for(240.0);
+    r.set("thermostat.target", Value::Float(33.0));
+    r.rig.run_for(90.0);
     assert!(!r.is("thermostat.thermalized") && status().contains("waiting for the temperature"), "{}", status());
     let kept = r.var("od.readings");
     assert!(kept >= 4.0);
@@ -377,7 +376,7 @@ fn nextgen_od_calibrates_first() {
 /// While the readings drift there is no calibration; and the true OD counts.
 #[test]
 fn nextgen_od_calibration_waits_for_the_drift_to_end() {
-    let r = Run::uncalibrated(CHEMOSTAT, 0.0, 0.5);
+    let r = Run::uncalibrated(CHEMOSTAT, 0.0, 4.0);
     r.set("od.true_od", Value::Float(0.1));
     r.calibrate();
     let mut od = 0.2;
@@ -469,7 +468,7 @@ fn nextgen_chemostat_with_a_longer_cycle() {
 /// The turbidostat regulates as well with a longer cycle.
 #[test]
 fn nextgen_chemostat_turbidostat_with_a_longer_cycle() {
-    let r = Run::new(CHEMOSTAT, 0.5, 0.5);
+    let r = Run::new(CHEMOSTAT, 0.5, 4.0);
     r.c.store().write("chemostat.cycle", Value::Int(3), crate::store::Writer::Api).unwrap();
     r.rig.run_for(2.0 * 3600.0);
     let (mean, lo, hi) = stats(&r.ods(180.0));
@@ -491,7 +490,7 @@ fn nextgen_owned_variables_go_back() {
         ("turbidostat", include_str!("../../../../../scripts/std/turbidostat.rhai")),
         ("zigzag", include_str!("../../../../../scripts/std/zigzag.rhai")),
     ];
-    let Run { rig, c } = Run::new(SCRIPTS, 0.6, 0.5);
+    let Run { rig, c } = Run::new(SCRIPTS, 0.6, 4.0);
     let f = |c: &Coordinator, n: &str| c.store().get_f64(n).unwrap();
     for s in ["zigzag", "turbidostat"] {
         c.deactivate_script(s).unwrap();
@@ -528,7 +527,7 @@ fn nextgen_owned_variables_go_back() {
 #[test]
 fn nextgen_chemostat_turbidostat_tells_growth_from_noise() {
     for (od, grows) in [(0.5, false), (2.0, true)] {
-        let r = Run::new(CHEMOSTAT, od, 0.5);
+        let r = Run::new(CHEMOSTAT, od, 4.0);
         r.set("turbidostat.target", Value::Float(od - 0.1));
         r.rig.run_for(50.0);
         for k in 1..=4 {
@@ -571,6 +570,7 @@ fn nextgen_chemostat_after_a_pause() {
         let r = Run { rig, c };
         r.set("od.zero", Value::Float(20_000.0));
         r.set("od.calibrated", Value::Bool(true));
+        r.set("turbidostat.target", Value::Float(0.05)); // always dilutes
         r.rig.run_for(300.3);
         let key = r.rig.sim.unplug(Slot::M0).unwrap();
         r.rig.hal.scan().unwrap();
@@ -592,7 +592,7 @@ fn nextgen_chemostat_after_a_pause() {
 /// Failing OD measurements: the status says so, and only the first one is logged.
 #[test]
 fn nextgen_od_shows_failed_measurements() {
-    let r = Run::new(CHEMOSTAT, 0.6, 0.5);
+    let r = Run::new(CHEMOSTAT, 0.6, 4.0);
     let status = || r.c.store().get("od.status").unwrap().to_string();
     r.rig.run_for(130.0);
     assert!(status().contains("measuring"), "{}", status());
@@ -611,7 +611,7 @@ fn nextgen_od_shows_failed_measurements() {
 /// A measurement that takes too long counts as failed: the stirrer is on when it ends.
 #[test]
 fn nextgen_od_ignores_slow_measurements() {
-    let r = Run::new(CHEMOSTAT, 0.6, 0.5);
+    let r = Run::new(CHEMOSTAT, 0.6, 4.0);
     r.rig.run_for(130.0);
     r.rig.run_for(30.0);
     r.rig.sim.set_slow(Slot::M0, Duration::from_millis(600), None);

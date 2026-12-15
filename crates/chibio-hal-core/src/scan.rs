@@ -237,19 +237,16 @@ impl<B: Backend> Inner<B> {
             for (s, p) in results {
                 match p {
                     Probe::Empty => {
-                        st.keep_hot_unconfirmed(s, now);
                         st.slots.insert(s, SlotKind::Empty);
                     }
                     Probe::Id(id) => {
                         // Identified again, but its init may still fail
                         // (jam again): only a successful init confirms the
                         // off.
-                        st.keep_hot_unconfirmed(s, now);
                         found.entry(id).or_default().push(s)
                     }
                     Probe::Unidentified(detail) => {
                         tracing::warn!(slot = %s, detail, "unidentified reactor");
-                        st.keep_hot_unconfirmed(s, now);
                         st.slots.insert(s, SlotKind::Unidentified(detail));
                     }
                     Probe::Jam(_) => {
@@ -288,7 +285,7 @@ impl<B: Backend> Inner<B> {
                                             )
                                             .hazard(now, &self.cfg.safety);
                                         if let Some(g) = hazard {
-                                            st.mark_unconfirmed(s, now, Some(g), "probe failures");
+                                            st.mark_unconfirmed(s, now, g, "probe failures");
                                         }
                                         waits.push(self.all_off_job(s));
                                     }
@@ -330,7 +327,7 @@ impl<B: Backend> Inner<B> {
                 d.init_pending = false;
                 // The all-off jobs above cover every slot involved.
                 if let Some((g, old)) = hazard {
-                    st.mark_unconfirmed(old, now, Some(g), "duplicate device id");
+                    st.mark_unconfirmed(old, now, g, "duplicate device id");
                 }
             }
             // Devices no longer found → Absent (leases kept until they
@@ -353,7 +350,7 @@ impl<B: Backend> Inner<B> {
             }
             for (s, hazard) in gone {
                 if let Some(g) = hazard {
-                    st.mark_unconfirmed(s, now, Some(g), "reactor gone with outputs on");
+                    st.mark_unconfirmed(s, now, g, "reactor gone with outputs on");
                     waits.push(self.all_off_job(s));
                 }
             }
@@ -380,7 +377,7 @@ impl<B: Backend> Inner<B> {
                     // `init` zeroes every channel and confirms the off; if it
                     // fails, the fault path tries an all-off.
                     if let Some(g) = d.reset_outputs().hazard(now, &self.cfg.safety) {
-                        st.mark_unconfirmed(s, now, Some(g), "re-initialisation");
+                        st.mark_unconfirmed(s, now, g, "re-initialisation");
                     }
                     let id2 = id.clone();
                     waits.push(self.submit_slot(s, "init", false, move |inner, sb| {

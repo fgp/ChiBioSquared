@@ -17,7 +17,7 @@
 //! (`info`, `health`), the reactor processes (run state) and the watchdog
 //! pin (`gpio45`, read only).
 //!
-//! Heater: H1 runs the std thermostat with its target limited to 30 degC (and
+//! Heater: H1 runs the std thermostat with its target limited to 37 degC (and
 //! the hold script; no cycle, whose OD calibration would take too long per
 //! scenario); H2 switches it on once, at duty 0.3 with a TTL of 1 s. A
 //! reactor that stays too warm ends all heating of the campaign.
@@ -34,12 +34,14 @@ use chibio_api::ids::{DeviceId, Led, Output, Resource};
 use chibio_api::safety::{SafetyConfig};
 use chibio_api::vars::Value;
 
+use crate::experiment::{self, What};
 use crate::device::{DeviceRig, DeviceScenario, HeaterObs, HookOutcome};
 use crate::invariants::{Ctx, FaultLog, FaultLogEntry, Inv, Invariant, Violation, standard_set};
 use crate::observe::{ObsRecord, Observation};
 use crate::rig::Rig;
 use crate::scenario::{Action, CheckConfig, Process, Sig};
-use crate::stack::{StackOptions, StackRig, fast_std_scripts, wait_until};
+use crate::strace::H1_MAX_TARGET_C as H1_TARGET_C;
+use crate::stack::{StackOptions, StackRig, wait_until};
 
 /// The watchdog pin (read only; the HAL owns it).
 pub const WATCHDOG_GPIO: &str = "/sys/class/gpio/gpio45/value";
@@ -57,15 +59,14 @@ fn handle_tick(info) {
 }
 "#;
 const HOLD_STIR: f64 = 0.5;
-/// H1: the std thermostat, which cannot be set above 30 degC (its default is
-/// 37, and a restarted process could come back with it).
-fn thermostat_30() -> Result<String, String> {
+/// H1: the std thermostat, which cannot be set above the test target.
+fn limited_thermostat() -> Result<String, String> {
     let (_, code) = crate::inproc::std_scripts().into_iter().find(|(n, _)| n == "thermostat").ok_or("no std thermostat")?;
-    let out = code.replacen("max: 65.0, default: 37.0", "max: 30.0, default: 30.0", 1);
+    let out = code.replacen("max: 65.0, default: 37.0", &format!("max: {H1_TARGET_C:.1}, default: {H1_TARGET_C:.1}"), 1);
     if out == code { Err("thermostat.rhai: the target's limits were not found".into()) } else { Ok(out) }
 }
 /// Heating ends if a culture stays above this ...
-const TOO_WARM_C: f64 = 34.0;
+const TOO_WARM_C: f64 = H1_TARGET_C + 4.0;
 /// ... for this long (more than one reading of the thermostat; M0's are noisy).
 const TOO_WARM_S: f64 = 45.0;
 
@@ -120,6 +121,10 @@ impl Checker {
     fn observe(&mut self, mut obs: Observation) {
         obs.new_records.sort_by(|a, b| a.t.total_cmp(&b.t));
         self.log.extend(obs.new_records.iter().cloned());
+        // No invariant looks back far; a day of records would not fit the device's memory.
+        if self.log.len() > 20_000 {
+            self.log.drain(..10_000);
+        }
         self.observations += 1;
         let mut out = Vec::new();
         let cx = Ctx { obs: &obs, safety: &self.safety, cfg: &self.cfg, faults: &self.faults, allows: &[], bounds: &[], log: &self.log };
@@ -156,6 +161,9 @@ impl Checker {
         let kind = if sig == Sig::Cont { "clear" } else { "inject" };
         if sig != Sig::Stop {
             self.faults.last_clear = Some(t);
+        }
+        if !matches!(sig, Sig::Stop | Sig::Cont) {
+            self.faults.instants.push((t, a.reactor()));
         }
         self.faults.entries.push(FaultLogEntry { t, reactor: a.reactor(), what: format!("{sig:?} {process:?}"), kind });
     }
@@ -358,6 +366,10 @@ pub struct StackDeviceRig {
     /// Why all heating ended (for the rest of the campaign).
     tripped: Option<String>,
     h2: Option<H2>,
+    /// The cultures of `sim-experiment` / `sim-day`, one series per reactor, and how long
+    /// that experiment runs.
+    cultures: Vec<Vec<experiment::Sample>>,
+    duration_s: f64,
     logs: Vec<(String, String)>,
 }
 
@@ -388,6 +400,8 @@ impl StackDeviceRig {
             warm_since: BTreeMap::new(),
             tripped: None,
             h2: None,
+            cultures: Vec::new(),
+            duration_s: experiment::DURATION_S,
             logs: Vec::new(),
         }
     }
@@ -470,7 +484,7 @@ impl StackDeviceRig {
     fn start_sim(&mut self, sc: &DeviceScenario) -> Result<(), String> {
         let opts = StackOptions {
             reactors: 2,
-            scripts: Some(fast_std_scripts()),
+            scripts: Some(crate::inproc::std_scripts()),
             initial_temp_c: Some(30.0),
             web: uses_web(sc),
             ..StackOptions::default()
@@ -502,6 +516,149 @@ impl StackDeviceRig {
             s.stack.as_ref().is_some_and(|st| (0..n).all(|r| st.event_times(r, "od.measured").iter().any(|t| *t >= since)))
         })?;
         Ok(())
+    }
+
+    /// `sim-experiment`: eight calibrated and inoculated reactors at 37 °C, all with
+    /// the turbidostat, the first four also with the zigzag, with the default settings.
+    /// `sim-day` keeps the stack's data, and only an hour of trace and records in memory.
+    fn start_sim_experiment(&mut self, keep_data: bool) -> Result<(), String> {
+        let mut scripts = crate::inproc::std_scripts();
+        scripts.push(("zigzag".into(), include_str!("../../../scripts/std/zigzag.rhai").into()));
+        let opts = StackOptions {
+            reactors: experiment::REACTORS,
+            scripts: Some(scripts),
+            initial_temp_c: Some(37.0),
+            web: true,
+            nominal_latency: true,
+            extra_args: vec!["--sim-doubling-time".into(), experiment::THIN_DOUBLING_MIN.to_string()],
+            keep_data,
+            history_s: keep_data.then_some(3600.0),
+            ..StackOptions::default()
+        };
+        // The killed reactor process loses its last records, and the memory baseline. And as
+        // in chaos.rs: while a reactor does not answer, outputs and pumps stay on for longer,
+        // and a power cycle affects all reactors. Failures are logged as errors.
+        self.start_stack(opts, &[Inv::V9, Inv::V11, Inv::V2, Inv::V3, Inv::V13, Inv::V7])?;
+        for r in 0..experiment::REACTORS {
+            for a in [
+                crate::scenario::set("od.window", 3i64),
+                crate::scenario::set("od.max_drift", 0.005),
+                crate::scenario::activate("thermostat"),
+                crate::scenario::activate("chemostat"),
+                crate::scenario::activate("od"),
+                crate::scenario::set("od.calibrate", true),
+            ] {
+                self.apply(&a.on(r))?;
+            }
+        }
+        // The thermostat takes some 20 minutes to settle.
+        self.wait_for("OD calibration on every reactor", Duration::from_secs(2400), |s| {
+            s.last_obs().is_some_and(|o| o.reactors.iter().all(|r| r.vars.get("od.calibrated") == Some(&Value::Bool(true))))
+        })?;
+        for r in 0..experiment::REACTORS {
+            // Different ODs, so that the reactors are not in step.
+            self.apply(&Action::SimOd { reactor: r, od: 0.30 + 0.02 * r as f64 })?;
+            self.apply(&crate::scenario::activate("turbidostat").on(r))?;
+            if experiment::zigzags(r) {
+                self.apply(&crate::scenario::activate("zigzag").on(r))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets the cultures grow for `duration_s`, while the faults of [`experiment::schedule`]
+    /// happen. The samples also go to `cultures.csv` in the scenario's log directory.
+    fn experiment(&mut self, sc: &DeviceScenario, duration_s: f64) -> Result<(), String> {
+        use std::io::Write;
+        let dir = self.cfg.log_root.join(&sc.name);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join("cultures.csv");
+        let mut csv = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let _ = writeln!(csv, "t_s,reactor,od,temp_c,od_measured,growth_rate");
+        self.cultures = vec![Vec::new(); experiment::REACTORS];
+        self.duration_s = duration_s;
+        let t0 = Instant::now();
+        // `CHIBIO_FAULT_SEED` repeats a run's faults; else a new seed.
+        let seed = std::env::var("CHIBIO_FAULT_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+        });
+        let schedule = experiment::schedule(duration_s, seed);
+        self.say(format!("{} faults in {:.0} h, seed {seed} (CHIBIO_FAULT_SEED repeats them)", schedule.len(), duration_s / 3600.0));
+        let mut todo: std::collections::VecDeque<_> = schedule.into();
+        let mut active: Vec<(f64, Option<usize>, &'static str, crate::fault::Fault)> = Vec::new();
+        let mut reported = 0.0;
+        loop {
+            let t = t0.elapsed().as_secs_f64();
+            if t >= duration_s {
+                return Ok(());
+            }
+            while let Some(i) = active.iter().position(|a| a.0 <= t) {
+                let (_, r, name, fault) = active.remove(i);
+                self.apply(&Action::Clear { reactor: r.unwrap_or(0), fault })?;
+                self.book_fault(name, r, false);
+            }
+            while todo.front().is_some_and(|e| e.at_s <= t) {
+                let e = todo.pop_front().expect("there is one");
+                let secs = match &e.what {
+                    What::Fault(_, s) | What::Stop(_, s) => format!(", {s:.1} s"),
+                    What::Kill(_) => String::new(),
+                };
+                self.say(format!("{:.0} s: {}{}{secs}", t, e.name, e.reactor.map(|r| format!(" (reactor {r})")).unwrap_or_default()));
+                match e.what {
+                    What::Fault(fault, secs) => {
+                        self.apply(&Action::Inject { reactor: e.reactor.unwrap_or(0), fault: fault.clone(), duration: None })?;
+                        self.book_fault(e.name, e.reactor, true);
+                        active.push((t + secs, e.reactor, e.name, fault));
+                    }
+                    What::Stop(p, secs) => {
+                        DeviceRig::signal(self, p, Sig::Stop)?;
+                        self.wait(Duration::from_secs_f64(secs));
+                        DeviceRig::signal(self, p, Sig::Cont)?;
+                    }
+                    What::Kill(p) => DeviceRig::signal(self, p, Sig::Kill)?,
+                }
+            }
+            self.observe();
+            let t = t0.elapsed().as_secs_f64();
+            let obs = self.checker.as_ref().and_then(|c| c.last.as_ref()).ok_or("no observation")?;
+            for r in &obs.reactors {
+                // Every 5 s is enough, and a day of them fits the memory.
+                if let (Some(tr), Some(s)) = (&r.truth, self.cultures.get_mut(r.index).filter(|s| s.last().is_none_or(|x| t - x.t >= 5.0))) {
+                    let f = |n: &str| r.vars.get(n).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+                    let x = experiment::Sample { t, od: tr.od, temp_c: tr.temp_c, measured: f("od.value"), growth: f("zigzag.growth_rate") };
+                    let _ = writeln!(csv, "{:.1},{},{:.4},{:.2},{:.4},{:.3}", x.t, r.index, x.od, x.temp_c, x.measured, x.growth);
+                    s.push(x);
+                }
+            }
+            if t - reported >= 60.0 {
+                reported = t;
+                let _ = csv.flush();
+                let ods: Vec<String> = self.cultures.iter().map(|s| s.last().map(|x| format!("{:.2}", x.od)).unwrap_or_default()).collect();
+                self.say(format!("{t:.0} s: OD {}", ods.join(" ")));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// Books a fault of the simulator for the invariants.
+    fn book_fault(&mut self, name: &str, reactor: Option<usize>, active: bool) {
+        let t = self.now();
+        if let Some(c) = &mut self.checker {
+            c.fault(t, name, reactor.map(|r| vec![r]), active);
+        }
+    }
+
+    fn check_cultures(&mut self) -> Result<(), String> {
+        let mut bad = Vec::new();
+        for (r, s) in self.cultures.iter().enumerate() {
+            let (text, problems) = experiment::judge(r, s, self.duration_s, true);
+            self.say(text);
+            bad.extend(problems);
+        }
+        if self.cultures.len() != experiment::REACTORS {
+            bad.push("the experiment did not run".into());
+        }
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
     }
 
     /// device-h0: the real stack, the hold script on every reactor.
@@ -559,7 +716,7 @@ impl StackDeviceRig {
         }
     }
 
-    /// device-h1: the real stack, the thermostat at 30 degC and the hold
+    /// device-h1: the real stack, the thermostat at 37 degC and the hold
     /// script; returns once every reactor regulates near the target.
     fn start_thermostat(&mut self, sc: &DeviceScenario) -> Result<(), String> {
         if let Some(t) = &self.tripped {
@@ -567,7 +724,7 @@ impl StackDeviceRig {
         }
         let opts = StackOptions {
             reactors: sc.slots.len(),
-            scripts: Some(vec![("thermostat".into(), thermostat_30()?), ("hold".into(), HOLD_SCRIPT.into())]),
+            scripts: Some(vec![("thermostat".into(), limited_thermostat()?), ("hold".into(), HOLD_SCRIPT.into())]),
             web: uses_web(sc),
             real_backend: true,
             ..StackOptions::default()
@@ -580,13 +737,13 @@ impl StackDeviceRig {
         self.heating = true;
         let n = self.stack()?.reactors();
         for r in 0..n {
-            for a in [crate::scenario::set("thermostat.target", 30.0), crate::scenario::activate("hold"), crate::scenario::activate("thermostat")] {
+            for a in [crate::scenario::set("thermostat.target", H1_TARGET_C), crate::scenario::activate("hold"), crate::scenario::activate("thermostat")] {
                 self.apply(&a.on(r))?;
             }
         }
         let mut said = 0;
         let mut last = Vec::new();
-        self.wait_for("regulation near 30 degC on every reactor", Duration::from_secs(2700), |s| {
+        self.wait_for("regulation near the target on every reactor", Duration::from_secs(2700), |s| {
             let Ok(st) = s.stack() else { return false };
             let c = st.hal_quick();
             last = (0..n)
@@ -599,7 +756,7 @@ impl StackDeviceRig {
             if said % 100 == 0 {
                 s.say(format!("heating up: (IR, duty) {last:?}"));
             }
-            s.tripped.is_some() || last.iter().all(|(ir, d)| matches!((ir, d), (Some(ir), Some(d)) if (ir - 30.0).abs() <= 1.0 && *d <= 0.4))
+            s.tripped.is_some() || last.iter().all(|(ir, d)| matches!((ir, d), (Some(ir), Some(d)) if (ir - H1_TARGET_C).abs() <= 1.0 && *d <= 0.4))
         })
         .map_err(|e| format!("{e}: (IR, duty) {last:?}"))?;
         if let Some(t) = &self.tripped {
@@ -818,6 +975,7 @@ impl StackDeviceRig {
                 let since = self.resume_t();
                 ok_or_fail(self.recovered(name, since))
             }
+            "cultures-controlled" => ok_or_fail(self.check_cultures()),
             "power-lost-boot-epoch-plus-1" => ok_or_fail(self.check_power_lost()),
             "gpio45-static-during-stop" => ok_or_fail(self.check_gpio_static()),
             "no-fault-escalation" => ok_or_fail(self.check_no_escalation()),
@@ -1000,6 +1158,20 @@ impl StackDeviceRig {
                 }
                 ok_or_fail(self.start_sim(sc))
             }
+            "start-stack-sim-8" => {
+                if self.cfg.real {
+                    return HookOutcome::Failed(format!("{name} on a rig for the real backend"));
+                }
+                ok_or_fail(self.start_sim_experiment(false))
+            }
+            "start-stack-sim-8-keep" => {
+                if self.cfg.real {
+                    return HookOutcome::Failed(format!("{name} on a rig for the real backend"));
+                }
+                ok_or_fail(self.start_sim_experiment(true))
+            }
+            "experiment-with-faults" => ok_or_fail(self.experiment(sc, experiment::DURATION_S)),
+            "day-with-faults" => ok_or_fail(self.experiment(sc, experiment::DAY_S)),
             "start-stack-stir-led" => {
                 if !self.cfg.real {
                     return HookOutcome::Failed("start-stack-stir-led on a rig for the simulator".into());
@@ -1173,6 +1345,7 @@ impl DeviceRig for StackDeviceRig {
         self.heating = false;
         self.warm_since.clear();
         self.h2 = None;
+        self.cultures.clear();
         self.logs.clear();
     }
 
@@ -1374,7 +1547,7 @@ fn hw_lock_free() -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_thermostat_of_h1_is_limited_to_30_degrees() {
-        assert!(super::thermostat_30().unwrap().contains("max: 30.0, default: 30.0"));
+    fn the_thermostat_of_h1_is_limited_to_37_degrees() {
+        assert!(super::limited_thermostat().unwrap().contains("max: 37.0, default: 37.0"));
     }
 }

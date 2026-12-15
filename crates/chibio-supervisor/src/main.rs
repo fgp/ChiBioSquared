@@ -1,4 +1,4 @@
-//! `chibio-supervisor` — the main process of `chibio-control.service`
+//! `chibio-supervisor` — the main process of `chibiosq.service`
 //! (docs/design.md, "Supervisor"). It does no hardware work itself.
 //!
 //! Start-up: clock trust → current experiment (pointer repaired before any
@@ -59,10 +59,15 @@ struct Args {
     /// executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,
-    /// Script library (default: `<data-dir>/scripts`), copied into each new
-    /// experiment.
+    /// The user's script library (default: `<data-dir>/scripts`): listed
+    /// by `library` and copied into each new experiment.
     #[arg(long)]
     script_dir: Option<PathBuf>,
+    /// The system script library (the shipped scripts), searched before the
+    /// user's: a user file with the path of a system file is not used
+    /// (default: none).
+    #[arg(long, env = "CHIBIO_SYSTEM_SCRIPT_DIR")]
+    system_script_dir: Option<PathBuf>,
     /// systemd-timesyncd's flag file (tests point it elsewhere).
     #[arg(long, default_value = trust::TIMESYNC_FLAG)]
     ntp_flag: PathBuf,
@@ -108,6 +113,9 @@ struct Args {
     /// Sim: initial culture density (`chibio-hal --sim-initial-od`).
     #[arg(long)]
     sim_initial_od: Option<f64>,
+    /// Sim: doubling time in minutes (`chibio-hal --sim-doubling-time`).
+    #[arg(long)]
+    sim_doubling_time: Option<f64>,
     /// Sim: real-hardware operation durations.
     #[arg(long)]
     sim_nominal_latency: bool,
@@ -142,6 +150,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(o) = args.sim_initial_od {
         hal_args.extend(["--sim-initial-od".to_string(), o.to_string()]);
     }
+    if let Some(t) = args.sim_doubling_time {
+        hal_args.extend(["--sim-doubling-time".to_string(), t.to_string()]);
+    }
     if args.sim_nominal_latency {
         hal_args.push("--sim-nominal-latency".into());
     }
@@ -160,6 +171,7 @@ fn main() -> anyhow::Result<()> {
         data_dir: args.data_dir,
         bin_dir,
         script_dir: args.script_dir.map(|p| supervisor::absolute(&p)),
+        system_script_dir: args.system_script_dir.map(|p| supervisor::absolute(&p)),
         ntp_flag: args.ntp_flag,
         timedatectl: !args.no_timedatectl,
         set_system_clock: !args.no_set_system_clock,
@@ -180,6 +192,7 @@ fn main() -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         backend = %cfg.backend,
         data_dir = %cfg.data_dir.display(),
+        system_script_dir = ?cfg.system_script_dir,
         socket_dir = %cfg.socket_dir.display(),
         bin_dir = %cfg.bin_dir.display(),
         "chibio-supervisor starting"

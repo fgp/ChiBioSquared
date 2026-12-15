@@ -80,7 +80,7 @@ flowchart TB
     end
     hw["I2C multiplexer and reactors, watchdog pin"]
 
-    browser -- "HTTP and SSE, port 80" --> web
+    browser -- "HTTP and SSE, port 5000 (configurable)" --> web
     web -- "control.sock" --> sup
     web -- "reactor-ID.sock" --> ra
     web -- "reactor-ID.sock" --> rb
@@ -112,10 +112,10 @@ one arrow for it.
 
 | Process | Started by | Count | Responsibility |
 |---|---|---|---|
-| `chibio-supervisor` | systemd (`chibio-control.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
+| `chibio-supervisor` | systemd (`chibiosq.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
 | `chibio-hal` | supervisor | 1 | The only process that touches I2C and GPIO. Offers coarse, atomic operations per reactor. Enforces leases, TTLs, the thermal interlock and the actuator envelope. Detects faults per reactor. Toggles the watchdog. Holds no control loops |
 | `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime, recording and checkpoints. Serves `ReactorControl` |
-| `chibio-web` | systemd (`chibio-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
+| `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of all three services; runs scripts on the built-in simulator (`script test`); offline CSV export and checkpoint dump |
 | browser | the user | any number | The web app: displays what the backend exports, sends commands |
 
@@ -763,7 +763,7 @@ script threads, API threads, the adapters and the recorder.
 | `default` | initial value, and the value a raw variable returns to when its owner changes |
 | `writable` | a user may set it: through the API (inputs, bidirectional variables, events) or in a manual session (raw variables) |
 | `record` | included in the sample written after each handler run |
-| `persist` | saved in checkpoints and restored on resume |
+| `persist` | `false`: an output goes back to its default when its script is switched off. A resume restores every other variable, and the outputs of the scripts that were active |
 | `role` | `temperature_setpoint` triggers the set-point cap |
 | `controlled_by` | the script that owns this variable of another script, if any ([controlscripts.md](controlscripts.md), "Ownership") |
 | `owner` | who may write it now: `runtime`, `none`, `script:<name>`, `manual:<session>` |
@@ -947,7 +947,7 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | operations of one handler run | 1 000 000 | the run fails |
 | call depth, string, array and map sizes, size of the private memory | 32; 64 KiB; 10 000; 256 KiB | the run fails |
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
-| a script thread without progress | 30 s (`Limits::stall`) | the script is wedged: the process saves and restarts |
+| a script thread without progress (waiting for the HAL to start a run's timed actions does not count) | 30 s (`Limits::stall`) | the script is wedged: the process saves and restarts |
 
 A failed run is only a diagnostic: `script_error` and an alert are written,
 the status shows "last run failed" until the next successful run, and the
@@ -1005,7 +1005,7 @@ The reactor keeps its last 20 alerts in memory and reports them in
 `status` for the user interface. An alert is raised when the heater
 becomes locked by the interlock, when the run is paused, when a script run
 fails, when a run cannot be resumed, and when
-writing data fails. The heater-lock alert disappears when the heater
+writing data starts to fail. The heater-lock alert disappears when the heater
 unlocks; the others stay until newer ones push them out. Alerts are a convenience for display; the authoritative
 trace of the same events is in the records (`script_error`,
 `device_unavailable`, `heater_locked`, …).
@@ -1041,9 +1041,13 @@ Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
 
 ### 7.1 Storage layout on disk
 
-The data root is `/root/chibio` in production (`DEFAULT_DATA_DIR`); the
-supervisor and the reactor processes take `--data-dir`, `chibioctl` also
-reads `CHIBIO_DATA_DIR`.
+The data root is `/var/lib/chibiosq` by default (`DEFAULT_DATA_DIR`, and
+the systemd unit's default); the supervisor and the reactor processes
+take `--data-dir`, else `CHIBIO_DATA_DIR` (as does `chibioctl`), and the
+supervisor passes its data root to the reactors. The unit reads
+`CHIBIO_DATA_DIR` and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts,
+default `/usr/lib/chibiosq/scripts`) from the optional
+`/etc/default/chibiosq` (user manual, section 8.4).
 
 ```
 <root>/
@@ -1057,6 +1061,7 @@ reads `CHIBIO_DATA_DIR`.
       experiment.sqlite-shm      # SQLite shared memory (while in use)
       scripts/                   # the experiment's copy of the script library
       export/                    # CSV exports and notes.txt, on request
+  scripts/                       # the user's script library (docs/controlscripts.md)
 ```
 
 * **The experiment's scripts** (user, 2026-12-15). `create_experiment`
@@ -1232,7 +1237,11 @@ possible outside the software, by raising the ext4 commit interval and the
 dirty page expiry (docs/usermanual.md, "System setup notes").
 
 A commit that keeps failing (disk full, lock timeout) is reported as an
-alert and retried at every flush; the run is not paused.
+alert, once per episode (until a commit succeeds again), and retried at
+every flush: a failed attempt also starts the next flush interval, so the
+retries come every 60 s, each with one error line in the log. The run is
+not paused. A log line that cannot be written is dropped; it never stops
+the process.
 
 ### 7.4 Run configuration
 
@@ -1272,7 +1281,7 @@ CONFLICT (dev) DO UPDATE`).
 | Part of `CheckpointData` | Content |
 |---|---|
 | `run` (`RunCheckpoint`) | `active` (names of the active scripts), `elapsed_s`, `last_commit_wall` and `boot` (experiment time, wall time and time since boot, taken at the same instant), `segment`, `segment_tentative`, `unresolved_segments`, `last_flushed_seq` (equal to `last_record_seq`), `timers` per script (due times in experiment time, including queued named events), `last_runs` per script and handler |
-| `vars` (`VarsFile`) | `values`: every `persist`-flagged variable (desired raw outputs and their configuration, the scripts' variables), restored by a resume. `other`: all other variables, never restored, only for `experiment_state` |
+| `vars` (`VarsFile`) | `values`: every `persist`-flagged variable (desired raw outputs and their configuration, the scripts' variables) and the scripts' outputs with `persist: false`, restored by a resume (the latter only if the script was active). `other`: all other variables, never restored, only for `experiment_state` |
 | `script_state` | the committed `state` map of each script |
 
 Each part carries `"schema": 1` and is checked when decoded. The checkpoint
@@ -1799,8 +1808,9 @@ own messages; and the web service can be restarted during an experiment.
 
 ### 9.2 `chibio-web`
 
-An [axum](https://crates.io/crates/axum) server (port 80 in the systemd
-unit; `--listen`, by default `0.0.0.0:5000`), with three parts.
+An [axum](https://crates.io/crates/axum) server (`--listen`, else
+`CHIBIO_LISTEN`, else `0.0.0.0:5000`, also the systemd unit's default;
+the device in the lab uses port 80), with three parts.
 
 **The HTTP API** (`/api/v2`, `crates/chibio-web/src/api.rs`) is a thin
 layer: each route makes one or a few RPC calls and returns the result as
@@ -2169,7 +2179,7 @@ configuration are the defaults unless noted.
 | respawn back-off | 1 s doubling to `--max-backoff` 60 s; reset after 60 s uptime | `children.rs` `Backoff` | |
 | `--rescan-interval` | 60 s | `main.rs` | periodic scan |
 | clock trust loop / commit-time scan | 2 s / 60 s | `supervisor.rs` `time_loop` | |
-| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibio-control.service` | systemd |
+| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibiosq.service` | systemd |
 | `POLL_INTERVAL` / `REFRESH` | 1 s / 10 s | `chibio-web/src/stream.rs` | poller; forced re-send |
 | `KEEPALIVE_INTERVAL` | 3 s | `chibio-web/src/manual.rs` | manual session renewal |
 | `GUARDS` / `MAX_FAN_OUT` / `URGENT_GUARDS` / `ACQUIRE_TIMEOUT` | 10 / 3 / 1 / 5 s | `chibio-web/src/backend.rs` | in-flight limit per connection |
@@ -2262,7 +2272,7 @@ NACKs, bus jams, power loss, wrong sensor readings. Because it sits *below* the 
 simulated runs exercise the real leases, TTLs, interlock and envelope.
 
 **Rules for tests that heat** on real hardware are part of the device
-rules (the `deploy-and-run-on-device` skill): targets at most 35 °C.
+rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 
 ---
 

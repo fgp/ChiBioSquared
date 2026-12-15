@@ -150,8 +150,8 @@ fn deactivation_keeps_persist_and_resets_state_and_non_persistent_exports() {
     let st = h.state("m");
     assert_eq!((st["p"].as_i64(), st["s"].as_i64()), (Some(3), Some(3)));
     assert_eq!((h.f("m.shown"), h.f("m.kept")), (3.0, 3.0));
-    // `persist: false` is not checkpointed.
-    assert!(!h.host.snapshot().values.contains_key(&"m.shown".parse().unwrap()));
+    // Both are checkpointed.
+    assert!(h.host.snapshot().values.contains_key(&"m.shown".parse().unwrap()));
     assert!(h.host.snapshot().values.contains_key(&"m.kept".parse().unwrap()));
 
     h.host.deactivate("m", "user").unwrap();
@@ -195,12 +195,34 @@ fn resume_restores_both_maps() {
         .start(StartOptions { t_exp: 25.0, restore: Some(snap), ..Default::default() })
         .unwrap();
     h.settle();
+    // The exports are back before the next run, also the one with `persist: false`.
+    assert_eq!((h.f("m.shown"), h.f("m.kept")), (3.0, 3.0));
     h.adv(6.0); // the next run is due at 30
     let st = h.state("m");
     // The run executed on top of the restored values.
     assert_eq!((st["p"].as_i64(), st["s"].as_i64()), (Some(4), Some(4)));
-    // `persist: false` started from its default (and was then rewritten).
     assert_eq!(h.f("m.shown"), 4.0);
+}
+
+#[test]
+fn resume_leaves_the_outputs_of_an_inactive_script_at_their_defaults() {
+    let h = harness();
+    h.run(&[("m", MEMORY)]);
+    h.adv(25.0);
+    let snap = h.host.snapshot();
+    drop(h);
+
+    // Switched off while the resume was pending: the saved values are those
+    // of the running script.
+    let snap = RestoreData { active: Vec::new(), ..snap };
+    let h = harness();
+    h.load(&[("m", MEMORY)]).unwrap();
+    h.host
+        .start(StartOptions { t_exp: 25.0, restore: Some(snap), ..Default::default() })
+        .unwrap();
+    h.settle();
+    assert!(!h.active("m"));
+    assert_eq!((h.f("m.shown"), h.f("m.kept")), (0.0, 3.0));
 }
 
 #[test]
@@ -220,6 +242,8 @@ fn a_name_belongs_to_one_map() {
 }
 
 const SRC: &str = r#"
+declare_event("ticked");
+declare_event("later");
 on(every(60.0), "handle_tick");
 fn handle_tick(info) { emit("ticked"); emit_after(5.0, "later"); }
 "#;

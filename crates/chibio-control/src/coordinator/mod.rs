@@ -193,7 +193,7 @@ fn io_error(e: impl std::fmt::Display) -> ControlError {
 #[derive(Clone, Debug)]
 pub struct CoordinatorConfig {
     pub device_id: DeviceId,
-    /// Data root (`/root/chibio`): `state/`, `experiments/`.
+    /// Data root: `state/`, `experiments/`.
     pub data_dir: PathBuf,
     pub storage: StorageConfig,
     /// Time since boot (default: none; the reactor process uses the kernel's).

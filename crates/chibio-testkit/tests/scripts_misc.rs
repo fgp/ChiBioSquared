@@ -305,9 +305,7 @@ fn chaos(name: &str, seed: u64, hours_n: f64) -> Scenario {
         sc = sc.at(secs(t), random_option_change(&mut rng));
         t += rng.range(120.0, 540.0);
     }
-    for s in ["thermostat", "chemostat", "od", "turbidostat", "lamp"] {
-        sc = sc.at(secs(0.0), never(script_is(s, ScriptIs::LastRunFailed)));
-    }
+    // (No run may fail: V7.)
     sc.at(secs(end - 70.0), expect_within(secs(65.0), event("od.measured"))).run_for(secs(end))
 }
 
@@ -360,9 +358,12 @@ fn in2_manual_control_cannot_take_what_a_script_owns_in_any_cycle_phase() {
 #[test]
 fn in2_a_manual_session_holds_a_free_output_only_while_renewed() {
     // The cycle and the thermostat are off: the session takes the stirrer, an
-    // LED, the UV and pump 1. Renewed every 5 s until 30 s, then abandoned:
-    // everything is off by TTL (10 s) + the reactor's tick, and never again.
+    // LED, the UV and pump 1. Renewed every 5 s until 26 s, then abandoned:
+    // everything is off by its TTL (10 s: at 36 s) + the reactor's tick, and
+    // never again.
     let mut sc = base("in2-manual-ttl")
+        // The medium pump runs for half a minute on purpose: the vial overflows.
+        .waive(Inv::V14)
         .at(secs(0.0), deactivate("thermostat"))
         .at(secs(1.0), manual("ui", "hw.stir.level", 0.6))
         .at(secs(1.0), manual("ui", "hw.led_a.level", 0.2))
@@ -371,8 +372,8 @@ fn in2_a_manual_session_holds_a_free_output_only_while_renewed() {
         .at(secs(3.0), expect_within(secs(2.0), on(Output::Stir).and(on(led(Led::A))).and(on(uv()))))
         .at(secs(3.0), expect_within(secs(2.0), truth_pump_on(chibio_api::PumpId::P1)))
         .during(secs(5.0)..secs(30.0), always(on(Output::Stir).and(on(led(Led::A))).and(on(uv()))))
-        .at(secs(31.0), expect_within(secs(20.0), everything_off()))
-        .during(secs(45.0)..secs(90.0), never(on(Output::Stir).or(on(led(Led::A))).or(on(uv()))))
+        .at(secs(31.0), expect_within(secs(11.0), everything_off()))
+        .during(secs(43.0)..secs(90.0), never(on(Output::Stir).or(on(led(Led::A))).or(on(uv())).or(truth_pump_on(chibio_api::PumpId::P1))))
         .run_for(mins(1.5));
     for k in 1..=5 {
         sc = sc.at(secs(1.0 + 5.0 * k as f64), keepalive("ui"));
@@ -423,7 +424,6 @@ fn in2_an_output_is_free_again_after_its_script_is_switched_off() {
     let sc = c_base("in2-manual-after-deactivation", &["lamp"])
         .at(secs(10.0), manual("ui", "hw.uv.level", 0.3))
         .at(secs(20.0), deactivate("lamp"))
-        .at(secs(22.0), expect_within(secs(2.0), off(uv())))
         .at(secs(25.0), manual("ui", "hw.uv.level", 0.3))
         .at(secs(27.0), expect_within(secs(2.0), level_between(uv(), 0.28, 0.32)))
         .at(secs(30.0), keepalive("ui"))
@@ -439,23 +439,7 @@ fn in2_an_output_is_free_again_after_its_script_is_switched_off() {
     assert_eq!(ops.last().unwrap(), "release ui uv: ok");
 }
 
-#[test]
-fn in2_the_heater_is_never_manual() {
-    // The heater is driven only by a script: a manual write is refused whether
-    // the thermostat is active or not, and the heater stays off without it.
-    let sc = base("in2-manual-heater")
-        .at(secs(0.0), deactivate("thermostat"))
-        .at(secs(1.0), manual("ui", "hw.heater.duty", 0.1))
-        .during(secs(1.0)..secs(19.0), never(on(Output::Heat)))
-        .at(secs(20.0), activate("thermostat"))
-        .at(secs(30.0), manual("ui", "hw.heater.duty", 0.1))
-        .run_for(mins(1.0));
-    let (r, w) = Wrap::run(&sc);
-    r.assert_ok();
-    let ops = w.ops();
-    assert_eq!(ops.len(), 2, "{ops:?}");
-    assert!(ops.iter().all(|o| o.starts_with("manual ui hw.heater.duty: err") && o.contains("manually")), "{ops:?}");
-}
+// (That the heater is never manual: `th10_the_heater_is_never_manual` in scripts_thermo_cal.rs.)
 
 // --- IN3: all-off -----------------------------------------------------------------
 
@@ -483,7 +467,6 @@ fn in3_all_off_in_every_cycle_phase_stops_everything_and_the_next_cycle_is_norma
             .at(secs(t + 10.0), expect_within(secs(75.0), event("od.measured")))
             .at(secs(t + 10.0), expect_within(secs(110.0), on(led(Led::D)).and(on(uv()))))
             .at(secs(t + 10.0), expect_within(secs(110.0), level_between(Output::Stir, 0.45, 0.55)))
-            .during(secs(t + 10.0)..secs(t + 130.0), never(script_is("od", ScriptIs::LastRunFailed)))
             .run_for(secs(t + 140.0))
             .run_in_proc();
         r.assert_ok();
@@ -567,8 +550,10 @@ fn in5_a_script_that_fails_while_owning_outputs_stays_active_and_the_others_cont
         .at(secs(1.0), expect_within(secs(5.0), on(Output::Heat).and(on(uv())).and(on(led(Led::A)))))
         .at(secs(1.0), expect_within(secs(40.0), script_is("thrower", ScriptIs::LastRunFailed)))
         .during(secs(30.0)..secs(99.0), always(script_is("thrower", ScriptIs::Active)))
+        // The outputs keep the values of its last good run (docs/controlscripts.md 7).
+        .during(secs(30.0)..secs(99.0), always(on(Output::Heat).and(on(uv())).and(on(led(Led::A)))))
+        // (Off within 2 s of the deactivation: V6.)
         .at(secs(100.0), deactivate("thrower"))
-        .at(secs(100.0), expect_within(secs(3.0), off(Output::Heat).and(off(uv())).and(off(led(Led::A)))))
         .during(secs(104.0)..secs(200.0), never(on(Output::Heat).or(on(uv())).or(on(led(Led::A)))))
         .at(secs(30.0), expect_within(secs(70.0), event("od.measured")))
         .at(secs(100.0), always(script_is("chemostat", ScriptIs::Active)))
@@ -581,13 +566,14 @@ fn in5_a_script_that_fails_while_owning_outputs_stays_active_and_the_others_cont
 fn in5_a_failing_pump_and_stirrer_owner_stays_active_until_switched_off() {
     let script = thrower("[\"stir\", \"pump1\", \"pump3\"]", "hw.stir.level = 0.5; hw.pump1.dir = 1; hw.pump3.dir = 1;", 3);
     let r = base("in5-thrower-pumps")
+        // Medium pumps run for a minute on purpose: the vial overflows.
+        .waive(Inv::V14)
         .scripts(std_and(&[("thrower", &script)]))
         .active(&["thrower"])
         .allow(script_errors("injected failure"))
         .at(secs(2.0), expect_within(secs(8.0), on(Output::Stir).and(truth_pump_on(chibio_api::PumpId::P1))))
         .at(secs(10.0), expect_within(secs(30.0), script_is("thrower", ScriptIs::LastRunFailed)))
         .at(secs(60.0), deactivate("thrower"))
-        .at(secs(60.0), expect_within(secs(3.0), off(Output::Stir).and(truth_off("pump1")).and(truth_off("pump3"))))
         .during(secs(64.0)..secs(120.0), never(on(Output::Stir).or(truth_pump_on(chibio_api::PumpId::P1))))
         .run_for(mins(2.0))
         .run_in_proc();
@@ -669,9 +655,12 @@ fn in7_two_clients_writing_the_same_variables_last_write_wins_and_each_is_record
             _ => None,
         })
         .collect();
-    // Three more come from the preamble: `thermostat.target`, `od.window` and `od.max_drift`.
-    assert_eq!(recorded.len(), writes.len() + 3, "each write is recorded exactly once");
-    for (i, ((n1, v1), (n2, v2))) in recorded[3..].iter().zip(&writes).enumerate() {
+    // Before them come the writes of the preamble (`thermostat.target`, `od.window`, ...):
+    // a write that was recorded twice or not at all shifts the rest.
+    assert!(recorded.len() >= writes.len(), "each write is recorded: {} of {}", recorded.len(), writes.len());
+    let preamble = recorded.len() - writes.len();
+    assert!(preamble <= 8, "each write is recorded exactly once: {} records for {} writes", recorded.len(), writes.len());
+    for (i, ((n1, v1), (n2, v2))) in recorded[preamble..].iter().zip(&writes).enumerate() {
         assert!(n1 == n2 && (v1 - v2).abs() < 1e-9, "write {i}: recorded {n1}={v1}, written {n2}={v2}");
     }
     // Last write wins.

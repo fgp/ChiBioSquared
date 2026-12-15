@@ -95,6 +95,13 @@ pub struct StackOptions {
     /// `initial_*` are then ignored; `reactors` is the number of reactors
     /// the HAL must find.
     pub real_backend: bool,
+    /// Keep the data root (records, checkpoints): `shutdown` moves it into the
+    /// directory it keeps the logs in, as `data/`.
+    pub keep_data: bool,
+    /// Keep only this many seconds of the trace and of the records
+    /// (`trace()`, `records()`); `None` keeps everything. Long runs set it:
+    /// a day of either does not fit the device's memory.
+    pub history_s: Option<f64>,
 }
 
 impl Default for StackOptions {
@@ -116,6 +123,8 @@ impl Default for StackOptions {
             rpc_deadline: Duration::from_secs(2),
             extra_args: Vec::new(),
             real_backend: false,
+            keep_data: false,
+            history_s: None,
         }
     }
 }
@@ -128,7 +137,7 @@ impl StackOptions {
             seed: sc.seed,
             initial_temp_c: sc.initial_temp_c.or(Some(30.0)),
             scripts: match &sc.scripts {
-                Scripts::Std => Some(fast_std_scripts()),
+                Scripts::Std => Some(std_scripts()),
                 Scripts::Inline(v) => Some(v.clone()),
                 Scripts::None => None,
             },
@@ -237,6 +246,8 @@ pub struct StackRig {
     actions: Vec<(f64, String)>,
     activated: BTreeMap<String, f64>,
     hooks: Vec<Hook>,
+    /// The runner's calibration preamble: its activations do not count (`activated_at`, hooks).
+    in_preamble: bool,
     _permit: Permit,
 }
 
@@ -443,6 +454,7 @@ impl StackRig {
             actions: Vec::new(),
             activated: BTreeMap::new(),
             hooks: Vec::new(),
+            in_preamble: false,
             _permit: permit,
         };
         rig.spawn_supervisor()?;
@@ -614,8 +626,9 @@ impl StackRig {
     pub fn action_log(&self) -> &[(f64, String)] {
         &self.actions
     }
-    /// Rig time at which `script` was first activated (the scenario's t = 0
-    /// for scripts activated at the start of its timeline).
+    /// Rig time at which `script` was first activated after the calibration
+    /// preamble (the scenario's t = 0 for scripts activated at the start of
+    /// its timeline).
     pub fn activated_at(&self, script: &str) -> Option<f64> {
         self.activated.get(script).copied()
     }
@@ -701,6 +714,12 @@ impl StackRig {
                     let _ = std::fs::copy(e.path(), dir.join(e.file_name()));
                 }
             }
+            if self.opts.keep_data {
+                let to = dir.join("data");
+                if let Err(e) = std::fs::rename(&self.data, &to) {
+                    problems.push(format!("could not keep the data in {}: {e}", to.display()));
+                }
+            }
         }
         self.pids.clear();
         problems
@@ -772,7 +791,7 @@ impl StackRig {
     }
 
     /// Runs `f` (with the rig) `delay` after the first activation of
-    /// `script`, from inside `advance`, so with a precision of about 50 ms.
+    /// `script` after the calibration preamble, from inside `advance`, so with a precision of about 50 ms.
     /// The call is logged as an action (`hook: label`). For faults no
     /// [`Action`] stands for: file-size limits, a reader holding the
     /// database, the NTP flag.
@@ -1180,7 +1199,7 @@ impl Rig for StackRig {
 
     fn apply(&mut self, action: &Action) -> Result<Applied, RigError> {
         self.actions.push((self.start.elapsed().as_secs_f64(), format!("{action:?}")));
-        if let Action::Activate { script, .. } = action {
+        if let (Action::Activate { script, .. }, false) = (action, self.in_preamble) {
             let now = self.start.elapsed().as_secs_f64();
             self.activated.entry(script.clone()).or_insert(now);
             for h in &mut self.hooks {
@@ -1337,11 +1356,23 @@ impl Rig for StackRig {
         });
         self.last_obs_t = t;
         self.all_records.extend(new_records.iter().cloned());
+        if let Some(h) = self.opts.history_s {
+            // Trim in chunks, not on every observation.
+            let cut = t - h;
+            if self.trace.first().is_some_and(|s| s.t < cut - h / 4.0) {
+                self.trace.retain(|s| s.t >= cut);
+                self.all_records.retain(|r| r.t >= cut);
+            }
+        }
         Ok(Observation { t, reactors, new_records, shots: Vec::new(), hal: health, process: Some(process) })
     }
 
     fn process_logs(&self) -> Vec<(String, String)> {
         self.logs()
+    }
+
+    fn preamble(&mut self, on: bool) {
+        self.in_preamble = on;
     }
 }
 
@@ -1372,6 +1403,7 @@ fn truth_of(s: &fault::SimSnapshot) -> Truth {
         ambient_c: s.ambient_c,
         od: s.od,
         volume_ml: s.volume_ml,
+        overflow_ml: s.overflow_ml,
         powered: s.powered,
         outputs: s.outputs.iter().map(|o| (o.output, o.level)).collect(),
         pumps: [drive(PumpId::P1), drive(PumpId::P2), drive(PumpId::P3), drive(PumpId::P4)],
@@ -1434,26 +1466,4 @@ impl Scenario {
 /// The current wall time.
 pub fn epoch_now() -> EpochMs {
     EpochMs(wall_ms())
-}
-
-/// The standard scripts for T2 (real time): the std thermostat with its
-/// "thermalized" hold cut from 300 s to 40 s, so that the OD calibration
-/// preamble takes minutes less. Not below the thermostat's period (30 s):
-/// the script also restarts the hold when no reading came for longer than
-/// the hold (`age > THERMALIZED_HOLD_S`), so a hold shorter than the period
-/// restarts on every run and `thermalized` never comes. Nothing else differs
-/// (the regulation, ownership and TTL handling are the std script's).
-pub fn fast_std_scripts() -> Vec<(String, String)> {
-    std_scripts()
-        .into_iter()
-        .map(|(n, c)| {
-            if n == "thermostat" {
-                let fast = c.replace("const THERMALIZED_HOLD_S = 300.0;", "const THERMALIZED_HOLD_S = 40.0;");
-                assert_ne!(fast, c, "thermostat.rhai: THERMALIZED_HOLD_S not found");
-                (n, fast)
-            } else {
-                (n, c)
-            }
-        })
-        .collect()
 }

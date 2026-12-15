@@ -85,6 +85,8 @@ pub struct SimOptions {
     pub initial_temp_c: Option<f64>,
     /// Initial culture density (OD); default 0 (blank, no growth).
     pub initial_od: f64,
+    /// Doubling time (min) of a thin culture at 37 °C; default: the simulator's.
+    pub doubling_time_min: Option<f64>,
 }
 
 impl Default for SimOptions {
@@ -96,6 +98,7 @@ impl Default for SimOptions {
             nominal_latency: false,
             initial_temp_c: None,
             initial_od: 0.0,
+            doubling_time_min: None,
         }
     }
 }
@@ -234,7 +237,10 @@ pub fn start_sim(mut cfg: HalConfig, sim: &SimOptions, socket_dir: &Path) -> Res
     }
     let mut b = SimBuilder::new(SystemClock::shared()).seed(sim.seed).nominal_latency(sim.nominal_latency);
     for (slot, id) in &sim.reactors {
-        let rc = ReactorConfig { id: id.clone(), initial_temp_c: sim.initial_temp_c, initial_od: sim.initial_od, ..ReactorConfig::default() };
+        let mut rc = ReactorConfig { id: id.clone(), initial_temp_c: sim.initial_temp_c, initial_od: sim.initial_od, ..ReactorConfig::default() };
+        if let Some(t) = sim.doubling_time_min {
+            rc.physics.mu_max_per_h = 60.0 * std::f64::consts::LN_2 / t;
+        }
         b = b.reactor(*slot, rc);
     }
     if sim.watchdog_powers_reactors {

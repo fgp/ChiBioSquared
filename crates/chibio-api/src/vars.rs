@@ -306,7 +306,8 @@ pub struct VarMeta {
     pub writable: bool,
     /// Included in sample records.
     pub record: bool,
-    /// Saved in checkpoints and restored on resume.
+    /// Saved in checkpoints and restored on resume. The outputs of an active
+    /// script always are: `false` resets them when it is switched off.
     pub persist: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<VarRole>,

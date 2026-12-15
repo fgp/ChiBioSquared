@@ -92,6 +92,29 @@ export function Dialogs() {
   </div>`;
 }
 
+// --- inputs ----------------------------------------------------------------
+
+/**
+ * The text of an input bound to a live value `v`. `text` is null while the
+ * input shows `v`. While the user types, `edit(text)` keeps their text,
+ * whatever the live stream brings. After a write, `sent(stored)` shows the
+ * stored value until the live value changes: the stream brings it up to a
+ * poll interval later, and dropping the text right away would show the old
+ * value in between.
+ */
+export function useDraft(v) {
+  const [d, setD] = useState(null); // { text, sent }
+  const live = useRef(v);
+  live.current = v;
+  useEffect(() => setD((x) => (x && x.sent ? null : x)), [v]);
+  return {
+    text: d ? d.text : null,
+    edit: (text) => setD({ text, sent: false }),
+    sent: (stored) => setD(stored === live.current ? null : { text: String(stored), sent: true }),
+    reset: () => setD(null),
+  };
+}
+
 // --- buttons ---------------------------------------------------------------
 
 /**

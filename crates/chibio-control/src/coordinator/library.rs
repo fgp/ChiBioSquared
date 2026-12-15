@@ -15,9 +15,10 @@
 use std::collections::BTreeMap;
 
 use chibio_api::control::{ConfigCheck, ConfigIssue, ControlError, ControlResult, RunConfig, ScriptSpec};
+use chibio_api::vars::VarKind;
 
 use super::{Inner, io_error};
-use crate::runtime::ScriptInfo;
+use crate::runtime::{EventSpec, ScriptInfo};
 use crate::library::error_text;
 use crate::storage::db::ScriptRow;
 
@@ -136,6 +137,41 @@ impl Inner {
                         script: Some(i.name.clone()),
                         message: format!(
                             "{} needs the script `{need}`, which is not selected",
+                            title(i)
+                        ),
+                    });
+                }
+            }
+        }
+        // Subscriptions to events that their script does not declare (a typo:
+        // the handler would never run). Scripts that are not in the set are
+        // allowed: their events just never occur.
+        let declares = |i: &ScriptInfo, name: &str, condition_only: bool| {
+            // `failed` and `stopped` are the runtime's own (docs/controlscripts.md, "Event sources").
+            !condition_only && ["failed", "stopped"].contains(&name)
+                || i.decl.conditions.iter().any(|n| n == name)
+                || !condition_only
+                    && (i.decl.declared_events.iter().any(|n| n == name)
+                        || i.decl.vars.iter().any(|v| {
+                            v.kind == VarKind::Event && v.name.as_str() == format!("{}.{name}", i.name)
+                        }))
+        };
+        for i in &infos {
+            for (spec, h) in &i.decl.events {
+                let EventSpec::Event(full) = spec else { continue };
+                let (event, condition_only, how) = match full.rsplit_once(':') {
+                    None => (full.as_str(), false, "event"),
+                    Some((e, "expired")) => (e, true, "expired"),
+                    Some(_) => continue, // updated(..), released(..): checked elsewhere
+                };
+                let Some((src, name)) = event.split_once('.') else { continue };
+                let Some(owner) = by_name.get(src) else { continue };
+                if !declares(owner, name, condition_only) {
+                    let what = if condition_only { "declare_condition" } else { "declare_event, declare_condition or an exported event" };
+                    check.errors.push(ConfigIssue {
+                        script: Some(i.name.clone()),
+                        message: format!(
+                            "{}: on({how}(\"{event}\"), \"{h}\"): {src} does not declare `{name}` ({what})",
                             title(i)
                         ),
                     });

@@ -955,6 +955,7 @@ pub fn sim_snapshot(device: &DeviceId) -> SimSnapshot {
         slot: Slot::M4,
         od: 0.1 + 0.2,
         volume_ml: 20.0,
+        overflow_ml: 0.0,
         temp_c: 36.25,
         board_c: 36.0,
         ext_c: 35.5,

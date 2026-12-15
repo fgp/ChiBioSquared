@@ -194,7 +194,7 @@ impl Rig {
         let dir = test_dir();
         let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c);
         let e = exps
-            .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), library, &crate::library::undescribed)
+            .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[library], &crate::library::undescribed)
             .unwrap();
         exps.set_current(&e.folder, T0).unwrap();
         let exp = ExperimentRef {

@@ -581,6 +581,8 @@ pub struct Scenario {
     pub calibrate: bool,
     /// True OD set at t = 0 (after the calibration).
     pub initial_od: Option<f64>,
+    /// Doubling time (min) of a thin culture at 37 °C; `None`: the simulator's.
+    pub doubling_time_min: Option<f64>,
     /// Scripts switched on at t = 0.
     pub active: Vec<String>,
     pub steps: Vec<(Duration, Step)>,
@@ -612,6 +614,7 @@ impl Scenario {
             initial_temp_c: None,
             calibrate: false,
             initial_od: None,
+            doubling_time_min: None,
             active: Vec::new(),
             steps: Vec::new(),
             windows: Vec::new(),
@@ -659,6 +662,11 @@ impl Scenario {
     /// True OD at t = 0 (inoculation, after the calibration).
     pub fn od(mut self, od: f64) -> Self {
         self.initial_od = Some(od);
+        self
+    }
+    /// Doubling time (min) of a thin culture at 37 °C.
+    pub fn doubling_time(mut self, min: f64) -> Self {
+        self.doubling_time_min = Some(min);
         self
     }
     /// Scripts switched on at t = 0 (the thermostat stays on after the

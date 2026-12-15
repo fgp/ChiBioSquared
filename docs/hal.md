@@ -1085,8 +1085,9 @@ write pending):
    single attempt with no read-back and no retries. Then the multiplexer is
    reset, whatever the outcome. If the writes were acknowledged, the slot
    is quarantined as usual.
-2. **Controlled power cycle** if the emergency off failed. Once the hot
-   output's remaining TTL has run out (immediately if it already has or the
+2. **Controlled power cycle** if the emergency off failed. Once the slot's
+   deadline has passed (the earliest remaining TTL or pump run of its
+   hazardous outputs, 7.8; immediately if one already has run out or the
    state is unknown), the HAL stops toggling the watchdog for
    `powercycle_off_s` (3 s; the reactors drop out about 1.5–1.9 s after the
    last toggle, measured on the device). All reactors lose power. The HAL
@@ -1218,10 +1219,12 @@ only dropped together with a confirmed off.** A confirmed off is
 * a successful initialisation or all-off of the slot, or
 * the power loss of a controlled power cycle.
 
-Otherwise the slot is recorded as *unconfirmed* and a controlled power
-cycle (7.5) is scheduled for when the outputs would have gone off anyway:
+Otherwise the slot goes on a list of *unconfirmed* slots, each with its own
+deadline: the time when its outputs would have gone off anyway. A slot that
+is still on the list at its deadline causes a controlled power cycle (7.5),
+which empties the list. The deadlines:
 
-| Dropped output | Grace before the power cycle |
+| Dropped output | Time until the deadline |
 |---|---|
 | HEAT or UV with a TTL | the remaining TTL, at most the TTL cap |
 | UV pulse | the remaining pulse, at most `max_uv_ttl` |
@@ -1229,13 +1232,22 @@ cycle (7.5) is scheduled for when the outputs would have gone off anyway:
 | An off write that was still pending | none |
 | Any of these at a watchdog pause | at least `boot_wait` + 10 s, so that the re-initialisation can confirm first |
 
-A later successful initialisation or all-off of the slot cancels the
-scheduled power cycle. Consequences:
+A slot with several dropped hazardous outputs has the **earliest** of
+their deadlines: the power cycle cuts them all at once, and waiting for the
+latest would let, say, a pump whose run is over keep pumping until the
+heater's TTL runs out. A slot put on the list again keeps the earlier of
+its old and new deadlines.
+
+A successful initialisation or all-off of the slot takes it off the list.
+So that a reactor that only lost its connection for a while does not cost
+the others their power, the safety thread makes **one last all-off** on the
+slot 1 s before its deadline (not on a jammed slot, 7.5, nor while paused,
+7.7). It does not delay the power cycle. Consequences:
 
 * a running pump makes a jammed slot hazardous even if the emergency off
   succeeds;
 * a re-probe that finds a hot jammed slot empty or unidentified keeps the
-  pending power cycle; only a successful initialisation clears it;
+  deadline; only a successful initialisation or all-off clears it;
 * a write that completes while the core is pausing is not recorded but may
   have switched something on: the slot is treated as unconfirmed;
 * an all-off requested while paused fails with `Unavailable` instead of
@@ -1520,7 +1532,8 @@ Physics, evaluated lazily on the clock, per reactor:
 
 * logistic growth with a temperature-dependent rate;
 * dilution from pump run time (inflow adds sterile medium, outflow removes
-  culture, overflow above the vessel volume);
+  culture down to the waste tube's end at 20 ml); the vial holds 25 ml,
+  anything above overflows, which is logged and counted (`overflow_ml`);
 * OD to laser transmission through the legacy calibration formula, so a
   controller using the legacy formulas recovers the true OD, with seeded
   noise;

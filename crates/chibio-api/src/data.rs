@@ -294,7 +294,9 @@ pub struct ScriptStateFile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VarsFile {
     pub schema: u32,
-    /// The `persist`-flagged variables: what a resume restores.
+    /// What a resume restores: the `persist`-flagged variables, and the
+    /// scripts' outputs (those with `persist: false` only if the script was
+    /// active).
     pub values: BTreeMap<VarName, Value>,
     /// What the variables that a script owns go back to when it is switched off.
     #[serde(default)]

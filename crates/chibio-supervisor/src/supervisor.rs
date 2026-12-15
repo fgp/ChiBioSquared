@@ -127,6 +127,10 @@ pub struct Config {
     /// (`<experiment>/scripts/`), which is where the reactors read their
     /// scripts.
     pub script_dir: Option<PathBuf>,
+    /// The system script library (the shipped scripts; `None`: none),
+    /// searched before `script_dir`: listed and copied with it, a user file
+    /// with the path of a system file is not used.
+    pub system_script_dir: Option<PathBuf>,
     pub ntp_flag: PathBuf,
     pub timedatectl: bool,
     /// `confirm_time` sets the system clock. Off only for tests
@@ -347,7 +351,10 @@ impl Supervisor {
                 ..Default::default()
             },
         );
-        let library = ScriptLibrary::new(cfg.script_dir.clone().unwrap_or_else(|| cfg.data_dir.join("scripts")))
+        let library = ScriptLibrary::with_system(
+            cfg.system_script_dir.clone(),
+            cfg.script_dir.clone().unwrap_or_else(|| cfg.data_dir.join("scripts")),
+        )
             .map_err(|e| anyhow::anyhow!("the script library: {e}"))?;
         let now = Instant::now();
         let sup = Arc::new(Supervisor {
@@ -1585,7 +1592,7 @@ impl ControlService for Served {
         let created = s.clock.wall();
         let mut exp = s
             .store
-            .create_experiment(&request.name, created, trust, BTreeMap::new(), s.library.root(), &|root, path| {
+            .create_experiment(&request.name, created, trust, BTreeMap::new(), s.library.roots(), &|root, path| {
                 s.library.describe(root, path)
             })
             .map_err(io_err)?;
@@ -1822,6 +1829,7 @@ mod tests {
             data_dir: dir.join("data"),
             bin_dir: dir.join("bin"),
             script_dir: None,
+            system_script_dir: None,
             ntp_flag: dir.join("ntp"),
             timedatectl: false,
             set_system_clock: false,

@@ -100,14 +100,14 @@ fn experiment_folders_and_metadata() {
     let clock = vclock();
     let s = estore(t.path(), &clock);
     let names: BTreeMap<DeviceId, String> = [(dev("D1"), "R1".to_string())].into();
-    let a = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, names.clone(), library(), &crate::library::undescribed).unwrap();
+    let a = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, names.clone(), &[library()], &crate::library::undescribed).unwrap();
     assert_eq!(a.folder, "2026-12-08T15-30-00_glucose-pulse");
     assert_eq!(a.name, "glucose pulse");
-    let b = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
-    let c = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+    let b = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
+    let c = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
     assert_eq!(b.folder, "2026-12-08T15-30-00_glucose-pulse-2");
     assert_eq!(c.folder, "2026-12-08T15-30-00_glucose-pulse-3");
-    let weird = s.create_experiment("../../etc/ä", T0, ClockTrust::Unconfirmed, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+    let weird = s.create_experiment("../../etc/ä", T0, ClockTrust::Unconfirmed, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
     assert_eq!(weird.folder, "2026-12-08T15-30-00_etc");
     assert_eq!(s.read_experiment(&a.folder).unwrap(), a);
     assert!(s.read_experiment("../x").is_err());
@@ -133,8 +133,8 @@ fn current_experiment_pointer_and_fallback() {
     let clock = vclock();
     let s = estore(t.path(), &clock);
     assert_eq!(s.current_experiment().unwrap(), None);
-    let a = s.create_experiment("a", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
-    let b = s.create_experiment("b", EpochMs(T0.0 + 60_000), ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+    let a = s.create_experiment("a", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
+    let b = s.create_experiment("b", EpochMs(T0.0 + 60_000), ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
     let pointer = t.path().join("state/current_experiment.json");
     // No pointer yet: newest non-ended wins and the pointer is rewritten.
     let cur = s.current_experiment().unwrap().unwrap();
@@ -173,8 +173,8 @@ fn pointer_write_is_atomic_at_every_step() {
     for k in 0..=total + 3 {
         let t = tempfile::tempdir().unwrap();
         let setup = estore(t.path(), &clock);
-        let a = setup.create_experiment("old", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
-        let b = setup.create_experiment("new", EpochMs(T0.0 + 1000), ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+        let a = setup.create_experiment("old", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
+        let b = setup.create_experiment("new", EpochMs(T0.0 + 1000), ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
         setup.set_current(&a.folder, T0).unwrap();
         let crashing = ExperimentStore::new(Layout::new(t.path()), Io::crash_after(k), clock.clone());
         let _ = crashing.set_current(&b.folder, T0);
@@ -208,7 +208,7 @@ fn creation_copies_the_library_and_records_the_hashes() {
     // The supervisor's loader, which `script_info` uses.
     let loader = crate::library::ScriptLibrary::new(&lib).unwrap();
     let describe = |root: &Path, p: &str| loader.describe(root, p);
-    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &lib, &describe).unwrap();
+    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[&lib], &describe).unwrap();
     let copied = s.layout().scripts_dir(&e.folder);
     let expected = ["lab/mine.rhai", "std/broken.rhai", "std/od.rhai", "std/thermostat.rhai"];
     let hashes = s.script_hashes(&e.folder).unwrap();
@@ -241,7 +241,7 @@ fn creation_copies_the_library_and_records_the_hashes() {
     for k in 0..steps {
         let t = tempfile::tempdir().unwrap();
         let crashing = ExperimentStore::new(Layout::new(t.path()), Io::crash_after(k), clock.clone());
-        assert!(crashing.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &lib, &crate::library::undescribed).is_err(), "k={k}");
+        assert!(crashing.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[&lib], &crate::library::undescribed).is_err(), "k={k}");
         assert!(estore(t.path(), &clock).list_experiments().is_empty(), "k={k}");
     }
 }
@@ -270,7 +270,7 @@ fn corrections_apply_to_tentative_records_only() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
     let s = estore(t.path(), &clock);
-    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
     let d = dev("D1");
     write_dev(
         &s,
@@ -315,7 +315,7 @@ fn csv_export() {
     let s = estore(t.path(), &clock);
     let names: BTreeMap<DeviceId, String> =
         [(dev("D1"), "Reactor, \"A\"".to_string()), (dev("D2"), "Reactor/A".to_string())].into();
-    let e = s.create_experiment("exp", T0, ClockTrust::Synced, names, library(), &crate::library::undescribed).unwrap();
+    let e = s.create_experiment("exp", T0, ClockTrust::Synced, names, &[library()], &crate::library::undescribed).unwrap();
     s.set_current(&e.folder, T0).unwrap();
     write_dev(
         &s,
@@ -393,7 +393,7 @@ fn an_experiment_is_deleted_with_its_data() {
     let s = estore(t.path(), &clock);
     let mut folders = Vec::new();
     for name in ["keep", "drop"] {
-        let e = s.create_experiment(name, T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+        let e = s.create_experiment(name, T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
         write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);
         export_csv(&s, &ExportRequest { experiment: Some(e.folder.clone()), devices: None }).unwrap();
         folders.push(e.folder);
@@ -417,7 +417,7 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
     let s = estore(t.path(), &clock);
-    let e = s.create_experiment("exp", T0, ClockTrust::Synced, BTreeMap::new(), library(), &crate::library::undescribed).unwrap();
+    let e = s.create_experiment("exp", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &crate::library::undescribed).unwrap();
     assert_eq!(e.notes, "");
     s.set_current(&e.folder, T0).unwrap();
     write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);

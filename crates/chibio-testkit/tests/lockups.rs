@@ -45,12 +45,14 @@ struct Case {
     /// Time observed after the resume.
     tail: f64,
     reactors: usize,
+    /// Script errors containing this text are allowed (V7).
+    allow_script_error: Option<&'static str>,
     waive: &'static [Inv],
 }
 
 impl Case {
     fn new(name: &'static str, process: Process, at: f64, stop: Option<f64>) -> Case {
-        Case { name, process, at, stop, tail: 200.0, reactors: 1, waive: &[] }
+        Case { name, process, at, stop, tail: 200.0, reactors: 1, allow_script_error: None, waive: &[] }
     }
     fn tail(mut self, t: f64) -> Case {
         self.tail = t;
@@ -58,6 +60,10 @@ impl Case {
     }
     fn reactors(mut self, n: usize) -> Case {
         self.reactors = n;
+        self
+    }
+    fn allow_script_error(mut self, text: &'static str) -> Case {
+        self.allow_script_error = Some(text);
         self
     }
     fn waive(mut self, w: &'static [Inv]) -> Case {
@@ -76,6 +82,9 @@ impl Case {
             }
             None => sc = sc.at(secs(self.at), signal(self.process, Sig::Kill)),
         }
+        if let Some(t) = self.allow_script_error {
+            sc = sc.allow(script_errors(t));
+        }
         for w in self.waive {
             sc = sc.waive(*w);
         }
@@ -85,6 +94,21 @@ impl Case {
             .at(secs(resume), expect_within(secs(60.0), run_joined()))
             .run_for(secs(resume + self.tail))
     }
+}
+
+/// The CPU starvation test loads every core: it runs alone (it takes this
+/// lock for writing, every other scenario for reading), so that it does not
+/// starve the scenarios that test something else.
+static HOST_LOAD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn quiet_host() -> std::sync::RwLockReadGuard<'static, ()> {
+    HOST_LOAD.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `Scenario::run_on_stack` on a host that no other test loads.
+fn on_stack(sc: &Scenario) -> (ScenarioResult, StackRig) {
+    let _quiet = quiet_host();
+    sc.run_on_stack()
 }
 
 /// What a lock-up run leaves for the post-hoc checks.
@@ -128,14 +152,16 @@ impl Run {
 
 fn go(c: Case) -> Run {
     eprintln!("=== {} ===", c.name);
-    let (result, rig) = c.scenario().run_on_stack();
+    let (result, rig) = on_stack(&c.scenario());
     let t0 = rig.activated_at("chemostat").expect("chemostat activated");
     let mut run = Run { result, rig, t0, c, problems: Vec::new() };
-    // The cycle is back on its grid two periods after the resume.
-    let from = run.cont_t() + PERIOD;
-    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(from);
-    if run.c.tail >= 190.0 {
-        let r = period_ok(&run.rig, 0, from, end, 3.0, 2);
+    // The cycle is back on its grid a period after the reactor works again:
+    // what was due meanwhile runs once, late, and the next tick may still
+    // find that chain at work and skip its minute.
+    let cont = run.cont_t();
+    let end = run.rig.trace().last().map(|s| s.t).unwrap_or(cont);
+    if let (Some(reference), Some(healthy)) = (last_measured_before(&run.rig, 0, run.stop_t()), first_healthy_after(&run.rig, 0, cont)) {
+        let r = on_grid(&run.rig, 0, reference, healthy + PERIOD, end, 3.0);
         run.check(r);
     }
     run
@@ -214,11 +240,13 @@ fn reactor_stop_15s_during_pump_run() {
 
 /// 45 s during the stirrer spin-up: the leases (30 s) are gone, every
 /// output of the reactor is 0 at the bound; after SIGCONT everything is
-/// re-leased and re-applied.
+/// re-leased and re-applied. A freeze longer than the stall limit (30 s) may
+/// make the monitor take a script for wedged and restart the process: an
+/// accepted consequence, as long as the reactor recovers.
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn reactor_stop_45s_during_spin_up() {
-    let mut run = go(Case::new("reactor-stop-45s-spin-up", Process::Reactor(0), 73.5, Some(45.0)));
+    let mut run = go(Case::new("reactor-stop-45s-spin-up", Process::Reactor(0), 73.5, Some(45.0)).allow_script_error("wedged"));
     let stop = run.stop_t();
     // Leases are 30 s at most (docs/hal.md): by stop + 36 s everything is off.
     if let Some(on) = outputs_on(&run.rig, 0, stop + 36.0) {
@@ -234,9 +262,9 @@ fn reactor_stop_45s_during_spin_up() {
 /// 120 s: the supervisor escalates (6 failed pings, SIGTERM, 30 s, SIGKILL),
 /// respawns the process, which resumes from its checkpoint.
 #[test]
-#[ignore = "finding: no resume event after the supervisor replaced the stopped reactor"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn reactor_stop_120s_supervisor_respawns() {
-    let mut run = go(Case::new("reactor-stop-120s", Process::Reactor(0), 100.0, Some(120.0)).tail(220.0).waive(&[Inv::V11, Inv::V9]));
+    let mut run = go(Case::new("reactor-stop-120s", Process::Reactor(0), 100.0, Some(120.0)).tail(220.0));
     if !pid_changed(&run.rig, "reactor0") {
         run.problem("the reactor process was not replaced during a 120 s stop".into());
     }
@@ -250,9 +278,9 @@ fn reactor_stop_120s_supervisor_respawns() {
 }
 
 #[test]
-#[ignore = "finding: no resume event after the respawned reactor (run/script not resumed)"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn reactor_kill_during_settle() {
-    let mut run = go(Case::new("reactor-kill-settle", Process::Reactor(0), 62.0, None).waive(&[Inv::V9]));
+    let mut run = go(Case::new("reactor-kill-settle", Process::Reactor(0), 62.0, None));
     let kill = run.stop_t();
     if !pid_changed(&run.rig, "reactor0") {
         run.problem("the reactor process was not respawned".into());
@@ -265,13 +293,11 @@ fn reactor_kill_during_settle() {
 }
 
 #[test]
-#[ignore = "unverified: pump2 on-time total across a reactor kill exceeds the run length; check the totals/assertion"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn reactor_kill_during_pump_run() {
-    let run = go(Case::new("reactor-kill-pump-run", Process::Reactor(0), 67.5, None).waive(&[Inv::V9]));
-    let kill = run.stop_t();
     // V3 checks continuously that no pump runs beyond its HAL-timed end (the respawned
     // process starts a new cycle at once, so the totals cannot be compared).
-    let _ = kill;
+    let run = go(Case::new("reactor-kill-pump-run", Process::Reactor(0), 67.5, None));
     run.finish();
 }
 
@@ -279,7 +305,7 @@ fn reactor_kill_during_pump_run() {
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn reactor1_kill_leaves_reactor0_alone() {
-    let run = go(Case::new("reactor1-kill-isolation", Process::Reactor(1), 62.0, None).reactors(2).tail(150.0).waive(&[Inv::V9]));
+    let run = go(Case::new("reactor1-kill-isolation", Process::Reactor(1), 62.0, None).reactors(2).tail(150.0));
     let mut run = run;
     // Reactor 0's cycle never lost a beat.
     let from = run.t0 + 5.0;
@@ -312,7 +338,9 @@ fn hal_checks(run: &mut Run, d: f64) {
     let healthy = first_healthy_after(&run.rig, 0, cont);
     let rec = healthy.map(|t| t - cont);
     eprintln!("{}: reactor healthy again {rec:?} s after the resume", run.c.name);
-    let bound = if d <= 3.0 { 25.0 } else { 45.0 };
+    // No time is promised (docs/hal.md 7.7: boot wait, re-initialisation; then the
+    // reactor's next poll): a cycle period is "a reasonable time".
+    let bound = PERIOD;
     match rec {
         Some(r) if r > bound => run.problem(format!("W10/RR2: recovery took {r:.0} s after a {d} s HAL stop (expected <= {bound:.0} s)")),
         None => run.problem("the reactor was never healthy again".into()),
@@ -331,7 +359,7 @@ fn hal_checks(run: &mut Run, d: f64) {
 }
 
 #[test]
-#[ignore = "unverified: V9 read race fixed in the rig (records/variables re-read); rerun"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn hal_stop_0_5s_idle() {
     let mut run = go(Case::new("hal-stop-0.5s", Process::Hal, 100.0, Some(0.5)).tail(130.0));
     hal_checks(&mut run, 0.5);
@@ -386,7 +414,9 @@ fn hal_stop_10s_pump_is_cut_by_the_watchdog() {
     let a = run.rig.trace().iter().find(|s| s.t >= cont && s.hal_reachable).and_then(|s| s.reactors[0].pump_on_total_s.map(|v| v[1]));
     eprintln!("pump2 on-time before the stop {b:?}, first reading after the resume {a:?}");
     match (b, a) {
-        (Some(b), Some(a)) if a - b > 1.7 + 1.5 => run.problem(format!(
+        // The trip, plus what the pump ran between the last reading and the stop (the
+        // readings are 1 s apart, more on a busy host). Uncut it would run 6 s on.
+        (Some(b), Some(a)) if a - b > 1.7 + 2.5 => run.problem(format!(
             "pump2 on-time grew by {:.1} s across a 10 s HAL stop: the simulated watchdog (1.7 s) did not cut it",
             a - b
         )),
@@ -422,14 +452,16 @@ fn hal_stop_45s_leases_and_ttls_expire() {
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn hal_stop_150s_supervisor_replaces_the_hal() {
-    let mut run = go(Case::new("hal-stop-150s", Process::Hal, 100.0, Some(150.0)).tail(240.0).waive(&[Inv::V11]));
+    let mut run = go(Case::new("hal-stop-150s", Process::Hal, 100.0, Some(150.0)).tail(240.0));
     let stop = run.stop_t();
     let first = run.rig.trace().iter().find(|s| s.t <= stop).and_then(|s| s.pids.iter().find(|(n, _)| n == "hal").map(|(_, p)| *p));
     let replaced = run.rig.trace().iter().find(|s| s.t > stop && s.pids.iter().any(|(n, p)| n == "hal" && Some(*p) != first)).map(|s| s.t - stop);
     eprintln!("W6: the stopped HAL was replaced {replaced:?} s after the stop (runs paused meanwhile)");
     match replaced {
         None => run.problem("W6: the supervisor never replaced the HAL that was stopped for 150 s".into()),
-        Some(r) if r > 125.0 => run.problem(format!("W6: the supervisor needed {r:.0} s to replace a stopped HAL (plan: SIGTERM after 30-90 s + 30 s grace)")),
+        // 6 failed polls (5 s apart, 10 s deadline each: 30-90 s), 30 s from SIGTERM to
+        // SIGKILL, the respawn back-off, the new HAL's start and the rig's sampling.
+        Some(r) if r > 135.0 => run.problem(format!("W6: the supervisor needed {r:.0} s to replace a stopped HAL (design: SIGTERM after 30-90 s + 30 s grace)")),
         Some(_) => {}
     }
     run.finish();
@@ -438,7 +470,7 @@ fn hal_stop_150s_supervisor_replaces_the_hal() {
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn hal_kill_idle_respawn_and_reapply() {
-    let mut run = go(Case::new("hal-kill", Process::Hal, 100.0, None).waive(&[Inv::V11]));
+    let mut run = go(Case::new("hal-kill", Process::Hal, 100.0, None));
     let kill = run.stop_t();
     if !pid_changed(&run.rig, "hal") {
         run.problem("the HAL was not respawned".into());
@@ -459,7 +491,7 @@ fn hal_kill_idle_respawn_and_reapply() {
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn hal_kill_during_pump_run() {
-    let mut run = go(Case::new("hal-kill-pump-run", Process::Hal, 67.5, None).waive(&[Inv::V11]));
+    let mut run = go(Case::new("hal-kill-pump-run", Process::Hal, 67.5, None));
     if !pid_changed(&run.rig, "hal") {
         run.problem("the HAL was not respawned".into());
     }
@@ -481,7 +513,7 @@ fn hal_stop_edge_sweep() {
         t += 25.0;
     }
     let sc = sc.at(secs(t), expect_within(secs(60.0), event("od.measured"))).run_for(secs(t + 120.0));
-    let (result, rig) = sc.run_on_stack();
+    let (result, rig) = on_stack(&sc);
     let t0 = rig.activated_at("chemostat").unwrap();
     let mut problems = Vec::new();
     for (i, d) in durations.iter().enumerate() {
@@ -503,7 +535,7 @@ fn hal_stop_edge_sweep() {
 /// frozen: the TTL / lease bookkeeping runs on monotonic time, the heater and
 /// the stirrer are still released on time (V2 is the check).
 #[test]
-#[ignore = "unverified: only 1 od.measured in the window after repeated short HAL stops"]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn hal_stutter_1s_stop_0_3s_run() {
     let mut sc = base("hal-stutter");
     let mut t = 100.0;
@@ -512,13 +544,15 @@ fn hal_stutter_1s_stop_0_3s_run() {
         t += 1.3;
     }
     let sc = sc.at(secs(t), expect_within(secs(90.0), event("od.measured"))).run_for(secs(t + 200.0));
-    let (result, rig) = sc.run_on_stack();
+    let (result, rig) = on_stack(&sc);
     let mut problems = Vec::new();
     let t0 = rig.activated_at("chemostat").unwrap();
     let (a, b) = (epoch_at(&rig, 0, t0 + 99.0), epoch_at(&rig, 0, t0 + t));
     eprintln!("stutter: boot_epoch {a:?} -> {b:?}");
-    if let Err(e) = period_ok(&rig, 0, t0 + t + PERIOD, t0 + t + 200.0, 3.0, 2) {
-        problems.push(e);
+    if let (Some(reference), Some(healthy)) = (last_measured_before(&rig, 0, t0 + 100.0), first_healthy_after(&rig, 0, t0 + t)) {
+        if let Err(e) = on_grid(&rig, 0, reference, healthy + PERIOD, t0 + t + 200.0, 3.0) {
+            problems.push(e);
+        }
     }
     verdict(&result, &problems);
 }
@@ -560,6 +594,7 @@ fn web_stop_30s_control_is_unaffected() {
             .at(secs(130.0), signal(Process::Web, Sig::Cont))
             .at(secs(135.0), expect_within(secs(60.0), event("od.measured")))
             .run_for(secs(300.0));
+        let _quiet = quiet_host();
         let mut rig = StackRig::start(StackOptions { web: true, ..StackOptions::for_scenario(&sc) }).expect("stack");
         let r = sc.run(&mut rig);
         (r, rig)
@@ -580,6 +615,7 @@ fn web_stop_30s_control_is_unaffected() {
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn web_kill_control_is_unaffected_and_web_comes_back() {
     let sc = base("web-kill").at(secs(100.0), signal(Process::Web, Sig::Kill)).at(secs(105.0), expect_within(secs(60.0), event("od.measured"))).run_for(secs(300.0));
+    let _quiet = quiet_host();
     let mut rig = StackRig::start(StackOptions { web: true, ..StackOptions::for_scenario(&sc) }).expect("stack");
     let result = sc.run(&mut rig);
     let mut problems = Vec::new();
@@ -607,11 +643,13 @@ fn whole_stack_freeze_20s() {
         sc = sc.at(secs(120.0), signal(p, Sig::Cont));
     }
     let sc = sc.at(secs(121.0), expect_within(secs(200.0), event("od.measured"))).at(secs(121.0), expect_within(secs(60.0), run_joined())).run_for(secs(330.0));
-    let (result, rig) = sc.run_on_stack();
+    let (result, rig) = on_stack(&sc);
     let mut problems = Vec::new();
     let t0 = rig.activated_at("chemostat").unwrap();
-    if let Err(e) = period_ok(&rig, 0, t0 + 120.0 + 2.0 * PERIOD, t0 + 330.0, 3.0, 2) {
-        problems.push(e);
+    if let (Some(reference), Some(healthy)) = (last_measured_before(&rig, 0, t0 + 100.0), first_healthy_after(&rig, 0, t0 + 120.0)) {
+        if let Err(e) = on_grid(&rig, 0, reference, healthy + PERIOD, t0 + 330.0, 3.0) {
+            problems.push(e);
+        }
     }
     verdict(&result, &problems);
 }
@@ -623,10 +661,11 @@ fn whole_stack_freeze_20s() {
 /// Busy-loop processes at a lower priority than the stack's (it is a shared
 /// host), twice as many as cores, for the whole scenario. The watchdog
 /// must keep its rate (V12), no handler may miss its deadline (V7), the
-/// cycle keeps its period.
+/// cycle keeps its period. No other scenario runs meanwhile (`HOST_LOAD`).
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn cpu_starvation_busy_loops() {
+    let _alone = HOST_LOAD.write().unwrap_or_else(|e| e.into_inner());
     let n = 2 * std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut spinners = Vec::new();
     for _ in 0..n {
@@ -635,7 +674,10 @@ fn cpu_starvation_busy_loops() {
         // SAFETY: setpriority(2) between fork and exec.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                // Relative to the test's own priority (it may be run with `nice`;
+                // an absolute value below it would be refused).
+                let own = libc::getpriority(libc::PRIO_PROCESS, 0);
+                libc::setpriority(libc::PRIO_PROCESS, 0, (own + 5).min(19));
                 Ok(())
             });
         }

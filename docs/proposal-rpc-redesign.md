@@ -1048,7 +1048,7 @@ the compile error). The source text is never stored in the database.
 * **Manual sessions.** The keep-alive every 3 s goes through the
   manager's urgent lane, as today.
 * **Its own process.** The web stays a systemd unit of its own
-  (`chibio-web.service`), not a child of the supervisor (user,
+  (`chibiosq-web.service`), not a child of the supervisor (user,
   2026-12-15): nothing gains from moving it. It is non-RT; when the
   manager is down it shows that and retries.
 

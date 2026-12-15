@@ -3,14 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chibio_api::backend::Backend;
+use chibio_api::backend::{Backend, BackendError};
 use chibio_api::hal::{BusState, CompletionReason};
 use chibio_api::{DeviceId, Output, PumpId, Resource, Slot};
 use chibio_clock::{MonoTime, WaitOutcome};
 
-use crate::{Inner, POWER_DROP_AFTER};
+use crate::{Inner, LAST_OFF_LEAD, POWER_DROP_AFTER};
 use crate::scan::ScanReq;
-use crate::state::SlotKind;
+use crate::state::{SlotKind, State};
 
 impl<B: Backend> Inner<B> {
     /// Sleeps until `t` or the stop signal; `false` if stopping.
@@ -148,6 +148,48 @@ impl<B: Backend> Inner<B> {
                 self.request_pass(&mut st, &id);
             }
         }
+        self.last_offs(&mut st, now);
+    }
+
+    /// Makes one last all-off on every slot whose power cycle is
+    /// [`LAST_OFF_LEAD`] away: the reactor may be reachable again by now, and
+    /// an off spares the other reactors the power cycle. It does not delay
+    /// the power cycle. Not on a jammed slot (selecting it jams the bus).
+    fn last_offs(self: &Arc<Self>, st: &mut State, now: MonoTime) {
+        if st.paused {
+            return;
+        }
+        let State { slots, unconfirmed_off, .. } = st;
+        for (slot, u) in unconfirmed_off {
+            let slot = *slot;
+            if u.last_off_made
+                || now >= u.deadline
+                || now + LAST_OFF_LEAD < u.deadline
+                || matches!(slots.get(&slot), Some(SlotKind::Jammed { .. }))
+            {
+                continue;
+            }
+            u.last_off_made = true;
+            drop(self.submit_slot(slot, "last_off", true, move |inner, sb| {
+                {
+                    // Something may have happened while the job was queued,
+                    // e.g. the reactor was initialised and is in use again.
+                    let st = inner.lock();
+                    if st.paused
+                        || !st.unconfirmed_off.contains_key(&slot)
+                        || matches!(st.slots.get(&slot), Some(SlotKind::Jammed { .. }))
+                    {
+                        return Ok(());
+                    }
+                }
+                if let Err(BackendError::BusJam { detail }) =
+                    inner.off_or_escalate(sb, slot, None, "last attempt before the power cycle")
+                {
+                    inner.on_jam(slot, &detail, sb);
+                }
+                Ok(())
+            }));
+        }
     }
 
     // -----------------------------------------------------------------
@@ -280,27 +322,20 @@ impl<B: Backend> Inner<B> {
     /// Starts a due controlled power cycle: holds the watchdog off for
     /// `safety.powercycle_off_s` (via [`gate`](Self::gate)); the watchdog
     /// thread then pauses traffic, and the maintenance loop re-initialises
-    /// everything after it resumed. Every slot that was `hot` is covered.
+    /// everything after it resumed. Covers every slot without a confirmed off.
     fn powercycle_tick(self: &Arc<Self>, now: MonoTime) {
         let mut st = self.lock();
         if st.powercycle_until.is_some_and(|u| u <= now) {
             st.powercycle_until = None;
             tracing::warn!("controlled power cycle: watchdog resumes");
         }
-        if !st.powercycle_at.is_some_and(|t| t <= now) || st.powercycle_until.is_some() {
-            return;
-        }
-        st.powercycle_at = None;
-        let hot: Vec<(Slot, Option<DeviceId>)> = st
-            .slots
+        let hot: Vec<Slot> = st
+            .unconfirmed_off
             .iter()
-            .filter(|(s, k)| {
-                matches!(k, SlotKind::Jammed { hot: true, .. }) || st.unconfirmed_off.contains(s)
-            })
-            .map(|(s, k)| (*s, k.device().cloned()))
+            .filter(|(_, u)| u.deadline <= now)
+            .map(|(s, _)| *s)
             .collect();
-        if hot.is_empty() {
-            tracing::info!("controlled power cycle no longer needed (jam cleared)");
+        if hot.is_empty() || st.powercycle_until.is_some() {
             return;
         }
         // The watchdog has been stopped for the off time already (the reactors
@@ -316,12 +351,10 @@ impl<B: Backend> Inner<B> {
         if !self.cfg.watchdog.enabled {
             tracing::error!(
                 ?hot,
-                "a jammed reactor may still be heating, but the watchdog is disabled: cannot power-cycle"
+                "a reactor may still be heating, but the watchdog is disabled: cannot power-cycle"
             );
-            for (s, _) in &hot {
-                if let Some(SlotKind::Jammed { hot, .. }) = st.slots.get_mut(s) {
-                    *hot = false;
-                }
+            for s in &hot {
+                st.unconfirmed_off.remove(s);
             }
             return;
         }
@@ -332,13 +365,8 @@ impl<B: Backend> Inner<B> {
         tracing::error!(
             ?hot,
             off_s = off.as_secs_f64(),
-            "CONTROLLED POWER CYCLE of all reactors: a jammed reactor may still be heating and could not be switched off"
+            "CONTROLLED POWER CYCLE of all reactors: a reactor may still be heating and could not be switched off"
         );
-        for (s, _) in hot {
-            if let Some(SlotKind::Jammed { hot, .. }) = st.slots.get_mut(&s) {
-                *hot = false; // off after the power loss
-            }
-        }
     }
 
     // -----------------------------------------------------------------

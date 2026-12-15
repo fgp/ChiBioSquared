@@ -9,6 +9,7 @@ export("target", #{ direction: "input", default: 0.5, min: 0.01, max: 10.0, unit
 export("volume", #{ direction: "input", default: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume" });
 export("flow",   #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow of pump 1" });   // 4: as in legacy
 export("dose",   #{ default: 0.0, unit: "s", record: true, label: "Last dose of medium", precision: 2 });
+declare_event("drained");                // the waste pump is done
 
 const MAX_DOSE_S = 1.2;                  // legacy: rate 0.02, over 60 s
 

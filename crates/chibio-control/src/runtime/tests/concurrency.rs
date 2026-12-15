@@ -131,7 +131,7 @@ fn commit_with_emit_does_not_deadlock_against_status() {
         h.run(&[
             (
                 "src",
-                r#"on(every(1.0), "run"); state.n = 0;
+                r#"declare_event("a"); declare_event("b"); declare_event("c"); on(every(1.0), "run"); state.n = 0;
                    fn run(info) { state.n += 1; emit("a"); emit("b"); emit("c"); }"#,
             ),
             ("sub", r#"on(event("src.a"), "h"); state.n = 0; fn h(info) { state.n += 1; }"#),

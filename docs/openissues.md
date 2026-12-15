@@ -44,18 +44,6 @@ measurements therefore show nowhere in the UI. (Documentation clean-up, 2026-12-
 
 ## Reactor process and script runtime
 
-### Script-liveness check has no confirmation step (process freeze restarts the process)
-The monitor treats as wedged (the process saves and restarts, `controlscripts.md` section 7) a script whose thread is `Busy` for 30 s or 30 s late for
-a timer (`Limits::stall`, `crates/chibio-control/src/runtime/mod.rs:90`;
-`monitor_thread`, `runtime/host.rs:1579-1636`) the moment the limit has passed. After the whole reactor
-process was frozen for more than 30 s (SIGSTOP, swap storm) the monitor may
-run before the script threads and see every script with a timer due in
-the gap as wedged: an avoidable restart of the process, although the HAL had
-already made everything safe by lease expiry. Suggested: when the
-stall limit has passed, wait 1-2 s and call a script wedged only if its
-phase is unchanged (a progress check, not a second timeout).
-(Timing review T26/K9, recommendation 8, 2026-12-09.)
-
 ### One re-initialisation can cause several re-applies of the outputs
 Re-applies happen after a HAL restart, a power cycle and a boot-epoch
 change. Stale lower epoch reports are ignored (`note_epoch`,
@@ -172,21 +160,6 @@ for a multi-week run was never measured.
 
 ## Storage
 
-### A database error that persists makes the maintenance thread spin
-After a failed commit the batch is put back and `last_flush` is not
-advanced (`crates/chibio-control/src/coordinator/sink.rs:402-412`). The
-maintenance loop then finds `next_flush()` in the past
-(`coordinator/mod.rs:605-615`, `sink.rs:477-480`) and waits until "now", so
-it runs `housekeeping` again at once: `persist` (`mod.rs:912-920,
-1637-1645`) and `flush_if_due` both retry and fail, each time logging an
-error and adding the alert "writing data failed". With an error that fails
-fast (disk full, read-only file system) this is a busy loop: one core at
-100 %, a flood of log lines (which are themselves flash writes), and the
-alert list (20 entries, `sink.rs:550-556`) holds nothing else. Found by
-reading; not reproduced. Fix: retry with a back-off and raise the alert
-once per condition.
-(UI backend review, minor 11, 2026-12-10; extended 2026-12-10.)
-
 ### Unflushed records are unbounded; the memory tail is not
 `push_locked` (`crates/chibio-control/src/coordinator/sink.rs:258-263`)
 caps the in-memory tail at 1000 records but not `pending`. With more than
@@ -265,7 +238,7 @@ effect. Fix: a per-lease sequence number, stale requests rejected.
 old (`crates/chibio-hal-core/src/scan.rs:150-235`). A slot that was
 quarantined in that window is overwritten (`Probe::Empty` -> `Empty`,
 `Probe::Id` -> `Device` with an `init` queued on a quarantined slot). "May
-be hot" survives through `keep_hot_unconfirmed`, so this costs bus time and
+be hot" survives in the list of unconfirmed slots, so this costs bus time and
 a wrong slot state until the next scan, not a hazard. Fix: drop the results
 of slots that became `Jammed` since they were probed.
 (Timing fix review N1, 2026-12-09.)
