@@ -1855,6 +1855,13 @@ WP7.
     from its stored state.
 * Done when: these tests and the full-stack tests (`full_stack.rs`, with
   the experiment calls on the manager) pass on the host.
+* Scripts lose `record(map)`: history comes only from variables declared
+  with `record: true`, written at markers. controlscripts.md loses the
+  call; the standard scripts change: `od.rhai` exports the raw reading,
+  the calibration's zero and true OD as recorded variables;
+  `legacy_control.rhai` drops `record_cycle()` and marks the variables of
+  its cycle row `record: true`. The legacy CSV's row layout isn't kept:
+  the rewrite replicates legacy's control, not its output files.
 
 **WP13c live data, reads and the clients.** Opus for the manager, Sonnet
 for `chibioctl`. After WP13b.
@@ -1983,12 +1990,6 @@ WP10 alongside both phases
   experiment; the supervisor knows no experiment, so `system/reactor/…`
   holds no name. Suggestion: the manager exports the names as keys of
   its own (e.g. `manager/name/<device>`) in its live state. WP13c.
-* A script's own `record(#{..})` rows (controlscripts.md: one row per
-  call, with exactly the keys given) have no place now that there are no
-  sample records on the wire. Suggestion: drop them; a script that
-  wants history declares variables with `record: true`. Alternative: an
-  event `script_record` with the map, bounded like any event (texts and
-  size). Needs the user; WP13b.
 * History resolution is one marker: a `record` variable that changes
   twice within one coalesced marker (`MARKER_DELAY`) keeps only its last
   value. Handler runs are normally much further apart; to be confirmed
@@ -2121,3 +2122,5 @@ The user's choices (all 2026-12-15):
   configuration comes once from `hal_info`. Liveness stays separate:
   the HAL's `health`, a reactor's `ping`, the datalogger's minimal
   `health`.
+* Scripts have no `record(map)`; history is the `record: true`
+  variables only. Legacy's control is replicated, not its CSV layout.
