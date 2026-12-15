@@ -1,13 +1,13 @@
 //! `chibio-hal-client`: a small command-line client of the running HAL server
-//! (through `chibio_rpc::HalClient`), for testing. The real tool is
-//! `chibioctl hal`.
+//! (the command queue's `HalClient`, on the external socket `hal.ext.sock`),
+//! for testing. The real tool is `chibioctl hal`.
 //!
 //! The client enforces the CLAUDE.md test limits itself, whatever the HAL
 //! allows: heater duty ≤ 0.3 and TTL ≤ 1 s, with an IR cut-off at 35 °C while it
 //! watches; stirrer ≤ 0.5; LEDs and laser ≤ 0.5; pumps ≤ 2 s; no UV.
 //!
 //! ```text
-//! chibio-hal-client [--socket-dir D] devices | health | scan
+//! chibio-hal-client [--socket-dir D] devices | health | info-hal | scan
 //! chibio-hal-client info|temps M0            # device = slot name or device ID
 //! chibio-hal-client spectrum M0 --bands CLEAR,nm670 --light LASER650=0.5
 //! chibio-hal-client set M0 LEDA=0.1 --hold 2
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use chibio_api::hal::{Controller, HalAdmin, OutputLevel, Reactor, SpectrumRequest};
 use chibio_api::ids::{Band, DeviceId, Direction, Led, Output, Resource, Slot};
-use chibio_rpc::client::HalClient;
+use chibio_cq::services::hal::{HalClient, ext_socket_path};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -42,8 +42,10 @@ struct Cli {
 enum Cmd {
     /// List all known devices.
     Devices,
-    /// HAL health.
+    /// HAL health (every page).
     Health,
+    /// Backend, version, start time and safety limits of the HAL.
+    InfoHal,
     /// Rescan all slots.
     Scan,
     /// Info of one device (slot name `M0`… or device ID).
@@ -106,7 +108,7 @@ fn resolve(client: &HalClient, s: &str) -> Result<DeviceId> {
         let devs = client.devices().map_err(|e| anyhow::anyhow!("{e}"))?;
         return devs
             .iter()
-            .find(|d| d.slot == Some(slot))
+            .find(|d| d.slot == slot)
             .map(|d| d.device_id.clone())
             .with_context(|| format!("no device in slot {slot}"));
     }
@@ -145,12 +147,23 @@ fn check_limits(levels: &[OutputLevel], ttl: Option<f64>) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let dir = chibio_rpc::socket_dir(cli.socket_dir.as_deref());
-    let client = HalClient::new(chibio_rpc::hal_socket(&dir));
+    let dir = chibio_cq::sock::socket_dir(cli.socket_dir.as_deref());
+    let client = HalClient::new(ext_socket_path(&dir), "chibio-hal-client");
     let e = |e: chibio_api::hal::HalError| anyhow::anyhow!("{e}");
     match cli.cmd {
         Cmd::Devices => show(&client.devices().map_err(e)?),
-        Cmd::Health => show(&client.health().map_err(e)?),
+        Cmd::Health => {
+            let mut from = None;
+            loop {
+                let page = client.health(from).map_err(e)?;
+                show(&page)?;
+                match page.next {
+                    Some(s) => from = Some(s),
+                    None => return Ok(()),
+                }
+            }
+        }
+        Cmd::InfoHal => show(&client.hal_info().map_err(e)?),
         Cmd::Scan => show(&client.scan().map_err(e)?),
         Cmd::Info { device } => show(&client.device(&resolve(&client, &device)?).info().map_err(e)?),
         Cmd::Temps { device } => show(&client.device(&resolve(&client, &device)?).read_temperatures().map_err(e)?),
@@ -284,14 +297,14 @@ fn stress(client: &HalClient, devices: &[String], secs: f64) -> Result<()> {
     let ids: Vec<DeviceId> = devices.iter().map(|d| resolve(client, d)).collect::<Result<_>>()?;
     let stop = Arc::new(AtomicBool::new(false));
     let results = Arc::new(Mutex::new(Vec::new()));
-    let socket = client.socket().to_path_buf();
+    let socket = client.path().to_path_buf();
     let handles: Vec<_> = ids
         .into_iter()
         .map(|id| {
             let (stop, results, socket) = (stop.clone(), results.clone(), socket.clone());
             std::thread::spawn(move || {
-                // One connection per thread, like separate reactor processes.
-                let client = HalClient::new(socket);
+                // A client per thread, like separate reactor processes.
+                let client = HalClient::new(socket, "chibio-hal-client/stress");
                 let r = client.device(&id);
                 let mut stats = std::collections::BTreeMap::new();
                 let mut lease: Option<(chibio_api::ids::LeaseId, Instant)> = None;

@@ -807,8 +807,10 @@ pub type HalResult<T> = Result<T, HalError>;
 /// reactor processes to obtain their [`Reactor`]).
 pub trait Controller: Send + Sync {
     /// The devices in a slot (`Ready` or `Faulted`; at most one per slot),
-    /// ordered by slot. Does not touch the bus. A device known but `Absent`
-    /// isn't listed; [`Reactor::info`] still answers for it.
+    /// ordered by slot. A duplicate id is listed in each of its slots
+    /// (`Faulted`), a jammed slot with the device it had. Does not touch
+    /// the bus. A device known but `Absent` isn't listed;
+    /// [`Reactor::info`] still answers for it.
     fn devices(&self) -> HalResult<Vec<DeviceSummary>>;
 
     /// A handle for `id`, routed to whatever slot the device is in at the time

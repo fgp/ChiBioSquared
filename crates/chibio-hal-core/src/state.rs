@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::hal::{
-    ActionCompletion, ActionEvents, ActionTag, CompletionReason, DeviceSummary, FaultReason, HalError, HalResult,
+    ActionCompletion, ActionEvents, ActionTag, CompletionReason, DeviceState, DeviceSummary, FaultReason, HalError, HalResult,
     LeaseInfo, LedVersion, OutputState, PulseRun, PumpRun, ReactorInfo, ReactorState, SlotContent, SlotStatus,
     TimedAction,
 };
@@ -951,21 +951,19 @@ impl State {
 
     /// The devices in a slot, ordered by slot (`Controller::devices`).
     pub fn summaries(&self) -> Vec<DeviceSummary> {
-        let mut v: Vec<DeviceSummary> = self
-            .devices
-            .values()
-            .filter(|d| d.state != ReactorState::Absent)
-            .filter_map(|d| {
-                d.slot.map(|slot| DeviceSummary {
-                    device_id: d.id.clone(),
-                    slot,
-                    state: (&d.state).into(),
-                    led_version: d.led_version,
-                })
+        // Per slot: the device read there (a duplicate id in each of its
+        // slots, a jammed slot with the device it had).
+        self.slots
+            .iter()
+            .filter_map(|(&slot, k)| {
+                let d = self.devices.get(k.device()?)?;
+                let state = match k {
+                    SlotKind::Duplicate(_) => DeviceState::Faulted,
+                    _ => (&d.state).into(),
+                };
+                Some(DeviceSummary { device_id: d.id.clone(), slot, state, led_version: d.led_version })
             })
-            .collect();
-        v.sort_by_key(|d| d.slot);
-        v
+            .collect()
     }
 }
 

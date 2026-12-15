@@ -116,8 +116,9 @@ fn every_fixture_round_trips_through_messagepack() {
     }
     rt(&device_list());
     rt(&slot_statuses());
-    rt(&scan_result());
+    rt(&device_summaries());
     rt(&hal_health());
+    rt(&hal_info());
     rt(&action_events());
     rt(&lease_grant());
     rt(&temperatures());
@@ -236,9 +237,10 @@ fn hal_every_method() {
     let client = hal_client(&dir);
     let id = m0();
 
-    assert_eq!(client.devices().unwrap(), device_list());
-    assert_eq!(client.scan().unwrap(), scan_result());
-    assert_eq!(Controller::health(&client).unwrap(), hal_health());
+    assert_eq!(client.devices().unwrap(), device_summaries());
+    assert_eq!(client.scan().unwrap(), device_summaries());
+    assert_eq!(Controller::health(&client, Some(Slot::M2)).unwrap(), hal_health());
+    assert_eq!(client.hal_info().unwrap(), hal_info());
 
     let r = client.reactor(&id);
     assert_eq!(r.device_id(), &id);
@@ -278,7 +280,8 @@ fn hal_every_method() {
     let expect = vec![
         "devices".to_string(),
         "scan".into(),
-        "health".into(),
+        "health Some(M2)".into(),
+        "hal_info".into(),
         format!("info {id}"),
         format!("acquire {id} m0/thermostat {res:?} 30.25s"),
         format!("renew {id} LeaseId(5) 20s"),
@@ -388,7 +391,7 @@ fn supervisor_every_method() {
     let id = m0();
 
     assert_eq!(client.list_reactors().unwrap(), reactor_entries());
-    assert_eq!(client.rescan().unwrap(), scan_result());
+    assert_eq!(client.rescan().unwrap(), device_summaries());
     assert_eq!(client.health().unwrap(), system_health());
     client.restart_reactor(&id).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
@@ -476,7 +479,7 @@ fn transport_failures_map_onto_the_domain_errors() {
     let e = fast_info.device(&m0()).info().unwrap_err();
     assert!(matches!(e, HalError::Timeout { .. }), "{e:?}");
     // Other methods keep their default.
-    assert_eq!(fast_info.devices().unwrap(), device_list());
+    assert_eq!(fast_info.devices().unwrap(), device_summaries());
     fake.beh.set_delay(Duration::ZERO);
 
     // A `mutate` request whose deadline passed is refused (expired), not
@@ -674,8 +677,9 @@ fn tables_expand_again_in_another_crate() {
     assert_eq!(hal_count::rows(), hal::METHODS.len());
 
     // Spot checks against docs/rpc-methods.md.
-    assert_eq!(hal_names::NAMES.len(), 25);
+    assert_eq!(hal_names::NAMES.len(), 26);
     assert!(hal_names::NAMES.contains(&(14, "set_outputs")) && hal_names::NAMES.contains(&(44, "sim_snapshot")));
+    assert!(hal_names::NAMES.contains(&(4, "hal_info")));
     assert_eq!(reactor_names::NAMES.len(), 16);
     assert!(reactor_names::NAMES.contains(&(30, "measure")));
     assert_eq!(supervisor_names::NAMES.len(), 19);

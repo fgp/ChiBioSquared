@@ -58,7 +58,7 @@ impl ControlService for SupervisorClient {
     fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
         domain(self.client.list_reactors(None))
     }
-    fn rescan(&self) -> ControlResult<ScanResult> {
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         domain(self.client.rescan(None))
     }
     fn health(&self) -> ControlResult<SystemHealth> {
@@ -135,7 +135,7 @@ impl Ops for SyncSupervisor {
     fn list_reactors(&self, call: Call<list_reactors::Request>, reply: R<Vec<ReactorEntry>>) {
         answer_sync(call, reply, |_| self.inner.list_reactors())
     }
-    fn rescan(&self, call: Call<rescan::Request>, reply: R<ScanResult>) {
+    fn rescan(&self, call: Call<rescan::Request>, reply: R<Vec<DeviceSummary>>) {
         answer_sync(call, reply, |_| self.inner.rescan())
     }
     fn health(&self, call: Call<health::Request>, reply: R<SystemHealth>) {

@@ -13,6 +13,17 @@ use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 
 crate::hal_methods!(crate::service);
 
+/// The stack's socket in `socket_dir` (reactor processes, the supervisor).
+pub fn socket_path(socket_dir: &Path) -> PathBuf {
+    socket_dir.join("hal.sock")
+}
+
+/// The external socket in `socket_dir` (the manager's forwarding,
+/// `chibio-hal-client`).
+pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
+    socket_dir.join("hal.ext.sock")
+}
+
 fn domain<T>(r: Result<T, CqCallError<HalError>>) -> HalResult<T> {
     r.map_err(CqCallError::into_domain)
 }
@@ -68,17 +79,20 @@ impl HalClient {
 }
 
 impl Controller for HalClient {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         domain(self.client.devices(None))
     }
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
         Arc::new(self.device(id))
     }
-    fn scan(&self) -> HalResult<ScanResult> {
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         domain(self.client.scan(None))
     }
-    fn health(&self) -> HalResult<HalHealth> {
-        domain(self.client.health(None))
+    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
+        domain(self.client.health(from, None))
+    }
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        domain(self.client.hal_info(None))
     }
 }
 
@@ -190,11 +204,10 @@ impl Reactor for HalClientReactor {
 }
 
 /// [`Ops`] over the blocking traits: answers every method on the thread
-/// that dispatches it (the dispatcher, for `Inline` and `Deferred`), with
-/// the request's deadline as the request deadline of `chibio_clock`
-/// ([`run_sync`](crate::service::run_sync)). For tests and in-process
-/// fakes; the HAL's own server answers `Deferred` methods from its
-/// executors (WP3). The sequence number is not checked.
+/// that dispatches it (the dispatcher, for `Inline` and `Deferred`;
+/// [`run_sync`](crate::service::run_sync)). For tests and in-process
+/// fakes; the HAL's own server (`chibio-hal`) answers `Deferred` methods
+/// from its executors. The sequence number is not checked.
 pub struct SyncHal {
     controller: Arc<dyn Controller>,
     admin: Arc<dyn HalAdmin>,
@@ -214,14 +227,17 @@ impl SyncHal {
 type R<T> = Reply<T, HalError>;
 
 impl Ops for SyncHal {
-    fn devices(&self, call: Call<devices::Request>, reply: R<Vec<ReactorInfo>>) {
+    fn devices(&self, call: Call<devices::Request>, reply: R<Vec<DeviceSummary>>) {
         answer_sync(call, reply, |_| self.controller.devices())
     }
-    fn scan(&self, call: Call<scan::Request>, reply: R<ScanResult>) {
+    fn scan(&self, call: Call<scan::Request>, reply: R<Vec<DeviceSummary>>) {
         answer_sync(call, reply, |_| self.controller.scan())
     }
     fn health(&self, call: Call<health::Request>, reply: R<HalHealth>) {
-        answer_sync(call, reply, |_| self.controller.health())
+        answer_sync(call, reply, |a| self.controller.health(a.from))
+    }
+    fn hal_info(&self, call: Call<hal_info::Request>, reply: R<HalInfo>) {
+        answer_sync(call, reply, |_| self.controller.hal_info())
     }
     fn info(&self, call: Call<info::Request>, reply: R<ReactorInfo>) {
         answer_sync(call, reply, |a| self.dev(&a.device).info())

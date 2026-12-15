@@ -262,7 +262,7 @@ pub struct HalCoreOptions {
     pub scan_confirm_probes: u32,
     /// Delay before each confirming probe. Default 300 ms.
     pub scan_confirm_delay: Duration,
-    /// Reported as `HalHealth::version`. Default: this crate's version.
+    /// Reported as `HalInfo::version`. Default: this crate's version.
     pub version: String,
 }
 

@@ -554,13 +554,12 @@ impl<T> fmt::Debug for Sink<T> {
     }
 }
 
-/// Runs a blocking implementation for `call` the way today's tarpc server
-/// does (`chibio-rpc/src/server.rs`, `blocking`): a `read` or `mutate`
-/// request runs with its deadline as `chibio_clock`'s request deadline,
-/// so the HAL core drops device operations whose caller has given up;
-/// `always` and `safety` requests run without one. Returns `None` (and
-/// the caller refuses with `expired`) if a `read`/`mutate` request is
-/// already past its deadline.
+/// Runs a blocking implementation for `call`: a `read` or `mutate`
+/// request already past its deadline doesn't run (`None`; the caller
+/// refuses with `expired`); `always` and `safety` requests always run. A
+/// deadline that passes while `f` runs is not seen by `f`: an
+/// implementation that must not act late takes the deadline explicitly
+/// (the HAL's completion forms, `Call::deadline_instant`).
 pub fn run_sync<R, T>(call: &Call<R>, f: impl FnOnce() -> T) -> Option<T> {
     match call.kind {
         MethodKind::Always | MethodKind::Safety => Some(f()),
@@ -568,7 +567,7 @@ pub fn run_sync<R, T>(call: &Call<R>, f: impl FnOnce() -> T) -> Option<T> {
             if call.is_expired() {
                 return None;
             }
-            Some(chibio_api::clock::with_request_deadline(call.deadline_instant(), f))
+            Some(f())
         }
     }
 }

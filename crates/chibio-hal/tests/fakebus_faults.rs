@@ -247,7 +247,7 @@ fn core_with(opts: impl FnOnce(&mut HalCoreOptions, &mut HalConfig)) -> Core {
     let core = Arc::new(HalCore::start(be, chibio_clock::SystemClock::shared(), cfg, o).unwrap());
     let devs = core.devices().unwrap();
     assert_eq!(devs.len(), 2);
-    let find = |s: Slot| devs.iter().find(|d| d.slot == Some(s)).unwrap().device_id.clone();
+    let find = |s: Slot| devs.iter().find(|d| d.slot == s).unwrap().device_id.clone();
     let (m0, m2) = (find(Slot::M0), find(Slot::M2));
     Core { fake, core, m0, m2 }
 }
@@ -372,7 +372,7 @@ fn mux_deaf_for_good_stops_the_watchdog() {
         })
     };
     assert!(stopped, "the watchdog kept toggling with an unusable bus");
-    assert!(!c.core.health().unwrap().healthy);
+    assert!(!c.core.health(None).unwrap().healthy);
     c.core.shutdown();
 }
 
@@ -386,10 +386,13 @@ fn misrouted_id_read_is_not_taken_for_a_new_device_silently() {
     let _ = c.core.scan();
     let devs = c.core.devices().unwrap();
     assert!(
-        devs.iter().any(|d| matches!(d.state, ReactorState::Faulted { reason: FaultReason::DuplicateId { .. } })),
+        devs.iter().any(|d| matches!(
+            c.core.reactor(&d.device_id).info().unwrap().state,
+            ReactorState::Faulted { reason: FaultReason::DuplicateId { .. } }
+        )),
         "{devs:?}"
     );
-    let ready: Vec<_> = devs.iter().filter(|d| d.state == ReactorState::Ready).collect();
+    let ready: Vec<_> = devs.iter().filter(|d| d.state == chibio_api::hal::DeviceState::Ready).collect();
     let mut ids: Vec<_> = ready.iter().map(|d| d.device_id.clone()).collect();
     ids.sort();
     ids.dedup();

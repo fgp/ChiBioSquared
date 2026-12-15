@@ -26,9 +26,9 @@ fn core_over_real_backend() {
 
     let devices = core.devices().unwrap();
     assert_eq!(devices.len(), 2);
-    assert!(devices.iter().all(|d| d.state == ReactorState::Ready));
-    let m0 = devices.iter().find(|d| d.slot == Some(Slot::M0)).unwrap().device_id.clone();
-    let m2 = devices.iter().find(|d| d.slot == Some(Slot::M2)).unwrap().device_id.clone();
+    assert!(devices.iter().all(|d| d.state == chibio_api::hal::DeviceState::Ready));
+    let m0 = devices.iter().find(|d| d.slot == Slot::M0).unwrap().device_id.clone();
+    let m2 = devices.iter().find(|d| d.slot == Slot::M2).unwrap().device_id.clone();
     assert_eq!(m0.as_str(), "4660221363903052651");
     assert_eq!(m2.as_str(), "1234");
 

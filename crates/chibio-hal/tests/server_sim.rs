@@ -1,18 +1,19 @@
-//! The HAL server on the simulator, through `HalClient`: the `chibio-hal`
-//! binary (`--backend sim`) on a temp socket directory, and the in-process
-//! server (`server::start_sim`) where fault injection is needed.
+//! The HAL server on the simulator, through the command queue's
+//! `HalClient`: the `chibio-hal` binary (`--backend sim`) on a temp socket
+//! directory, and the in-process server (`server::start_sim`) where fault
+//! injection is needed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chibio_api::hal::{
-    Controller, FaultReason, HalAdmin, HalError, OutputLevel, Reactor, ReactorInfo, ReactorState, SpectrumRequest,
+    Controller, DeviceState, DeviceSummary, FaultReason, HalAdmin, HalError, OutputLevel, Reactor, ReactorState,
+    SpectrumRequest,
 };
 use chibio_api::ids::{Band, Direction, Led, Output, PumpId, Resource, Slot};
+use chibio_cq::services::hal::{HalClient, ext_socket_path, socket_path as hal_socket};
 use chibio_hal::server::{self, SimOptions};
-use chibio_rpc::client::HalClient;
-use chibio_rpc::hal_socket;
 
 /// A spawned `chibio-hal --backend sim`.
 struct Hal {
@@ -48,25 +49,30 @@ impl Hal {
             assert!(t.elapsed() < Duration::from_secs(15), "socket did not appear");
             std::thread::sleep(Duration::from_millis(50));
         }
-        HalClient::new(self.socket())
+        HalClient::new(self.socket(), "test")
+    }
+
+    fn signal(&self, sig: i32) {
+        // SAFETY: plain kill(2) on our own child.
+        unsafe { libc::kill(self.child.id() as i32, sig) };
     }
 
     fn term(&mut self) -> std::process::ExitStatus {
-        // SAFETY: plain kill(2) on our own child.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        self.signal(libc::SIGTERM);
         self.child.wait().unwrap()
     }
 }
 
 impl Drop for Hal {
     fn drop(&mut self) {
+        self.signal(libc::SIGCONT);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-fn ready(client: &HalClient, slot: Slot) -> ReactorInfo {
-    client.devices().unwrap().into_iter().find(|d| d.slot == Some(slot)).expect("device in slot")
+fn ready(client: &HalClient, slot: Slot) -> DeviceSummary {
+    client.devices().unwrap().into_iter().find(|d| d.slot == slot).expect("device in slot")
 }
 
 #[test]
@@ -80,18 +86,25 @@ fn devices_scan_health_and_reads() {
     let client = hal.wait_ready();
     let devs = client.devices().unwrap();
     assert_eq!(devs.len(), 2);
-    assert!(devs.iter().all(|d| d.state == ReactorState::Ready));
+    assert!(devs.iter().all(|d| d.state == DeviceState::Ready));
     let m0 = ready(&client, Slot::M0);
     assert_eq!(m0.device_id.as_str(), "49163623021729157794");
     assert_eq!(ready(&client, Slot::M2).device_id.as_str(), "12296622731729157794");
 
-    let health = client.health().unwrap();
+    let health = client.health(None).unwrap();
     assert!(health.healthy);
-    assert_eq!(health.backend, chibio_api::hal::BackendKind::Sim);
+    assert!(health.bus.is_some() && health.watchdog.is_some());
+    assert_eq!(health.slots.len(), 8, "all slots on the first page");
+    assert_eq!(health.next, None);
+    let page = client.health(Some(Slot::M5)).unwrap();
+    assert_eq!(page.slots.iter().map(|s| s.slot).collect::<Vec<_>>(), [Slot::M5, Slot::M6, Slot::M7]);
+    assert!(page.bus.is_none() && page.watchdog.is_none(), "bus and watchdog on the first page only");
+    let info = client.hal_info().unwrap();
+    assert_eq!(info.backend, chibio_api::hal::BackendKind::Sim);
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
 
     let scan = client.scan().unwrap();
-    assert_eq!(scan.slots.len(), 8);
-    assert_eq!(scan.devices.len(), 2);
+    assert_eq!(scan, devs);
 
     let r = client.device(&m0.device_id);
     let t = r.read_temperatures().unwrap();
@@ -182,7 +195,7 @@ fn heater_interlock_cuts_off() {
 }
 
 #[test]
-fn sigterm_exits_zero_and_removes_the_socket() {
+fn sigterm_exits_zero_and_removes_the_sockets() {
     let mut hal = Hal::spawn(&[]);
     let client = hal.wait_ready();
     let id = ready(&client, Slot::M0).device_id;
@@ -190,9 +203,11 @@ fn sigterm_exits_zero_and_removes_the_socket() {
     let l = r.acquire("t", &[Resource::Output(Output::Led(Led::A)), Resource::Output(Output::Stir)], Duration::from_secs(30)).unwrap();
     r.set_outputs(l.lease, &[OutputLevel::new(Output::Led(Led::A), 0.1), OutputLevel::new(Output::Stir, 0.5)], None).unwrap();
     let sock = hal.socket();
+    let ext = ext_socket_path(hal.dir.path());
+    assert!(ext.exists());
     let status = hal.term();
     assert_eq!(status.code(), Some(0));
-    assert!(!sock.exists(), "socket removed");
+    assert!(!sock.exists() && !ext.exists(), "sockets removed");
     assert!(client.devices().is_err(), "nobody serves any more");
 }
 
@@ -200,7 +215,7 @@ fn sigterm_exits_zero_and_removes_the_socket() {
 fn shutdown_leaves_every_output_off_and_the_watchdog_low() {
     let dir = tempfile::tempdir().unwrap();
     let mut hal = server::start_sim(Default::default(), &SimOptions::default(), dir.path()).unwrap();
-    let client = HalClient::new(hal.socket().to_path_buf());
+    let client = HalClient::new(hal.socket().to_path_buf(), "test");
     let sim = hal.core().backend().clone();
     for slot in [Slot::M0, Slot::M2] {
         let id = ready(&client, slot).device_id;
@@ -231,7 +246,7 @@ fn shutdown_leaves_every_output_off_and_the_watchdog_low() {
 fn a_jammed_slot_is_quarantined_and_reprobed() {
     let dir = tempfile::tempdir().unwrap();
     let hal = server::start_sim(Default::default(), &SimOptions::default(), dir.path()).unwrap();
-    let client = HalClient::new(hal.socket().to_path_buf());
+    let client = HalClient::new(hal.socket().to_path_buf(), "test");
     let sim = hal.core().backend().clone();
     let m0 = ready(&client, Slot::M0).device_id;
     let m2 = ready(&client, Slot::M2).device_id;
@@ -241,7 +256,7 @@ fn a_jammed_slot_is_quarantined_and_reprobed() {
     assert!(matches!(info.state, ReactorState::Faulted { reason: FaultReason::BusJam { .. } }), "{:?}", info.state);
     // M0 is not affected and the watchdog keeps running.
     assert!(client.device(&m0).read_temperatures().is_ok());
-    assert!(client.health().unwrap().watchdog.kicking);
+    assert!(client.health(None).unwrap().watchdog.unwrap().kicking);
     // Unjam, re-probe by hand.
     sim.set_bus_jam(Slot::M2, false);
     let st = client.reprobe_slot(Slot::M2).unwrap();
@@ -255,7 +270,7 @@ fn fault_injection_and_snapshot_over_rpc() {
     use chibio_api::fault::{FailKind, FaultKind, FaultSpec, FaultTarget, Schedule, SensorFault};
     let dir = tempfile::tempdir().unwrap();
     let hal = server::start_sim(Default::default(), &SimOptions::default(), dir.path()).unwrap();
-    let client = HalClient::new(hal.socket().to_path_buf());
+    let client = HalClient::new(hal.socket().to_path_buf(), "test");
     let m0 = ready(&client, Slot::M0).device_id;
     let m2 = ready(&client, Slot::M2).device_id;
 
@@ -332,7 +347,7 @@ fn safety_limits_from_a_config_file() {
     let cfg = dir.path().join("hal.toml");
     std::fs::write(&cfg, "[safety]\nmax_stir = 0.5\n").unwrap();
     let hal = Hal::spawn(&["--config", cfg.to_str().unwrap()]);
-    let h = hal.wait_ready().health().unwrap();
+    let h = hal.wait_ready().hal_info().unwrap();
     assert_eq!(h.safety.max_stir, 0.5);
 }
 
@@ -344,5 +359,91 @@ fn a_second_instance_on_the_same_socket_is_refused() {
     let status = second.wait().unwrap();
     assert_eq!(status.code(), Some(1));
     // The first one is unharmed.
-    assert!(HalClient::new(hal.socket()).devices().is_ok());
+    assert!(HalClient::new(hal.socket(), "test").devices().is_ok());
 }
+
+/// The levels of `outputs` on `r` (0 if off).
+fn levels(r: &dyn Reactor, outputs: &[Output]) -> Vec<f64> {
+    let info = r.info().unwrap();
+    outputs.iter().map(|o| info.outputs.iter().find(|s| s.output == *o).map_or(0.0, |s| s.level)).collect()
+}
+
+#[test]
+fn a_stopped_hal_drops_an_expired_switch_on_and_applies_a_switch_off() {
+    let hal = Hal::spawn(&[]);
+    let client = hal.wait_ready();
+    let id = ready(&client, Slot::M0).device_id;
+    let r = client.device(&id);
+    let (led, stir) = (Output::Led(Led::A), Output::Stir);
+    let l = r
+        .acquire("t", &[Resource::Output(led), Resource::Output(stir), Resource::Pump(PumpId::P1)], Duration::from_secs(60))
+        .unwrap();
+    r.set_outputs(l.lease, &[OutputLevel::new(stir, 0.5)], None).unwrap();
+    r.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    assert_eq!(levels(&r, &[led, stir]), [0.0, 0.5]);
+
+    // The HAL stops; on this thread's connection an "on" (mutate) and an
+    // "off" (safety) wait in the socket buffer, the "on" past its deadline
+    // by the time the HAL reads it.
+    hal.signal(libc::SIGSTOP);
+    let short = r.with_deadline(Duration::from_millis(300));
+    let on = short.set_outputs(l.lease, &[OutputLevel::new(led, 0.3)], None);
+    assert!(matches!(on, Err(HalError::Timeout { .. })), "{on:?}");
+    let off = short.set_outputs(l.lease, &[OutputLevel::new(stir, 0.0)], None);
+    assert!(matches!(off, Err(HalError::Timeout { .. })), "{off:?}");
+    // A pump stop on a fresh connection (another client: its own sequence
+    // numbers) to the stopped HAL.
+    let fresh = HalClient::new(hal.socket(), "fresh");
+    let stop = std::thread::spawn(move || fresh.device(&id).with_deadline(Duration::from_millis(300)).stop_pumps(l.lease))
+        .join()
+        .unwrap();
+    assert!(matches!(stop, Err(HalError::Timeout { .. })), "{stop:?}");
+    hal.signal(libc::SIGCONT);
+
+    let t = Instant::now();
+    loop {
+        let info = r.info().unwrap();
+        let stir_off = info.outputs.iter().all(|o| o.output != stir);
+        if stir_off && info.pumps.is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "the offs were not applied: {info:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(levels(&r, &[led, stir]), [0.0, 0.0], "the expired on was dropped");
+}
+
+#[test]
+fn switch_offs_are_never_refused_as_stale() {
+    let hal = Hal::spawn(&[]);
+    let a = hal.wait_ready();
+    let id = ready(&a, Slot::M0).device_id;
+    let ra = a.device(&id);
+    let led = Output::Led(Led::A);
+    let res = [Resource::Output(led), Resource::Pump(PumpId::P1)];
+    let l = ra.acquire("t", &res, Duration::from_secs(60)).unwrap();
+    // Client a's numbers run ahead of client b's (both from 1).
+    for _ in 0..5 {
+        ra.set_outputs(l.lease, &[OutputLevel::new(led, 0.2)], None).unwrap();
+    }
+    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    let b = HalClient::new(hal.socket(), "b");
+    let rb = b.device(&id);
+    // A switch-on with an older number: refused (stale, a timeout to the
+    // caller) and not applied.
+    let on = rb.set_outputs(l.lease, &[OutputLevel::new(led, 0.4)], None);
+    assert!(matches!(on, Err(HalError::Timeout { .. })), "{on:?}");
+    assert_eq!(levels(&ra, &[led]), [0.2]);
+    // Switch-offs with older numbers: applied.
+    rb.set_outputs(l.lease, &[OutputLevel::new(led, 0.0)], None).unwrap();
+    assert_eq!(levels(&ra, &[led]), [0.0]);
+    rb.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None).unwrap();
+    assert!(ra.info().unwrap().pumps.is_empty());
+    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    rb.stop_pumps(l.lease).unwrap();
+    assert!(ra.info().unwrap().pumps.is_empty());
+    rb.release(l.lease).unwrap();
+    assert!(ra.info().unwrap().leases.is_empty());
+}
+

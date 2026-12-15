@@ -52,8 +52,8 @@ pub mod prelude {
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
-        ActionEvents, ActionTag, HalError, HalHealth, LeaseGrant, OutputLevel, ReactorInfo, ScanResult, SlotStatus,
-        Spectrum, SpectrumRequest, Temperatures,
+        ActionEvents, ActionTag, DeviceSummary, HalError, HalHealth, HalInfo, LeaseGrant, OutputLevel, ReactorInfo,
+        SlotStatus, Spectrum, SpectrumRequest, Temperatures,
     };
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
@@ -96,12 +96,15 @@ macro_rules! hal_methods {
                 types: [$crate::services::prelude],
             }
             // Controller
-            /// All known devices.
-            1 devices() -> Vec<ReactorInfo> [Inline, read, DEFAULT];
-            /// A full scan of the slots.
-            2 scan() -> ScanResult [Deferred(hal_maint), mutate, SCAN];
-            /// The HAL's health.
-            3 health() -> HalHealth [Inline, read, DEFAULT];
+            /// The devices in a slot, by slot.
+            1 devices() -> Vec<DeviceSummary> [Inline, read, DEFAULT];
+            /// A full scan of the slots; the devices in a slot after it.
+            2 scan() -> Vec<DeviceSummary> [Deferred(hal_maint), mutate, SCAN];
+            /// The HAL's health, one page: slots from `from` on (the
+            /// first page, `from` = None, with bus and watchdog).
+            3 health(from: Option<Slot>) -> HalHealth [Inline, read, DEFAULT];
+            /// What the HAL is: backend, version, start time, safety limits.
+            4 hal_info() -> HalInfo [Inline, read, DEFAULT];
             // Reactor (the device as first argument)
             /// `Reactor::info`.
             10 info(device: DeviceId) -> ReactorInfo [Inline, read, DEFAULT];
@@ -224,7 +227,7 @@ macro_rules! supervisor_methods {
             /// Known reactors.
             1 list_reactors() -> Vec<ReactorEntry> [Lane(api), read, DEFAULT];
             /// HAL scan now.
-            2 rescan() -> ScanResult [Lane(api), always, SCAN];
+            2 rescan() -> Vec<DeviceSummary> [Lane(api), always, SCAN];
             /// Overall health (asks the HAL: a lane, not inline).
             3 health() -> SystemHealth [Lane(api), read, DEFAULT];
             /// Restarts a reactor process.

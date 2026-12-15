@@ -123,29 +123,50 @@ pub fn slot_statuses() -> Vec<SlotStatus> {
     ]
 }
 
-pub fn scan_result() -> ScanResult {
-    ScanResult { slots: slot_statuses(), devices: device_list(), at: EpochMs(1_796_743_800_000) }
+/// Covers every `DeviceState`.
+pub fn device_summaries() -> Vec<DeviceSummary> {
+    vec![
+        DeviceSummary { device_id: m0(), slot: Slot::M0, state: DeviceState::Ready, led_version: Some(LedVersion::V2) },
+        DeviceSummary { device_id: m2(), slot: Slot::M2, state: DeviceState::Faulted, led_version: None },
+        DeviceSummary { device_id: dev("absent-1"), slot: Slot::M7, state: DeviceState::Absent, led_version: Some(LedVersion::V1) },
+    ]
 }
 
 pub fn hal_health() -> HalHealth {
     HalHealth {
-        backend: BackendKind::Sim,
-        version: "0.1.0".into(),
-        started_at: EpochMs(1_796_700_000_000),
-        uptime: Duration::from_millis(43_800_500),
-        safety: SafetyConfig::default(),
         healthy: false,
-        bus: BusHealth {
+        bus: Some(BusHealth {
             state: BusState::Degraded,
             mux_resets: 3,
             transient_errors: 17,
             failed_bursts: 1,
             unusable_for: Some(Duration::from_millis(5500)),
             last_error: Some("ETIMEDOUT".into()),
-        },
-        watchdog: WatchdogStatus { enabled: true, kicking: true, kicks: 123_456, stopped_reason: None },
-        slots: slot_statuses(),
-        executors: vec![ExecutorStatus { slot: Slot::M0, current_op: Some("measure_spectrum".into()), busy_for: Duration::from_millis(1500), queue_len: 2, stuck: false }],
+        }),
+        watchdog: Some(WatchdogStatus { enabled: true, kicking: true, kicks: 123_456, stopped_reason: None }),
+        slots: slot_statuses()
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| SlotHealth {
+                slot: s.slot,
+                content: s.content,
+                stuck: (i == 0).then(|| StuckExecutor {
+                    current_op: Some("measure_spectrum".into()),
+                    busy_for: Duration::from_millis(1500),
+                    queue_len: 2,
+                }),
+            })
+            .collect(),
+        next: Some(Slot::M6),
+    }
+}
+
+pub fn hal_info() -> HalInfo {
+    HalInfo {
+        backend: BackendKind::Sim,
+        version: "0.1.0".into(),
+        started_at: EpochMs(1_796_700_000_000),
+        safety: SafetyConfig::default(),
     }
 }
 
@@ -491,7 +512,7 @@ pub fn reactor_entries() -> Vec<ReactorEntry> {
             device_id: dev(format!("entry-{i}")),
             slot: if i == 0 { None } else { Some(Slot::M3) },
             name: Some("n".into()),
-            hal_state: ReactorState::Ready,
+            hal_state: if i == 1 { DeviceState::Absent } else { DeviceState::Ready },
             process,
             socket: format!("/tmp/chibio/reactor-entry-{i}.sock"),
             run_state: if i == 3 { None } else { Some(st.run_state) },
@@ -589,20 +610,24 @@ pub struct FakeReactor {
 }
 
 impl Controller for FakeHal {
-    fn devices(&self) -> HalResult<Vec<ReactorInfo>> {
+    fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.beh.enter("devices".into())?;
-        Ok(device_list())
+        Ok(device_summaries())
     }
     fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
         Arc::new(FakeReactor { beh: self.beh.clone(), id: id.clone() })
     }
-    fn scan(&self) -> HalResult<ScanResult> {
+    fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         self.beh.enter("scan".into())?;
-        Ok(scan_result())
+        Ok(device_summaries())
     }
-    fn health(&self) -> HalResult<HalHealth> {
-        self.beh.enter("health".into())?;
+    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
+        self.beh.enter(format!("health {from:?}"))?;
         Ok(hal_health())
+    }
+    fn hal_info(&self) -> HalResult<HalInfo> {
+        self.beh.enter("hal_info".into())?;
+        Ok(hal_info())
     }
 }
 
@@ -808,9 +833,9 @@ impl ControlService for FakeSupervisor {
         self.beh.enter("list_reactors".into())?;
         Ok(reactor_entries())
     }
-    fn rescan(&self) -> ControlResult<ScanResult> {
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.beh.enter("rescan".into())?;
-        Ok(scan_result())
+        Ok(device_summaries())
     }
     fn health(&self) -> ControlResult<SystemHealth> {
         self.beh.enter("health".into())?;
