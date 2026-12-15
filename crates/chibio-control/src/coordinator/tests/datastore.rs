@@ -160,6 +160,9 @@ fn a_busy_datastore_costs_a_marked_gap_not_a_stall() {
         c.status().unwrap().alerts.iter().any(|a| a.starts_with("data not delivered"))
     });
     assert!(t0.elapsed() >= BUSY_RETRY);
+    // The sender may have taken the first record alone before the others
+    // were queued: their batch is retried after the first was dropped.
+    std::thread::sleep(BUSY_RETRY + Duration::from_secs(1));
     link.busy.store(false, Ordering::SeqCst);
     let kept = sink.event("test", "kept", serde_json::json!({})).unwrap();
     c.sync_data().unwrap();
