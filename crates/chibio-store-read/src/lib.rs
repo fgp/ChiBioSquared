@@ -41,7 +41,7 @@ pub use checkpoint::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode
 pub use corrections::{ClockCorrections, CorrectedTime, TimeState};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
-    last_sample_t_exp,
+    history_with, last_sample_t_exp,
 };
 pub use read::{
     DbReader, DeviceInfo, ExperimentMeta, RunConfig, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,
