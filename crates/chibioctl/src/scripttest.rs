@@ -14,16 +14,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chibio_api::control::{
-    ReactorControl, RecordQuery, RunConfig, ScriptSource, ScriptSpec,
+    ReactorControl, RunConfig, ScriptSource, ScriptSpec,
 };
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
-use chibio_api::ids::Slot;
+use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::{Clock, VirtualClock};
 use chibio_control::coordinator::trust::FixedTrust;
+use chibio_control::coordinator::datalink::LocalDatastore;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
+use chibio_datastore::{Datastore, DatastoreConfig};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::SimBuilder;
@@ -133,13 +135,19 @@ pub fn run(o: Options) -> Result<bool> {
         BTreeMap::new(),
     )?;
     exps.set_current(&e.folder, start_wall)?;
-    let mut cfg = CoordinatorConfig::new(id, dir.path());
+    // The datastore in this process: the coordinator sends its records
+    // there, and the result is read back from the database it commits to.
+    let ds = Datastore::new(c.clone(), DatastoreConfig::new(dir.path()));
+    ds.open_experiment(&e.folder).map_err(|e| anyhow::anyhow!("datastore: {e}"))?;
+    let db_path = exps.db_path(&e.folder);
+    let mut cfg = CoordinatorConfig::new(id.clone(), dir.path());
     cfg.script_dir = o.script_dir.clone();
     let coord = Coordinator::new(
         cfg,
         c.clone(),
         hal.clone(),
         FixedTrust::new(ClockTrust::Synced),
+        Arc::new(LocalDatastore(ds.clone())),
     )
     .map_err(|e| anyhow::anyhow!("coordinator: {e}"))?;
     coord
@@ -175,7 +183,7 @@ pub fn run(o: Options) -> Result<bool> {
     let stalled = reached != target;
 
     let status = coord.status()?;
-    let records = all_records(&coord);
+    let records = all_records(&coord, &ds, &db_path, &id)?;
     let vars = coord.variables()?;
     shutdown(&clock, coord);
 
@@ -283,20 +291,12 @@ fn shutdown(clock: &Arc<VirtualClock>, coord: Arc<Coordinator>) {
     clock.set_auto_advance(true);
 }
 
-fn all_records(c: &Coordinator) -> Vec<Record> {
-    let mut out = Vec::new();
-    let mut after = 0;
-    while let Ok(page) = c.records(RecordQuery {
-        after_seq: after,
-        limit: 1000, ..Default::default()
-    }) {
-        let Some(last) = page.records.last() else {
-            break;
-        };
-        after = last.seq;
-        out.extend(page.records);
-    }
-    out
+fn all_records(c: &Coordinator, ds: &Datastore, db: &std::path::Path, id: &DeviceId) -> Result<Vec<Record>> {
+    c.sync_data().map_err(|e| anyhow::anyhow!("datastore: {e}"))?;
+    ds.commit_now().map_err(|e| anyhow::anyhow!("commit: {e}"))?;
+    chibio_store_read::DbReader::open(db)
+        .and_then(|r| r.records(id, 0, None))
+        .map_err(|e| anyhow::anyhow!("reading the records: {e}"))
 }
 
 #[cfg(test)]

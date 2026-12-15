@@ -37,12 +37,7 @@ impl ReactorControl for Fake {
     fn activate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }
     fn deactivate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }
     fn deactivate_all(&self) -> ControlResult<()> { unimplemented!() }
-    fn history(&self, _: HistoryQuery) -> ControlResult<HistoryRange> { unimplemented!() }
-    // MERGE (WP5): history, variable_updates, records, library leave ReactorControl; delete them here.
-    fn variable_updates(&self, _: u64, _: Vec<String>, _: u32) -> ControlResult<VariableUpdates> { unimplemented!() }
-    fn records(&self, _: RecordQuery) -> ControlResult<RecordPage> { unimplemented!() }
     fn measure(&self, _: MeasureRequest) -> ControlResult<MeasureResult> { unimplemented!() }
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> { unimplemented!() }
     fn validate_config(&self, _: RunConfig) -> ControlResult<ConfigCheck> { unimplemented!() }
     fn join_experiment(&self, _: ExperimentRef) -> ControlResult<()> { unimplemented!() }
     fn leave_experiment(&self) -> ControlResult<()> { unimplemented!() }

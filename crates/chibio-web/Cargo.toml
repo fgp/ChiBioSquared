@@ -18,8 +18,7 @@ path = "src/main.rs"
 chibio-api = { workspace = true }
 chibio-rpc = { workspace = true }
 # The datastore's subscription (live stream, recent records).
-# MERGE (WP5): add `features = ["datastore"]` once chibio-cq has it.
-chibio-cq = { workspace = true }
+chibio-cq = { workspace = true, features = ["datastore"] }
 # History from the experiment databases, read-only.
 chibio-store-read = { workspace = true }
 axum = { workspace = true }

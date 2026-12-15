@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chibio_api::EpochMs;
 use chibio_api::control::*;
+use chibio_web::library::LibraryScript;
 use chibio_api::data::{ExperimentFile, Record, RecordBody};
 use chibio_api::hal::*;
 use chibio_api::ids::*;
@@ -402,11 +403,6 @@ impl ReactorControl for FakeReactor {
         held.dedup();
         Ok(held)
     }
-    // MERGE (WP5): `library`, `history`, `variable_updates` and `records`
-    // leave `ReactorControl`; delete these four. The web must not call them.
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        unreachable!("the web takes the library from the supervisor")
-    }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         self.st.lock().unwrap().log.push(format!("validate {}", config.scripts.len()));
         let mut check = ConfigCheck::default();
@@ -497,15 +493,6 @@ impl ReactorControl for FakeReactor {
         }
         self.st.lock().unwrap().log.push("all_off".into());
         Ok(())
-    }
-    fn history(&self, _: HistoryQuery) -> ControlResult<HistoryRange> {
-        unreachable!("the web reads history from the database and the datastore")
-    }
-    fn variable_updates(&self, _: u64, _: Vec<String>, _: u32) -> ControlResult<VariableUpdates> {
-        unreachable!("the web's updates come from the datastore")
-    }
-    fn records(&self, _: RecordQuery) -> ControlResult<RecordPage> {
-        unreachable!("the web reads records from the database and the datastore")
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.st.lock().unwrap().log.push(format!("measure {request:?}"));
@@ -621,6 +608,28 @@ impl FakeSupervisor {
 }
 
 impl ControlService for FakeSupervisor {
+    // The web asks the supervisor through `ScriptLibrary` (`TestLibrary` in
+    // the tests); answer from the first reactor's library all the same.
+    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
+        let r = self.reactors.first().ok_or(ControlError::NotFound { what: "library".into() })?;
+        Ok(r.library_scripts().into_iter().map(|s| LibraryEntry { path: s.path, name: s.name, mtime: EpochMs(NOW) }).collect())
+    }
+    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
+        let r = self.reactors.first().ok_or(ControlError::NotFound { what: path.into() })?;
+        r.library_scripts()
+            .into_iter()
+            .find(|s| s.path == path)
+            .map(|s| ScriptInfo {
+                title: s.title,
+                description: s.description,
+                standard: s.standard,
+                needs: s.needs,
+                owns: s.owns,
+                exports: s.exports,
+                error: s.error,
+            })
+            .ok_or(ControlError::NotFound { what: path.into() })
+    }
     fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
         let st = self.st.lock().unwrap();
         let mut v = st.entries.clone();
@@ -760,10 +769,6 @@ impl ControlService for FakeSupervisor {
             })?,
         };
         Ok(ExperimentState { experiment, reactors: vec![] })
-    }
-    // MERGE (WP5): `experiment_history` leaves `ControlService`; delete it.
-    fn experiment_history(&self, _: Option<String>, _: &DeviceId, _: HistoryQuery) -> ControlResult<HistoryRange> {
-        unreachable!("the web reads history from the database and the datastore")
     }
     fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
         if notes.len() > 64 * 1024 {

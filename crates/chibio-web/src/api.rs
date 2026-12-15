@@ -481,7 +481,7 @@ async fn release_manual(
 
 /// The library is the same for every reactor; the device only has to be a
 /// valid ID (the route stays as the set-up page knows it).
-async fn library(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<LibraryScript>>> {
+async fn library(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<crate::library::LibraryScript>>> {
     device_id(&id)?;
     Ok(Json(crate::library::listing(s.library.as_ref()).await?))
 }

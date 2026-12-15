@@ -10,8 +10,26 @@
 
 use std::path::Path;
 
-use chibio_api::control::{ControlError, ControlResult, LibraryEntry, LibraryScript, ScriptInfo};
+use chibio_api::control::{ControlResult, LibraryEntry, ScriptInfo};
+use chibio_api::vars::VarMeta;
 use futures::future::BoxFuture;
+use serde::Serialize;
+
+/// One script of the library as `GET /reactors/{id}/library` answers it:
+/// the supervisor's [`LibraryEntry`] and [`ScriptInfo`] put together, in the
+/// shape the set-up page has always read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LibraryScript {
+    pub name: String,
+    pub path: String,
+    pub title: String,
+    pub description: String,
+    pub standard: bool,
+    pub needs: Vec<String>,
+    pub owns: Vec<String>,
+    pub exports: Vec<VarMeta>,
+    pub error: Option<String>,
+}
 
 /// Where the script library comes from.
 pub trait ScriptLibrary: Send + Sync {
@@ -55,32 +73,22 @@ pub async fn listing(lib: &dyn ScriptLibrary) -> ControlResult<Vec<LibraryScript
 }
 
 /// The supervisor's `library` and `script_info`.
-///
-/// MERGE (WP5): the supervisor's client gains `library() ->
-/// Vec<LibraryEntry>` and `script_info(path) -> ScriptInfo`; then the two
-/// methods below become `self.backend.sup().await?.library().await` and
-/// `….script_info(path).await` (with a `Backend` in place of the socket).
-/// Until then they answer `unavailable`.
 pub struct FromSupervisor {
-    _socket: std::path::PathBuf,
+    backend: crate::backend::Backend,
 }
 
 impl FromSupervisor {
     pub fn new(supervisor_socket: &Path) -> FromSupervisor {
-        FromSupervisor { _socket: supervisor_socket.to_path_buf() }
+        FromSupervisor { backend: crate::backend::Backend::new(supervisor_socket) }
     }
-}
-
-fn pending() -> ControlError {
-    ControlError::Unavailable { message: "the supervisor does not serve the script library yet".into() }
 }
 
 impl ScriptLibrary for FromSupervisor {
     fn library(&self) -> BoxFuture<'_, ControlResult<Vec<LibraryEntry>>> {
-        Box::pin(async { Err(pending()) })
+        Box::pin(async move { self.backend.sup().await?.library().await })
     }
 
-    fn script_info(&self, _path: String) -> BoxFuture<'_, ControlResult<ScriptInfo>> {
-        Box::pin(async { Err(pending()) })
+    fn script_info(&self, path: String) -> BoxFuture<'_, ControlResult<ScriptInfo>> {
+        Box::pin(async move { self.backend.sup().await?.script_info(path).await })
     }
 }
