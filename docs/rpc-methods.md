@@ -108,15 +108,15 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 
 | Id | Method | Class | Kind | Deadline |
 |---|---|---|---|---|
-| 1 | `list_reactors() -> Vec<ReactorEntry>` | Inline | read | DEFAULT |
+| 1 | `list_reactors() -> Vec<ReactorEntry>` | Lane(api) | read | DEFAULT |
 | 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN |
 | 3 | `health() -> SystemHealth` | Lane(api) | read | DEFAULT |
 | 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT |
-| 5 | `time_status() -> TimeStatus` | Inline | read | DEFAULT |
+| 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT |
 | 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT |
 | 7 | `set_reactor_name(device, name) -> ()` | Lane(api) | always | DEFAULT |
 | 10 | `create_experiment(request) -> ExperimentInfo` | Lane(experiment) | always | DEFAULT |
-| 11 | `current_experiment() -> Option<ExperimentInfo>` | Inline | read | DEFAULT |
+| 11 | `current_experiment() -> Option<ExperimentInfo>` | Lane(api) | read | DEFAULT |
 | 12 | `list_experiments() -> Vec<ExperimentInfo>` | Lane(api) | read | DEFAULT |
 | 13 | `end_experiment() -> ExperimentInfo` | Lane(experiment) | always | LONG |
 | 14 | `set_experiment_notes(experiment, notes) -> ExperimentInfo` | Lane(api) | always | DEFAULT |
@@ -211,4 +211,42 @@ The RPC service adds its own `Locate` service:
 
 ## Lock audit of the `Inline` methods
 
-Filled in from the audit of WP0; see the next commit.
+Audit of 2026-12-15 (WP0): every lock each candidate takes, and whether
+anyone holds that lock across I/O, a compile, a script run or a wait.
+
+| Method | Verdict | Locks |
+|---|---|---|
+| HAL `info`, `devices` | Inline | the state mutex (`ops.rs:67`, `lib.rs:893`) |
+| HAL `health` | Inline | the state mutex, executor state and heartbeat, watchdog, bus tracking or sim world: each taken briefly, on its own |
+| HAL `acquire` | Inline | the state mutex; under it the executor's queue lock (`request_pass` only queues) and a `Signal` |
+| HAL `fault_list`, `sim_snapshot`, `sim_set_od` | Inline | the state mutex, the sim world lock (released before the sim's simulated hangs and latencies); `sim_set_od` runs a bounded physics step |
+| reactor `ping` | Inline | none |
+| reactor `variables` | Inline | the store's read lock |
+| reactor `manual_keepalive` | Inline | `manual` and the store. Expiring a session holds `manual` across the release and its hooks, which take only leaf locks |
+| supervisor `time_status` | **lane `api`** | `trust` is held across setting the clock and a file write (`supervisor.rs:984-1030`) |
+| supervisor `list_reactors`, `current_experiment` | **lane `api`** | `current` is held across file and SQLite I/O (`supervisor.rs:840-845`, 1279-1284, 1393-1400, 1422-1427, 1440-1444) |
+
+**The two long-held locks underneath:**
+* **The HAL's state mutex** is never held across a backend call, a sleep
+  or a wait. Every `sb.*` call, `all_off`, bus recovery, the watchdog pin,
+  the scan's sleep and every `OneShot` wait run after the guard is
+  dropped. Locks nested under it are leaves.
+* **The reactor's store lock** is never held across a script run or I/O.
+  Writes drop the guard before the hooks run; a script's run applies its
+  writes after the run.
+
+**Caveat: logging under locks.** Both the HAL and the reactor log through
+`tracing` while holding locks: under the HAL's state mutex (`acquire`,
+faults, lease expiry, scan routing), and under the reactor's `timers`.
+The subscriber writes to stderr synchronously, so a stalled journald
+stalls those threads. Today it stalls the executors and the blocking pool;
+here it would also stall the dispatcher. The fix is the non-blocking
+logging writer the priorities report proposes. It goes into WP1/WP3 as a
+`tracing` writer that drops lines when its buffer is full, and counts
+them.
+
+**Possible later, as todos:** each would let these become `Inline`.
+* `set_variable`, `manual_set` and `release_manual` take only leaf locks
+  (the event path of `set_variable` excepted: it waits for `host.inner`).
+* The supervisor's `trust` and `current` could publish snapshots, written
+  after each write under a separate lock.
