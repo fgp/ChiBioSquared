@@ -1,5 +1,6 @@
 //! `chibioctl fault ...` and `sim snapshot` end to end: the `chibioctl`
-//! binary against an in-process HAL on the simulator.
+//! binary against an in-process HAL on the simulator, through an
+//! in-process manager.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -30,6 +31,16 @@ fn inject_list_snapshot_clear() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let d = dir.path();
+    let _manager = chibio_manager::server::Manager::start(chibio_manager::server::ManagerConfig {
+        socket_dir: d.to_path_buf(),
+        local: chibio_manager::local::LocalConfig {
+            data_root: d.join("data"),
+            script_dir: d.join("scripts"),
+            system_script_dir: None,
+        },
+        workers: 1,
+    })
+    .unwrap();
 
     // Compact form.
     let id = ok(d, &["fault", "inject", "M0", "sensor", "ir", "fixed", "-40"]);

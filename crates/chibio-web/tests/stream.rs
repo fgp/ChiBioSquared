@@ -281,7 +281,7 @@ async fn reactor_aggregate() {
     assert_eq!(r["status"]["device_id"], A);
     assert!(r["variables"]["vars"].as_array().unwrap().len() > 10);
 
-    s.sup.st.lock().unwrap().entries[1].socket = s.dir.path().join("nobody.sock").to_string_lossy().into_owned();
+    s.stop_reactor(B);
     tokio::time::sleep(Duration::from_millis(1100)).await; // entry cache TTL
     let (st, r) = s.get(&format!("/api/v2/reactors/{B}")).await;
     assert_eq!(st, StatusCode::OK);
@@ -347,4 +347,31 @@ async fn manual_session_per_connection() {
     let (st, _) = s.put(&url("hw.led_a.level"), serde_json::json!({"session": session, "value": 1})).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(s.state.sessions.len(), 0);
+}
+
+/// The manager killed while the web streams: the stream goes on (it reads
+/// the datalogger), commands fail with `unavailable` until a new manager
+/// runs, then work again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_manager_killed_while_streaming() {
+    let s = Stack::new();
+    let mut c = Sse::open(&s, "/api/v2/stream").await;
+    c.next_named("snapshot", WAIT).await;
+    let uri = format!("/api/v2/reactors/{A}/variables");
+    assert_eq!(s.get(&uri).await.0, StatusCode::OK);
+
+    s.stop_manager();
+    s.a.set_value("hw.temp.ir", Value::Float(36.0), 1_796_743_900_000);
+    s.publish(s.a.vars_publish(&["hw.temp.ir"]));
+    assert_eq!(c.next_named("values", WAIT).await["device"], A);
+    s.append(A, 6..=7);
+    assert_eq!(seqs(&c.next_named("updates", WAIT).await), vec![6, 7]);
+    let (st, e) = s.get(&uri).await;
+    assert_eq!((st, e["error"]["kind"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{e}");
+
+    s.start_manager();
+    let (st, v) = s.get(&uri).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    s.append(A, 8..=8);
+    assert_eq!(seqs(&c.next_named("updates", WAIT).await), vec![8]);
 }

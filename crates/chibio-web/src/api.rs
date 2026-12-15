@@ -1,13 +1,13 @@
 //! `/api/v2`: the JSON interface of the web service (docs/design.md,
-//! "`chibio-web`"), a thin layer
-//! over `ControlService` (supervisor) and `ReactorControl` (reactor
-//! processes).
+//! "`chibio-web`"), a thin layer over the manager's services
+//! (`control.json.sock`: the supervisor's calls and the manager's own;
+//! `reactors.json.sock`: the reactor processes, by device).
 //!
 //! | Method and path | Calls |
 //! |---|---|
-//! | `GET  /health` | supervisor `health` |
+//! | `GET  /health` | manager `health` (interim) |
 //! | `POST /rescan` | supervisor `rescan` |
-//! | `GET  /reactors` | `list_reactors` + every reactor's `status` |
+//! | `GET  /reactors` | manager `reactors` (interim) + every reactor's `status` |
 //! | `GET  /stream` | live stream, SSE ([`crate::stream`]) |
 //! | `GET  /state` | the stream's snapshot without streaming |
 //! | `GET  /reactors/{id}` | aggregate: entry, `status`, `variables` (one request for a reactor page) |
@@ -15,8 +15,8 @@
 //! | `PUT  /reactors/{id}/variables/{name}` `{"value": v}` | `set_variable` |
 //! | `PUT  /reactors/{id}/manual/{name}` `{"session", "value"}` | `manual_set` (raw variables; the session of an open stream connection) |
 //! | `POST /reactors/{id}/release/{resource}` `{"session"}` | `release_manual` |
-//! | `GET  /reactors/{id}/library` | supervisor `library` and `script_info` of each script (the script library with declarations; the same for every reactor, [`crate::library`]) |
-//! | `POST /reactors/{id}/validate` (`RunConfig`; empty body: the standard set) | `validate_config` |
+//! | `GET  /reactors/{id}/library` | manager `scripts` (the script library with declarations; the same for every reactor, [`crate::library`]) |
+//! | `POST /reactors/{id}/validate` (`RunConfig`; empty body: the standard set) | manager `validate_config`: against the current experiment's copy, else the library |
 //! | `GET  /reactors/{id}/scripts` | `status().scripts` |
 //! | `GET  /reactors/{id}/scripts/{name}/state` | `script_state` |
 //! | `POST /reactors/{id}/join` (`RunConfig`; empty body: the standard set) | `join`: add the reactor to the current experiment, all scripts inactive |
@@ -139,8 +139,8 @@ struct ReactorView {
 }
 
 async fn view(s: &AppState, entry: ReactorEntry) -> ReactorView {
-    let res = match s.backend.reactor_at(&entry.socket).await {
-        Ok(r) => r.status().await,
+    let res = match s.backend.reactor_conn(&entry.device_id, crate::backend::Lane::Normal).await {
+        Ok(r) => r.status(entry.device_id.clone()).await,
         Err(e) => Err(e),
     };
     let (status, status_error) = match res {
@@ -151,7 +151,7 @@ async fn view(s: &AppState, entry: ReactorEntry) -> ReactorView {
 }
 
 async fn list_reactors(State(s): S) -> ApiResult<Json<Vec<ReactorView>>> {
-    let entries = s.backend.sup().await?.list_reactors().await?;
+    let entries = s.backend.sup().await?.reactors().await?;
     s.backend.remember_entries(&entries);
     // One call per reactor, each on its own connection.
     let views = join_all(entries.into_iter().map(|e| view(&s, e))).await;
@@ -168,14 +168,14 @@ struct ReactorAggregate {
 }
 
 async fn get_reactor(State(s): S, Path(id): Path<String>) -> ApiResult<Json<ReactorAggregate>> {
-    let entry = s.backend.entry(&device_id(&id)?).await?;
-    let socket = entry.socket.clone();
+    let device = device_id(&id)?;
+    let entry = s.backend.entry(&device).await?;
     let view = view(&s, entry).await;
     if view.status.is_none() {
         return Ok(Json(ReactorAggregate { view, variables: None }));
     }
-    let r = s.backend.reactor_at(&socket).await?;
-    Ok(Json(ReactorAggregate { view, variables: r.variables().await.ok() }))
+    let r = s.backend.reactor_conn(&device, crate::backend::Lane::Normal).await?;
+    Ok(Json(ReactorAggregate { view, variables: r.variables(device).await.ok() }))
 }
 
 async fn time_status(State(s): S) -> ApiResult<Json<TimeStatus>> {
@@ -451,8 +451,9 @@ fn db_error(e: chibio_store_read::DbError) -> ControlError {
 // --- reactors -------------------------------------------------------------
 
 async fn variables(State(s): S, Path(id): Path<String>) -> ApiResult<Json<VarSnapshot>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.variables().await?))
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    Ok(Json(r.variables(device).await?))
 }
 
 #[derive(Deserialize)]
@@ -466,8 +467,9 @@ async fn set_variable(
     Json(b): Json<SetValue>,
 ) -> ApiResult<Json<Json_>> {
     let name = VarName::new(name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    let stored = r.set_variable(name.clone(), b.value).await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    let stored = r.set_variable(device, name.clone(), b.value).await?;
     Ok(Json(json!({"name": name, "value": stored})))
 }
 
@@ -504,7 +506,7 @@ async fn manual_set(
         ));
     }
     let r = s.backend.reactor(&device).await?;
-    let stored = r.manual_set(session, name.clone(), b.value).await?;
+    let stored = r.manual_set(device, session, name.clone(), b.value).await?;
     Ok(Json(json!({"name": name, "value": stored})))
 }
 
@@ -514,8 +516,9 @@ async fn release_manual(
     Json(b): Json<SessionBody>,
 ) -> ApiResult<Json<Json_>> {
     let session = session(&b.session)?;
-    let r = s.backend.reactor_urgent(&device_id(&id)?).await?;
-    r.release_manual(session, resource).await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor_urgent(&device).await?;
+    r.release_manual(device, session, resource).await?;
     Ok(ok())
 }
 
@@ -523,26 +526,32 @@ async fn release_manual(
 /// valid ID (the route stays as the set-up page knows it).
 async fn library(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<crate::library::LibraryScript>>> {
     device_id(&id)?;
-    Ok(Json(crate::library::listing(s.library.as_ref()).await?))
+    Ok(Json(crate::library::listing(&s.backend).await?))
 }
 
+/// For a reactor joining the current experiment: against its copy of the
+/// library; before an experiment exists, against the library.
 async fn validate(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<ConfigCheck>> {
     let config = run_config(&body)?;
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.validate_config(config).await?))
+    device_id(&id)?;
+    let sup = s.backend.sup().await?;
+    let current = sup.current_experiment().await?.map(|e| e.file.folder);
+    Ok(Json(sup.validate_config(current, config).await?))
 }
 
 async fn scripts(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<ScriptStatus>>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.status().await?.scripts))
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    Ok(Json(r.status(device).await?.scripts))
 }
 
 async fn script_state(
     State(s): S,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Map<String, Json_>>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.script_state(name).await?))
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    Ok(Json(r.script_state(device, name).await?))
 }
 
 /// A run configuration from a request body; empty: the standard set.
@@ -556,27 +565,31 @@ fn run_config(body: &[u8]) -> ApiResult<RunConfig> {
 
 async fn join(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Json_>> {
     let config = run_config(&body)?;
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    r.join(config).await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    r.join(device, config).await?;
     Ok(ok())
 }
 
 async fn activate(State(s): S, Path((id, name)): Path<(String, String)>) -> ApiResult<Json<Json_>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    r.activate_script(name).await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    r.activate_script(device, name).await?;
     Ok(ok())
 }
 
 async fn deactivate(State(s): S, Path((id, name)): Path<(String, String)>) -> ApiResult<Json<Json_>> {
     // Switching off is a safety action: the urgent lane.
-    let r = s.backend.reactor_urgent(&device_id(&id)?).await?;
-    r.deactivate_script(name).await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor_urgent(&device).await?;
+    r.deactivate_script(device, name).await?;
     Ok(ok())
 }
 
 async fn all_off(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Json_>> {
-    let r = s.backend.reactor_urgent(&device_id(&id)?).await?;
-    r.deactivate_all().await?;
+    let device = device_id(&id)?;
+    let r = s.backend.reactor_urgent(&device).await?;
+    r.deactivate_all(device).await?;
     Ok(ok())
 }
 
@@ -596,8 +609,9 @@ fn list(s: &Option<String>) -> Vec<String> {
 }
 
 async fn measure(State(s): S, Path(id): Path<String>, Json(m): Json<MeasureRequest>) -> ApiResult<Json<MeasureResult>> {
-    let r = s.backend.reactor(&device_id(&id)?).await?;
-    Ok(Json(r.measure(m).await?))
+    let device = device_id(&id)?;
+    let r = s.backend.reactor(&device).await?;
+    Ok(Json(r.measure(device, m).await?))
 }
 
 async fn restart(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Json_>> {

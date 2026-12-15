@@ -1,15 +1,15 @@
 //! # chibio-web — the stateless web service (docs/design.md, "Web service and UI")
 //!
 //! * [`api`]: `/api/v2`, the JSON interface, a thin layer over the
-//!   supervisor's `ControlService` and the reactors' `ReactorControl`
-//!   (async chibio-rpc clients, see [`backend`]) for commands, and the
+//!   manager's services (async `chibio-manager` clients, see [`backend`])
+//!   for commands, and the
 //!   experiment databases (read-only, `chibio-store-read`) plus the datalogger
 //!   for history.
 //! * [`assets`]: the frontend (`web/`), embedded or from `--web-root`.
 //! * [`stream`]: the live stream (`/api/v2/stream`, SSE) and state snapshot
 //!   (`/api/v2/state`), fed by one subscription to the datalogger
 //!   ([`live`]).
-//! * [`library`]: the script library (from the supervisor).
+//! * [`library`]: the script library (the manager's `scripts`).
 //!
 //! The service keeps no experiment data.
 
@@ -33,9 +33,10 @@ use axum::Router;
 /// Where the web service finds the stack, and its timings.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The supervisor's socket (`control.sock`); the reactors' sockets come
-    /// from its reactor list.
-    pub supervisor_socket: PathBuf,
+    /// The manager's `control.json.sock`.
+    pub control_socket: PathBuf,
+    /// The manager's `reactors.json.sock`.
+    pub reactors_socket: PathBuf,
     /// The datalogger's socket (`datalogger.sock`).
     pub datalogger_socket: PathBuf,
     /// Serve the frontend from this directory instead of the embedded copy.
@@ -50,7 +51,8 @@ impl Config {
     /// The stack's sockets in `socket_dir`, default timings.
     pub fn in_dir(socket_dir: &Path) -> Config {
         Config {
-            supervisor_socket: chibio_cq::services::supervisor::ext_socket_path(socket_dir),
+            control_socket: chibio_manager::control_socket(socket_dir),
+            reactors_socket: chibio_manager::reactors_socket(socket_dir),
             datalogger_socket: chibio_cq::services::datalogger::socket_path(socket_dir),
             web_root: None,
             linger: live::LINGER,
@@ -63,8 +65,6 @@ impl Config {
 pub struct AppState {
     pub backend: backend::Backend,
     pub live: Arc<live::Live>,
-    /// The script library and its declarations.
-    pub library: Arc<dyn library::ScriptLibrary>,
     /// Manual-control sessions of the open stream connections.
     pub sessions: manual::Sessions,
     /// Serve the frontend from this directory instead of the embedded copy.
@@ -72,19 +72,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// A state for the stack described by `cfg`, with the script library
-    /// from the supervisor.
+    /// A state for the stack described by `cfg`.
     pub fn new(cfg: Config) -> Arc<Self> {
-        let library = Arc::new(library::FromSupervisor::new(&cfg.supervisor_socket));
-        Self::with_library(cfg, library)
-    }
-
-    /// As [`new`](Self::new) with another script library (tests).
-    pub fn with_library(cfg: Config, library: Arc<dyn library::ScriptLibrary>) -> Arc<Self> {
         Arc::new(AppState {
-            backend: backend::Backend::new(&cfg.supervisor_socket),
+            backend: backend::Backend::new(&cfg.control_socket, &cfg.reactors_socket),
             live: live::Live::new(&cfg.datalogger_socket, cfg.linger, cfg.backoff),
-            library,
             sessions: manual::Sessions::default(),
             web_root: cfg.web_root,
         })

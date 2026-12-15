@@ -1,21 +1,24 @@
-//! Connections to the supervisor and to the reactor processes.
+//! Connections to the manager (docs/proposal-rpc-redesign.md 6): its
+//! `control.json.sock` (the supervisor's calls and the manager's own) and
+//! its `reactors.json.sock` (every reactor, the device as first argument).
 //!
-//! The web service is stateless: it asks the supervisor which reactors exist
-//! and where their sockets are (`list_reactors`, `health`), and keeps one
-//! reconnecting async client per reactor socket (docs/design.md, "Reconnect and retries").
+//! The web service is stateless: it asks the manager which reactors exist
+//! (`reactors`, `health`) and keeps one reconnecting async client per
+//! device, each on its own connection to `reactors.json.sock`
+//! (docs/design.md, "Reconnect and retries").
 //!
-//! **In-flight limit.** A server rejects the 33rd concurrent request on a
-//! connection (docs/design.md, "Transport"). Every HTTP handler therefore takes a *guard*
-//! ([`Sup`], [`Reactor`]) before talking to a server. At most [`GUARDS`]
-//! guards exist per connection and a handler makes at most [`MAX_FAN_OUT`]
-//! concurrent calls under one guard, so `GUARDS * MAX_FAN_OUT <= 30 < 32`.
+//! **In-flight limit.** The manager rejects the 33rd concurrent request on a
+//! connection. Every HTTP handler therefore takes a *guard* ([`Sup`],
+//! [`Reactor`]) before making calls. At most [`GUARDS`] guards exist per
+//! connection and a handler makes at most [`MAX_FAN_OUT`] concurrent calls
+//! under one guard, so `GUARDS * MAX_FAN_OUT <= 30 < 32`.
 //!
 //! **Waiting.** Waiting for a guard is bounded ([`ACQUIRE_TIMEOUT`]): a
 //! request that cannot get one fails with `unavailable` instead of queueing
 //! behind slow holders for good. Stop / release-all-outputs actions use the
 //! separate *urgent* lane (one guard per connection, one call under it, so
 //! at most `30 + 1 = 31` requests are in flight) and never wait behind
-//! ordinary requests.
+//! ordinary requests; the manager forwards them on its own urgent lane.
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{ControlError, ControlResult, ReactorEntry};
 use chibio_api::ids::DeviceId;
-use chibio_rpc::client::{AsyncReactorClient, AsyncSupervisorClient};
+use chibio_manager::api::{AsyncControlClient, AsyncReactorsClient};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 /// Guards (permits) per connection.
@@ -46,7 +49,7 @@ pub enum Lane {
     Urgent,
 }
 
-/// How long a `list_reactors` result is reused.
+/// How long a `reactors` result is reused.
 const ENTRY_TTL: Duration = Duration::from_secs(1);
 
 /// A client plus the right to use the connection.
@@ -71,14 +74,34 @@ impl<C> Deref for Guarded<C> {
     }
 }
 
-pub type Sup = Guarded<AsyncSupervisorClient>;
-pub type Reactor = Guarded<AsyncReactorClient>;
+/// The manager's `control.json.sock`.
+pub type Sup = Guarded<AsyncControlClient>;
+/// A device's connection to the manager's `reactors.json.sock` (every call
+/// names the device).
+pub type Reactor = Guarded<AsyncReactorsClient>;
 
-struct ReactorConn {
-    client: AsyncReactorClient,
+struct Conn<C> {
+    client: C,
     sem: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
     serial: Arc<AsyncMutex<()>>,
+}
+
+impl<C: Clone> Conn<C> {
+    fn new(client: C) -> Self {
+        Conn {
+            client,
+            sem: Arc::new(Semaphore::new(GUARDS)),
+            urgent: Arc::new(Semaphore::new(URGENT_GUARDS)),
+            serial: Arc::default(),
+        }
+    }
+
+    async fn guard(&self, lane: Lane, wait: Duration, what: &str) -> ControlResult<Guarded<C>> {
+        let sem = if lane == Lane::Urgent { &self.urgent } else { &self.sem };
+        let permit = acquire(sem, wait, what).await?;
+        Ok(Guarded { client: self.client.clone(), _permit: permit, serial: self.serial.clone() })
+    }
 }
 
 async fn acquire(sem: &Arc<Semaphore>, wait: Duration, what: &str) -> ControlResult<OwnedSemaphorePermit> {
@@ -92,23 +115,19 @@ async fn acquire(sem: &Arc<Semaphore>, wait: Duration, what: &str) -> ControlRes
 
 /// Everything the web service talks to.
 pub struct Backend {
-    supervisor: AsyncSupervisorClient,
-    sup_sem: Arc<Semaphore>,
-    sup_urgent: Arc<Semaphore>,
-    sup_serial: Arc<AsyncMutex<()>>,
+    control: Conn<AsyncControlClient>,
+    reactors_socket: PathBuf,
     acquire_timeout: Duration,
-    reactors: Mutex<HashMap<PathBuf, Arc<ReactorConn>>>,
+    reactors: Mutex<HashMap<DeviceId, Arc<Conn<AsyncReactorsClient>>>>,
     entries: Mutex<Option<(Instant, Vec<ReactorEntry>)>>,
 }
 
 impl Backend {
-    /// A backend whose supervisor listens on `supervisor_socket`.
-    pub fn new(supervisor_socket: impl Into<PathBuf>) -> Self {
+    /// A backend for the manager's `control_socket` and `reactors_socket`.
+    pub fn new(control_socket: impl Into<PathBuf>, reactors_socket: impl Into<PathBuf>) -> Self {
         Backend {
-            supervisor: AsyncSupervisorClient::new(supervisor_socket),
-            sup_sem: Arc::new(Semaphore::new(GUARDS)),
-            sup_urgent: Arc::new(Semaphore::new(URGENT_GUARDS)),
-            sup_serial: Arc::default(),
+            control: Conn::new(AsyncControlClient::new(control_socket)),
+            reactors_socket: reactors_socket.into(),
             acquire_timeout: ACQUIRE_TIMEOUT,
             reactors: Mutex::new(HashMap::new()),
             entries: Mutex::new(None),
@@ -121,45 +140,26 @@ impl Backend {
         self
     }
 
-    /// The supervisor client (waits for a free guard, at most
+    /// The manager's control client (waits for a free guard, at most
     /// [`ACQUIRE_TIMEOUT`]).
     pub async fn sup(&self) -> ControlResult<Sup> {
         self.sup_in(Lane::Normal).await
     }
 
     async fn sup_in(&self, lane: Lane) -> ControlResult<Sup> {
-        let sem = if lane == Lane::Urgent { &self.sup_urgent } else { &self.sup_sem };
-        let permit = acquire(sem, self.acquire_timeout, "supervisor").await?;
-        Ok(Guarded { client: self.supervisor.clone(), _permit: permit, serial: self.sup_serial.clone() })
+        self.control.guard(lane, self.acquire_timeout, "manager").await
     }
 
-    /// The client of the reactor process on `socket`.
-    pub async fn reactor_at(&self, socket: &str) -> ControlResult<Reactor> {
-        self.reactor_at_in(socket, Lane::Normal).await
-    }
-
-    /// As [`reactor_at`](Self::reactor_at), on the urgent lane.
-    pub async fn reactor_at_urgent(&self, socket: &str) -> ControlResult<Reactor> {
-        self.reactor_at_in(socket, Lane::Urgent).await
-    }
-
-    pub async fn reactor_at_in(&self, socket: &str, lane: Lane) -> ControlResult<Reactor> {
+    /// The connection of `device` to the reactors' socket, without asking
+    /// whether the device is known.
+    pub async fn reactor_conn(&self, device: &DeviceId, lane: Lane) -> ControlResult<Reactor> {
         let conn = {
             let mut m = self.reactors.lock().unwrap();
-            m.entry(PathBuf::from(socket))
-                .or_insert_with(|| {
-                    Arc::new(ReactorConn {
-                        client: AsyncReactorClient::new(socket),
-                        sem: Arc::new(Semaphore::new(GUARDS)),
-                        urgent: Arc::new(Semaphore::new(URGENT_GUARDS)),
-                        serial: Arc::default(),
-                    })
-                })
+            m.entry(device.clone())
+                .or_insert_with(|| Arc::new(Conn::new(AsyncReactorsClient::new(&self.reactors_socket))))
                 .clone()
         };
-        let sem = if lane == Lane::Urgent { &conn.urgent } else { &conn.sem };
-        let permit = acquire(sem, self.acquire_timeout, "reactor").await?;
-        Ok(Guarded { client: conn.client.clone(), _permit: permit, serial: conn.serial.clone() })
+        conn.guard(lane, self.acquire_timeout, "reactor").await
     }
 
     /// Remembers a fresh reactor list (e.g. from `health`).
@@ -172,23 +172,23 @@ impl Backend {
         *self.entries.lock().unwrap() = None;
     }
 
-    /// The reactors known to the supervisor (cached for a second).
+    /// The reactors known to the manager (cached for a second).
     pub async fn entries(&self) -> ControlResult<Vec<ReactorEntry>> {
         self.entries_in(Lane::Normal).await
     }
 
     pub async fn entries_in(&self, lane: Lane) -> ControlResult<Vec<ReactorEntry>> {
-        if let Some((at, v)) = &*self.entries.lock().unwrap() {
-            if at.elapsed() < ENTRY_TTL {
-                return Ok(v.clone());
-            }
+        if let Some((at, v)) = &*self.entries.lock().unwrap()
+            && at.elapsed() < ENTRY_TTL
+        {
+            return Ok(v.clone());
         }
-        let v = self.sup_in(lane).await?.list_reactors().await?;
+        let v = self.sup_in(lane).await?.reactors().await?;
         self.remember_entries(&v);
         Ok(v)
     }
 
-    /// The entry of `device`; `NotFound` if the supervisor does not know it.
+    /// The entry of `device`; `NotFound` if the manager does not know it.
     pub async fn entry(&self, device: &DeviceId) -> ControlResult<ReactorEntry> {
         self.entry_in(device, Lane::Normal).await
     }
@@ -201,16 +201,16 @@ impl Backend {
             .ok_or_else(|| ControlError::NotFound { what: format!("reactor {device}") })
     }
 
-    /// The (guarded) reactor client of `device`.
+    /// The (guarded) reactor connection of a known `device`.
     pub async fn reactor(&self, device: &DeviceId) -> ControlResult<Reactor> {
-        let e = self.entry(device).await?;
-        self.reactor_at(&e.socket).await
+        self.entry(device).await?;
+        self.reactor_conn(device, Lane::Normal).await
     }
 
-    /// The reactor client of `device` on the urgent lane (stop, release).
+    /// As [`reactor`](Self::reactor) on the urgent lane (stop, release).
     pub async fn reactor_urgent(&self, device: &DeviceId) -> ControlResult<Reactor> {
-        let e = self.entry_in(device, Lane::Urgent).await?;
-        self.reactor_at_urgent(&e.socket).await
+        self.entry_in(device, Lane::Urgent).await?;
+        self.reactor_conn(device, Lane::Urgent).await
     }
 }
 
@@ -220,22 +220,22 @@ mod tests {
 
     #[tokio::test]
     async fn guards_time_out_and_the_urgent_lane_is_separate() {
-        let b = Backend::new("/nonexistent/sup.sock").with_acquire_timeout(Duration::from_millis(50));
-        let sock = "/nonexistent/r.sock";
+        let b = Backend::new("/nonexistent/c.sock", "/nonexistent/r.sock").with_acquire_timeout(Duration::from_millis(50));
+        let d = DeviceId::new("M0-test0000").unwrap();
         let mut held = vec![];
         for _ in 0..GUARDS {
-            held.push(b.reactor_at(sock).await.unwrap());
+            held.push(b.reactor_conn(&d, Lane::Normal).await.unwrap());
         }
-        let e = b.reactor_at(sock).await.err().expect("the 11th guard is refused");
+        let e = b.reactor_conn(&d, Lane::Normal).await.err().expect("the 11th guard is refused");
         assert!(matches!(e, ControlError::Unavailable { .. }), "{e:?}");
         // The urgent lane is not behind the ordinary holders ...
-        let u = b.reactor_at_urgent(sock).await.unwrap();
+        let u = b.reactor_conn(&d, Lane::Urgent).await.unwrap();
         // ... but has its own limit.
-        assert!(b.reactor_at_urgent(sock).await.is_err());
+        assert!(b.reactor_conn(&d, Lane::Urgent).await.is_err());
         drop(u);
-        assert!(b.reactor_at_urgent(sock).await.is_ok());
+        assert!(b.reactor_conn(&d, Lane::Urgent).await.is_ok());
         // A freed ordinary guard is available again.
         held.pop();
-        assert!(b.reactor_at(sock).await.is_ok());
+        assert!(b.reactor_conn(&d, Lane::Normal).await.is_ok());
     }
 }

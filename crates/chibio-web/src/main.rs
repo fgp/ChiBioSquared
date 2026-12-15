@@ -12,7 +12,7 @@ struct Args {
     /// Address to listen on.
     #[arg(long, env = "CHIBIO_LISTEN", default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
-    /// Socket directory: the supervisor's and the datalogger's sockets
+    /// Socket directory: the manager's and the datalogger's sockets
     /// (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
     socket_dir: Option<PathBuf>,
@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let socket_dir = chibio_rpc::socket_dir(args.socket_dir.as_deref());
+    let socket_dir = chibio_manager::socket_dir(args.socket_dir.as_deref());
     let cfg = chibio_web::Config { web_root: args.web_root.clone(), ..chibio_web::Config::in_dir(&socket_dir) };
     let state = chibio_web::AppState::new(cfg);
     let app = chibio_web::router(state);

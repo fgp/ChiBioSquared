@@ -1,6 +1,8 @@
 //! `chibioctl` — the command-line tool of the Chi.Bio stack, for
-//! users and agents. It talks to the supervisor (`ControlService`), the
-//! reactor processes (`ReactorControl`) and, for diagnostics, the HAL, and
+//! users and agents. It talks to the manager's sockets
+//! (`control.json.sock`: the supervisor's calls and the manager's own;
+//! `reactors.json.sock`: the reactor processes; `hal.json.sock`: the HAL,
+//! for diagnostics), and
 //! runs scripts on an in-process simulator (`script test`). Records,
 //! history and updates come from the experiment database plus the
 //! datalogger, `watch` prints the datalogger's stream ([`data`]).
@@ -19,15 +21,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chibio_api::control::{
-    ControlService, CreateExperiment, ExportRequest, HistoryQuery, MeasureRequest, ReactorControl,
-    RecordFilter, RunConfig, ScriptSpec,
+    CreateExperiment, ExportRequest, HistoryQuery, MeasureRequest, ReactorControl, RecordFilter, RunConfig,
+    ScriptSpec,
 };
-use chibio_api::hal::{Controller, HalAdmin, Reactor};
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
 use chibio_api::vars::{Value, VarName};
-use chibio_cq::services::hal::HalClient;
-use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
-use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
+use chibio_manager::api::{ControlClient, HalClient, ReactorsClient};
+use chibio_manager::facade::DeviceReactor;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -470,20 +470,23 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn sup(&self) -> SupervisorClient {
-        SupervisorClient::new(supervisor_wire::ext_socket_path(&self.socket_dir), "chibioctl")
+    /// The manager's `control.json.sock`.
+    fn sup(&self) -> ControlClient {
+        ControlClient::new(chibio_manager::control_socket(&self.socket_dir))
     }
+    /// The manager's `hal.json.sock`.
     fn hal(&self) -> HalClient {
-        HalClient::new(chibio_cq::services::hal::ext_socket_path(&self.socket_dir), "chibioctl")
+        HalClient::new(chibio_manager::hal_socket(&self.socket_dir))
     }
     fn datalogger_socket(&self) -> PathBuf {
         chibio_cq::services::datalogger::socket_path(&self.socket_dir)
     }
 
-    /// Resolves a device argument through the supervisor (slot, ID, name),
-    /// falling back to the HAL, then to taking it as a device ID.
+    /// Resolves a device argument through the manager's reactor list
+    /// (slot, ID, name), falling back to the HAL, then to taking it as a
+    /// device ID.
     fn device(&self, s: &str) -> Result<DeviceId> {
-        if let Ok(list) = self.sup().list_reactors() {
+        if let Ok(list) = self.sup().reactors() {
             let slot: Option<Slot> = s.parse().ok();
             for r in &list {
                 if r.device_id.as_str() == s
@@ -509,9 +512,9 @@ impl Ctx {
         DeviceId::new(s).map_err(|e| anyhow!("{s:?}: {e}"))
     }
 
-    fn reactor(&self, s: &str) -> Result<ReactorClient> {
+    fn reactor(&self, s: &str) -> Result<DeviceReactor> {
         let id = self.device(s)?;
-        Ok(ReactorClient::new(reactor_wire::ext_socket_path(&self.socket_dir, &id), "chibioctl"))
+        Ok(DeviceReactor::new(ReactorsClient::new(chibio_manager::reactors_socket(&self.socket_dir)), id))
     }
 
     fn print<T: serde::Serialize>(&self, v: &T, human: impl FnOnce()) -> Result<()> {
@@ -548,13 +551,13 @@ fn main() {
 
 fn run(cli: Cli) -> Result<bool> {
     let ctx = Ctx {
-        socket_dir: chibio_rpc::socket_dir_or(cli.socket_dir.as_deref(), chibio_rpc::SERVICE_SOCKET_DIR),
+        socket_dir: chibio_manager::socket_dir_or(cli.socket_dir.as_deref(), chibio_manager::SERVICE_SOCKET_DIR),
         json: cli.json,
     };
     match cli.cmd {
         Cmd::Status => status(&ctx)?,
         Cmd::Reactors => {
-            let list = ctx.sup().list_reactors()?;
+            let list = ctx.sup().reactors()?;
             ctx.print(&list, || reactor_table(&list))?;
         }
         Cmd::Health => println!("{}", serde_json::to_string_pretty(&ctx.sup().health()?)?),
@@ -672,13 +675,13 @@ fn run(cli: Cli) -> Result<bool> {
         } => checkpoint(&ctx, &device, experiment, data_dir)?,
         Cmd::Hal { cmd } => hal(&ctx, cmd)?,
         Cmd::Sim { cmd: SimCmd::Inoculate { device, od } } => {
-            ctx.hal().sim_set_od(&ctx.hal_device(&device)?, od)?;
+            ctx.hal().sim_set_od(ctx.hal_device(&device)?, od)?;
             println!("{device}: OD set to {od}");
         }
         Cmd::Sim { cmd: SimCmd::Snapshot { device } } => {
             let s = ctx
                 .hal()
-                .sim_snapshot(&ctx.hal_device(&device)?)
+                .sim_snapshot(ctx.hal_device(&device)?)
                 .map_err(|e| fault::sim_only("sim snapshot", e))?;
             ctx.print(&s, || fault::print_snapshot(&s))?;
         }
@@ -769,7 +772,7 @@ fn reactor_table(list: &[chibio_api::control::ReactorEntry]) {
 fn status(ctx: &Ctx) -> Result<()> {
     let h = ctx.sup().health()?;
     ctx.print(&h, || {
-        println!("supervisor {} up {:.0} s", h.version, h.supervisor_uptime_s);
+        println!("manager {} up {:.0} s", h.version, h.supervisor_uptime_s);
         match &h.hal {
             Some(hh) => println!(
                 "HAL: {} ({:?}, healthy: {}, bus {:?})",
@@ -937,7 +940,7 @@ fn experiment(ctx: &Ctx, cmd: ExpCmd) -> Result<()> {
                 bail!("give a name or --clear");
             }
             let id = ctx.device(&device)?;
-            sup.set_reactor_name(&id, if clear { None } else { name })?;
+            sup.set_reactor_name(id, if clear { None } else { name })?;
         }
     }
     Ok(())
@@ -947,7 +950,7 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
     let cmd = match cmd {
         ReactorCmd::Restart => {
             let id = ctx.device(device)?;
-            ctx.sup().restart_reactor(&id)?;
+            ctx.sup().restart_reactor(id)?;
             return Ok(true);
         }
         // From the database and the datalogger: no reactor call.
@@ -1196,26 +1199,21 @@ fn hal(ctx: &Ctx, cmd: HalCmd) -> Result<()> {
             })?;
         }
         HalCmd::Health => {
-            let mut from = None;
-            loop {
-                let page = hal.health(from)?;
-                println!("{}", serde_json::to_string_pretty(&page)?);
-                match page.next {
-                    Some(s) => from = Some(s),
-                    None => break,
-                }
-            }
+            // The HAL's health is the supervisor's call: through the
+            // manager's summary, all pages in one.
+            let h = ctx.sup().health()?.hal.ok_or_else(|| anyhow!("the HAL is not reachable"))?;
+            println!("{}", serde_json::to_string_pretty(&h)?);
         }
         HalCmd::HalInfo => println!("{}", serde_json::to_string_pretty(&hal.hal_info()?)?),
         HalCmd::Scan => println!("{}", serde_json::to_string_pretty(&hal.scan()?)?),
         HalCmd::Info { device } => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&hal.device(&ctx.hal_device(&device)?).info()?)?
+                serde_json::to_string_pretty(&hal.info(ctx.hal_device(&device)?)?)?
             )
         }
         HalCmd::Temps { device } => {
-            let t = hal.device(&ctx.hal_device(&device)?).read_temperatures()?;
+            let t = hal.read_temperatures(ctx.hal_device(&device)?)?;
             ctx.print(&t, || {
                 println!("{}", serde_json::to_string(&t).unwrap_or_default())
             })?;
@@ -1224,14 +1222,14 @@ fn hal(ctx: &Ctx, cmd: HalCmd) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&hal.reprobe_slot(slot)?)?
         ),
-        HalCmd::AllOff { device } => hal.all_off(&ctx.hal_device(&device)?)?,
+        HalCmd::AllOff { device } => hal.all_off(ctx.hal_device(&device)?)?,
         HalCmd::ResetFault { device } => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&hal.reset_fault(&ctx.hal_device(&device)?)?)?
+                serde_json::to_string_pretty(&hal.reset_fault(ctx.hal_device(&device)?)?)?
             )
         }
-        HalCmd::ResetHeaterLock { device } => hal.reset_heater_lock(&ctx.hal_device(&device)?)?,
+        HalCmd::ResetHeaterLock { device } => hal.reset_heater_lock(ctx.hal_device(&device)?)?,
     }
     Ok(())
 }

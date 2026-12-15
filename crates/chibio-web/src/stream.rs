@@ -135,7 +135,7 @@ async fn keep_session_alive(s: Arc<AppState>, session: chibio_api::ids::ManualSe
         let Some(devices) = s.sessions.devices(&session) else { break };
         for d in devices {
             let held = match s.backend.reactor_urgent(&d).await {
-                Ok(r) => r.manual_keepalive(session.clone()).await,
+                Ok(r) => r.manual_keepalive(d.clone(), session.clone()).await,
                 Err(e) => Err(e),
             };
             let data = match held {

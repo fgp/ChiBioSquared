@@ -1,5 +1,7 @@
-//! Test support: fake supervisor and reactor processes served over real
-//! chibio-rpc sockets, and helpers to call the web router in-process.
+//! Test support: fake supervisor, reactor processes and HAL served on the
+//! command queue as the stack serves its tables, the real manager in front
+//! of them (in this process), and helpers to call the web router
+//! in-process.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -25,7 +27,9 @@ use chibio_cq::services::datalogger::{ReactorDatalogger, SendFailure, Supervisor
 use chibio_datalogger::db::SupervisorDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish, SystemPublish};
-use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_cq::services::{hal as hal_wire, manager as manager_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_manager::local::LocalConfig;
+use chibio_manager::server::{Manager, ManagerConfig};
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
 
@@ -598,6 +602,43 @@ pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
 pub const NOW: i64 = 1_796_743_800_000; // 2026-12-08T15:30:00Z
 
 impl FakeSupervisor {
+    /// The reactor list the supervisor publishes to the datalogger.
+    pub fn reactor_entries(&self) -> Vec<ReactorEntry> {
+        let st = self.st.lock().unwrap();
+        let mut v = st.entries.clone();
+        for e in &mut v {
+            e.name = st.names.get(&e.device_id).cloned();
+        }
+        v
+    }
+
+    /// The health the supervisor publishes to the datalogger.
+    pub fn system_health(&self) -> SystemHealth {
+        let entries = self.reactor_entries();
+        let st = self.st.lock().unwrap();
+        SystemHealth {
+            hal_process: ProcessState::Running { pid: 10 },
+            hal: st.hal_up.then(|| HalHealth {
+                healthy: true,
+                bus: Some(BusHealth::ok()),
+                watchdog: Some(WatchdogStatus { enabled: false, kicking: false, kicks: 0, stopped_reason: None }),
+                slots: vec![],
+                next: None,
+            }),
+            hal_info: st.hal_up.then(|| HalInfo {
+                backend: BackendKind::Sim,
+                version: "0.1.0".into(),
+                started_at: EpochMs(NOW),
+                safety: SafetyConfig::default(),
+            }),
+            reactors: entries,
+            time: st.time.clone(),
+            experiment: st.experiment.clone(),
+            supervisor_uptime_s: 5.0,
+            version: "0.1.0".into(),
+        }
+    }
+
     fn log(&self, s: String) {
         self.st.lock().unwrap().log.push(s);
     }
@@ -648,42 +689,12 @@ impl ControlService for FakeSupervisor {
             })
             .ok_or(ControlError::NotFound { what: path.into() })
     }
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
-        let st = self.st.lock().unwrap();
-        let mut v = st.entries.clone();
-        for e in &mut v {
-            e.name = st.names.get(&e.device_id).cloned();
-        }
-        Ok(v)
-    }
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.log("rescan".into());
         Ok(vec![])
     }
-    fn health(&self) -> ControlResult<SystemHealth> {
-        let entries = self.list_reactors()?;
-        let st = self.st.lock().unwrap();
-        Ok(SystemHealth {
-            hal_process: ProcessState::Running { pid: 10 },
-            hal: st.hal_up.then(|| HalHealth {
-                healthy: true,
-                bus: Some(BusHealth::ok()),
-                watchdog: Some(WatchdogStatus { enabled: false, kicking: false, kicks: 0, stopped_reason: None }),
-                slots: vec![],
-                next: None,
-            }),
-            hal_info: st.hal_up.then(|| HalInfo {
-                backend: BackendKind::Sim,
-                version: "0.1.0".into(),
-                started_at: EpochMs(NOW),
-                safety: SafetyConfig::default(),
-            }),
-            reactors: entries,
-            time: st.time.clone(),
-            experiment: st.experiment.clone(),
-            supervisor_uptime_s: 5.0,
-            version: "0.1.0".into(),
-        })
+    fn presence_ping(&self) -> ControlResult<()> {
+        Ok(())
     }
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
         self.log(format!("restart {device}"));
@@ -717,6 +728,10 @@ impl ControlService for FakeSupervisor {
             Some(n) => st.names.insert(device.clone(), n),
             None => st.names.remove(device),
         };
+        let names = st.names.clone();
+        if let Some(e) = st.experiment.as_mut() {
+            e.file.reactor_names = names;
+        }
         Ok(())
     }
     fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
@@ -857,11 +872,13 @@ impl ControlService for FakeSupervisor {
 // The stack
 // ---------------------------------------------------------------------------
 
-/// The stack: fake supervisor and reactors served over tarpc as today, and a
-/// **real** datalogger (`chibio-datalogger`, served on the command queue) with
-/// real experiment databases in the temp dir. The fakes feed the datalogger
-/// the way the reactors and the supervisor will (WP5): `append`, `publish`
-/// and `publish_system` from a [`Feeder`] thread.
+/// The stack: fake supervisor, reactors and HAL served on the command
+/// queue (their external sockets), the **real** manager in front of them
+/// (in this process; the web's commands go through it), and a **real**
+/// datalogger (`chibio-datalogger`, served on the command queue) with real
+/// experiment databases in the temp dir. The fakes feed the datalogger the
+/// way the reactors and the supervisor do: `append`, `publish` and
+/// `publish_system` from a [`Feeder`] thread.
 pub struct Stack {
     pub dir: tempfile::TempDir,
     pub app: Router,
@@ -869,6 +886,11 @@ pub struct Stack {
     pub sup: Arc<FakeSupervisor>,
     pub a: Arc<FakeReactor>,
     pub b: Arc<FakeReactor>,
+    /// The reactors' servers, by device (a test may stop one).
+    pub reactor_servers: Mutex<BTreeMap<DeviceId, Server>>,
+    /// The manager (a test may stop and restart it).
+    pub manager: Mutex<Option<Manager>>,
+    _fixed_servers: Vec<Server>,
     pub ds: DsSlot,
     pub ds_cfg: DataloggerConfig,
     server: Mutex<Option<Server>>,
@@ -940,31 +962,56 @@ pub fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// The script library of the tests: the real standard scripts' declarations.
-pub struct TestLibrary(pub Arc<FakeReactor>);
+// ---------------------------------------------------------------------------
+// Fake HAL: the three calls the manager's interim `reactors` and `health`
+// make (`devices`, `health`, `hal_info`), from the fake supervisor's
+// entries; `hal_up` false: unavailable.
+// ---------------------------------------------------------------------------
 
-impl chibio_web::library::ScriptLibrary for TestLibrary {
-    fn library(&self) -> futures::future::BoxFuture<'_, ControlResult<Vec<LibraryEntry>>> {
-        let v = self.0.library_scripts().into_iter().map(|s| LibraryEntry { path: s.path, name: s.name, mtime: EpochMs(NOW) }).collect();
-        Box::pin(async move { Ok(v) })
+pub struct FakeHal {
+    pub sup: Arc<FakeSupervisor>,
+}
+
+impl chibio_cq::Service for FakeHal {
+    fn spec(&self, command: u16, _body: &[u8]) -> Option<chibio_cq::MethodSpec> {
+        [hal_wire::devices::ID, hal_wire::health::ID, hal_wire::hal_info::ID]
+            .contains(&command)
+            .then_some(chibio_cq::MethodSpec { class: chibio_cq::Class::Inline, kind: chibio_cq::MethodKind::Read })
     }
-    fn script_info(&self, path: String) -> futures::future::BoxFuture<'_, ControlResult<ScriptInfo>> {
-        let r = self
-            .0
-            .library_scripts()
-            .into_iter()
-            .find(|s| s.path == path)
-            .map(|s| ScriptInfo {
-                title: s.title,
-                description: s.description,
-                standard: s.standard,
-                needs: s.needs,
-                owns: s.owns,
-                exports: s.exports,
-                error: s.error,
-            })
-            .ok_or(ControlError::NotFound { what: path });
-        Box::pin(async move { r })
+
+    fn handle(&self, req: chibio_cq::Request, responder: chibio_cq::Responder) {
+        let st = self.sup.st.lock().unwrap();
+        if !st.hal_up {
+            let e = HalError::Unavailable { message: "the HAL is down (test)".into() };
+            return responder.err(&chibio_cq::encode(&e).unwrap());
+        }
+        let body = match req.command {
+            hal_wire::devices::ID => chibio_cq::encode(
+                &st.entries
+                    .iter()
+                    .map(|e| DeviceSummary {
+                        device_id: e.device_id.clone(),
+                        slot: e.slot.unwrap(),
+                        state: e.hal_state,
+                        led_version: None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            hal_wire::health::ID => chibio_cq::encode(&HalHealth {
+                healthy: true,
+                bus: Some(BusHealth::ok()),
+                watchdog: Some(WatchdogStatus { enabled: false, kicking: false, kicks: 0, stopped_reason: None }),
+                slots: vec![],
+                next: None,
+            }),
+            _ => chibio_cq::encode(&HalInfo {
+                backend: BackendKind::Sim,
+                version: "0.1.0".into(),
+                started_at: EpochMs(NOW),
+                safety: SafetyConfig::default(),
+            }),
+        };
+        responder.ok(&body.unwrap());
     }
 }
 
@@ -1034,11 +1081,12 @@ impl Stack {
         let a = FakeReactor::new(A, Slot::M0);
         let b = FakeReactor::new(B, Slot::M2);
         let mut entries = vec![];
+        let mut reactor_servers = BTreeMap::new();
         for r in [&a, &b] {
-            let sock_path = dir.path().join(format!("reactor-{}.ext.sock", r.id));
+            let sock_path = reactor_wire::ext_socket_path(dir.path(), &r.id);
             let ctl: Arc<dyn ReactorControl> = r.clone();
             let b = reactor_wire::server_builder().ext_listener(&sock_path);
-            std::mem::forget(reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(ctl))).unwrap());
+            reactor_servers.insert(r.id.clone(), reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(ctl))).unwrap());
             entries.push(entry_for(r, &sock_path));
         }
         let sup = Arc::new(FakeSupervisor {
@@ -1058,17 +1106,24 @@ impl Stack {
         });
         let sup_sock = supervisor_wire::ext_socket_path(dir.path());
         let ctl: Arc<dyn ControlService> = sup.clone();
-        let b = supervisor_wire::server_builder().ext_listener(&sup_sock);
-        std::mem::forget(supervisor_wire::serve(b, Arc::new(supervisor_wire::SyncSupervisor::new(ctl))).unwrap());
+        let builder = supervisor_wire::server_builder().ext_listener(&sup_sock);
+        let sup_server = supervisor_wire::serve(builder, Arc::new(supervisor_wire::SyncSupervisor::new(ctl))).unwrap();
+        let hal_server = hal_wire::server_builder()
+            .ext_listener(hal_wire::ext_socket_path(dir.path()))
+            .start(Arc::new(FakeHal { sup: sup.clone() }))
+            .unwrap();
         let cfg = chibio_web::Config { linger: LINGER, backoff: BACKOFF, ..chibio_web::Config::in_dir(dir.path()) };
         let ds_sock = cfg.datalogger_socket.clone();
-        let state = chibio_web::AppState::with_library(cfg, Arc::new(TestLibrary(a.clone())));
+        let state = chibio_web::AppState::new(cfg);
         let s = Stack {
             app: chibio_web::router(state.clone()),
             state,
             sup,
             a,
             b,
+            reactor_servers: Mutex::new(reactor_servers),
+            manager: Mutex::new(None),
+            _fixed_servers: vec![sup_server, hal_server],
             ds,
             ds_cfg,
             server: Mutex::new(None),
@@ -1078,6 +1133,7 @@ impl Stack {
             dir,
         };
         s.serve_datalogger();
+        s.start_manager();
         // What the supervisor and the reactors publish once they run, and a
         // few records of A.
         s.publish_system();
@@ -1085,6 +1141,42 @@ impl Stack {
         s.publish(s.b.state_publish());
         s.append(A, 1..=5);
         s
+    }
+
+    /// Starts the manager (in this process) and tells it, as the
+    /// supervisor does, that both reactors are present.
+    pub fn start_manager(&self) {
+        let cfg = ManagerConfig {
+            socket_dir: self.dir.path().to_path_buf(),
+            local: LocalConfig {
+                data_root: self.ds_cfg.data_root.clone(),
+                script_dir: repo_root().join("scripts"),
+                system_script_dir: None,
+            },
+            workers: 2,
+        };
+        *self.manager.lock().unwrap() = Some(Manager::start(cfg).unwrap());
+        let c = manager_wire::Client::new(manager_wire::socket_path(self.dir.path()), "test");
+        for r in [&self.a, &self.b] {
+            c.reactor_presence(PresenceNotice { device: r.id.clone(), presence: Presence::Present }).unwrap();
+        }
+        let m = self.manager.lock().unwrap();
+        let m = m.as_ref().unwrap();
+        wait_until("the presence notices", || m.presence().snapshot().len() == 2);
+    }
+
+    /// Stops the manager (as if it was killed: its connections end).
+    pub fn stop_manager(&self) {
+        if let Some(m) = self.manager.lock().unwrap().take() {
+            m.shutdown();
+        }
+    }
+
+    /// Stops the reactor process of `device` (its server).
+    pub fn stop_reactor(&self, device: &str) {
+        if let Some(srv) = self.reactor_servers.lock().unwrap().remove(&dev(device)) {
+            srv.shutdown();
+        }
     }
 
     fn serve_datalogger(&self) {
@@ -1130,7 +1222,7 @@ impl Stack {
 
     /// The supervisor publishes its health and reactor list.
     pub fn publish_system(&self) {
-        let health = self.sup.health().unwrap();
+        let health = self.sup.system_health();
         let system = SystemPublish { reactors: health.reactors.clone(), health };
         self.feeder.run(move |_, sup| sup.publish_system(&system).unwrap());
     }

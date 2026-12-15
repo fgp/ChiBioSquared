@@ -1,4 +1,5 @@
-//! `/api/v2` against fake supervisor and reactor processes on real RPC sockets.
+//! `/api/v2` against fake supervisor and reactor processes behind the real
+//! manager.
 
 mod common;
 
@@ -45,8 +46,8 @@ async fn health_and_reactors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reactor_process_down_is_reported_not_fatal() {
     let s = Stack::new();
-    // Point the supervisor's entry for B at a socket nobody serves.
-    s.sup.st.lock().unwrap().entries[1].socket = s.dir.path().join("nobody.sock").to_string_lossy().into_owned();
+    // B's reactor process stops serving.
+    s.stop_reactor(B);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await; // entry cache TTL
     let (st, list) = s.get("/api/v2/reactors").await;
     assert_eq!(st, StatusCode::OK);
@@ -401,12 +402,15 @@ async fn many_concurrent_requests_stay_under_the_rpc_limit() {
 }
 
 /// Ten slow requests hold every ordinary guard of the reactor connection:
-/// "all off" still goes through at once (urgent lane).
+/// "all off" still goes through at once (urgent lane, in the web and in the
+/// manager). The slow call is `status`, on a lane of the reactor: a slow
+/// inline call (`variables`) would hold the reactor's dispatcher itself,
+/// which no real handler does.
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_does_not_queue_behind_slow_requests() {
     let s = Stack::new();
-    s.a.st.lock().unwrap().delay = std::time::Duration::from_millis(1500);
-    let uri = format!("/api/v2/reactors/{A}/variables");
+    s.a.st.lock().unwrap().status_delay = std::time::Duration::from_millis(1500);
+    let uri = format!("/api/v2/reactors/{A}/scripts");
     let slow = futures::future::join_all((0..10).map(|_| s.get(&uri)));
     let stop = async {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

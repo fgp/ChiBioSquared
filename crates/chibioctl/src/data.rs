@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chibio_api::control::{
-    ControlError, ControlService, HistoryQuery, HistoryRange, RecordFilter, VariableUpdate, VariableUpdates,
+    ControlError, HistoryQuery, HistoryRange, RecordFilter, VariableUpdate, VariableUpdates,
 };
 use chibio_api::data::{Record, RecordBody, RecordsLost};
 use chibio_api::ids::DeviceId;
