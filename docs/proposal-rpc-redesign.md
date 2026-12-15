@@ -2103,8 +2103,6 @@ WP10 alongside both phases
 * The `history` page size (5000 points until V3 measures it).
 * One multi-call binary for the stack, if flash or RSS is tight (WP11
   measures; the user decides).
-* Who runs the periodic durability checkpoint of the WAL (design.md §5.5,
-  today the supervisor's), now that the supervisor links no SQLite.
 
 ## 15. Decisions
 
@@ -2247,3 +2245,6 @@ The user's choices (all 2026-12-15):
   state, LED version), and `scan()` the slots and the summaries; the
   live detail (leases, outputs, pumps, pulses, heater lock, counters)
   only in `info(device)`. hal.md changes accordingly; WP3.
+* The datalogger runs the WAL checkpoints, the periodic one (design.md
+  §5.5, formerly the supervisor's) and those on demand. The manager may
+  checkpoint after its own writes if that turns out to be needed.
