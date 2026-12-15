@@ -22,6 +22,9 @@
 //!   service's wire layer from its method table ([`mod@service`] has its
 //!   run-time pieces); [`services`] holds the stack's tables (HAL, reactor,
 //!   supervisor, datastore) and the adapters onto the `chibio-api` traits.
+//! * Phase B's data stream: [`batch`] splits lists of entries, events and
+//!   records into messages below phase B's `MAX_MESSAGE`
+//!   ([`chibio_api::limits`]); the types are in [`chibio_api::stream`].
 //! * Process plumbing for the stack's binaries: [`logging`] (a `tracing`
 //!   writer that never blocks the logging thread) and [`pidlock`].
 //!
@@ -63,6 +66,7 @@
 //!   [`sock::STREAM_BUFFER`]; a connection that subscribes is raised to the
 //!   stream buffer. All configurable on the [`ServerBuilder`].
 
+pub mod batch;
 pub mod client;
 pub mod codec;
 pub mod logging;
