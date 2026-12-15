@@ -528,3 +528,11 @@ episodes on M4 ended by hand or possibly by hand, never clearly by software.
 **Vials swapped (2026-12-15, about 18:50 JST).** The user swapped the vials
 (with their stir bars) of M4 and M7. If M7 now gets hard-stuck, the cause
 travels with the vial or bar; if M4 still does, it is M4's fan or holder.
+
+**Lowest level that keeps the bar turning (user, 2026-12-15).** In the user's
+test on the device the stirrer keeps moving down to a level of 0.14; below
+that it stops. This is the floor for the idea of stirring slowly instead of
+stopping during the settled measurement (see "Idea (user)" above). Whether the
+OD at 0.14 still reads like settled medium is not yet measured; the earlier
+level sweeps in water showed no OD effect at 0.05–0.1, but there the bar may
+not have been turning.
