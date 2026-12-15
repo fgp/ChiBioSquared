@@ -202,26 +202,25 @@ pub struct ScriptStatus {
     pub last_error: Option<ScriptErrorInfo>,
 }
 
-/// Where a script's source comes from when configuring a run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScriptSource {
-    /// A file under the script library (`scripts/`), e.g. `std/thermostat.rhai`.
-    Library { path: String },
-    /// Source text given directly (e.g. by `chibioctl`).
-    Inline { code: String },
-}
-
 /// One script to attach.
+///
+/// A script is named by its path, never sent as source text (user,
+/// 2026-12-15: scripts are never sent over the command queue). The path is
+/// relative to the experiment's copy of the script library
+/// (`<experiment>/scripts/`, made when the experiment was created), as the
+/// supervisor's `library` lists it while the experiment is current, e.g.
+/// `std/thermostat.rhai`. The reactor reads the file there and checks it
+/// against the SHA-256 the experiment database recorded at the copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptSpec {
     /// Script name = namespace of its exports; `[a-z][a-z0-9_]*`, not a
     /// reserved namespace.
     pub name: String,
-    pub source: ScriptSource,
+    /// Path under `<experiment>/scripts/`.
+    pub path: String,
 }
 
-/// The scripts of a reactor in the experiment. Fixed at the join (snapshotted). There are no
+/// The scripts of a reactor in the experiment. Fixed at the join. There are no
 /// initial values: inputs are set while the script is inactive, before switching it on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunConfig {
@@ -231,10 +230,7 @@ pub struct RunConfig {
 impl RunConfig {
     /// The standard set (docs/controlscripts.md, "The standard scripts").
     pub fn standard() -> Self {
-        let lib = |name: &str| ScriptSpec {
-            name: name.to_string(),
-            source: ScriptSource::Library { path: format!("std/{name}.rhai") },
-        };
+        let lib = |name: &str| ScriptSpec { name: name.to_string(), path: format!("std/{name}.rhai") };
         RunConfig { scripts: ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence"].map(lib).into() }
     }
 }
@@ -245,8 +241,8 @@ impl RunConfig {
 /// system scripts come first, then the user's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryEntry {
-    /// Path under the library root, as `ScriptSource::Library` takes it
-    /// (`std/thermostat.rhai`).
+    /// Path under the library root (`std/thermostat.rhai`), as
+    /// [`ScriptSpec::path`] takes it.
     pub path: String,
     /// The script's name when attached: the file's stem (`thermostat`).
     pub name: String,
@@ -644,20 +640,26 @@ pub trait ReactorControl: Send + Sync {
     fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>>;
 
     /// Adds this reactor to the current experiment, once (docs/design.md,
-    /// "Lifecycle of experiments and scripts"): validates and snapshots the scripts, writes the `devices`
-    /// row, the run configuration, a `joined` event and the first checkpoint
-    /// in one transaction. All scripts are inactive afterwards; `t_exp`
-    /// starts now. Needs a current experiment (`NoExperiment`), the device
-    /// Ready (`InvalidState`) and a trusted clock (`ClockUnconfirmed`);
-    /// joined already → `InvalidState`. Script errors → `Script`.
+    /// "Lifecycle of experiments and scripts"): reads the scripts from the
+    /// experiment's copy of the library (`<experiment>/scripts/<path>`),
+    /// checks each file against the SHA-256 recorded when the copy was made
+    /// and validates them, then writes the `devices` row, the run
+    /// configuration (names, paths, hashes), a `joined` event and the first
+    /// checkpoint in one transaction. All scripts are inactive afterwards;
+    /// `t_exp` starts now. Needs a current experiment (`NoExperiment`), the
+    /// device Ready (`InvalidState`) and a trusted clock (`ClockUnconfirmed`);
+    /// joined already → `InvalidState`. Script errors, also a missing or
+    /// altered copy → `Script`.
     fn join(&self, config: RunConfig) -> ControlResult<()>;
 
-    /// Dry run of [`join`](Self::join)'s checks: loads every script and
-    /// checks the set as a whole (needed scripts, resources two scripts own,
-    /// names), without changing anything and in any state. Problems are
-    /// reported in the result, not as an error; an error means the call
-    /// itself failed. `join` runs the same checks and refuses a
-    /// configuration with errors.
+    /// Dry run of [`join`](Self::join)'s checks: reads and loads every
+    /// script from the experiment's copy (hash check included) and checks
+    /// the set as a whole (needed scripts, resources two scripts own,
+    /// names), without changing anything and in any reactor state. Needs a
+    /// current experiment (`NoExperiment`): the paths name files of its
+    /// copy. Problems are reported in the result, not as an error; an error
+    /// means the call itself failed. `join` runs the same checks and refuses
+    /// a configuration with errors.
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck>;
 
     /// Switches a script on. Only while joined and not paused
@@ -802,10 +804,15 @@ pub struct ExperimentScript {
     /// Display title; the name if it has none.
     pub title: String,
     pub description: String,
-    /// Where it was copied from (`library:<path>` or `inline`).
-    pub origin: String,
-    /// The source text it ran with.
-    pub source: String,
+    /// Its file in the experiment's copy of the library, relative to
+    /// `<experiment>/scripts/`.
+    pub path: String,
+    /// SHA-256 (lowercase hex) of that file as copied.
+    pub sha256: String,
+    /// Absolute path of that file. The source text itself is not part of
+    /// the answer, which travels over the command queue (scripts never do):
+    /// readers that show it read this file.
+    pub file: String,
     /// When it was switched on, oldest first.
     pub runs: Vec<ScriptRun>,
     /// Its exported variables, in declaration order.
@@ -878,7 +885,9 @@ pub trait ControlService: Send + Sync {
     /// experiment (`NoExperiment` otherwise). 1–40 printable characters.
     fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()>;
 
-    /// Creates the experiment folder and its database, writes
+    /// Creates the experiment folder with a copy of the whole script library
+    /// (`<folder>/scripts/`, synced; the database records each file's path
+    /// and SHA-256) and its database, writes
     /// `state/current_experiment.json` and tells every reactor process
     /// (`join_experiment`). Fails with `ExperimentActive` if one is current,
     /// `ClockUnconfirmed` if the time is unconfirmed and not given.

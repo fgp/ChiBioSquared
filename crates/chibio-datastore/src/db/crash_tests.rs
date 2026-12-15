@@ -29,7 +29,7 @@ use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
 use rusqlite::{Connection, OpenFlags};
 
-use super::tests::{ckpt, dev, meta};
+use super::tests::{ckpt, create_db, dev, script_files};
 use super::*;
 
 const ENV_ROLE: &str = "CHIBIO_DB_CRASH_CHILD";
@@ -85,7 +85,7 @@ fn child_writer(db: &Path, device: &DeviceId, seed: u64) {
     assert_eq!(loaded.joined_at.is_some(), loaded.run_config.is_some());
     let rc = RunConfig {
         first_start: EpochMs(1),
-        scripts: vec![ScriptRow::new("w", "test", format!("// {device}"))],
+        scripts: vec![ScriptRow { name: "w".into(), path: script_files()[0].path.clone(), sha256: script_files()[0].sha256.clone() }],
     };
     let mut out = std::io::stdout();
     loop {
@@ -270,7 +270,7 @@ fn several_writers_killed_at_random() {
     let iters: usize = std::env::var("CHIBIO_DB_CRASH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
     let tmp = tempfile::tempdir().unwrap();
     let db = db_path(tmp.path());
-    drop(SupervisorDb::create(&db, &meta()).unwrap());
+    drop(create_db(&db));
     let mut rng = Rng(0x5eed_1234_abcd_0001);
     let mut roles: Vec<String> = DEVICES.iter().map(|d| d.to_string()).collect();
     roles.push("supervisor".into());

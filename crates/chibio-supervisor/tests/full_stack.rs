@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{
     ControlError, ControlService, CreateExperiment, ExportRequest, ProcessState, ReactorControl,
-    ReactorEntry, RunConfig, RunState, ScriptSource, ScriptSpec,
+    ReactorEntry, RunConfig, RunState, ScriptSpec,
 };
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
@@ -92,6 +92,27 @@ fn repo_scripts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts")
 }
 
+/// The test's script library at `dir`: the repository's scripts and the
+/// test's own (`test/thermostat.rhai`, `test/probe.rhai`). The supervisor
+/// copies it into the experiment, where the reactors read it.
+fn make_library(dir: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    copy(&repo_scripts(), dir);
+    std::fs::create_dir_all(dir.join("test")).unwrap();
+    std::fs::write(dir.join("test/thermostat.rhai"), THERMOSTAT_STUB).unwrap();
+    std::fs::write(dir.join("test/probe.rhai"), PROBE).unwrap();
+}
+
 fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let t0 = Instant::now();
     loop {
@@ -130,6 +151,7 @@ struct Stack {
     _tmp: tempfile::TempDir,
     sock: tempfile::TempDir,
     data: PathBuf,
+    library: PathBuf,
     ntp_flag: PathBuf,
     log_dir: PathBuf,
     sup: Option<Child>,
@@ -148,7 +170,10 @@ impl Stack {
         let data = tmp.path().join("data");
         let log_dir = tmp.path().join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
+        let library = tmp.path().join("library");
+        make_library(&library);
         Stack {
+            library,
             ntp_flag: tmp.path().join("ntp-synchronized"),
             _tmp: tmp,
             sock,
@@ -186,7 +211,7 @@ impl Stack {
             .arg("--data-dir")
             .arg(&self.data)
             .arg("--script-dir")
-            .arg(repo_scripts())
+            .arg(&self.library)
             .arg("--ntp-flag")
             .arg(&self.ntp_flag)
             .args([
@@ -324,24 +349,13 @@ fn pid_of(e: &ReactorEntry) -> u32 {
 }
 
 fn run_config() -> RunConfig {
-    let lib = |n: &str| ScriptSpec {
-        name: n.into(),
-        source: ScriptSource::Library {
-            path: format!("std/{n}.rhai"),
-        },
-    };
+    let spec = |n: &str, path: &str| ScriptSpec { name: n.into(), path: path.into() };
     RunConfig {
         scripts: vec![
-            ScriptSpec {
-                name: "thermostat".into(),
-                source: ScriptSource::Inline { code: THERMOSTAT_STUB.into() },
-            },
-            lib("chemostat"),
-            lib("od"),
-            ScriptSpec {
-                name: "probe".into(),
-                source: ScriptSource::Inline { code: PROBE.into() },
-            },
+            spec("thermostat", "test/thermostat.rhai"),
+            spec("chemostat", "std/chemostat.rhai"),
+            spec("od", "std/od.rhai"),
+            spec("probe", "test/probe.rhai"),
         ],
     }
 }
@@ -610,7 +624,12 @@ fn kill_tests() {
     assert_eq!(state.reactors.iter().map(|r| r.device.clone()).collect::<Vec<_>>(), [m0.clone(), m2.clone()]);
     let r = &state.reactors[0];
     let th = r.scripts.iter().find(|s| s.name == "thermostat").expect("thermostat");
-    assert!(th.source.contains("thermalized") && th.title == "Stub thermostat", "{}", th.title);
+    // Named by its file in the experiment's copy, which holds the source.
+    assert_eq!(th.path, "test/thermostat.rhai");
+    assert!(th.file.starts_with(&ended.path) && th.title == "Stub thermostat", "{} {}", th.file, th.title);
+    let source = std::fs::read_to_string(&th.file).unwrap();
+    assert!(source.contains("thermalized"));
+    assert_eq!(th.sha256, chibio_store_read::sha256_hex(source.as_bytes()));
     assert!(!th.runs.is_empty() && th.runs.iter().all(|x| x.off.is_some()), "{:?}", th.runs);
     assert_eq!(th.runs.last().unwrap().off_by.as_deref(), Some("experiment_end"));
     assert!(th.variables.iter().any(|v| v.name.as_str() == "thermostat.target" && v.meta.is_some()));

@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use chibio_api::control::RunConfig;
-use chibio_api::control::ScriptSource;
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{Owner, VarKind, VarMeta};
 use chibio_clock::{Clock, EpochMs, VirtualClock};
@@ -51,10 +50,7 @@ pub fn library_source(path: &str) -> String {
 
 /// The source of a script of a run configuration.
 pub fn source_of(spec: &chibio_api::control::ScriptSpec) -> String {
-    match &spec.source {
-        ScriptSource::Library { path } => library_source(path),
-        ScriptSource::Inline { code } => code.clone(),
-    }
+    library_source(&spec.path)
 }
 
 /// What one script declared.
@@ -82,7 +78,7 @@ pub fn config_of(names: &[&str]) -> RunConfig {
             let path = STD_SCRIPTS.iter().find(|(s, _)| s == n).unwrap_or_else(|| panic!("no std script {n}")).1;
             chibio_api::control::ScriptSpec {
                 name: n.to_string(),
-                source: ScriptSource::Library { path: path.to_string() },
+                path: path.to_string(),
             }
         })
         .collect();

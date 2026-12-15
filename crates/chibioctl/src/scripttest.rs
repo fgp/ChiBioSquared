@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chibio_api::control::{
-    ReactorControl, RunConfig, ScriptSource, ScriptSpec,
+    ReactorControl, RunConfig, ScriptSpec,
 };
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
@@ -26,6 +26,7 @@ use chibio_control::coordinator::trust::FixedTrust;
 use chibio_control::coordinator::datalink::LocalDatastore;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_control::library::ScriptLibrary;
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::SimBuilder;
@@ -83,16 +84,22 @@ pub fn run(o: Options) -> Result<bool> {
         let std = ["thermostat", "chemostat", "od", "turbidostat"];
         libs.splice(0..0, std.map(|n| format!("std/{n}.rhai")));
     }
+    // A temporary library: the library scripts asked for and the file under
+    // test (`test/<file name>`). The experiment is created from it as the
+    // supervisor creates one (copied, hashed, described), and the reactor
+    // reads the scripts from that copy: by path, as in a real run.
+    let dir = tempfile::tempdir()?;
+    let library = dir.path().join("library");
     for l in &libs {
-        scripts.push(ScriptSpec {
-            name: lib_name(l),
-            source: ScriptSource::Library { path: l.clone() },
-        });
+        let to = library.join(l);
+        std::fs::create_dir_all(to.parent().unwrap_or(&library))?;
+        std::fs::copy(o.script_dir.join(l), &to).with_context(|| format!("library script {l}"))?;
+        scripts.push(ScriptSpec { name: lib_name(l), path: l.clone() });
     }
-    scripts.push(ScriptSpec {
-        name: name.clone(),
-        source: ScriptSource::Inline { code },
-    });
+    let file_name = o.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{name}.rhai"));
+    std::fs::create_dir_all(library.join("test"))?;
+    std::fs::write(library.join("test").join(&file_name), code)?;
+    scripts.push(ScriptSpec { name: name.clone(), path: format!("test/{file_name}") });
     let names: Vec<String> = scripts.iter().map(|s| s.name.clone()).collect();
     let config = RunConfig { scripts };
 
@@ -126,13 +133,15 @@ pub fn run(o: Options) -> Result<bool> {
         .map(|d| d.device_id.clone())
         .context("the simulator has no reactor")?;
 
-    let dir = tempfile::tempdir()?;
     let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c.clone());
+    let loader = ScriptLibrary::new(&library).map_err(|e| anyhow::anyhow!("script loader: {e}"))?;
     let e = exps.create_experiment(
         "script test",
         start_wall,
         ClockTrust::Synced,
         BTreeMap::new(),
+        &library,
+        &|root, path| loader.describe(root, path),
     )?;
     exps.set_current(&e.folder, start_wall)?;
     // The datastore in this process: the coordinator sends its records
@@ -140,8 +149,7 @@ pub fn run(o: Options) -> Result<bool> {
     let ds = Datastore::new(c.clone(), DatastoreConfig::new(dir.path()));
     ds.open_experiment(&e.folder).map_err(|e| anyhow::anyhow!("datastore: {e}"))?;
     let db_path = exps.db_path(&e.folder);
-    let mut cfg = CoordinatorConfig::new(id.clone(), dir.path());
-    cfg.script_dir = o.script_dir.clone();
+    let cfg = CoordinatorConfig::new(id.clone(), dir.path());
     let coord = Coordinator::new(
         cfg,
         c.clone(),

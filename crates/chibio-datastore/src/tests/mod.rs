@@ -14,8 +14,8 @@ use chibio_store_read::{
     AppendBatch, DbReader, DeviceStart, ForcedCommit, ListenRequest, StatePublish, StreamItem,
 };
 
-use crate::db::tests::{DEV_A, DEV_B, ckpt_after, dev, meta, run_config, sample};
-use crate::db::{SupervisorDb, db_path};
+use crate::db::tests::{DEV_A, DEV_B, ckpt_after, create_db, dev, run_config, sample};
+use crate::db::db_path;
 use crate::items::{MAX_ITEM_BYTES, encoded_len};
 use crate::{Datastore, DatastoreConfig, Delivery, Item, Subscriber};
 
@@ -26,7 +26,7 @@ pub(crate) fn data_root(dir: &Path) -> DatastoreConfig {
     let cfg = DatastoreConfig::new(dir);
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(SupervisorDb::create(&p, &meta()).unwrap());
+    drop(create_db(&p));
     cfg
 }
 
@@ -510,7 +510,7 @@ fn forced_commits_join_and_leave() {
     // A join that fails (a run configuration that doesn't match its hash)
     // leaves nothing behind.
     let mut bad = rc.clone();
-    bad.scripts[0].source.push('x');
+    bad.scripts[0].sha256 = chibio_store_read::sha256_hex(b"other");
     let fc = |records: Vec<Record>, ck, run_config| ForcedCommit {
         device: dev(DEV_A),
         folder: FOLDER.into(),

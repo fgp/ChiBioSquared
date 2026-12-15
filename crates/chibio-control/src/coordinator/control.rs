@@ -88,7 +88,10 @@ impl ReactorControl for Coordinator {
     }
 
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        Ok(self.inner.check_config(&config).check)
+        // The experiment from the status cell, not the lifecycle lock: the
+        // check runs in any state and must not wait for a join or resume.
+        let folder = self.inner.status_experiment().ok_or(ControlError::NoExperiment)?.folder;
+        Ok(self.inner.check_config(&folder, &config)?.check)
     }
 
     fn join(&self, config: RunConfig) -> ControlResult<()> {
@@ -168,6 +171,11 @@ impl ReactorControl for Coordinator {
 }
 
 impl super::Inner {
+    /// The current experiment as the status shows it.
+    pub(crate) fn status_experiment(&self) -> Option<ExperimentRef> {
+        self.status.read().unwrap_or_else(|e| e.into_inner()).experiment.clone()
+    }
+
     /// `ReactorControl::status`; also what the state publisher sends.
     pub(crate) fn status_now(&self) -> ReactorStatus {
         let i = self;

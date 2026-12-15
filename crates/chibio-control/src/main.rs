@@ -67,9 +67,6 @@ struct Args {
     /// Datastore socket (default: <socket-dir>/datastore.sock).
     #[arg(long)]
     datastore_socket: Option<PathBuf>,
-    /// Script library (default: <data-dir>/scripts).
-    #[arg(long)]
-    script_dir: Option<PathBuf>,
     /// Do not ask the supervisor for the clock trust state; use only
     /// /run/systemd/timesync/synchronized.
     #[arg(long)]
@@ -165,9 +162,6 @@ fn main() -> anyhow::Result<()> {
     };
     let mut cfg = CoordinatorConfig::new(device.clone(), &args.data_dir);
     cfg.boot = BootClock::kernel();
-    if let Some(s) = args.script_dir {
-        cfg.script_dir = s;
-    }
     let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, datastore)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
     match coordinator.join_current() {

@@ -270,18 +270,17 @@ option 3).
   by the sender for a request, by the server (an error reply instead) for
   a reply.
 
-  The one exception is `experiment_state`, which carries every script's
-  source for every reactor (8 × 67 KB with the standard set). It's
-  committed data, so it moves out of the queue: the RPC service answers it
-  itself, reading the database with `chibio-store-read`, as the supervisor
-  does today and as the web reads history.
+  `experiment_state` is committed data, so it moves out of the queue in
+  phase B: the RPC service answers it itself, reading the database with
+  `chibio-store-read`, as the supervisor does today and as the web reads
+  history. It no longer carries script sources (decision of 2026-12-15,
+  section 12): only each script's path and hash in the experiment's copy.
 
-  The script library is transferred as paths (7.1), so it doesn't grow
+  Scripts never travel over the queue (user, 2026-12-15, section 12): the
+  library is transferred as paths (7.1), a `join` names scripts by path in
+  the experiment's copy of the library, and the run configuration in
+  `commit` and `open` carries names, paths and hashes. So no message grows
   towards the limit with the user's scripts.
-
-  A `join` with inline script sources above 64 KiB is refused. Inline
-  sources come from `chibioctl` for single scripts; the standard set is
-  attached by library path.
 * **Buffers, per link** (`SO_SNDBUF`, with `SO_SNDBUFFORCE` as root, set
   on both the connecting and the accepted socket):
 
@@ -714,7 +713,7 @@ The protocol of its §3.2 and §3.4 maps onto the queue as follows:
 | `append(device, folder, records, checkpoint?)` | `OneWay` | one-way; on `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
 | `open(device, folder) -> Loaded` | lane `store` | request |
-| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points |
+| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points; `run_config` (only at the join) is names, paths and hashes, never script text |
 | `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
 | `health`, `open_experiment`, `close_experiment` | `Inline` / lane `store` | from the supervisor |
 
@@ -867,6 +866,10 @@ HAL. Two calls give the declarations (user, 2026-12-15):
   the hash (a mismatch adds a warning comment at the top, see below). This
   is a tarpc call to outside
   clients, not a command-queue message, so it has no size limit.
+
+A reactor is joined with `ScriptSpec {name, path}`, a path in the
+experiment's copy; until phase B the supervisor's `library` and
+`script_info` list the library as before.
 
 The experiment's export (zip) contains the whole `scripts/` folder of the
 experiment (user, 2026-12-15).
@@ -1481,6 +1484,25 @@ RPC service's `scripts()` (parsed on every call), an experiment's from
 RPC server after WP13); the datalogger handles only the data stream, the
 RPC server all other database work and the experiment lifecycle, the
 supervisor only processes (7.4).
+
+**Scripts are never sent over the command queue, nor stored in the
+database** (user, 2026-12-15). When the supervisor creates an experiment
+it copies the whole script library into `<experiment>/scripts/` (paths
+kept, files and directories synced) and records, in the new database and
+in the same creation step, each copied file's path, SHA-256 and
+declarations (`ScriptInfo`, or the load error). A reactor joins by naming
+scripts by path in that copy; it reads the files there and checks each
+against the hash in the database (read-only). Only a join and a resume
+fail hard on a missing or altered file (the copy might be truncated): the
+join is refused, a resumed reactor does not run and shows the error in
+its status. Readers that hand out a script's text (the export, the web's
+script view) never fail because of it: they put a warning comment line on
+top of a file whose hash differs and a placeholder for a missing one. The
+run configuration (`ForcedCommit.run_config`, `Loaded.run_config`) holds
+names, paths and hashes; `ScriptSource::Inline` is gone, and `chibioctl`
+names library paths. Scripts added to the library later are not available
+to a running experiment. The hash is for paranoia: it should never
+mismatch.
 
 ### 12.1 The per-lease sequence number
 

@@ -29,7 +29,7 @@ fn an_unrenewed_session_expires_and_the_output_goes_safe() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("page-a");
-    c.join(inline(&[("heat", HEAT)])).unwrap();
+    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     rig.run_for(5.0);
     assert!(stir_level(&rig) > 0.0);
@@ -56,7 +56,7 @@ fn sessions_do_not_take_over_from_each_other() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let (a, b) = (session("a"), session("b"));
-    c.join(inline(&[("heat", HEAT)])).unwrap();
+    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     match c.manual_set(&b, &name("hw.stir.level"), Value::Float(0.2)) {
         Err(ControlError::ResourceBusy { resource, owner }) => {
@@ -122,7 +122,7 @@ fn a_script_taking_a_resource_over_ends_the_sessions_claim() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("a");
-    c.join(inline(&[("heat", HEAT)])).unwrap();
+    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
     c.manual_set(&a, &name("hw.pump1.dir"), Value::Int(0)).unwrap();
     assert_eq!(c.store().owner_of("pump1"), Some(Owner::Manual(a.clone())));
     c.activate_script("heat").unwrap();
@@ -170,7 +170,7 @@ fn a_restart_ends_the_sessions() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let a = session("a");
-    c.join(inline(&[("heat", HEAT)])).unwrap();
+    c.join(rig.scripts(&[("heat", HEAT)])).unwrap();
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     rig.run_for(3.0);
     rig.shutdown(c);
