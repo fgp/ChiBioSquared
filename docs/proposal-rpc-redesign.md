@@ -294,7 +294,7 @@ mailbox), hide peer death, need its own life cycle and wake-ups without
   | a health key in the stream (`hal/…`, `system/…`, `datalogger/…`) | 30–150 B, with a text at most about 1.2 KB | one small value per key (5.1), texts `MAX_EVENT_TEXT`; travels as an entry of the supervisor's `value` messages or a `Values` item |
   | HAL `wait_events` (`ActionEvents`) | at most about 2 KB | at most 16 completions per reply (about 120 B each); the rest come with the next call at once, as it continues after the last `seq` |
   | HAL `fault_list` | at most about 3.2 KB | at most 16 active faults (`fault_inject` refuses more; sim and tests only) |
-  | HAL `devices`, `scan` (and the supervisor's `rescan`) | one `ReactorInfo` per known device: **unbounded** | **open** (14): proposed as pages |
+  | HAL `devices`, `scan` (and the supervisor's `rescan`) | a `DeviceSummary` (device, slot, state, LED version; ~50 B) per slot, 8 slots: ~0.5 KB | the slot count; leases, outputs, pumps, pulses, heater lock and counters only in `info(device)` (≤ ~3.6 KB) |
   | datalogger `health` (liveness only: incarnation, healthy) | about 50 B | fixed fields; its health data are `datalogger/…` keys |
   | datalogger `flush` (`FlushReport`) | about 50 B per device | at most 32 devices listed, the rest counted |
   | `listen` request | about 80 B per device in `after` | the devices of one board; 32 fit |
@@ -2089,18 +2089,6 @@ WP10 alongside both phases
   (128 B), `MAX_META_TEXT` (512 B), `MAX_EVENT_TEXT` (1 KiB) and
   `CHECKPOINT_DELAY` (about 1 s); WP13b, after
   the size test measures the encodings.
-* **HAL `devices` and `scan` (and the supervisor's `rescan`) have no
-  bound**: one `ReactorInfo` (about 1 KB, up to about 3.5 KB) per device
-  the HAL knows, present or not, so two can exceed 4 KiB. Suggestion:
-  `devices` answers in pages (`devices(after: Option<DeviceId>)` filled
-  device by device below `MAX_MESSAGE`, with a flag for more); the cq
-  adapter loops over the pages, so the `Controller` trait and the
-  manager's tarpc API keep returning the whole list; `scan` answers the
-  slots and the time only, and its adapter reads the devices with
-  `devices` afterwards (not atomic with the scan; only for display).
-  Alternative: `devices` returns a short summary per device (id, slot,
-  state) and the detail comes from `info`, still paged. Needs the
-  user's choice (hal.md changes); WP3.
 * The exact keys of the system state (`hal/…`, `system/…`,
   `datalogger/…`); WP13a.
 * A reactor's readable name (`set_name`) is the manager's, per
@@ -2255,3 +2243,7 @@ The user's choices (all 2026-12-15):
 * The datalogger corrects tentative wall times once the clock is
   confirmed (from the supervisor's `system/time` keys and its own
   monotonic stamps); experiment time is never corrected. WP13b.
+* HAL `devices()` returns a `DeviceSummary` per slot (device, slot,
+  state, LED version), and `scan()` the slots and the summaries; the
+  live detail (leases, outputs, pumps, pulses, heater lock, counters)
+  only in `info(device)`. hal.md changes accordingly; WP3.

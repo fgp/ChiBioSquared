@@ -680,7 +680,7 @@ is `Inline` or `Deferred` (proposal 4.5, "The HAL has no lane").
 
 | Id | Method | Class | Kind | Deadline | Seq |
 |---|---|---|---|---|---|
-| 1 | `devices() -> Vec<ReactorInfo>` | Inline | read | DEFAULT | |
+| 1 | `devices() -> Vec<DeviceSummary>` | Inline | read | DEFAULT | summary per slot (device, slot, state, LED version); detail via `info` |
 | 2 | `scan() -> ScanResult` | Deferred(hal-maint) | mutate | SCAN | |
 | 3 | `health() -> HalHealth` | Inline | read | DEFAULT | |
 | 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
