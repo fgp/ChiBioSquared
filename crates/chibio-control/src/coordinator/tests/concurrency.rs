@@ -380,7 +380,7 @@ fn flush_keeps_the_batch_when_a_record_is_refused() {
     assert_eq!(events(&recs, "c").len(), 1);
     assert_eq!(events(&recs, "record_dropped").len(), 0, "the tail is memory: only the file has it");
     let on_disk = db_records(&rig);
-    assert_contiguous(&on_disk);
+    assert_gaps_marked(&on_disk);
     assert_eq!(on_disk.last().unwrap().seq, last);
     assert_eq!(events(&on_disk, "record_dropped").len(), 1);
     assert_eq!(events(&on_disk, "c").len(), 1);

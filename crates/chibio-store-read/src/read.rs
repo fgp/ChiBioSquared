@@ -42,7 +42,7 @@ pub struct DeviceInfo {
 }
 
 /// A script snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptRow {
     pub name: String,
     /// Where it was copied from (information only).
@@ -61,7 +61,7 @@ impl ScriptRow {
 
 /// The run configuration of a device in the experiment, written once at the
 /// join.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunConfig {
     pub first_start: EpochMs,
     pub scripts: Vec<ScriptRow>,
@@ -70,7 +70,7 @@ pub struct RunConfig {
 
 /// A segment of a device's stream with its clock correction state
 /// (docs/design.md, "Experiment time and segments").
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SegmentInfo {
     pub segment: u32,
     /// The segment's records were written with an unconfirmed clock.
@@ -89,9 +89,28 @@ pub fn dev_of(conn: &Connection, device: &DeviceId) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// The highest `seq` the database accounts for (0 = none): the newest
+/// record's `seq`, or, if that is a `records_lost` marker, the end of its gap
+/// (the marker's `seq` is the *first* missing one). The next record of the
+/// stream gets a higher `seq`.
 pub fn last_seq(conn: &Connection, dev: i64) -> Result<u64> {
-    let s: Option<i64> = conn.query_row("SELECT max(seq) FROM records WHERE dev = ?1", [dev], |r| r.get(0))?;
-    Ok(s.unwrap_or(0) as u64)
+    let row: Option<(i64, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT seq, event, data FROM records WHERE dev = ?1 ORDER BY seq DESC LIMIT 1",
+            [dev],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((seq, event, data)) = row else { return Ok(0) };
+    let seq = seq as u64;
+    if event.as_deref() != Some(chibio_api::data::events::RECORDS_LOST) {
+        return Ok(seq);
+    }
+    // A marker whose data does not parse covers only itself.
+    let to = data
+        .and_then(|d| serde_json::from_str::<chibio_api::data::RecordsLost>(&d).ok())
+        .map_or(seq, |g| g.to);
+    Ok(seq.max(to))
 }
 
 /// Records of `dev` with `seq > after`, in `seq` order, at most `limit`.

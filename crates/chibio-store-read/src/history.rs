@@ -10,17 +10,21 @@
 //! The range is found with the index `records_t_exp (dev, t_exp)`;
 //! clock corrections (docs/design.md, "Provisional timestamps and clock corrections") are applied from the `segments` table.
 //!
-//! The database lags the reactor by up to one flush interval (60 s). The
-//! reactor adds its uncommitted tail to the same [`Buckets`] (docs/design.md,
-//! "Variable history and live updates"), so a caller never sees the lag; this module is an implementation
-//! detail of the backend (`chibio-web` does not call it).
+//! The database lags the reactor by up to one commit interval (60 s).
+//! [`history_with`] adds the records a caller holds in memory (the
+//! reactor's tail today, the datastore's uncommitted records for the web
+//! later) to the same [`Buckets`] (docs/design.md, "Variable history and live
+//! updates"), so a caller never sees the lag.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use chibio_api::control::HistoryQuery;
+use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
+use chibio_api::vars::Value;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, params, params_from_iter};
 pub use chibio_api::control::{HistoryRange, RangePoint, RangeSeries};
@@ -350,4 +354,60 @@ pub fn history_buckets_with(
         (cur_t, cur_seq) = (last_t, last_seq_in_chunk);
     }
     Ok((db_last_seq, corrections))
+}
+
+/// The range and buckets of `query`; `newest` is the end of the recorded data
+/// (the default of `to_t_exp`).
+fn query_buckets(query: &HistoryQuery, newest: Option<f64>) -> Result<Buckets> {
+    let from = query.from_t_exp.unwrap_or(0.0);
+    let to = query.to_t_exp.unwrap_or_else(|| newest.filter(|t| *t > from).unwrap_or(from + 1.0));
+    Buckets::new(&query.names, from, to, query.max_points as usize)
+}
+
+/// Variable history of `device` for `query`: the committed samples from the
+/// database, plus the samples of `recent` whose `seq` is above the
+/// database's highest, in the same buckets.
+///
+/// `recent` are the records the caller holds in memory that may not be
+/// committed yet (oldest first; committed ones among them are harmless).
+/// Take them *before* calling this: the database's highest `seq` is then at
+/// least that of the last commit they saw, and the split is by `seq`, so a
+/// commit in between neither loses nor doubles a value. Gaps in `seq` don't
+/// matter. Clock corrections (`clock_confirmed` / `clock_unresolved`) still
+/// in `recent` are applied to the committed samples too. With `recent`
+/// empty this is the database alone (an ended experiment).
+pub fn history_with(db_path: &Path, device: &DeviceId, query: &HistoryQuery, recent: &[Record]) -> Result<HistoryRange> {
+    let newest = match query.to_t_exp {
+        Some(_) => None,
+        None => {
+            let db = last_sample_t_exp(db_path, device)?;
+            let mem = recent.iter().rev().find(|r| matches!(r.body, RecordBody::Sample { .. })).map(|r| r.t_exp);
+            match (db, mem) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
+    };
+    let mut b = query_buckets(query, newest)?;
+    let (db_last, corr) = history_buckets(db_path, device, &mut b, &ReadLimits::default(), recent)?;
+    let mut last = db_last;
+    for r in recent.iter().filter(|r| r.seq > db_last) {
+        last = last.max(r.seq);
+        let RecordBody::Sample { values } = &r.body else { continue };
+        let (t, state) = corr.apply_t_exp(r.t_tentative, r.segment, r.t_exp);
+        for (name, v) in values {
+            let (Some(i), Some(x)) = (b.series_of(name), numeric(v)) else { continue };
+            b.add(i, x, t, state);
+        }
+    }
+    Ok(b.finish(last))
+}
+
+/// Numeric view of a value: ints and floats, booleans as 0/1 (as in the
+/// database); strings are not plotted.
+pub fn numeric(v: &Value) -> Option<f64> {
+    match v {
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        v => v.as_f64(),
+    }
 }

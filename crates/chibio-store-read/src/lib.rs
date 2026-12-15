@@ -4,14 +4,17 @@
 //! The read code that the CSV export and the reactor's record queries use,
 //! in a crate of its own, so that it can be used without linking the control
 //! runtime (docs/design.md, "Readers"). The write side
-//! (`SupervisorDb`, `ReactorDb`, the schema) stays in `chibio-control`.
+//! (`SupervisorDb`, `ReactorDb`, the schema) is in `chibio-datastore`'s
+//! `db` module. The datastore's protocol types are here ([`datastore`]), so
+//! that its clients need not link it.
 //!
 //! | Item | Content |
 //! |---|---|
 //! | [`DbReader`] | a read-only connection: experiment row, devices, records (filtered, forward or backward), segments, run configuration |
 //! | [`corrections`] | [`ClockCorrections`]: applying `clock_confirmed` / `clock_unresolved` |
 //! | [`checkpoint`] | the stored controller checkpoint (compressed JSON, one row per device): [`read_checkpoint`] |
-//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range |
+//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range; [`history_with`]: the same plus records held in memory |
+//! | [`datastore`] | the datastore's protocol types: [`AppendBatch`], [`StreamItem`], [`Loaded`], ... |
 //!
 //! # Reader rules (docs/design.md, "Readers")
 //! A reader must never hold up the writers or let the WAL grow: every query
@@ -25,6 +28,7 @@
 pub mod checkpoint;
 pub mod corrections;
 mod convert;
+pub mod datastore;
 pub mod history;
 mod read;
 
@@ -39,9 +43,13 @@ pub use convert::{
 };
 pub use checkpoint::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint, read_checkpoint};
 pub use corrections::{ClockCorrections, CorrectedTime, TimeState};
+pub use datastore::{
+    AppendBatch, CommitReport, DatastoreHealth, DeviceHealth, DeviceStart, ForcedCommit, ListenRequest, Loaded,
+    LoadedCheckpoint, ScriptStateMap, StatePublish, StreamItem, SystemPublish,
+};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
-    last_sample_t_exp,
+    history_with, last_sample_t_exp,
 };
 pub use read::{
     DbReader, DeviceInfo, ExperimentMeta, RunConfig, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,

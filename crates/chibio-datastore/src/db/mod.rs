@@ -1,4 +1,6 @@
-//! SQLite storage of an experiment (docs/design.md, "The experiment database").
+//! The write side of the experiment database (docs/design.md, "The
+//! experiment database"), without the control runtime: the datastore, the
+//! reactor (until it sends to the datastore) and the supervisor use it.
 //!
 //! One shared database `experiments/<folder>/experiment.sqlite` per
 //! experiment ([`db_path`]):
@@ -6,8 +8,9 @@
 //! | Handle | Process | Writes |
 //! |---|---|---|
 //! | [`SupervisorDb`] | supervisor | creates the file; the `experiment` row, `devices.name`; the durability tick |
-//! | [`ReactorDb`] | one reactor process per device | its own rows: device registration, run config, scripts, records, segments, checkpoints |
-//! | [`DbReader`] | anyone | nothing (read-only connection) |
+//! | [`ExperimentDb`] | the datastore | the device rows of every device in one transaction: device registration, run config, scripts, records, segments, checkpoints |
+//! | [`ReactorDb`] | one reactor process per device (until WP5) | the same rows of its own device |
+//! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!
 //! # Durability
 //! Every read-write connection uses `journal_mode=WAL`, `synchronous=NORMAL`
@@ -36,7 +39,7 @@ mod supervisor;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
@@ -48,14 +51,15 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-pub(crate) use convert::validate_record;
+pub use convert::{sanitize_record, validate_record};
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
     BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Result, RunConfig, ScriptRow, SegmentInfo, VType,
     json_err,
 };
 pub use chibio_store_read::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint};
-pub use reactor::{Commit, CommitReport, Loaded, LoadedCheckpoint, ReactorDb};
+pub use chibio_store_read::{CommitReport, Loaded, LoadedCheckpoint};
+pub use reactor::{Commit, ExperimentDb, ReactorDb};
 pub use supervisor::{SupervisorDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};
 use chibio_store_read::{check_header, wal_bytes};
 
@@ -79,7 +83,7 @@ pub fn db_path(experiment_dir: &Path) -> PathBuf {
 /// Opens an existing database read-write (never creates it) and sets the
 /// connection pragmas. Checks `application_id` and that the version is
 /// [`schema::SCHEMA_VERSION`].
-pub(crate) fn open_rw(path: &Path) -> Result<Connection> {
+pub fn open_rw(path: &Path) -> Result<Connection> {
     if !path.exists() {
         return Err(DbError::NotFound(path.to_path_buf()));
     }
@@ -100,7 +104,7 @@ pub(crate) fn open_rw(path: &Path) -> Result<Connection> {
 }
 
 /// `PRAGMA wal_checkpoint(<mode>)`.
-pub(crate) fn wal_checkpoint(conn: &Connection, mode: &str) -> Result<TickReport> {
+pub fn wal_checkpoint(conn: &Connection, mode: &str) -> Result<TickReport> {
     let (busy, log, ckpt): (i64, i64, i64) =
         conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(TickReport { busy: busy != 0, wal_frames: log, checkpointed: ckpt })

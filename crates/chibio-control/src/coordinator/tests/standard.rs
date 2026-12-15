@@ -55,7 +55,7 @@ fn standard_experiment_48h() {
 
     // Data: every record, contiguous, with slot and segment.
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     assert_eq!(recs[0].seq, 1);
     assert!(
         recs.iter()

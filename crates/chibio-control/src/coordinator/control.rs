@@ -156,20 +156,9 @@ impl ReactorControl for Coordinator {
             .as_ref()
             .map(|e| e.folder.clone())
             .ok_or(ControlError::NoExperiment)?;
-        let recent = i.sink.tail_newer(i.sink.last_flushed_seq());
-        let newest = recent
-            .iter()
-            .rev()
-            .find(|r| matches!(r.body, RecordBody::Sample { .. }))
-            .map(|r| r.t_exp);
-        let sink = &i.sink;
-        let newer = |after: u64| sink.tail_newer(after);
-        history::with_tail(
-            &i.exps.db_path(&folder),
-            &i.device,
-            &query,
-            &history::Tail { newest_t_exp: newest, newer: &newer },
-        )
+        // The whole tail, taken before the database is read (see `history_with`).
+        let recent = i.sink.tail_newer(0);
+        chibio_store_read::history_with(&i.exps.db_path(&folder), &i.device, &query, &recent).map_err(history::err)
     }
 
     fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates> {

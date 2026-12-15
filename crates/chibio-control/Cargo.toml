@@ -18,6 +18,7 @@ chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-rpc = { workspace = true }
 chibio-store-read = { workspace = true }
+chibio-datastore = { workspace = true }
 rhai = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }

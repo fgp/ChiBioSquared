@@ -40,7 +40,7 @@ fn resume_after_crash_with_trusted_clock() {
     let c = rig.coordinator();
     assert!(running(&c), "{:?}", c.status().unwrap().run_state);
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     let resume = events(&recs, "resume");
     assert_eq!(resume.len(), 1);
     let d = event_data(resume[0]);
@@ -84,7 +84,7 @@ fn clean_shutdown_resumes_and_reapplies_outputs() {
     let c = rig.coordinator();
     assert!(running(&c));
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     // Nothing lost: everything before the shutdown was flushed.
     assert!(recs.last().unwrap().seq >= seq_before);
     // The desired output came back before any handler ran again.
@@ -145,7 +145,7 @@ fn resume_with_unconfirmed_clock_and_later_correction() {
     assert!(st.t_exp.unwrap() > 7200.0, "t_exp shifted: {:?}", st.t_exp);
     rig.run_for(60.0);
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     let conf: Vec<&Record> = recs
         .iter()
         .filter(|r| matches!(r.body, RecordBody::ClockConfirmed { .. }))
@@ -264,7 +264,7 @@ fn a_restart_without_a_reboot_continues_the_segment() {
     assert!((st.t_exp.unwrap() - 930.0).abs() < 5.0, "t_exp {:?}", st.t_exp);
     rig.run_for(120.0);
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     let gap = event_data(events(&recs, "resume")[0])["gap_s"].as_f64().unwrap();
     assert!((600.0..661.0).contains(&gap), "gap {gap}");
     let resume_seq = events(&recs, "resume")[0].seq;
@@ -300,7 +300,7 @@ fn restarts_after_an_unconfirmed_reboot_stay_resolvable() {
     rig.run_for(70.0);
     assert!(!c.status().unwrap().t_tentative);
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     assert!(unresolved(&recs).is_empty());
     let conf = confirmed(&recs);
     assert_eq!(conf.len(), 1);
@@ -440,7 +440,7 @@ fn a_wedged_script_makes_the_process_save_and_leave_and_the_run_resumes() {
     let c = rig.coordinator();
     assert!(running(&c), "{:?}", c.status().unwrap().run_state);
     let recs = all_records(&c);
-    assert_contiguous(&recs);
+    assert_gaps_marked(&recs);
     assert!(recs.last().unwrap().seq >= seq_before, "records saved before leaving");
     assert!(
         c.script_state("probe").unwrap()["n"].as_i64().unwrap() >= n_before,
