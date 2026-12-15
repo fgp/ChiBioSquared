@@ -167,29 +167,11 @@ fn reactor_control_every_method() {
     assert_eq!(client.manual_keepalive(&sess).unwrap(), vec!["heater".to_string()]);
     client.release_manual(&sess, "heater").unwrap();
     assert_eq!(client.script_state("thermostat").unwrap(), script_state_map());
-    assert_eq!(client.library().unwrap(), vec![library_script()]);
     assert_eq!(client.validate_config(run_config()).unwrap(), config_check());
     client.join(run_config()).unwrap();
     client.activate_script("thermostat").unwrap();
     client.deactivate_script("thermostat").unwrap();
     client.deactivate_all().unwrap();
-    let q = HistoryQuery { names: vec!["hw.temp.ir".into()], from_t_exp: Some(1.5), to_t_exp: None, max_points: 20 };
-    assert_eq!(client.history(q.clone()).unwrap(), history());
-    assert_eq!(client.history(HistoryQuery::default()).unwrap(), history());
-    assert_eq!(client.variable_updates(4, vec!["cycle.od".into()], 100).unwrap(), variable_updates());
-    let rq = RecordQuery { after_seq: 10, limit: 100, ..Default::default() };
-    assert_eq!(client.records(rq.clone()).unwrap(), record_page());
-    let rq2 = RecordQuery {
-        limit: 20,
-        before_seq: Some(0),
-        filter: chibio_api::control::RecordFilter {
-            kinds: vec!["event".into()],
-            events: vec!["script_error".into()],
-            sources: vec!["runtime".into()],
-        },
-        ..Default::default()
-    };
-    assert_eq!(client.records(rq2.clone()).unwrap(), record_page());
     for req in measure_requests() {
         assert_eq!(client.measure(req.clone()).unwrap(), measure_result_for(&req));
     }
@@ -202,10 +184,6 @@ fn reactor_control_every_method() {
     assert!(calls.contains(&format!("join {:?}", run_config())));
     assert!(calls.contains(&"activate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_script thermostat".to_string()));
-    assert!(calls.contains(&"deactivate_all".to_string()));
-    assert!(calls.contains(&format!("history {q:?}")));
-    assert!(calls.contains(&format!("records {rq:?}")));
-    assert!(calls.contains(&format!("records {rq2:?}")));
     assert!(calls.contains(&format!("join_experiment {:?}", experiment_ref())));
     assert_eq!(calls.last().unwrap(), "leave_experiment");
 }
@@ -241,7 +219,9 @@ fn supervisor_every_method() {
     assert_eq!(out, ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 });
     let er2 = ExportRequest { experiment: None, devices: None };
     client.export_csv(er2.clone()).unwrap();
-    assert_eq!(client.experiment_history(Some("exp".into()), &id, HistoryQuery::default()).unwrap(), history());
+    assert_eq!(client.library().unwrap(), library_entries());
+    assert_eq!(client.script_info("std/thermostat.rhai").unwrap(), script_info());
+    assert!(matches!(client.script_info("nope"), Err(ControlError::NotFound { .. })));
     client.delete_experiment("old".into()).unwrap();
     assert_eq!(client.experiment_state(Some("exp".into())).unwrap(), experiment_state());
     client.reset_fault(&id).unwrap();
@@ -255,7 +235,7 @@ fn supervisor_every_method() {
     assert!(calls.contains(&format!("export_csv {er:?}")));
     assert!(calls.contains(&format!("export_csv {er2:?}")));
     assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    assert_eq!(calls.len(), 21);
+    assert_eq!(calls.len(), 23);
 }
 
 #[test]

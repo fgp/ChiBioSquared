@@ -6,9 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chibio_api::control::{
-    ControlResult, HistoryQuery, HistoryRange, LibraryScript, ReactorControl, RecordPage, RecordQuery, VariableUpdates,
-};
+use chibio_api::control::{ControlResult, ReactorControl};
 
 use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 
@@ -16,13 +14,6 @@ crate::reactor_methods!(crate::service);
 
 fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
     r.map_err(CqCallError::into_domain)
-}
-
-/// The answer of the `ReactorControl` methods that are no longer on the
-/// command queue (docs/rpc-methods.md: they move to the datastore and the
-/// supervisor in WP5, and leave the trait then).
-pub(crate) fn not_on_the_queue<T>(method: &str) -> ControlResult<T> {
-    Err(ControlError::Internal { message: format!("{method}: not on the command queue") })
 }
 
 /// A reactor process over the command queue: implements
@@ -93,9 +84,6 @@ impl ReactorControl for ReactorClient {
     fn join(&self, config: RunConfig) -> ControlResult<()> {
         domain(self.client.join(config, None))
     }
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        not_on_the_queue("library")
-    }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         domain(self.client.validate_config(config, None))
     }
@@ -107,15 +95,6 @@ impl ReactorControl for ReactorClient {
     }
     fn deactivate_all(&self) -> ControlResult<()> {
         domain(self.client.deactivate_all(None))
-    }
-    fn history(&self, _query: HistoryQuery) -> ControlResult<HistoryRange> {
-        not_on_the_queue("history")
-    }
-    fn variable_updates(&self, _after_seq: u64, _names: Vec<String>, _limit: u32) -> ControlResult<VariableUpdates> {
-        not_on_the_queue("variable_updates")
-    }
-    fn records(&self, _query: RecordQuery) -> ControlResult<RecordPage> {
-        not_on_the_queue("records")
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         domain(self.client.measure(request, None))

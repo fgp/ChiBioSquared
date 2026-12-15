@@ -263,7 +263,7 @@ pub fn run_config() -> RunConfig {
     }
 }
 
-pub fn library_script() -> LibraryScript {
+pub fn script_info() -> ScriptInfo {
     let opt = VarMeta {
         name: vn("cycle.mode"),
         kind: VarKind::Input,
@@ -288,9 +288,7 @@ pub fn library_script() -> LibraryScript {
         plot: None,
         overview: false,
     };
-    LibraryScript {
-        name: "cycle".into(),
-        path: "std/cycle.rhai".into(),
+    ScriptInfo {
         title: "Cycle".into(),
         description: "The cycle".into(),
         standard: true,
@@ -299,6 +297,13 @@ pub fn library_script() -> LibraryScript {
         exports: vec![opt.clone(), VarMeta { kind: VarKind::Output, name: vn("cycle.od"), choices: Vec::new(), ..opt }],
         error: None,
     }
+}
+
+pub fn library_entries() -> Vec<LibraryEntry> {
+    vec![
+        LibraryEntry { path: "std/thermostat.rhai".into(), name: "thermostat".into(), mtime: EpochMs(1_796_743_800_123) },
+        LibraryEntry { path: "mine/cycle.rhai".into(), name: "cycle".into(), mtime: EpochMs(5) },
+    ]
 }
 
 pub fn config_check() -> ConfigCheck {
@@ -758,10 +763,6 @@ impl ReactorControl for FakeReactorControl {
         self.beh.enter(format!("script_state {script}"))?;
         Ok(script_state_map())
     }
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        self.beh.enter("library".into())?;
-        Ok(vec![library_script()])
-    }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         self.beh.enter(format!("validate_config {config:?}"))?;
         Ok(config_check())
@@ -777,18 +778,6 @@ impl ReactorControl for FakeReactorControl {
     }
     fn deactivate_all(&self) -> ControlResult<()> {
         self.beh.enter("deactivate_all".into())
-    }
-    fn history(&self, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        self.beh.enter(format!("history {query:?}"))?;
-        Ok(history())
-    }
-    fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates> {
-        self.beh.enter(format!("variable_updates {after_seq} {names:?} {limit}"))?;
-        Ok(variable_updates())
-    }
-    fn records(&self, query: RecordQuery) -> ControlResult<RecordPage> {
-        self.beh.enter(format!("records {query:?}"))?;
-        Ok(record_page())
     }
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         self.beh.enter(format!("measure {request:?}"))?;
@@ -877,14 +866,16 @@ impl ControlService for FakeSupervisor {
         self.beh.enter(format!("export_csv {request:?}"))?;
         Ok(ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 })
     }
-    fn experiment_history(
-        &self,
-        experiment: Option<String>,
-        device: &DeviceId,
-        query: HistoryQuery,
-    ) -> ControlResult<HistoryRange> {
-        self.beh.enter(format!("experiment_history {experiment:?} {device} {query:?}"))?;
-        Ok(history())
+    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
+        self.beh.enter("library".into())?;
+        Ok(library_entries())
+    }
+    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
+        self.beh.enter(format!("script_info {path}"))?;
+        if path == "nope" {
+            return Err(ControlError::NotFound { what: path.into() });
+        }
+        Ok(script_info())
     }
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
         self.beh.enter(format!("reset_fault {device}"))
