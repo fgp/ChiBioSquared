@@ -126,7 +126,7 @@ phase B; until then the supervisor keeps it. Lanes: `api`, `experiment`.
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT |
 | 30 | `library() -> Vec<LibraryEntry>` | Lane(api) | read | DEFAULT; removed in phase B (`sysconfig`) |
-| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; removed in phase B (the reactors write declarations to the database) |
+| 31 | `script_info(path) -> ScriptInfo` | Lane(api) | read | DEFAULT; moves to the RPC service in phase B (`chibio-script`) |
 
 Removed (ids free): `experiment_history`.
 
@@ -147,7 +147,6 @@ the datastore's own thread, not a lane.
 | 2 | `append(AppendBatch)` | OneWay | — | — | reactor |
 | 3 | `publish(StatePublish)` | OneWay | — | — | reactor |
 | 4 | `publish_system(SystemPublish)` | OneWay | — | — | supervisor |
-| 5 | `script_info(ScriptDeclarations)` (phase B) | OneWay | — | — | reactor |
 | 10 | `open(device, folder) -> Loaded` | Lane(store) | always | STOP | reactor |
 | 11 | `commit(ForcedCommit) -> CommitReport` | Lane(store) | always | STOP | reactor |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | supervisor |
@@ -209,6 +208,7 @@ settings are kept apart (user, 2026-12-15):
 | Method | Content |
 |---|---|
 | `sysconfig() -> SysConfig` | `{data_root, library_root, library: Vec<LibraryEntry>, datastore_socket}`: system-wide only |
+| `script_info(path) -> ScriptInfo` | a library or experiment script's declarations, parsed by the RPC service with `chibio-script`, cached per file |
 | `experiment_config(experiment) -> ExperimentConfig` | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}`: the experiment's copy of the library |
 | `experiment_state(experiment) -> ExperimentState` | read from the database with `chibio-store-read`, by the RPC service itself |
 
