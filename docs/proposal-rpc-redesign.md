@@ -1001,7 +1001,14 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
   processes, then asks the RPC server to continue the current experiment,
   and the RPC server sends the join messages as after a create. The outputs
   are off for those few seconds and the stirrer goes through its spin-up
-  again; accepted. The adoption code goes.
+  again; accepted. The adoption code goes. Because the HAL stops too, the
+  watchdog pin stops toggling and the reactors lose power (hal.md, "a
+  clean HAL shutdown"): a supervisor death is a power cycle of all
+  reactors, followed by boot-wait, scan and re-initialisation. Accepted
+  and signed off by the user (2026-12-15, review finding B1): a crash of
+  the small supervisor is not expected, the cut lasts seconds, and after
+  something that odd a harder reset is welcome. This is the one deliberate
+  exception to "no new power cuts".
 * *Children die with the supervisor* (user, 2026-12-15), also outside
   systemd: the supervisor creates one pipe at start and keeps its write
   end; every child inherits the read end (and only that; `CLOEXEC` on
