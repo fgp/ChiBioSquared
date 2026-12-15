@@ -1,7 +1,8 @@
 # Proposal: a command queue between the stack's processes
 
-Status: proposal for discussion, 2026-12-15, revised after an independent
-review (section 13). It works out the user's draft (`docs/rpc-redesign.txt`)
+Status: **signed off by the user on 2026-12-15** (decisions in section 12),
+after an independent review (section 13). Implementation follows
+section 11. It works out the user's draft (`docs/rpc-redesign.txt`)
 and gives an implementation plan. It isn't implemented. It changes shared contracts (`chibio-api`, `chibio-rpc`,
 design.md §2, §3, §7, §9, hal.md), so it needs the user's sign-off before
 any work starts.
@@ -563,10 +564,9 @@ This narrows the open issue "A stale 'on' can still overtake a newer
     `release_manual` on the urgent lane);
   - a stall shorter than the 30 s deadline.
 
-The open issue's own fix, a per-lease sequence number in
-`set_outputs`, `run_pump` and `pulse`, is cheap now that the header is
-ours. It stays a separate decision (docs/todos.md), since it adds a
-rejection case to the HAL.
+The open issue's own fix, a per-lease sequence number in the output
+requests, closes the rest for the HAL. It is part of WP3 (decision Q6,
+12.1).
 
 **Replies from other threads.** `Responder` holds an `Arc<Conn>` that owns
 the fd (`OwnedFd`) and the request id; raw fd numbers are never kept, so a
@@ -909,9 +909,9 @@ exceptions:
   `--data-dir`, as `export` does) plus the subscription.
 * `chibioctl watch` (new) prints the subscription.
 
-When the RPC service is down, `chibioctl --direct` uses the cq clients
-directly. That is for diagnosis on the device, as `chibio-hal-client` is
-today. See Q2.
+When the RPC service is down, `chibioctl` can't reach the stack (no
+`--direct` mode for now, decision Q2). `chibio-hal-client` talks to the
+HAL over cq for diagnosis.
 
 ## 8. Threads, before and after
 
@@ -1236,6 +1236,8 @@ Done when:
 
 **WP3 HAL on cq.** Opus.
 * `HalCore`:
+  - the per-lease sequence number (12.1), with its check of every lease
+    holder;
   - the completion forms (5.5): re-routing from the job, the synchronous
     wrappers on the `Clock`;
   - `wait_events` with `Responder`s in the `EventHub`, expiring on
@@ -1274,7 +1276,7 @@ HAL until WP3 lands.
   - the absolute deadline from the tarpc request;
   - adoption by the supervisor.
 * The web and `chibioctl` point at the RPC service's sockets; their commands
-  and routes are unchanged. `chibioctl --direct` (Q2).
+  and routes are unchanged.
 * Tests:
   - `chibio-web/tests` against fakes served over cq through the RPC service;
   - the RPC service stopped (`SIGSTOP`) with a `manual_set` buffered: it
@@ -1330,45 +1332,63 @@ V0 ─► WP0 ─► WP1 ─┬─► WP2 ────────────�
 WP10 alongside both phases
 ```
 
-## 12. Questions for the user
+## 12. Decisions
 
-* **Q1 Watchdog.** The draft names the watchdog as a party that talks to
-  the HAL. Today it is a thread inside the HAL, gated on the HAL's own
-  health. Is a separate watchdog process meant: one that toggles the pin
-  and asks the HAL over cq whether it is alive?
-  - **Against it:** the pin is owned by the HAL process (I2C and GPIO
-    stay in one process), and any new reason to stop toggling is a new
-    way to cut power to every reactor.
-  - **Proposed:** keep the watchdog in the HAL, unchanged; no new link
-    and no new gate condition (section 4).
-* **Q2 RPC service.**
-  - **A process of its own (proposed),** as the draft asks: it keeps
-    outside load away from the supervisor and survives a supervisor
-    restart. Running it inside the supervisor would save a process and a
-    hop.
-  - **Or no RPC service:** the web and `chibioctl` could speak cq directly to
-    the `.ext.sock` listeners. They are Rust. That drops a process and a
-    hop, but outside clients would then use the stack's protocol, against
-    the draft.
-  - **`chibioctl --direct`** for diagnosis when the RPC service is down:
-    proposed yes.
-* **Q3 Supervisor health on the board.** Should the supervisor publish
-  its health and the reactor list to the datastore? The web would then
-  poll nothing at all, and the `gone` event gets a source. Proposed: yes,
-  in WP5.
-* **Q4 Codec.** MessagePack with named fields everywhere (proposed), or
-  postcard with separate wire types for the HAL's hot calls? The
-  measurements say the codec is a few percent of a call. V0 checks this
-  on the device.
-* **Q5 Order of work.** Phase A (transport, datastore, subscription) first,
-  measured on the device-sim before phase B (HAL, reactors, supervisor,
-  RPC service): proposed. Or the draft's order, the HAL path first?
-* **Q6 Stale-on fix.** Add the per-lease sequence number of the open issue
-  to the HAL now that the header is ours? It would add a rejection case to
-  the HAL ("stale request"), which is why it isn't part of this proposal.
-* **Q7 Device spike V0.** May the one-day benchmark on the device run
-  after the current experiment? It uses no actuators and doesn't take the
-  hardware lock.
+The user signed the design off on 2026-12-15, phase 0 included, with these
+answers:
+
+| # | Question | Decision |
+|---|---|---|
+| Q1 | A separate watchdog process? | No: the watchdog stays a thread in the HAL, unchanged, with no new gate condition |
+| Q2 | The RPC service as its own process; `chibioctl --direct`? | Its own process, `chibio-rpc`. No `--direct` mode for now |
+| Q3 | Supervisor health and reactor list through the datastore? | Yes |
+| Q4 | Codec | MessagePack with named fields |
+| Q5 | Order of work | Phase A (transport, datastore, subscription) first, measured, then phase B |
+| Q6 | Per-lease sequence number in the HAL | Yes, if it adds no new issues: see 12.1 |
+| Q7 | One-day benchmark on the device (V0) | Yes, after the current experiment |
+| — | The collector proposal in this branch | Copied as `docs/proposal-data-collector.md`; this document wins where they differ |
+
+Also decided while discussing the design (user, 2026-12-15): the RPC
+service is called `chibio-rpc`; a subscription is one `listen` command,
+then a one-way stream; a slow web may show stale data; messages are capped
+at 64 KiB without fragments; the script library is served as paths; no
+thread is created to answer a command; the reactor's `api` lane may wait
+for a compile at a join (rare, accepted); the request deadline stays.
+
+### 12.1 The per-lease sequence number
+
+**What it does.**
+* The cq `HalClient` numbers every output request it sends per lease:
+  `set_outputs`, `run_pump`, `pulse`, `stop_pumps`. It uses an atomic
+  counter per lease in the client, which all threads share.
+* The HAL keeps the highest number it has applied per lease. It refuses a
+  request with a lower number (`refused: stale`) instead of applying it.
+* The number is part of the wire request for these methods, not of the
+  `Reactor` trait. The in-process `HalCore` and its callers don't change.
+
+**Why it adds no new issue.**
+* **The reactor's senders are already ordered.** Every output request of a
+  reactor is sent under the adapters' `StepLock`, and the sender waits for
+  the answer before it lets go (`adapters/steplock.rs`). Numbers taken
+  under that lock therefore increase in the order the requests are sent.
+* **Only abandoned requests are refused.** Two requests on one lease can
+  only arrive out of order if the first one's caller gave up (`Timeout`)
+  before the second was sent. So a `stale` refusal always goes to a caller
+  that has already stopped waiting.
+* **Nothing it refuses is lost.** After a failed call the adapters re-send
+  their desired state: they record an output as applied only on success
+  (`adapters/mod.rs:1018-1030`). A refused request is either superseded
+  by the newer one or sent again.
+* **It closes the gap the deadline leaves.** A switch-off is never
+  expired, so without the number a stale off arriving after a newer on
+  would still be applied last. With the number it is refused, and the
+  newer request stands. That is also the reactor's latest intent.
+
+**The rule it depends on:** all output requests on one lease come from
+senders that are serialised, as the adapters are. `chibio-hal-client` and
+`chibioctl` hold leases of their own. WP3 checks every holder of a lease
+against this rule. If it finds one that isn't serialised, the number is
+left out and the user is told.
 
 ## 13. Review
 
