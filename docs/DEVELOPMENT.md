@@ -72,29 +72,6 @@ cargo clippy --all-targets      # must be warning-free
 cargo doc --no-deps             # the contracts are documented in rustdoc
 ```
 
-### Memory and disk on the dev PC (agents)
-The dev PC has 7 GB of RAM, 4 GB of swap and a RAM-backed `/tmp`. On
-2026-12-15, parallel builds of several agents pushed memory pressure so high
-that `systemd-oomd` killed the whole Claude app: every session's commands run
-inside the app's cgroup, and oomd kills the biggest cgroup as a whole.
-Agents therefore:
-- **Run every build and test in its own memory-capped scope,** so that a
-  runaway build fails alone instead of taking the app down:
-  ```sh
-  systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=1G \
-    nice cargo test --release -p chibio-testkit
-  ```
-  (No system configuration is needed: the unit is temporary and disappears
-  when the command ends. Exit code 137 means the cap was hit.)
-- **Build one thing at a time,** with `CARGO_BUILD_JOBS=2` (or 1 for large
-  test links), across all sessions and subagents.
-- **Share build directories and clean up.** A worktree's `target/` grows to
-  12–55 GB. Subagents working on one effort share one `CARGO_TARGET_DIR`;
-  `cargo clean` a worktree as soon as its work is merged or abandoned.
-- **Keep `/tmp` small:** it is RAM. Delete scratch copies of databases and
-  logs as soon as they are no longer needed; keep data worth keeping in the
-  worktree instead.
-
 Dependencies: add a new third-party crate only to `[workspace.dependencies]`
 in the root `Cargo.toml` (in a separate small commit, mentioned in your
 report), and refer to it from your crate with `foo = { workspace = true }`.
