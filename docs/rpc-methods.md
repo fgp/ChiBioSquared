@@ -74,7 +74,6 @@ runs, no output driven), `running`.
 | 12 | `release_manual(session, resource) -> ()` | Lane(api) | always | DEFAULT | all (a no-op where nothing is held) | manager (forwarded, urgent) |
 | 13 | `manual_keepalive(session) -> Vec<String>` | Inline | always | DEFAULT | all (empty where nothing is held) | manager (forwarded, urgent) |
 | 20 | `join(request: JoinRequest) -> ()` | Lane(lifecycle) | always | DEFAULT | `idle` | manager |
-| 21 | `validate_config(request: ValidateRequest) -> ConfigCheck` | Lane(api) | read | DEFAULT | all | manager (forwarded, for an existing experiment) |
 | 22 | `activate_script(name) -> ()` | Lane(lifecycle) | always | DEFAULT | `running` | manager (forwarded) |
 | 23 | `deactivate_script(name) -> ()` | Lane(lifecycle) | always | STOP | `running` | manager (forwarded, urgent) |
 | 24 | `deactivate_all() -> ()` | Lane(lifecycle) | always | STOP | `running`; `idle`, `loaded`: a no-op `Ok` | manager (forwarded, urgent) |
@@ -83,7 +82,7 @@ runs, no output driven), `running`.
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
 | 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
-Removed (ids free): `status` (2), `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
+Removed (ids free): `validate_config` (21; the manager checks script sets itself with `chibio-script`), `status` (2), `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
 phase A's `join(config)`; id 20 is the new `join`.
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
@@ -139,45 +138,6 @@ phase A's `join(config)`; id 20 is the new `join`.
   chunk. Chunks split only between entries.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
-* **`validate_config`** gets the scripts' paths and hashes from the
-  manager (`ValidateRequest {experiment, scripts: Vec<ScriptRow>}`); the
-  reactor reads no database. It validates against an existing
-  experiment's copy. Before the experiment exists (the set-up page), the
-  manager checks the set itself with `chibio-script` and doesn't call the
-  reactor (the set-level checks move there with WP12).
-
-### Supervisor (`control.sock`, `control.ext.sock`)
-
-One lane, `api`, plus two sender threads (not lanes): `sup-presence`,
-which sends the presence notices to the manager, and `sup-publish`,
-which publishes the system state to the datalogger. Nothing about
-experiments. Nobody polls it: `list_reactors` and `health` are called
-only when an outside client asks, through the manager's forwarding.
-
-| Id | Method | Class | Kind | Deadline | Caller |
-|---|---|---|---|---|---|
-| 1 | `list_reactors() -> Vec<ReactorEntry>` | Lane(api) | read | DEFAULT | manager (forwarded, on demand) |
-| 2 | `rescan() -> ScanResult` | Lane(api) | always | SCAN | manager (forwarded) |
-| 3 | `health() -> SystemHealth` | Lane(api) | read | DEFAULT | manager (forwarded, on demand) |
-| 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT | manager (forwarded) |
-| 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | manager (forwarded; at `create_experiment`) |
-| 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT | manager (forwarded; at `create_experiment` with `confirm_time`) |
-| 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN | manager (forwarded) |
-| 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT | manager (forwarded) |
-| 40 | `presence_ping() -> ()` | OneWay | — | — | manager, at its start, repeated each second until sent |
-
-Removed (ids free): `set_reactor_name` (7), `create_experiment` (10),
-`current_experiment` (11), `list_experiments` (12), `end_experiment`
-(13), `set_experiment_notes` (14), `delete_experiment` (15),
-`experiment_state` (16), `export_csv` (17), `library` (30),
-`script_info` (31); the lane `experiment`. `SystemHealth.experiment`
-goes (the supervisor knows none). On `presence_ping` the supervisor
-re-sends the presence of every reactor it runs, once, with the usual
-retry.
-
-**The system state** (user, 2026-12-15; Q3). `sup-publish` sends the
-datalogger `publish_system(SystemPublish)`, one-way and non-blocking
-like a reactor's `publish`:
 * states (process states, HAL faults, watchdog and slots, the reactor
   list, clock trust, alerts) when they change;
 * counters (uptimes, bus and executor counters) at a modest rate, about
@@ -302,14 +262,10 @@ and the reactor's stops on the urgent lane, 6.1):
 * `reactors.json.sock`, the device as first argument: `ping`,
   `set_value`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `activate_script`,
-  `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`;
-  and `validate_config(device, experiment: Option<String>, config:
-  RunConfig) -> ConfigCheck`: for an existing experiment the manager
-  adds each script's hash from its `scripts` table and forwards it; with
-  `None` (before creation) it checks the set itself against the library
-  with `chibio-script`. **Not exposed:** `join`, `resume`, `run`, `stop`,
+  `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`.
+  **Not exposed:** `join`, `resume`, `run`, `stop`,
   `lifecycle_state`. Only the manager drives a reactor's lifecycle; its
-  phase is in `status`.
+  phase is published under `status/`.
 * `control.json.sock`: the supervisor's `list_reactors`, `rescan`,
   `health`, `restart_reactor`, `time_status`, `confirm_time`,
   `reset_fault`, `reset_heater_lock`.
@@ -335,6 +291,7 @@ and the reactor's stops on the urgent lane, 6.1):
 | `scripts() -> Vec<LibraryScript>` | DEFAULT | the library's scripts `{path, name, info: ScriptInfo or error}`, parsed on every call (an mtime cache at most) |
 | `experiment_scripts(experiment: Option<String>, include_sources: bool) -> Vec<ExperimentScriptFile>` | DEFAULT | `{path, sha256, info, source: Option<String>}` from the database; sources from the copy, a warning line on top on a hash mismatch |
 | `experiment_config(experiment: Option<String>) -> ExperimentConfig` | DEFAULT | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}` |
+| `validate_config(experiment: Option<String>, config: RunConfig) -> ConfigCheck` | DEFAULT | checks a set of scripts for one reactor with `chibio-script`: against the library (`None`, the set-up page before creation) or the experiment's copy with its hashes; errors (none chosen, attached twice, missing or altered file, load error, unmet `needs`) and warnings (two scripts own one resource). No reactor involved |
 | `experiments() -> Vec<ExperimentEntry>` | DEFAULT | every experiment, each marked `complete`, `current`, `half_created` or `half_ended` |
 | `experiment(experiment: String) -> ExperimentInfo` | DEFAULT | one experiment |
 | `current_experiment() -> Option<ExperimentInfo>` | DEFAULT | from the pointer |
@@ -432,7 +389,6 @@ and the reactor's stops on the urgent lane, 6.1):
   marker sent just before; no records, no checkpoint.
 * `RunRequest {experiment: String, generation: u64, chunks: u32}`: `0`
   is a first start.
-* `ValidateRequest {experiment: ExperimentRef, scripts: Vec<ScriptRow>}`.
 * `LifecycleState {phase: Idle | Loaded | Running, experiment:
   Option<String>, generation: Option<u64>}`; `ReactorStatus` carries it
   in place of `experiment` and `joined`.
@@ -470,9 +426,10 @@ and the reactor's stops on the urgent lane, 6.1):
    restores the variables.
 3. **Manual control:** in `running` as today (only resources no active
    script owns); a `join` ends every manual session first.
-4. **`validate_config` before creation:** the manager checks the set
-   with `chibio-script`; the reactor validates only against an existing
-   experiment's copy.
+4. **`validate_config` is the manager's** (user, 2026-12-15): it checks
+   the set with `chibio-script`, against the library before creation and
+   against the experiment's copy (with its hashes) after; the reactor has
+   no such call.
 5. **`deactivate_all` in `idle` and `loaded`:** a no-op `Ok`.
 6. **`stop` in `idle`:** `Ok`, nothing to do.
 7. **`measure` in `loaded`:** refused (`InvalidState`).

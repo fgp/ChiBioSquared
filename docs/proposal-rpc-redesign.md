@@ -403,8 +403,7 @@ slow work. Every method's class is in rpc-methods.md.
 * **`Inline`** handlers take only leaf locks (never held across I/O, a
   compile or a script run), make no cq call and wait for nothing. A debug
   build asserts they take less than 5 ms. The lock audit is in
-  rpc-methods.md. `validate_config` compiles, so it is on a lane.
-  The reactor answers no `status` call: its status is published as
+  rpc-methods.md. The reactor answers no `status` call: its status is published as
   `status/…` keys and the manager answers it from the stream, like every
   other value. `lifecycle_state` stays a direct call: it is not a value
   but the reactor's phase, which the manager needs current for its join
@@ -953,7 +952,7 @@ are not available to a running experiment.
 
 **Paths and hashes, never text.** Scripts never travel over the command
 queue. A reactor is told scripts by name, path in the experiment's copy
-and SHA-256 (in `join` and `validate_config`); the run configuration in
+and SHA-256 (in `join`); the run configuration in
 a forced `commit` holds the same. There is no inline script source;
 `chibioctl` names library paths.
 
@@ -989,9 +988,10 @@ apart):
 * `experiment_scripts(experiment, include_sources)`: the declarations
   stored at creation; with `include_sources`, each copy's text, checked
   against its hash. A tarpc call to outside clients, so no size limit.
-* `validate_config`: for an existing experiment the manager adds the
-  hashes and forwards it to the reactor; before creation it checks the
-  set itself with `chibio-script`.
+* `validate_config`: the manager checks a reactor's set of scripts
+  itself with `chibio-script`, against the library before creation and
+  against the experiment's copy with its hashes after. The reactor has no
+  such call: the check is pure script analysis and needs no hardware.
 
 The export (zip) contains the whole `scripts/` folder.
 
@@ -1834,3 +1834,5 @@ The user's choices (all 2026-12-15):
 * The reactor has no `status` call; its status is published as
   `status/…` keys. `lifecycle_state` stays a direct call (the phase, not
   a value; not streamed).
+* `validate_config` is the manager's, with `chibio-script`; the reactor
+  has no such call.
