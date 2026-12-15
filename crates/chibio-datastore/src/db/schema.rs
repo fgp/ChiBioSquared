@@ -47,12 +47,27 @@ CREATE TABLE run_config (
   first_start INTEGER NOT NULL
 ) STRICT;
 
+-- The experiment's copy of the script library (<experiment>/scripts/),
+-- written by the supervisor when it creates the database, never changed.
+-- Paths and hashes only: the database holds no script source (user,
+-- 2026-12-15); the hash lets a reactor refuse a copy that was altered.
+-- The declarations of each copied file, loaded at the creation: `info` the
+-- JSON ScriptInfo (title, description, standard, needs, owns, exports), or
+-- `error` the reason it does not load.
 CREATE TABLE scripts (
+  path TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  info TEXT,
+  error TEXT,
+  CHECK ((info IS NULL) <> (error IS NULL))
+) STRICT;
+
+-- The scripts of a device's run configuration (with run_config): name
+-- (namespace) and the file of the copy it runs.
+CREATE TABLE run_scripts (
   dev INTEGER NOT NULL REFERENCES devices,
   name TEXT NOT NULL,
-  origin TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  source TEXT NOT NULL,
+  path TEXT NOT NULL REFERENCES scripts,
   PRIMARY KEY (dev, name)
 ) STRICT;
 

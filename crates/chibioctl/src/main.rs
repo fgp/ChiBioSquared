@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use chibio_api::control::{
     ControlService, CreateExperiment, ExportRequest, HistoryQuery, MeasureRequest, ReactorControl,
-    RecordFilter, RunConfig, ScriptSource, ScriptSpec,
+    RecordFilter, RunConfig, ScriptSpec,
 };
 use chibio_api::hal::{Controller, HalAdmin, Reactor};
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
@@ -277,7 +277,9 @@ enum ReactorCmd {
         /// The standard scripts (thermostat, chemostat, od, turbidostat).
         #[arg(long)]
         std: bool,
-        /// A script: NAME=lib:PATH (library) or NAME=FILE (inline); repeatable.
+        /// A script: NAME=PATH, PATH as the library lists it (`std/od.rhai`),
+        /// read by the reactor from the experiment's copy of the library;
+        /// repeatable. Scripts are never sent as text.
         #[arg(long)]
         script: Vec<String>,
         /// A run configuration as JSON (`RunConfig`).
@@ -1124,21 +1126,10 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             if !script.is_empty() {
                 let c = cfg.get_or_insert_with(|| RunConfig { scripts: vec![] });
                 for s in &script {
-                    let (n, src) = s.split_once('=').ok_or_else(|| {
-                        anyhow!("--script {s:?}: expected NAME=lib:PATH or NAME=FILE")
-                    })?;
-                    let source = match src.strip_prefix("lib:") {
-                        Some(p) => ScriptSource::Library {
-                            path: p.to_string(),
-                        },
-                        None => ScriptSource::Inline {
-                            code: std::fs::read_to_string(src).with_context(|| src.to_string())?,
-                        },
-                    };
-                    c.scripts.push(ScriptSpec {
-                        name: n.to_string(),
-                        source,
-                    });
+                    let (n, path) = s
+                        .split_once('=')
+                        .ok_or_else(|| anyhow!("--script {s:?}: expected NAME=PATH (a library path)"))?;
+                    c.scripts.push(ScriptSpec { name: n.to_string(), path: path.to_string() });
                 }
             }
             let cfg = cfg.unwrap_or_else(RunConfig::standard);

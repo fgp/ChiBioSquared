@@ -81,7 +81,7 @@ fn data_root(dir: &Path) -> DatastoreConfig {
     let cfg = DatastoreConfig::new(dir.join("data"));
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(SupervisorDb::create(&p, &meta()).unwrap());
+    drop(SupervisorDb::create(&p, &meta(), &[]).unwrap());
     cfg
 }
 

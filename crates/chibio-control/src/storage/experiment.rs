@@ -23,19 +23,20 @@
 //! * Folders without `experiment.sqlite` (an interrupted `create_experiment`)
 //!   are skipped (logged at debug level), never deleted.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chibio_api::control::RunConfig;
+use chibio_api::control::{RunConfig, ScriptInfo};
 use chibio_api::data::{CurrentExperimentFile, ExperimentFile, SCHEMA_VERSION, experiment_folder_name};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
 use chibio_clock::{Clock, EpochMs};
 
-use super::db::{DbError, DbReader, ExperimentMeta, SupervisorDb, TickReport, db_path};
+use super::db::{DbError, DbReader, ExperimentMeta, ScriptFile, SupervisorDb, TickReport, db_path};
+use crate::library::walk;
 use super::io::{list_names, read_json, to_json_pretty};
-use super::{Io, Layout, Result, StorageError};
+use super::{Io, Layout, Result, StorageError, io_err, sha256_hex};
 
 /// The current experiment as found by [`ExperimentStore::current_experiment`].
 #[derive(Clone, Debug, PartialEq)]
@@ -161,15 +162,30 @@ impl ExperimentStore {
 
     // ----- experiments -----
 
-    /// Creates `experiments/<created>_<name>[-n]/` and its database with the
-    /// experiment row (and the given readable names). `created` must be a
-    /// trusted time (the caller applies `confirm_time` first if needed).
+    /// Creates `experiments/<created>_<name>[-n]/` with a copy of the script
+    /// library at `library` (`scripts/`, every script [`walk`] finds, paths
+    /// kept) and its database with the experiment row, the copied files'
+    /// paths, SHA-256 and declarations (table `scripts`) and the given
+    /// readable names. `describe(root, path)` loads the declarations of the
+    /// copied script `path` under `root` (the supervisor's
+    /// [`ScriptLibrary::describe`](crate::library::ScriptLibrary::describe)).
+    /// `created` must be a trusted time (the caller applies `confirm_time`
+    /// first if needed).
+    ///
+    /// The scripts are copied and synced before the database is created:
+    /// the database appears last (renamed into place), so a folder with a
+    /// database always has its complete copy, and an interrupted creation
+    /// leaves a folder without one, which is skipped. Reactors run only from
+    /// this copy (user, 2026-12-15): later changes to the library do not
+    /// reach the experiment.
     pub fn create_experiment(
         &self,
         name: &str,
         created: EpochMs,
         created_clock: ClockTrust,
         reactor_names: BTreeMap<DeviceId, String>,
+        library: &Path,
+        describe: &dyn Fn(&Path, &str) -> ScriptInfo,
     ) -> Result<ExperimentFile> {
         let base = experiment_folder_name(created, name);
         self.io.create_dir_all(&self.layout.experiments_dir())?;
@@ -183,8 +199,19 @@ impl ExperimentStore {
             }
         };
         self.io.sync(&self.layout.experiments_dir())?;
+        let mut scripts = self.copy_library(library, &folder)?;
+        // Loaded from the copy, once all of it is there: a script may refer
+        // to the others.
+        let copy = self.layout.scripts_dir(&folder);
+        for s in &mut scripts {
+            let mut info = describe(&copy, &s.path);
+            s.info = match info.error.take() {
+                Some(e) => Err(e),
+                None => Ok(info),
+            };
+        }
         let meta = ExperimentMeta { folder: folder.clone(), name: name.to_string(), created, created_clock, ended: None, notes: String::new(), default_config: None };
-        let db = SupervisorDb::create(&self.db_path(&folder), &meta)?;
+        let db = SupervisorDb::create(&self.db_path(&folder), &meta, &scripts)?;
         for (d, n) in &reactor_names {
             db.set_name(d, Some(n))?;
         }
@@ -193,11 +220,55 @@ impl ExperimentStore {
         self.read_experiment(&folder)
     }
 
+    /// Copies the scripts of `library` into the experiment's `scripts/`,
+    /// each file and then each directory (deepest first, the experiment
+    /// folder last) synced, and returns what the database records of them
+    /// (without the declarations: loaded by the caller).
+    /// The whole library (about 70 KB) rather than the scripts reactors will
+    /// use: a reactor that joins later picks any of them.
+    fn copy_library(&self, library: &Path, folder: &str) -> Result<Vec<ScriptFile>> {
+        let dest = self.layout.scripts_dir(folder);
+        self.io.create_dir_all(&dest)?;
+        let mut dirs = BTreeSet::new();
+        let mut out = Vec::new();
+        for (full, rel) in walk(library) {
+            let bytes = std::fs::read(&full).map_err(io_err(&full))?;
+            let to = dest.join(&rel);
+            if let Some(parent) = to.parent()
+                && parent != dest
+            {
+                self.io.create_dir_all(parent)?;
+                dirs.extend(parent.ancestors().take_while(|d| *d != dest).map(Path::to_path_buf));
+            }
+            self.io.write_synced(&to, &bytes)?;
+            out.push(ScriptFile {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                sha256: sha256_hex(&bytes),
+                info: Err(String::new()),
+            });
+        }
+        // Children before their parents: longer paths first.
+        let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs.iter().chain([&dest, &self.layout.experiment_dir(folder)]) {
+            self.io.sync(d)?;
+        }
+        Ok(out)
+    }
+
     /// The experiment's metadata (read-only; any process).
     pub fn read_experiment(&self, folder: &str) -> Result<ExperimentFile> {
         check_folder(folder)?;
         let r = DbReader::open(&self.db_path(folder))?;
         experiment_file(&r)
+    }
+
+    /// The experiment's copy of the script library as recorded in its
+    /// database at the creation (read-only; any process): path → SHA-256.
+    pub fn script_hashes(&self, folder: &str) -> Result<BTreeMap<String, String>> {
+        check_folder(folder)?;
+        let r = DbReader::open(&self.db_path(folder))?;
+        Ok(r.experiment_script_hashes()?)
     }
 
     /// All readable experiments, oldest first (by `created`, then folder).

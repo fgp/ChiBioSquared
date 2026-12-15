@@ -4,21 +4,35 @@
 //! effects): nothing is attached, no hardware is touched, and they work in
 //! every reactor state. The library itself is served by the supervisor
 //! ([`crate::library`]).
+//!
+//! The scripts are read from the experiment's copy of the library
+//! (`<experiment>/scripts/`, made at its creation) and checked against the
+//! SHA-256 its database recorded then, read here from the database
+//! (read-only): the join request names paths only, so nothing between the
+//! client and the reactor has to carry hashes, and a client cannot vouch for
+//! a file it never read. A missing or altered file refuses the join.
 
 use std::collections::BTreeMap;
 
-use chibio_api::control::{ConfigCheck, ConfigIssue, ControlError, RunConfig};
+use chibio_api::control::{ConfigCheck, ConfigIssue, ControlError, ControlResult, RunConfig, ScriptSpec};
 
-use super::Inner;
+use super::{Inner, io_error};
 use crate::runtime::ScriptInfo;
 use crate::library::error_text;
 use crate::storage::db::ScriptRow;
 
+/// A script of a configuration, read and checked.
+pub(crate) struct Resolved {
+    /// What the run configuration records of it.
+    pub row: ScriptRow,
+    pub source: String,
+}
+
 /// What `check_config` found: the report, plus what `join` needs to go on.
 pub(crate) struct Checked {
     pub check: ConfigCheck,
-    /// The resolved sources (complete only if there were no load errors).
-    pub sources: Vec<ScriptRow>,
+    /// The resolved scripts (complete only if there were no load errors).
+    pub sources: Vec<Resolved>,
     /// The first error that stops loading (a script that does not read or
     /// compile, a bad path), as `join` reports it.
     load_error: Option<ControlError>,
@@ -49,9 +63,14 @@ fn and_list(names: &[String]) -> String {
 impl Inner {
     /// The checks of `join` and `validate_config`:
     ///
+    /// `folder` is the current experiment: the scripts are read from its
+    /// copy of the library. An error means the check itself failed (the
+    /// database could not be read).
+    ///
     /// Errors (a join is refused):
-    /// * no scripts; a name used twice; a script that cannot be read or does
-    ///   not load (syntax, top-level rules, invalid name);
+    /// * no scripts; a name used twice; a script that cannot be read, is not
+    ///   the file copied at the creation (missing from the database, another
+    ///   hash) or does not load (syntax, top-level rules, invalid name);
     /// * a script's `needs([...])` that is not in the set (the cycle without
     ///   the OD calibration).
     ///
@@ -62,7 +81,8 @@ impl Inner {
     ///   calibration and the cycle share the stirrer).
     ///
     /// Ownership is enforced at each activation, not here.
-    pub(crate) fn check_config(&self, config: &RunConfig) -> Checked {
+    pub(crate) fn check_config(&self, folder: &str, config: &RunConfig) -> ControlResult<Checked> {
+        let hashes = self.exps.script_hashes(folder).map_err(io_error)?;
         let mut check = ConfigCheck::default();
         let mut load_error: Option<ControlError> = None;
         let mut fail = |check: &mut ConfigCheck, script: Option<&str>, e: ControlError| {
@@ -93,7 +113,7 @@ impl Inner {
                 );
                 continue;
             }
-            let row = match self.resolve_source(spec) {
+            let resolved = match self.resolve_source(folder, &hashes, spec) {
                 Ok(r) => r,
                 Err(e) => {
                     fail(&mut check, Some(&spec.name), e);
@@ -101,11 +121,11 @@ impl Inner {
                 }
             };
             let others: Vec<String> = names.iter().filter(|n| **n != spec.name).cloned().collect();
-            match self.host.inspect(&spec.name, &row.source, &others) {
+            match self.host.inspect(&spec.name, &resolved.source, &others) {
                 Ok(info) => infos.push(info),
                 Err(e) => fail(&mut check, Some(&spec.name), e),
             }
-            sources.push(row);
+            sources.push(resolved);
         }
         let by_name: BTreeMap<&str, &ScriptInfo> = infos.iter().map(|i| (i.name.as_str(), i)).collect();
         let title = |i: &ScriptInfo| i.decl.title.clone().unwrap_or_else(|| i.name.clone());
@@ -156,6 +176,32 @@ impl Inner {
                 ),
             });
         }
-        Checked { check, sources, load_error }
+        Ok(Checked { check, sources, load_error })
+    }
+
+    /// Reads one script from the experiment's copy of the library and checks
+    /// it against the SHA-256 recorded at the copy (`hashes`, path → hash,
+    /// from the database). A path the database does not list is not a file
+    /// of the copy (a typo, or a script added to the library later).
+    pub(crate) fn resolve_source(
+        &self,
+        folder: &str,
+        hashes: &BTreeMap<String, String>,
+        spec: &ScriptSpec,
+    ) -> ControlResult<Resolved> {
+        let fail = |message: String| ControlError::Script { script: spec.name.clone(), message };
+        let sha256 = hashes.get(&spec.path).ok_or_else(|| {
+            fail(format!(
+                "{} is not a script of this experiment's copy of the library \
+                 (scripts added to the library after the experiment was created are not in it)",
+                spec.path
+            ))
+        })?;
+        let source = chibio_store_read::read_script(&self.exps.layout().scripts_dir(folder), &spec.path, sha256)
+            .map_err(fail)?;
+        Ok(Resolved {
+            row: ScriptRow { name: spec.name.clone(), path: spec.path.clone(), sha256: sha256.clone() },
+            source,
+        })
     }
 }

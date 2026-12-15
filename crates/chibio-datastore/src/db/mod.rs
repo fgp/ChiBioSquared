@@ -54,7 +54,7 @@ use rusqlite::{Connection, OpenFlags};
 pub use convert::{sanitize_record, validate_record};
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
-    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Result, RunConfig, ScriptRow, SegmentInfo, VType,
+    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Result, RunConfig, ScriptFile, ScriptRow, SegmentInfo, VType,
     json_err,
 };
 pub use chibio_store_read::{CheckpointData, StoredCheckpoint, decode_checkpoint, encode_checkpoint};

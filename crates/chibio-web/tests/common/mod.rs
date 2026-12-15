@@ -574,7 +574,7 @@ pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
         notes: String::new(),
         default_config: None,
     };
-    drop(SupervisorDb::create(path, &meta).unwrap());
+    drop(SupervisorDb::create(path, &meta, &[]).unwrap());
 }
 
 pub const NOW: i64 = 1_796_743_800_000; // 2026-12-08T15:30:00Z

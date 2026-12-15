@@ -61,7 +61,7 @@ fn reactivation_within_experiment() {
     assert_eq!(n(&c), 3, "nothing runs while inactive");
     // Joining twice is refused: the snapshot is fixed.
     assert!(matches!(
-        c.join(inline(&[("probe", PROBE)])),
+        c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::InvalidState { .. })
     ));
     c.activate_script("probe").unwrap();
@@ -88,7 +88,7 @@ fn reactivation_within_experiment() {
     assert!(st.experiment.is_none());
     assert!(!st.joined);
     assert!(matches!(
-        c.join(inline(&[("probe", PROBE)])),
+        c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::NoExperiment)
     ));
     let (_, last_record_seq, run) = db_checkpoints(&rig).pop().unwrap();
@@ -173,20 +173,20 @@ fn join_needs_a_trusted_clock_and_an_experiment() {
     rig.trust.set(ClockTrust::Unconfirmed);
     let c = rig.coordinator();
     assert!(matches!(
-        c.join(inline(&[("probe", PROBE)])),
+        c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::ClockUnconfirmed)
     ));
     assert!(!c.status().unwrap().joined);
     rig.trust.set(ClockTrust::UserConfirmed);
     rig.run_for(2.0);
-    c.join(inline(&[("probe", PROBE)])).unwrap();
+    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
     assert!(c.status().unwrap().joined);
     // Everything is inactive after the join; t_exp runs.
     assert_eq!(c.status().unwrap().scripts[0].state, ScriptState::Inactive);
     assert!(c.host().active_scripts().is_empty());
     rig.drive(|| c.leave_experiment().unwrap());
     assert!(matches!(
-        c.join(inline(&[("probe", PROBE)])),
+        c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::NoExperiment)
     ));
 }
@@ -197,11 +197,11 @@ fn bad_scripts_are_refused_without_side_effects() {
     let c = rig.coordinator();
     // Syntax error.
     assert!(matches!(
-        c.join(inline(&[("a", "fn (")])),
+        c.join(rig.scripts(&[("a", "fn (")])),
         Err(ControlError::Script { .. })
     ));
-    // Library scripts that do not exist here.
-    assert!(c.join(RunConfig::standard()).is_err());
+    // A script that is not in the experiment's copy.
+    assert!(c.join(RunConfig { scripts: vec![ScriptSpec { name: "x".into(), path: "std/missing.rhai".into() }] }).is_err());
     assert!(!c.status().unwrap().joined);
     assert!(
         crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
@@ -209,7 +209,7 @@ fn bad_scripts_are_refused_without_side_effects() {
             .and_then(|r| r.run_config(&rig.id).ok().flatten())
             .is_none()
     );
-    c.join(inline(&[("probe", PROBE)])).unwrap();
+    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
     c.activate_script("probe").unwrap();
     rig.settle();
     let recs = all_records(&rig, &c);
@@ -223,7 +223,7 @@ fn bad_scripts_are_refused_without_side_effects() {
 fn ownership_conflicts_at_activation() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    c.join(inline(&[
+    c.join(rig.scripts(&[
         ("a", "own([\"heater\"]);"),
         ("b", "own([\"heater\"]);"),
         ("s", "own([\"stir\"]);"),
@@ -328,14 +328,14 @@ fn join_needs_a_ready_device() {
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
     assert!(matches!(
-        c.join(inline(&[("probe", PROBE)])),
+        c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::InvalidState { .. })
     ));
     assert!(!c.status().unwrap().joined);
     rig.sim.plug_existing(key, Slot::M0);
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
-    c.join(inline(&[("probe", PROBE)])).unwrap();
+    c.join(rig.scripts(&[("probe", PROBE)])).unwrap();
 }
 
 /// `cycle` without `od_calibration` is refused at the join (no obscure
@@ -344,7 +344,7 @@ fn join_needs_a_ready_device() {
 fn cycle_without_od_calibration_is_refused_at_join() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let mut cfg = inline(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
+    let mut cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
     match c.join(cfg.clone()) {
         Err(ControlError::InvalidArgument { message }) => {
             assert!(message.contains("od_calibration"), "{message}")
@@ -353,6 +353,6 @@ fn cycle_without_od_calibration_is_refused_at_join() {
     }
     assert!(!c.status().unwrap().joined);
     // With it, the join works (the activation check of the real cycle is the script's).
-    cfg = inline(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
+    cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
     c.join(cfg).unwrap();
 }

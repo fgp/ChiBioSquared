@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chibio_api::control::RecordFilter;
+use chibio_api::control::{RecordFilter, ScriptInfo};
 use chibio_api::data::Record;
 use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
@@ -41,22 +41,32 @@ pub struct DeviceInfo {
     pub joined_at: Option<EpochMs>,
 }
 
-/// A script snapshot.
+/// A file of the experiment's copy of the script library
+/// (`<experiment>/scripts/`), as recorded when the experiment was created
+/// (table `scripts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptFile {
+    /// Path under `<experiment>/scripts/` (`std/thermostat.rhai`).
+    pub path: String,
+    /// Lowercase hex SHA-256 of the file as copied.
+    pub sha256: String,
+    /// Its declarations, loaded from the copy at the creation; the error
+    /// message if it did not load ([`ScriptInfo::error`] is then `None`
+    /// here: the error is the `Err`).
+    pub info: std::result::Result<ScriptInfo, String>,
+}
+
+/// A script of a device's run configuration: its name and the file of the
+/// experiment's copy it runs. No source text: the database never holds
+/// scripts, and these rows travel over the command queue (user,
+/// 2026-12-15); the reactor reads the file and checks it against `sha256`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptRow {
     pub name: String,
-    /// Where it was copied from (information only).
-    pub origin: String,
-    /// Lowercase hex SHA-256 of `source`.
+    /// Path under `<experiment>/scripts/`.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the file (the one recorded at the copy).
     pub sha256: String,
-    pub source: String,
-}
-
-impl ScriptRow {
-    pub fn new(name: impl Into<String>, origin: impl Into<String>, source: impl Into<String>) -> ScriptRow {
-        let source = source.into();
-        ScriptRow { name: name.into(), origin: origin.into(), sha256: crate::sha256_hex(source.as_bytes()), source }
-    }
 }
 
 /// The run configuration of a device in the experiment, written once at the
@@ -65,6 +75,33 @@ impl ScriptRow {
 pub struct RunConfig {
     pub first_start: EpochMs,
     pub scripts: Vec<ScriptRow>,
+}
+
+/// `<experiment>/scripts`: the experiment's copy of the script library.
+pub fn scripts_dir(experiment_dir: &Path) -> PathBuf {
+    experiment_dir.join("scripts")
+}
+
+/// Reads a script of the experiment's copy (`path` under `scripts_dir`) and
+/// checks it against the SHA-256 recorded at the copy. A path that leaves
+/// the folder, a missing file or another hash is an error: the copy is never
+/// changed after the experiment was created, so any of these means it was
+/// tampered with or damaged, and nothing may run from it.
+pub fn read_script(scripts_dir: &Path, path: &str, sha256: &str) -> std::result::Result<String, String> {
+    let rel = Path::new(path);
+    if path.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("script path {path:?} must be relative, without '..'"));
+    }
+    let full = scripts_dir.join(rel);
+    let source = std::fs::read_to_string(&full).map_err(|e| format!("reading {}: {e}", full.display()))?;
+    let found = crate::sha256_hex(source.as_bytes());
+    if found != sha256 {
+        return Err(format!(
+            "{} is not the file copied when the experiment was created (SHA-256 {found}, recorded {sha256})",
+            full.display()
+        ));
+    }
+    Ok(source)
 }
 
 
@@ -314,6 +351,17 @@ impl DbReader {
         }
     }
 
+    /// The files of the experiment's copy of the script library, with the
+    /// hashes and declarations recorded at the copy.
+    pub fn experiment_scripts(&self) -> Result<Vec<ScriptFile>> {
+        experiment_scripts(&self.conn)
+    }
+
+    /// Path → SHA-256 of the experiment's copy of the script library.
+    pub fn experiment_script_hashes(&self) -> Result<BTreeMap<String, String>> {
+        experiment_script_hashes(&self.conn)
+    }
+
     /// Newest `last_commit_wall` over every device's checkpoints.
     pub fn newest_commit_wall(&self) -> Result<Option<EpochMs>> {
         crate::checkpoint::newest_commit_wall(&self.conn)
@@ -391,14 +439,38 @@ pub fn load_run_config(conn: &Connection, dev: i64) -> Result<Option<RunConfig>>
     else {
         return Ok(None);
     };
-    let mut st = conn.prepare_cached("SELECT name, origin, sha256, source FROM scripts WHERE dev = ?1 ORDER BY name")?;
+    let mut st = conn.prepare_cached(
+        "SELECT r.name, r.path, s.sha256 FROM run_scripts r JOIN scripts s ON s.path = r.path
+         WHERE r.dev = ?1 ORDER BY r.name",
+    )?;
     let scripts: Vec<ScriptRow> = st
-        .query_map([dev], |r| Ok(ScriptRow { name: r.get(0)?, origin: r.get(1)?, sha256: r.get(2)?, source: r.get(3)? }))?
+        .query_map([dev], |r| Ok(ScriptRow { name: r.get(0)?, path: r.get(1)?, sha256: r.get(2)? }))?
         .collect::<std::result::Result<_, _>>()?;
-    for s in &scripts {
-        if crate::sha256_hex(s.source.as_bytes()) != s.sha256 {
-            return Err(DbError::Invalid(format!("script {}: stored source does not match its sha256", s.name)));
-        }
-    }
     Ok(Some(RunConfig { first_start: EpochMs(first_start), scripts }))
+}
+
+/// The experiment's copy of the script library as recorded at its
+/// creation, with each file's declarations, by path.
+pub fn experiment_scripts(conn: &Connection) -> Result<Vec<ScriptFile>> {
+    let mut st = conn.prepare_cached("SELECT path, sha256, info, error FROM scripts ORDER BY path")?;
+    let rows: Vec<(String, String, Option<String>, Option<String>)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(path, sha256, info, error)| {
+            let info = match (info, error) {
+                (Some(json), _) => Ok(serde_json::from_str(&json).map_err(json_err("scripts.info"))?),
+                (None, e) => Err(e.unwrap_or_default()),
+            };
+            Ok(ScriptFile { path, sha256, info })
+        })
+        .collect()
+}
+
+/// The hashes of the experiment's copy of the script library (path →
+/// SHA-256), without the declarations: what a reactor checks a file
+/// against.
+pub fn experiment_script_hashes(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut st = conn.prepare_cached("SELECT path, sha256 FROM scripts")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

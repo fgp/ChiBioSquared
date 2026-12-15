@@ -49,7 +49,7 @@ impl Run {
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, od);
         let c = rig.coordinator();
-        c.join(inline(scripts)).unwrap();
+        c.join(rig.scripts(scripts)).unwrap();
         if scripts.iter().any(|(n, _)| *n == "turbidostat") {
             let owner = if scripts.iter().any(|(n, _)| *n == "chemostat") { "chemostat" } else { "turbidostat" };
             c.store().write(&format!("{owner}.flow"), Value::Float(flow), crate::store::Writer::Api).unwrap();
@@ -566,7 +566,7 @@ fn nextgen_chemostat_after_a_pause() {
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, 0.7);
         let c = rig.coordinator();
-        c.join(inline(CHEMOSTAT)).unwrap();
+        c.join(rig.scripts(CHEMOSTAT)).unwrap();
         rig.start(&c, CHEMOSTAT);
         let r = Run { rig, c };
         r.set("od.zero", Value::Float(20_000.0));

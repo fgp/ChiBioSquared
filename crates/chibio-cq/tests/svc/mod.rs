@@ -254,8 +254,8 @@ pub fn var_snapshot() -> VarSnapshot {
 pub fn run_config() -> RunConfig {
     RunConfig {
         scripts: vec![
-            ScriptSpec { name: "thermostat".into(), source: ScriptSource::Library { path: "std/thermostat.rhai".into() } },
-            ScriptSpec { name: "mine".into(), source: ScriptSource::Inline { code: "fn on_start() { }\n".into() } },
+            ScriptSpec { name: "thermostat".into(), path: "std/thermostat.rhai".into() },
+            ScriptSpec { name: "mine".into(), path: "lab/mine.rhai".into() },
         ],
     }
 }
@@ -935,8 +935,9 @@ pub fn experiment_state() -> ExperimentState {
                 name: "thermostat".into(),
                 title: "Thermostat".into(),
                 description: String::new(),
-                origin: "inline".into(),
-                source: "// x".into(),
+                path: "std/thermostat.rhai".into(),
+                sha256: "ab".repeat(32),
+                file: "/data/experiments/x/scripts/std/thermostat.rhai".into(),
                 runs: vec![
                     ScriptRun { on: at(1.0), off: Some(at(2.0)), off_by: Some("user".into()) },
                     ScriptRun { on: at(3.0), off: None, off_by: None },

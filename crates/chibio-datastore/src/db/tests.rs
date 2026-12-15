@@ -32,9 +32,39 @@ pub(crate) fn meta() -> ExperimentMeta {
     }
 }
 
+/// The source of the one script of the tests' experiment copy.
+pub(crate) const CYCLE_SOURCE: &str = "fn cycle() {}";
+
+/// The experiment's copy of the library in the tests (only recorded: the
+/// database never reads the files).
+pub(crate) fn script_files() -> Vec<ScriptFile> {
+    let info = chibio_api::control::ScriptInfo {
+        title: "Cycle".into(),
+        description: "The test cycle".into(),
+        standard: false,
+        needs: vec!["od".into()],
+        owns: vec!["stir".into()],
+        exports: Vec::new(),
+        error: None,
+    };
+    vec![
+        ScriptFile { path: "std/cycle.rhai".into(), sha256: chibio_store_read::sha256_hex(CYCLE_SOURCE.as_bytes()), info: Ok(info) },
+        ScriptFile {
+            path: "std/broken.rhai".into(),
+            sha256: chibio_store_read::sha256_hex(b"let x = ;"),
+            info: Err("syntax error (line 1)".into()),
+        },
+    ]
+}
+
+/// A database as the supervisor creates it, with [`script_files`].
+pub(crate) fn create_db(p: &Path) -> SupervisorDb {
+    SupervisorDb::create(p, &meta(), &script_files()).unwrap()
+}
+
 pub(crate) fn new_db(dir: &Path) -> (PathBuf, SupervisorDb) {
     let p = db_path(dir);
-    let s = SupervisorDb::create(&p, &meta()).unwrap();
+    let s = create_db(&p);
     (p, s)
 }
 
@@ -93,7 +123,7 @@ pub(crate) fn ckpt_after(seq: u64, last_commit_wall: i64, marker: i64) -> Checkp
 pub(crate) fn run_config() -> RunConfig {
     RunConfig {
         first_start: EpochMs(1_796_800_001_000),
-        scripts: vec![ScriptRow::new("cycle", "scripts/std/cycle.rhai", "fn cycle() {}")],
+        scripts: vec![ScriptRow { name: "cycle".into(), path: "std/cycle.rhai".into(), sha256: script_files()[0].sha256.clone() }],
     }
 }
 
@@ -112,7 +142,16 @@ fn create_open_and_header() {
     let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     assert_eq!(ps, schema::PAGE_SIZE as i64);
     assert!(!tmp.path().join("experiment.sqlite.tmp").exists());
-    assert!(matches!(SupervisorDb::create(&p, &meta()), Err(DbError::AlreadyExists(_))));
+    assert!(matches!(SupervisorDb::create(&p, &meta(), &[]), Err(DbError::AlreadyExists(_))));
+    // The copy of the library as recorded at the creation, declarations and
+    // load errors included, by path.
+    let r = DbReader::open(&p).unwrap();
+    let mut expected = script_files();
+    expected.reverse();
+    assert_eq!(r.experiment_scripts().unwrap(), expected);
+    let hashes = r.experiment_script_hashes().unwrap();
+    assert_eq!(hashes["std/cycle.rhai"], expected[1].sha256);
+    assert_eq!(hashes.len(), 2);
     drop(s);
     let s = SupervisorDb::open(&p).unwrap();
     assert_eq!(s.experiment().unwrap().name, "test");
@@ -219,12 +258,15 @@ fn invalid_records_are_refused_before_writing() {
     let mut inf = sample(1, &[]);
     inf.t_exp = f64::INFINITY;
     assert!(matches!(r.commit(&Commit { records: &[inf], ..Commit::at(now()) }), Err(DbError::Invalid(_))));
-    let mut bad_script = run_config();
-    bad_script.scripts[0].source.push('x');
-    assert!(matches!(
-        r.commit(&Commit { run_config: Some(&bad_script), ..Commit::at(now()) }),
-        Err(DbError::Invalid(_))
-    ));
+    // A run configuration with a hash or a file the experiment's copy does
+    // not have.
+    let mut bad_hash = run_config();
+    bad_hash.scripts[0].sha256 = chibio_store_read::sha256_hex(b"other");
+    let mut bad_path = run_config();
+    bad_path.scripts[0].path = "std/other.rhai".into();
+    for bad in [bad_hash, bad_path] {
+        assert!(matches!(r.commit(&Commit { run_config: Some(&bad), ..Commit::at(now()) }), Err(DbError::Invalid(_))));
+    }
     assert_eq!(r.last_seq(), 0);
     assert!(!r.joined());
     let n: i64 = r.connection().query_row("SELECT count(*) FROM devices", [], |x| x.get(0)).unwrap();

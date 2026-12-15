@@ -48,9 +48,13 @@ pub fn describe(infos: &[ScriptInfo]) -> serde_json::Value {
     infos.iter().map(|i| (i.name.clone(), serde_json::json!(one(i)))).collect::<serde_json::Map<_, _>>().into()
 }
 
-/// The saved state of `device`; no scripts if it did not join.
+/// The saved state of `device`; no scripts if it did not join. The scripts
+/// are named by their file in the experiment's copy of the library; their
+/// source is not part of the state, which travels over the command queue
+/// (scripts never do).
 pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedState> {
     let db = DbReader::open(db_path).map_err(err)?;
+    let scripts_dir = chibio_store_read::scripts_dir(db_path.parent().unwrap_or(Path::new(".")));
     let scripts = db.run_config(device).map_err(err)?.map(|c| c.scripts).unwrap_or_default();
     let corrections = ClockCorrections::from_segments(&db.segments(device).map_err(err)?);
     let filter = RecordFilter {
@@ -90,9 +94,10 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
                 runs: runs(&s.name, &records, &corrections),
                 variables: take_variables(&s.name, metas, &mut values),
                 state: states.remove(&s.name).map(|f| f.state).unwrap_or_default(),
+                file: scripts_dir.join(&s.path).display().to_string(),
                 name: s.name,
-                origin: s.origin,
-                source: s.source,
+                path: s.path,
+                sha256: s.sha256,
             }
         })
         .collect();
