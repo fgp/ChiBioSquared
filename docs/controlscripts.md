@@ -308,7 +308,6 @@ For timers and one-shots (`every`, `after`):
 | `info.dt` | float | seconds since the previous run of this handler started; 0.0 on its first run. Includes time during which the script was inactive, the reactor was paused or the process was down |
 | `info.missed` | int | due times of an `every` timer that were skipped since the previous run |
 | `info.first` | bool | this handler has never run before in this experiment |
-| `info.dt_reliable` | bool | `false` only on the first run after a restart of the reactor process made while the wall clock was not yet confirmed: the downtime is then unknown, `dt` assumes it was 0, and `missed` is 0 |
 
 For a named event:
 
@@ -661,9 +660,7 @@ Available in handlers and in the helpers they call. None of them waits.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `now()` | float | experiment time at the start of this run, in seconds |
-| `wall_now()` | int | wall-clock time at the start of this run, milliseconds since the Unix epoch; provisional while the clock is unconfirmed |
-| `clock_confirmed()` | bool | whether the wall clock is trusted ([design.md](design.md), "Time") |
+| `now()` | float | experiment time at the start of this run, in seconds, on the monotonic clock: it continues exactly across a restart of the reactor process; across a reboot it continues from where the manager says (the downtime from the wall clock if it is trusted, else counted as 0) |
 | `clamp(x, lo, hi)` | float | `x` limited to [`lo`, `hi`]; requires `lo` ≤ `hi` |
 | `deactivate()` | `()` | the script switches itself off: after this run's effects have been applied, it is deactivated as if by the user |
 | `emit(name)`, `emit(name, args..)`, `emit_after(d, name)`, `emit_after(d, name, args..)` | `()` | section 3.1 |
@@ -672,7 +669,8 @@ Available in handlers and in the helpers they call. None of them waits.
 
 There is **no `sleep`**; calling it is an error that points to
 `on(after(..))`. Rhai's `timestamp()` is not available either: scripts get
-time only from `now()` and `wall_now()`.
+time only from `now()`. There is no wall clock and no clock trust in a
+script: wall times are added to the records by the datalogger.
 
 ### 5.2 Measurements
 
@@ -1029,7 +1027,7 @@ cleared by the next successful one or by an activation).
 3. **Activation.**
    * If the script declares `on(activate, "handler")`, that handler runs
      first as the **activation check**. It may only read: variables,
-     `now()`, `wall_now()`, `clock_confirmed()`. Hardware calls, writes,
+     `now()`. Hardware calls, writes,
      `emit`, `on` and changes to `persist` / `state` are errors. If it
      throws, the activation is refused with the thrown message and nothing
      changes.
@@ -1061,8 +1059,8 @@ cleared by the next successful one or by an activation).
    restored from the checkpoint, and the scripts that were active are
    activated again **without** the activation check. Their outputs are
    re-applied, their timers continue, and what became due during the
-   downtime runs once, with `info.dt` covering the downtime
-   (`info.dt_reliable` says whether that is known). A script whose resources
+   downtime runs once, with `info.dt` covering the downtime (counted as
+   0 after a reboot with an untrusted clock). A script whose resources
    are meanwhile held by another script stays inactive.
 
 ---
@@ -1252,7 +1250,7 @@ old continuation arrives. The remaining cases are the script's:
 | A continuation never arrives (a step failed, a completion or a result was lost in a restart) | let the periodic tick start over, and bound every `hold` |
 | A step fails half-way | check `info.error` of a measurement, catch what else can fail, put the outputs into a sane state and return normally, so that these writes apply |
 | The first tick after a pause carries an old due time | decide on `now()`, not `info.time` |
-| The time since the last step is unknown or huge (`!info.dt_reliable`, `info.missed`, a long `info.dt`) | skip what depends on it |
+| The time since the last step is unknown or huge (`info.missed`, a long `info.dt`) | skip what depends on it |
 | Re-entry: the tick comes while a sequence runs | `clear_events`, if the tick is to start over; a flag or phase in `state` otherwise |
 
 ### 9.6 Timed actions instead of sleeps
