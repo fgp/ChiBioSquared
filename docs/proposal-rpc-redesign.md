@@ -1890,7 +1890,10 @@ and WP7.
     chunk makes `run` refused, and the manager starts over;
   - a delayed message with an old generation is refused;
   - the datalogger down at a resume: the manager retries `flush`, the
-    reactor stays `idle` until it works.
+    reactor stays `idle` until it works;
+  - a reactor killed by the kernel at the `RLIMIT_RTTIME` hard limit (a
+    spinning script with the demotion disabled, WP14): it is restarted,
+    rejoined and resumed from its last checkpoint.
 * Done when: these tests and the full-stack tests (`full_stack.rs`, with
   the experiment calls now on the manager) pass on the host.
 
@@ -2190,7 +2193,7 @@ decided its two blocking findings; the rest were applied as fixes.
 | B2 | Joins through the supervisor make the manager necessary to start or resume experiments | accepted by the user, and the joins redesigned after the review: the manager joins and resumes the reactors directly, from the newest checkpoint and the highest stored `seq` (which settles the review's later points: no stale checkpoint from a replayed join, no `seq` collisions; a script deactivated after the last checkpoint is active again after a crash, as anything since the last checkpoint is lost); the supervisor holds no experiment state and only reports reactor presence; late devices; half-created and half-ended experiments shown with a clean-up action (7.4) |
 | I1 | The supervisor called the manager ("continue the experiment") | removed; the supervisor only sends one-way presence notices, retried while the manager is down, and never waits; the manager pings at its start for a re-send (7.4) |
 | I2 | Joins could overtake each other, and waited behind other calls | one lifecycle sequence per device at a time in the manager, each message answered before the next; every message carries the experiment and a join generation, and the reactor refuses one that doesn't match (7.4) |
-| I3 | Priorities could starve the HAL's safety thread or kill starved non-RT children in a loop | `hal-safety` and the HAL's dispatcher placed; script threads RT only under the `RLIMIT_RTTIME` budget, demoted on `SIGXCPU` (user, 2026-12-15, in place of "script threads never RT"); non-RT children judged by exit or a long timeout (5.4, WP14) |
+| I3 | Priorities could starve the HAL's safety thread or kill starved non-RT children in a loop | `hal-safety` and the HAL's dispatcher placed; script threads RT only under the `RLIMIT_RTTIME` budget, demoted on `SIGXCPU` at the soft limit, the reactor killed and resumed at the hard limit (user, 2026-12-15, in place of "script threads never RT"); non-RT children judged by exit or a long timeout (5.4, WP14) |
 | I4 | A switch-off could be refused as stale; the manager's forwarding wasn't in the lease-holder check | switch-offs never refused; the check includes the forwarding (12.1, WP3) |
 | I5 | `KillMode=control-group` signals every child at once; the datalogger's 2 s bound was too short; a forced commit to a stopping datalogger could hang | `KillMode=mixed` with an ordered stop; 30 s bound, a shutdown writer, the final checkpoint batch as the reactor's last message, forced commits refused while draining (7.4) |
 | I6 | The `watch_next` cursor couldn't detect a manager restart or a cursor outside the window | cursor with item counter, epoch and incarnation; `reload`; `max_wait` below the deadline; long polls count against the limits (7.4) |
