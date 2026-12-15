@@ -437,8 +437,16 @@ async fn experiment_state_comes_from_the_supervisor() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
+/// The samples of a history: (number of samples, sum of their values).
+fn counted(series: &serde_json::Value) -> (u64, f64) {
+    series["points"].as_array().unwrap().iter().fold((0, 0.0), |(n, sum), p| {
+        let k = p["n"].as_u64().unwrap();
+        (n + k, sum + p["mean"].as_f64().unwrap() * k as f64)
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn experiment_history_goes_to_the_supervisor() {
+async fn experiment_history_from_the_database_and_the_datastore() {
     let s = Stack::new();
     let h = |q: &str| format!("/api/v2/experiments/{q}");
     let (st, e) = s.get(&h(&format!("current/history?device={A}&names=od.value"))).await;
@@ -449,24 +457,90 @@ async fn experiment_history_goes_to_the_supervisor() {
     let (st, _) = s.get(&h(&format!("current/history?device={A}&names=od.value&from=10&to=0"))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // 1..=3 committed, 4..=5 only in the datastore: all of them.
+    s.append(A, 1..=3);
+    s.commit();
+    s.append(A, 4..=5);
     let (st, r) = s.get(&h(&format!("current/history?device={A}&names=od.value,hw.temp.ir&from=0&to=10&points=50"))).await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(r["last_seq"], 5);
     assert_eq!(r["series"][0]["name"], "od.value");
     assert_eq!(r["series"][0]["points"].as_array().unwrap().len(), 5);
-    let (exp, dev, q) = s.sup.st.lock().unwrap().last_history.clone().unwrap();
-    assert_eq!((exp, dev.as_str(), q.names.len(), q.from_t_exp, q.to_t_exp, q.max_points), (None, A, 2, Some(0.0), Some(10.0), 50));
+    assert_eq!(r["series"][1]["points"], json!([]));
+    assert_eq!((r["from_t_exp"].as_f64(), r["to_t_exp"].as_f64()), (Some(0.0), Some(10.0)));
 
     // By folder; defaults for range and points; unknown folder.
     let folder = s.sup.st.lock().unwrap().experiment.as_ref().unwrap().file.folder.clone();
-    let (st, _) = s.get(&h(&format!("{}/history?device={A}&names=od.value", urlencode(&folder)))).await;
+    let (st, r) = s.get(&h(&format!("{}/history?device={A}&names=od.value", urlencode(&folder)))).await;
     assert_eq!(st, StatusCode::OK);
-    let (exp, _, q) = s.sup.st.lock().unwrap().last_history.clone().unwrap();
-    assert_eq!((exp.as_deref(), q.from_t_exp, q.to_t_exp, q.max_points), (Some(folder.as_str()), None, None, 500));
+    assert_eq!(counted(&r["series"][0]).0, 5);
+    assert_eq!(r["to_t_exp"], 5.0, "up to the newest sample, uncommitted included");
     let (st, _) = s.get(&h(&format!("nope/history?device={A}&names=od.value"))).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = s.get(&h(&format!("..%2Fx/history?device={A}&names=od.value"))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Ended: the database alone (the end commits everything).
+    s.post("/api/v2/experiments/current/end", None).await;
+    let (st, r) = s.get(&h(&format!("{}/history?device={A}&names=od.value", urlencode(&folder)))).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!((counted(&r["series"][0]).0, r["last_seq"].as_u64()), (5, Some(5)));
+}
+
+/// Across commits, a history and the stream's updates after its `last_seq`
+/// hold every sample exactly once (how the dashboard joins them).
+#[tokio::test(flavor = "multi_thread")]
+async fn history_and_live_updates_join_without_duplicates_or_holes() {
+    let s = Stack::new();
+    s.post("/api/v2/experiments", Some(json!({"name": "j"}))).await;
+    let mut c = Sse::open(&s, "/api/v2/stream").await;
+    c.next_named("snapshot", std::time::Duration::from_secs(5)).await;
+    let url = format!("/api/v2/experiments/current/history?device={A}&names=od.value&from=0&to=1000&points=1000");
+    s.append(A, 1..=10);
+    s.commit();
+    s.append(A, 11..=20);
+    let (_, h1) = s.get(&url).await;
+    assert_eq!((counted(&h1["series"][0]).0, h1["last_seq"].as_u64()), (20, Some(20)));
+    s.commit();
+    let (_, h2) = s.get(&url).await;
+    assert_eq!(h2["series"], h1["series"], "the same before and after the commit");
+    s.append(A, 21..=25);
+    s.commit();
+    s.append(A, 26..=30);
+    // The updates the page received, from the stream.
+    let mut live = vec![];
+    while live.last() != Some(&30) {
+        let u = c.next_named("updates", std::time::Duration::from_secs(5)).await;
+        assert_eq!(u["reset"], false);
+        live.extend(u["updates"].as_array().unwrap().iter().map(|x| x["seq"].as_u64().unwrap()));
+    }
+    let last = h1["last_seq"].as_u64().unwrap();
+    let joined: Vec<u64> = (1..=last).chain(live.into_iter().filter(|q| *q > last)).collect();
+    assert_eq!(joined, (1..=30).collect::<Vec<_>>());
+    // And the history now: everything, the sum tells each value once.
+    let (_, h3) = s.get(&url).await;
+    let (n, sum) = counted(&h3["series"][0]);
+    assert_eq!(n, 30);
+    assert!((sum - (1..=30).map(|q| q as f64 / 10.0).sum::<f64>()).abs() < 1e-9, "{sum}");
+}
+
+/// The order the web uses (the datastore's records first, then the
+/// database) neither loses nor doubles a record when a commit falls in
+/// between.
+#[test]
+fn a_commit_between_the_datastore_and_the_database_read() {
+    let s = Stack::new();
+    s.append(A, 6..=10);
+    let db = s.ds_cfg.db_path(BOOT);
+    let after = chibio_store_read::DbReader::open(&db).unwrap().last_seq(&dev(A)).unwrap();
+    assert_eq!(after, 0);
+    let recent = chibio_web::datastore::held_records(s.state.live.socket(), &dev(A), after).unwrap();
+    assert_eq!(recent.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+    s.commit();
+    let q = chibio_api::control::HistoryQuery { names: vec!["od.value".into()], from_t_exp: Some(0.0), to_t_exp: Some(100.0), max_points: 100 };
+    let h = chibio_store_read::history_with(&db, &dev(A), &q, &recent).unwrap();
+    assert_eq!(h.last_seq, 10);
+    assert_eq!(h.series[0].points.iter().map(|p| p.n).sum::<u32>() as u64, 10);
 }
 
 fn urlencode(s: &str) -> String {
