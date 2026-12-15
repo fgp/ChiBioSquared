@@ -6,6 +6,8 @@
 // `stirring` any more. Once the culture has settled, other scripts may measure (they
 // hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
+// With `stir_idle` above 0 the stirrer does not stop but slows to that level
+// (too slow for a vortex), so the bar never has to start from rest.
 //
 // While `stir_override` is 0 or more and somebody holds `stirring` (e.g. the
 // stirring monitor freeing a stuck bar), the stirrer runs at that level instead
@@ -24,6 +26,8 @@ export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
 export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+export("stir_idle", #{ direction: "input", default: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2, advanced: true,
+                       description: "the level the stirrer runs at while the culture settles and is pumped, instead of stopping (0: it stops, as in legacy)" });
 export("stir_override", #{ direction: "bidirectional", default: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
@@ -97,7 +101,7 @@ fn stir_level_actual() {
 fn stop() {
     state.stirring = false;
     state.steady = false;
-    hw.stir.level = 0.0;
+    hw.stir.level = chemostat.stir_idle;   // 0 unless an idle level is set
     on(after(5.0), "handle_settled");
 }
 fn handle_settled(info) { emit("settled"); }

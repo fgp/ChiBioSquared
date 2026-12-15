@@ -1583,6 +1583,7 @@ condition when the next cycle should begin, that begins a minute later.
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `stir_level` | input | 0.5 | the stirrer's level |
+| `stir_idle` | input, advanced | 0 | the level the stirrer slows to while the culture settles, is measured and is pumped, instead of stopping; it stays too slow for a vortex (0.17 for the stir bars of the 2026-12 tests, whose lowest turning level is 0.14), so the bar never starts from rest. 0: it stops, as in legacy. Going back up from it has no HAL spin-up (that starts only from 0) |
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |

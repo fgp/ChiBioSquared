@@ -2,7 +2,8 @@
 // `fake_stuck` the stirrer stays off while the script behaves as if it stirred (it
 // still emits `stirring`), as a stuck bar looks to the optics. With `stir_s` > 0 a
 // cycle stops the stirrer `stir_s` after each start (after a pulse train) instead
-// of once a minute (more starts). No pumping in tests.
+// of once a minute (more starts). `stir_idle` applies only to every second stop.
+// No pumping in tests.
 //
 // std/chemostat.rhai: moves the liquid: stirs it, and once per cycle pumps.
 //
@@ -12,6 +13,8 @@
 // `stirring` any more. Once the culture has settled, other scripts may measure (they
 // hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
+// With `stir_idle` above 0 the stirrer does not stop but slows to that level
+// (too slow for a vortex), so the bar never has to start from rest.
 //
 // While `stir_override` is 0 or more and somebody holds `stirring` (e.g. the
 // stirring monitor freeing a stuck bar), the stirrer runs at that level instead
@@ -30,6 +33,8 @@ export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
 export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+export("stir_idle", #{ direction: "input", default: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2, advanced: true,
+                       description: "the level the stirrer runs at while the culture settles and is pumped, instead of stopping (0: it stops, as in legacy)" });
 export("stir_override", #{ direction: "bidirectional", default: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 export("stir_s", #{ direction: "input", default: 0.0, min: 0.0, max: 60.0, unit: "s", label: "Stir for", group: "Test", description: "test only: > 0 stops the stirrer this long after each start instead of once a minute" });
@@ -47,6 +52,7 @@ const STEADY = 5.0;                      // s after a start: the spin-up (at mos
 state.minutes = 1000;                    // since the last cycle started
 state.cycles = 0;
 state.stirring = false;                  // the stirrer is meant to run
+state.stops = 0;                         // test: stops so far (every second one idles)
 state.stop = false;                      // the cycle wants to stop the stirrer, but `stirring` is held
 state.steady = false;                    // `stirring` is still to be emitted (STEADY after the start)
 state.idle = 1000;                       // cycles since medium was last pumped
@@ -118,7 +124,10 @@ fn stir_level_actual() {
 fn stop() {
     state.stirring = false;
     state.steady = false;
-    hw.stir.level = 0.0;
+    // Test only: `stir_idle` applies to every second stop, so that the same run shows
+    // stuck bars after full stops and whether idling avoids them.
+    state.stops += 1;
+    hw.stir.level = if state.stops % 2 == 0 { level(chemostat.stir_idle) } else { 0.0 };
     on(after(5.0), "handle_settled");
 }
 fn handle_settled(info) { emit("settled"); }
