@@ -14,7 +14,6 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::{EpochMs, VirtualClock};
 
-use super::db::{Commit, ReactorDb, RunConfig as DbRunConfig, ScriptRow};
 use super::io::list_names;
 use super::*;
 
@@ -44,20 +43,54 @@ fn library() -> &'static Path {
     .path()
 }
 
-/// Writes `records` for `device` as its reactor process would: the first
-/// commit carries the run configuration (which joins the device).
+/// Writes `records` for `device` as the datalogger would from its stream:
+/// with the run configuration and the experiment in the device's state
+/// (which joins the device).
 fn write_dev(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<Record>) {
-    let mut db = ReactorDb::open(&s.db_path(folder), device).unwrap();
-    let rc = DbRunConfig {
-        first_start: T0,
-        scripts: vec![ScriptRow { name: "cycle".into(), path: "std/cycle.rhai".into(), sha256: sha256_hex(CYCLE.as_bytes()) }],
+    use chibio_api::stream::{KeyKind, Meta, PlainValue};
+    use super::db::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes};
+    let mut db = ExperimentDb::open(&s.db_path(folder)).unwrap();
+    let next = db.last_seqs().unwrap().get(device).map_or(0, |(s, _)| *s) + 1;
+    let rows = records
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let body = match r.body {
+                RecordBody::Event { event, data } => RowBody::Event { source: r.source.clone(), event, data },
+                RecordBody::Sample { values } => RowBody::History { values: values.into_iter().map(|(k, v)| (k, Some(v))).collect() },
+                other => RowBody::Event { source: r.source.clone(), event: format!("{other:?}"), data: serde_json::json!({}) },
+            };
+            Row {
+                seq: next + i as u64,
+                times: RowTimes {
+                    t_wall: r.t_wall,
+                    t_mono: 0,
+                    boot_id: "b".into(),
+                    t_exp: Some(r.t_exp),
+                    t_tentative: r.t_tentative,
+                    segment: Some(r.segment),
+                    slot: r.slot.map(|s| s.to_string()),
+                },
+                body,
+            }
+        })
+        .collect();
+    let config = PlainValue::Map(
+        [("path".to_string(), PlainValue::from("std/cycle.rhai")), ("sha256".to_string(), PlainValue::from(sha256_hex(CYCLE.as_bytes())))]
+            .into(),
+    );
+    let w = DeviceWrite {
+        device: device.clone(),
+        replace_all: false,
+        upserts: vec![
+            ("run/config/cycle".into(), config, Some(Meta::new(KeyKind::Run))),
+            ("run/experiment".into(), PlainValue::from(folder), Some(Meta::new(KeyKind::Run))),
+        ],
+        deletes: vec![],
+        rows,
+        commit: None,
     };
-    let records: Vec<Record> =
-        records.into_iter().enumerate().map(|(i, r)| Record { seq: db.next_seq() + i as u64, ..r }).collect();
-    let mut c = Commit::at(T0);
-    c.run_config = (!db.joined()).then_some(&rc);
-    c.records = &records;
-    db.commit(&c).unwrap();
+    db.commit(&[w], T0, false).unwrap();
 }
 
 fn event(name: &str, t_exp: f64) -> Record {
@@ -367,14 +400,15 @@ fn csv_export() {
     assert_eq!(lines.len(), 5, "{csv}");
     assert_eq!(
         lines[1],
-        format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T15:30:00.000Z,{},3600,1,0,M2,cycle,0.5,37,,", T0.0)
+        format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T15:30:00.000Z,{},3600,1,0,M2,reactor,0.5,37,,", T0.0)
     );
     // seq 3 is in the unresolved segment 1: an epoch of its own, its time as stored.
     assert!(lines[2].contains(",D1,3,") && lines[2].contains(",7200,2,1,M2,"), "{}", lines[2]);
     // seq 4 in segment 2 is corrected by +100 s.
     assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:31:42.000Z,{},9100,", T0.0 + 102_000)), "{}", lines[3]);
-    assert!(lines[3].contains(",0,M2,cycle,0.7,37,,"));
-    assert!(lines[4].ends_with(",0,,manual,,,\"a,b\"\"c\",true"), "{}", lines[4]);
+    assert!(lines[3].contains(",0,M2,reactor,0.7,37,,"));
+    // History rows fill forward.
+    assert!(lines[4].ends_with(",0,,reactor,0.7,37,\"a,b\"\"c\",true"), "{}", lines[4]);
     // D3 has no data: header only. D2 uses the sanitised readable name plus the id.
     let d3 = fs::read_to_string(dir.join("D3.csv")).unwrap();
     assert_eq!(d3.lines().count(), 1);

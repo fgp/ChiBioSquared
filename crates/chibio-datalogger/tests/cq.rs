@@ -502,7 +502,7 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     SupervisorDb::open(&cfg.db_path(FOLDER)).unwrap().end(EpochMs(1_796_800_100_000)).unwrap();
     let mut proc = spawn_binary(tmp.path(), &cfg);
     wait_until("the binary to serve", || client.health().is_ok());
-    assert!(matches!(client.open_experiment(FOLDER), Err(_)));
+    assert!(client.open_experiment(FOLDER).is_err());
     // SAFETY: as above.
     unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) };
     assert!(wait_exit(&mut proc).success());

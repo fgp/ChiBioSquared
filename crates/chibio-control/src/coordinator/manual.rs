@@ -57,7 +57,7 @@ impl Inner {
                 "by": match by { By::User => "user", By::Expired => "expired" },
             }),
         );
-        self.sink.mark_dirty();
+        self.sink.send(super::keyed::Scope::default(), None, false);
     }
 
     pub(super) fn manual_set(
@@ -82,7 +82,7 @@ impl Inner {
             events::VARIABLE_SET,
             json!({"name": name, "value": stored, "old": old, "session": session}),
         );
-        self.sink.mark_dirty();
+        self.sink.send(super::keyed::Scope::default(), None, false);
         Ok(stored)
     }
 

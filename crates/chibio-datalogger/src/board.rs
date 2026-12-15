@@ -187,17 +187,22 @@ struct FlushWaiter {
     markers: usize,
     ticket: u64,
     report: FlushReport,
-    done: Option<Box<dyn FnOnce(Result<FlushReport, String>) + Send>>,
+    done: Option<FlushDone>,
 }
+
+/// Called with a flush's result.
+type FlushDone = Box<dyn FnOnce(Result<FlushReport, String>) + Send>;
+
+/// Per device in a plan: the highest row `seq`, the dirty ticks written,
+/// the generation written.
+type Mark = (DevKey, Option<u64>, BTreeMap<String, u64>, Option<Option<PlainValue>>);
 
 /// What the committer writes: the plan of one commit.
 pub struct Plan {
     pub ticket: u64,
     pub sync: bool,
     pub writes: Vec<DeviceWrite>,
-    /// Per device: the highest row `seq` in the plan, the dirty ticks
-    /// written, the generation written.
-    marks: Vec<(DevKey, Option<u64>, BTreeMap<String, u64>, Option<Option<PlainValue>>)>,
+    marks: Vec<Mark>,
     pub correction: Option<(String, EpochMs, i64)>,
 }
 
@@ -596,7 +601,7 @@ impl Board {
         };
         let mut values = Vec::new();
         for k in candidates {
-            let Some(s) = d.state.get(&k).or_else(|| None) else {
+            let Some(s) = d.state.get(&k) else {
                 // Removed and already forgotten: a null row if it had a value.
                 let name = k[keys::VAR.len()..].to_string();
                 if matches!(d.hist_prev.get(&name), Some(Some(_))) {

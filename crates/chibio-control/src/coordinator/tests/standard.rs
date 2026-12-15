@@ -34,15 +34,10 @@ fn standard_experiment_48h() {
     rig.run_for(10.0); // past the cycle's settling pause
     assert!(rig.sim.output_level(Slot::M0, Output::Stir).unwrap() > 0.0);
 
-    // The checkpoint rides in the records' commit (every minute while
-    // dirty) and is one row, overwritten: the stored one is the latest.
-    let st = c.status().unwrap();
-    let last = st.last_checkpoint.as_ref().unwrap();
-    let kept = db_checkpoints(&rig);
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(kept[0].0, last.seq);
-    let newest = db_records(&rig).last().unwrap().seq;
-    assert!(newest - kept[0].0 < 40, "the checkpoint is at most a flush old: {} vs {newest}", kept[0].0);
+    // The state is one row per key, overwritten: the stored one is the
+    // latest.
+    let st = db_state(&rig);
+    assert_eq!(st["var/thermostat.target"], chibio_api::stream::PlainValue::Float(33.0));
     let rc = crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .run_config(&rig.id)
@@ -57,35 +52,24 @@ fn standard_experiment_48h() {
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert_eq!(recs[0].seq, 1);
-    assert!(
-        recs.iter()
-            .all(|r| r.slot == Some(Slot::M0) && r.segment == 0 && !r.t_tentative)
-    );
-    let thermo = samples(&recs, "thermostat");
-    let cycle = samples(&recs, "cycle");
-    // A row per handler run: the tick and the measurement's result; the cycle also settles.
-    let expect_t = (hours * 120.0) as usize * 2;
-    let expect_c = (hours * 60.0) as usize * 3;
-    assert!(
-        thermo.len().abs_diff(expect_t) <= 4,
-        "{} thermostat samples",
-        thermo.len()
-    );
-    assert!(
-        cycle.len().abs_diff(expect_c) <= 6,
-        "{} cycle samples",
-        cycle.len()
-    );
-    assert!(f(cycle.last().unwrap(), "cycle.od") > 0.0);
-    // Temperatures are recorded at the source: every sample, of any script, has them.
-    for s in thermo.iter().chain(cycle.iter()) {
-        assert!(f(s, "hw.temp.ir") > 0.0, "hw.temp.ir missing in a {} sample", s.source);
-    }
+    // (Wall times stay tentative: no supervisor publishes `system/time`.)
+    let odd: Vec<_> = recs.iter().filter(|r| !(r.slot == Some(Slot::M0) && r.segment == 0)).collect();
+    assert!(odd.is_empty(), "{:?}", &odd[..odd.len().min(5)]);
+    // History rows for the `record` variables when they change: the
+    // temperature at most at every thermostat run (every 30 s; a reading
+    // equal to the last one writes no row), the OD every cycle.
+    let temp = history(&recs, "thermostat.temp");
+    let od = history(&recs, "cycle.od");
+    let expect_t = (hours * 120.0) as usize;
+    let expect_c = (hours * 60.0) as usize;
+    assert!(temp.len() <= expect_t + 2 && temp.len() >= expect_t * 3 / 4, "{} temperature rows", temp.len());
+    assert!(od.len().abs_diff(expect_c) <= 6, "{} OD rows", od.len());
+    assert!(od.last().unwrap().1.as_f64().unwrap() > 0.0);
     assert_eq!(events(&recs, "joined").len(), 1);
     assert_eq!(events(&recs, "script_activated").len(), 2);
     assert_eq!(events(&recs, "script_deactivated").len(), 2);
-    // t_exp of the last sample ≈ 48 h.
-    let t_last = cycle.last().unwrap().t_exp;
+    // t_exp of the last OD row ≈ 48 h.
+    let t_last = od.last().unwrap().0;
     assert!((t_last - hours * 3600.0).abs() < 120.0, "t_exp {t_last}");
     // History stays bounded.
     let h = chibio_store_read::history_with(
@@ -100,9 +84,7 @@ fn standard_experiment_48h() {
     // Leaving the experiment flushes everything and writes the final
     // checkpoint (no script active).
     rig.drive(|| c.leave_experiment().unwrap());
-    let (_, last_seq, run) = db_checkpoints(&rig).pop().unwrap();
-    assert_eq!(last_seq, db_records(&rig).last().unwrap().seq);
-    assert!(run.active.is_empty());
+    assert!(!db_state(&rig).keys().any(|k| k.starts_with("run/active/")));
 
     // The database has every record (plus the end-of-experiment ones).
     assert!(db_records(&rig).starts_with(&recs));
@@ -120,7 +102,7 @@ fn standard_experiment_48h() {
     )
     .unwrap();
     assert_eq!(res.files.len(), 1);
-    assert_eq!(res.rows as usize, thermo.len() + cycle.len());
+    assert_eq!(res.rows as usize, samples(&db_records(&rig)).len());
     let csv = std::fs::read_to_string(&res.files[0]).unwrap();
     let mut lines = csv.lines();
     let header = lines.next().unwrap();

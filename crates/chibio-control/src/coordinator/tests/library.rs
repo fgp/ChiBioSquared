@@ -149,7 +149,7 @@ fn join_reads_the_experiment_copy_and_refuses_an_altered_or_missing_file() {
     // Files whose hash matches join, and the run configuration records
     // their paths and hashes.
     c.join(cfg(&["thermostat"])).unwrap();
-    rig.ds.commit_now().unwrap();
+    rig.flush();
     let rc = crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .run_config(&rig.id)
@@ -161,147 +161,39 @@ fn join_reads_the_experiment_copy_and_refuses_an_altered_or_missing_file() {
     assert_eq!(rc.scripts[0].sha256, crate::storage::sha256_hex(&thermostat));
 }
 
-/// A library with one script, `lab/v.rhai`.
-fn small_library() -> tempfile::TempDir {
-    let lib = tempfile::tempdir().unwrap();
-    std::fs::create_dir(lib.path().join("lab")).unwrap();
-    std::fs::write(lib.path().join("lab/v.rhai"), "export(\"x\", #{ default: 1 });\n").unwrap();
-    lib
-}
-
-#[test]
-fn a_resume_runs_the_experiment_copy_not_the_library() {
-    let lib = small_library();
-    let rig = Rig::with_library(lib.path());
-    let c = rig.coordinator();
-    c.join(RunConfig { scripts: vec![spec("v", "lab/v.rhai")] }).unwrap();
-    c.activate_script("v").unwrap();
-    rig.run_for(90.0);
-    rig.crash(c);
-    // The library changes (here: a script that no longer loads) and gains a
-    // script: neither reaches the experiment.
-    std::fs::write(lib.path().join("lab/v.rhai"), "let x = ;").unwrap();
-    std::fs::write(lib.path().join("lab/w.rhai"), "own([]);").unwrap();
-
-    let c = rig.coordinator();
-    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    let st = c.status().unwrap();
-    assert_eq!(st.run_config.unwrap().scripts, [spec("v", "lab/v.rhai")]);
-    assert_eq!(c.store().get("v.x").unwrap(), Value::Int(1));
-    assert!(!rig.exps.layout().scripts_dir(&rig.exp.folder).join("lab/w.rhai").exists());
-}
-
-#[test]
-fn a_resume_refuses_an_altered_copy() {
-    let lib = small_library();
-    let rig = Rig::with_library(lib.path());
-    let c = rig.coordinator();
-    c.join(RunConfig { scripts: vec![spec("v", "lab/v.rhai")] }).unwrap();
-    rig.run_for(90.0);
-    rig.crash(c);
-    let copy = rig.exps.layout().scripts_dir(&rig.exp.folder).join("lab/v.rhai");
-    std::fs::write(&copy, "export(\"x\", #{ default: 2 });\n").unwrap();
-
-    let c = rig.coordinator();
-    rig.run_for(10.0);
-    let st = c.status().unwrap();
-    assert!(
-        matches!(&st.run_state, RunState::Idle { error: Some(e) } if e.contains("not the file copied")),
-        "{st:?}"
-    );
-    assert!(st.alerts.iter().any(|a| a.contains("not the file copied")), "{:?}", st.alerts);
-    assert!(matches!(c.activate_script("v"), Err(ControlError::InvalidState { .. })));
-    assert!(c.store().get("v.x").is_err(), "nothing of the altered script was loaded");
-}
-
-/// A link to the datalogger that keeps every message as the command queue
-/// encodes it (MessagePack), in both directions.
-struct Recording {
-    inner: LocalDatalogger,
-    bytes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
-}
-
-impl Recording {
-    fn keep<T: serde::Serialize>(&self, what: &str, v: &T) {
-        let b = chibio_cq::codec::encode(v).unwrap();
-        self.bytes.lock().unwrap().push((what.to_string(), b));
-    }
-}
-
-impl DataloggerLink for Recording {
-    fn append(&self, batch: &chibio_store_read::AppendBatch) -> Result<(), chibio_cq::services::datalogger::SendFailure> {
-        self.keep("append", batch);
-        self.inner.append(batch)
-    }
-    fn publish(&self, state: &chibio_store_read::StatePublish) -> Result<(), chibio_cq::services::datalogger::SendFailure> {
-        self.keep("publish", state);
-        self.inner.publish(state)
-    }
-    fn open(&self, device: &DeviceId, folder: &str) -> chibio_api::control::ControlResult<chibio_store_read::Loaded> {
-        let r = self.inner.open(device, folder);
-        if let Ok(l) = &r {
-            self.keep("open (reply)", l);
-        }
-        r
-    }
-    fn commit(&self, commit: chibio_store_read::ForcedCommit) -> chibio_api::control::ControlResult<chibio_store_read::CommitReport> {
-        self.keep("commit", &commit);
-        self.inner.commit(commit)
-    }
-    fn barrier(&self) -> chibio_api::control::ControlResult<()> {
-        self.inner.barrier()
-    }
-    fn instance_id(&self) -> Option<u64> {
-        self.inner.instance_id()
-    }
-}
-
 /// Scripts never travel over the command queue (user, 2026-12-15): the
-/// join request, the forced commit with the run configuration, `open`'s
-/// answer at a resume and everything else a real run sends carry names,
-/// paths and hashes only.
+/// join request and everything a real run streams carry names, paths and
+/// hashes only.
 #[test]
 fn no_command_queue_message_carries_script_text() {
+    use chibio_api::stream::{ListenRequest, StreamItem};
+    use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
     const MARKER: &str = "source_text_marker_7c1e";
     let lib = tempfile::tempdir().unwrap();
     std::fs::create_dir(lib.path().join("lab")).unwrap();
     let source = format!("// {MARKER}\nexport(\"x\", #{{ default: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
     std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
     let rig = Rig::with_library(lib.path());
-    let link = Arc::new(Recording { inner: LocalDatalogger(rig.ds.clone()), bytes: Default::default() });
-    let make = || {
-        let c = Coordinator::new(rig.config(), rig.clock.clone(), rig.hal.clone(), rig.trust.clone(), link.clone()).unwrap();
-        c.join_current().unwrap();
-        rig.settle();
-        c
-    };
-    let c = make();
+    let c = rig.coordinator();
     let join = RunConfig { scripts: vec![spec("v", "lab/v.rhai")] };
-    link.keep("join (request)", &join);
+    let mut bytes = vec![("join (request)".to_string(), chibio_cq::codec::encode(&join).unwrap())];
     c.join(join).unwrap();
     c.activate_script("v").unwrap();
     rig.run_for(150.0);
-    link.keep("status", &c.status().unwrap());
-    rig.crash(c);
-    let c = make();
-    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    rig.run_for(90.0);
-    c.sync_data().unwrap();
-    link.keep("status", &c.status().unwrap());
-    rig.shutdown(c);
-
-    let bytes = link.bytes.lock().unwrap();
-    let kinds: std::collections::BTreeSet<&str> = bytes.iter().map(|(k, _)| k.as_str()).collect();
-    // (`publish` runs on real time and may not have sent yet in this short
-    // virtual run: checked if sent. It carries the status, encoded here.)
-    for k in ["join (request)", "commit", "open (reply)", "append", "status"] {
-        assert!(kinds.contains(k), "no {k} recorded: {kinds:?}");
+    bytes.push(("status".into(), chibio_cq::codec::encode(&c.status().unwrap()).unwrap()));
+    rig.flush();
+    // What the datalogger got and relays: the stream's snapshot and items.
+    let mut l = DataloggerListen::connect(ext_socket_path(&rig.sock_dir), "test", ListenRequest::default()).unwrap();
+    while let Some(item) = l.next(std::time::Duration::from_millis(200)).unwrap() {
+        if matches!(item, StreamItem::Values { .. } | StreamItem::Events { .. }) {
+            bytes.push(("stream".into(), chibio_cq::codec::encode(&item).unwrap()));
+        }
     }
+    rig.shutdown(c);
     // The run configuration did travel: by path and hash.
     let sha = crate::storage::sha256_hex(source.as_bytes());
     let has = |b: &[u8], s: &str| b.windows(s.len()).any(|w| w == s.as_bytes());
-    assert!(bytes.iter().any(|(k, b)| k == "commit" && has(b, &sha) && has(b, "lab/v.rhai")));
-    assert!(bytes.iter().any(|(k, b)| k == "open (reply)" && has(b, &sha)));
+    assert!(bytes.iter().any(|(k, b)| k == "stream" && has(b, &sha) && has(b, "lab/v.rhai")));
     for (k, b) in bytes.iter() {
         assert!(!has(b, MARKER), "{k} carries the script's text");
     }

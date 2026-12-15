@@ -53,7 +53,7 @@ use crate::store::Store;
 
 pub use chibio_script::{Declarations, EventSpec, Limits, ScriptInfo};
 use chibio_script::ScriptEnv;
-pub use host::{RestoreData, ScriptHost, StartOptions};
+pub use host::{RestoreData, ScriptHost, ScriptKeys, StartOptions};
 pub use recorder::{MemoryRecorder, NullRecorder, Recorded, Recorder};
 
 /// What measurements and timed actions run against.

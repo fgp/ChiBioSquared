@@ -392,8 +392,6 @@ pub fn status_variants() -> Vec<ReactorStatus> {
             t_exp: Some(12.5),
             segment: Some(2),
             t_tentative: true,
-            last_checkpoint: Some(CheckpointInfo { seq: 10, at: EpochMs(11) }),
-            last_flushed_seq: 123_456_789_012,
             alerts: vec!["clock unconfirmed".into()],
         })
         .collect()

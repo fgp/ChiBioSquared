@@ -10,8 +10,8 @@
 //!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and
 //!   `reactor-<device-id>.ext.sock` (outside clients), with the lanes
 //!   `api`, `lifecycle` and `measure` (`coordinator::serve`).
-//! * Sends its records, checkpoints and current state to the datalogger
-//!   (`<socket-dir>/datalogger.sock`), and loads a run from it.
+//! * Streams its keyed state, events and checkpoints to the datalogger
+//!   (`<socket-dir>/datalogger.sock`), each thread on its own connection.
 //! * Clock trust: the supervisor's `time_status` over the command queue
 //!   (interim, until the reactor's clock trust goes in WP13b2), or
 //!   systemd-timesyncd's flag file when the supervisor is unreachable.
@@ -34,11 +34,10 @@ use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
 use chibio_control::coordinator::trust::{ClockTrustSource, SupervisorTrust, TimesyncFile};
-use chibio_control::coordinator::datalink::DataloggerLink;
 use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig};
 use chibio_control::storage::DEFAULT_DATA_DIR;
 use chibio_cq::service::CallOptions;
-use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
+use chibio_cq::services::datalogger::socket_path;
 use chibio_cq::services::hal::HalClient;
 use chibio_cq::services::reactor as reactor_wire;
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
@@ -51,10 +50,6 @@ const HAL_POLL_DEADLINE: Duration = Duration::from_secs(3);
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(25);
 /// How long the hurried exit waits for the leases to be released.
 const RELEASE_BOUND: Duration = Duration::from_secs(5);
-/// Deadline of the datalogger's `open` and `commit` (a commit of everything
-/// held): with the send queue's drain it stays within the coordinator's
-/// wait for a forced point (`sink::FORCED_WAIT`) and the shutdown bound.
-const DATALOGGER_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -175,15 +170,6 @@ fn main() -> anyhow::Result<()> {
     let hal: Arc<dyn Controller> =
         Arc::new(HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options));
     let ds_socket = args.datalogger_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
-    let datalogger: Arc<dyn DataloggerLink> = Arc::new(
-        ReactorDatalogger::new(&ds_socket, format!("reactor-{device}")).with_options(CallOptions {
-            method_deadlines: [("open", DATALOGGER_DEADLINE), ("commit", DATALOGGER_DEADLINE)]
-                .into_iter()
-                .map(|(m, d)| (m.to_string(), d))
-                .collect(),
-            ..Default::default()
-        }),
-    );
     let fallback = Box::new(TimesyncFile::default());
     let trust: Arc<dyn ClockTrustSource> = if args.no_supervisor {
         Arc::new(TimesyncFile::default())
@@ -195,7 +181,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut cfg = CoordinatorConfig::new(device.clone(), &args.data_dir);
     cfg.boot = BootClock::kernel();
-    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, datalogger)
+    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, ds_socket)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
     match coordinator.join_current() {
         Ok(Some(e)) => tracing::info!(experiment = %e.folder, "joined the current experiment"),
@@ -206,6 +192,8 @@ fn main() -> anyhow::Result<()> {
     let server = chibio_control::coordinator::serve(&socket_dir, &device, coordinator.clone())
         .with_context(|| format!("serving in {}", socket_dir.display()))?;
     tracing::info!(paths = ?server.paths(), "serving");
+    // `cq-dispatch` watches the coordinator's data-stream connection.
+    coordinator.set_poster(server.poster());
 
     // Wait for a signal; then shut down on a helper thread, bounded: a second
     // signal or `SHUTDOWN_BOUND` ends the wait. Either way the leases are

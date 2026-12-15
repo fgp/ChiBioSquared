@@ -74,8 +74,11 @@ pub struct DataStreamOptions {
     /// before anything is sent on it (`thread` as given to
     /// [`DataStream::send`]); e.g. to have a dispatcher watch it for a
     /// hang-up.
-    pub on_connect: Option<Arc<dyn Fn(&str, BorrowedFd<'_>) + Send + Sync>>,
+    pub on_connect: Option<OnConnect>,
 }
+
+/// See [`DataStreamOptions::on_connect`].
+pub type OnConnect = Arc<dyn Fn(&str, BorrowedFd<'_>) + Send + Sync>;
 
 impl DataStreamOptions {
     /// Options for `base` at `path`, with the defaults.

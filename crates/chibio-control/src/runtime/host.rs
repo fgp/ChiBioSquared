@@ -975,6 +975,52 @@ impl ScriptHost {
     }
 }
 
+/// One script's part of the reactor's keyed view (proposal 5.1): its
+/// committed fields, its periodic timers, its handlers' last runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptKeys {
+    pub name: String,
+    pub active: bool,
+    /// Field, committed value, `persist` (else `state`).
+    pub fields: Vec<(String, serde_json::Value, bool)>,
+    /// The `every` timers (pending one-shots and queued events are memory
+    /// only, proposal 8).
+    pub timers: Vec<TimerState>,
+    pub last_runs: BTreeMap<String, f64>,
+}
+
+impl ScriptHost {
+    /// The keyed view's script parts, of every loaded script or of `only`.
+    pub fn script_keys(&self, only: Option<&str>) -> Vec<ScriptKeys> {
+        let g = lock(&self.inner);
+        let mut out = Vec::new();
+        for s in g.slots.iter() {
+            if only.is_some_and(|n| n != s.info.name) {
+                continue;
+            }
+            let t = lock(&s.timers);
+            let st = lock(&s.ctx.state);
+            let fields = st
+                .committed_json()
+                .into_iter()
+                .map(|(k, v)| {
+                    let persist = st.kind_of(&k) == Some(chibio_script::state::Kind::Persist);
+                    (k, v, persist)
+                })
+                .collect();
+            let active = s.is_active();
+            out.push(ScriptKeys {
+                name: s.info.name.clone(),
+                active,
+                fields,
+                timers: if active { t.persist().into_iter().filter(|x| x.period_s.is_some() && x.event.is_none()).collect() } else { Vec::new() },
+                last_runs: t.last_run.clone(),
+            });
+        }
+        out
+    }
+}
+
 impl Drop for ScriptHost {
     fn drop(&mut self) {
         self.stop();

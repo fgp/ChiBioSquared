@@ -190,48 +190,6 @@ fn status_does_not_wait_for_a_hal_call() {
     rig.crash(c);
 }
 
-/// `stop` while a resume is pending cancels it; the run does not start
-/// when the device becomes Ready, nor after a restart.
-#[test]
-fn stop_cancels_a_pending_resume() {
-    let rig = Rig::new();
-    let c = rig.coordinator();
-    rig.start(&c, &[("probe", PROBE)]);
-    rig.run_for(70.0);
-    rig.shutdown(c); // the run stays `running` on disk
-
-    // The device is gone when the process comes back.
-    let key = rig.sim.unplug(Slot::M0).unwrap();
-    rig.hal.scan().unwrap();
-    let c = rig.coordinator();
-    assert_eq!(
-        c.status().unwrap().run_state,
-        RunState::WaitingForReactor {
-            resume_pending: true
-        }
-    );
-    // Deactivation is accepted while waiting: the resume starts nothing.
-    c.deactivate_all().unwrap();
-
-    rig.sim.plug_existing(key, Slot::M2);
-    rig.drive(|| rig.hal.scan().unwrap());
-    rig.run_for(10.0);
-    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    assert!(c.host().active_scripts().is_empty());
-    assert_eq!(n_ran(&c), 2, "the probe did not run again");
-
-    // The checkpoint has the empty active set: a restart resumes nothing.
-    rig.crash(c);
-    let c = rig.coordinator();
-    rig.run_for(10.0);
-    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
-    assert!(c.host().active_scripts().is_empty());
-    // And it can be activated by hand.
-    c.activate_script("probe").unwrap();
-    rig.settle();
-    assert!(c.host().active_scripts().contains(&"probe".to_string()));
-}
-
 /// A shutdown behind a busy lifecycle lock is bounded, and queued
 /// lifecycle calls that run afterwards do nothing (the checkpoint stays
 /// `running`).
@@ -265,8 +223,9 @@ fn shutdown_is_bounded_and_refuses_queued_lifecycle_calls() {
         "the queued deactivation did not act"
     );
     rig.crash(c);
-    let c = rig.coordinator();
-    assert!(running(&c), "the checkpoint still says running");
+    // The last committed state still has the script active.
+    let st = db_state(&rig);
+    assert!(st.contains_key("run/active/probe"), "the committed state still says running: {st:?}");
 }
 
 /// No lifecycle operation acts after the final checkpoint.
@@ -291,8 +250,8 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
     ));
     rig.crash(c);
     // The final checkpoint was not overwritten with an idle one.
-    let c = rig.coordinator();
-    assert!(running(&c), "{:?}", c.status().unwrap().run_state);
+    let st = db_state(&rig);
+    assert!(st.contains_key("run/active/probe") && st.contains_key("run/experiment"), "{st:?}");
 }
 
 /// A lifecycle call whose deadline passed while it waited for the lock
@@ -357,35 +316,4 @@ fn reactor_does_not_touch_the_current_pointer() {
     rig.exps.end_experiment(&rig.exp.folder, T0).unwrap();
     assert_eq!(rig.exps.peek_current_experiment().unwrap(), None);
     assert!(pointer.exists());
-}
-
-/// A record the database refuses does not take the rest of the batch with
-/// it, and the stream stays contiguous.
-#[test]
-fn a_refused_record_does_not_take_the_batch_with_it() {
-    let rig = Rig::new();
-    let c = rig.coordinator();
-    rig.start(&c, &[("probe", PROBE)]);
-    rig.run_for(5.0);
-    let sink = &c.inner.sink;
-    sink.sync().unwrap();
-    let before = sink.last_seq();
-    // Three records; the middle one can never be written (NaN time).
-    sink.event("test", "a", serde_json::json!({}));
-    sink.push_unwritable();
-    sink.event("test", "c", serde_json::json!({}));
-    let last = sink.last_seq();
-    assert_eq!(last, before + 3);
-    sink.sync().unwrap();
-    assert_eq!(sink.last_flushed_seq(), last, "all three were sent");
-    let on_disk = db_records(&rig);
-    assert_eq!(events(&on_disk, "a").len(), 1);
-    assert_gaps_marked(&on_disk);
-    assert_eq!(on_disk.last().unwrap().seq, last);
-    assert_eq!(events(&on_disk, "record_dropped").len(), 1);
-    assert_eq!(events(&on_disk, "c").len(), 1);
-}
-
-fn n_ran(c: &Coordinator) -> i64 {
-    c.script_state("probe").unwrap()["n"].as_i64().unwrap_or(0)
 }

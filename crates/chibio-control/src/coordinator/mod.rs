@@ -8,11 +8,11 @@
 //!   [`ScriptHost`] and [`DataSink`], plus a **maintenance thread** that
 //!   polls the HAL (`info`, every `poll_interval`), drives the device-state
 //!   transitions (waiting → idle, running ⇄ paused, pending resume), asks the
-//!   [`ClockTrustSource`] and applies clock confirmations, flushes records
-//!   and writes rate-limited checkpoints.
-//! * [`sink::DataSink`] — time context, record stream, alerts.
-//!   Script threads write into it through [`sink::RunRecorder`] without ever
-//!   waiting for disk I/O.
+//!   [`ClockTrustSource`] and applies clock confirmations, and sends the
+//!   keyed view's changes with a checkpoint every [`sink::CHECKPOINT_DELAY`].
+//! * [`sink::DataSink`] — time and run context, the data stream, alerts.
+//!   Script threads send through [`sink::RunRecorder`] without ever
+//!   waiting for the datalogger.
 //! * `control.rs` — `impl ReactorControl for Coordinator`.
 //!
 //! # Locks and threads
@@ -73,33 +73,22 @@
 //! * A device fault or a HAL outage pauses the run without a new segment
 //!   (time is continuous in the process).
 //!
-//! # Recording
-//! Every successfully completed handler run writes one `sample` (source: the
-//! script) with every `record`-flagged variable and marks the checkpoint
-//! dirty. Events: `joined`, `script_activated`, `script_deactivated`, `resume`,
-//! script errors/failures (from the runtime),
-//! `ownership_changed` (store hook), `device_unavailable`, `device_ready`,
-//! `slot_changed`, `outputs_reapplied`, `heater_locked/unlocked`,
-//! `variable_set`. Every record carries the slot from the
-//! latest HAL `info`. Records go to the datalogger as they are produced
-//! (the send queue, [`sink`]).
+//! # Data
+//! The reactor numbers, stamps and stores nothing: it streams its keyed view
+//! (variables, script fields, the run part, the status, [`keyed`]) and its
+//! events to the datalogger, each thread on its own connection, with
+//! checkpoints; the datalogger derives history and commits ([`sink`]).
+//! Events: `joined`, `script_activated`, `script_deactivated`, script
+//! errors/failures (from the runtime), `ownership_changed` (store hook),
+//! `device_unavailable`, `device_ready`, `slot_changed`,
+//! `outputs_reapplied`, `heater_locked/unlocked`, `variable_set`.
+//! Commit checkpoints at the join (with `sync`), the leave (with `sync`),
+//! the clean shutdown and the restart for a wedged script. The reactor
+//! never waits for the datalogger and never opens the database.
 //!
-//! # Checkpoints and durability
-//! Records and checkpoints go to the datalogger (`chibio-datalogger`), which
-//! commits them to the experiment database (`experiment.sqlite`); the
-//! reactor never opens the database. A periodic checkpoint is queued while
-//! dirty, at most every `flush_interval` (60 s; the active set travels with
-//! it: no extra checkpoint at an activation), and goes with the `append`
-//! batch that holds its `last_flushed_seq`. Forced commits (answered once
-//! in the database) at the join (with the run configuration and the join's
-//! records, in one transaction), the resume, the leave and the clean
-//! shutdown. The join and a resume load the run with the datalogger's
-//! `open`; if the datalogger cannot be reached then, the coordinator retries
-//! it every poll. On clean shutdown the active set stays in the checkpoint
-//! (the scripts resume after the restart) and the desired outputs are taken
-//! *before* the scripts stop, so they are re-applied at the resume. The
-//! reactor's current state (variables, status, script states) goes to the
-//! datalogger through the state publisher ([`publisher`]).
+//! Resuming a run after a restart of the process is not done here: the
+//! manager will send the stored state (WP13b3). Until then a restarted
+//! reactor that finds the current experiment starts not joined.
 //!
 //! # Supervisor integration
 //! * `chibio-reactor` joins the current experiment at start-up by reading
@@ -107,9 +96,9 @@
 //!   supervisor's `join_experiment` for the same folder is then a no-op, and
 //!   `create_experiment` / `end_experiment` use `join_experiment` /
 //!   `leave_experiment`.
-//! * `status().joined` turns true at the join (its commit registers
-//!   the device in the database's `devices` table, which the supervisor and
-//!   the CSV exporter read).
+//! * `status().joined` turns true at the join (its commit checkpoint
+//!   registers the device in the database's `devices` table, which the
+//!   supervisor and the CSV exporter read).
 //! * The supervisor opens the experiment in the datalogger before the
 //!   reactors join it, and closes it at its end.
 //! * Clock trust is asked from the supervisor (`time_status`) with
@@ -117,17 +106,16 @@
 //!
 //! # Crash semantics
 //! Dropping a `Coordinator` without [`Coordinator::shutdown`] behaves like a
-//! crash: threads stop, leases are released, nothing more is sent (records
-//! still in the send queue are lost; what the datalogger has, it commits).
+//! crash: threads stop, leases are released, nothing more is sent (the
+//! datalogger commits each connection's last checkpointed state at its end).
 //! Tests use that to simulate crashes.
 
 mod boot;
 pub use boot::BootClock;
 mod control;
-pub mod datalink;
+pub mod keyed;
 mod library;
 mod manual;
-mod publisher;
 mod served;
 pub use served::{Served, serve};
 pub mod sink;
@@ -145,16 +133,13 @@ use std::time::{Duration, Instant};
 
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::{
-    ControlError, ControlResult, ExperimentRef, RunConfig, RunState, ScriptSpec,
+    ControlError, ControlResult, ExperimentRef, RunConfig, RunState,
 };
-use chibio_api::data::{
-    BootTime, RunCheckpoint, SCHEMA_VERSION, ScriptStateFile, VarsFile,
-    events,
-};
+use chibio_api::data::{BootTime, events};
 use chibio_api::hal::{Controller, LedVersion, Reactor, ReactorInfo, ReactorState};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
-use chibio_api::vars::{Owner, Value, VarKind, VarName};
+use chibio_api::vars::{Owner, Value, VarName};
 use chibio_clock::{Clock, EpochMs, MonoTime, Signal};
 use serde_json::json;
 
@@ -162,13 +147,12 @@ use crate::adapters::vars::{DeviceFacts, declare_standard};
 use crate::adapters::{
     AdapterConfig, AdapterThread, HealthRegistry, ManualTable, RawAdapters, SessionLiveness,
 };
-use crate::runtime::{Hardware, Limits, RestoreData, RuntimeEnv, ScriptHost, StartOptions};
-use crate::storage::db::{CheckpointData, LoadedCheckpoint, RunConfig as DbRunConfig, ScriptRow};
+use crate::runtime::{Hardware, Limits, RuntimeEnv, ScriptHost, StartOptions};
+use crate::storage::db::ScriptRow;
 use crate::storage::{ExperimentStore, Io, Layout, StorageConfig, StorageError};
-use datalink::DataloggerLink;
-use publisher::Publisher;
-use crate::store::{Store, StoreEvent, Writer};
-use sink::{Anchor, DataSink, RunRecorder, Stream};
+use crate::store::{Store, StoreEvent};
+use keyed::{KeyValue, Scope};
+use sink::{Anchor, DataSink, RunCtx, RunRecorder, Stream};
 use trust::ClockTrustSource;
 
 /// How long a clean shutdown waits for the lifecycle lock.
@@ -231,30 +215,21 @@ struct Base {
     tentative: bool,
 }
 
-/// A reactor run in the experiment database (this device in the current
-/// experiment).
+/// This device's run in the current experiment.
 struct Run {
-    /// The run configuration (scripts): `None` until the
-    /// reactor has joined.
-    config: Option<DbRunConfig>,
-    /// `config` is not committed yet (it goes into the first start's commit).
-    config_pending: bool,
-    /// The checkpoint resumed from, until the run is started/resumed.
-    loaded: Option<LoadedCheckpoint>,
-    /// Time base for the next start/resume when no stream is live.
+    /// The join's commit checkpoint was sent.
+    joined: bool,
+    /// Time base for the next start when no stream is live (a resume; not
+    /// set until the manager resumes runs, WP13b3).
     base: Option<Base>,
-    /// Highest segment found in the records.
+    /// Highest segment of the run so far.
     max_segment: Option<u32>,
-    /// `last_seq` the datalogger had when the run was opened.
-    data_seq: u64,
     unresolved: Vec<u32>,
-    last_ckpt_mono: Option<MonoTime>,
 }
 
 impl Run {
-    /// The first start's configuration is committed.
     fn joined(&self) -> bool {
-        self.config.is_some() && !self.config_pending
+        self.joined
     }
 }
 
@@ -266,11 +241,6 @@ struct Life {
     /// The reactor has joined and the script host is started in this process
     /// (`Joined` or `Paused`).
     host_started: bool,
-    /// Joined in an earlier process; resumes when the device is Ready.
-    resume_pending: bool,
-    /// The datalogger could not be reached to `open` the run: retried every
-    /// poll; nothing can start until then.
-    open_pending: Option<String>,
     /// Why the run cannot start / resume (e.g. no valid checkpoint).
     error: Option<String>,
 }
@@ -344,26 +314,24 @@ pub struct Coordinator {
     threads: Mutex<Threads>,
 }
 
-/// The coordinator's own threads (the `ds-send` thread is the sink's).
+/// The coordinator's own threads.
 #[derive(Default)]
 struct Threads {
     maintenance: Option<JoinHandle<()>>,
     adapters: Option<AdapterThread>,
-    publisher: Option<Publisher>,
 }
 
 impl Coordinator {
     /// Builds the store (safety from the HAL's `hal_info`, the defaults if the HAL
-    /// is unreachable), adapters, runtime and sink, and starts the adapter,
-    /// maintenance, `ds-send` and state-publisher threads. Does not join an
-    /// experiment. `datalogger`: the link the records and the state go
-    /// through.
+    /// is unreachable), adapters, runtime and sink, and starts the adapter
+    /// and maintenance threads. Does not join an experiment. `datalogger`:
+    /// the datalogger's data-stream socket.
     pub fn new(
         cfg: CoordinatorConfig,
         clock: Arc<dyn Clock>,
         hal: Arc<dyn Controller>,
         trust_src: Arc<dyn ClockTrustSource>,
-        datalogger: Arc<dyn DataloggerLink>,
+        datalogger: PathBuf,
     ) -> ControlResult<Arc<Coordinator>> {
         let device = cfg.device_id.clone();
         let reactor = hal.reactor(&device);
@@ -407,13 +375,7 @@ impl Coordinator {
             clock.clone(),
             adapters.clone(),
         );
-        let sink = DataSink::new(
-            device.clone(),
-            clock.clone(),
-            store.clone(),
-            datalogger.clone(),
-            cfg.storage.flush_interval(),
-        )?;
+        let sink = DataSink::new(&device, clock.clone(), &store, datalogger);
         sink.set_slot(info.as_ref().and_then(|i| i.slot));
         let trusted = Arc::new(AtomicBool::new(trust_src.trust().is_trusted()));
         let t2 = trusted.clone();
@@ -477,6 +439,10 @@ impl Coordinator {
             cfg,
         });
         let _ = wedge_cell.set(Arc::downgrade(&inner));
+        let weak = Arc::downgrade(&inner);
+        inner.sink.set_collector(Box::new(move |scope: &Scope| {
+            weak.upgrade().map(|i| i.collect(scope)).unwrap_or_default()
+        }));
         let adt = adapters.spawn();
         let i2 = inner.clone();
         let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
@@ -487,12 +453,9 @@ impl Coordinator {
                 message: format!("spawning the coordinator thread: {e}"),
             })?;
         let _ = reg_rx.recv();
-        let publisher = Publisher::spawn(Arc::downgrade(&inner), datalogger).map_err(|e| ControlError::Internal {
-            message: format!("spawning the state publisher: {e}"),
-        })?;
         Ok(Arc::new(Coordinator {
             inner,
-            threads: Mutex::new(Threads { maintenance: Some(mh), adapters: Some(adt), publisher: Some(publisher) }),
+            threads: Mutex::new(Threads { maintenance: Some(mh), adapters: Some(adt) }),
         }))
     }
 
@@ -564,18 +527,22 @@ impl Coordinator {
     }
 
 
-    /// Sends everything recorded so far to the datalogger and waits until it
-    /// has taken it in (tests; a datalogger that is not reachable is an
-    /// error).
-    pub fn sync_data(&self) -> ControlResult<()> {
-        self.inner.sink.sync()
+    /// The keyed view's changes and a checkpoint, on the calling thread's
+    /// connection (tests: then `flush` the datalogger).
+    pub fn send_view(&self) -> chibio_cq::services::datalogger::Sent {
+        self.inner.sink.send(Scope::all(), Some(Default::default()), true)
+    }
+
+    /// Lets the reactor's `cq-dispatch` watch the coordinator's data-stream
+    /// connection: when the datalogger closes it, the coordinator is woken
+    /// and reconnects with its full state.
+    pub fn set_poster(&self, poster: chibio_cq::Poster) {
+        let wake = self.inner.wake.clone();
+        self.inner.sink.set_hangup_watch(poster, Arc::new(move || wake.raise()));
     }
 
     fn stop_threads(&self) {
-        let Threads { maintenance: mh, adapters: adt, publisher } = std::mem::take(&mut *lock(&self.threads));
-        if let Some(p) = publisher {
-            p.stop();
-        }
+        let Threads { maintenance: mh, adapters: adt } = std::mem::take(&mut *lock(&self.threads));
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.wake.raise();
         if let Some(h) = mh {
@@ -585,7 +552,6 @@ impl Coordinator {
         if let Some(a) = adt {
             a.stop();
         }
-        self.inner.sink.stop();
     }
 }
 
@@ -603,8 +569,7 @@ fn abs(p: PathBuf) -> String {
         .into_owned()
 }
 
-/// Records `ownership_changed` events (and marks the state dirty) from the
-/// store's change hook.
+/// Sends `ownership_changed` events from the store's change hook.
 fn subscribe_ownership(store: &Arc<Store>, sink: &Arc<DataSink>) {
     let prev: Mutex<BTreeMap<String, Owner>> = Mutex::new(
         RAW_RESOURCES
@@ -622,7 +587,6 @@ fn subscribe_ownership(store: &Arc<Store>, sink: &Arc<DataSink>) {
                     events::OWNERSHIP_CHANGED,
                     json!({"resource": namespace, "from": from.to_string(), "to": owner.to_string()}),
                 );
-                s.mark_dirty();
             }
         }
     }));
@@ -636,6 +600,7 @@ fn maintenance(inner: Arc<Inner>, registered: std::sync::mpsc::Sender<()>) {
     let _p = inner.clock.participant("coordinator");
     let _ = registered.send(());
     let mut next_poll = inner.clock.now();
+    let mut next_send = inner.clock.now();
     loop {
         inner.wake.clear();
         if inner.stop.load(Ordering::SeqCst) {
@@ -657,6 +622,15 @@ fn maintenance(inner: Arc<Inner>, registered: std::sync::mpsc::Sender<()>) {
             Some(Some(d)) => deadline = deadline.min(d),
             Some(None) => {}
         }
+        // The view's changes, a checkpoint; a connection that is down
+        // (the datalogger went: `cq-dispatch` woke us) reconnects.
+        let now = inner.clock.now();
+        let hung_up = inner.sink.take_hangup();
+        if hung_up || now >= next_send || !inner.sink.connected() {
+            inner.sink.send(Scope::all(), None, true);
+            next_send = now + sink::CHECKPOINT_DELAY;
+        }
+        deadline = deadline.min(next_send);
         if inner.stop.load(Ordering::SeqCst) {
             break;
         }
@@ -881,32 +855,24 @@ impl Inner {
         self.trusted.store(t.is_trusted(), Ordering::SeqCst);
     }
 
-    /// The `open` retry, device transitions, clock confirmation, checkpoint.
-    /// `None` if the lifecycle lock was busy (retry soon); otherwise the next
-    /// checkpoint due time, if one is pending.
+    /// Device transitions, clock confirmation. `None` if the lifecycle lock
+    /// was busy (retry soon).
     fn housekeeping(&self) -> Option<Option<MonoTime>> {
         if self.shutting_down.load(Ordering::SeqCst) {
             // Nothing may start, resume or checkpoint after the final one.
             return Some(None);
         }
-        let mut life = match self.life.try_lock() {
+        let life = match self.life.try_lock() {
             Ok(g) => g,
             Err(TryLockError::WouldBlock) => return None,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
         };
-        if life.open_pending.is_some() {
-            self.retry_open(&mut life);
-        }
         let ready = self.device_ready();
         match self.run_state() {
-            RunState::WaitingForReactor { resume_pending } if ready => {
-                if resume_pending && life.resume_pending {
-                    self.do_resume(&mut life);
-                } else {
-                    self.set_run_state(RunState::Idle {
-                        error: life.error.clone(),
-                    });
-                }
+            RunState::WaitingForReactor { .. } if ready => {
+                self.set_run_state(RunState::Idle {
+                    error: life.error.clone(),
+                });
             }
             RunState::Idle { .. } if !ready => {
                 self.set_run_state(RunState::WaitingForReactor {
@@ -953,27 +919,11 @@ impl Inner {
             if let Some(c) = self.sink.confirm(trust::confirmation_source(t)) {
                 tracing::info!(gap_s = c.gap_s, segments = ?c.segments, "clock confirmed: experiment time corrected");
                 self.host.shift_exp_time(c.gap_s);
-                self.sink.mark_dirty();
             }
         }
-
-        // The periodic checkpoint, while dirty, at most every
-        // `flush_interval`; it goes with the records it follows. The first
-        // checkpoint after a start or resume is not delayed.
-        let now = self.clock.now();
-        let mut next = None;
-        if self.sink.is_dirty() && life.run.is_some() {
-            let due_at = life.run.as_ref().and_then(|r| r.last_ckpt_mono).map(|_| self.sink.checkpoint_due_at());
-            match due_at {
-                Some(t) if t > now => next = Some(t),
-                _ => {
-                    let _ = self.persist(&mut life, false, None);
-                }
-            }
-        }
-        Some(next)
+        drop(life);
+        Some(None)
     }
-
     // -----------------------------------------------------------------------
     // Joining and leaving
     // -----------------------------------------------------------------------
@@ -1013,7 +963,8 @@ impl Inner {
         tracing::info!(experiment = %r.folder, "joining experiment");
         life.experiment = Some(r.clone());
         life.error = None;
-        let resume = self.open_run(&r.folder, &mut life);
+        // A run of an earlier process is resumed by the manager (WP13b3).
+        let resume = false;
         {
             let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
             st.experiment = Some(r);
@@ -1029,154 +980,14 @@ impl Inner {
         Ok(())
     }
 
-    /// Loads this device's run from the datalogger (`open`). A run means
-    /// this reactor had joined: it resumes with the scripts that were active
-    /// (returns `true`). If the datalogger cannot be reached (or has not
-    /// opened the experiment yet), the open is retried every poll
-    /// ([`retry_open`](Self::retry_open)).
-    fn open_run(&self, folder: &str, life: &mut Life) -> bool {
-        life.open_pending = None;
-        match self.sink.open(folder) {
-            Ok(loaded) if loaded.run_config.is_some() => match self.open_existing(folder, loaded, life) {
-                Ok(run) => {
-                    life.run = Some(run);
-                    life.resume_pending = true;
-                    return true;
-                }
-                Err(msg) => {
-                    tracing::error!("the run of this device cannot be resumed: {msg}");
-                    self.sink.alert(msg.clone());
-                    life.error = Some(msg);
-                }
-            },
-            // Never started in this experiment: opened again at the first
-            // start.
-            Ok(_) => {}
-            Err(e @ (ControlError::Unavailable { .. } | ControlError::Timeout { .. } | ControlError::InvalidState { .. })) => {
-                let msg = format!("loading the run from the datalogger: {e}");
-                tracing::warn!("{msg} (retrying)");
-                life.open_pending = Some(msg);
-            }
-            Err(e) => {
-                let msg = match e {
-                    ControlError::Io { message } if message.contains("checkpoint") => {
-                        format!("the checkpoint cannot be decoded ({message}); not resuming, the database is left for inspection")
-                    }
-                    e => format!("loading the run: {e}"),
-                };
-                tracing::error!("{msg}");
-                self.sink.alert(msg.clone());
-                life.error = Some(msg);
-            }
-        }
-        false
-    }
-
-    /// The `open` of [`open_run`](Self::open_run) again (maintenance
-    /// thread, every poll while it is pending).
-    fn retry_open(&self, life: &mut Life) {
-        let Some(folder) = life.experiment.as_ref().map(|e| e.folder.clone()) else {
-            life.open_pending = None;
-            return;
-        };
-        if self.open_run(&folder, life) {
-            tracing::info!(experiment = %folder, "run loaded from the datalogger: resuming");
-            let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
-            st.joined = life.run.as_ref().is_some_and(Run::joined);
-            st.run_config = life.config.clone();
-            st.run_state = RunState::WaitingForReactor { resume_pending: true };
-        }
-    }
-
-    /// Opens an existing run: loads its scripts from the experiment's copy
-    /// of the library, restores calibration from the checkpoint and attaches
-    /// the sink.
-    ///
-    /// Each file must still have the hash the run configuration recorded:
-    /// the copy is never changed, so another hash or a missing file means it
-    /// was tampered with or damaged, and the run does not resume (the error
-    /// is in the status). The library itself is not read: editing it does
-    /// not change a running experiment.
-    fn open_existing(
-        &self,
-        folder: &str,
-        loaded: chibio_store_read::Loaded,
-        life: &mut Life,
-    ) -> Result<Run, String> {
-        let rc = loaded.run_config.clone().ok_or("no run configuration")?;
-        let dir = self.exps.layout().scripts_dir(folder);
-        let mut pairs = Vec::new();
-        let mut specs = Vec::new();
-        for s in &rc.scripts {
-            let source = chibio_store_read::read_script(&dir, &s.path, &s.sha256)
-                .map_err(|e| format!("script {}: {e}; not resuming", s.name))?;
-            specs.push(ScriptSpec { name: s.name.clone(), path: s.path.clone() });
-            pairs.push((s.name.clone(), source));
-        }
-        self.host
-            .load(&pairs)
-            .map_err(|e| format!("loading the scripts of the run: {e}"))?;
-        life.config = Some(RunConfig { scripts: specs });
-
-        let max_segment = loaded.segments.iter().map(|s| s.segment).max();
-
-        // The join commits the run configuration and the first checkpoint
-        // together, so a joined device always has one.
-        let cp = loaded
-            .checkpoint
-            .ok_or("the run has a configuration but no checkpoint; not resuming")?;
-        let base = Base {
-            elapsed_s: cp.data.run.elapsed_s,
-            last_commit_wall: cp.data.run.last_commit_wall,
-            boot: cp.data.run.boot.clone(),
-            segment: cp.data.run.segment,
-            tentative: cp.data.run.segment_tentative,
-        };
-        let unresolved = cp.data.run.unresolved_segments.clone();
-        self.sink.attach(folder, loaded.last_seq, false);
-
-        // The LED configuration survives while idle.
-        for (n, v) in &cp.data.vars.values {
-            if let Ok(m) = self.store.meta(n.as_str())
-                && m.kind == VarKind::RawConfig
-            {
-                let _ = self.store.write(n.as_str(), v.clone(), Writer::Runtime);
-            }
-        }
-
-        Ok(Run {
-            config: Some(rc),
-            config_pending: false,
-            loaded: Some(cp),
-            base: Some(base),
-            max_segment,
-            data_seq: loaded.last_seq,
-            unresolved,
-            last_ckpt_mono: None,
-        })
-    }
-
-    /// A new run (first start): attaches the sink, with its records held
-    /// back until the join's commit.
-    fn open_fresh(&self, folder: &str) -> ControlResult<Run> {
-        let loaded = self.sink.open(folder)?;
-        if loaded.run_config.is_some() {
-            return Err(ControlError::Internal {
-                message: "the device already started in this experiment".into(),
-            });
-        }
-        let max_segment = loaded.segments.iter().map(|s| s.segment).max();
-        self.sink.attach(folder, loaded.last_seq, true);
-        Ok(Run {
-            config: None,
-            config_pending: false,
-            loaded: None,
+    /// A new run (first start).
+    fn open_fresh(&self) -> Run {
+        Run {
+            joined: false,
             base: None,
-            max_segment,
-            data_seq: loaded.last_seq,
+            max_segment: None,
             unresolved: Vec::new(),
-            last_ckpt_mono: None,
-        })
+        }
     }
 
     pub(crate) fn leave(&self) -> ControlResult<()> {
@@ -1194,19 +1005,17 @@ impl Inner {
             return;
         }
         if life.host_started {
-            // Every controller off, then the final checkpoint (with the
-            // empty active set) and the release of the reactor.
+            // Every controller off, then the final commit checkpoint (with
+            // the empty active set) and the release of the reactor.
             self.host.deactivate_all("experiment_end");
-            self.sink.set_samples(false);
-            let _ = self.persist(life, true, None);
-        } else if life.run.is_some() && (self.sink.stream().is_some() || self.sink.is_dirty()) {
-            let _ = self.persist(life, true, None);
         }
-        if let Err(e) = self.sink.drain() {
-            tracing::error!("sending the last records: {e}");
+        if life.run.is_some() {
+            self.sink.commit(true);
         }
-        self.sink.detach();
+        // The run keys go after the last commit (relayed, never written).
+        self.sink.set_run(None);
         self.host.unload();
+        self.sink.send(Scope::all(), None, false);
         tracing::info!("left the experiment");
         *life = Life::default();
         let ready = self.device_ready();
@@ -1326,69 +1135,6 @@ impl Inner {
         (gap, unconfirmed)
     }
 
-    fn restore_from(&self, cp: &LoadedCheckpoint) -> RestoreData {
-        RestoreData {
-            states: cp
-                .data
-                .script_state
-                .iter()
-                .map(|(k, v)| (k.clone(), v.state.clone()))
-                .collect(),
-            timers: cp.data.run.timers.clone(),
-            active: cp.data.run.active.clone(),
-            last_runs: cp.data.run.last_runs.clone(),
-            values: cp.data.vars.values.clone(),
-            saved: cp.data.vars.saved.clone(),
-        }
-    }
-
-    /// Resumes a joined reactor after a process restart (maintenance thread,
-    /// device Ready): the scripts that were active are re-activated, without
-    /// their activation check.
-    fn do_resume(&self, life: &mut Life) {
-        life.resume_pending = false;
-        let Some(run) = life.run.as_mut() else {
-            self.set_run_state(RunState::Idle {
-                error: life.error.clone(),
-            });
-            return;
-        };
-        let cp = run.loaded.clone();
-        let (gap, unconfirmed) = self.go_live(run);
-        let data_seq = run.data_seq;
-        let cp_seq = cp.as_ref().map(|c| c.last_record_seq);
-        tracing::info!(gap_s = ?gap, unconfirmed, checkpoint = ?cp_seq, "resuming");
-        self.sink.event(
-            "runtime",
-            events::RESUME,
-            json!({"checkpoint_seq": cp_seq, "data_seq": data_seq, "gap_s": gap}),
-        );
-        self.sink.set_samples(true);
-        let t_exp = self.sink.t_exp().unwrap_or(0.0);
-        let res = self.host.start(StartOptions {
-            t_exp,
-            restore: cp.as_ref().map(|c| self.restore_from(c)),
-            clock_unconfirmed: unconfirmed,
-        });
-        match res {
-            Ok(()) => {
-                run.loaded = None;
-                run.base = None;
-                life.host_started = true;
-                self.set_run_state(RunState::Joined);
-                let _ = self.persist(life, true, None);
-            }
-            Err(e) => {
-                let msg = format!("resume failed: {e}");
-                tracing::error!("{msg}");
-                self.sink.alert(msg.clone());
-                self.sink.set_samples(false);
-                life.error = Some(msg.clone());
-                self.set_run_state(RunState::Idle { error: Some(msg) });
-            }
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Joining the experiment, switching scripts
     // -----------------------------------------------------------------------
@@ -1404,7 +1150,7 @@ impl Inner {
     pub(crate) fn join_run_by(&self, config: RunConfig, by: Option<Instant>) -> ControlResult<()> {
         let mut life = self.life_by(by)?;
         let exp = life.experiment.clone().ok_or(ControlError::NoExperiment)?;
-        if life.run.as_ref().is_some_and(|r| r.config.is_some()) || life.resume_pending {
+        if life.run.as_ref().is_some_and(Run::joined) {
             return Err(ControlError::InvalidState {
                 message: "this reactor has already joined the experiment".into(),
             });
@@ -1418,7 +1164,7 @@ impl Inner {
                 message: format!("device not ready: {why}"),
             });
         }
-        if let Some(e) = life.error.as_ref().or(life.open_pending.as_ref()) {
+        if let Some(e) = life.error.as_ref() {
             return Err(ControlError::InvalidState { message: e.clone() });
         }
         if !self.trust_now().is_trusted() {
@@ -1439,11 +1185,18 @@ impl Inner {
             .unzip();
         let infos = self.host.load(&pairs)?;
         if life.run.is_none() {
-            life.run = Some(self.open_fresh(&exp.folder)?);
+            life.run = Some(self.open_fresh());
         }
         let run = life.run.as_mut().expect("opened above");
+        self.sink.set_run(Some(RunCtx {
+            experiment: exp.folder.clone(),
+            generation: random_generation(),
+            config: rows.iter().map(|r| (r.name.clone(), (r.path.clone(), r.sha256.clone()))).collect(),
+        }));
         let (_, _) = self.go_live(run);
-        self.sink.set_samples(true);
+        // The run keys first: the `joined` event belongs to the experiment
+        // they name.
+        self.sink.send(Scope::all(), None, false);
         let scripts: BTreeMap<String, String> = infos
             .iter()
             .map(|i| (i.name.clone(), i.sha256.clone()))
@@ -1456,31 +1209,15 @@ impl Inner {
             restore: None,
             clock_unconfirmed: false,
         }) {
-            self.sink.discard_pending();
+            self.sink.set_run(None);
+            life.run = None;
             return Err(e);
         }
-        // The configuration is committed with the first records and the
-        // first checkpoint, in one transaction.
-        run.config = Some(DbRunConfig {
-            first_start: self.clock.wall(),
-            scripts: rows,
-        });
-        run.config_pending = true;
+        // The run configuration, the run keys and the first state, committed
+        // and synced (one-way: the reactor doesn't wait for it).
+        run.joined = true;
         life.host_started = true;
-        if let Err(e) = self.persist(&mut life, true, None) {
-            self.host.stop();
-            self.sink.discard_pending();
-            life.host_started = false;
-            if let Some(run) = life.run.as_mut() {
-                run.config = None;
-                run.config_pending = false;
-                run.last_ckpt_mono = None;
-            }
-            return Err(match e {
-                e @ (ControlError::Unavailable { .. } | ControlError::Timeout { .. }) => e,
-                e => io_error(format!("writing the join: {e}")),
-            });
-        }
+        self.sink.commit(true);
         tracing::info!(experiment = %exp.folder, "joined the experiment");
         life.config = Some(config.clone());
         {
@@ -1510,8 +1247,7 @@ impl Inner {
             }
         }
         self.host.activate(name)?;
-        // The active set goes into the next checkpoint (no extra one).
-        self.sink.mark_dirty();
+        self.sink.send(Scope::all(), None, false);
         Ok(())
     }
 
@@ -1519,7 +1255,7 @@ impl Inner {
     /// in every state of a joined reactor. Never dropped for a passed
     /// deadline (it switches something off).
     pub(crate) fn deactivate(&self, only: Option<&str>) -> ControlResult<()> {
-        let mut life = self.life_by(None)?;
+        let life = self.life_by(None)?;
         if life.host_started {
             match only {
                 Some(n) => {
@@ -1529,33 +1265,12 @@ impl Inner {
                     self.host.deactivate_all("user");
                 }
             }
-            self.sink.mark_dirty();
+            self.sink.send(Scope::all(), None, false);
             return Ok(());
         }
-        // Joined, but the resume is still pending (the device is not Ready
-        // yet): nothing runs and nothing is owned; the resume must start
-        // only what is still active.
-        let Some(cp) = life.run.as_mut().and_then(|r| r.loaded.as_mut()) else {
-            return Err(ControlError::InvalidState {
-                message: "the reactor has not joined the experiment".into(),
-            });
-        };
-        let run = &mut cp.data.run;
-        if let Some(n) = only
-            && !run.timers.contains_key(n)
-        {
-            return Err(ControlError::NotFound {
-                what: format!("script '{n}'"),
-            });
-        }
-        let mut active = run.active.clone();
-        match only {
-            Some(n) => active.retain(|a| a != n),
-            None => active.clear(),
-        }
-        run.active = active;
-        self.sink.mark_dirty();
-        Ok(())
+        Err(ControlError::InvalidState {
+            message: "the reactor has not joined the experiment".into(),
+        })
     }
 
     /// A script thread is wedged and cannot be cancelled: write what there
@@ -1572,11 +1287,12 @@ impl Inner {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let spawned = std::thread::Builder::new().name("wedge-save".into()).spawn(move || {
             me.shutting_down.store(true, Ordering::SeqCst);
-            me.sink.set_samples(false);
             let t0 = Instant::now();
             loop {
-                if let Some(mut life) = lock_try(&me.life) {
-                    let _ = me.persist(&mut life, true, None);
+                if let Some(life) = lock_try(&me.life) {
+                    if life.run.is_some() {
+                        me.sink.commit(false);
+                    }
                     break;
                 }
                 if t0.elapsed() >= WEDGE_COMMIT_WAIT {
@@ -1584,9 +1300,6 @@ impl Inner {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
-            }
-            if let Err(e) = me.sink.drain() {
-                tracing::error!("sending the last records: {e}");
             }
             let _ = tx.send(());
         });
@@ -1610,7 +1323,7 @@ impl Inner {
         // Bounded: a `join` (reading the records), a `start` (compiling) or a
         // `stop` joining a script in a HAL call may hold the lock.
         let t0 = Instant::now();
-        let mut life = loop {
+        let life = loop {
             if let Some(g) = lock_try(&self.life) {
                 break g;
             }
@@ -1624,159 +1337,110 @@ impl Inner {
             std::thread::sleep(Duration::from_millis(20));
         };
         if life.host_started {
-            // Keep the desired outputs for the resume (manual sessions end
-            // with the process). The host reports the active set as it was when it was
-            // stopped, so the resume re-activates exactly these scripts.
-            let values = (self.store.persisted_values(), self.store.other_values());
+            // The script threads send their last values as they end; the
+            // commit checkpoint after them covers the whole view.
             self.host.stop();
-            self.sink.set_samples(false);
-            let _ = self.persist(&mut life, true, Some(values));
-        } else if life.run.is_some() && (self.sink.stream().is_some() || self.sink.is_dirty()) {
-            let _ = self.persist(&mut life, true, None);
         }
-        if let Err(e) = self.sink.drain() {
-            tracing::error!("sending the last records: {e}");
+        if life.run.is_some() {
+            self.sink.commit(false);
         }
     }
 
     // -----------------------------------------------------------------------
-    // Checkpoints
+    // The keyed view
     // -----------------------------------------------------------------------
 
-    /// A checkpoint. `force`: a forced commit with the records before it
-    /// (and, at the first start, the run configuration and the held records)
-    /// in one transaction, answered once it is in the database; otherwise
-    /// queued for the next `append`. `over`: values (persisted, other) to
-    /// store instead of the current ones (shutdown).
-    fn persist(&self, life: &mut Life, force: bool, over: Option<SavedValues>) -> ControlResult<()> {
-        let host_started = life.host_started;
-        let Some(run) = life.run.as_mut() else {
-            return if force { self.sink.drain() } else { Ok(()) };
+    /// The current values of `scope`'s keys (proposal 5.1).
+    fn collect(&self, scope: &Scope) -> BTreeMap<String, KeyValue> {
+        use chibio_api::stream::{KeyKind, Meta, PlainValue, keys};
+        let mut out = BTreeMap::new();
+        let mut var = |name: &VarName, value: Value, meta: &chibio_api::vars::VarMeta| {
+            out.insert(keys::var(name), KeyValue { value: PlainValue::from(value), meta: keyed::var_meta(meta) });
         };
-        let was_dirty = self.sink.take_dirty();
-        let payload = self.payload(run, host_started, over);
-        if !force {
-            if let Some(p) = payload {
-                self.sink.queue_checkpoint(p.clone());
-                run.last_ckpt_mono = Some(self.clock.now());
-                if let Some(cp) = run.loaded.as_mut() {
-                    // An idle run written without a live stream: keep the
-                    // loaded state in step with what is sent.
-                    cp.data.vars = p.vars;
-                }
+        if scope.all {
+            for e in self.store.snapshot().vars {
+                var(&e.meta.name, e.value, &e.meta);
             }
-            return Ok(());
-        }
-        let rc = run.config.clone().filter(|_| run.config_pending);
-        match self.sink.forced_commit(rc, payload.clone()) {
-            Ok(rep) => {
-                run.config_pending = false;
-                if rep.checkpoint_seq.is_some() {
-                    run.last_ckpt_mono = Some(self.clock.now());
-                    if let (Some(cp), Some(p)) = (run.loaded.as_mut(), payload) {
-                        cp.data.vars = p.vars;
-                    }
+        } else {
+            for n in &scope.vars {
+                if let (Ok(m), Ok(v)) = (self.store.meta(n.as_str()), self.store.get(n.as_str())) {
+                    var(n, v, &m);
                 }
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!("writing a checkpoint: {e}");
-                self.sink.alert(format!("writing data failed: {e}"));
-                if was_dirty || payload.is_some() {
-                    self.sink.mark_dirty();
-                }
-                Err(e)
             }
         }
+        let scripts = match (&scope.script, scope.all) {
+            (_, true) => self.host.script_keys(None),
+            (Some(s), false) => self.host.script_keys(Some(s)),
+            (None, false) => Vec::new(),
+        };
+        let run = |v: PlainValue| KeyValue { value: v, meta: Meta::new(KeyKind::Run) };
+        for s in scripts {
+            for (f, v, persist) in s.fields {
+                if let Some(v) = keyed::plain(&v) {
+                    let kind = if persist { KeyKind::Persist } else { KeyKind::State };
+                    out.insert(keys::script(&s.name, &f), KeyValue { value: v, meta: Meta::new(kind) });
+                }
+            }
+            if s.active {
+                out.insert(keys::run_active(&s.name), run(PlainValue::Bool(true)));
+            }
+            for t in s.timers {
+                let mut m = BTreeMap::new();
+                m.insert("next_due_exp_s".to_string(), PlainValue::Float(t.next_due_exp_s));
+                if let Some(p) = t.period_s {
+                    m.insert("period_s".to_string(), PlainValue::Float(p));
+                }
+                if let Some(l) = t.last_run_exp_s {
+                    m.insert("last_run_exp_s".to_string(), PlainValue::Float(l));
+                }
+                out.insert(keys::run_timer(&s.name, &t.handler), run(PlainValue::Map(m)));
+            }
+            for (h, t) in s.last_runs {
+                out.insert(keys::run_last_run(&s.name, &h), run(PlainValue::Float(t)));
+            }
+        }
+        if scope.all {
+            out.extend(self.sink.run_keys());
+            out.extend(self.status_keys());
+        }
+        out
     }
 
-    fn payload(
-        &self,
-        run: &Run,
-        host_started: bool,
-        over: Option<SavedValues>,
-    ) -> Option<CheckpointData> {
-        run.config.as_ref()?;
-        let over_values = over;
-        let state_files =
-            |states: &BTreeMap<String, serde_json::Map<String, serde_json::Value>>| {
-                states
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            ScriptStateFile {
-                                schema: SCHEMA_VERSION,
-                                script: k.clone(),
-                                state: v.clone(),
-                            },
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            };
-        let boot = self.cfg.boot.now();
-        match self.sink.now() {
-            Some((t_wall, t_exp, tentative, segment)) if host_started => {
-                let snap = self.host.snapshot();
-                let ((values, saved), other) = over_values
-                    .unwrap_or_else(|| ((snap.values.clone(), snap.saved.clone()), self.store.other_values()));
-                Some(CheckpointData {
-                    run: RunCheckpoint {
-                        schema: SCHEMA_VERSION,
-                        active: snap.active.clone(),
-                        elapsed_s: t_exp,
-                        last_commit_wall: t_wall,
-                        boot,
-                        segment,
-                        segment_tentative: tentative,
-                        unresolved_segments: run.unresolved.clone(),
-                        // Set by the sink: the last record before it.
-                        last_flushed_seq: 0,
-                        timers: snap.timers.clone(),
-                        last_runs: snap.last_runs.clone(),
-                    },
-                    vars: VarsFile {
-                        schema: SCHEMA_VERSION,
-                        values,
-                        saved,
-                        other,
-                    },
-                    script_state: state_files(&snap.states),
-                })
-            }
-            _ => {
-                // Not started in this process: carry the loaded checkpoint
-                // over, with the current configuration values.
-                let cp = run.loaded.as_ref()?;
-                let mut values = cp.data.vars.values.clone();
-                let other = cp.data.vars.other.clone();
-                for (n, v) in self.store.persisted_values().0 {
-                    if let Ok(m) = self.store.meta(n.as_str())
-                        && m.kind == VarKind::RawConfig
-                    {
-                        values.insert(n, v);
-                    }
+    /// The status as `status/…` keys, one per part (per script for the
+    /// scripts), without the parts that move all the time (experiment
+    /// time, timers, last runs: those are `run/` keys).
+    fn status_keys(&self) -> BTreeMap<String, KeyValue> {
+        use chibio_api::stream::{KeyKind, Meta, keys};
+        let mut st = self.status_now();
+        st.t_exp = None;
+        let scripts = std::mem::take(&mut st.scripts);
+        let mut out = BTreeMap::new();
+        let meta = Meta::new(KeyKind::Status);
+        if let serde_json::Value::Object(m) = serde_json::to_value(&st).unwrap_or_default() {
+            for (k, v) in m {
+                if let Some(v) = keyed::plain(&v) {
+                    out.insert(keys::status(&k), KeyValue { value: v, meta: meta.clone() });
                 }
-                // The checkpoint stays as loaded (apart from a deactivation
-                // while the resume is pending): only the resume makes the run
-                // live, and it must survive this checkpoint.
-                Some(CheckpointData {
-                    run: cp.data.run.clone(),
-                    vars: VarsFile {
-                        schema: SCHEMA_VERSION,
-                        values,
-                        saved: cp.data.vars.saved.clone(),
-                        other,
-                    },
-                    script_state: cp.data.script_state.clone(),
-                })
             }
         }
+        for mut sc in scripts {
+            sc.timers.clear();
+            sc.last_run = None;
+            if let Some(v) = serde_json::to_value(&sc).ok().as_ref().and_then(keyed::plain) {
+                out.insert(keys::status(&format!("script/{}", sc.name)), KeyValue { value: v, meta: meta.clone() });
+            }
+        }
+        out
     }
 }
 
-/// The persisted variables and the others, as a checkpoint saves them.
-type SavedValues = ((BTreeMap<VarName, Value>, BTreeMap<VarName, Value>), BTreeMap<VarName, Value>);
+/// A random join generation (proposal 8: never repeats across restarts).
+fn random_generation() -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.finish() as i64
+}
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {

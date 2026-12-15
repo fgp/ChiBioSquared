@@ -73,7 +73,7 @@ fn reactivation_within_experiment() {
     assert_eq!(c.store().get("probe.first").unwrap(), Value::Bool(false));
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
-    let last = samples(&recs, "probe").last().cloned().unwrap();
+    let last = samples(&recs).last().cloned().unwrap();
     assert_eq!(last.segment, 0);
     assert!(
         (last.t_exp - 750.0).abs() < 5.0,
@@ -91,12 +91,9 @@ fn reactivation_within_experiment() {
         c.join(rig.scripts(&[("probe", PROBE)])),
         Err(ControlError::NoExperiment)
     ));
-    let (_, last_record_seq, run) = db_checkpoints(&rig).pop().unwrap();
-    assert!(run.active.is_empty());
-    // The final checkpoint knows every record.
+    let st = db_state(&rig);
+    assert!(!st.keys().any(|k| k.starts_with("run/active/")), "{st:?}");
     let recs2 = db_records(&rig);
-    assert_eq!(last_record_seq, recs2.last().unwrap().seq);
-    assert_eq!(run.last_flushed_seq, last_record_seq);
     let off = events(&recs2, "script_deactivated");
     assert_eq!(event_data(off.last().unwrap())["by"], "experiment_end");
 }
@@ -143,7 +140,7 @@ fn faulted_device_pauses_and_resumes() {
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "device_unavailable").len(), 1);
     assert_eq!(events(&recs, "device_ready").len(), 1);
-    assert_eq!(samples(&recs, "probe").last().unwrap().slot, Some(Slot::M2));
+    assert_eq!(samples(&recs).last().unwrap().slot, Some(Slot::M2));
 
     // A faulted device (repeated bus failures) pauses as well.
     rig.sim
@@ -249,6 +246,12 @@ fn ownership_conflicts_at_activation() {
     );
 }
 
+const OTHER: &str = r#"
+persist.a = 0; state.b = 0;
+on(every(60.0), "t");
+fn t(info) { persist.a += 1; state.b += 1; }
+"#;
+
 /// Deactivation is accepted while paused; resume starts only what is
 /// still active.
 #[test]
@@ -287,38 +290,6 @@ fn deactivate_all_keeps_the_reactor_joined() {
     c.deactivate_all().unwrap();
 }
 
-const OTHER: &str = r#"
-persist.a = 0; state.b = 0;
-on(every(60.0), "t");
-fn t(info) { persist.a += 1; state.b += 1; }
-"#;
-
-/// The resume starts the scripts that were active at the last checkpoint,
-/// without running their activation checks or writing activation records.
-#[test]
-fn resume_restores_the_active_set() {
-    let rig = Rig::new();
-    let c = rig.coordinator();
-    rig.start(&c, &[("probe", PROBE), ("other", OTHER)]);
-    rig.run_for(70.0);
-    rig.drive(|| c.deactivate_script("other").unwrap());
-    rig.run_for(5.0);
-    rig.shutdown(c);
-
-    let c = rig.coordinator();
-    rig.run_for(5.0);
-    assert!(running(&c));
-    assert_eq!(c.host().active_scripts(), vec!["probe".to_string()]);
-    let o = c.script_state("other").unwrap();
-    assert_eq!(o["a"], 2, "persist restored for an inactive script");
-    let recs = all_records(&rig, &c);
-    assert_eq!(events(&recs, "script_activated").len(), 2, "no activation records at a resume");
-    assert_eq!(events(&recs, "resume").len(), 1);
-    // And `other` can be activated again.
-    c.activate_script("other").unwrap();
-    rig.settle();
-    assert_eq!(c.host().active_scripts().len(), 2);
-}
 
 #[test]
 fn join_needs_a_ready_device() {

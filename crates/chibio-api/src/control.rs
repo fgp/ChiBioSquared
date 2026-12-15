@@ -334,8 +334,6 @@ pub struct ReactorStatus {
     pub t_exp: Option<f64>,
     pub segment: Option<u32>,
     pub t_tentative: bool,
-    pub last_checkpoint: Option<CheckpointInfo>,
-    pub last_flushed_seq: u64,
     /// Recent problems for the UI banner (newest last, ≤ 20).
     pub alerts: Vec<String>,
 }

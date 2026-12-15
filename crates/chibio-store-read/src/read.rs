@@ -69,11 +69,10 @@ pub struct ScriptRow {
     pub sha256: String,
 }
 
-/// The run configuration of a device in the experiment, written once at the
-/// join.
+/// The run configuration of a device in the experiment: its
+/// `run/config/<script>` keys (path and SHA-256), set at the first start.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunConfig {
-    pub first_start: EpochMs,
     pub scripts: Vec<ScriptRow>,
 }
 
@@ -445,19 +444,21 @@ pub fn read_devices(conn: &Connection) -> Result<Vec<DeviceInfo>> {
 }
 
 pub fn load_run_config(conn: &Connection, dev: i64) -> Result<Option<RunConfig>> {
-    let Some(first_start): Option<i64> =
-        conn.query_row("SELECT first_start FROM run_config WHERE dev = ?1", [dev], |r| r.get(0)).optional()?
-    else {
-        return Ok(None);
-    };
-    let mut st = conn.prepare_cached(
-        "SELECT r.name, r.path, s.sha256 FROM run_scripts r JOIN scripts s ON s.path = r.path
-         WHERE r.dev = ?1 ORDER BY r.name",
-    )?;
-    let scripts: Vec<ScriptRow> = st
-        .query_map([dev], |r| Ok(ScriptRow { name: r.get(0)?, path: r.get(1)?, sha256: r.get(2)? }))?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(Some(RunConfig { first_start: EpochMs(first_start), scripts }))
+    let mut scripts = Vec::new();
+    for e in crate::state::read_state(conn, dev)? {
+        let Some(name) = e.key.strip_prefix("run/config/") else { continue };
+        let field = |k: &str| match &e.value {
+            chibio_api::stream::PlainValue::Map(m) => match m.get(k) {
+                Some(chibio_api::stream::PlainValue::String(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(path), Some(sha256)) = (field("path"), field("sha256")) {
+            scripts.push(ScriptRow { name: name.to_string(), path, sha256 });
+        }
+    }
+    Ok((!scripts.is_empty()).then_some(RunConfig { scripts }))
 }
 
 /// The experiment's copy of the script library as recorded at its

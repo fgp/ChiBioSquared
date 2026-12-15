@@ -461,7 +461,9 @@ impl Clock for SystemClock {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: clock_gettime into a live timespec.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+        #[allow(clippy::unnecessary_cast)] // `time_t`/`c_long` are 32 bits on armv7
+        let ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+        ns
     }
 
     fn wait_until(&self, deadline: Option<MonoTime>, signal: Option<&Signal>) -> WaitOutcome {

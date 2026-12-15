@@ -1013,14 +1013,6 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
                         .unwrap_or_else(|| "-".into()),
                     if s.t_tentative { " (tentative)" } else { "" }
                 );
-                if let Some(c) = &s.last_checkpoint {
-                    println!(
-                        "last checkpoint: #{} at {}; flushed seq {}",
-                        c.seq,
-                        fmt::iso(c.at),
-                        s.last_flushed_seq
-                    );
-                }
                 if let Some(l) = &s.heater_lock {
                     println!("HEATER LOCK: {l:?}");
                 }

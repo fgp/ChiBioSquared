@@ -250,6 +250,11 @@ impl StateStore {
             .collect()
     }
 
+    /// Whether `field` is a `persist` or a `state` field.
+    pub fn kind_of(&self, field: &str) -> Option<Kind> {
+        self.fields.get(field).map(|(_, k)| *k)
+    }
+
     /// The committed state as JSON (for the API and checkpoints).
     pub fn committed_json(&self) -> serde_json::Map<String, serde_json::Value> {
         self.map_json(&self.committed)

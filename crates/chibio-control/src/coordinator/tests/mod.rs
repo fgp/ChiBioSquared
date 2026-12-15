@@ -1,18 +1,17 @@
 //! Coordinator tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
-//! a temporary data directory, an in-process datalogger
-//! ([`LocalDatalogger`]), inline scripts. Every thread that does
+//! a temporary data directory, a datalogger served in-process on a
+//! temporary socket (on the same clock), inline scripts. Every thread that does
 //! simulated work (HAL core, adapters, scripts, monitor, coordinator) is a
 //! clock participant; the test thread drives time with `run_until`.
 
 mod api;
 mod concurrency;
-mod datalogger;
+mod datastream;
 mod hal_poll;
 mod library;
 mod lifecycle;
 mod manual;
 mod nextgen;
-mod resume;
 mod standard;
 
 use std::collections::BTreeMap;
@@ -29,11 +28,11 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::{Clock, EpochMs, VirtualClock};
+use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path, socket_path};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
-use super::datalink::{DataloggerLink, LocalDatalogger};
 use super::trust::FixedTrust;
 use super::{BootClock, Coordinator, CoordinatorConfig};
 use crate::storage::{ExperimentStore, Io, Layout};
@@ -152,8 +151,10 @@ pub(super) struct Rig {
     /// counts as a reboot).
     pub boot: Arc<AtomicU64>,
     /// The datalogger, with the rig's experiment open (as the supervisor
-    /// opens it). No committer thread: tests commit with `commit_now`.
+    /// opens it), served on `sock_dir`.
     pub ds: Arc<Datalogger>,
+    pub server: Option<chibio_cq::Server>,
+    pub sock_dir: std::path::PathBuf,
 }
 
 impl Rig {
@@ -206,10 +207,12 @@ impl Rig {
             folder: e.folder.clone(),
             name: e.name,
         };
-        let ds = Datalogger::new(clock.clone(), DataloggerConfig::new(dir.path()));
-        ds.open_experiment(&exp.folder).unwrap();
+        let sock_dir = dir.path().join("sock");
+        let (ds, server) = serve_datalogger(&clock, dir.path(), &sock_dir, &exp.folder);
         Rig {
             ds,
+            server: Some(server),
+            sock_dir,
             clock,
             sim,
             hal: Arc::new(hal),
@@ -250,9 +253,24 @@ impl Rig {
         RunConfig { scripts }
     }
 
-    /// The link to the rig's datalogger.
-    pub fn link(&self) -> Arc<dyn DataloggerLink> {
-        Arc::new(LocalDatalogger(self.ds.clone()))
+    /// The datalogger's data-stream socket.
+    pub fn link(&self) -> std::path::PathBuf {
+        socket_path(&self.sock_dir)
+    }
+
+    /// `flush` on the datalogger: everything sent so far is committed.
+    pub fn flush(&self) {
+        DataloggerClient::new(ext_socket_path(&self.sock_dir), "test").flush().unwrap();
+    }
+
+    /// The datalogger dies and a new one starts (nothing it held is
+    /// committed).
+    pub fn restart_datalogger(&mut self) {
+        self.server.take().unwrap().shutdown();
+        self.ds.shutdown_committer();
+        let (ds, server) = serve_datalogger(&self.clock, self.dir.path(), &self.sock_dir, &self.exp.folder);
+        self.ds = ds;
+        self.server = Some(server);
     }
 
     pub fn config(&self) -> CoordinatorConfig {
@@ -348,29 +366,46 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.clock.set_auto_advance(true);
+        if let Some(s) = self.server.take() {
+            s.shutdown();
+        }
+        self.ds.shutdown_committer();
     }
 }
 
+/// A datalogger on `clock` with `folder` open, served on `sock_dir`.
+fn serve_datalogger(
+    clock: &Arc<VirtualClock>,
+    root: &std::path::Path,
+    sock_dir: &std::path::Path,
+    folder: &str,
+) -> (Arc<Datalogger>, chibio_cq::Server) {
+    let ds = Datalogger::new(clock.clone(), DataloggerConfig::new(root));
+    ds.open_experiment(folder).unwrap();
+    ds.spawn_committer().unwrap();
+    let server = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(sock_dir), ds.clone()).unwrap();
+    (ds, server)
+}
+
 /// Every record of the rig's device in the database, after the datalogger
-/// committed what it holds.
+/// committed everything sent so far.
 pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
-    rig.ds.commit_now().unwrap();
+    rig.flush();
     crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .records(&rig.id, 0, None)
         .unwrap()
 }
 
-/// The stored checkpoint of the rig's device (one row, overwritten at every
-/// commit): `[(last_record_seq, last_record_seq, run)]`, empty if there is
-/// none.
-pub(super) fn db_checkpoints(rig: &Rig) -> Vec<(u64, u64, chibio_api::data::RunCheckpoint)> {
-    rig.ds.commit_now().unwrap();
-    let r = crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder)).unwrap();
-    r.checkpoint(&rig.id)
+/// The stored state of the rig's device, key → value.
+pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {
+    rig.flush();
+    crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
+        .unwrap()
+        .state(&rig.id)
         .unwrap()
         .into_iter()
-        .map(|c| (c.last_record_seq, c.last_record_seq, c.data.run))
+        .map(|e| (e.key, e.value))
         .collect()
 }
 
@@ -379,10 +414,10 @@ pub(super) fn db_rw(rig: &Rig) -> rusqlite::Connection {
     rusqlite::Connection::open(rig.exps.db_path(&rig.exp.folder)).unwrap()
 }
 
-/// Every record of the run: what the coordinator has produced is sent and
-/// committed first.
+/// Every record of the run: the coordinator's view is sent with a
+/// checkpoint and everything is committed first.
 pub(super) fn all_records(rig: &Rig, c: &Coordinator) -> Vec<Record> {
-    c.sync_data().unwrap();
+    c.send_view();
     db_records(rig)
 }
 
@@ -399,38 +434,29 @@ pub(super) fn event_data(r: &Record) -> &serde_json::Value {
     }
 }
 
-/// Sample records of `source`.
-pub(super) fn samples<'a>(recs: &'a [Record], source: &str) -> Vec<&'a Record> {
-    recs.iter()
-        .filter(|r| r.source == source && matches!(r.body, RecordBody::Sample { .. }))
-        .collect()
+/// The history rows (samples) of the run.
+pub(super) fn samples(recs: &[Record]) -> Vec<&Record> {
+    recs.iter().filter(|r| matches!(r.body, RecordBody::Sample { .. })).collect()
 }
 
-pub(super) fn val(r: &Record, key: &str) -> Value {
-    match &r.body {
-        RecordBody::Sample { values } => values
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| panic!("no {key} in {r:?}")),
-        _ => panic!("not a sample"),
+/// The newest value of the `record` variable `key` up to each history
+/// row (filled forward), as (`t_exp`, value).
+pub(super) fn history(recs: &[Record], key: &str) -> Vec<(f64, Value)> {
+    let mut out = Vec::new();
+    for r in recs {
+        if let RecordBody::Sample { values } = &r.body
+            && let Some(v) = values.get(key)
+        {
+            out.push((r.t_exp, v.clone()));
+        }
     }
+    out
 }
 
-pub(super) fn f(r: &Record, key: &str) -> f64 {
-    val(r, key).as_f64().unwrap()
-}
-
-/// `seq` strictly increasing, with gaps only after a `records_lost` marker
-/// (which accounts for the whole gap).
+/// `seq` strictly increasing.
 pub(super) fn assert_gaps_marked(recs: &[Record]) {
     for w in recs.windows(2) {
-        assert_eq!(
-            w[1].seq,
-            chibio_api::data::RecordsLost::covered_by(&w[0]) + 1,
-            "unmarked gap or disorder between {:?} and {:?}",
-            w[0],
-            w[1]
-        );
+        assert!(w[1].seq > w[0].seq, "disorder between {:?} and {:?}", w[0], w[1]);
     }
 }
 

@@ -220,13 +220,16 @@ struct Waker {
     stop: AtomicBool,
 }
 
+/// Run once when a watched fd hangs up.
+type OnHangup = Box<dyn FnOnce() + Send>;
+
 /// Work posted to a dispatcher from another thread ([`Poster`]).
 enum Job {
     /// Read every connection to its current end, then run the closure.
     DrainAll(Box<dyn FnOnce() + Send>),
     /// Watch `fd` for a hang-up (`EPOLLRDHUP`); run the closure once when it
     /// comes, then close the fd.
-    Watch(OwnedFd, Box<dyn FnOnce() + Send>),
+    Watch(OwnedFd, OnHangup),
 }
 
 impl Waker {
@@ -604,7 +607,7 @@ struct Dispatcher {
     conns: HashMap<ConnId, ConnState>,
     buf: Vec<u8>,
     /// Hang-up watches ([`Job::Watch`]) by token.
-    watches: HashMap<u64, (OwnedFd, Box<dyn FnOnce() + Send>)>,
+    watches: HashMap<u64, (OwnedFd, OnHangup)>,
     /// Connections being drained now (nested drains skip them).
     draining: Vec<ConnId>,
 }

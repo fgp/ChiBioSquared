@@ -3,6 +3,7 @@
 //! last commit) and `state_commits` (the checkpoint it is from).
 
 use chibio_api::stream::{Meta, PlainValue};
+use chibio_api::vars::VarType;
 use chibio_clock::EpochMs;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -50,8 +51,9 @@ fn value_of(v: ValueRef<'_>) -> Result<Option<PlainValue>> {
     })
 }
 
-/// The stored state of `dev`, by key. Booleans read back as integers
-/// (SQLite has no booleans; the metadata's type tells).
+/// The stored state of `dev`, by key. SQLite has no booleans: a declared
+/// variable's type turns 0/1 back into one; other booleans read back as
+/// integers.
 pub fn read_state(conn: &Connection, dev: i64) -> Result<Vec<StoredEntry>> {
     let mut st = conn.prepare_cached("SELECT key, value, meta FROM state WHERE dev = ?1 ORDER BY key")?;
     let mut rows = st.query([dev])?;
@@ -60,9 +62,18 @@ pub fn read_state(conn: &Connection, dev: i64) -> Result<Vec<StoredEntry>> {
         let key: String = r.get(0)?;
         let Some(value) = value_of(r.get_ref(1)?)? else { continue };
         let meta: Option<String> = r.get(2)?;
-        let meta = match meta {
+        let meta: Option<Meta> = match meta {
             Some(m) => Some(serde_json::from_str(&m).map_err(json_err(format!("meta of {key}")))?),
             None => None,
+        };
+        // A declared type says what a scalar was.
+        let value = match (meta.as_ref().and_then(|m| m.ty), value) {
+            (Some(VarType::Bool), PlainValue::Int(i)) => PlainValue::Bool(i != 0),
+            (Some(VarType::String), PlainValue::Array(_) | PlainValue::Map(_)) => match r.get_ref(1)? {
+                ValueRef::Text(t) => PlainValue::String(String::from_utf8_lossy(t).into_owned()),
+                _ => unreachable!("arrays and maps are text"),
+            },
+            (_, v) => v,
         };
         out.push(StoredEntry { key, value, meta });
     }

@@ -11,6 +11,7 @@ use chibio_api::control::{
 };
 use chibio_api::data::{Record, RecordBody, events};
 use chibio_api::ids::DeviceId;
+use chibio_api::stream::keys;
 use chibio_api::vars::{Value, VarKind, VarMeta, VarName};
 use serde::{Deserialize, Serialize};
 
@@ -62,16 +63,18 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
         ..Default::default()
     };
     let records = db.query_records(device, 0, None, &filter, usize::MAX >> 1).map_err(err)?;
-    let checkpoint = db.checkpoint(device).map_err(err)?;
-    let saved_at = checkpoint.as_ref().map(|c| c.written_at);
-    let (mut values, mut states) = match checkpoint {
-        Some(c) => {
-            let mut values = c.data.vars.values;
-            values.extend(c.data.vars.other);
-            (values, c.data.script_state)
+    let saved_at = db.state_commit(device).map_err(err)?.map(|c| c.written_at);
+    let mut values: BTreeMap<VarName, Value> = BTreeMap::new();
+    let mut states: BTreeMap<String, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
+    for e in db.state(device).map_err(err)? {
+        if let Some(n) = keys::var_name(&e.key) {
+            if let (Ok(n), Some(v)) = (VarName::new(n), e.value.as_scalar()) {
+                values.insert(n, v);
+            }
+        } else if let Some((script, field)) = e.key.strip_prefix(keys::SCRIPT).and_then(|r| r.split_once('/')) {
+            states.entry(script.to_string()).or_default().insert(field.to_string(), e.value.to_json());
         }
-        None => Default::default(),
-    };
+    }
     let mut described = serde_json::Map::new();
     for r in &records {
         if let Some((events::JOINED, data)) = event(r)
@@ -93,7 +96,7 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
                 description: description.unwrap_or_default(),
                 runs: runs(&s.name, &records, &corrections),
                 variables: take_variables(&s.name, metas, &mut values),
-                state: states.remove(&s.name).map(|f| f.state).unwrap_or_default(),
+                state: states.remove(&s.name).unwrap_or_default(),
                 file: scripts_dir.join(&s.path).display().to_string(),
                 name: s.name,
                 path: s.path,

@@ -343,8 +343,6 @@ impl FakeReactor {
             t_exp: None,
             segment: None,
             t_tentative: false,
-            last_checkpoint: None,
-            last_flushed_seq: 0,
             alerts: st.alerts.clone(),
         }
     }

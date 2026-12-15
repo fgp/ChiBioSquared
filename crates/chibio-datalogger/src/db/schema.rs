@@ -41,12 +41,6 @@ CREATE TABLE devices (
   joined_at INTEGER
 ) STRICT;
 
--- Run configuration, written once at the first start of the device.
-CREATE TABLE run_config (
-  dev INTEGER PRIMARY KEY REFERENCES devices,
-  first_start INTEGER NOT NULL
-) STRICT;
-
 -- The experiment's copy of the script library (<experiment>/scripts/),
 -- written by the supervisor when it creates the database, never changed.
 -- Paths and hashes only: the database holds no script source (user,
@@ -60,15 +54,6 @@ CREATE TABLE scripts (
   info TEXT,
   error TEXT,
   CHECK ((info IS NULL) <> (error IS NULL))
-) STRICT;
-
--- The scripts of a device's run configuration (with run_config): name
--- (namespace) and the file of the copy it runs.
-CREATE TABLE run_scripts (
-  dev INTEGER NOT NULL REFERENCES devices,
-  name TEXT NOT NULL,
-  path TEXT NOT NULL REFERENCES scripts,
-  PRIMARY KEY (dev, name)
 ) STRICT;
 
 -- Segments, derived from the records by the writer in the same transaction.

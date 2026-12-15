@@ -6,7 +6,6 @@
 //! manual measurements run on the calling thread directly against the HAL.
 //! Nothing here waits for a script thread.
 
-use std::collections::BTreeMap;
 
 use chibio_api::control::{
     ConfigCheck, ControlError, ControlResult, ExperimentRef, MeasureRequest, MeasureResult, PingInfo, ReactorControl,
@@ -62,7 +61,7 @@ impl ReactorControl for Coordinator {
             }
             i.host.press(script, event)?;
             i.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": value}));
-            i.sink.mark_dirty();
+            i.sink.send(super::keyed::Scope::default(), None, false);
             return Ok(value);
         }
         let old = i.store.get(name.as_str()).ok();
@@ -72,7 +71,7 @@ impl ReactorControl for Coordinator {
             events::VARIABLE_SET,
             json!({"name": name, "value": stored, "old": old}),
         );
-        i.sink.mark_dirty();
+        i.sink.send(super::keyed::Scope::default(), None, false);
         Ok(stored)
     }
 
@@ -113,52 +112,17 @@ impl ReactorControl for Coordinator {
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
         let i = &self.inner;
         let m = &i.hw.measure;
-        let mut rec = BTreeMap::new();
-        let res = match request {
-            MeasureRequest::Temperatures => {
-                let t = i.adapters.read_temperatures()?;
-                for (k, v) in [
-                    ("hw.temp.internal", t.internal),
-                    ("hw.temp.external", t.external),
-                    ("hw.temp.ir", t.ir),
-                ] {
-                    if let Some(v) = v {
-                        rec.insert(k.to_string(), Value::Float(v));
-                    }
-                }
-                MeasureResult::Temperatures { temperatures: t }
-            }
-            MeasureRequest::Spectrum { request } => {
-                let s = m.measure_spectrum(
-                    &request.bands,
-                    request.gain,
-                    request.steps,
-                    &request.illumination,
-                )?;
-                for r in &s.readings {
-                    rec.insert(
-                        format!("manual.{}", r.band.name()),
-                        Value::Int(i64::from(r.counts)),
-                    );
-                }
-                MeasureResult::Spectrum { spectrum: s }
-            }
+        Ok(match request {
+            MeasureRequest::Temperatures => MeasureResult::Temperatures { temperatures: i.adapters.read_temperatures()? },
+            MeasureRequest::Spectrum { request } => MeasureResult::Spectrum {
+                spectrum: m.measure_spectrum(&request.bands, request.gain, request.steps, &request.illumination)?,
+            },
             MeasureRequest::Od { n } => {
                 let readings = m.measure_od_readings(n, None)?;
-                let raw = readings.iter().sum::<f64>() / readings.len() as f64;
-                rec.insert("manual.od_raw".into(), Value::Float(raw));
-                MeasureResult::Od { raw }
+                MeasureResult::Od { raw: readings.iter().sum::<f64>() / readings.len() as f64 }
             }
-            MeasureRequest::Fp { led, bands, gain } => {
-                let counts = m.measure_fp(led, &bands, gain, None)?;
-                for (b, c) in bands.iter().zip(&counts) {
-                    rec.insert(format!("manual.fp_{}", b.name()), Value::Float(*c));
-                }
-                MeasureResult::Fp { counts }
-            }
-        };
-        self.inner.sink.sample("manual", rec);
-        Ok(res)
+            MeasureRequest::Fp { led, bands, gain } => MeasureResult::Fp { counts: m.measure_fp(led, &bands, gain, None)? },
+        })
     }
 
     fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()> {
@@ -184,8 +148,6 @@ impl super::Inner {
         let adapter_epoch = i.adapters.status().boot_epoch;
         let scripts = i.host.status();
         let now = i.sink.now();
-        let last_flushed_seq = i.sink.last_flushed_seq();
-        let last_checkpoint = i.sink.last_checkpoint();
         let alerts = i.sink.alerts();
         let st = i.status.read().unwrap_or_else(|e| e.into_inner());
         let info = st.info.as_ref();
@@ -207,8 +169,6 @@ impl super::Inner {
             t_exp: now.map(|n| n.1),
             segment: now.map(|n| n.3),
             t_tentative: now.is_some_and(|n| n.2),
-            last_checkpoint,
-            last_flushed_seq,
             alerts,
         }
     }

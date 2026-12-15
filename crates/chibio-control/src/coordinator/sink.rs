@@ -1,75 +1,54 @@
-//! The data side of a reactor run: experiment time, segments, the record
-//! stream (seq, timestamps, slot), and the send queue to the datalogger
-//! (docs/proposal-rpc-redesign.md, section 6; proposal-data-collector 3.2,
-//! 3.3).
+//! The data side of a reactor (proposal 5.1, 8): the time and run context
+//! (the `run/` keys), the alerts, and the sends of the data stream.
 //!
-//! Records get their `seq` when they are produced (`fast.next_seq`, which
-//! continues the datalogger's sequence for the device) and go into the send
-//! queue. One long-lived thread, `ds-send`, drains it: records (and the
-//! newest periodic checkpoint) go to the datalogger as one-way `append`
-//! batches, without acknowledgement. The thread keeps one
-//! [`DataloggerLink`] for its whole life: its connection is the reactor's
-//! link, and the datalogger marks the device's state stale when it drops.
+//! The reactor numbers and stamps nothing: the datalogger does. Every
+//! thread sends its own updates on its own connection ([`DataStream`],
+//! client name `reactor-<device>/<thread>`), directly and non-blocking,
+//! without a lock on the send path:
+//! * a script thread after each handler run: its script's keys and the
+//!   variables it wrote, then a checkpoint;
+//! * an API lane after a write, the same with the variables it wrote;
+//! * the coordinator (maintenance thread) every [`CHECKPOINT_DELAY`]: what
+//!   changed anywhere in the keyed view (so writes of threads that send
+//!   nothing themselves, such as the adapters', get there too), then a
+//!   checkpoint. Its full state after a (re)connect is the whole view; the
+//!   reactor's `cq-dispatch` watches its connection (`EPOLLRDHUP`) and
+//!   wakes it when the datalogger goes, so it reconnects and sends;
+//! * any thread an event as it happens (without a checkpoint);
+//! * commit checkpoints (join, leave, shutdown, the restart for a wedged
+//!   script) from the thread that makes them, after the whole view.
 //!
-//! * **Busy**: the datalogger is slow (the connection's send buffer is full)
-//!   or unreachable. The batch is kept and retried for [`BUSY_RETRY`], then
-//!   dropped; the datalogger marks the gap (`records_lost`) when the next
-//!   records arrive. The reactor never waits for the datalogger here.
-//! * **Forced points** (the join with its run configuration, the `open` of
-//!   a resume, the leave and the clean shutdown) run on the same thread,
-//!   after the queue is drained: on one connection the datalogger takes the
-//!   messages in order, so a forced `commit` can never overtake an earlier
-//!   `append`.
-//! * **The join is atomic**: until the join's commit succeeded, the records
-//!   of a new run are held back and go inline with the commit, so a failed
-//!   join leaves nothing behind (the datalogger's `commit` guarantees that
-//!   for a commit with a run configuration).
-//!
-//! [`DataSink`] has one lock, `fast`, for the time context and the queue;
-//! held only for in-memory work, so script threads (through the
-//! [`Recorder`](crate::runtime::Recorder)), store hooks and API threads
-//! never wait for the datalogger.
+//! A thread whose connection is new sends the whole keyed view as last
+//! seen first (blocking); versions make the overlap with other threads'
+//! keys harmless.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::fd::BorrowedFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
-use chibio_api::control::{CheckpointInfo, ControlError, ControlResult, HandlerRun};
-use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::{DeviceId, Slot};
+use chibio_api::stream::{CheckpointArgs, EventRecord, KeyKind, Meta, PlainValue, keys};
 use chibio_api::time::TimeSource;
-use chibio_api::vars::Value;
+use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime};
-use chibio_cq::services::datalogger::SendFailure;
-use chibio_store_read::{AppendBatch, CommitReport, ForcedCommit, Loaded};
+use chibio_cq::Poster;
+use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions, Sent};
 
-use super::datalink::DataloggerLink;
+use super::keyed::{KeyValue, Scope, View};
 use crate::runtime::Recorder;
-use crate::storage::db::{CheckpointData, RunConfig as DbRunConfig};
-use crate::store::Store;
+use crate::store::{Store, StoreEvent};
 
 /// Alerts kept for the UI banner.
 pub const MAX_ALERTS: usize = 20;
-/// Records per `append` (halved while the datalogger refuses a batch as too
-/// large): small enough that a batch of samples stays far below the
-/// command queue's largest message.
-pub const BATCH_RECORDS: usize = 64;
-/// How long a batch the datalogger cannot take (busy, unreachable) is kept
-/// and retried before it is dropped.
-pub const BUSY_RETRY: Duration = Duration::from_secs(5);
-/// Pause between retries of a kept batch.
-const RETRY_TICK: Duration = Duration::from_millis(50);
-/// How long a forced point waits for the `ds-send` thread: the queue's
-/// drain (at most [`BUSY_RETRY`]) plus the datalogger call's deadline (the
-/// reactor sets 15 s for `open` and `commit`). Below the reactor's
-/// shutdown bound (25 s).
-pub const FORCED_WAIT: Duration = Duration::from_secs(22);
-/// The alert raised while records are not delivered; it goes with the next
-/// delivery.
-const UNDELIVERED_ALERT: &str = "data not delivered to the datalogger";
+/// A thread checkpoints at most this long after its first change; the
+/// coordinator looks for changes this often.
+pub const CHECKPOINT_DELAY: Duration = Duration::from_secs(1);
+/// The coordinator's thread name, and its connection's.
+pub const COORDINATOR: &str = "coordinator";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -114,184 +93,179 @@ pub struct Confirmation {
     pub true_resume_wall: EpochMs,
 }
 
+/// The run a joined reactor belongs to: `run/experiment`,
+/// `run/generation`, `run/config/<script>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunCtx {
+    pub experiment: String,
+    /// Random per join (until WP13b2, at phase A's join).
+    pub generation: i64,
+    /// Script name → (path, SHA-256).
+    pub config: BTreeMap<String, (String, String)>,
+}
+
 #[derive(Default)]
 struct Fast {
     stream: Option<Stream>,
-    /// The experiment the records go to (`None`: not attached, records are
-    /// dropped).
-    folder: Option<String>,
-    /// A new run's records wait for the join's commit (see the module docs).
-    hold: bool,
-    /// Samples are recorded only while the run is active.
-    samples: bool,
+    /// `run/time_base`: (experiment time, raw monotonic ns), taken
+    /// when the stream was set or shifted.
+    time_base: Option<(f64, i64)>,
     slot: Option<Slot>,
-    next_seq: u64,
-    /// Not handed to the datalogger yet, oldest first.
-    pending: VecDeque<Record>,
-    /// The newest periodic checkpoint, sent with the batch that holds its
-    /// `last_flushed_seq`.
-    checkpoint: Option<CheckpointData>,
+    run: Option<RunCtx>,
 }
 
-/// A forced point for the `ds-send` thread.
-enum Op {
-    Open(String),
-    Commit(Box<CommitOp>),
-    Drain { barrier: bool },
+type Collector = Box<dyn Fn(&Scope) -> BTreeMap<String, KeyValue> + Send + Sync>;
+
+thread_local! {
+    /// Variables this thread wrote since its last send (the store's hook).
+    static DIRTY: RefCell<BTreeSet<VarName>> = const { RefCell::new(BTreeSet::new()) };
+    /// This thread's connection name.
+    static LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+    static SENDING: Cell<bool> = const { Cell::new(false) };
 }
 
-struct CommitOp {
-    run_config: Option<DbRunConfig>,
-    checkpoint: Option<CheckpointData>,
-    /// The last record produced before the checkpoint.
-    upto: u64,
-}
+static NEXT_LABEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-enum Done {
-    Loaded(Box<Loaded>),
-    Committed(CommitReport),
-    Drained,
-}
-
-enum Cmd {
-    Wake,
-    Forced(Op, mpsc::Sender<ControlResult<Done>>),
-    Stop,
-}
-
-/// The `ds-send` thread's own state: the batch it is retrying.
-struct Outbox {
-    kept: Option<(AppendBatch, Option<Instant>)>,
-    limit: usize,
-    /// The checkpoint was too large to go with records: send it alone.
-    checkpoint_alone: bool,
+/// The calling thread's connection name: `coordinator` for the
+/// coordinator, else its thread name (`:` as `/`) with a number that makes
+/// it unique in the process.
+fn label() -> String {
+    LABEL.with(|l| {
+        l.borrow_mut()
+            .get_or_insert_with(|| {
+                let t = std::thread::current();
+                match t.name() {
+                    Some(COORDINATOR) => COORDINATOR.to_string(),
+                    n => {
+                        let n = n.unwrap_or("thread").replace(':', "/");
+                        format!("{n}-{}", NEXT_LABEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    }
+                }
+            })
+            .clone()
+    })
 }
 
 /// See the module docs.
 pub struct DataSink {
-    device: DeviceId,
     clock: Arc<dyn Clock>,
-    store: Arc<Store>,
-    link: Arc<dyn DataloggerLink>,
+    ds: DataStream,
+    /// Serialises reading the keyed view's structures with numbering what
+    /// changed, so a later reader also has the higher version. Taken
+    /// before any lock of the structures read; never by a thread inside a
+    /// callback of the runtime or the store.
+    collecting: Mutex<()>,
+    /// What was last seen per key. A leaf lock: nothing else is taken
+    /// while it is held (a thread's full state reads it from anywhere).
+    view: Mutex<View>,
     fast: Mutex<Fast>,
-    tx: Mutex<Option<mpsc::Sender<Cmd>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    /// A `Wake` is queued (one is enough).
-    woken: AtomicBool,
-    /// Highest `seq` handed to the datalogger.
-    sent: AtomicU64,
-    last_checkpoint: Mutex<Option<CheckpointInfo>>,
-    dirty: AtomicBool,
     alerts: Mutex<VecDeque<String>>,
-    last_ckpt: Mutex<MonoTime>,
-    checkpoint_interval: Duration,
+    collect: OnceLock<Collector>,
+    /// Watches the coordinator's connection (set once the reactor serves).
+    poster: Arc<OnceLock<Poster>>,
+    /// Wakes the coordinator when its connection closes.
+    on_hangup: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
+    /// The coordinator's connection was closed by the datalogger.
+    hung_up: Arc<AtomicBool>,
 }
 
 impl DataSink {
-    /// The sink and its `ds-send` thread (stopped by [`stop`](Self::stop)).
-    /// `checkpoint_interval`: the pacing of periodic checkpoints.
-    pub fn new(
-        device: DeviceId,
-        clock: Arc<dyn Clock>,
-        store: Arc<Store>,
-        link: Arc<dyn DataloggerLink>,
-        checkpoint_interval: Duration,
-    ) -> ControlResult<Arc<DataSink>> {
-        let (tx, rx) = mpsc::channel();
-        let sink = Arc::new(DataSink {
-            device,
-            last_ckpt: Mutex::new(clock.now()),
-            checkpoint_interval,
+    /// The sink of `device`, sending to the datalogger at `socket`.
+    pub fn new(device: &DeviceId, clock: Arc<dyn Clock>, store: &Arc<Store>, socket: PathBuf) -> Arc<DataSink> {
+        let poster: Arc<OnceLock<Poster>> = Arc::default();
+        let on_hangup: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> = Arc::default();
+        let mut opts = DataStreamOptions::new(socket, format!("reactor-{device}"), true);
+        let hung_up: Arc<AtomicBool> = Arc::default();
+        let (p, h, flag) = (poster.clone(), on_hangup.clone(), hung_up.clone());
+        opts.on_connect = Some(Arc::new(move |thread: &str, fd: BorrowedFd<'_>| {
+            if thread != COORDINATOR {
+                return;
+            }
+            if let (Some(p), Some(h), Ok(fd)) = (p.get(), h.get(), fd.try_clone_to_owned()) {
+                let (h, flag) = (h.clone(), flag.clone());
+                p.watch_hangup(
+                    fd,
+                    Box::new(move || {
+                        flag.store(true, Ordering::SeqCst);
+                        h()
+                    }),
+                );
+            }
+        }));
+        store.subscribe(Arc::new(|ev: &StoreEvent| {
+            if let StoreEvent::Value { name, .. } = ev {
+                let _ = DIRTY.try_with(|d| d.borrow_mut().insert(name.clone()));
+            }
+        }));
+        Arc::new(DataSink {
             clock,
-            store,
-            link,
+            ds: DataStream::new(opts),
+            collecting: Mutex::new(()),
+            view: Mutex::new(View::default()),
             fast: Mutex::new(Fast::default()),
-            tx: Mutex::new(Some(tx)),
-            thread: Mutex::new(None),
-            woken: AtomicBool::new(false),
-            sent: AtomicU64::new(0),
-            last_checkpoint: Mutex::new(None),
-            dirty: AtomicBool::new(false),
             alerts: Mutex::new(VecDeque::new()),
-        });
-        let s = sink.clone();
-        let h = std::thread::Builder::new()
-            .name("ds-send".into())
-            .spawn(move || s.run(rx))
-            .map_err(|e| ControlError::Internal { message: format!("spawning the ds-send thread: {e}") })?;
-        *lock(&sink.thread) = Some(h);
-        Ok(sink)
+            collect: OnceLock::new(),
+            poster,
+            on_hangup,
+            hung_up,
+        })
     }
 
-    /// Stops the `ds-send` thread without draining the queue (the clean
-    /// shutdown drains it with its forced commit first; a crash loses what
-    /// was not sent yet). Idempotent.
-    pub fn stop(&self) {
-        if let Some(tx) = lock(&self.tx).take() {
-            let _ = tx.send(Cmd::Stop);
-        }
-        let h = lock(&self.thread).take();
-        if let Some(h) = h
-            && h.thread().id() != std::thread::current().id()
-        {
-            let _ = h.join();
-        }
+    /// The keyed view's reader (set once, by the coordinator).
+    pub fn set_collector(&self, f: Collector) {
+        let _ = self.collect.set(f);
     }
 
-    // ---- attach / detach -------------------------------------------------------
+    /// The reactor's `cq-dispatch` (watches the coordinator's connection)
+    /// and what wakes the coordinator.
+    /// The coordinator then reconnects (its connection so far isn't
+    /// watched).
+    pub fn set_hangup_watch(&self, poster: Poster, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.on_hangup.set(wake.clone());
+        let _ = self.poster.set(poster);
+        self.hung_up.store(true, Ordering::SeqCst);
+        wake();
+    }
 
-    /// Attaches the run of `folder`: records continue after `last_seq` (the
-    /// datalogger's `open`). `hold`: a new run, whose records wait for the
-    /// join's commit.
-    pub fn attach(&self, folder: &str, last_seq: u64, hold: bool) {
+    // ---- run and time --------------------------------------------------------
+
+    /// The run of a join (`None`: idle).
+    pub fn set_run(&self, run: Option<RunCtx>) {
         let mut f = lock(&self.fast);
-        let slot = f.slot;
-        *f = Fast { folder: Some(folder.to_string()), hold, next_seq: last_seq + 1, slot, ..Fast::default() };
-        self.sent.store(last_seq, Ordering::SeqCst);
-        *lock(&self.last_checkpoint) = None;
-    }
-
-    /// Detaches (after the final forced commit); records not sent are
-    /// dropped.
-    pub fn detach(&self) {
-        let mut f = lock(&self.fast);
-        let slot = f.slot;
-        *f = Fast { slot, ..Fast::default() };
-        self.dirty.store(false, Ordering::SeqCst);
-        self.sent.store(0, Ordering::SeqCst);
-        *lock(&self.last_checkpoint) = None;
-    }
-
-    /// Discards the records not sent yet and the live stream (a failed
-    /// first start: its records were held back, nothing was sent).
-    pub fn discard_pending(&self) {
-        let mut f = lock(&self.fast);
-        if let Some(s) = f.pending.front().map(|r| r.seq) {
-            f.next_seq = s;
+        if run.is_none() {
+            f.stream = None;
+            f.time_base = None;
         }
-        f.pending.clear();
-        f.checkpoint = None;
-        f.stream = None;
-        f.samples = false;
+        f.run = run;
     }
 
-    // ---- time --------------------------------------------------------------
+    pub fn run(&self) -> Option<RunCtx> {
+        lock(&self.fast).run.clone()
+    }
 
     pub fn stream(&self) -> Option<Stream> {
         lock(&self.fast).stream.clone()
     }
 
     pub fn set_stream(&self, s: Option<Stream>) {
-        lock(&self.fast).stream = s;
+        let mut f = lock(&self.fast);
+        f.stream = s;
+        self.take_time_base(&mut f);
     }
 
     /// Changes the live stream in place (`None` if there is none).
-    pub fn with_stream<R>(&self, f: impl FnOnce(&mut Stream) -> R) -> Option<R> {
-        lock(&self.fast).stream.as_mut().map(f)
+    pub fn with_stream<R>(&self, g: impl FnOnce(&mut Stream) -> R) -> Option<R> {
+        let mut f = lock(&self.fast);
+        let r = f.stream.as_mut().map(g);
+        self.take_time_base(&mut f);
+        r
     }
 
-    pub fn set_samples(&self, on: bool) {
-        lock(&self.fast).samples = on;
+    fn take_time_base(&self, f: &mut Fast) {
+        f.time_base = f.stream.as_ref().map(|s| {
+            let (_, t_exp) = self.times(s);
+            (t_exp, self.clock.mono_ns())
+        });
     }
 
     pub fn set_slot(&self, slot: Option<Slot>) {
@@ -326,84 +300,45 @@ impl DataSink {
         self.now().map(|(_, e, _, _)| e)
     }
 
-    // ---- records -----------------------------------------------------------
-
-    fn push_locked(&self, f: &mut Fast, body: RecordBody, source: &str, segment_override: Option<u32>) -> Option<u64> {
-        f.folder.as_ref()?;
-        let s = f.stream.as_ref()?;
-        let (t_wall, t_exp) = self.times(s);
-        let rec = Record {
-            seq: f.next_seq,
-            body,
-            source: source.to_string(),
-            slot: f.slot,
-            t_wall,
-            t_exp,
-            t_tentative: s.tentative(),
-            segment: segment_override.unwrap_or(s.segment),
+    /// The `run/` keys of the run context (`run/active`, timers and last
+    /// runs are the scripts').
+    pub fn run_keys(&self) -> BTreeMap<String, KeyValue> {
+        let f = lock(&self.fast);
+        let mut out = BTreeMap::new();
+        let mut put = |k: String, v: PlainValue| {
+            out.insert(k, KeyValue { value: v, meta: Meta::new(KeyKind::Run) });
         };
-        if !rec.t_exp.is_finite() {
-            return None;
+        if let Some(slot) = f.slot {
+            put(keys::RUN_SLOT.into(), PlainValue::String(slot.to_string()));
         }
-        f.next_seq += 1;
-        let seq = rec.seq;
-        f.pending.push_back(rec);
-        Some(seq)
-    }
-
-    /// An event record (dropped while no stream is live).
-    pub fn event(&self, source: &str, event: &str, data: serde_json::Value) -> Option<u64> {
-        let seq = {
-            let mut f = lock(&self.fast);
-            self.push_locked(&mut f, RecordBody::Event { event: event.to_string(), data }, source, None)
-        };
-        self.wake();
-        seq
-    }
-
-    /// A sample record; non-finite floats are dropped. Only while samples are
-    /// on (the run is active).
-    pub fn sample(&self, source: &str, mut values: BTreeMap<String, Value>) -> Option<u64> {
-        values.retain(|_, v| !matches!(v, Value::Float(f) if !f.is_finite()));
-        if values.is_empty() {
-            return None;
-        }
-        let seq = {
-            let mut f = lock(&self.fast);
-            if !f.samples {
-                return None;
+        if let Some(r) = &f.run {
+            put(keys::RUN_EXPERIMENT.into(), PlainValue::String(r.experiment.clone()));
+            put(keys::RUN_GENERATION.into(), PlainValue::Int(r.generation));
+            for (s, (path, sha)) in &r.config {
+                let m = [("path".to_string(), PlainValue::from(path.as_str())), ("sha256".to_string(), PlainValue::from(sha.as_str()))];
+                put(keys::run_config(s), PlainValue::Map(m.into()));
             }
-            self.push_locked(&mut f, RecordBody::Sample { values }, source, None)
-        };
-        self.wake();
-        seq
-    }
-
-    /// A sample of every `record`-flagged variable (docs/design.md, "Records").
-    pub fn sample_recorded_vars(&self, source: &str) -> Option<u64> {
-        let snap = self.store.snapshot();
-        let values: BTreeMap<String, Value> = snap
-            .vars
-            .into_iter()
-            .filter(|e| e.meta.record)
-            .map(|e| (e.meta.name.as_str().to_string(), e.value))
-            .collect();
-        self.sample(source, values)
+        }
+        if let (Some(s), Some((exp, mono_ns))) = (&f.stream, f.time_base) {
+            put(keys::RUN_SEGMENT.into(), PlainValue::Int(s.segment as i64));
+            let m = [
+                ("exp".to_string(), PlainValue::Float(exp)),
+                ("mono_ns".to_string(), PlainValue::Int(mono_ns)),
+                ("boot_id".to_string(), PlainValue::from(chibio_clock::boot_id())),
+            ];
+            put(keys::RUN_TIME_BASE.into(), PlainValue::Map(m.into()));
+        }
+        out
     }
 
     /// `clock_unresolved` for an earlier tentative segment.
-    pub fn unresolved(&self, segment: u32) -> Option<u64> {
-        let seq = {
-            let mut f = lock(&self.fast);
-            self.push_locked(&mut f, RecordBody::ClockUnresolved {}, "runtime", Some(segment))
-        };
-        self.wake();
-        seq
+    pub fn unresolved(&self, segment: u32) {
+        self.event("runtime", "clock_unresolved", serde_json::json!({"segment": segment}));
     }
 
-    /// The clock became trusted: shifts experiment time by the gap, writes one
-    /// `clock_confirmed` per tentative segment. The
-    /// caller shifts the script runtime by the same gap.
+    /// The clock became trusted: shifts experiment time by the gap, sends
+    /// one `clock_confirmed` per tentative segment. The caller shifts the
+    /// script runtime by the same gap.
     pub fn confirm(&self, source: TimeSource) -> Option<Confirmation> {
         let c = {
             let mut f = lock(&self.fast);
@@ -415,358 +350,102 @@ impl DataSink {
             let true_resume_wall = EpochMs(wall.0 - since.as_millis() as i64);
             let gap_s = true_resume_wall.seconds_since(a.wall_before);
             s.base_exp += gap_s;
-            for seg in &a.segments {
-                self.push_locked(
-                    &mut f,
-                    RecordBody::ClockConfirmed { gap_s, true_resume_wall },
-                    source.as_str(),
-                    Some(*seg),
-                );
-            }
+            self.take_time_base(&mut f);
             Confirmation { gap_s, segments: a.segments, true_resume_wall }
         };
-        self.wake();
+        for seg in &c.segments {
+            self.event(
+                source.as_str(),
+                "clock_confirmed",
+                serde_json::json!({"segment": seg, "gap_s": c.gap_s, "true_resume_wall": c.true_resume_wall}),
+            );
+        }
         Some(c)
     }
 
-    /// Test hook: appends a hand-made record that the datalogger will
-    /// refuse (a non-finite `t_exp`), with the next `seq`.
-    #[cfg(test)]
-    pub(crate) fn push_unwritable(&self) {
-        {
-            let mut f = lock(&self.fast);
-            let rec = Record {
-                seq: f.next_seq,
-                body: RecordBody::Event { event: "unwritable".into(), data: serde_json::json!({}) },
-                source: "test".into(),
-                slot: f.slot,
-                t_wall: self.clock.wall(),
-                t_exp: f64::NAN,
-                t_tentative: false,
-                segment: 0,
-            };
-            f.next_seq += 1;
-            f.pending.push_back(rec);
+    // ---- sends -------------------------------------------------------------
+
+    fn label_and_send(&self, batch: Batch) -> Sent {
+        // A send from inside a send (a hook while reading the view) goes
+        // with the next one.
+        if SENDING.with(|s| s.replace(true)) {
+            return Sent::NotConnected;
         }
-        self.wake();
+        let sent = self.ds.send(&label(), batch, &mut || self.full_state());
+        SENDING.with(|s| s.set(false));
+        match sent {
+            Sent::Lost => tracing::debug!("a data-stream send was lost (EAGAIN): reconnecting at the next send"),
+            Sent::NotConnected => tracing::debug!("the datalogger is not reachable"),
+            _ => {}
+        }
+        sent
     }
 
-    pub fn last_flushed_seq(&self) -> u64 {
-        self.sent.load(Ordering::SeqCst)
+    /// An event, sent now on the calling thread's connection (without a
+    /// checkpoint).
+    pub fn event(&self, source: &str, event: &str, data: serde_json::Value) {
+        let e = EventRecord { source: source.to_string(), event: event.to_string(), data };
+        self.label_and_send(Batch { entries: Vec::new(), events: vec![e], checkpoint: None });
     }
 
-    /// Highest `seq` that exists (sent or not).
-    pub fn last_seq(&self) -> u64 {
-        lock(&self.fast).next_seq.saturating_sub(1)
-    }
-
-    /// The last checkpoint handed to the datalogger (`seq`: its
-    /// `last_flushed_seq`).
-    pub fn last_checkpoint(&self) -> Option<CheckpointInfo> {
-        lock(&self.last_checkpoint).clone()
-    }
-
-    // ---- checkpoints and forced points -------------------------------------------
-
-    /// Queues a periodic checkpoint: it goes with the batch that holds the
-    /// last record produced before it (its `last_flushed_seq`). A newer one
-    /// replaces one not sent yet.
-    pub fn queue_checkpoint(&self, mut cp: CheckpointData) {
-        {
-            let mut f = lock(&self.fast);
-            if f.folder.is_none() {
-                return;
+    /// The changes of `scope` (plus the variables this thread wrote) and a
+    /// checkpoint, on the calling thread's connection. Nothing if nothing
+    /// changed, unless `checkpoint` is given or the thread isn't connected
+    /// and `connect` is set.
+    pub fn send(&self, mut scope: Scope, checkpoint: Option<CheckpointArgs>, connect: bool) -> Sent {
+        let dirty = DIRTY.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        scope.vars.extend(dirty);
+        let entries = match (scope.is_empty(), self.collect.get()) {
+            (false, Some(c)) => {
+                let _g = lock(&self.collecting);
+                let cur = c(&scope);
+                lock(&self.view).update(&scope, cur)
             }
-            cp.run.last_flushed_seq = f.next_seq.saturating_sub(1);
-            f.checkpoint = Some(cp);
-        }
-        *lock(&self.last_ckpt) = self.clock.now();
-        self.wake();
-    }
-
-    /// When the next periodic checkpoint is due (`checkpoint_interval` after
-    /// the last one).
-    pub fn checkpoint_due_at(&self) -> MonoTime {
-        lock(&self.last_ckpt).saturating_add(self.checkpoint_interval)
-    }
-
-    /// `open` at a join or resume, after everything queued was sent.
-    pub fn open(&self, folder: &str) -> ControlResult<Loaded> {
-        match self.request(Op::Open(folder.to_string()))? {
-            Done::Loaded(l) => Ok(*l),
-            _ => unreachable!("open answers Loaded"),
-        }
-    }
-
-    /// A forced commit (join, resume, leave, shutdown): the queue is sent
-    /// first, then the commit; answered once it is in the database. The
-    /// checkpoint's `last_flushed_seq` is the last record produced before
-    /// this call. Without an attached run: nothing to commit.
-    pub fn forced_commit(
-        &self,
-        run_config: Option<DbRunConfig>,
-        checkpoint: Option<CheckpointData>,
-    ) -> ControlResult<CommitReport> {
-        let upto = self.last_seq();
-        let has_checkpoint = checkpoint.is_some();
-        let r = match self.request(Op::Commit(Box::new(CommitOp { run_config, checkpoint, upto })))? {
-            Done::Committed(r) => r,
-            _ => unreachable!("commit answers Committed"),
+            _ => Vec::new(),
         };
-        if has_checkpoint {
-            *lock(&self.last_ckpt) = self.clock.now();
-        }
-        Ok(r)
-    }
-
-    /// Sends everything queued (bounded by [`BUSY_RETRY`]).
-    pub fn drain(&self) -> ControlResult<()> {
-        self.request(Op::Drain { barrier: false }).map(|_| ())
-    }
-
-    /// [`drain`](Self::drain), then a call on the same connection: once it
-    /// returns, the datalogger has taken in everything sent before (tests).
-    pub fn sync(&self) -> ControlResult<()> {
-        self.request(Op::Drain { barrier: true }).map(|_| ())
-    }
-
-    fn request(&self, op: Op) -> ControlResult<Done> {
-        let stopped = || ControlError::Unavailable { message: "the data sender has stopped".into() };
-        let tx = lock(&self.tx).clone().ok_or_else(stopped)?;
-        let (rtx, rrx) = mpsc::channel();
-        tx.send(Cmd::Forced(op, rtx)).map_err(|_| stopped())?;
-        match rrx.recv_timeout(FORCED_WAIT) {
-            Ok(r) => r,
-            Err(RecvTimeoutError::Timeout) => Err(ControlError::Timeout {
-                message: format!("the datalogger did not answer within {FORCED_WAIT:?}"),
-            }),
-            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
-        }
-    }
-
-    fn wake(&self) {
-        if !self.woken.swap(true, Ordering::SeqCst)
-            && let Some(tx) = lock(&self.tx).as_ref()
-        {
-            let _ = tx.send(Cmd::Wake);
-        }
-    }
-
-    // ---- the ds-send thread ------------------------------------------------------
-
-    fn run(&self, rx: mpsc::Receiver<Cmd>) {
-        let mut out = Outbox { kept: None, limit: BATCH_RECORDS, checkpoint_alone: false };
-        loop {
-            let wait = if out.kept.is_some() { RETRY_TICK } else { Duration::from_secs(3600) };
-            match rx.recv_timeout(wait) {
-                Ok(Cmd::Wake) | Err(RecvTimeoutError::Timeout) => {
-                    self.woken.store(false, Ordering::SeqCst);
-                    self.pump(&mut out, false);
-                }
-                Ok(Cmd::Forced(op, reply)) => {
-                    self.woken.store(false, Ordering::SeqCst);
-                    let r = self.forced(&mut out, op);
-                    let _ = reply.send(r);
-                    // Records held for the join may go now.
-                    self.pump(&mut out, false);
-                }
-                Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-            }
-        }
-    }
-
-    /// The next batch: up to `limit` records, and the queued checkpoint if
-    /// every record up to its `last_flushed_seq` goes with this batch or
-    /// went before.
-    fn next_batch(&self, out: &Outbox) -> Option<AppendBatch> {
-        let mut f = lock(&self.fast);
-        if f.hold {
-            return None;
-        }
-        let folder = f.folder.clone()?;
-        let due = |f: &Fast, after: usize| {
-            f.checkpoint
-                .as_ref()
-                .is_some_and(|c| f.pending.get(after).is_none_or(|r| r.seq > c.run.last_flushed_seq))
+        let checkpoint = match checkpoint {
+            Some(c) => Some(c),
+            None if !entries.is_empty() || (connect && !self.ds.connected()) => Some(CheckpointArgs::default()),
+            None => return Sent::Live,
         };
-        let (records, checkpoint) = if out.checkpoint_alone && due(&f, 0) {
-            (Vec::new(), f.checkpoint.take())
-        } else {
-            let n = f.pending.len().min(out.limit);
-            let with = !out.checkpoint_alone && due(&f, n);
-            let records: Vec<Record> = f.pending.drain(..n).collect();
-            (records, if with { f.checkpoint.take() } else { None })
-        };
-        if records.is_empty() && checkpoint.is_none() {
-            return None;
-        }
-        Some(AppendBatch { device: self.device.clone(), folder, records, checkpoint })
+        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint })
     }
 
-    /// Puts a batch back in front of the queue (older than anything newer).
-    fn requeue(&self, b: AppendBatch) {
-        let mut f = lock(&self.fast);
-        if f.folder.as_deref() != Some(b.folder.as_str()) {
-            return;
-        }
-        for r in b.records.into_iter().rev() {
-            f.pending.push_front(r);
-        }
-        if f.checkpoint.is_none() {
-            f.checkpoint = b.checkpoint;
-        }
+    /// The whole view's changes and a commit checkpoint (`sync`: forced to
+    /// flash).
+    pub fn commit(&self, sync: bool) -> Sent {
+        self.send(Scope::all(), Some(CheckpointArgs { commit: true, sync }), true)
     }
 
-    /// Sends what is queued. `block`: wait for a kept batch (at most
-    /// [`BUSY_RETRY`]) instead of coming back on the next tick.
-    fn pump(&self, out: &mut Outbox, block: bool) {
-        loop {
-            if out.kept.is_none() {
-                match self.next_batch(out) {
-                    Some(b) => out.kept = Some((b, None)),
-                    None => return,
-                }
-            }
-            let (batch, since) = out.kept.as_mut().expect("set above");
-            match self.link.append(batch) {
-                Ok(()) => {
-                    let (b, _) = out.kept.take().expect("set above");
-                    self.delivered(&b);
-                    out.limit = BATCH_RECORDS;
-                    if b.checkpoint.is_some() {
-                        out.checkpoint_alone = false;
-                    }
-                }
-                Err(SendFailure::TooLarge) => {
-                    let (b, _) = out.kept.take().expect("set above");
-                    if b.records.len() > 1 {
-                        out.limit = (b.records.len() / 2).max(1);
-                        self.requeue(b);
-                    } else if b.checkpoint.is_some() && !b.records.is_empty() {
-                        out.checkpoint_alone = true;
-                        self.requeue(b);
-                    } else {
-                        let what = if b.records.is_empty() { "a checkpoint" } else { "a record" };
-                        tracing::error!("{what} is larger than the largest message to the datalogger: dropped");
-                        self.alert(format!("{UNDELIVERED_ALERT}: {what} too large"));
-                        out.checkpoint_alone = false;
-                    }
-                }
-                Err(e) => {
-                    let first = *since.get_or_insert_with(Instant::now);
-                    if first.elapsed() >= BUSY_RETRY {
-                        let (b, _) = out.kept.take().expect("set above");
-                        self.give_up(b, &e);
-                    } else if block {
-                        std::thread::sleep(RETRY_TICK);
-                    } else {
-                        return;
-                    }
-                }
-            }
+    /// The calling thread's full state: the whole keyed view as last seen
+    /// (read without touching the structures behind it: a thread may send
+    /// an event from inside the runtime; what changed since goes with the
+    /// next sends).
+    fn full_state(&self) -> Vec<chibio_api::stream::Entry> {
+        lock(&self.view).full()
+    }
+
+    /// Closes the calling thread's connection (the datalogger sees its end).
+    pub fn disconnect(&self) {
+        self.ds.disconnect();
+    }
+
+    /// Whether the datalogger closed the coordinator's connection since the
+    /// last call (then it is closed here too, so the next send reconnects).
+    pub fn take_hangup(&self) -> bool {
+        let h = self.hung_up.swap(false, Ordering::SeqCst);
+        if h {
+            self.ds.disconnect();
         }
+        h
     }
 
-    fn delivered(&self, b: &AppendBatch) {
-        if let Some(r) = b.records.last() {
-            self.sent.fetch_max(r.seq, Ordering::SeqCst);
-        }
-        if let Some(c) = &b.checkpoint {
-            *lock(&self.last_checkpoint) = Some(CheckpointInfo { seq: c.run.last_flushed_seq, at: self.clock.wall() });
-        }
-        self.clear_alerts(UNDELIVERED_ALERT);
+    /// Whether the calling thread's connection is up.
+    pub fn connected(&self) -> bool {
+        self.ds.connected()
     }
 
-    /// Drops a batch the datalogger could not take in time. The datalogger
-    /// marks the gap when the next records arrive; a dropped checkpoint is
-    /// replaced by the next one.
-    fn give_up(&self, b: AppendBatch, e: &SendFailure) {
-        let range = match (b.records.first(), b.records.last()) {
-            (Some(a), Some(z)) => format!("records {}..={}", a.seq, z.seq),
-            _ => "no records".into(),
-        };
-        tracing::warn!("datalogger: {e}; dropping {range} after {BUSY_RETRY:?}");
-        // One alert while the datalogger stays unreachable, not one per batch.
-        self.clear_alerts(UNDELIVERED_ALERT);
-        self.alert(format!("{UNDELIVERED_ALERT}: {e}"));
-        if b.checkpoint.is_some() {
-            self.mark_dirty();
-        }
-    }
-
-    fn forced(&self, out: &mut Outbox, op: Op) -> ControlResult<Done> {
-        self.pump(out, true);
-        match op {
-            Op::Open(folder) => self.link.open(&self.device, &folder).map(|l| Done::Loaded(Box::new(l))),
-            Op::Drain { barrier } => {
-                if barrier {
-                    self.link.barrier()?;
-                }
-                Ok(Done::Drained)
-            }
-            Op::Commit(op) => {
-                let CommitOp { run_config, checkpoint, upto } = *op;
-                let (folder, records, held) = {
-                    let mut f = lock(&self.fast);
-                    let Some(folder) = f.folder.clone() else {
-                        return Ok(Done::Committed(CommitReport { last_seq: 0, checkpoint_seq: None }));
-                    };
-                    let held = f.hold;
-                    let records: Vec<Record> = if held { f.pending.drain(..).collect() } else { Vec::new() };
-                    if checkpoint.is_some() {
-                        // Superseded by the forced one.
-                        f.checkpoint = None;
-                    }
-                    (folder, records, held)
-                };
-                let checkpoint = checkpoint.map(|mut c| {
-                    c.run.last_flushed_seq = upto;
-                    c
-                });
-                let joins = run_config.is_some();
-                let fc = ForcedCommit {
-                    device: self.device.clone(),
-                    folder: folder.clone(),
-                    records: records.clone(),
-                    checkpoint,
-                    run_config,
-                    now: self.clock.wall(),
-                };
-                match self.link.commit(fc) {
-                    Ok(rep) => {
-                        self.sent.fetch_max(rep.last_seq, Ordering::SeqCst);
-                        if let Some(seq) = rep.checkpoint_seq {
-                            *lock(&self.last_checkpoint) = Some(CheckpointInfo { seq, at: self.clock.wall() });
-                        }
-                        if held && joins {
-                            lock(&self.fast).hold = false;
-                        }
-                        Ok(Done::Committed(rep))
-                    }
-                    Err(e) => {
-                        if held {
-                            self.requeue(AppendBatch { device: self.device.clone(), folder, records, checkpoint: None });
-                        }
-                        Err(e)
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- dirty flag and alerts ---------------------------------------------------
-
-    pub fn mark_dirty(&self) {
-        self.dirty.store(true, Ordering::SeqCst);
-    }
-
-    pub fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::SeqCst)
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::SeqCst)
-    }
+    // ---- alerts ------------------------------------------------------------------
 
     pub fn alert(&self, msg: impl Into<String>) {
         let mut a = lock(&self.alerts);
@@ -786,18 +465,16 @@ impl DataSink {
     }
 }
 
-/// The runtime's [`Recorder`] for a reactor run: scripts' records and events
-/// go into the [`DataSink`]; every successfully completed handler run marks
-/// the checkpoint dirty and writes a sample of the `record`-flagged
-/// variables (docs/design.md, "Records").
+/// The runtime's [`Recorder`] for a reactor: events go out at once; a
+/// finished handler run sends its script's keys and the variables the
+/// thread wrote, with a checkpoint. `record(map)` rows are no longer sent
+/// (history comes from the `record` variables at checkpoints).
 pub struct RunRecorder {
     pub sink: Arc<DataSink>,
 }
 
 impl Recorder for RunRecorder {
-    fn sample(&self, source: &str, values: BTreeMap<String, Value>) {
-        self.sink.sample(source, values);
-    }
+    fn sample(&self, _source: &str, _values: BTreeMap<String, chibio_api::vars::Value>) {}
 
     fn event(&self, source: &str, event: &str, data: serde_json::Value) {
         use chibio_api::data::events;
@@ -807,13 +484,9 @@ impl Recorder for RunRecorder {
             self.sink.alert(format!("script {script} error: {err}"));
         }
         self.sink.event(source, event, data);
-        self.sink.mark_dirty();
     }
 
-    fn run_finished(&self, script: &str, run: &HandlerRun) {
-        if run.ok {
-            self.sink.sample_recorded_vars(script);
-        }
-        self.sink.mark_dirty();
+    fn run_finished(&self, script: &str, _run: &chibio_api::control::HandlerRun) {
+        self.sink.send(Scope { script: Some(script.to_string()), ..Scope::default() }, None, false);
     }
 }

@@ -15,7 +15,7 @@
 //! data produces a header-only file; requesting a device that is not part of
 //! the experiment is an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -119,7 +119,11 @@ pub fn render(
     let mut out = String::new();
     let header: Vec<&str> = FIXED_COLUMNS.iter().copied().chain(keys.iter().map(String::as_str)).collect();
     push_row(&mut out, header.into_iter().map(str::to_string));
+    // History rows hold only the variables that changed at their
+    // checkpoint: the others are filled forward.
+    let mut last: BTreeMap<&String, &Value> = BTreeMap::new();
     for (r, t, values) in &rows {
+        last.extend(values.iter());
         let mut cells: Vec<String> = vec![
             reactor.to_string(),
             device.as_str().to_string(),
@@ -138,7 +142,7 @@ pub fn render(
             r.source.clone(),
         ];
         for k in &keys {
-            cells.push(match values.get(k) {
+            cells.push(match last.get(k).copied() {
                 None => String::new(),
                 Some(Value::Bool(b)) => b.to_string(),
                 Some(Value::Int(i)) => i.to_string(),
