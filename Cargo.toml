@@ -18,6 +18,7 @@ members = [
     "crates/chibio-sim",
     "crates/chibio-store-read",
     "crates/chibio-datalogger",
+    "crates/chibio-script",
     "crates/chibio-control",
     "crates/chibio-supervisor",
     "crates/chibio-web",
@@ -40,6 +41,7 @@ chibio-cq = { path = "crates/chibio-cq" }
 chibio-hal-core = { path = "crates/chibio-hal-core" }
 chibio-sim = { path = "crates/chibio-sim" }
 chibio-control = { path = "crates/chibio-control" }
+chibio-script = { path = "crates/chibio-script" }
 chibio-store-read = { path = "crates/chibio-store-read" }
 chibio-datalogger = { path = "crates/chibio-datalogger" }
 

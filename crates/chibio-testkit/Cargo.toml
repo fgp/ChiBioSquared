@@ -10,6 +10,7 @@ publish.workspace = true
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
+chibio-script = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-datalogger = { workspace = true }
 chibio-hal-core = { workspace = true }

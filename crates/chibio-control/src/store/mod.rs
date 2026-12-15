@@ -901,5 +901,29 @@ fn owner_in(g: &Inner, ns: &str) -> Option<Owner> {
         .map(|s| s.meta.owner.clone())
 }
 
+/// The store is what scripts read and write.
+impl chibio_script::Vars for Store {
+    fn get_entry(&self, name: &str) -> ControlResult<(Value, Option<EpochMs>)> {
+        Store::get_entry(self, name)
+    }
+
+    fn get(&self, name: &str) -> ControlResult<Value> {
+        Store::get(self, name)
+    }
+
+    fn check_write(
+        &self,
+        name: &str,
+        value: Value,
+        script: &str,
+    ) -> ControlResult<Value> {
+        Store::check_write(self, name, value, Writer::Script(script))
+    }
+
+    fn owner_of(&self, ns: &str) -> Option<Owner> {
+        Store::owner_of(self, ns)
+    }
+}
+
 #[cfg(test)]
 mod tests;

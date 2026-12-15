@@ -34,7 +34,7 @@ use chibio_api::time::ClockTrust;
 use chibio_clock::{Clock, EpochMs};
 
 use super::db::{DbError, DbReader, ExperimentMeta, ScriptFile, SupervisorDb, TickReport, db_path};
-use crate::library::walk_roots;
+use chibio_script::library::walk_roots;
 use super::io::{list_names, read_json, to_json_pretty};
 use super::{Io, Layout, Result, StorageError, io_err, sha256_hex};
 
@@ -168,7 +168,7 @@ impl ExperimentStore {
     /// paths, SHA-256 and declarations (table `scripts`) and the given
     /// readable names. `describe(root, path)` loads the declarations of the
     /// copied script `path` under `root` (the supervisor's
-    /// [`ScriptLibrary::describe`](crate::library::ScriptLibrary::describe)).
+    /// [`ScriptLibrary::describe`](chibio_script::library::ScriptLibrary::describe)).
     /// `created` must be a trusted time (the caller applies `confirm_time`
     /// first if needed).
     ///

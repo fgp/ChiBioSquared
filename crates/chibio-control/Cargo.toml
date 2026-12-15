@@ -19,6 +19,7 @@ chibio-clock = { workspace = true }
 chibio-store-read = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-datalogger = { workspace = true }
+chibio-script = { workspace = true }
 rhai = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }

@@ -31,7 +31,7 @@ use chibio_api::control::{
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
 use chibio_clock::{Clock, EpochMs};
-use chibio_control::library::ScriptLibrary;
+use chibio_script::library::ScriptLibrary;
 use chibio_control::storage::db::WAL_ALERT_BYTES;
 use chibio_control::storage::{ExperimentStore, Io, Layout, StorageError};
 
@@ -110,8 +110,7 @@ impl Experiments {
         let library = ScriptLibrary::with_system(
             cfg.system_script_dir.clone(),
             cfg.script_dir.clone().unwrap_or_else(|| cfg.data_dir.join("scripts")),
-        )
-        .map_err(|e| anyhow::anyhow!("the script library: {e}"))?;
+        );
         let exp = Experiments {
             store,
             current: Mutex::new(current.clone()),

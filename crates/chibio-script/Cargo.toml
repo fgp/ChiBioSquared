@@ -1,0 +1,22 @@
+[package]
+name = "chibio-script"
+description = "The Rhai script engine and the loader of a script's top level: declarations, inspection, configuration checks, the script library. Without the reactor's runtime, tokio or SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chibio-api = { workspace = true }
+chibio-clock = { workspace = true }
+rhai = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

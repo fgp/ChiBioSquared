@@ -236,7 +236,7 @@ impl InProcRig {
                 std::fs::create_dir_all(&udir).expect("data dir");
                 let exps = ExperimentStore::new(Layout::new(&udir), Io::new(), c.clone());
                 let e = exps
-                    .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[&library], &chibio_control::library::undescribed)
+                    .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[&library], &chibio_script::library::undescribed)
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
                 let ds = Datalogger::new(c.clone(), DataloggerConfig::new(&udir));

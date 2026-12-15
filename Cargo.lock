@@ -246,6 +246,7 @@ dependencies = [
  "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
+ "chibio-script",
  "chibio-sim",
  "chibio-store-read",
  "clap",
@@ -345,6 +346,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chibio-script"
+version = "0.1.0"
+dependencies = [
+ "chibio-api",
+ "chibio-clock",
+ "hex",
+ "rhai",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "chibio-sim"
 version = "0.1.0"
 dependencies = [
@@ -379,6 +394,7 @@ dependencies = [
  "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
+ "chibio-script",
  "chibio-store-read",
  "clap",
  "libc",
@@ -398,6 +414,7 @@ dependencies = [
  "chibio-cq",
  "chibio-datalogger",
  "chibio-hal-core",
+ "chibio-script",
  "chibio-sim",
  "chibio-store-read",
  "clap",
@@ -449,6 +466,7 @@ dependencies = [
  "chibio-hal",
  "chibio-hal-core",
  "chibio-rpc",
+ "chibio-script",
  "chibio-sim",
  "chibio-store-read",
  "clap",

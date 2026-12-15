@@ -130,8 +130,9 @@ one arrow for it.
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
 | `chibio-store-read` | lib | Read-only access to experiment databases: records, clock corrections, checkpoints, downsampled history | api, clock |
-| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (scripts), `coordinator` (lifecycle, recording, `ReactorControl`), `storage` (database writer, CSV export) | api, clock, rpc, store-read |
-| `chibio-supervisor` | bin | Child processes, `ControlService`, clock trust | rpc, control (storage) |
+| `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
+| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, recording, `ReactorControl`), `storage` (database writer, CSV export) | api, clock, rpc, store-read, script |
+| `chibio-supervisor` | bin | Child processes, `ControlService`, clock trust | rpc, control (storage), script (library) |
 | `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, rpc |
 | `chibioctl` | bin | CLI | rpc, control, hal-core, sim |
 | `chibio-testkit` | lib + bins, for tests only | Scenarios with fault injection, in process or against the real binaries, and invariant checks; the device fault campaign (`chibio-fault-campaign`) | control, hal-core, rpc, sim |
@@ -948,7 +949,7 @@ The script author's view (the API, the rules, examples) is in
   time). Scripts are therefore written so that every chain of events
   starts at a periodic timer.
 
-**Limits and failure handling** (`Limits` in `runtime/mod.rs`; the full
+**Limits and failure handling** (`Limits` in `chibio-script`; the full
 list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 
 | Guard | Value | Effect |
@@ -2175,7 +2176,7 @@ configuration are the defaults unless noted.
 | `HAL_POLL_DEADLINE` | 3 s | `chibio-control/src/main.rs` | deadline of those HAL polls |
 | `HAL_POLL_FAILURES` | 3 | `coordinator/mod.rs` | failed polls before a pause (a refused connection pauses at once) |
 | `manual_session_ttl` | 10 s | `CoordinatorConfig` | dead-man switch |
-| `max_run` | 10 s | `runtime/mod.rs` `Limits` | |
+| `max_run` | 10 s | `chibio-script` `Limits` | |
 | `stall` | 30 s | same | script thread without progress: wedged, the process restarts |
 | `POLL_WAIT` | 2 s | `runtime/host.rs` | `max_wait` of the completion poller |
 | `flush_interval_s` | 60 s | `storage/mod.rs` `StorageConfig` | commit of records and checkpoint |

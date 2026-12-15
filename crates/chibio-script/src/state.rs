@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 
 use rhai::{Dynamic, Map};
 
-use super::convert::{dynamic_to_json, json_to_dynamic, type_name};
+use crate::convert::{dynamic_to_json, json_to_dynamic, type_name};
 
 /// The type a field keeps (from its default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FieldType {
+pub enum FieldType {
     Int,
     Float,
     Bool,
@@ -52,7 +52,7 @@ impl FieldType {
 
 /// Which private map a field belongs to (docs/controlscripts.md, "Private memory: persist and state").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     /// `persist.x`: kept for the whole experiment.
     Persist,
     /// `state.x`: set back to its default at every deactivation.
@@ -71,7 +71,7 @@ impl Kind {
 /// The two private maps (`persist` and `state`) of one script. Field names
 /// are unique across both, so a checkpoint and the API see one flat map.
 #[derive(Default)]
-pub(crate) struct StateStore {
+pub struct StateStore {
     fields: BTreeMap<String, (FieldType, Kind)>,
     committed: Map,
     working: Map,

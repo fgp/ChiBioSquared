@@ -1432,9 +1432,9 @@ impl Inner {
         let (rows, pairs): (Vec<ScriptRow>, Vec<(String, String)>) = checked
             .sources
             .into_iter()
-            .map(|s| {
-                let pair = (s.row.name.clone(), s.source);
-                (s.row, pair)
+            .map(|(row, source)| {
+                let pair = (row.name.clone(), source);
+                (row, pair)
             })
             .unzip();
         let infos = self.host.load(&pairs)?;

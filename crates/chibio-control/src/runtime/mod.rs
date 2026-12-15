@@ -11,8 +11,10 @@
 //!   gets stuck.
 //! * Handlers never wait. A **measurement** runs on a thread of its own
 //!   (`measure.rs`) and hands its result to a handler.
-//! * Each script has its own Rhai engine (`engine.rs`): limits, the load
-//!   phase, device variables through a resolver + shared handles, `state`.
+//! * Each script has its own Rhai engine ([`chibio_script::engine`]):
+//!   limits, the load phase, device variables through a resolver + shared
+//!   handles, `state`. The engine queues a run's effects; this runtime
+//!   applies them when the run commits.
 //!
 //! # Time
 //! Every wait goes through the [`Clock`] (script threads and the monitor are
@@ -29,12 +31,9 @@
 //! Panics in native functions are caught and become script errors.
 
 mod conditions;
-mod convert;
-mod engine;
 mod host;
 mod measure;
 mod recorder;
-mod state;
 mod timers;
 
 #[cfg(test)]
@@ -52,46 +51,10 @@ use crate::adapters::measure::Measure;
 use crate::adapters::{HealthRegistry, RawAdapters};
 use crate::store::Store;
 
-pub use engine::{Declarations, EventSpec};
-pub use host::{RestoreData, ScriptHost, ScriptInfo, StartOptions};
+pub use chibio_script::{Declarations, EventSpec, Limits, ScriptInfo};
+use chibio_script::ScriptEnv;
+pub use host::{RestoreData, ScriptHost, StartOptions};
 pub use recorder::{MemoryRecorder, NullRecorder, Recorded, Recorder};
-
-/// Limits and deadlines (docs/controlscripts.md, "Limits, deadlines and failures").
-#[derive(Clone, Debug, PartialEq)]
-pub struct Limits {
-    /// Rhai operations of one run.
-    pub max_operations: u64,
-    pub max_call_depth: usize,
-    /// Characters per string.
-    pub max_string_len: usize,
-    /// Elements per array / map.
-    pub max_collection_len: usize,
-    /// Serialised size of a script's `state`.
-    pub max_state_bytes: usize,
-    /// How long a handler run may take (handlers only compute).
-    pub max_run: Duration,
-    /// How long a script thread may make no progress (in a handler run, or
-    /// busy or late outside of one) before the script counts as wedged
-    /// ([`RuntimeEnv::wedged`]).
-    pub stall: Duration,
-    /// Shortest `every(p)`.
-    pub min_period_s: f64,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Limits {
-            max_operations: 1_000_000,
-            max_call_depth: 32,
-            max_string_len: 64 * 1024,
-            max_collection_len: 10_000,
-            max_state_bytes: 256 * 1024,
-            max_run: Duration::from_secs(10),
-            stall: Duration::from_secs(30),
-            min_period_s: 1.0,
-        }
-    }
-}
 
 /// What measurements and timed actions run against.
 pub struct Hardware {
@@ -257,12 +220,13 @@ impl Timeline {
 
 /// The shared environment (internal).
 pub(crate) struct Env {
+    /// What the scripts' engines see.
+    pub script: Arc<ScriptEnv>,
     pub store: Arc<Store>,
     pub clock: Arc<dyn Clock>,
     pub health: Arc<HealthRegistry>,
     pub hardware: Option<Arc<Hardware>>,
     pub recorder: Arc<dyn Recorder>,
-    pub clock_confirmed: Arc<dyn Fn() -> bool + Send + Sync>,
     pub limits: Limits,
     pub wedged: Arc<dyn Fn(&str) + Send + Sync>,
     pub timeline: Timeline,
@@ -271,7 +235,21 @@ pub(crate) struct Env {
 
 impl Env {
     fn new(e: RuntimeEnv) -> Arc<Env> {
+        let rec = e.recorder.clone();
+        let script = Arc::new(ScriptEnv {
+            clock: e.clock.clone(),
+            limits: e.limits.clone(),
+            vars: e.store.clone(),
+            hardware: e.hardware.is_some(),
+            events: Arc::new(move |source, event, data| rec.event(source, event, data)),
+            clock_confirmed: e.clock_confirmed,
+            #[cfg(not(test))]
+            extend: None,
+            #[cfg(test)]
+            extend: Some(register_test_block),
+        });
         Arc::new(Env {
+            script,
             timeline: Timeline {
                 clock: e.clock.clone(),
                 base: Mutex::new((e.clock.now(), 0.0)),
@@ -281,10 +259,24 @@ impl Env {
             health: e.health,
             hardware: e.hardware,
             recorder: e.recorder,
-            clock_confirmed: e.clock_confirmed,
             limits: e.limits,
             wedged: e.wedged,
             paused: AtomicBool::new(false),
         })
     }
+}
+
+/// Tests only: `test_block(secs)`, a native call that takes `secs` (stands in
+/// for one that hangs). A stop interrupts it.
+#[cfg(test)]
+fn register_test_block(engine: &mut rhai::Engine, ctx: &Arc<chibio_script::engine::ScriptCtx>) {
+    use chibio_script::engine::ScriptCtx;
+    fn test_block(c: &ScriptCtx, secs: f64) -> Result<(), Box<rhai::EvalAltResult>> {
+        c.runtime_call("test_block")?;
+        let end = c.env.clock.now() + Duration::from_secs_f64(secs);
+        c.env.clock.wait_until(Some(end), Some(&c.stop_sig));
+        c.runtime_call("test_block")
+    }
+    let c = ctx.clone();
+    engine.register_fn("test_block", move |s: f64| test_block(&c, s));
 }

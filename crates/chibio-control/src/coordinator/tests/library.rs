@@ -1,7 +1,7 @@
 //! `validate_config` and the checks of `join` (docs/controlscripts.md,
 //! "describe, needs and the script library"), and the experiment's copy of
 //! the library they read: hashes checked at the join and at a resume. The
-//! library itself: `crate::library`.
+//! library itself: `chibio_script::library`.
 
 use super::*;
 use chibio_api::control::ControlError;

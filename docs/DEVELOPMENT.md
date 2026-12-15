@@ -33,6 +33,9 @@ crates/
                         the datalogger's core (board, committer,
                         subscriptions); bin `chibio-datalogger` (a stub
                         until it is wired to the command queue)            (lib + bin)
+  chibio-script/        the Rhai engine and the loader of a script's top
+                        level: declarations, configuration checks, the
+                        script library                                     (lib)
   chibio-control/       the reactor process: variable store, adapters,
                         Rhai runtime, storage; bin `chibio-reactor`        (lib + bin)
   chibio-supervisor/    bin `chibio-supervisor`: the main process          (bin)

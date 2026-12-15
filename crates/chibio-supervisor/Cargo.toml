@@ -15,6 +15,7 @@ chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
+chibio-script = { workspace = true }
 chibio-store-read = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["env"] }

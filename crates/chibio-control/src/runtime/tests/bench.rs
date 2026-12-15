@@ -73,7 +73,7 @@ fn bench_handler_overhead_and_rss() {
     let ns: Arc<std::collections::HashSet<String>> = Arc::new(
         ["led_a", "temp", "s0"].iter().map(|s| s.to_string()).collect(),
     );
-    let mut comp = super::super::engine::load("s0", &script(0), &env, &ns).unwrap();
+    let mut comp = chibio_script::engine::load("s0", &script(0), &env.script, &ns).unwrap();
     h.host.stop();
     h.store.claim(&["led_a"], &Owner::Script("s0".into())).unwrap();
     let m = 2000u32;

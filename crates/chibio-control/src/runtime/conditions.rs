@@ -12,15 +12,7 @@ use super::host::{Slot, deliver_into, lock};
 use super::timers::{EPS, Timers};
 use super::Env;
 
-/// The internal name of the event "condition `full` is released".
-pub(super) fn released_event(full: &str) -> String {
-    format!("{full}:released")
-}
-
-/// The internal name of the event "this script's hold of condition `full` has expired".
-pub(super) fn expired_event(full: &str) -> String {
-    format!("{full}:expired")
-}
+pub(super) use chibio_script::engine::{expired_event, released_event};
 
 /// Whether the event with this full name is a condition of one of the scripts.
 pub(super) fn is_condition(all: &[Arc<Slot>], full: &str) -> bool {

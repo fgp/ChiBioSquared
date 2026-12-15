@@ -26,7 +26,7 @@ use chibio_control::coordinator::trust::FixedTrust;
 use chibio_control::coordinator::datalink::LocalDatalogger;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
-use chibio_control::library::ScriptLibrary;
+use chibio_script::library::ScriptLibrary;
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::SimBuilder;
@@ -134,7 +134,7 @@ pub fn run(o: Options) -> Result<bool> {
         .context("the simulator has no reactor")?;
 
     let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c.clone());
-    let loader = ScriptLibrary::new(&library).map_err(|e| anyhow::anyhow!("script loader: {e}"))?;
+    let loader = ScriptLibrary::new(&library);
     let e = exps.create_experiment(
         "script test",
         start_wall,

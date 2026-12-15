@@ -97,7 +97,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
             ClockTrust::Synced,
             BTreeMap::new(),
             &[&library],
-            &chibio_control::library::undescribed,
+            &chibio_script::library::undescribed,
         )
         .unwrap();
     exps.set_current(&e.folder, clock.wall()).unwrap();

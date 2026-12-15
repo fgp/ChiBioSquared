@@ -1,10 +1,10 @@
-//! The script library as the supervisor serves it (docs/rpc-methods.md,
-//! supervisor `library` and `script_info`; docs/controlscripts.md,
+//! The script library (docs/rpc-methods.md, `library` and `script_info`;
+//! docs/proposal-rpc-redesign.md 6.3, `scripts()`; docs/controlscripts.md,
 //! "describe, needs and the script library").
 //!
 //! `library` lists the files only (paths, names, modification times), so its
 //! answer stays small; `script_info` loads one file's top level (no side
-//! effects, nothing attached, no hardware) on a script host of its own and
+//! effects, nothing attached, no hardware) with an [`Inspector`] and
 //! caches the result per file, keyed by the file's size and modification
 //! time: compiling a script costs a noticeable fraction of a second on the
 //! BeagleBone, and the web asks for every script whenever it shows the
@@ -22,14 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use chibio_api::control::{ControlError, ControlResult, LibraryEntry, RunConfig, ScriptInfo};
-use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::is_identifier;
-use chibio_clock::{EpochMs, SystemClock};
+use chibio_clock::EpochMs;
 
-use crate::adapters::HealthRegistry;
-use crate::adapters::vars::{DeviceFacts, declare_standard};
-use crate::runtime::{RuntimeEnv, ScriptHost};
-use crate::store::Store;
+use crate::inspect::Inspector;
 
 /// Deepest directory level scanned below the library root (`std/custom/`).
 pub const MAX_DEPTH: usize = 3;
@@ -104,12 +100,12 @@ struct Key {
     others: Vec<String>,
 }
 
-/// See the module docs. Shared by the supervisor's servers; cheap to call
+/// See the module docs. Shared by the serving threads; cheap to call
 /// concurrently (the cache lock is not held while compiling).
 pub struct ScriptLibrary {
     /// The roots, the system library first.
     roots: Vec<PathBuf>,
-    host: ScriptHost,
+    inspector: Inspector,
     cache: Mutex<HashMap<String, (Key, ScriptInfo)>>,
     /// Compilations done (tests: the cache works).
     compiled: std::sync::atomic::AtomicU64,
@@ -117,31 +113,23 @@ pub struct ScriptLibrary {
 
 impl ScriptLibrary {
     /// The library under `root` (`<data-root>/scripts`).
-    pub fn new(root: impl Into<PathBuf>) -> ControlResult<Arc<ScriptLibrary>> {
+    pub fn new(root: impl Into<PathBuf>) -> Arc<ScriptLibrary> {
         Self::with_system(None, root.into())
     }
 
     /// The library of the system scripts under `system` (searched first)
     /// and the user's under `user`.
-    pub fn with_system(system: Option<PathBuf>, user: PathBuf) -> ControlResult<Arc<ScriptLibrary>> {
-        // A host without hardware: loading a script's top level only
-        // declares; the standard variables are there so that a script that
-        // refers to them loads as it would in a reactor.
-        let clock = SystemClock::shared();
-        let store = Store::new(clock.clone());
-        let facts = DeviceFacts { id: String::new(), slot: String::new(), led_version: 1, boot_epoch: 0 };
-        declare_standard(&store, &SafetyConfig::default(), &facts)?;
-        let host = ScriptHost::new(RuntimeEnv::new(store, clock, HealthRegistry::new()));
-        Ok(Arc::new(ScriptLibrary {
+    pub fn with_system(system: Option<PathBuf>, user: PathBuf) -> Arc<ScriptLibrary> {
+        Arc::new(ScriptLibrary {
             roots: system.into_iter().chain([user]).collect(),
-            host,
+            inspector: Inspector::new(),
             cache: Mutex::new(HashMap::new()),
             compiled: Default::default(),
-        }))
+        })
     }
 
-    /// The roots, the system library first (for
-    /// [`ExperimentStore::create_experiment`](crate::storage::ExperimentStore::create_experiment)).
+    /// The roots, the system library first (what an experiment's creation
+    /// copies).
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
@@ -243,7 +231,7 @@ impl ScriptLibrary {
         };
         let loaded = std::fs::read_to_string(full)
             .map_err(|e| format!("reading {}: {e}", full.display()))
-            .and_then(|src| self.host.inspect(name, &src, others).map_err(|e| error_text(&e)));
+            .and_then(|src| self.inspector.inspect(name, &src, others).map_err(|e| error_text(&e)));
         match loaded {
             Ok(i) => {
                 let d = i.decl;
@@ -260,7 +248,7 @@ impl ScriptLibrary {
     }
 }
 
-/// A describer for [`ExperimentStore::create_experiment`](crate::storage::ExperimentStore::create_experiment)
+/// A describer for an experiment's creation (`ExperimentStore::create_experiment`)
 /// that loads nothing (each script is recorded as not described): for tests
 /// that do not look at the declarations and should not pay for compiling
 /// every script of the library.
@@ -277,7 +265,7 @@ pub fn undescribed(_root: &Path, _path: &str) -> ScriptInfo {
 }
 
 /// The message of a load error as the UI shows it.
-pub(crate) fn error_text(e: &ControlError) -> String {
+pub fn error_text(e: &ControlError) -> String {
     match e {
         ControlError::Script { message, .. } | ControlError::InvalidArgument { message } => message.clone(),
         e => e.to_string(),
@@ -291,7 +279,7 @@ mod tests {
     use super::*;
 
     fn std_library() -> Arc<ScriptLibrary> {
-        ScriptLibrary::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts")).unwrap()
+        ScriptLibrary::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"))
     }
 
     #[test]
@@ -351,7 +339,7 @@ mod tests {
         std::fs::write(dir.path().join("bad.rhai"), "let x = ;").unwrap();
         std::fs::write(dir.path().join("Bad Name.rhai"), "").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
-        let lib = ScriptLibrary::new(dir.path()).unwrap();
+        let lib = ScriptLibrary::new(dir.path());
         let entries = lib.list();
         let by: Vec<(&str, &str, bool)> = entries
             .iter()
@@ -378,7 +366,7 @@ mod tests {
         std::fs::write(user.path().join("std/a.rhai"), "own([\"heater\"]);\n").unwrap();
         std::fs::create_dir(user.path().join("mine")).unwrap();
         std::fs::write(user.path().join("mine/b.rhai"), "own([\"heater\"]);\n").unwrap();
-        let lib = ScriptLibrary::with_system(Some(sys.path().to_path_buf()), user.path().to_path_buf()).unwrap();
+        let lib = ScriptLibrary::with_system(Some(sys.path().to_path_buf()), user.path().to_path_buf());
         let paths: Vec<String> = lib.list().into_iter().map(|e| e.path).collect();
         assert_eq!(paths, ["mine/b.rhai", "std/a.rhai"], "the user's std/a.rhai is not listed");
         assert_eq!(lib.info("std/a.rhai").unwrap().owns, ["stir"], "the system file wins");
@@ -392,7 +380,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.rhai");
         std::fs::write(&file, "describe(#{ title: \"One\" });\n").unwrap();
-        let lib = ScriptLibrary::new(dir.path()).unwrap();
+        let lib = ScriptLibrary::new(dir.path());
         assert_eq!(lib.info("a.rhai").unwrap().title, "One");
         assert_eq!(lib.info("a.rhai").unwrap().title, "One");
         assert_eq!(lib.compilations(), 1, "the second call is served from the cache");

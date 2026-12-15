@@ -8,7 +8,7 @@
 //! one. Only an active script owns resources, runs handlers and receives
 //! events. A script thread exists only while its script is active.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -18,17 +18,17 @@ use chibio_api::control::{
     ControlError, ControlResult, HandlerRun, ScriptErrorInfo, ScriptState, ScriptStatus,
 };
 use chibio_api::data::{TimerState, events};
-use chibio_api::vars::{DEVICE_NAMESPACE, Owner, Value, VarKind, VarMeta, VarName};
+use chibio_api::vars::{Owner, Value, VarKind, VarMeta, VarName};
 use crate::store::{reset_when_off, StoreEvent, Writer};
 use chibio_clock::Signal;
 use rhai::{Dynamic, Map};
-use sha2::{Digest, Sha256};
 
-use super::engine::{
-    Compiled, Declarations, EventSpec, ScriptCtx, ScriptError, load, panic_message, updated_event,
-    var_error,
+use chibio_script::engine::{
+    Compiled, Declarations, EventSpec, ScriptCtx, ScriptError, load, namespaces, panic_message,
+    updated_event, var_error,
 };
-use super::convert::json_to_dynamic;
+use chibio_script::inspect::{ScriptInfo, inspect, script_err, sha256_hex};
+use chibio_script::convert::json_to_dynamic;
 use super::conditions;
 use super::timers::{EPS, Emitted, Fire, Timers};
 use super::{Env, RuntimeEnv};
@@ -47,15 +47,6 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // and `snapshot`, are one critical section) and `Timeline.base` (so a time
 // shift can hold every `timers` lock). `Slot.phase` is taken alone. Script and
 // monitor threads never take `op` or `inner`.
-
-/// A validated script.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScriptInfo {
-    pub name: String,
-    /// SHA-256 (lowercase hex) of the source.
-    pub sha256: String,
-    pub decl: Declarations,
-}
 
 /// Saved runtime state: what a checkpoint holds for the scripts, and what
 /// [`ScriptHost::start`] restores.
@@ -203,22 +194,6 @@ pub struct ScriptHost {
     pub(super) fail_spawn: Mutex<Option<usize>>,
 }
 
-fn script_err(name: &str, e: impl std::fmt::Display) -> ControlError {
-    ControlError::Script {
-        script: name.to_string(),
-        message: e.to_string(),
-    }
-}
-
-fn sha256_hex(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
-
-fn namespaces(names: &[String]) -> Arc<HashSet<String>> {
-    let device = std::iter::once(DEVICE_NAMESPACE.to_string());
-    Arc::new(device.chain(names.iter().cloned()).collect())
-}
-
 impl ScriptHost {
     pub fn new(env: RuntimeEnv) -> ScriptHost {
         let env = Env::new(env);
@@ -276,7 +251,7 @@ impl ScriptHost {
             if out.iter().any(|(i, _)| &i.name == name) {
                 return Err(script_err(name, "attached twice"));
             }
-            let c = load(name, src, &self.env, &ns).map_err(|e| script_err(name, e))?;
+            let c = load(name, src, &self.env.script, &ns).map_err(|e| script_err(name, e))?;
             let info = ScriptInfo {
                 name: name.clone(),
                 sha256: sha256_hex(src),
@@ -334,15 +309,7 @@ impl ScriptHost {
     /// declarations (the script library, docs/controlscripts.md, "describe, needs and the script library"). `others`:
     /// the names of the other scripts it may refer to.
     pub fn inspect(&self, name: &str, src: &str, others: &[String]) -> ControlResult<ScriptInfo> {
-        let mut names: Vec<String> = others.to_vec();
-        names.push(name.to_string());
-        let ns = namespaces(&names);
-        let c = load(name, src, &self.env, &ns).map_err(|e| script_err(name, e))?;
-        Ok(ScriptInfo {
-            name: name.to_string(),
-            sha256: sha256_hex(src),
-            decl: c.decl.clone(),
-        })
+        inspect(&self.env.script, name, src, others)
     }
 
     /// Validates and keeps the scripts for the next [`start`](Self::start).
@@ -1346,7 +1313,7 @@ fn publish(all: &[Arc<Slot>], name: &str, time: f64, args: &[serde_json::Value])
 /// later ones are not started either (e.g. no medium if the waste pump did not
 /// start); each of them is an error in the script's log, and its `done` event
 /// occurs at once.
-fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<super::engine::ActionReq>) {
+fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<chibio_script::engine::ActionReq>) {
     let Some(hw) = &env.hardware else { return };
     let script = &slot.info.name;
     let mut failed: Option<String> = None;

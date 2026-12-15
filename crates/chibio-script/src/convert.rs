@@ -5,7 +5,7 @@ use chibio_api::vars::Value;
 use rhai::{Array, Dynamic, Map};
 
 /// A store value as a Rhai value.
-pub(crate) fn value_to_dynamic(v: &Value) -> Dynamic {
+pub fn value_to_dynamic(v: &Value) -> Dynamic {
     match v {
         Value::Bool(b) => Dynamic::from_bool(*b),
         Value::Int(i) => Dynamic::from_int(*i),
@@ -15,7 +15,7 @@ pub(crate) fn value_to_dynamic(v: &Value) -> Dynamic {
 }
 
 /// A Rhai scalar as a store value (`None` for anything else).
-pub(crate) fn dynamic_to_value(d: &Dynamic) -> Option<Value> {
+pub fn dynamic_to_value(d: &Dynamic) -> Option<Value> {
     if let Ok(b) = d.as_bool() {
         Some(Value::Bool(b))
     } else if let Ok(i) = d.as_int() {
@@ -30,12 +30,12 @@ pub(crate) fn dynamic_to_value(d: &Dynamic) -> Option<Value> {
 }
 
 /// A number (int or float) as `f64`.
-pub(crate) fn num(d: &Dynamic) -> Option<f64> {
+pub fn num(d: &Dynamic) -> Option<f64> {
     d.as_float().ok().or_else(|| d.as_int().ok().map(|i| i as f64))
 }
 
 /// The user-facing type name of a value.
-pub(crate) fn type_name(d: &Dynamic) -> String {
+pub fn type_name(d: &Dynamic) -> String {
     let d = d.flatten_clone();
     if d.is_unit() {
         "()".into()
@@ -59,7 +59,7 @@ pub(crate) fn type_name(d: &Dynamic) -> String {
 /// Converts plain data (numbers, bools, strings, `()` and arrays / maps of
 /// those) to JSON. Anything else (function pointers, timestamps, custom
 /// types, non-finite floats) is an error naming the offending path.
-pub(crate) fn dynamic_to_json(d: &Dynamic, path: &str) -> Result<serde_json::Value, String> {
+pub fn dynamic_to_json(d: &Dynamic, path: &str) -> Result<serde_json::Value, String> {
     let d = d.flatten_clone();
     if d.is_unit() {
         return Ok(serde_json::Value::Null);
@@ -104,7 +104,7 @@ pub(crate) fn dynamic_to_json(d: &Dynamic, path: &str) -> Result<serde_json::Val
 
 /// JSON back to a Rhai value (integers stay ints, other numbers become
 /// floats, `null` becomes `()`).
-pub(crate) fn json_to_dynamic(j: &serde_json::Value) -> Dynamic {
+pub fn json_to_dynamic(j: &serde_json::Value) -> Dynamic {
     match j {
         serde_json::Value::Null => Dynamic::UNIT,
         serde_json::Value::Bool(b) => Dynamic::from_bool(*b),

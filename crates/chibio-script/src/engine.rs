@@ -12,9 +12,10 @@
 //!   skips names that are in scope (a local `let temp = 5;` shadows the
 //!   namespace) and variables Rhai already resolved to a scope slot.
 //! * `hw.heater.duty` has no property getter, so Rhai falls back to the string
-//!   indexer registered on the handle type: reads go to the store, writes go
-//!   through [`Store::write`] with this script as the writer (ownership, type
-//!   and range checks become ordinary script errors).
+//!   indexer registered on the handle type: reads go to the variables
+//!   ([`Vars`](crate::Vars), the reactor's store), writes are checked there
+//!   with this script as the writer (ownership, type and range checks become
+//!   ordinary script errors) and applied when the run commits.
 //!
 //! # Budgets and stopping
 //! The progress callback, called on every operation, checks the stop flag, the
@@ -51,11 +52,10 @@ use rhai::{
     Shared,
 };
 
-use super::Env;
-use super::conditions::{expired_event, released_event};
-use super::measure::Request;
-use super::convert::{dynamic_to_json, dynamic_to_value, num, type_name, value_to_dynamic};
-use super::state::{Kind, StateStore};
+use crate::ScriptEnv;
+use crate::request::Request;
+use crate::convert::{dynamic_to_json, dynamic_to_value, num, type_name, value_to_dynamic};
+use crate::state::{Kind, StateStore};
 
 type RResult<T> = Result<T, Box<EvalAltResult>>;
 
@@ -74,15 +74,32 @@ pub enum EventSpec {
     Activate,
 }
 
+/// The internal name of the event "condition `full` is released".
+pub fn released_event(full: &str) -> String {
+    format!("{full}:released")
+}
+
+/// The internal name of the event "this script's hold of condition `full` has expired".
+pub fn expired_event(full: &str) -> String {
+    format!("{full}:expired")
+}
+
+/// The names the resolver turns into namespaces: the device namespace and
+/// the scripts `names`.
+pub fn namespaces(names: &[String]) -> Arc<HashSet<String>> {
+    let device = std::iter::once(DEVICE_NAMESPACE.to_string());
+    Arc::new(device.chain(names.iter().cloned()).collect())
+}
+
 /// The internal name of the event "variable `full` has been written".
-pub(super) fn updated_event(full: &str) -> String {
+pub fn updated_event(full: &str) -> String {
     format!("{full}:updated")
 }
 
 /// Most `emit` / `emit_after` calls in one run (docs/controlscripts.md, "Limits, deadlines and failures").
-pub(crate) const MAX_EMITS_PER_RUN: usize = 100;
+pub const MAX_EMITS_PER_RUN: usize = 100;
 /// Longest `emit_after` delay (s).
-pub(crate) const MAX_EMIT_DELAY_S: f64 = 86_400.0;
+pub const MAX_EMIT_DELAY_S: f64 = 86_400.0;
 /// Event names the runtime reserves (docs/controlscripts.md, "Event sources").
 const RESERVED_EVENTS: [&str; 2] = ["failed", "stopped"];
 
@@ -109,7 +126,7 @@ pub struct Declarations {
 }
 
 /// A one-shot or event that a run has asked for.
-pub(crate) struct Later {
+pub struct Later {
     /// The handler, or the full name of the event.
     pub name: String,
     /// From the start of the run.
@@ -120,7 +137,7 @@ pub(crate) struct Later {
 
 /// Bookkeeping of the handler run in progress.
 #[derive(Default)]
-pub(crate) struct RunInfo {
+pub struct RunInfo {
     /// When the run started, also in experiment time.
     pub started: MonoTime,
     pub exp_now: f64,
@@ -156,7 +173,7 @@ pub(crate) struct RunInfo {
 
 /// The effects of a handler run, applied together when it commits.
 #[derive(Default)]
-pub(crate) struct RunEffects {
+pub struct RunEffects {
     pub afters: Vec<Later>,
     pub writes: Vec<(String, Value)>,
     pub records: Vec<BTreeMap<String, Value>>,
@@ -169,7 +186,7 @@ pub(crate) struct RunEffects {
 
 /// A `pump_run` / `pulse` call (docs/controlscripts.md, "Timed actions").
 #[derive(Clone, Debug)]
-pub(crate) struct ActionReq {
+pub struct ActionReq {
     /// The resource namespace (`pump2`, `led_d`, `uv`, …).
     pub ns: String,
     pub action: chibio_api::hal::TimedAction,
@@ -182,18 +199,18 @@ pub(crate) struct ActionReq {
 
 /// State shared between a script's engine (native functions) and its
 /// thread / the host.
-pub(crate) struct ScriptCtx {
+pub struct ScriptCtx {
     pub name: String,
     pub owner: Owner,
-    pub env: Arc<Env>,
+    pub env: Arc<ScriptEnv>,
     namespaces: Arc<HashSet<String>>,
     loading: AtomicBool,
     pub decl: Mutex<Declarations>,
     pub state: Mutex<StateStore>,
     /// Set to stop the script.
     pub stop: AtomicBool,
-    /// Tests: interrupts `test_block` (raised on stop).
-    #[cfg(test)]
+    /// Raised on stop: interrupts a native call that waits (the reactor's
+    /// tests: `test_block`).
     pub stop_sig: Signal,
     /// Wakes the idle thread (stop, resume, new timers, time shift).
     pub wake: Signal,
@@ -209,7 +226,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn rt(msg: impl Into<String>) -> Box<EvalAltResult> {
+pub fn rt(msg: impl Into<String>) -> Box<EvalAltResult> {
     EvalAltResult::ErrorRuntime(Dynamic::from(msg.into()), Position::NONE).into()
 }
 
@@ -218,7 +235,7 @@ fn terminated(msg: impl Into<String>) -> Box<EvalAltResult> {
 }
 
 /// Message of a store error as a script sees it (docs/controlscripts.md, "Checked writes").
-pub(crate) fn var_error(e: &ControlError) -> String {
+pub fn var_error(e: &ControlError) -> String {
     match e {
         ControlError::UnknownVariable { name } => format!("unknown variable '{name}'"),
         ControlError::ReadOnly { name, reason } => format!("'{name}' is {reason}"),
@@ -233,7 +250,7 @@ pub(crate) fn var_error(e: &ControlError) -> String {
 }
 
 impl ScriptCtx {
-    fn new(name: &str, env: Arc<Env>, namespaces: Arc<HashSet<String>>) -> Self {
+    fn new(name: &str, env: Arc<ScriptEnv>, namespaces: Arc<HashSet<String>>) -> Self {
         ScriptCtx {
             name: name.to_string(),
             owner: Owner::Script(name.to_string()),
@@ -243,7 +260,6 @@ impl ScriptCtx {
             decl: Mutex::new(Declarations::default()),
             state: Mutex::new(StateStore::new_loading()),
             stop: AtomicBool::new(false),
-            #[cfg(test)]
             stop_sig: Signal::new(),
             wake: Signal::new(),
             check_mode: AtomicBool::new(false),
@@ -263,7 +279,6 @@ impl ScriptCtx {
     /// Clears the stop flag and signals of an earlier activation.
     pub fn reset_for_activation(&self) {
         self.stop.store(false, Ordering::SeqCst);
-        #[cfg(test)]
         self.stop_sig.clear();
         self.wake.clear();
     }
@@ -289,7 +304,6 @@ impl ScriptCtx {
     /// from now on.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        #[cfg(test)]
         self.stop_sig.raise();
         self.wake.raise();
     }
@@ -367,7 +381,7 @@ impl ScriptCtx {
         self.log("error", msg);
     }
 
-    fn check_stop(&self) -> RResult<()> {
+    pub fn check_stop(&self) -> RResult<()> {
         if self.stopped() {
             Err(terminated("script stopped"))
         } else {
@@ -389,7 +403,7 @@ impl ScriptCtx {
     }
 
     /// Entry check of runtime-only functions.
-    fn runtime_call(&self, what: &str) -> RResult<()> {
+    pub fn runtime_call(&self, what: &str) -> RResult<()> {
         self.check_stop()?;
         if self.in_check() && !matches!(what, "now" | "wall_now" | "clock_confirmed") {
             return Err(rt(format!(
@@ -422,11 +436,12 @@ impl ScriptCtx {
         None
     }
 
-    fn hw(&self) -> RResult<&super::Hardware> {
-        self.env
-            .hardware
-            .as_deref()
-            .ok_or_else(|| rt("no hardware is attached to this runtime"))
+    fn hw(&self) -> RResult<()> {
+        if self.env.hardware {
+            Ok(())
+        } else {
+            Err(rt("no hardware is attached to this runtime"))
+        }
     }
 
     fn log(&self, level: &str, msg: &str) {
@@ -436,7 +451,7 @@ impl ScriptCtx {
             _ => tracing::info!(script = %self.name, "{msg}"),
         }
         if level != "info" && !self.is_loading() {
-            self.env.recorder.event(
+            (self.env.events)(
                 &self.name,
                 events::SCRIPT_LOG,
                 serde_json::json!({"script": self.name, "level": level, "message": msg}),
@@ -452,14 +467,14 @@ impl ScriptCtx {
 /// A namespace of variables (`thermostat`, `hw`) or a group of device variables
 /// (`hw.heater`, `hw.temp`) as seen by Rhai.
 #[derive(Clone)]
-pub(crate) struct NsHandle {
+pub struct NsHandle {
     ns: ImmutableString,
     ctx: Arc<ScriptCtx>,
 }
 
 /// The `state` and `persist` namespaces.
 #[derive(Clone)]
-pub(crate) struct StateHandle(Arc<ScriptCtx>, Kind);
+pub struct StateHandle(Arc<ScriptCtx>, Kind);
 
 const SAMPLED: [&str; 3] = ["internal", "external", "ir"];
 
@@ -480,7 +495,7 @@ fn ns_get(h: &mut NsHandle, key: &str) -> RResult<Dynamic> {
     let (v, updated) = h
         .ctx
         .env
-        .store
+        .vars
         .get_entry(&full)
         .map_err(|e| rt(var_error(&e)))?;
     if h.ns == "hw.temp" && SAMPLED.contains(&key) && updated.is_none() {
@@ -518,8 +533,8 @@ fn ns_set(h: &mut NsHandle, key: &str, value: Dynamic) -> RResult<()> {
     let v = h
         .ctx
         .env
-        .store
-        .check_write(&full, v, crate::store::Writer::Script(&h.ctx.name))
+        .vars
+        .check_write(&full, v, &h.ctx.name)
         .map_err(|e| rt(var_error(&e)))?;
     let mut r = lock(&h.ctx.run);
     r.pending_writes.retain(|(n, _)| *n != full);
@@ -776,8 +791,8 @@ fn packages() -> &'static [Shared<Module>] {
 
 /// Most arguments of an event or one-shot, and their largest size, serialised
 /// (they are in every checkpoint while they wait).
-pub(crate) const MAX_ARGS: usize = 4;
-pub(crate) const MAX_ARGS_BYTES: usize = 16 * 1024;
+pub const MAX_ARGS: usize = 4;
+pub const MAX_ARGS_BYTES: usize = 16 * 1024;
 
 /// The arguments of an event or one-shot: plain data, kept as JSON.
 fn event_args(what: &str, args: &[Dynamic]) -> RResult<Vec<serde_json::Value>> {
@@ -813,7 +828,7 @@ macro_rules! register_variadic {
     }};
 }
 
-pub(super) fn bands_of(a: &Array) -> RResult<Vec<Band>> {
+pub fn bands_of(a: &Array) -> RResult<Vec<Band>> {
     a.iter()
         .map(|b| {
             let s = b.clone().into_string().map_err(|t| {
@@ -825,7 +840,7 @@ pub(super) fn bands_of(a: &Array) -> RResult<Vec<Band>> {
         .collect()
 }
 
-pub(super) fn small_int(d: i64, what: &str) -> RResult<u8> {
+pub fn small_int(d: i64, what: &str) -> RResult<u8> {
     u8::try_from(d).map_err(|_| rt(format!("{what} = {d} out of range")))
 }
 
@@ -1148,13 +1163,13 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             let ok = if pump { "pump1..pump4" } else { "led_a..led_i, uv or laser" };
             return Err(rt(format!("{what}: '{ns}' is not a timed resource ({ok})")));
         };
-        if c.env.store.owner_of(ns) != Some(c.owner.clone()) {
+        if c.env.vars.owner_of(ns) != Some(c.owner.clone()) {
             return Err(rt(format!("{what}: '{ns}' is not owned by this script (own([\"{ns}\"]))")));
         }
         let var = if pump { format!("hw.{ns}.dir") } else { format!("hw.{ns}.level") };
         let cur = match pending_write(c, &var) {
             Some(v) => v,
-            None => c.env.store.get(&var).map_err(|e| rt(var_error(&e)))?,
+            None => c.env.vars.get(&var).map_err(|e| rt(var_error(&e)))?,
         };
         if cur.as_f64().is_some_and(|x| x != 0.0) {
             return Err(rt(format!(
@@ -1310,19 +1325,6 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
     engine.register_fn("sleep", move |_s: f64| no_sleep(&c));
     let c = ctx.clone();
     engine.register_fn("sleep", move |_s: i64| no_sleep(&c));
-    #[cfg(test)]
-    {
-        // Tests only: a native call that takes `secs` (stands in for one that
-        // hangs). A stop interrupts it.
-        fn test_block(c: &ScriptCtx, secs: f64) -> RResult<()> {
-            c.runtime_call("test_block")?;
-            let end = c.env.clock.now() + Duration::from_secs_f64(secs);
-            c.env.clock.wait_until(Some(end), Some(&c.stop_sig));
-            c.runtime_call("test_block")
-        }
-        let c = ctx.clone();
-        engine.register_fn("test_block", move |s: f64| test_block(&c, s));
-    }
     let c = ctx.clone();
     engine.register_fn("now", move || -> RResult<f64> {
         c.runtime_call("now")?;
@@ -1436,6 +1438,9 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     engine.set_max_array_size(lim.max_collection_len);
     engine.set_max_map_size(lim.max_collection_len);
     register_api(&mut engine, ctx);
+    if let Some(extend) = ctx.env.extend {
+        extend(&mut engine, ctx);
+    }
     // `on(activate, "handler")`: the bare word `activate`.
     let mut m = Module::new();
     m.set_var("activate", EventSpec::Activate);
@@ -1449,7 +1454,7 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
 
 /// A script error: message and source position.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ScriptError {
+pub struct ScriptError {
     pub message: String,
     pub line: Option<u32>,
     pub column: Option<u32>,
@@ -1516,7 +1521,7 @@ impl ScriptError {
 }
 
 /// What a caught panic says.
-pub(super) fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+pub fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<&str>()
         .map(|s| s.to_string())
         .or_else(|| p.downcast_ref::<String>().cloned())
@@ -1528,7 +1533,7 @@ pub(super) fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
 // ---------------------------------------------------------------------------
 
 /// A loaded script, ready to run handlers.
-pub(crate) struct Compiled {
+pub struct Compiled {
     pub ctx: Arc<ScriptCtx>,
     pub engine: Engine,
     /// `const NAME = NAME;` for every constant, plus all functions.
@@ -1557,10 +1562,10 @@ impl Compiled {
 
 /// Loads (compiles and runs the top level of) script `name`.
 /// `namespaces` are the names the resolver turns into device namespaces.
-pub(crate) fn load(
+pub fn load(
     name: &str,
     source: &str,
-    env: &Arc<Env>,
+    env: &Arc<ScriptEnv>,
     namespaces: &Arc<HashSet<String>>,
 ) -> Result<Compiled, ScriptError> {
     if !chibio_api::data::is_valid_script_name(name) {
