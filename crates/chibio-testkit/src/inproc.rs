@@ -19,7 +19,6 @@ use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_control::coordinator::trust::FixedTrust;
 use chibio_api::data::Record;
-use chibio_control::coordinator::datalink::LocalDatalogger;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
@@ -103,9 +102,11 @@ struct Unit {
     id: DeviceId,
     exp: ExperimentRef,
     dir: std::path::PathBuf,
-    /// The unit's own datalogger, in process (no committer thread: the rig
-    /// commits before it reads the database).
+    /// The unit's own datalogger, in process, serving the data stream on
+    /// `sock`.
     ds: Arc<Datalogger>,
+    server: Option<chibio_cq::Server>,
+    sock: std::path::PathBuf,
     db: std::path::PathBuf,
     coord: Option<Arc<Coordinator>>,
     last_seq: u64,
@@ -241,6 +242,12 @@ impl InProcRig {
                 exps.set_current(&e.folder, T0).expect("current experiment");
                 let ds = Datalogger::new(c.clone(), DataloggerConfig::new(&udir));
                 ds.open_experiment(&e.folder).expect("open the experiment in the datalogger");
+                ds.spawn_committer().expect("datalogger committer");
+                let sock = udir.join("sock");
+                std::fs::create_dir_all(&sock).expect("socket dir");
+                let server =
+                    chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock), ds.clone())
+                        .expect("serving the datalogger");
                 let db = exps.db_path(&e.folder);
                 let exp = ExperimentRef {
                     path: exps
@@ -257,6 +264,8 @@ impl InProcRig {
                     exp,
                     dir: udir,
                     ds,
+                    server: Some(server),
+                    sock,
                     db,
                     coord: None,
                     last_seq: 0,
@@ -325,7 +334,7 @@ impl InProcRig {
             self.clock.clone(),
             self.hal.clone(),
             self.trust.clone(),
-            Arc::new(LocalDatalogger(u.ds.clone())),
+            chibio_cq::services::datalogger::socket_path(&u.sock),
         )
         .expect("coordinator");
         let joined = c.join_current().expect("join the current experiment");
@@ -337,13 +346,14 @@ impl InProcRig {
     /// The records of `reactor` after `after`, as the web reads them: what
     /// the coordinator produced is sent and committed first.
     pub fn records_after(&self, reactor: usize, after: u64) -> Vec<Record> {
+        use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path};
         let u = &self.units[reactor];
         if let Some(c) = &u.coord {
-            if let Err(e) = c.sync_data() {
-                panic!("sending the records of reactor {reactor}: {e}");
-            }
+            c.send_view();
         }
-        u.ds.commit_now().expect("commit");
+        DataloggerClient::new(ext_socket_path(&u.sock), "testkit")
+            .flush()
+            .unwrap_or_else(|e| panic!("flushing the records of reactor {reactor}: {e}"));
         chibio_control::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.records(&u.id, after, None))
             .expect("reading the records")
@@ -657,6 +667,12 @@ impl Drop for InProcRig {
             std::thread::sleep(Duration::from_millis(5));
         }
         let _ = h.join();
+        for u in &mut self.units {
+            if let Some(server) = u.server.take() {
+                server.shutdown();
+            }
+            u.ds.shutdown_committer();
+        }
     }
 }
 

@@ -758,11 +758,19 @@ impl StackRig {
         line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("bad response {line:?}"))
     }
 
-    /// The datalogger's own health (its alerts: a commit that keeps failing).
-    pub fn datalogger_health(&self) -> Result<chibio_store_read::DataloggerHealth, RigError> {
-        use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path};
+    /// `flush` on the datalogger: what was sent so far is committed.
+    pub fn datalogger_flush(&self) -> Result<(), RigError> {
+        use chibio_cq::services::datalogger::{DataloggerClient, socket_path};
+        let opts = chibio_cq::service::CallOptions { deadline: Some(Duration::from_secs(30)), ..Default::default() };
+        let ds = DataloggerClient::new(socket_path(self.sock.path()), "testkit").with_options(opts);
+        ds.flush().map(drop).map_err(|e| err("datalogger flush", e))
+    }
+
+    /// The datalogger's liveness (not healthy: a commit that keeps failing).
+    pub fn datalogger_health(&self) -> Result<chibio_api::stream::DataloggerLiveness, RigError> {
+        use chibio_cq::services::datalogger::{DataloggerClient, socket_path};
         let opts = chibio_cq::service::CallOptions { deadline: Some(self.opts.rpc_deadline), ..Default::default() };
-        let ds = SupervisorDatalogger::new(socket_path(self.sock.path()), "testkit").with_options(opts);
+        let ds = DataloggerClient::new(socket_path(self.sock.path()), "testkit").with_options(opts);
         ds.health().map_err(|e| err("datalogger health", e))
     }
 

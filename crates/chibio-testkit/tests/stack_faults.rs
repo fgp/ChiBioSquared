@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chibio_api::backend::TempSensor;
-use chibio_api::control::{ControlService, ReactorControl};
+use chibio_api::control::ControlService;
 use chibio_testkit::*;
 use stack_common::*;
 
@@ -255,11 +255,6 @@ fn db_seqs(rig: &StackRig) -> Result<(i64, i64, i64), String> {
         .map_err(|e| e.to_string())
 }
 
-/// The newest `seq` the reactor has sent to the datalogger.
-fn sent_seq(rig: &StackRig) -> Option<u64> {
-    rig.reactor(0).status().ok().map(|s| s.last_flushed_seq)
-}
-
 /// The newest `seq` of the reactor in the database.
 fn committed_seq(rig: &StackRig) -> Option<u64> {
     chibio_testkit::stack::newest_committed_seq(&rig.db_path().ok()?, rig.device(0))
@@ -288,13 +283,13 @@ fn data_dir_full_for_40s() {
     });
     let n2 = notes.clone();
     rig.at_activation("chemostat", secs(138.0), "probe", move |rig| {
-        let alerts = rig.datalogger_health().map(|h| h.alerts);
-        note(&n2, format!("t+138: datalogger alerts {alerts:?}, sent seq {:?}, committed seq {:?}", sent_seq(rig), committed_seq(rig)));
+        let healthy = rig.datalogger_health().map(|h| h.healthy);
+        note(&n2, format!("t+138: datalogger healthy {healthy:?}, committed seq {:?}", committed_seq(rig)));
     });
     rig.at_activation("chemostat", secs(140.0), "file size limit: lifted", |rig| rig.set_fsize_limit(Process::Datalogger, None).unwrap());
     let n3 = notes.clone();
     rig.at_activation("chemostat", secs(230.0), "probe", move |rig| {
-        note(&n3, format!("t+230: sent seq {:?}, committed seq {:?}", sent_seq(rig), committed_seq(rig)));
+        note(&n3, format!("t+230: committed seq {:?}", committed_seq(rig)));
     });
     let r = sc.run(&mut rig);
     let t0 = rig.activated_at("chemostat").unwrap();
@@ -311,27 +306,31 @@ fn data_dir_full_for_40s() {
     if failed_lines > 200 {
         problems.push(format!("W5: {failed_lines} log lines for a 40 s write failure (flood)"));
     }
-    if !notes.lock().unwrap().iter().any(|n| n.contains("writing data failed")) {
-        problems.push("no `writing data failed` alert in the datalogger's health while the data directory was full".into());
+    if !notes.lock().unwrap().iter().any(|n| n.contains("healthy Ok(false)")) {
+        problems.push("the datalogger said it was healthy while the data directory was full".into());
     }
     verdict(&r, &problems);
 }
 
 /// The database holds the reactor's records without a gap (no
-/// `records_lost`: the datalogger keeps what it could not commit), up to
-/// about what the reactor has sent (`after`: what had to end first).
+/// `records_lost`: the datalogger keeps what it could not commit), and
+/// everything sent so far is committed (`after`: what had to end first).
 fn all_committed(rig: &StackRig, after: &str, problems: &mut Vec<String>) {
-    match (db_seqs(rig), sent_seq(rig)) {
-        (Ok((count, min, max)), Some(sent)) => {
-            eprintln!("database: {count} records, seq {min}..{max}; the reactor has sent up to {sent}");
+    let before = db_seqs(rig);
+    if let Err(e) = rig.datalogger_flush() {
+        problems.push(format!("flush after {after}: {e}"));
+    }
+    match (before, db_seqs(rig)) {
+        (Ok((_, _, before)), Ok((count, min, max))) => {
+            eprintln!("database: {count} records, seq {min}..{max} ({before} before the flush)");
             if count != max - min + 1 {
                 problems.push(format!("seq gap in the database: {count} records for seq {min}..{max}"));
             }
-            if (max as u64) + 30 < sent {
-                problems.push(format!("not committed after {after}: database max seq {max}, sent up to {sent}"));
+            if before + 30 < max {
+                problems.push(format!("not committed after {after}: database max seq {before}, {max} after a flush"));
             }
         }
-        (e, n) => problems.push(format!("cannot read the database / the reactor: {e:?} {n:?}")),
+        (a, b) => problems.push(format!("cannot read the database: {a:?} {b:?}")),
     }
 }
 

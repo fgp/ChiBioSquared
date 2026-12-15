@@ -729,16 +729,7 @@ fn kill_tests() {
         let mut names: Vec<&str> = rc.scripts.iter().map(|s| s.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["chemostat", "od", "probe", "thermostat"]);
-        let ckpts: i64 = r
-            .connection()
-            .query_row(
-                "SELECT count(*) FROM checkpoints JOIN devices USING (dev) WHERE device_id = ?1",
-                [d.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(ckpts, 1, "one checkpoint row per device");
-        assert!(r.checkpoint(d).unwrap().is_some(), "the checkpoint decodes");
+        assert!(r.state_commit(d).unwrap().is_some(), "a committed state per device");
         assert!(r.last_seq(d).unwrap() >= 1);
     }
     drop(r);

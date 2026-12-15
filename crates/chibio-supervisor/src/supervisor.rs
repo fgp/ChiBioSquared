@@ -29,9 +29,9 @@
 //!   ([`crate::presence`]).
 //! * **sup-time** — the clock trust state every 2 s (NTP flag, wall-clock
 //!   steps).
-//! * **sup-publish** — the system state to the datalogger
-//!   (`publish_system`) when it changes, at most every
-//!   [`SYSTEM_PUBLISH_INTERVAL`].
+//! * **sup-publish** — the system state (`hal/…`, `system/…` keys) on
+//!   the data stream when it changes, polled every
+//!   [`SYSTEM_PUBLISH_INTERVAL`] ([`crate::publish`]).
 //! * **sup-experiment** — the interim experiment code
 //!   ([`crate::experiment`]).
 //!
@@ -56,18 +56,16 @@ use std::time::{Duration, Instant};
 use chibio_api::control::{
     ControlError, ControlResult, ControlService, CreateExperiment, ExperimentInfo, ExperimentState, ExportRequest,
     ExportResult, LibraryEntry, Presence as PresenceState, ProcessState, ReactorControl, ReactorEntry, ScriptInfo,
-    SystemHealth,
 };
 use chibio_api::hal::{Controller, DeviceState, DeviceSummary, HalAdmin, HalError, HalHealth};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
 use chibio_cq::parent_pipe::ParentPipe;
-use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path as datalogger_socket};
+use chibio_cq::services::datalogger::{DataloggerClient, socket_path as datalogger_socket};
 use chibio_cq::services::hal::HalClient;
 use chibio_cq::service::deadlines::LIVENESS;
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
-use chibio_store_read::SystemPublish;
 
 use crate::children::{Backoff, Proc, end_leftover, proc_cmdline};
 use crate::experiment::Experiments;
@@ -76,9 +74,9 @@ use crate::trust::{ConfirmationFile, NtpProbe, TrustEvent, TrustTracker, boot_id
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_millis(250);
-/// The supervisor's health and reactor list go to the datalogger at most
-/// this often (decision Q3: "a few seconds").
-pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(3);
+/// The system state is looked at this often; what changed goes to the
+/// datalogger.
+pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 /// Deadline of the datalogger's `open_experiment` / `close_experiment`
 /// (`close_experiment` commits what is held first).
 const DATALOGGER_OP_DEADLINE: Duration = Duration::from_secs(20);
@@ -343,7 +341,6 @@ pub struct Supervisor {
     pub(crate) cfg: Config,
     pub(crate) clock: Arc<dyn Clock>,
     mono0: Instant,
-    started: Instant,
     hal: HalClient,
     ntp: NtpProbe,
     trust: Mutex<TrustTracker>,
@@ -356,7 +353,9 @@ pub struct Supervisor {
     stopping: AtomicBool,
     ds_child: Mutex<Child>,
     ds_op: Mutex<()>,
-    pub(crate) datalogger: SupervisorDatalogger,
+    pub(crate) datalogger: DataloggerClient,
+    /// The system state on the data stream.
+    pub(crate) stream: crate::publish::SystemStream,
     mgr_child: Mutex<Child>,
     mgr_op: Mutex<()>,
     manager: chibio_cq::services::manager::Client,
@@ -393,7 +392,8 @@ impl Supervisor {
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
         let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
-        let datalogger = SupervisorDatalogger::new(datalogger_socket(&cfg.socket_dir), "supervisor").with_options(
+        let stream = crate::publish::SystemStream::new(datalogger_socket(&cfg.socket_dir));
+        let datalogger = DataloggerClient::new(datalogger_socket(&cfg.socket_dir), "supervisor").with_options(
             chibio_cq::service::CallOptions {
                 method_deadlines: ["open_experiment", "close_experiment"]
                     .into_iter()
@@ -413,6 +413,7 @@ impl Supervisor {
             ds_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             ds_op: Mutex::new(()),
             datalogger,
+            stream,
             mgr_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             mgr_op: Mutex::new(()),
             manager,
@@ -421,7 +422,6 @@ impl Supervisor {
             cfg,
             clock,
             mono0,
-            started: now,
             hal,
             ntp,
             trust: Mutex::new(tracker),
@@ -775,11 +775,10 @@ impl Supervisor {
         }
     }
 
-    /// `publish_system` whenever the health or the reactor list changed (the
-    /// supervisor's uptime aside), at most every
-    /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datalogger.
+    /// The system state on the data stream (`sup-publish`, the thread
+    /// [`crate::publish::WATCH`]): what changed every
+    /// [`SYSTEM_PUBLISH_INTERVAL`], everything after a (re)connect.
     fn publish_loop(self: Arc<Self>) {
-        let mut sent: Option<(SystemHealth, Option<u64>)> = None;
         while !self.stopping() {
             let t0 = Instant::now();
             while t0.elapsed() < SYSTEM_PUBLISH_INTERVAL && !self.stopping() {
@@ -788,27 +787,8 @@ impl Supervisor {
             if self.stopping() {
                 return;
             }
-            if !self.ds_ready() {
-                sent = None;
-                continue;
-            }
-            let health = self.health_now();
-            let mut key = health.clone();
-            key.supervisor_uptime_s = 0.0;
-            let instance = self.datalogger.instance_id();
-            if sent.as_ref().is_some_and(|(k, i)| *k == key && *i == instance && instance.is_some()) {
-                continue;
-            }
-            let p = SystemPublish { reactors: health.reactors.clone(), health };
-            sent = match self.datalogger.publish_system(&p) {
-                // The send learned the instance from the hello's answer:
-                // one that only shows now gets the next send as well.
-                Ok(()) => (self.datalogger.instance_id() == instance).then_some((key, instance)),
-                Err(e) => {
-                    tracing::debug!("publishing the system state: {e}");
-                    None
-                }
-            };
+            let keys = self.system_keys();
+            self.stream.publish(keys);
         }
     }
 
@@ -1197,8 +1177,13 @@ impl Supervisor {
     }
 
     // -----------------------------------------------------------------
-    // The published system state (phase A's `publish_system`)
+    // The system state on the data stream
     // -----------------------------------------------------------------
+
+    /// Lets `cq-dispatch` watch the system state's connection.
+    pub fn set_poster(&self, p: chibio_cq::Poster) {
+        self.stream.set_poster(p);
+    }
 
     fn list_reactors_now(&self) -> Vec<ReactorEntry> {
         let names = self.exp.names();
@@ -1206,26 +1191,38 @@ impl Supervisor {
         reactors.iter().map(|r| self.reactor_entry(r, &names)).collect()
     }
 
-    /// What goes to the datalogger.
-    fn health_now(&self) -> SystemHealth {
-        // Well inside the publish interval, so a hung HAL shows up as "HAL
-        // not reachable".
-        let (hal, hal_info) = if self.hal_ready() {
-            let c = self.hal.with_deadline(Duration::from_secs(5));
-            (hal_health(&c), c.hal_info().ok())
-        } else {
-            (None, None)
-        };
-        SystemHealth {
-            hal_process: lock(&self.hal_child).state.clone(),
-            hal,
-            hal_info,
-            reactors: self.list_reactors_now(),
-            time: self.time_status_now(),
-            experiment: self.exp.current_info(),
-            supervisor_uptime_s: self.started.elapsed().as_secs_f64(),
-            version: VERSION.to_string(),
+    /// The system state as keys (proposal 5.1): `system/process/<name>`,
+    /// `system/reactor/<device>`, `system/time`, and the HAL's `hal/…`.
+    fn system_keys(&self) -> BTreeMap<String, chibio_control::coordinator::keyed::KeyValue> {
+        use crate::publish::{kv, plain};
+        use chibio_api::stream::PlainValue;
+        let mut out = BTreeMap::new();
+        // Well inside the interval, so a hung HAL shows up as not healthy.
+        let hal = self.hal_ready().then(|| hal_health(&self.hal.with_deadline(Duration::from_secs(5)))).flatten();
+        self.stream.hal_keys(hal.as_ref(), &mut out);
+        for (name, st) in [
+            ("hal", lock(&self.hal_child).state.clone()),
+            ("datalogger", lock(&self.ds_child).state.clone()),
+            ("manager", lock(&self.mgr_child).state.clone()),
+        ] {
+            out.insert(format!("system/process/{name}"), kv(plain(&st)));
         }
+        for r in self.list_reactors_now() {
+            let mut v = plain(&r);
+            if let PlainValue::Map(m) = &mut v {
+                m.remove("socket");
+            }
+            out.insert(format!("system/reactor/{}", r.device_id), kv(v));
+        }
+        let t = self.time_status_now();
+        let mut v = plain(&t);
+        if let PlainValue::Map(m) = &mut v {
+            m.insert("trusted".into(), PlainValue::Bool(t.trust.is_trusted()));
+            // Moves all the time.
+            m.remove("now");
+        }
+        out.insert("system/time".into(), kv(v));
+        out
     }
 
     fn reactor_entry(&self, r: &ReactorChild, names: &BTreeMap<DeviceId, String>) -> ReactorEntry {
@@ -1249,7 +1246,7 @@ fn load_confirmation(path: &Path) -> Option<EpochMs> {
     (Some(&f.boot_id) == boot_id().as_ref()).then_some(f.confirmed_at)
 }
 
-/// The HAL's health, all its pages in one (`SystemHealth::hal`); `None`
+/// The HAL's health, all its pages in one; `None`
 /// if a page fails.
 fn hal_health(hal: &HalClient) -> Option<HalHealth> {
     let mut h = hal.health(None).ok()?;
@@ -1592,6 +1589,43 @@ mod tests {
         (ds, server)
     }
 
+    /// The system state reaches the datalogger as keys without a device:
+    /// nothing blocks while it is down, everything arrives once it is up,
+    /// and then only what changed.
+    #[test]
+    fn the_system_state_is_published_as_keys() {
+        use chibio_api::stream::{ListenRequest, StreamItem};
+        let d = tempfile::tempdir().unwrap();
+        let s = test_supervisor(d.path());
+        let t0 = Instant::now();
+        s.stream.publish(s.system_keys());
+        assert!(t0.elapsed() < Duration::from_secs(2), "no datalogger: no wait");
+        let (ds, server) = serve_datalogger(&s);
+        let keys = |ds: &chibio_datalogger::Datalogger| -> BTreeMap<String, chibio_api::stream::PlainValue> {
+            let mut m = BTreeMap::new();
+            for it in ds.snapshot(&ListenRequest::default()) {
+                if let StreamItem::Values { device: None, entries } = it {
+                    m.extend(entries.into_iter().filter_map(|e| Some((e.key, e.value?))));
+                }
+            }
+            m
+        };
+        let t0 = Instant::now();
+        let mut k = keys(&ds);
+        while !k.contains_key("system/time") {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{k:?}");
+            // As `sup-publish` does (reconnects are spaced out).
+            s.stream.publish(s.system_keys());
+            std::thread::sleep(Duration::from_millis(100));
+            k = keys(&ds);
+        }
+        for key in ["system/process/hal", "system/process/datalogger", "system/process/manager", "hal/healthy"] {
+            assert!(k.contains_key(key), "{key}: {k:?}");
+        }
+        assert_eq!(k["hal/healthy"], chibio_api::stream::PlainValue::Bool(false), "no HAL");
+        server.shutdown();
+    }
+
     fn tick_until(s: &Supervisor, what: &str, mut f: impl FnMut(&Supervisor) -> bool) {
         let t0 = Instant::now();
         while !f(s) {
@@ -1687,9 +1721,9 @@ mod tests {
         };
 
         let e = create("one");
-        assert_eq!(ds.health().experiment.as_deref(), Some(e.file.folder.as_str()), "open before the reactors join");
+        assert_eq!(ds.open_folder().as_deref(), Some(e.file.folder.as_str()), "open before the reactors join");
         let ended = served.end_experiment().unwrap();
-        assert_eq!(ds.health().experiment, None, "closed at the end");
+        assert_eq!(ds.open_folder(), None, "closed at the end");
         let wal = PathBuf::from(format!("{}-wal", ended.db_path));
         assert!(std::fs::metadata(&wal).map_or(true, |m| m.len() == 0), "the WAL is truncated");
 
@@ -1698,11 +1732,11 @@ mod tests {
         server.shutdown();
         drop(ds);
         let (ds, server) = serve_datalogger(&s);
-        assert_eq!(ds.health().experiment, None);
+        assert_eq!(ds.open_folder(), None);
         lock(&s.ds_child).ready = true;
         s.datalogger.health().unwrap(); // learns the new instance
         s.exp.open_current(&s);
-        assert_eq!(ds.health().experiment.as_deref(), Some(e.file.folder.as_str()));
+        assert_eq!(ds.open_folder().as_deref(), Some(e.file.folder.as_str()));
         server.shutdown();
     }
 
