@@ -37,7 +37,7 @@ use serde::de::DeserializeOwned;
 use crate::client::{CqClient, CqError, CqListen, NotDelivered};
 use crate::codec;
 use crate::mono::MonoNs;
-use crate::server::{MethodKind, Request, Responder, StreamError, StreamSink};
+use crate::server::{ConnId, MethodKind, Request, Responder, StreamError, StreamSink};
 use crate::wire::{RefuseReason, Refusal};
 
 /// The build version every generated client sends in its hello and every
@@ -391,6 +391,9 @@ pub struct Call<R> {
     pub client: Arc<str>,
     /// The request id (0 for one-way messages).
     pub request_id: u64,
+    /// The connection it came on (see
+    /// [`Service::connection_closed`](crate::Service::connection_closed)).
+    pub conn: ConnId,
 }
 
 impl<R> Call<R> {
@@ -413,7 +416,7 @@ impl<R> Call<R> {
 /// dispatch.
 pub fn decode_call<R: DeserializeOwned>(req: Request) -> Result<Call<R>, String> {
     let args = codec::decode(&req.body).map_err(|e| format!("command {}: {e}", req.command))?;
-    Ok(Call { args, deadline: req.deadline, kind: req.kind, client: req.client, request_id: req.request_id })
+    Ok(Call { args, deadline: req.deadline, kind: req.kind, client: req.client, request_id: req.request_id, conn: req.conn })
 }
 
 /// The right to answer one request with a `Result<T, E>`, from any thread.
@@ -574,8 +577,8 @@ pub fn run_sync<R, T>(call: &Call<R>, f: impl FnOnce() -> T) -> Option<T> {
 /// deadline handling of [`run_sync`]. The usual body of a synchronous
 /// `Ops` method.
 pub fn answer_sync<R, T: Serialize, E: Serialize>(call: Call<R>, reply: Reply<T, E>, f: impl FnOnce(R) -> Result<T, E>) {
-    let Call { args, deadline, kind, client, request_id } = call;
-    let call = Call { args: (), deadline, kind, client, request_id };
+    let Call { args, deadline, kind, client, request_id, conn } = call;
+    let call = Call { args: (), deadline, kind, client, request_id, conn };
     match run_sync(&call, || f(args)) {
         Some(r) => reply.send(r),
         None => reply.refuse(RefuseReason::Expired),

@@ -21,7 +21,9 @@
 //! * Typed services (proposal 5.6): the [`service!`] macro generates a
 //!   service's wire layer from its method table ([`mod@service`] has its
 //!   run-time pieces); [`services`] holds the stack's tables (HAL, reactor,
-//!   supervisor) and the adapters onto the `chibio-api` traits.
+//!   supervisor, datastore) and the adapters onto the `chibio-api` traits.
+//! * Process plumbing for the stack's binaries: [`logging`] (a `tracing`
+//!   writer that never blocks the logging thread) and [`pidlock`].
 //!
 //! # Choices this crate makes where the design is silent
 //!
@@ -63,9 +65,11 @@
 
 pub mod client;
 pub mod codec;
+pub mod logging;
 pub mod mono;
 #[cfg(feature = "tokio")]
 pub mod mux;
+pub mod pidlock;
 pub mod server;
 pub mod service;
 mod service_macro;
@@ -79,7 +83,7 @@ pub use mono::MonoNs;
 #[cfg(feature = "tokio")]
 pub use mux::CqMux;
 pub use server::{
-    Class, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
+    Class, ConnId, MethodKind, MethodSpec, Request, Responder, Server, ServerBuilder, ServerStats, Service, StreamError,
     StreamSink,
 };
 #[doc(hidden)]

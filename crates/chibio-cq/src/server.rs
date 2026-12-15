@@ -66,6 +66,12 @@ pub enum MethodKind {
     Safety,
 }
 
+/// Identifies one accepted connection of a [`Server`], unique across all of
+/// its listeners for the server's life (never reused). A service uses it to
+/// tie state to a connection (a subscription, a reactor's link) and drop it
+/// in [`Service::connection_closed`].
+pub type ConnId = u64;
+
 /// A method's class and deadline kind, as the service declares them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MethodSpec {
@@ -80,6 +86,8 @@ pub struct MethodSpec {
 pub struct Request {
     /// The method id.
     pub command: u16,
+    /// The connection it came on.
+    pub conn: ConnId,
     /// The client's request id (0 for one-way messages).
     pub request_id: u64,
     /// The sender's pid, as the client wrote it.
@@ -124,6 +132,16 @@ pub trait Service: Send + Sync + 'static {
     fn listen(&self, req: Request, sink: StreamSink) {
         tracing::warn!(command = req.command, "listen for a service without subscriptions; closed");
         sink.close();
+    }
+
+    /// The connection `conn` is gone. Called once per connection that
+    /// passed its hello, on the dispatcher, when it removes the connection
+    /// (end of file, an error, a shutdown by a [`Responder`] or
+    /// [`StreamSink`], the server's stop), after everything read from it
+    /// was dispatched. Requests queued on lanes or handed to other threads
+    /// may still be running. Must be quick, like an `Inline` handler.
+    fn connection_closed(&self, conn: ConnId) {
+        let _ = conn;
     }
 }
 
@@ -462,6 +480,10 @@ struct Shared {
     connections: AtomicUsize,
     accepted: AtomicU64,
     slow_handlers: AtomicU64,
+    /// The next [`ConnId`], shared by the listeners so ids are unique
+    /// across them. Starts above the two `epoll` tokens below, since a
+    /// connection's id is also its token.
+    next_conn: AtomicU64,
 }
 
 const TOKEN_LISTENER: u64 = 0;
@@ -481,8 +503,7 @@ struct Dispatcher {
     listener: OwnedFd,
     waker: Arc<Waker>,
     reply_buffer: usize,
-    conns: HashMap<u64, ConnState>,
-    next_id: u64,
+    conns: HashMap<ConnId, ConnState>,
     buf: Vec<u8>,
 }
 
@@ -520,7 +541,6 @@ impl Dispatcher {
             waker,
             reply_buffer,
             conns: HashMap::new(),
-            next_id: 2,
             buf: vec![0; MAX_MESSAGE + 1],
         })
     }
@@ -569,8 +589,7 @@ impl Dispatcher {
                     if let Err(e) = sock::set_send_buffer(fd.as_fd(), self.reply_buffer) {
                         tracing::warn!(dispatcher = self.label, "cannot set the send buffer: {e}");
                     }
-                    let id = self.next_id;
-                    self.next_id += 1;
+                    let id = self.shared.next_conn.fetch_add(1, Ordering::Relaxed);
                     let peer_pid = sock::peer_pid(fd.as_fd());
                     let events = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
                     if let Err(e) = epoll_add(&self.epfd, fd.as_raw_fd(), events, id) {
@@ -603,13 +622,24 @@ impl Dispatcher {
     /// Removes a connection: out of `epoll` at once (a level-triggered
     /// hang-up would spin the loop otherwise), shut down so the client
     /// sees end of file. The fd closes when the last responder lets go.
-    fn remove(&mut self, id: u64) {
+    ///
+    /// Every path that closes a connection comes through here, after the
+    /// reads that preceded it, so this is where the service learns of it
+    /// ([`Service::connection_closed`]), for connections that passed their
+    /// hello (the service never saw the others).
+    fn remove(&mut self, id: ConnId) {
         let Some(st) = self.conns.remove(&id) else { return };
         st.conn.shut.store(true, Ordering::Release);
         sock::shutdown(st.conn.fd.as_fd());
         // SAFETY: EPOLL_CTL_DEL of an fd we still hold.
         unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, st.conn.fd.as_raw_fd(), std::ptr::null_mut()) };
         self.shared.connections.fetch_sub(1, Ordering::Relaxed);
+        if st.client.is_some() {
+            let service = &*self.shared.service;
+            if catch_unwind(AssertUnwindSafe(|| service.connection_closed(id))).is_err() {
+                tracing::error!(dispatcher = self.label, conn = id, "Service::connection_closed panicked");
+            }
+        }
     }
 
     fn close_all(&mut self) {
@@ -741,6 +771,7 @@ impl Dispatcher {
         }
         let req = Request {
             command: h.command,
+            conn: conn.id,
             request_id: h.request_id,
             sender: h.sender,
             deadline: (h.deadline != 0).then_some(MonoNs::from_nanos(h.deadline)),
@@ -890,6 +921,7 @@ impl ServerBuilder {
             connections: AtomicUsize::new(0),
             accepted: AtomicU64::new(0),
             slow_handlers: AtomicU64::new(0),
+            next_conn: AtomicU64::new(TOKEN_WAKER + 1),
         });
         let mut server = Server { shared: shared.clone(), dispatchers: Vec::new(), lane_threads: Vec::new(), paths, stopped: false };
         for (&name, lane) in &shared.lanes {
