@@ -507,3 +507,9 @@ So neither a regular sweep nor the PWM frequency frees a hard-stuck bar
 reliably. After the stack restart all scripts had to be activated again
 (an experiment's scripts do not resume when the stack restarts); M4's
 monitor went straight back into stuck mode.
+
+M4 came free at about 10:43 JST, in the stuck-mode round right after the
+stack restart (half-periods 0.045–0.058 s), after about 1.5 h stuck. The
+lab was busy at the time, so someone may have touched the reactor by
+accident (user); this release does not count as evidence for the sweep.
+Releases during lab hours are suspect in the same way.
