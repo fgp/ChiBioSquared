@@ -1,17 +1,17 @@
 //! The live thread (docs/proposal-rpc-redesign.md, 7.2): one subscription
-//! to the datastore for all browsers, turned into the stream's SSE events
+//! to the datalogger for all browsers, turned into the stream's SSE events
 //! ([`crate::stream`]).
 //!
 //! * **Lifetime.** Started by the first stream client; it ends [`LINGER`]
 //!   after the last one left, so a page reload doesn't restart it (and
-//!   doesn't cost the datastore a new backlog). Its state goes with it: the
+//!   doesn't cost the datalogger a new backlog). Its state goes with it: the
 //!   next start begins from a fresh subscription.
-//! * **Reconnects.** When the datastore closes the subscription (this
-//!   thread was too slow, or the datastore stopped), it waits [`BACKOFF`]
+//! * **Reconnects.** When the datalogger closes the subscription (this
+//!   thread was too slow, or the datalogger stopped), it waits [`BACKOFF`]
 //!   and listens again with the last `seq` it has per device, so a slow web
-//!   costs the datastore at most one backlog per second (proposal 6.1).
+//!   costs the datalogger at most one backlog per second (proposal 6.1).
 //! * **One process, no polling.** The reactors and the supervisor publish
-//!   to the datastore; nothing here calls them. The supervisor's health and
+//!   to the datalogger; nothing here calls them. The supervisor's health and
 //!   reactor list come as `System` items (decision Q3).
 //!
 //! [`View`] is the state machine without I/O: items in, SSE messages and the
@@ -27,13 +27,13 @@ use chibio_api::control::{ControlError, ReactorEntry, ReactorStatus, SystemHealt
 use chibio_api::data::{Record, RecordBody, RecordsLost};
 use chibio_api::ids::DeviceId;
 use chibio_api::vars::{VarEntry, VarSnapshot};
-use chibio_cq::services::datastore::DatastoreListen;
+use chibio_cq::services::datalogger::DataloggerListen;
 use chibio_store_read::{ListenRequest, StatePublish, StreamItem, SystemPublish};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 use tokio::sync::broadcast;
 
-use crate::datastore::{SETTLE, backlog_targets, note_records};
+use crate::datalogger::{SETTLE, backlog_targets, note_records};
 
 /// How long the thread outlives its last client.
 pub const LINGER: Duration = Duration::from_secs(30);
@@ -82,10 +82,10 @@ pub struct Msg {
     pub data: Arc<String>,
 }
 
-/// What the datastore says about one device.
+/// What the datalogger says about one device.
 #[derive(Debug, Default)]
 struct Dev {
-    /// Its reactor's link to the datastore is up (else its state is stale).
+    /// Its reactor's link to the datalogger is up (else its state is stale).
     connected: bool,
     status: Option<ReactorStatus>,
     /// `None` until a state with variables arrived.
@@ -211,7 +211,7 @@ impl View {
         self.devs.iter().filter(|(_, d)| d.last_seq > 0).map(|(id, d)| (id.clone(), d.last_seq)).collect()
     }
 
-    /// The datastore can't be reached: shown as the health's error.
+    /// The datalogger can't be reached: shown as the health's error.
     pub fn unreachable(&mut self, error: ControlError) -> Vec<Out> {
         self.tick += 1;
         self.health_error = Some(error);
@@ -268,7 +268,7 @@ impl View {
                 if self.health_error.take().is_some() {
                     out.push(self.system_msg());
                 }
-                // Another incarnation: the datastore restarted and lost what
+                // Another incarnation: the datalogger restarted and lost what
                 // it held uncommitted, which the browsers may have as
                 // updates. They reload from the database (proposal 6.1).
                 let restarted = self.incarnation.is_some_and(|i| i != incarnation);
@@ -284,7 +284,7 @@ impl View {
                     dev.connected = ds.connected;
                     let ours = dev.last_seq;
                     if ours > 0 && ds.last_seq < ours {
-                        // The datastore has less than this view: its records
+                        // The datalogger has less than this view: its records
                         // start again (a new experiment), or, after a
                         // restart, what this view got was lost before its
                         // commit. Either way the backlog was cut at our old
@@ -390,7 +390,7 @@ impl View {
     fn records(&mut self, device: DeviceId, records: Vec<Record>, out: &mut Vec<Out>) {
         let (Some(first), Some(last)) = (records.first(), records.last()) else { return };
         // A gap marker may start at or below what this view has: after a
-        // datastore restart, records this view received were lost before
+        // datalogger restart, records this view received were lost before
         // their commit (the new incarnation already reset the updates).
         let gap = RecordsLost::of(first).is_some();
         let (first, last) = (first.seq, RecordsLost::covered_by(last));
@@ -482,7 +482,7 @@ enum Ended {
     Stop,
     /// Listen again at once.
     Again,
-    /// The datastore closed it or can't be reached: listen again after
+    /// The datalogger closed it or can't be reached: listen again after
     /// [`BACKOFF`].
     Lost,
 }
@@ -512,13 +512,13 @@ impl Drop for Client {
 }
 
 impl Live {
-    /// The live thread for the datastore at `socket` (not started yet).
+    /// The live thread for the datalogger at `socket` (not started yet).
     pub fn new(socket: impl Into<PathBuf>, linger: Duration, backoff: Duration) -> Arc<Live> {
         let (tx, _) = broadcast::channel(BUFFER);
         Arc::new(Live { socket: socket.into(), linger, backoff, tx, shared: Mutex::default() })
     }
 
-    /// The datastore's socket.
+    /// The datalogger's socket.
     pub fn socket(&self) -> &std::path::Path {
         &self.socket
     }
@@ -652,12 +652,12 @@ impl Live {
             sh.connects += 1;
             ListenRequest { devices: None, after: sh.view.after(), state: true }
         };
-        let mut l = match DatastoreListen::connect(&self.socket, "chibio-web-live", request.clone()) {
+        let mut l = match DataloggerListen::connect(&self.socket, "chibio-web-live", request.clone()) {
             Ok(l) => l,
             Err(e) => {
-                tracing::debug!("listening to the datastore: {e}");
+                tracing::debug!("listening to the datalogger: {e}");
                 let mut sh = self.lock();
-                let msgs = sh.view.unreachable(ControlError::Unavailable { message: format!("datastore: {e}") });
+                let msgs = sh.view.unreachable(ControlError::Unavailable { message: format!("datalogger: {e}") });
                 for m in sh.view.stamp(msgs) {
                     let _ = self.tx.send(m);
                 }
@@ -667,7 +667,7 @@ impl Live {
             }
         };
         // The opening: until the backlog is complete and nothing more comes
-        // at once (see `datastore::read_opening`); then the view is complete.
+        // at once (see `datalogger::read_opening`); then the view is complete.
         let mut targets: Option<BTreeMap<DeviceId, u64>> = None;
         loop {
             let (paused, opening) = {
@@ -676,7 +676,7 @@ impl Live {
                     return Ended::Stop;
                 }
                 // Counted from the thread's start, not this subscription's:
-                // a datastore that keeps dropping us during the opening
+                // a datalogger that keeps dropping us during the opening
                 // must not keep the pages waiting.
                 if !sh.ready && born.elapsed() >= OPENING_LIMIT {
                     self.make_ready(&mut sh);
@@ -707,12 +707,12 @@ impl Live {
                         _ => {}
                     }
                     if self.apply(&mut self.lock(), item) == Next::Relisten {
-                        // At once: nothing is wrong with the datastore.
+                        // At once: nothing is wrong with the datalogger.
                         return Ended::Again;
                     }
                 }
                 Err(e) => {
-                    tracing::info!("the datastore ended the subscription: {e}");
+                    tracing::info!("the datalogger ended the subscription: {e}");
                     return Ended::Lost;
                 }
             }
@@ -725,13 +725,13 @@ impl Live {
 pub fn one_off(socket: &std::path::Path) -> Snapshot {
     let mut view = View::default();
     let request = ListenRequest { devices: None, after: BTreeMap::new(), state: true };
-    let r = DatastoreListen::connect(socket, "chibio-web", request.clone()).and_then(|mut l| {
-        crate::datastore::read_opening(&mut l, &request, Some(SETTLE), crate::datastore::ONE_OFF_TIMEOUT, |item| {
+    let r = DataloggerListen::connect(socket, "chibio-web", request.clone()).and_then(|mut l| {
+        crate::datalogger::read_opening(&mut l, &request, Some(SETTLE), crate::datalogger::ONE_OFF_TIMEOUT, |item| {
             view.apply(item);
         })
     });
     if let Err(e) = r {
-        view.unreachable(ControlError::Unavailable { message: format!("datastore: {e}") });
+        view.unreachable(ControlError::Unavailable { message: format!("datalogger: {e}") });
     }
     view.snapshot()
 }
@@ -795,7 +795,7 @@ mod tests {
         let (out, next) = v.apply(start(2, 5, true));
         assert_eq!((events(&out), next), (vec!["updates"], Next::Continue));
         assert_eq!(out[0].2["reset"], true);
-        // The datastore has less than we do: a new stream; listen again from 0.
+        // The datalogger has less than we do: a new stream; listen again from 0.
         let (_, next) = v.apply(start(2, 2, true));
         assert_eq!(next, Next::Relisten);
         assert!(v.after().is_empty());

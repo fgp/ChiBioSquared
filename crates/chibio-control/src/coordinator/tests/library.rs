@@ -214,10 +214,10 @@ fn a_resume_refuses_an_altered_copy() {
     assert!(c.store().get("v.x").is_err(), "nothing of the altered script was loaded");
 }
 
-/// A link to the datastore that keeps every message as the command queue
+/// A link to the datalogger that keeps every message as the command queue
 /// encodes it (MessagePack), in both directions.
 struct Recording {
-    inner: LocalDatastore,
+    inner: LocalDatalogger,
     bytes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
 }
 
@@ -228,12 +228,12 @@ impl Recording {
     }
 }
 
-impl DatastoreLink for Recording {
-    fn append(&self, batch: &chibio_store_read::AppendBatch) -> Result<(), chibio_cq::services::datastore::SendFailure> {
+impl DataloggerLink for Recording {
+    fn append(&self, batch: &chibio_store_read::AppendBatch) -> Result<(), chibio_cq::services::datalogger::SendFailure> {
         self.keep("append", batch);
         self.inner.append(batch)
     }
-    fn publish(&self, state: &chibio_store_read::StatePublish) -> Result<(), chibio_cq::services::datastore::SendFailure> {
+    fn publish(&self, state: &chibio_store_read::StatePublish) -> Result<(), chibio_cq::services::datalogger::SendFailure> {
         self.keep("publish", state);
         self.inner.publish(state)
     }
@@ -268,7 +268,7 @@ fn no_command_queue_message_carries_script_text() {
     let source = format!("// {MARKER}\nexport(\"x\", #{{ default: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
     std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
     let rig = Rig::with_library(lib.path());
-    let link = Arc::new(Recording { inner: LocalDatastore(rig.ds.clone()), bytes: Default::default() });
+    let link = Arc::new(Recording { inner: LocalDatalogger(rig.ds.clone()), bytes: Default::default() });
     let make = || {
         let c = Coordinator::new(rig.config(), rig.clock.clone(), rig.hal.clone(), rig.trust.clone(), link.clone()).unwrap();
         c.join_current().unwrap();

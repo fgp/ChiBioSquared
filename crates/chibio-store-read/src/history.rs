@@ -12,7 +12,7 @@
 //!
 //! The database lags the reactor by up to one commit interval (60 s).
 //! [`history_with`] adds the records a caller holds in memory (the
-//! reactor's tail today, the datastore's uncommitted records for the web
+//! reactor's tail today, the datalogger's uncommitted records for the web
 //! later) to the same [`Buckets`] (docs/design.md, "Variable history and live
 //! updates"), so a caller never sees the lag.
 

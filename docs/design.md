@@ -454,12 +454,13 @@ Liveness of a reactor process is decided by `ping`, which is answered from
 memory without any lock that a HAL call could hold. `status` is polled too,
 but only to learn the run state; its failure does not count.
 
-**Adoption.** If the supervisor dies, its children keep running. A new
-supervisor finds them (the HAL by the peer pid of its socket, a reactor
-process by the pid in its lock file) and adopts them instead of spawning
-new ones. It cannot `wait` for an adopted process, so it watches
-`/proc/<pid>/stat`. The systemd unit uses `KillMode=process` and keeps the
-socket directory across restarts for this.
+**Children die with the supervisor** (proposal-rpc-redesign.md, section 7;
+WP13a). Each child gets the read end of the supervisor's pipe as fd 3
+(`--parent-pipe 3`); when the supervisor dies, every child sees its end of
+file and shuts down as on SIGTERM (the HAL switches off first, so the
+reactors lose power). A new supervisor ends whatever an earlier one left
+behind (outside systemd) and starts every process afresh; there is no
+adoption. The systemd unit uses `KillMode=mixed`.
 
 ### 5.3 Scanning
 
@@ -2213,7 +2214,7 @@ How they fit together:
 | One reactor faults on the bus, or is unplugged | the HAL switches it off (`Faulted` / `Absent`); the others continue | that reactor's run pauses | resumes by itself when the device is Ready again, in any slot |
 | `chibio-web` dies | none, except that manual outputs go off after 10 s | none | systemd restarts it; browsers reconnect by themselves and get a new manual session |
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |
-| `chibio-supervisor` dies | none | control continues: HAL and reactor processes keep running. Meanwhile no child is restarted, nothing is scanned, no experiment can be created or ended; reactor processes take the clock trust from the NTP flag file and make their commits durable themselves | systemd restarts it; it adopts the running children |
+| `chibio-supervisor` dies | none | control continues: HAL and reactor processes keep running. Meanwhile no child is restarted, nothing is scanned, no experiment can be created or ended; reactor processes take the clock trust from the NTP flag file and make their commits durable themselves | every child shuts down through its parent pipe (the reactors lose power); systemd restarts the whole stack |
 | The database cannot be written | none | records stay in memory and the commit is retried; an alert is raised | — |
 | Power loss, or the controller reboots | everything off | commits since the last durability tick can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; reactors that had joined resume from their last durable checkpoint, with timestamps marked tentative until the clock is confirmed (see "Time") |
 
@@ -2246,7 +2247,7 @@ convergence, the device test and the fault campaign. What is not tested yet is l
 | Reactor runtime | scripts → store → adapters → HAL core → simulator: lifecycle, activation, failures, resume after a crash with and without a trusted clock, manual sessions, history | in-process, virtual clock; a dropped `Coordinator` behaves like a crash | `chibio-control/src/coordinator/tests/`, `runtime/tests/` |
 | RPC | round trips, deadlines, error mapping, reconnects, the in-flight limit, latency | fake implementations of the traits over real sockets | `crates/chibio-rpc/tests/` |
 | Web | every route, the stream protocol, manual sessions, the lanes | a fake supervisor and fake reactors served over real RPC sockets | `crates/chibio-web/tests/` |
-| Full stack | the real binaries as processes on the simulator: kill −9 of a reactor process, the HAL and the supervisor; adoption; clean restart; end and export; clock trust; pointer repair | `chibio-supervisor --backend sim` | `crates/chibio-supervisor/tests/full_stack.rs` |
+| Full stack | the real binaries as processes on the simulator: kill −9 of a reactor process, the HAL and the supervisor (the children exit through the parent pipe, the stack comes back); clean restart; end and export; clock trust; pointer repair | `chibio-supervisor --backend sim` | `crates/chibio-supervisor/tests/full_stack.rs` |
 | Corner cases and faults | the standard scripts in corner cases; bus, sensor and actuator faults, stopped and killed processes, random mixes of them ([FAULT-TEST-PLAN.md](FAULT-TEST-PLAN.md)) | scenarios with continuously checked invariants, in-process on the simulator or with the real binaries | `crates/chibio-testkit/tests/` |
 | Script tests | a user's script before it is used | `chibioctl script test <file> --sim <duration>`: the whole reactor runtime on an in-process simulator and virtual clock; hours run in seconds. See [controlscripts.md](controlscripts.md), "Testing a script" | `crates/chibioctl/src/scripttest.rs` |
 | On the device | the cross-compiled test binaries; hardware tests against real reactors, under the device rules | `deploy/device-test.sh`; hardware tests are `#[ignore]`d by default and hold the hardware lock | device |
@@ -2287,7 +2288,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | Leases per resource, not per reactor | A control loop leases exactly what it drives. If it dies, only its outputs go safe; the other loops on the same reactor continue |
 | Every output is bounded in time (lease, TTL, timed runs) | A crashed or hung client must not leave an actuator on. In the legacy program a silently dead thread did |
 | One process per reactor | Fault isolation: a wedged or crashed reactor process is restarted without touching the others. Memory is not a constraint |
-| A supervisor binary instead of one systemd unit per process | Fewer units to install; one place for restart policy, scanning, the experiment and the clock trust. Children survive a supervisor crash and are adopted |
+| A supervisor binary instead of one systemd unit per process | Fewer units to install; one place for restart policy, scanning, the experiment and the clock trust. A supervisor crash restarts the whole stack (proposal-rpc-redesign.md, section 7) |
 | On a normal stop, everything is switched off | The watchdog cuts the power anyway when the HAL exits; an explicit all-off makes the state unambiguous |
 | A reactor is identified by its device ID, not its slot | Data and control state follow the vessel when cables are replugged during a days-long experiment |
 | Rust for the system | No garbage-collection pauses near the watchdog, small static binaries, strong typing where safety lives. Cross-compiling for the device is routine |

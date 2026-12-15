@@ -17,8 +17,8 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-rpc = { workspace = true }
-# The datastore's subscription (live stream, recent records).
-chibio-cq = { workspace = true, features = ["datastore"] }
+# The datalogger's subscription (live stream, recent records).
+chibio-cq = { workspace = true, features = ["datalogger"] }
 # History from the experiment databases, read-only.
 chibio-store-read = { workspace = true }
 axum = { workspace = true }
@@ -40,8 +40,8 @@ tempfile = { workspace = true }
 # The std-vars test loads the real scripts through the real script host.
 chibio-control = { workspace = true }
 chibio-clock = { workspace = true }
-# A real datastore served on the command queue, with a test database.
-chibio-datastore = { workspace = true }
+# A real datalogger served on the command queue, with a test database.
+chibio-datalogger = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,13 +1,17 @@
-# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datastore
+# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger
 # and one chibio-reactor per device). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
+# The web (chibiosq-web.service) is a unit of its own.
 #
-# * KillMode=process: only the supervisor gets the stop signal. It stops its
-#   children itself in order (reactors: final checkpoint; the datastore: its
-#   last commit; then the HAL: all-off, watchdog stop). If the supervisor
-#   crashes, systemd restarts it and the new supervisor ADOPTS the
-#   still-running HAL, datastore and reactor processes
-#   (docs/design.md, "Supervisor"); their sockets must survive, hence
-#   RuntimeDirectoryPreserve=yes.
+# * KillMode=mixed: SIGTERM goes to the supervisor only; it starts its
+#   children in the order HAL, datalogger, reactors and stops them in the
+#   reverse order (reactors: final records and commit; the datalogger: writes
+#   what still arrives; the HAL: all-off, watchdog stop). Whatever is left
+#   in the control group after TimeoutStopSec gets SIGKILL.
+# * If the supervisor dies, every child sees the end of its parent pipe and
+#   shuts down as on SIGTERM (the HAL switches off first: the reactors lose
+#   power); systemd restarts the whole stack afresh
+#   (docs/proposal-rpc-redesign.md, section 7). Nothing survives a restart,
+#   so the runtime directory is not preserved.
 # * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
 #   the I2C bus at the same time (starting one stops the other).
 # * Configuration: /etc/default/chibiosq (optional; example in
@@ -32,11 +36,11 @@ Environment=CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
 EnvironmentFile=-/etc/default/chibiosq
 ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio
 RuntimeDirectory=chibio
-RuntimeDirectoryPreserve=yes
-KillMode=process
+KillMode=mixed
 KillSignal=SIGTERM
-# Reactors get 45 s for their final checkpoint, the HAL 30 s for all-off.
-TimeoutStopSec=120
+# Reactors get 45 s for their final checkpoint, the datalogger 40 s (it waits
+# up to 30 s for the reactors' last messages), the HAL 30 s for all-off.
+TimeoutStopSec=150
 # Log rate limit (journald drops the excess and logs how many it dropped):
 # a bug that logs in a loop cannot push the older logs out of the journal's
 # size cap (deploy/journald-chibio.conf). Fault storms peak at about 500

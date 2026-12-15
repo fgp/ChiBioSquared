@@ -199,7 +199,7 @@ fn status_reports_the_run() {
     assert!(st.last_checkpoint.is_some());
     assert!(c.ping().unwrap().uptime_s >= 61.0);
     assert_eq!(c.script_state("probe").unwrap()["n"], 2);
-    // The checkpoint went to the datastore with the records before it.
+    // The checkpoint went to the datalogger with the records before it.
     let cp = st.last_checkpoint.unwrap();
     assert!(cp.seq <= st.last_flushed_seq && st.last_flushed_seq <= c.inner.sink.last_seq());
     // Joining the same experiment again is a no-op; another is refused while running.

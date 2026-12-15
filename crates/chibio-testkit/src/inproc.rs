@@ -19,9 +19,9 @@ use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_control::coordinator::trust::FixedTrust;
 use chibio_api::data::Record;
-use chibio_control::coordinator::datalink::LocalDatastore;
+use chibio_control::coordinator::datalink::LocalDatalogger;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
-use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{ReactorConfig, ReactorKey, SimBackend, SimBuilder};
@@ -103,9 +103,9 @@ struct Unit {
     id: DeviceId,
     exp: ExperimentRef,
     dir: std::path::PathBuf,
-    /// The unit's own datastore, in process (no committer thread: the rig
+    /// The unit's own datalogger, in process (no committer thread: the rig
     /// commits before it reads the database).
-    ds: Arc<Datastore>,
+    ds: Arc<Datalogger>,
     db: std::path::PathBuf,
     coord: Option<Arc<Coordinator>>,
     last_seq: u64,
@@ -239,8 +239,8 @@ impl InProcRig {
                     .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[&library], &chibio_control::library::undescribed)
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
-                let ds = Datastore::new(c.clone(), DatastoreConfig::new(&udir));
-                ds.open_experiment(&e.folder).expect("open the experiment in the datastore");
+                let ds = Datalogger::new(c.clone(), DataloggerConfig::new(&udir));
+                ds.open_experiment(&e.folder).expect("open the experiment in the datalogger");
                 let db = exps.db_path(&e.folder);
                 let exp = ExperimentRef {
                     path: exps
@@ -325,7 +325,7 @@ impl InProcRig {
             self.clock.clone(),
             self.hal.clone(),
             self.trust.clone(),
-            Arc::new(LocalDatastore(u.ds.clone())),
+            Arc::new(LocalDatalogger(u.ds.clone())),
         )
         .expect("coordinator");
         let joined = c.join_current().expect("join the current experiment");
@@ -550,7 +550,7 @@ impl Rig for InProcRig {
                     }
                 }
                 // The rig reads only committed records, and the restarted
-                // coordinator continues after the highest seq the datastore
+                // coordinator continues after the highest seq the datalogger
                 // has seen: nothing to rewind.
                 let c = self.new_coordinator(*reactor);
                 self.units[*reactor].coord = Some(c);

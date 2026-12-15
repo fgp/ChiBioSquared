@@ -339,9 +339,8 @@ async_client! {
 async_client! {
     /// Async client of the supervisor (`control.sock`).
     AsyncSupervisorClient, SupervisorServiceClient, ControlError;
-    list_reactors() -> Vec<ReactorEntry> = DEFAULT;
     rescan() -> Vec<DeviceSummary> = SCAN;
-    health() -> SystemHealth = DEFAULT;
+    presence_ping() -> () = DEFAULT;
     restart_reactor(device: DeviceId) -> () = DEFAULT;
     time_status() -> TimeStatus = DEFAULT;
     confirm_time(now: EpochMs) -> TimeStatus = DEFAULT;
@@ -689,14 +688,11 @@ impl SupervisorClient {
 }
 
 impl ControlService for SupervisorClient {
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
-        self.run(|c| async move { c.list_reactors().await })
-    }
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.run(|c| async move { c.rescan().await })
     }
-    fn health(&self) -> ControlResult<SystemHealth> {
-        self.run(|c| async move { c.health().await })
+    fn presence_ping(&self) -> ControlResult<()> {
+        self.run(|c| async move { c.presence_ping().await })
     }
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
         let device = device.clone();

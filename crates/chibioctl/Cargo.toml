@@ -17,13 +17,13 @@ chibio-clock = { workspace = true }
 chibio-control = { workspace = true }
 chibio-hal-core = { workspace = true }
 chibio-sim = { workspace = true }
-# `history`, `records`, `updates`, `watch`: the datastore's subscription and
+# `history`, `records`, `updates`, `watch`: the datalogger's subscription and
 # the experiment databases (read-only).
-chibio-cq = { workspace = true, features = ["datastore"] }
+chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-store-read = { workspace = true }
-# `script test` runs a datastore in its own process; the data commands' tests
+# `script test` runs a datalogger in its own process; the data commands' tests
 # run it on cq.
-chibio-datastore = { workspace = true }
+chibio-datalogger = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true }

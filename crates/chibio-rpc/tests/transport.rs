@@ -78,7 +78,7 @@ fn domain_errors_are_preserved_exactly() {
         sup.beh.set_error(Some(e.clone()));
         assert_eq!(rcl.ping().unwrap_err(), e);
         assert_eq!(rcl.deactivate_all().unwrap_err(), e);
-        assert_eq!(sc.health().unwrap_err(), e);
+        assert_eq!(sc.time_status().unwrap_err(), e);
         assert_eq!(sc.end_experiment().unwrap_err(), e);
     }
     // the connection is still healthy afterwards
@@ -155,7 +155,7 @@ fn nothing_listening_is_unavailable() {
     // a stale socket file (nobody accepting) as well
     let stale = sock_stale(&h.control_path());
     let sc = SupervisorClient::with_runtime(stale, h.rt.handle());
-    assert!(matches!(sc.health().unwrap_err(), ControlError::Unavailable { .. }));
+    assert!(matches!(sc.time_status().unwrap_err(), ControlError::Unavailable { .. }));
     assert!(t.elapsed() < Duration::from_secs(5));
 }
 

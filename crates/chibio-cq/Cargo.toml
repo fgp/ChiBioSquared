@@ -10,16 +10,16 @@ publish.workspace = true
 default = []
 # The async multiplexed client `CqMux` (for the RPC service).
 tokio = ["dep:tokio"]
-# The datastore's service (`services::datastore`). Its protocol types live
+# The datalogger's service (`services::datalogger`). Its protocol types live
 # in `chibio-store-read`, which links SQLite: off by default, so that the
-# HAL and the other processes that never talk to the datastore don't link
+# HAL and the other processes that never talk to the datalogger don't link
 # it.
-datastore = ["dep:chibio-store-read"]
+datalogger = ["dep:chibio-store-read"]
 
 [dependencies]
 chibio-api = { workspace = true }
-# The datastore's protocol types (docs/rpc-methods.md, "Datastore"); only
-# with the `datastore` feature.
+# The datalogger's protocol types (docs/rpc-methods.md, "Datalogger"); only
+# with the `datalogger` feature.
 chibio-store-read = { workspace = true, optional = true }
 serde_json = { workspace = true }
 libc = { workspace = true }

@@ -559,7 +559,7 @@ fn notes_are_set_replaced_and_limited() {
 /// 3.3).
 #[test]
 fn gaps_are_marked_and_duplicates_dropped() {
-    use chibio_api::data::{RecordsLost, RecordsLostReason, SOURCE_DATASTORE, events};
+    use chibio_api::data::{RecordsLost, RecordsLostReason, SOURCE_DATALOGGER, events};
     let tmp = tempfile::tempdir().unwrap();
     let (p, _s) = new_db(tmp.path());
     let mut r = ReactorDb::open(&p, &dev(DEV_A)).unwrap();
@@ -575,14 +575,14 @@ fn gaps_are_marked_and_duplicates_dropped() {
     assert_eq!(stored.iter().map(|x| x.seq).collect::<Vec<_>>(), vec![1, 2, 3, 5, 6]);
     let marker = &stored[2];
     assert_eq!(RecordsLost::of(marker), Some(RecordsLost { from: 3, to: 4, reason: RecordsLostReason::Unknown }));
-    assert_eq!(marker.source, SOURCE_DATASTORE);
+    assert_eq!(marker.source, SOURCE_DATALOGGER);
     assert!(matches!(&marker.body, RecordBody::Event { event, .. } if event == events::RECORDS_LOST));
     assert_eq!(marker.t_exp, later.t_exp, "the marker takes the times of the record after the gap");
     assert_eq!(stored[3], later);
 
-    // A marker sent by the datastore is taken as it is, and accounts for its
+    // A marker sent by the datalogger is taken as it is, and accounts for its
     // whole gap, also after a reopen.
-    let lost = RecordsLost { from: 7, to: 9, reason: RecordsLostReason::DatastoreRestart };
+    let lost = RecordsLost { from: 7, to: 9, reason: RecordsLostReason::DataloggerRestart };
     let m = lost.marker(&sample(10, &[]));
     r.commit(&Commit { records: std::slice::from_ref(&m), ..Commit::at(now()) }).unwrap();
     assert_eq!(r.last_seq(), 9);

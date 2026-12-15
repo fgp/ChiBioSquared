@@ -1,6 +1,6 @@
 //! Full-stack tests (docs/design.md, "Testing"): the real binaries
 //! (`chibio-supervisor`, `chibio-hal --backend sim`, `chibio-reactor`,
-//! `chibio-datastore`) as
+//! `chibio-datalogger`) as
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
@@ -8,9 +8,14 @@
 //!   30 °C + the std chemostat and od + a 1 s probe script); kill -9 of a
 //!   reactor (others unaffected, respawned, resumes), of the HAL (reactors
 //!   keep their processes and state, HAL respawned, outputs re-applied), of
-//!   the supervisor (a new one adopts the children), a clean supervisor
-//!   restart (runs resume), then the end of the experiment with the
-//!   documented folder tree and a CSV export of both devices.
+//!   the supervisor (every child exits through the parent pipe, the HAL
+//!   switching off first; a new supervisor starts the stack afresh and the
+//!   runs resume), a clean supervisor restart (runs resume), then the end
+//!   of the experiment with the documented folder tree and a CSV export of
+//!   both devices.
+//! * `presence_notices_reach_a_fake_manager`: the presence notices at each
+//!   start, restart and end of a reactor process, in order, and
+//!   `presence_ping`, against a fake manager listener.
 //! * `clock_trust_and_pointer_repair`: `Unconfirmed` without NTP,
 //!   `create_experiment` refused without / accepted with a confirmation, the
 //!   confirmation survives a supervisor restart, NTP takes over, a deleted
@@ -18,7 +23,7 @@
 //!
 //! The binaries of other packages are built on demand (`cargo build`).
 //! Records are read from the experiment database, as the web does; the
-//! datastore commits every second here (`CHIBIO_COMMIT_INTERVAL`, inherited
+//! datalogger commits every second here (`CHIBIO_COMMIT_INTERVAL`, inherited
 //! from the supervisor).
 
 use std::path::{Path, PathBuf};
@@ -27,9 +32,10 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlService, CreateExperiment, ExportRequest, ProcessState, ReactorControl,
-    ReactorEntry, RunConfig, RunState, ScriptSpec,
+    ControlError, ControlService, CreateExperiment, ExportRequest, ReactorControl, RunConfig, RunState,
+    ScriptSpec,
 };
+use chibio_api::hal::Controller;
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
@@ -62,7 +68,7 @@ fn bin_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// Builds `chibio-hal`, `chibio-reactor` and `chibio-datastore` next to the
+/// Builds `chibio-hal`, `chibio-reactor` and `chibio-datalogger` next to the
 /// supervisor binary.
 fn build_children() {
     static ONCE: Once = Once::new();
@@ -77,7 +83,7 @@ fn build_children() {
             "-p",
             "chibio-control",
             "-p",
-            "chibio-datastore",
+            "chibio-datalogger",
             "--bins",
         ]);
         if release {
@@ -275,24 +281,60 @@ impl Stack {
         c.wait().unwrap();
     }
 
-    /// Both reactors listed with a running process; returns them by slot.
-    fn reactors_up(&self) -> Vec<ReactorEntry> {
-        wait_for(
-            "2 running reactor processes",
-            Duration::from_secs(60),
-            || {
-                let l = self.client().list_reactors().ok()?;
-                (l.len() == 2
-                    && l.iter().all(|r| {
-                        matches!(r.process, ProcessState::Running { .. }) && r.run_state.is_some()
-                    }))
-                .then(|| {
-                    let mut l = l;
-                    l.sort_by_key(|r| r.slot);
-                    l
+    /// The HAL's pid (the peer of its socket), if it serves.
+    fn hal_pid(&self) -> Option<u32> {
+        use std::os::fd::AsFd;
+        let path = chibio_cq::services::hal::socket_path(self.sock.path());
+        let fd = chibio_cq::sock::connect(&path, Duration::from_millis(200), 4096).ok()?;
+        chibio_cq::sock::peer_pid(fd.as_fd()).filter(|&p| p > 0)
+    }
+
+    fn hal(&self) -> chibio_cq::services::hal::HalClient {
+        chibio_cq::services::hal::HalClient::new(chibio_cq::services::hal::ext_socket_path(self.sock.path()), "test")
+    }
+
+    fn datalogger_pid(&self) -> Option<u32> {
+        chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock"))
+    }
+
+    /// Both reactors with a running process that answers; returns them by
+    /// slot. (The supervisor has no `list_reactors` any more: the HAL's
+    /// devices, the reactors' lock files and their `status`.)
+    fn reactors_up(&self) -> Vec<Up> {
+        wait_for("2 running reactor processes", Duration::from_secs(60), || {
+            let mut d = self.hal().devices().ok()?;
+            d.sort_by_key(|d| d.slot);
+            let l: Vec<Up> = d
+                .iter()
+                .filter_map(|d| {
+                    let pid = chibio_rpc::pidlock::holder(&chibio_rpc::reactor_lock(self.sock.path(), &d.device_id))?;
+                    self.reactor(&d.device_id).status().ok()?;
+                    Some(Up { device_id: d.device_id.clone(), pid })
                 })
-            },
-        )
+                .collect();
+            (l.len() == 2).then_some(l)
+        })
+    }
+
+    /// Every pid of the stack's children now.
+    fn child_pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = std::fs::read_dir(self.sock.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("reactor-") && n.ends_with(".lock")
+            })
+            .filter_map(|e| chibio_cq::pidlock::holder(&e.path()))
+            .collect();
+        v.extend(self.hal_pid());
+        v.extend(self.datalogger_pid());
+        v
+    }
+
+    fn log(&self, n: u32) -> String {
+        std::fs::read_to_string(self.log_dir.join(format!("supervisor-{n}.log"))).unwrap_or_default()
     }
 
     fn print_logs(&self) {
@@ -313,27 +355,7 @@ impl Drop for Stack {
             self.print_logs();
         }
         // Leave nothing running: children are in their own process groups.
-        let pids: Vec<u32> = self
-            .client()
-            .health()
-            .map(|h| {
-                let mut v: Vec<u32> = h
-                    .reactors
-                    .iter()
-                    .filter_map(|r| match r.process {
-                        ProcessState::Running { pid } => Some(pid),
-                        _ => None,
-                    })
-                    .collect();
-                if let ProcessState::Running { pid } = h.hal_process {
-                    v.push(pid);
-                }
-                v
-            })
-            .unwrap_or_default();
-        // The datastore is not in the health; it holds its lock with its pid.
-        let ds = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock"));
-        let pids: Vec<u32> = pids.into_iter().chain(ds).collect();
+        let pids = self.child_pids();
         if let Some(mut c) = self.sup.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -344,11 +366,14 @@ impl Drop for Stack {
     }
 }
 
-fn pid_of(e: &ReactorEntry) -> u32 {
-    match e.process {
-        ProcessState::Running { pid } => pid,
-        ref p => panic!("not running: {p:?}"),
-    }
+/// A running reactor process.
+struct Up {
+    device_id: DeviceId,
+    pid: u32,
+}
+
+fn pid_of(e: &Up) -> u32 {
+    e.pid
 }
 
 fn run_config() -> RunConfig {
@@ -528,19 +553,12 @@ fn kill_tests() {
     );
 
     // --- kill -9 the HAL ---
-    let hal_pid = match sup.health().unwrap().hal_process {
-        ProcessState::Running { pid } => pid,
-        p => panic!("HAL {p:?}"),
-    };
+    let hal_pid = st.hal_pid().expect("the HAL serves");
     let reapplied_before = events(&all_records(&st.client(), &m0), "outputs_reapplied");
     sigkill(hal_pid);
     let new_hal = wait_for("the HAL respawned", Duration::from_secs(60), || {
-        match sup.health().ok()?.hal_process {
-            ProcessState::Running { pid } if pid != hal_pid && sup.health().ok()?.hal.is_some() => {
-                Some(pid)
-            }
-            _ => None,
-        }
+        let pid = st.hal_pid().filter(|&p| p != hal_pid)?;
+        st.hal().hal_info().ok().map(|_| pid)
     });
     assert_ne!(new_hal, hal_pid);
     wait_for("both runs running again", Duration::from_secs(60), || {
@@ -563,21 +581,34 @@ fn kill_tests() {
     let l = st.reactors_up();
     assert_eq!(pid_of(&l[1]), p2, "reactor processes survive a HAL restart");
 
-    // --- kill -9 the supervisor: a new one adopts the children ---
-    let pids: Vec<u32> = l.iter().map(pid_of).collect();
+    // --- kill -9 the supervisor: every child exits through the pipe ---
+    let before = st.child_pids();
+    assert_eq!(before.len(), 4, "two reactors, the HAL and the datalogger: {before:?}");
+    let log_n = st.starts;
     st.kill9();
-    probe_advances(&r2, 2, "M2's probe without a supervisor");
+    wait_for("every child exited", Duration::from_secs(60), || {
+        before.iter().all(|p| !alive(*p)).then_some(())
+    });
+    let log = st.log(log_n);
+    let gone = log.matches("the supervisor is gone (end of file on the parent pipe)").count();
+    assert_eq!(gone, 4, "each child saw the pipe's end:\n{log}");
+    // The HAL shut down as on SIGTERM: all-off first, then the watchdog.
+    let hal_down = log.find("HAL core shutting down").expect("the HAL's shutdown");
+    assert!(log[hal_down..].contains("chibio-hal stopped"), "a clean HAL shutdown");
+    assert!(!log.contains("all-off on shutdown incomplete"));
+    // The reactors wrote their final checkpoints.
+    assert!(log.matches("checkpoint written; exiting").count() == 2, "{log}");
+    // --- the stack comes back: every process afresh, the runs resume ---
     st.start();
     let l = st.reactors_up();
-    assert_eq!(
-        l.iter().map(pid_of).collect::<Vec<_>>(),
-        pids,
-        "the new supervisor adopts the reactor processes"
-    );
-    assert!(
-        matches!(st.client().health().unwrap().hal_process, ProcessState::Running { pid } if pid == new_hal)
-    );
-    assert!(running(&r0) && running(&r2));
+    let pids: Vec<u32> = l.iter().map(pid_of).collect();
+    assert!(pids.iter().all(|p| !before.contains(p)), "new reactor processes");
+    let new_hal = st.hal_pid().expect("a new HAL");
+    assert!(!before.contains(&new_hal));
+    wait_for("both runs running again after the supervisor's death", Duration::from_secs(60), || {
+        (running(&r0) && running(&r2)).then_some(())
+    });
+    probe_advances(&r2, 2, "M2's probe after the stack came back");
 
     // --- clean supervisor restart: everything stops and resumes ---
     let n_before = probe_n(&r0);
@@ -832,4 +863,72 @@ fn clock_trust_and_pointer_repair() {
     let sup_pid = st.sup_pid();
     st.stop();
     assert!(!alive(sup_pid));
+}
+
+/// A fake manager listener (`manager.sock`): records the presence notices.
+#[derive(Default)]
+struct FakeManager {
+    got: std::sync::Mutex<Vec<(DeviceId, chibio_api::control::Presence)>>,
+}
+
+impl chibio_cq::services::manager::Ops for FakeManager {
+    fn reactor_presence(&self, call: chibio_cq::service::Call<chibio_cq::services::manager::reactor_presence::Request>) {
+        let n = call.args.notice;
+        self.got.lock().unwrap().push((n.device, n.presence));
+    }
+    fn ping(
+        &self,
+        _call: chibio_cq::service::Call<chibio_cq::services::manager::ping::Request>,
+        reply: chibio_cq::service::Reply<chibio_api::control::PingInfo, ControlError>,
+    ) {
+        reply.ok(chibio_api::control::PingInfo {
+            device_id: None,
+            pid: std::process::id(),
+            version: String::new(),
+            uptime_s: 0.0,
+        });
+    }
+}
+
+/// The presence notices against a fake manager listener: one per start,
+/// restart and end of a reactor process, in order; a manager that appears
+/// late gets the newest state; `presence_ping` brings every reactor's
+/// presence.
+#[test]
+fn presence_notices_reach_a_fake_manager() {
+    use chibio_api::control::Presence::{Gone, Present};
+    use chibio_cq::services::manager as wire;
+    let mut st = Stack::new();
+    st.set_ntp(true);
+    // No manager yet: nothing blocks, the stack comes up.
+    st.start();
+    let l = st.reactors_up();
+    let (m0, m2) = (l[0].device_id.clone(), l[1].device_id.clone());
+    std::thread::sleep(Duration::from_secs(2));
+    // The listener appears: the newest state of each device arrives within
+    // about a second (the retry interval).
+    let fake = std::sync::Arc::new(FakeManager::default());
+    let server =
+        wire::serve(wire::server_builder().listener(wire::socket_path(st.sock.path())), fake.clone()).unwrap();
+    let t0 = Instant::now();
+    let per = |d: &DeviceId| -> Vec<chibio_api::control::Presence> {
+        fake.got.lock().unwrap().iter().filter(|(x, _)| x == d).map(|(_, p)| *p).collect()
+    };
+    wait_for("both presences after the listener appeared", Duration::from_secs(3), || {
+        (per(&m0) == [Present] && per(&m2) == [Present]).then_some(())
+    });
+    assert!(t0.elapsed() < Duration::from_millis(2500), "{:?}", t0.elapsed());
+
+    // A reactor process dies and is restarted: its end, then its start.
+    sigkill(l[0].pid);
+    wait_for("M0's end and restart", Duration::from_secs(60), || (per(&m0) == [Present, Gone, Present]).then_some(()));
+    assert_eq!(per(&m2), [Present], "M2 unaffected");
+
+    // `presence_ping`: every running reactor's presence once more.
+    st.client().presence_ping().unwrap();
+    wait_for("the ping's presences", Duration::from_secs(10), || {
+        (per(&m0) == [Present, Gone, Present, Present] && per(&m2) == [Present, Present]).then_some(())
+    });
+    st.stop();
+    server.shutdown();
 }

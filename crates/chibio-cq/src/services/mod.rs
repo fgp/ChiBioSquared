@@ -8,7 +8,8 @@
 //! | [`hal`] | [`hal_methods!`](crate::hal_methods!) | [`hal::HalClient`] (`Controller`, `HalAdmin`, `Reactor` via `device`) | [`hal::SyncHal`] |
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
-//! | `datastore` (feature `datastore`) | [`datastore_methods!`](crate::datastore_methods!) | `datastore::ReactorDatastore`, `datastore::SupervisorDatastore`, `datastore::DatastoreListen` | served by `chibio-datastore` |
+//! | [`manager`] | [`manager_methods!`](crate::manager_methods!) | the generated [`manager::Client`] | the manager's (WP7) |
+//! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::ReactorDatalogger`, `datalogger::SupervisorDatalogger`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
 //!
 //! # The tables
 //!
@@ -32,9 +33,10 @@
 //! Type names in the tables are resolved in [`prelude`], which the
 //! table's header names (`types: [...]`) and every callback glob-imports.
 
-#[cfg(feature = "datastore")]
-pub mod datastore;
+#[cfg(feature = "datalogger")]
+pub mod datalogger;
 pub mod hal;
+pub mod manager;
 pub mod reactor;
 pub mod supervisor;
 
@@ -47,8 +49,8 @@ pub mod prelude {
     pub use chibio_api::clock::EpochMs;
     pub use chibio_api::control::{
         ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-        ExportResult, LibraryEntry, MeasureRequest, MeasureResult, PingInfo, ReactorEntry, ReactorStatus, RunConfig,
-        ScriptInfo, SystemHealth,
+        ExportResult, LibraryEntry, MeasureRequest, MeasureResult, PingInfo, PresenceNotice, ReactorStatus, RunConfig,
+        ScriptInfo,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
@@ -58,9 +60,9 @@ pub mod prelude {
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
-    #[cfg(feature = "datastore")]
+    #[cfg(feature = "datalogger")]
     pub use chibio_store_read::{
-        AppendBatch, CommitReport, DatastoreHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
+        AppendBatch, CommitReport, DataloggerHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
         SystemPublish,
     };
 
@@ -212,8 +214,8 @@ macro_rules! reactor_methods {
 }
 
 /// The supervisor's method table (docs/rpc-methods.md, "Supervisor";
-/// sockets `control.sock`, `control.ext.sock`). Removed, id free:
-/// `experiment_history`.
+/// sockets `control.sock`, `control.ext.sock`). Removed, ids free:
+/// `experiment_history`, `list_reactors` (1), `health` (3).
 #[macro_export]
 macro_rules! supervisor_methods {
     ($callback:path $(, $($extra:tt)*)?) => {
@@ -224,12 +226,8 @@ macro_rules! supervisor_methods {
                 error: ControlError,
                 types: [$crate::services::prelude],
             }
-            /// Known reactors.
-            1 list_reactors() -> Vec<ReactorEntry> [Lane(api), read, DEFAULT];
             /// HAL scan now.
             2 rescan() -> Vec<DeviceSummary> [Lane(api), always, SCAN];
-            /// Overall health (asks the HAL: a lane, not inline).
-            3 health() -> SystemHealth [Lane(api), read, DEFAULT];
             /// Restarts a reactor process.
             4 restart_reactor(device: DeviceId) -> () [Lane(api), always, DEFAULT];
             /// The clock's trust.
@@ -263,26 +261,49 @@ macro_rules! supervisor_methods {
             30 library() -> Vec<LibraryEntry> [Lane(api), read, DEFAULT];
             /// One library script's declarations.
             31 script_info(path: String) -> ScriptInfo [Lane(api), read, DEFAULT];
+            /// Manager: send every running reactor's presence once more.
+            40 presence_ping() -> () [OneWay, always, DEFAULT];
         }
     };
 }
 
-/// The datastore's method table (docs/rpc-methods.md, "Datastore"; sockets
-/// `datastore.sock`, `datastore.ext.sock`). One lane, `store`; the
-/// committer is the datastore's own thread. The one-way rows' kind and
-/// deadline are unused (the grammar needs them).
+/// The manager's command-queue listener (docs/rpc-methods.md, "Manager";
+/// socket `manager.sock`): what the supervisor sends it.
 #[macro_export]
-macro_rules! datastore_methods {
+macro_rules! manager_methods {
     ($callback:path $(, $($extra:tt)*)?) => {
         $callback! {
             $($($extra)*)?
-            service datastore {
-                name: "datastore",
+            service manager {
+                name: "manager",
                 error: ControlError,
                 types: [$crate::services::prelude],
             }
-            /// The datastore's health (the supervisor includes it in its own).
-            1 health() -> DatastoreHealth [Inline, read, DEFAULT];
+            /// Supervisor: a reactor process started, restarted or ended
+            /// (newest state per device; retried until it goes through).
+            1 reactor_presence(notice: PresenceNotice) -> () [OneWay, always, DEFAULT];
+            /// Supervisor: liveness (long timeout: the manager isn't real time).
+            2 ping() -> PingInfo [Inline, read, LIVENESS];
+        }
+    };
+}
+
+/// The datalogger's method table (docs/rpc-methods.md, "Datalogger"; sockets
+/// `datalogger.sock`, `datalogger.ext.sock`). One lane, `store`; the
+/// committer is the datalogger's own thread. The one-way rows' kind and
+/// deadline are unused (the grammar needs them).
+#[macro_export]
+macro_rules! datalogger_methods {
+    ($callback:path $(, $($extra:tt)*)?) => {
+        $callback! {
+            $($($extra)*)?
+            service datalogger {
+                name: "datalogger",
+                error: ControlError,
+                types: [$crate::services::prelude],
+            }
+            /// The datalogger's health (the supervisor includes it in its own).
+            1 health() -> DataloggerHealth [Inline, read, DEFAULT];
             /// Reactor: new records (and the newest checkpoint), unacknowledged.
             2 append(batch: AppendBatch) -> () [OneWay, always, DEFAULT];
             /// Reactor: its state; latest value wins.

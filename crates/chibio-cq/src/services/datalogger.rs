@@ -1,15 +1,15 @@
-//! The datastore on the command queue: the wire layer generated from
-//! [`datastore_methods!`](crate::datastore_methods!) and the clients of its
+//! The datalogger on the command queue: the wire layer generated from
+//! [`datalogger_methods!`](crate::datalogger_methods!) and the clients of its
 //! three kinds of callers:
 //!
-//! * [`ReactorDatastore`]: a reactor's `append` and `publish` (one-way) and
+//! * [`ReactorDatalogger`]: a reactor's `append` and `publish` (one-way) and
 //!   its `open` and `commit` (requests at the forced points);
-//! * [`SupervisorDatastore`]: `publish_system`, `open_experiment`,
+//! * [`SupervisorDatalogger`]: `publish_system`, `open_experiment`,
 //!   `close_experiment`, `health`;
-//! * [`DatastoreListen`]: a subscription (the web, `chibioctl`).
+//! * [`DataloggerListen`]: a subscription (the web, `chibioctl`).
 //!
-//! The server side (`Ops` over the datastore's core) is in
-//! `chibio-datastore`, which links SQLite; the clients here don't.
+//! The server side (`Ops` over the datalogger's core) is in
+//! `chibio-datalogger`, which links SQLite; the clients here don't.
 
 use std::path::{Path, PathBuf};
 
@@ -18,39 +18,39 @@ use chibio_api::control::ControlResult;
 use crate::client::{CqError, NotDelivered};
 use crate::service::{CallOptions, CqCallError, Listener};
 
-crate::datastore_methods!(crate::service);
+crate::datalogger_methods!(crate::service);
 
 /// The socket of the stack's listener in `socket_dir`.
 pub fn socket_path(socket_dir: &Path) -> PathBuf {
-    socket_dir.join("datastore.sock")
+    socket_dir.join("datalogger.sock")
 }
 
 /// The socket of the external listener (the RPC service, phase B) in
 /// `socket_dir`.
 pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
-    socket_dir.join("datastore.ext.sock")
+    socket_dir.join("datalogger.ext.sock")
 }
 
 fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
     r.map_err(CqCallError::into_domain)
 }
 
-/// Why a one-way message to the datastore was not sent. The datastore never
+/// Why a one-way message to the datalogger was not sent. The datalogger never
 /// saw it; a sender tells these apart to decide what to do with the data
 /// (proposal 6: keep and retry a batch while `Busy`, merge state into the
 /// next send, give up on `TooLarge`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SendFailure {
-    /// The connection's send buffer is full (the datastore is slow or
+    /// The connection's send buffer is full (the datalogger is slow or
     /// stalled), or the kernel had no memory for it. The connection stays.
-    #[error("datastore busy: send buffer full")]
+    #[error("datalogger busy: send buffer full")]
     Busy,
     /// Larger than the largest message: split it.
     #[error("message larger than the maximum")]
     TooLarge,
-    /// The datastore is not reachable (not running, restarting), or the
+    /// The datalogger is not reachable (not running, restarting), or the
     /// message didn't encode.
-    #[error("datastore unreachable: {0}")]
+    #[error("datalogger unreachable: {0}")]
     Failed(String),
 }
 
@@ -64,29 +64,29 @@ fn sent(r: Result<(), CqCallError<ControlError>>) -> Result<(), SendFailure> {
     })
 }
 
-/// A reactor's datastore client. Each thread that sends gets its own
-/// connection (as every [`CqClient`](crate::CqClient)); the datastore
+/// A reactor's datalogger client. Each thread that sends gets its own
+/// connection (as every [`CqClient`](crate::CqClient)); the datalogger
 /// considers the device connected while any connection that carried its
 /// `append` or `publish` is open. Cheap to clone; clones share the
 /// connections.
 #[derive(Clone, Debug)]
-pub struct ReactorDatastore {
+pub struct ReactorDatalogger {
     client: Client,
 }
 
-impl ReactorDatastore {
-    /// A client of the datastore at `path` (`datastore.sock`). Doesn't
+impl ReactorDatalogger {
+    /// A client of the datalogger at `path` (`datalogger.sock`). Doesn't
     /// connect yet.
     pub fn new(path: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
         // A one-way stream: the larger buffer of proposal 5.1, so that a
-        // datastore that stalls for a moment (a commit) doesn't refuse the
+        // datalogger that stalls for a moment (a commit) doesn't refuse the
         // next batch at once.
         let mut hello = crate::ClientOptions::new(SERVICE, client_name, crate::service::BUILD_VERSION);
         hello.send_buffer = crate::sock::STREAM_BUFFER;
-        ReactorDatastore { client: Client::with_hello(path, hello) }
+        ReactorDatalogger { client: Client::with_hello(path, hello) }
     }
 
-    /// The default path of the datastore's stack socket, given the
+    /// The default path of the datalogger's stack socket, given the
     /// process's socket directory (`--socket-dir`, else
     /// `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`: [`crate::sock::socket_dir`]).
     pub fn default_path(socket_dir: Option<&Path>) -> PathBuf {
@@ -100,11 +100,11 @@ impl ReactorDatastore {
 
     /// The same client with other deadline overrides.
     pub fn with_options(&self, options: CallOptions) -> Self {
-        ReactorDatastore { client: self.client.with_options(options) }
+        ReactorDatalogger { client: self.client.with_options(options) }
     }
 
     /// `append`: records in `seq` order and the newest checkpoint. Returns
-    /// at once; never waits for the datastore.
+    /// at once; never waits for the datalogger.
     pub fn append(&self, batch: &AppendBatch) -> Result<(), SendFailure> {
         // The generated method takes the batch by value; encoding borrows it.
         sent(crate::service::send_oneway(&self.client.cq, append::NAME, append::ID, &BorrowedAppend { batch }))
@@ -115,7 +115,7 @@ impl ReactorDatastore {
         sent(crate::service::send_oneway(&self.client.cq, publish::NAME, publish::ID, &BorrowedPublish { state }))
     }
 
-    /// `open`: at a join or resume. The datastore commits what it holds,
+    /// `open`: at a join or resume. The datalogger commits what it holds,
     /// then loads the device.
     pub fn open(&self, device: &DeviceId, folder: &str) -> ControlResult<Loaded> {
         domain(self.client.open(device.clone(), folder.to_string(), None))
@@ -127,7 +127,7 @@ impl ReactorDatastore {
     }
 
     /// The server's instance id from the last hello answer (a change means
-    /// the datastore restarted: send the whole state again).
+    /// the datalogger restarted: send the whole state again).
     pub fn instance_id(&self) -> Option<u64> {
         self.client.instance_id()
     }
@@ -152,16 +152,16 @@ struct BorrowedSystem<'a> {
     system: &'a SystemPublish,
 }
 
-/// The supervisor's datastore client. Cheap to clone.
+/// The supervisor's datalogger client. Cheap to clone.
 #[derive(Clone, Debug)]
-pub struct SupervisorDatastore {
+pub struct SupervisorDatalogger {
     client: Client,
 }
 
-impl SupervisorDatastore {
-    /// A client of the datastore at `path` (`datastore.sock`).
+impl SupervisorDatalogger {
+    /// A client of the datalogger at `path` (`datalogger.sock`).
     pub fn new(path: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
-        SupervisorDatastore { client: Client::new(path, client_name) }
+        SupervisorDatalogger { client: Client::new(path, client_name) }
     }
 
     /// The generated client underneath.
@@ -172,7 +172,7 @@ impl SupervisorDatastore {
     /// The same client with other deadline overrides (e.g. `LIVENESS` for
     /// `health`).
     pub fn with_options(&self, options: CallOptions) -> Self {
-        SupervisorDatastore { client: self.client.with_options(options) }
+        SupervisorDatalogger { client: self.client.with_options(options) }
     }
 
     /// `publish_system`: the supervisor's health and reactor list. Returns
@@ -181,7 +181,7 @@ impl SupervisorDatastore {
         sent(crate::service::send_oneway(&self.client.cq, publish_system::NAME, publish_system::ID, &BorrowedSystem { system }))
     }
 
-    /// `open_experiment`: the datastore starts taking records for `folder`.
+    /// `open_experiment`: the datalogger starts taking records for `folder`.
     pub fn open_experiment(&self, folder: &str) -> ControlResult<()> {
         domain(self.client.open_experiment(folder.to_string(), None))
     }
@@ -193,7 +193,7 @@ impl SupervisorDatastore {
     }
 
     /// `health`.
-    pub fn health(&self) -> ControlResult<DatastoreHealth> {
+    pub fn health(&self) -> ControlResult<DataloggerHealth> {
         domain(self.client.health(None))
     }
 
@@ -203,20 +203,20 @@ impl SupervisorDatastore {
     }
 }
 
-/// A subscription to the datastore (proposal 6.1): `Start`, the state
+/// A subscription to the datalogger (proposal 6.1): `Start`, the state
 /// snapshot (if asked for), the backlog, then live items, until the
-/// datastore closes it (this listener was too slow, or the datastore
+/// datalogger closes it (this listener was too slow, or the datalogger
 /// stopped). Then catch up and [`connect`](Self::connect) again with the
 /// last `seq` received per device.
-pub struct DatastoreListen {
+pub struct DataloggerListen {
     inner: Listener<StreamItem, ControlError>,
 }
 
-impl DatastoreListen {
-    /// Connects to the datastore at `path` and sends `request`.
+impl DataloggerListen {
+    /// Connects to the datalogger at `path` and sends `request`.
     pub fn connect(path: impl Into<PathBuf>, client_name: impl Into<String>, request: ListenRequest) -> ControlResult<Self> {
         let client = Client::new(path, client_name);
-        Ok(DatastoreListen { inner: domain(client.listen(request))? })
+        Ok(DataloggerListen { inner: domain(client.listen(request))? })
     }
 
     /// The next item: `Ok(None)` if none arrived within `timeout`;
@@ -225,17 +225,17 @@ impl DatastoreListen {
         domain(self.inner.next(timeout))
     }
 
-    /// The datastore's server instance id, once its hello answer arrived.
-    /// (The datastore's own `incarnation`, in `Start`, is what says whether
+    /// The datalogger's server instance id, once its hello answer arrived.
+    /// (The datalogger's own `incarnation`, in `Start`, is what says whether
     /// it restarted.)
     pub fn instance_id(&self) -> Option<u64> {
         self.inner.instance_id()
     }
 }
 
-impl std::fmt::Debug for DatastoreListen {
+impl std::fmt::Debug for DataloggerListen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DatastoreListen").field("instance_id", &self.instance_id()).finish()
+        f.debug_struct("DataloggerListen").field("instance_id", &self.instance_id()).finish()
     }
 }
 

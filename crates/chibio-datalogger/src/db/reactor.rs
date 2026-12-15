@@ -1,7 +1,7 @@
 //! The writers of the device rows: [`ExperimentDb`] (any number of devices,
-//! one transaction for all of them: the datastore's committer) and
+//! one transaction for all of them: the datalogger's committer) and
 //! [`ReactorDb`] (one device: the reactor process until it sends to the
-//! datastore). They write a device's registration, run configuration,
+//! datalogger). They write a device's registration, run configuration,
 //! records (with sample values and segments) and checkpoint together, and
 //! load them for a resume.
 
@@ -78,8 +78,8 @@ struct Prepared<'c> {
 }
 
 /// A read-write connection for the device rows of any number of devices.
-/// Single owner: one writer per device at a time (the datastore, or the
-/// reactor process before it sends to the datastore) is the caller's rule,
+/// Single owner: one writer per device at a time (the datalogger, or the
+/// reactor process before it sends to the datalogger) is the caller's rule,
 /// not checked here.
 pub struct ExperimentDb {
     conn: Connection,
@@ -337,6 +337,22 @@ impl ExperimentDb {
     /// "Writes and durability").
     pub fn checkpoint_wal(&self) -> Result<TickReport> {
         wal_checkpoint(&self.conn, "PASSIVE")
+    }
+
+    /// Writes the clean-stop mark (proposal 5.3).
+    pub fn mark_clean_stop(&self, at: EpochMs) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO clean_stop (id, at) VALUES (1, ?1)", [at.0])?;
+        Ok(())
+    }
+
+    /// Removes the clean-stop mark and returns when it was written (`None`:
+    /// there was none).
+    pub fn take_clean_stop(&self) -> Result<Option<EpochMs>> {
+        let at: Option<i64> = self.conn.query_row("SELECT at FROM clean_stop WHERE id = 1", [], |r| r.get(0)).optional()?;
+        if at.is_some() {
+            self.conn.execute("DELETE FROM clean_stop", [])?;
+        }
+        Ok(at.map(EpochMs))
     }
 
     /// The connection, for tests and ad-hoc queries.

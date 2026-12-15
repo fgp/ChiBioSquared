@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::control::{
-    ControlService, CreateExperiment, ProcessState, ReactorControl, ReactorStatus, RunConfig, RunState,
+    ControlService, CreateExperiment, ReactorControl, ReactorStatus, RunConfig, RunState,
 };
 use chibio_api::fault::{self, FaultId, FaultKind, FaultSpec, FaultTarget, Schedule};
 use chibio_api::hal::{Controller, HalAdmin, HalHealth, Reactor, ReactorState};
@@ -228,7 +228,6 @@ pub struct StackRig {
     safety: SafetyConfig,
     hal: HalClient,
     hal_ctl: HalClient,
-    sup_obs: SupervisorClient,
     sup_ctl: SupervisorClient,
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
@@ -268,7 +267,7 @@ fn bin_dir() -> PathBuf {
         }
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "-q", "--message-format=json-render-diagnostics"]);
-        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datastore", "-p", "chibio-web", "--bins"]);
+        cmd.args(["-p", "chibio-supervisor", "-p", "chibio-hal", "-p", "chibio-control", "-p", "chibio-datalogger", "-p", "chibio-web", "--bins"]);
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }
@@ -421,7 +420,6 @@ impl StackRig {
         let hal_path = chibio_cq::services::hal::ext_socket_path(sock.path());
         let sup_path = chibio_rpc::control_socket(sock.path());
         let mut rig = StackRig {
-            sup_obs: SupervisorClient::new(&sup_path).with_deadline(obs),
             sup_ctl: SupervisorClient::new(&sup_path).with_deadline(ctl),
             hal: HalClient::new(&hal_path, "stack-rig/obs").with_deadline(obs),
             hal_ctl: HalClient::new(&hal_path, "stack-rig").with_deadline(ctl),
@@ -465,15 +463,20 @@ impl StackRig {
         }
         wait_until("the control socket", Duration::from_secs(60), || rig.sup_ctl.time_status().ok())?;
         let n = rig.opts.reactors;
+        // The supervisor has no `list_reactors` any more (WP13a): the HAL's
+        // devices, each with a reactor process that answers `status`.
         let list = wait_until(&format!("{n} running reactor processes"), Duration::from_secs(90), || {
-            let l = rig.sup_ctl.list_reactors().ok()?;
-            (l.len() == n && l.iter().all(|r| matches!(r.process, ProcessState::Running { .. }) && r.run_state.is_some())).then(|| {
-                let mut l = l;
-                l.sort_by_key(|r| r.slot);
-                l
-            })
+            let mut l = rig.hal_ctl.devices().ok()?;
+            l.sort_by_key(|d| d.slot);
+            let up = l.iter().all(|d| {
+                ReactorClient::new(chibio_rpc::reactor_socket(rig.sock.path(), &d.device_id))
+                    .with_deadline(obs)
+                    .status()
+                    .is_ok()
+            });
+            (l.len() == n && up).then_some(l)
         })?;
-        rig.devices = list.iter().map(|r| r.device_id.clone()).collect();
+        rig.devices = list.iter().map(|d| d.device_id.clone()).collect();
         for d in &rig.devices {
             let p = chibio_rpc::reactor_socket(rig.sock.path(), d);
             rig.reactors_obs.push(ReactorClient::new(&p).with_deadline(obs));
@@ -541,7 +544,7 @@ impl StackRig {
         cmd.args(self.supervisor_args())
             .env("RUST_LOG", "info")
             // The rig reads the records from the database: commit often
-            // (inherited by the supervisor's datastore child).
+            // (inherited by the supervisor's datalogger child).
             .env("CHIBIO_COMMIT_INTERVAL", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| err("log", e))?)
@@ -754,12 +757,12 @@ impl StackRig {
         line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("bad response {line:?}"))
     }
 
-    /// The datastore's own health (its alerts: a commit that keeps failing).
-    pub fn datastore_health(&self) -> Result<chibio_store_read::DatastoreHealth, RigError> {
-        use chibio_cq::services::datastore::{SupervisorDatastore, socket_path};
+    /// The datalogger's own health (its alerts: a commit that keeps failing).
+    pub fn datalogger_health(&self) -> Result<chibio_store_read::DataloggerHealth, RigError> {
+        use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path};
         let opts = chibio_cq::service::CallOptions { deadline: Some(self.opts.rpc_deadline), ..Default::default() };
-        let ds = SupervisorDatastore::new(socket_path(self.sock.path()), "testkit").with_options(opts);
-        ds.health().map_err(|e| err("datastore health", e))
+        let ds = SupervisorDatalogger::new(socket_path(self.sock.path()), "testkit").with_options(opts);
+        ds.health().map_err(|e| err("datalogger health", e))
     }
 
     /// Starts reading the web's live stream, as a browser would (needs
@@ -778,7 +781,7 @@ impl StackRig {
     /// Sets the file-size limit of process `p` (`None`: unlimited). Writes
     /// beyond it fail with `EFBIG` (the stack runs with SIGXFSZ ignored):
     /// "data directory full" without root. The experiment databases are
-    /// written by the datastore ([`Process::Datastore`]).
+    /// written by the datalogger ([`Process::Datalogger`]).
     #[cfg(target_os = "linux")]
     pub fn set_fsize_limit(&self, p: Process, bytes: Option<u64>) -> Result<(), RigError> {
         let pid = self.pid(p).ok_or_else(|| RigError::Failed(format!("no pid for {}", process_name(p))))?;
@@ -835,7 +838,7 @@ impl StackRig {
             Process::Supervisor => self.sup.child.as_ref().map(|c| c.id()),
             Process::Web => self.web.child.as_ref().map(|c| c.id()),
             // The lock's holder right now (none between a death and the respawn).
-            Process::Datastore => chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")),
+            Process::Datalogger => chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")),
             _ => {
                 self.refresh_pids(false);
                 self.pids.get(&name).copied()
@@ -888,31 +891,33 @@ impl StackRig {
         if let Some(c) = &self.web.child {
             self.pids.insert("web".into(), c.id());
         }
-        // The datastore holds its lock (with its pid) for its whole life;
+        // The datalogger holds its lock (with its pid) for its whole life;
         // the supervisor's health does not report it. Read without calling
-        // anything, so also while the datastore or the supervisor is stopped.
+        // anything, so also while the datalogger or the supervisor is stopped.
         // Between a death and the respawn the old pid stays (V11 sees the
         // change once the new one holds the lock).
-        if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datastore.lock")) {
-            self.pids.insert("datastore".into(), pid);
+        if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")) {
+            self.pids.insert("datalogger".into(), pid);
         }
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
         }
-        if let Ok(l) = self.sup_obs.list_reactors() {
-            for r in l {
-                if let Some(i) = self.devices.iter().position(|d| *d == r.device_id) {
-                    if let ProcessState::Running { pid } = r.process {
-                        self.pids.insert(format!("reactor{i}"), pid);
-                    }
-                }
+        // The reactors hold their lock files, the HAL serves its socket
+        // (the supervisor has no `health` and `list_reactors` any more).
+        for (i, d) in self.devices.iter().enumerate() {
+            if let Some(pid) = chibio_rpc::pidlock::holder(&chibio_rpc::reactor_lock(self.sock.path(), d)) {
+                self.pids.insert(format!("reactor{i}"), pid);
             }
         }
         if !self.stopped.contains("hal") {
-            if let Ok(h) = self.sup_obs.health() {
-                if let ProcessState::Running { pid } = h.hal_process {
-                    self.pids.insert("hal".into(), pid);
-                }
+            use std::os::fd::AsFd;
+            let path = chibio_cq::services::hal::socket_path(self.sock.path());
+            if let Some(pid) = chibio_cq::sock::connect(&path, Duration::from_millis(200), 4096)
+                .ok()
+                .and_then(|fd| chibio_cq::sock::peer_pid(fd.as_fd()))
+                .filter(|&p| p > 0)
+            {
+                self.pids.insert("hal".into(), pid);
             }
         }
     }
@@ -1298,7 +1303,7 @@ impl Rig for StackRig {
                     let db = self.db_path().ok();
                     let c = &mut self.caches[i];
                     // A new process continues after the highest seq the
-                    // datastore has seen, and the rig reads committed
+                    // datalogger has seen, and the rig reads committed
                     // records only: nothing to rewind.
                     c.pid = pid;
                     c.status = s;
@@ -1379,7 +1384,7 @@ impl Rig for StackRig {
 }
 
 /// Reads the committed records after `*after` from the experiment
-/// database into `out` (the datastore commits every second here).
+/// database into `out` (the datalogger commits every second here).
 fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_wall: i64, reactor: usize, out: &mut Vec<ObsRecord>) {
     let Some(db) = db else { return };
     let Ok(recs) = chibio_control::storage::db::DbReader::open(db).and_then(|r| r.records(device, *after, None)) else {

@@ -77,9 +77,8 @@ pub trait ReactorService {
 /// The supervisor (`control.sock`): `ControlService`.
 #[tarpc::service]
 pub trait SupervisorService {
-    async fn list_reactors() -> ControlResult<Vec<ReactorEntry>>;
     async fn rescan() -> ControlResult<Vec<DeviceSummary>>;
-    async fn health() -> ControlResult<SystemHealth>;
+    async fn presence_ping() -> ControlResult<()>;
     async fn restart_reactor(device: DeviceId) -> ControlResult<()>;
     async fn time_status() -> ControlResult<TimeStatus>;
     async fn confirm_time(now: EpochMs) -> ControlResult<TimeStatus>;

@@ -2,9 +2,9 @@
 //! state snapshot it starts from (`GET /api/v2/state`).
 //!
 //! **One subscription for all browsers.** The first client starts the live
-//! thread ([`crate::live`]); it subscribes to the datastore, keeps the
+//! thread ([`crate::live`]); it subscribes to the datalogger, keeps the
 //! current state, and broadcasts what changed. However many browsers are
-//! connected, the datastore sees one subscriber, and nothing polls the
+//! connected, the datalogger sees one subscriber, and nothing polls the
 //! reactors or the supervisor.
 //!
 //! **Protocol** (Server-Sent Events; every `data` is JSON with a `tick`):
@@ -12,11 +12,11 @@
 //! | `event` | `data` |
 //! |---|---|
 //! | `snapshot` | the whole state ([`Snapshot`]): first message, and again after a resync |
-//! | `system` | `{tick, health, error}` — supervisor health (from the datastore), when it changed; `error`: the datastore can't be reached |
-//! | `reactor` | `{tick, device, entry, status, status_error}` — when it changed; `status` is `null` while the reactor's link to the datastore is down |
+//! | `system` | `{tick, health, error}` — supervisor health (from the datalogger), when it changed; `error`: the datalogger can't be reached |
+//! | `reactor` | `{tick, device, entry, status, status_error}` — when it changed; `status` is `null` while the reactor's link to the datalogger is down |
 //! | `vars` | `{tick, device, vars}` — full variable snapshot (the set or metadata changed) |
 //! | `values` | `{tick, device, version, values: {name: {value, updated}}}` — changed values only |
-//! | `updates` | `{tick, device, updates: [{seq, t_exp, t_tentative, name, value}], last_seq, reset}` — new recorded values in `seq` order; they continue a history whose `last_seq` is below theirs; `reset`: start again (new experiment, the datastore restarted, or the live thread fell behind its window): drop the old ones and reload the history |
+//! | `updates` | `{tick, device, updates: [{seq, t_exp, t_tentative, name, value}], last_seq, reset}` — new recorded values in `seq` order; they continue a history whose `last_seq` is below theirs; `reset`: start again (new experiment, the datalogger restarted, or the live thread fell behind its window): drop the old ones and reload the history |
 //! | `gone` | `{tick, device}` — the reactor left the supervisor's list |
 //! | `clock` | `{tick, now, t_exp: {device: s}}` — the fast-moving numbers, when the supervisor's health or a reactor's status arrives |
 //! | `session`, `manual` | this connection's manual-control session ([`crate::manual`]) |
@@ -44,7 +44,7 @@ use crate::error::ApiResult;
 pub use crate::live::{ReactorSnap, Snapshot};
 
 /// The current state without streaming: the live thread's if it runs, else
-/// a one-off read from the datastore.
+/// a one-off read from the datalogger.
 pub async fn current(state: &AppState) -> Snapshot {
     if let Some(s) = state.live.snapshot() {
         return s;

@@ -1,4 +1,4 @@
-//! Tests of the datastore core (no transport). The multi-process crash test
+//! Tests of the datalogger core (no transport). The multi-process crash test
 //! is in `crash`.
 
 mod crash;
@@ -17,13 +17,13 @@ use chibio_store_read::{
 use crate::db::tests::{DEV_A, DEV_B, ckpt_after, create_db, dev, run_config, sample};
 use crate::db::db_path;
 use crate::items::{MAX_ITEM_BYTES, encoded_len};
-use crate::{Datastore, DatastoreConfig, Delivery, Item, Subscriber};
+use crate::{Datalogger, DataloggerConfig, Delivery, Item, Subscriber};
 
 pub(crate) const FOLDER: &str = "2026-12-09T08-00-00_test";
 
 /// A data root with one experiment database.
-pub(crate) fn data_root(dir: &Path) -> DatastoreConfig {
-    let cfg = DatastoreConfig::new(dir);
+pub(crate) fn data_root(dir: &Path) -> DataloggerConfig {
+    let cfg = DataloggerConfig::new(dir);
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     drop(create_db(&p));
@@ -33,24 +33,24 @@ pub(crate) fn data_root(dir: &Path) -> DatastoreConfig {
 struct Rig {
     _tmp: tempfile::TempDir,
     clock: Arc<VirtualClock>,
-    ds: Arc<Datastore>,
-    cfg: DatastoreConfig,
+    ds: Arc<Datalogger>,
+    cfg: DataloggerConfig,
 }
 
 fn rig() -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
     let clock = VirtualClock::new(EpochMs(1_796_800_000_000));
-    let ds = Datastore::new(clock.clone(), cfg.clone());
+    let ds = Datalogger::new(clock.clone(), cfg.clone());
     ds.open_experiment(FOLDER).unwrap();
     Rig { _tmp: tmp, clock, ds, cfg }
 }
 
 impl Rig {
-    /// A datastore restarted on the same data (the old one is dropped
+    /// A datalogger restarted on the same data (the old one is dropped
     /// without committing: a crash).
     fn restart(&mut self) {
-        self.ds = Datastore::new(self.clock.clone(), self.cfg.clone());
+        self.ds = Datalogger::new(self.clock.clone(), self.cfg.clone());
         self.ds.open_experiment(FOLDER).unwrap();
     }
 
@@ -142,11 +142,11 @@ fn gaps_are_marked_and_duplicates_dropped() {
     assert_eq!(seqs(&recs), vec![1, 2, 3, 4, 6]);
     assert_gaps_marked(&recs);
     let m = &recs[3];
-    assert_eq!(RecordsLost::of(m), Some(RecordsLost { from: 4, to: 5, reason: RecordsLostReason::DatastoreUnreachable }));
+    assert_eq!(RecordsLost::of(m), Some(RecordsLost { from: 4, to: 5, reason: RecordsLostReason::DataloggerUnreachable }));
     assert_eq!(m.t_exp, recs[4].t_exp);
     assert!(matches!(&m.body, RecordBody::Event { event, .. } if event == events::RECORDS_LOST));
 
-    // Held but not committed: lost in a crash of the datastore.
+    // Held but not committed: lost in a crash of the datalogger.
     r.append(DEV_A, [7, 8]);
     r.restart();
     // The reactor runs on: 9 is next; 7 and 8 are lost, and 5 is old.
@@ -155,12 +155,12 @@ fn gaps_are_marked_and_duplicates_dropped() {
     let recs = r.db_records(DEV_A);
     assert_eq!(seqs(&recs), vec![1, 2, 3, 4, 6, 7, 9]);
     assert_gaps_marked(&recs);
-    assert_eq!(RecordsLost::of(&recs[5]), Some(RecordsLost { from: 7, to: 8, reason: RecordsLostReason::DatastoreRestart }));
+    assert_eq!(RecordsLost::of(&recs[5]), Some(RecordsLost { from: 7, to: 8, reason: RecordsLostReason::DataloggerRestart }));
     // A later gap in the same process is "unreachable" again.
     r.append(DEV_A, [11]);
     r.ds.commit_now().unwrap();
     let recs = r.db_records(DEV_A);
-    assert_eq!(RecordsLost::of(&recs[7]).unwrap().reason, RecordsLostReason::DatastoreUnreachable);
+    assert_eq!(RecordsLost::of(&recs[7]).unwrap().reason, RecordsLostReason::DataloggerUnreachable);
     assert_eq!(r.ds.health().devices[0].committed_seq, 11);
 }
 

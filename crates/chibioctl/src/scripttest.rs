@@ -23,9 +23,9 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::{Clock, VirtualClock};
 use chibio_control::coordinator::trust::FixedTrust;
-use chibio_control::coordinator::datalink::LocalDatastore;
+use chibio_control::coordinator::datalink::LocalDatalogger;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
-use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_control::library::ScriptLibrary;
 use chibio_control::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
@@ -144,10 +144,10 @@ pub fn run(o: Options) -> Result<bool> {
         &|root, path| loader.describe(root, path),
     )?;
     exps.set_current(&e.folder, start_wall)?;
-    // The datastore in this process: the coordinator sends its records
+    // The datalogger in this process: the coordinator sends its records
     // there, and the result is read back from the database it commits to.
-    let ds = Datastore::new(c.clone(), DatastoreConfig::new(dir.path()));
-    ds.open_experiment(&e.folder).map_err(|e| anyhow::anyhow!("datastore: {e}"))?;
+    let ds = Datalogger::new(c.clone(), DataloggerConfig::new(dir.path()));
+    ds.open_experiment(&e.folder).map_err(|e| anyhow::anyhow!("datalogger: {e}"))?;
     let db_path = exps.db_path(&e.folder);
     let cfg = CoordinatorConfig::new(id.clone(), dir.path());
     let coord = Coordinator::new(
@@ -155,7 +155,7 @@ pub fn run(o: Options) -> Result<bool> {
         c.clone(),
         hal.clone(),
         FixedTrust::new(ClockTrust::Synced),
-        Arc::new(LocalDatastore(ds.clone())),
+        Arc::new(LocalDatalogger(ds.clone())),
     )
     .map_err(|e| anyhow::anyhow!("coordinator: {e}"))?;
     coord
@@ -299,8 +299,8 @@ fn shutdown(clock: &Arc<VirtualClock>, coord: Arc<Coordinator>) {
     clock.set_auto_advance(true);
 }
 
-fn all_records(c: &Coordinator, ds: &Datastore, db: &std::path::Path, id: &DeviceId) -> Result<Vec<Record>> {
-    c.sync_data().map_err(|e| anyhow::anyhow!("datastore: {e}"))?;
+fn all_records(c: &Coordinator, ds: &Datalogger, db: &std::path::Path, id: &DeviceId) -> Result<Vec<Record>> {
+    c.sync_data().map_err(|e| anyhow::anyhow!("datalogger: {e}"))?;
     ds.commit_now().map_err(|e| anyhow::anyhow!("commit: {e}"))?;
     chibio_store_read::DbReader::open(db)
         .and_then(|r| r.records(id, 0, None))

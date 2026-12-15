@@ -413,14 +413,14 @@ pub struct HistoryRange {
     /// One entry per requested name, in the order requested.
     pub series: Vec<RangeSeries>,
     /// The highest record `seq` of the device that the result includes
-    /// (committed or not). Live records (the datastore's stream) with a higher
+    /// (committed or not). Live records (the datalogger's stream) with a higher
     /// `seq` continue the series exactly.
     pub last_seq: u64,
 }
 
 /// One value of a variable at a time, from a `sample` record
 /// (live updates for a client that charts the history; derived from the
-/// datastore's records by the reader).
+/// datalogger's records by the reader).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariableUpdate {
     /// `seq` of the record the value comes from.
@@ -571,6 +571,24 @@ pub struct PingInfo {
     pub uptime_s: f64,
 }
 
+/// Whether a device has a reactor process (proposal 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Presence {
+    /// A reactor process for the device started (or restarted) and answers.
+    Present,
+    /// The device's reactor process ended.
+    Gone,
+}
+
+/// Supervisor → manager (`reactor_presence`, one-way): the newest presence
+/// of a device's reactor process. No process number: the manager asks the
+/// reactor's lifecycle state, so a repeated notice is harmless.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceNotice {
+    pub device: DeviceId,
+    pub presence: Presence,
+}
+
 // ---------------------------------------------------------------------------
 // ReactorControl
 // ---------------------------------------------------------------------------
@@ -715,7 +733,8 @@ pub enum ProcessState {
     Stopped,
 }
 
-/// One reactor as listed by the supervisor.
+/// One reactor in the supervisor's published system state (phase A's
+/// `publish_system`; keyed state from WP13b1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorEntry {
     pub device_id: DeviceId,
@@ -731,7 +750,8 @@ pub struct ReactorEntry {
     pub run_state: Option<RunState>,
 }
 
-/// Overall system health.
+/// Overall system health, as the supervisor publishes it to the
+/// datalogger (phase A's `publish_system`; no longer a call).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SystemHealth {
     pub hal_process: ProcessState,
@@ -868,13 +888,13 @@ pub struct ExportResult {
 
 /// The supervisor's API (docs/design.md, "Supervisor"), used by the web service and `chibioctl`.
 pub trait ControlService: Send + Sync {
-    /// Known reactors with process state and socket paths.
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>>;
-
     /// HAL scan now; spawns processes for new devices. Deadline 60 s.
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>>;
 
-    fn health(&self) -> ControlResult<SystemHealth>;
+    /// Manager, at its start: the supervisor sends every running reactor's
+    /// presence once more (`reactor_presence`, retried until it goes
+    /// through). Returns at once (one-way in phase B).
+    fn presence_ping(&self) -> ControlResult<()>;
 
     /// Kills and respawns the device's reactor process (after force-releasing
     /// its leases).

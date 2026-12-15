@@ -1,5 +1,5 @@
-//! The datastore on the command queue: [`DatastoreService`], the generated
-//! `datastore::Ops` (`chibio_cq::services::datastore`) over [`Datastore`].
+//! The datalogger on the command queue: [`DataloggerService`], the generated
+//! `datalogger::Ops` (`chibio_cq::services::datalogger`) over [`Datalogger`].
 //!
 //! * `health` runs on the dispatcher (it takes only the board's lock).
 //! * `append`, `publish`, `publish_system` (one-way) run on the dispatcher,
@@ -10,7 +10,7 @@
 //!   encoding into the connection without ever blocking; a full buffer ends
 //!   the subscription (the client catches up and listens again).
 //!
-//! **A reactor's link.** The datastore has no session with a reactor: the
+//! **A reactor's link.** The datalogger has no session with a reactor: the
 //! reactor's `append` and `publish` go one way, each on the connection of
 //! the thread that sends it. A device counts as connected while at least
 //! one open connection has carried its `append` or `publish`; when the last
@@ -27,11 +27,11 @@ use chibio_api::control::ControlError;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
 use chibio_api::ids::DeviceId;
 use chibio_cq::service::{Call, Reply, Sink};
-use chibio_cq::services::datastore::{self as wire, Ops};
+use chibio_cq::services::datalogger::{self as wire, Ops};
 use chibio_cq::{ConnId, Server, ServerBuilder, StreamError, StreamSink};
-use chibio_store_read::{CommitReport, DatastoreHealth, DbReader, Loaded, StreamItem};
+use chibio_store_read::{CommitReport, DataloggerHealth, DbReader, Loaded, StreamItem};
 
-use crate::{Datastore, DatastoreError, Delivery, Item, Subscriber, SubscriberId};
+use crate::{Datalogger, DataloggerError, Delivery, Item, Subscriber, SubscriberId};
 
 /// What is tied to the connections.
 #[derive(Default)]
@@ -44,20 +44,20 @@ struct Links {
     subs: HashMap<ConnId, SubscriberId>,
 }
 
-/// The datastore's command-queue service. See the module docs.
-pub struct DatastoreService {
-    ds: Arc<Datastore>,
+/// The datalogger's command-queue service. See the module docs.
+pub struct DataloggerService {
+    ds: Arc<Datalogger>,
     links: Mutex<Links>,
 }
 
-impl DatastoreService {
+impl DataloggerService {
     /// Serves `ds`.
-    pub fn new(ds: Arc<Datastore>) -> Arc<DatastoreService> {
-        Arc::new(DatastoreService { ds, links: Mutex::new(Links::default()) })
+    pub fn new(ds: Arc<Datalogger>) -> Arc<DataloggerService> {
+        Arc::new(DataloggerService { ds, links: Mutex::new(Links::default()) })
     }
 
-    /// The datastore served.
-    pub fn datastore(&self) -> &Arc<Datastore> {
+    /// The datalogger served.
+    pub fn datalogger(&self) -> &Arc<Datalogger> {
         &self.ds
     }
 
@@ -79,21 +79,21 @@ impl DatastoreService {
     }
 }
 
-/// The domain error of a failed datastore request.
-pub fn control_error(e: DatastoreError) -> ControlError {
+/// The domain error of a failed datalogger request.
+pub fn control_error(e: DataloggerError) -> ControlError {
     match e {
-        DatastoreError::NotOpen { .. } | DatastoreError::OtherOpen { .. } => {
+        DataloggerError::NotOpen { .. } | DataloggerError::OtherOpen { .. } => {
             ControlError::InvalidState { message: e.to_string() }
         }
-        DatastoreError::BadFolder(_) => ControlError::InvalidArgument { message: e.to_string() },
-        DatastoreError::Db(e) => ControlError::Io { message: e.to_string() },
+        DataloggerError::BadFolder(_) => ControlError::InvalidArgument { message: e.to_string() },
+        DataloggerError::Db(e) => ControlError::Io { message: e.to_string() },
     }
 }
 
 type R<T> = Reply<T, ControlError>;
 
-impl Ops for DatastoreService {
-    fn health(&self, _call: Call<wire::health::Request>, reply: R<DatastoreHealth>) {
+impl Ops for DataloggerService {
+    fn health(&self, _call: Call<wire::health::Request>, reply: R<DataloggerHealth>) {
         reply.ok(self.ds.health());
     }
 
@@ -200,8 +200,8 @@ impl Drop for SinkSubscriber {
     }
 }
 
-/// A server builder with the datastore's lane and both listeners in
-/// `socket_dir` (`datastore.sock`, `datastore.ext.sock`).
+/// A server builder with the datalogger's lane and both listeners in
+/// `socket_dir` (`datalogger.sock`, `datalogger.ext.sock`).
 pub fn server_builder(socket_dir: &Path) -> ServerBuilder {
     wire::server_builder()
         .listener(wire::socket_path(socket_dir))
@@ -210,8 +210,8 @@ pub fn server_builder(socket_dir: &Path) -> ServerBuilder {
 
 /// Serves `ds` with `builder` (from [`server_builder`], or one of its own in
 /// tests).
-pub fn serve(builder: ServerBuilder, ds: Arc<Datastore>) -> std::io::Result<Server> {
-    wire::serve(builder, DatastoreService::new(ds))
+pub fn serve(builder: ServerBuilder, ds: Arc<Datalogger>) -> std::io::Result<Server> {
+    wire::serve(builder, DataloggerService::new(ds))
 }
 
 /// The supervisor's current-experiment pointer under the data root.
@@ -222,7 +222,7 @@ pub fn current_pointer(data_root: &Path) -> PathBuf {
 /// The experiment the current-experiment pointer names, if it exists and
 /// hasn't ended. The pointer belongs to the supervisor: this only reads it
 /// (no repair, no scan for another experiment).
-pub fn current_experiment(ds: &Datastore) -> Option<String> {
+pub fn current_experiment(ds: &Datalogger) -> Option<String> {
     let path = current_pointer(&ds.config().data_root);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -259,7 +259,7 @@ pub fn current_experiment(ds: &Datastore) -> Option<String> {
 /// At start: opens the experiment the pointer names, if it hasn't ended
 /// (so the reactors' records are taken before the supervisor says so).
 /// Returns the folder opened.
-pub fn resume_current_experiment(ds: &Datastore) -> Option<String> {
+pub fn resume_current_experiment(ds: &Datalogger) -> Option<String> {
     let folder = current_experiment(ds)?;
     match ds.open_experiment(&folder) {
         Ok(()) => Some(folder),

@@ -130,7 +130,7 @@ fn chunks<T: Serialize>(xs: &[T], budget: usize) -> Vec<&[T]> {
 pub enum Delivery {
     /// Taken (sent or queued).
     Sent,
-    /// The subscriber's buffer is full (`EAGAIN`): the datastore drops it
+    /// The subscriber's buffer is full (`EAGAIN`): the datalogger drops it
     /// (the client reconnects and listens again with what it has).
     Full,
     /// The client is gone.

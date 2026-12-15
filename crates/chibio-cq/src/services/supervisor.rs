@@ -55,14 +55,11 @@ impl SupervisorClient {
 }
 
 impl ControlService for SupervisorClient {
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
-        domain(self.client.list_reactors(None))
-    }
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         domain(self.client.rescan(None))
     }
-    fn health(&self) -> ControlResult<SystemHealth> {
-        domain(self.client.health(None))
+    fn presence_ping(&self) -> ControlResult<()> {
+        domain(self.client.presence_ping())
     }
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
         domain(self.client.restart_reactor(device.clone(), None))
@@ -132,14 +129,13 @@ impl SyncSupervisor {
 type R<T> = Reply<T, ControlError>;
 
 impl Ops for SyncSupervisor {
-    fn list_reactors(&self, call: Call<list_reactors::Request>, reply: R<Vec<ReactorEntry>>) {
-        answer_sync(call, reply, |_| self.inner.list_reactors())
-    }
     fn rescan(&self, call: Call<rescan::Request>, reply: R<Vec<DeviceSummary>>) {
         answer_sync(call, reply, |_| self.inner.rescan())
     }
-    fn health(&self, call: Call<health::Request>, reply: R<SystemHealth>) {
-        answer_sync(call, reply, |_| self.inner.health())
+    fn presence_ping(&self, _call: Call<presence_ping::Request>) {
+        if let Err(e) = self.inner.presence_ping() {
+            tracing::warn!("presence_ping: {e}");
+        }
     }
     fn restart_reactor(&self, call: Call<restart_reactor::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.restart_reactor(&a.device))

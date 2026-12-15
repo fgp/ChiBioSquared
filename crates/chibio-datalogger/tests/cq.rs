@@ -1,6 +1,6 @@
-//! The datastore over the command queue, over real sockets in temp dirs:
-//! the clients of `chibio_cq::services::datastore` against
-//! `chibio_datastore::serve`, and the `chibio-datastore` binary.
+//! The datalogger over the command queue, over real sockets in temp dirs:
+//! the clients of `chibio_cq::services::datalogger` against
+//! `chibio_datalogger::serve`, and the `chibio-datalogger` binary.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,12 +14,12 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::SystemClock;
-use chibio_cq::services::datastore::{
-    DatastoreListen, ReactorDatastore, SendFailure, SupervisorDatastore, socket_path,
+use chibio_cq::services::datalogger::{
+    DataloggerListen, ReactorDatalogger, SendFailure, SupervisorDatalogger, socket_path,
 };
 use chibio_cq::{Server, ServerBuilder};
-use chibio_datastore::db::SupervisorDb;
-use chibio_datastore::{Datastore, DatastoreConfig, serve};
+use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use chibio_store_read::{
     AppendBatch, DbReader, DeviceStart, ExperimentMeta, ForcedCommit, ListenRequest, StatePublish, StreamItem,
 };
@@ -77,8 +77,8 @@ fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// A data root with one experiment database.
-fn data_root(dir: &Path) -> DatastoreConfig {
-    let cfg = DatastoreConfig::new(dir.join("data"));
+fn data_root(dir: &Path) -> DataloggerConfig {
+    let cfg = DataloggerConfig::new(dir.join("data"));
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     drop(SupervisorDb::create(&p, &meta(), &[]).unwrap());
@@ -87,8 +87,8 @@ fn data_root(dir: &Path) -> DatastoreConfig {
 
 struct Rig {
     tmp: tempfile::TempDir,
-    cfg: DatastoreConfig,
-    ds: Arc<Datastore>,
+    cfg: DataloggerConfig,
+    ds: Arc<Datalogger>,
     server: Option<Server>,
     builder: fn(ServerBuilder) -> ServerBuilder,
 }
@@ -100,7 +100,7 @@ fn rig() -> Rig {
 fn rig_with(builder: fn(ServerBuilder) -> ServerBuilder) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
-    let ds = Datastore::new(SystemClock::shared(), cfg.clone());
+    let ds = Datalogger::new(SystemClock::shared(), cfg.clone());
     let mut r = Rig { tmp, cfg, ds, server: None, builder };
     r.start();
     r
@@ -115,30 +115,30 @@ impl Rig {
         socket_path(&self.sock_dir())
     }
 
-    /// Opens the experiment and serves the current datastore.
+    /// Opens the experiment and serves the current datalogger.
     fn start(&mut self) {
         self.ds.open_experiment(FOLDER).unwrap();
         let b = (self.builder)(serve::server_builder(&self.sock_dir()));
         self.server = Some(serve::serve(b, self.ds.clone()).unwrap());
     }
 
-    /// The datastore crashes (nothing held is committed) and a new one
+    /// The datalogger crashes (nothing held is committed) and a new one
     /// starts on the same data and sockets.
     fn crash(&mut self) {
         self.server.take().unwrap().shutdown();
-        self.ds = Datastore::new(SystemClock::shared(), self.cfg.clone());
+        self.ds = Datalogger::new(SystemClock::shared(), self.cfg.clone());
     }
 
-    fn reactor(&self) -> ReactorDatastore {
-        ReactorDatastore::new(self.sock(), "reactor-test")
+    fn reactor(&self) -> ReactorDatalogger {
+        ReactorDatalogger::new(self.sock(), "reactor-test")
     }
 
-    fn supervisor(&self) -> SupervisorDatastore {
-        SupervisorDatastore::new(self.sock(), "supervisor-test")
+    fn supervisor(&self) -> SupervisorDatalogger {
+        SupervisorDatalogger::new(self.sock(), "supervisor-test")
     }
 
-    fn listen(&self, request: ListenRequest) -> DatastoreListen {
-        DatastoreListen::connect(self.sock(), "web-test", request).unwrap()
+    fn listen(&self, request: ListenRequest) -> DataloggerListen {
+        DataloggerListen::connect(self.sock(), "web-test", request).unwrap()
     }
 
     fn last_seq(&self, d: &str) -> u64 {
@@ -159,12 +159,12 @@ fn seqs(recs: &[Record]) -> Vec<u64> {
 }
 
 /// The next item, or a panic after `WAIT`.
-fn next(l: &mut DatastoreListen) -> StreamItem {
+fn next(l: &mut DataloggerListen) -> StreamItem {
     l.next(WAIT).unwrap().expect("no item in time")
 }
 
 /// Items until `pred` matches one (returned last), or a panic.
-fn until(l: &mut DatastoreListen, pred: impl Fn(&StreamItem) -> bool) -> Vec<StreamItem> {
+fn until(l: &mut DataloggerListen, pred: impl Fn(&StreamItem) -> bool) -> Vec<StreamItem> {
     let mut out = Vec::new();
     loop {
         let i = next(l);
@@ -376,8 +376,8 @@ fn a_slow_listener_is_dropped_and_catches_up_without_duplicates() {
     assert_eq!(all, (1..=N).collect::<Vec<_>>());
 }
 
-/// Every item until the datastore closes the subscription.
-fn drain(l: &mut DatastoreListen) -> Vec<StreamItem> {
+/// Every item until the datalogger closes the subscription.
+fn drain(l: &mut DataloggerListen) -> Vec<StreamItem> {
     let mut got = Vec::new();
     loop {
         match l.next(WAIT) {
@@ -392,7 +392,7 @@ fn drain(l: &mut DatastoreListen) -> Vec<StreamItem> {
 }
 
 #[test]
-fn a_datastore_restart_mid_stream_leaves_a_marked_gap() {
+fn a_datalogger_restart_mid_stream_leaves_a_marked_gap() {
     let mut r = rig();
     let reactor = r.reactor();
     reactor.append(&batch(DEV_A, 1..=10)).unwrap();
@@ -411,7 +411,7 @@ fn a_datastore_restart_mid_stream_leaves_a_marked_gap() {
     let recs = r.db_records(DEV_A);
     assert_eq!(seqs(&recs), [(1..=10).collect::<Vec<_>>(), vec![11], (26..=30).collect()].concat());
     let gap = RecordsLost::of(&recs[10]).expect("a records_lost marker");
-    assert_eq!((gap.from, gap.to, gap.reason), (11, 25, RecordsLostReason::DatastoreRestart));
+    assert_eq!((gap.from, gap.to, gap.reason), (11, 25, RecordsLostReason::DataloggerRestart));
     assert_eq!(recs[11], sample(26));
 }
 
@@ -427,8 +427,8 @@ impl Drop for Proc {
     }
 }
 
-fn spawn_binary(tmp: &Path, cfg: &DatastoreConfig) -> Proc {
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_chibio-datastore"))
+fn spawn_binary(tmp: &Path, cfg: &DataloggerConfig) -> Proc {
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_chibio-datalogger"))
         .arg("--socket-dir")
         .arg(tmp.join("sock"))
         .arg("--data-root")
@@ -466,7 +466,7 @@ fn the_binary_resumes_the_current_experiment_and_commits_on_sigterm() {
 
     let mut proc = spawn_binary(tmp.path(), &cfg);
     let sock = socket_path(&tmp.path().join("sock"));
-    let sup = SupervisorDatastore::new(&sock, "supervisor-test");
+    let sup = SupervisorDatalogger::new(&sock, "supervisor-test");
     let mut health = None;
     wait_until("the binary to serve", || {
         health = sup.health().ok();
@@ -478,11 +478,13 @@ fn the_binary_resumes_the_current_experiment_and_commits_on_sigterm() {
     let mut second = spawn_binary(tmp.path(), &cfg);
     assert_eq!(wait_exit(&mut second).code(), Some(1));
 
-    let reactor = ReactorDatastore::new(&sock, "reactor-test");
+    let reactor = ReactorDatalogger::new(&sock, "reactor-test");
     reactor.append(&batch(DEV_A, 1..=5)).unwrap();
     wait_until("the records", || {
         sup.health().unwrap().devices.iter().any(|d| d.device == dev(DEV_A) && d.last_seq == 5)
     });
+    // The reactor's stream ends (its process exits): the stop doesn't wait.
+    drop(reactor);
     // SAFETY: plain kill(2) of our child.
     assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let status = wait_exit(&mut proc);
@@ -492,14 +494,150 @@ fn the_binary_resumes_the_current_experiment_and_commits_on_sigterm() {
     let recs = DbReader::open(&cfg.db_path(FOLDER)).unwrap().records(&dev(DEV_A), 0, None).unwrap();
     assert_eq!(seqs(&recs), vec![1, 2, 3, 4, 5]);
     assert!(!sock.exists(), "the socket was not removed");
+    assert_eq!(clean_stop_marks(&cfg), 1, "every stream ended: the clean-stop mark");
+}
+
+fn clean_stop_marks(cfg: &DataloggerConfig) -> i64 {
+    let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
+    c.query_row("SELECT count(*) FROM clean_stop", [], |r| r.get(0)).unwrap()
+}
+
+fn set_pointer(cfg: &DataloggerConfig) {
+    let pointer = serve::current_pointer(&cfg.data_root);
+    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    let p = CurrentExperimentFile { schema: SCHEMA_VERSION, folder: FOLDER.into(), set_at: EpochMs(1_796_800_000_000) };
+    std::fs::write(&pointer, serde_json::to_string(&p).unwrap()).unwrap();
+}
+
+fn wait_serving(sock: &Path) -> SupervisorDatalogger {
+    let sup = SupervisorDatalogger::new(sock, "supervisor-test");
+    wait_until("the binary to serve", || sup.health().is_ok_and(|h| h.experiment.is_some()));
+    sup
+}
+
+fn wait_exit_within(p: &mut Proc, bound: Duration) -> (std::process::ExitStatus, Duration) {
+    let t0 = Instant::now();
+    loop {
+        if let Some(s) = p.0.try_wait().unwrap() {
+            return (s, t0.elapsed());
+        }
+        assert!(t0.elapsed() < bound, "the process didn't exit within {bound:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Proposal 5.3, WP13a: the datalogger stopped under load. Eight simulated
+/// reactors keep sending through the stop, then send their last records
+/// with a `commit` (phase A's last message) and end their streams, as
+/// reactors that see the supervisor's pipe close at the same moment do.
+/// Nothing that reached the datalogger before the end of its stream is
+/// lost, the clean-stop mark is written, and it exits well within the
+/// bound; the next start removes the mark.
+#[test]
+fn stopped_under_load_nothing_that_reached_it_is_lost() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    let sock = socket_path(&tmp.path().join("sock"));
+    wait_serving(&sock);
+
+    let ending = Arc::new(AtomicBool::new(false));
+    let devices: Vec<String> = (0..8).map(|i| format!("4916362302172915779{i}")).collect();
+    let senders: Vec<_> = devices
+        .iter()
+        .map(|d| {
+            let (d, sock, ending) = (d.clone(), sock.clone(), ending.clone());
+            std::thread::spawn(move || {
+                let reactor = ReactorDatalogger::new(&sock, format!("reactor-{d}"));
+                let mut next = 1u64;
+                while !ending.load(Ordering::SeqCst) {
+                    match reactor.append(&batch(&d, next..next + 5)) {
+                        Ok(()) => next += 5,
+                        Err(SendFailure::Busy) => {}
+                        Err(e) => panic!("{d}: {e}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // The reactor's last message: its final records in a commit.
+                let fc = ForcedCommit {
+                    device: dev(&d),
+                    folder: FOLDER.into(),
+                    records: (next..next + 3).map(sample).collect(),
+                    checkpoint: None,
+                    run_config: None,
+                    now: EpochMs(1_796_800_100_000),
+                };
+                let rep = reactor.commit(fc).expect("the final commit is answered during the stop");
+                assert_eq!(rep.last_seq, next + 2);
+                // Dropping the client ends this thread's stream.
+                next + 2
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    // The reactors go on for a moment: what they send still reaches it.
+    std::thread::sleep(Duration::from_millis(500));
+    ending.store(true, Ordering::SeqCst);
+    let last: Vec<u64> = senders.into_iter().map(|t| t.join().unwrap()).collect();
+    let (status, took) = wait_exit_within(&mut proc, chibio_datalogger::STOP_WAIT + Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+    assert!(took < Duration::from_secs(5), "every stream ended: no wait for the bound ({took:?})");
+    let r = DbReader::open(&cfg.db_path(FOLDER)).unwrap();
+    for (d, last) in devices.iter().zip(&last) {
+        assert!(*last > 20, "{d} sent under load");
+        let recs = r.records(&dev(d), 0, None).unwrap();
+        assert_eq!(seqs(&recs), (1..=*last).collect::<Vec<_>>(), "{d}: everything that reached it");
+    }
+    drop(r);
+    assert_eq!(clean_stop_marks(&cfg), 1);
+
+    // The next start finds the mark and removes it.
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    wait_serving(&sock);
+    assert_eq!(clean_stop_marks(&cfg), 0);
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    assert!(wait_exit(&mut proc).success());
+}
+
+/// A reactor whose stream doesn't end: the datalogger writes what it got,
+/// gives up waiting after 30 s, writes no clean-stop mark and exits.
+#[test]
+fn a_stream_that_does_not_end_bounds_the_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    let sock = socket_path(&tmp.path().join("sock"));
+    let sup = wait_serving(&sock);
+    let reactor = ReactorDatalogger::new(&sock, "reactor-test");
+    reactor.append(&batch(DEV_A, 1..=5)).unwrap();
+    wait_until("the records", || {
+        sup.health().unwrap().devices.iter().any(|d| d.device == dev(DEV_A) && d.last_seq == 5)
+    });
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    reactor.append(&batch(DEV_A, 6..=7)).unwrap();
+    let (status, took) = wait_exit_within(&mut proc, chibio_datalogger::STOP_WAIT + Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+    assert!(took >= chibio_datalogger::STOP_WAIT - Duration::from_secs(1), "it waited for the stream ({took:?})");
+    let recs = DbReader::open(&cfg.db_path(FOLDER)).unwrap().records(&dev(DEV_A), 0, None).unwrap();
+    assert_eq!(seqs(&recs), (1..=7).collect::<Vec<_>>());
+    assert_eq!(clean_stop_marks(&cfg), 0, "no clean-stop mark");
+    drop(reactor);
 }
 
 #[test]
 fn the_binary_starts_without_an_experiment() {
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = DatastoreConfig::new(tmp.path().join("data"));
+    let cfg = DataloggerConfig::new(tmp.path().join("data"));
     let mut proc = spawn_binary(tmp.path(), &cfg);
-    let sup = SupervisorDatastore::new(socket_path(&tmp.path().join("sock")), "supervisor-test");
+    let sup = SupervisorDatalogger::new(socket_path(&tmp.path().join("sock")), "supervisor-test");
     let mut health = None;
     wait_until("the binary to serve", || {
         health = sup.health().ok();

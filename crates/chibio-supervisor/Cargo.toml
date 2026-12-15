@@ -15,7 +15,7 @@ chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-rpc = { workspace = true }
 chibio-control = { workspace = true }
-chibio-cq = { workspace = true, features = ["datastore"] }
+chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-store-read = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["env"] }
@@ -26,7 +26,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-chibio-datastore = { workspace = true }
+chibio-datalogger = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

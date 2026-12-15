@@ -73,7 +73,7 @@ fn call_latency() {
         c.call(cmd::ECHO, &args, dl()).unwrap();
     });
 
-    // One-way throughput (the datastore's appends).
+    // One-way throughput (the datalogger's appends).
     let start = Instant::now();
     let mut sent = 0;
     while sent < n {

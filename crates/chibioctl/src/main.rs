@@ -3,7 +3,7 @@
 //! reactor processes (`ReactorControl`) and, for diagnostics, the HAL, and
 //! runs scripts on an in-process simulator (`script test`). Records,
 //! history and updates come from the experiment database plus the
-//! datastore, `watch` prints the datastore's stream ([`data`]).
+//! datalogger, `watch` prints the datalogger's stream ([`data`]).
 //!
 //! A device (`<DEV>`) is a slot name (`M0`), a device ID, or a readable name
 //! from the current experiment. `--json` prints machine-readable output.
@@ -115,7 +115,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ScriptCmd,
     },
-    /// Print the datastore's live stream: records, state, the supervisor's
+    /// Print the datalogger's live stream: records, state, the supervisor's
     /// health and reactor list, commits, connections (until Ctrl-C).
     Watch {
         /// Only these devices (slot, ID or name; default: all).
@@ -124,7 +124,7 @@ enum Cmd {
         /// supervisor's health.
         #[arg(long)]
         state: bool,
-        /// Print what the datastore holds (its backlog), then exit.
+        /// Print what the datalogger holds (its backlog), then exit.
         #[arg(long)]
         once: bool,
     },
@@ -227,7 +227,7 @@ enum ExpCmd {
     },
     /// Variable history of a device in an experiment (default: the current
     /// one): the database, and for the current experiment the records the
-    /// datastore holds.
+    /// datalogger holds.
     History {
         device: String,
         #[command(flatten)]
@@ -293,7 +293,7 @@ enum ReactorCmd {
     Deactivate { script: String },
     /// Switch every script off (the reactor stays in the experiment).
     AllOff,
-    /// Records of the data stream (the database plus the datastore).
+    /// Records of the data stream (the database plus the datalogger).
     Records {
         #[command(flatten)]
         data: DataArgs,
@@ -304,7 +304,7 @@ enum ReactorCmd {
         /// Show the last LIMIT records.
         #[arg(long)]
         tail: bool,
-        /// Then print new records as they arrive (the datastore's stream;
+        /// Then print new records as they arrive (the datalogger's stream;
         /// current experiment only).
         #[arg(long)]
         follow: bool,
@@ -475,8 +475,8 @@ impl Ctx {
     fn hal(&self) -> HalClient {
         HalClient::new(chibio_cq::services::hal::ext_socket_path(&self.socket_dir), "chibioctl")
     }
-    fn datastore_socket(&self) -> PathBuf {
-        chibio_cq::services::datastore::socket_path(&self.socket_dir)
+    fn datalogger_socket(&self) -> PathBuf {
+        chibio_cq::services::datalogger::socket_path(&self.socket_dir)
     }
 
     /// Resolves a device argument through the supervisor (slot, ID, name),
@@ -952,7 +952,7 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             ctx.sup().restart_reactor(&id)?;
             return Ok(true);
         }
-        // From the database and the datastore: no reactor call.
+        // From the database and the datalogger: no reactor call.
         ReactorCmd::History { data, query } => {
             history(ctx, device, data, query)?;
             return Ok(true);
@@ -1265,8 +1265,8 @@ struct RecordOpts {
     before: Option<u64>,
 }
 
-/// `reactor records`: the database plus the datastore; `--follow` then
-/// prints the datastore's stream.
+/// `reactor records`: the database plus the datalogger; `--follow` then
+/// prints the datalogger's stream.
 fn records(ctx: &Ctx, device: &str, data: DataArgs, o: RecordOpts, filter: RecordFilter) -> Result<()> {
     filter.validate().map_err(|e| anyhow!("{e}"))?;
     let id = data_device(ctx, device)?;
@@ -1306,7 +1306,7 @@ fn records(ctx: &Ctx, device: &str, data: DataArgs, o: RecordOpts, filter: Recor
         return Ok(());
     }
     let after = BTreeMap::from([(id.clone(), after.max(src.last_seq()))]);
-    data::watch(&ctx.datastore_socket(), Some(vec![id]), false, false, after, |item| {
+    data::watch(&ctx.datalogger_socket(), Some(vec![id]), false, false, after, |item| {
         if let chibio_store_read::StreamItem::Records { records, .. } = item {
             records.iter().filter(|r| filter.matches(r)).try_for_each(show)?;
         }
@@ -1322,7 +1322,7 @@ fn watch(ctx: &Ctx, device: Vec<String>, state: bool, once: bool) -> Result<()> 
     } else {
         Some(device.iter().map(|d| data_device(ctx, d)).collect::<Result<Vec<_>>>()?)
     };
-    data::watch(&ctx.datastore_socket(), devices, state, once, BTreeMap::new(), |item| {
+    data::watch(&ctx.datalogger_socket(), devices, state, once, BTreeMap::new(), |item| {
         if ctx.json {
             println!("{}", serde_json::to_string(item)?);
             return Ok(());

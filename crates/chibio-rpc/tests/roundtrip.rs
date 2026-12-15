@@ -198,9 +198,8 @@ fn supervisor_every_method() {
     let client = SupervisorClient::with_runtime(h.control_path(), h.rt.handle());
     let id = m0();
 
-    assert_eq!(client.list_reactors().unwrap(), reactor_entries());
     assert_eq!(client.rescan().unwrap(), device_summaries());
-    assert_eq!(client.health().unwrap(), system_health());
+    client.presence_ping().unwrap();
     client.restart_reactor(&id).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
     assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).unwrap(), time_status());
@@ -237,7 +236,8 @@ fn supervisor_every_method() {
     assert!(calls.contains(&format!("export_csv {er:?}")));
     assert!(calls.contains(&format!("export_csv {er2:?}")));
     assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    assert_eq!(calls.len(), 23);
+    assert!(calls.contains(&"presence_ping".to_string()));
+    assert_eq!(calls.len(), 22);
 }
 
 #[test]

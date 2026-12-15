@@ -1,5 +1,5 @@
 //! `/api/v2/stream`, `/api/v2/state` and the reactor aggregate against a real
-//! datastore (fed as the reactors and the supervisor feed it) and fake
+//! datalogger (fed as the reactors and the supervisor feed it) and fake
 //! supervisor and reactor processes.
 
 mod common;
@@ -118,7 +118,7 @@ async fn one_subscription_however_many_clients() {
     for c in &mut clients {
         c.next_named("snapshot", WAIT).await;
     }
-    assert_eq!(s.datastore().health().subscribers, 1);
+    assert_eq!(s.datalogger().health().subscribers, 1);
     s.append(A, 6..=6);
     for c in &mut clients {
         assert_eq!(seqs(&c.next_named("updates", WAIT).await), vec![6]);
@@ -141,7 +141,7 @@ async fn live_thread_lingers_then_stops_and_restarts() {
     assert_eq!(s.state.live.connects(), 1);
     drop(c);
     eventually("the live thread to stop", || !s.state.live.running()).await;
-    eventually("the subscription to end", || s.datastore().health().subscribers == 0).await;
+    eventually("the subscription to end", || s.datalogger().health().subscribers == 0).await;
 
     // A new client gets fresh state.
     s.a.set_value("hw.temp.ir", Value::Float(33.0), 1_796_743_900_000);
@@ -164,8 +164,8 @@ async fn reactor_link_down_is_reported_and_gone_reactors_announced() {
     let s = Stack::new();
     let mut c = Sse::open(&s, "/api/v2/stream").await;
     c.next_named("snapshot", WAIT).await;
-    // B's reactor process lost its link to the datastore: its state is stale.
-    s.datastore().set_connected(&dev(B), false);
+    // B's reactor process lost its link to the datalogger: its state is stale.
+    s.datalogger().set_connected(&dev(B), false);
     let d = loop {
         let d = c.next_named("reactor", WAIT).await;
         if d["device"] == B {
@@ -204,20 +204,20 @@ async fn state_without_stream() {
     assert_eq!(snap["reactors"][A]["status"]["device_id"], A);
     assert!(snap["reactors"][A]["vars"]["vars"].as_array().unwrap().len() > 10);
     assert!(!s.state.live.running(), "a one-off state does not start the live thread");
-    eventually("the one-off subscription to end", || s.datastore().health().subscribers == 0).await;
+    eventually("the one-off subscription to end", || s.datalogger().health().subscribers == 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn datastore_unreachable_is_shown_then_recovered() {
+async fn datalogger_unreachable_is_shown_then_recovered() {
     let s = Stack::new();
     let mut c = Sse::open(&s, "/api/v2/stream").await;
     c.next_named("snapshot", WAIT).await;
-    s.stop_datastore();
+    s.stop_datalogger();
     // While it is down the page is told.
     let d = c.next_named("system", WAIT).await;
     assert_eq!(d["error"]["kind"], "unavailable", "{d}");
     assert!(s.state.live.running());
-    s.start_datastore();
+    s.start_datalogger();
     // Back: the error goes (the supervisor's health is there again).
     let d = c.next_named("system", WAIT).await;
     assert!(d["error"].is_null(), "{d}");
@@ -225,7 +225,7 @@ async fn datastore_unreachable_is_shown_then_recovered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reconnect_after_the_datastore_restarts() {
+async fn reconnect_after_the_datalogger_restarts() {
     let s = Stack::new();
     let mut c = Sse::open(&s, "/api/v2/stream").await;
     c.next_named("snapshot", WAIT).await;
@@ -233,7 +233,7 @@ async fn reconnect_after_the_datastore_restarts() {
     s.append(A, 6..=8);
     assert_eq!(seqs(&c.next_named("updates", WAIT).await), vec![6, 7, 8]);
     // 6..=8 were not committed: lost with the restart (a marked gap).
-    s.restart_datastore();
+    s.restart_datalogger();
     // Every device starts again.
     let mut reset = std::collections::BTreeSet::new();
     while reset.len() < 2 {
@@ -255,10 +255,10 @@ async fn a_slow_live_thread_is_dropped_and_catches_up() {
     let s = Stack::with_stream_buffer(64 * 1024);
     let mut c = Sse::open(&s, "/api/v2/stream").await;
     c.next_named("snapshot", WAIT).await;
-    // The live thread stops reading; the datastore drops it.
+    // The live thread stops reading; the datalogger drops it.
     s.state.live.pause(true);
     s.append(A, 6..=N);
-    eventually("the slow subscriber dropped", || s.datastore().health().subscribers == 0).await;
+    eventually("the slow subscriber dropped", || s.datalogger().health().subscribers == 0).await;
     s.state.live.pause(false);
     // It reads what it had, listens again after its last record, and the
     // page gets every record once, in order, without a reset.

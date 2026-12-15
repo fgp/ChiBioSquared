@@ -1,8 +1,8 @@
-//! The datastore's protocol types (docs/rpc-methods.md, "Datastore";
+//! The datalogger's protocol types (docs/rpc-methods.md, "Datalogger";
 //! docs/proposal-rpc-redesign.md, section 6). They live here, beside
 //! [`RunConfig`], [`CheckpointData`] and [`SegmentInfo`] which they use, so
 //! that the reactor, the supervisor, the web and `chibioctl` share them
-//! without linking the datastore.
+//! without linking the datalogger.
 //!
 //! `seq` per device is strictly increasing and may have gaps; every gap
 //! starts with a `records_lost` marker ([`chibio_api::data::RecordsLost`]).
@@ -42,7 +42,7 @@ pub struct Loaded {
     pub checkpoint: Option<LoadedCheckpoint>,
     /// The highest `seq` accounted for (0 = none): the next record gets a
     /// higher one. From the database, the highest committed one (a
-    /// `records_lost` marker accounts for its whole gap); from the datastore,
+    /// `records_lost` marker accounts for its whole gap); from the datalogger,
     /// the highest it has seen for the device, committed or not.
     pub last_seq: u64,
     pub segments: Vec<SegmentInfo>,
@@ -117,7 +117,7 @@ pub struct ListenRequest {
     /// `None`: every device.
     pub devices: Option<Vec<DeviceId>>,
     /// Per device, the last `seq` the client has; the backlog starts above
-    /// it (0 or absent: everything the datastore holds).
+    /// it (0 or absent: everything the datalogger holds).
     pub after: BTreeMap<DeviceId, u64>,
     /// Send the state snapshot after `Start`.
     pub state: bool,
@@ -127,7 +127,7 @@ pub struct ListenRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStart {
     pub device: DeviceId,
-    /// The lowest `seq` the datastore holds (`last_seq + 1` if none).
+    /// The lowest `seq` the datalogger holds (`last_seq + 1` if none).
     pub first_seq_held: u64,
     /// The highest `seq` it has seen, committed or not.
     pub last_seq: u64,
@@ -135,7 +135,7 @@ pub struct DeviceStart {
     pub committed_seq: u64,
     /// The reactor's link is up (else its state is stale).
     pub connected: bool,
-    /// The datastore holds everything above the client's `after`. If not,
+    /// The datalogger holds everything above the client's `after`. If not,
     /// read the database up to `committed_seq` first.
     pub covered: bool,
 }
@@ -146,7 +146,7 @@ pub struct DeviceStart {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StreamItem {
     /// First and once. A different `incarnation` than before means the
-    /// datastore restarted: reload from the database.
+    /// datalogger restarted: reload from the database.
     Start { incarnation: u64, devices: Vec<DeviceStart> },
     /// A state delta (or the whole state, `full`) and its version.
     State(Box<StatePublish>),
@@ -162,7 +162,7 @@ pub enum StreamItem {
     Gone { device: DeviceId },
 }
 
-/// One device in [`DatastoreHealth`].
+/// One device in [`DataloggerHealth`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHealth {
     pub device: DeviceId,
@@ -176,7 +176,7 @@ pub struct DeviceHealth {
 
 /// `health`: what the supervisor's health includes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DatastoreHealth {
+pub struct DataloggerHealth {
     pub incarnation: u64,
     /// The open experiment's folder.
     pub experiment: Option<String>,

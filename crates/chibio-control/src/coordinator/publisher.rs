@@ -1,5 +1,5 @@
 //! The state publisher (proposal-data-collector 3.4): one thread that
-//! sends the reactor's current state to the datastore with `publish`, latest
+//! sends the reactor's current state to the datalogger with `publish`, latest
 //! value wins, never a queue.
 //!
 //! | Part | When |
@@ -9,8 +9,8 @@
 //! | script states | a script's committed `state` when it changed (by hash) |
 //!
 //! The whole state goes after the first contact, after a send failed (the
-//! connection may have dropped: the datastore marked the state stale), when
-//! the datastore's instance changed (it restarted and lost it), and when a
+//! connection may have dropped: the datalogger marked the state stale), when
+//! the datalogger's instance changed (it restarted and lost it), and when a
 //! variable went away (a delta cannot remove one). Real time, not the
 //! coordinator's clock: the publisher only reads.
 
@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::ReactorStatus;
 use chibio_api::vars::VarEntry;
-use chibio_cq::services::datastore::SendFailure;
+use chibio_cq::services::datalogger::SendFailure;
 use chibio_store_read::StatePublish;
 
 use super::Inner;
-use super::datalink::DatastoreLink;
+use super::datalink::DataloggerLink;
 
 /// Variables are collected and sent at most this often.
 pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
@@ -42,7 +42,7 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    pub(crate) fn spawn(inner: Weak<Inner>, link: Arc<dyn DatastoreLink>) -> std::io::Result<Publisher> {
+    pub(crate) fn spawn(inner: Weak<Inner>, link: Arc<dyn DataloggerLink>) -> std::io::Result<Publisher> {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("ds-publish".into())
@@ -87,7 +87,7 @@ struct Sent {
     full: bool,
 }
 
-fn run(inner: Weak<Inner>, link: Arc<dyn DatastoreLink>, stop: mpsc::Receiver<()>) {
+fn run(inner: Weak<Inner>, link: Arc<dyn DataloggerLink>, stop: mpsc::Receiver<()>) {
     let mut sent = Sent { full: true, ..Sent::default() };
     let mut warned_large = false;
     loop {
@@ -140,7 +140,7 @@ fn run(inner: Weak<Inner>, link: Arc<dyn DatastoreLink>, stop: mpsc::Receiver<()
                 }
                 sent.states = hashes;
                 // The send drained the hello's answer: an instance learned
-                // only now (a datastore that restarted between two sends)
+                // only now (a datalogger that restarted between two sends)
                 // still got a delta, so the next send is whole.
                 let now = link.instance_id();
                 sent.full = !full && now != sent.instance;
@@ -164,7 +164,7 @@ fn run(inner: Weak<Inner>, link: Arc<dyn DatastoreLink>, stop: mpsc::Receiver<()
 
 /// Sends `p`; a whole state that is too large for one message goes in
 /// three parts (variables, status, script states), the first one `full`.
-fn send(link: &dyn DatastoreLink, p: StatePublish) -> Result<(), SendFailure> {
+fn send(link: &dyn DataloggerLink, p: StatePublish) -> Result<(), SendFailure> {
     match link.publish(&p) {
         Err(SendFailure::TooLarge) if p.full => {
             let StatePublish { device, version, variables, status, script_states, .. } = p;

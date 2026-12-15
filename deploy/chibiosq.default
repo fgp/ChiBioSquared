@@ -15,7 +15,7 @@
 # network interfaces, 127.0.0.1 only on the device itself.
 #CHIBIO_LISTEN=0.0.0.0:5000
 
-# Data directory (the supervisor, the datastore and the reactor processes): the current
+# Data directory (the supervisor, the datalogger and the reactor processes): the current
 # experiment (state/), the experiment databases (experiments/) and the
 # user's script library (scripts/). Change it only when no experiment is
 # current. chibioctl, run by hand, does not read this file: for its commands

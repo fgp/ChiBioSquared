@@ -1,81 +1,92 @@
-//! The supervisor proper (docs/design.md, "Supervisor"): child processes, rescans,
-//! clock trust, experiments, and the [`ControlService`] implementation.
+//! The supervisor proper (proposal 7; docs/design.md, "Supervisor"): it
+//! starts, stops and watches the processes and keeps the clock trust. Its
+//! process management holds no experiment state: it starts a reactor
+//! process for every present device. Phase A's experiment lifecycle is
+//! kept apart, in [`crate::experiment`], as the interim caller of the
+//! reactors until WP13b3.
 //!
 //! # Threads
-//! * **hal** — spawns (or adopts) `chibio-hal`, waits until `health`
-//!   answers, watches its exit status and health, respawns it with back-off.
+//! * **sup-hal** — spawns `chibio-hal`, waits until it answers, watches
+//!   its exit and liveness (`hal_info`), respawns it with back-off.
 //!   Reactor processes survive a HAL restart (they pause and recover).
-//! * **scan** — when the HAL becomes ready, every `rescan_interval` and on
-//!   request: `scan`, then one reactor process per present device; every
-//!   `ping_interval` it refreshes the HAL's device list.
-//! * **reactor-`<id>`** (one per device) — spawns (or adopts) the reactor
-//!   process, force-releases the device's leases before every (re)spawn,
-//!   polls `status` every `ping_interval` (liveness, run state, `joined`),
-//!   kills an unresponsive process, respawns with back-off, and reconciles
-//!   the process's experiment with the current one (`join_experiment` /
-//!   `leave_experiment`).
-//! * **time** — the clock trust state every 2 s (NTP flag, wall-clock
-//!   steps), newest commit time of the current experiment every 60 s.
-//! * **datastore** — spawns (or adopts, by the holder of its
-//!   `datastore.lock`) `chibio-datastore`, polls its `health`, respawns it
-//!   with back-off, and opens the current experiment in it whenever it
-//!   (re)starts. `create_experiment` opens the new experiment in it before
-//!   the reactors join; `end_experiment` closes it after they left, then
-//!   truncates the WAL.
-//! * **publish** — the supervisor's health and reactor list to the
-//!   datastore (`publish_system`, decision Q3) when they change, at most
-//!   every [`SYSTEM_PUBLISH_INTERVAL`].
+//! * **sup-datalogger** — once the HAL was started, spawns
+//!   `chibio-datalogger`, watches it (non-real-time: by its exit or a long
+//!   liveness timeout of its `health`), respawns it with back-off.
+//! * **sup-scan** — when the HAL becomes ready, every `rescan_interval`
+//!   and on request: `scan`, then one reactor process per present device;
+//!   every `ping_interval` it refreshes the HAL's device list.
+//! * **sup-r-`<id>`** (one per device) — once the datalogger was started,
+//!   spawns the reactor process, force-releases the device's leases before
+//!   every (re)spawn, `ping`s it every `ping_interval`, stops an
+//!   unresponsive one (SIGTERM, then SIGKILL), respawns it with back-off;
+//!   presence notices at each start and end.
+//! * **sup-presence** — sends the presence notices to the manager
+//!   ([`crate::presence`]).
+//! * **sup-time** — the clock trust state every 2 s (NTP flag, wall-clock
+//!   steps).
+//! * **sup-publish** — the system state to the datalogger
+//!   (`publish_system`) when it changes, at most every
+//!   [`SYSTEM_PUBLISH_INTERVAL`].
+//! * **sup-experiment** — the interim experiment code
+//!   ([`crate::experiment`]).
+//!
+//! Every child gets the read end of the supervisor's pipe on fd 3
+//! (`chibio_cq::parent_pipe`): when the supervisor dies, they all shut
+//! down. A new supervisor ends whatever an earlier one left behind
+//! ([`Supervisor::end_leftovers`]) and starts every process afresh; there
+//! is no adoption.
 //!
 //! # Locks
-//! `exp_op` (RwLock) serialises `create_experiment` / `end_experiment`
-//! (write) against the reactor threads' reconciliation (`try_read`, skipped
-//! while an operation runs). `current` guards the cached current experiment
-//! and every write of the experiment metadata. Per child, `op` serialises process
-//! operations (spawn, kill, restart); `inner` is only held briefly for
-//! reporting. No lock is held across an RPC except `exp_op` (by design) and
-//! `op` during a restart.
+//! Per child, `op` serialises process operations (spawn, kill, restart);
+//! `inner` is only held briefly for reporting. No lock is held across a
+//! call except `op` during a restart.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlResult, ControlService, CreateExperiment, ExperimentInfo, ExperimentRef,
-    ExportRequest, ExportResult, LibraryEntry, ProcessState, ReactorControl, ReactorEntry, ReactorStatus,
-    ScriptInfo, SystemHealth,
+    ControlError, ControlResult, ControlService, CreateExperiment, ExperimentInfo, ExperimentState, ExportRequest,
+    ExportResult, LibraryEntry, Presence as PresenceState, ProcessState, ReactorControl, ReactorEntry, ScriptInfo,
+    SystemHealth,
 };
-use chibio_api::data::ExperimentFile;
 use chibio_api::hal::{Controller, DeviceState, DeviceSummary, HalAdmin, HalError, HalHealth};
 use chibio_api::ids::DeviceId;
-use chibio_api::time::TimeStatus;
+use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
-use chibio_control::storage::db::WAL_ALERT_BYTES;
-use chibio_control::library::ScriptLibrary;
-use chibio_control::storage::{ExperimentStore, Io, Layout, StorageError};
-use chibio_cq::services::datastore::{SupervisorDatastore, socket_path as datastore_socket};
-use chibio_store_read::SystemPublish;
+use chibio_cq::parent_pipe::ParentPipe;
+use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path as datalogger_socket};
 use chibio_cq::services::hal::HalClient;
 use chibio_rpc::client::ReactorClient;
+use chibio_store_read::SystemPublish;
 use tokio::runtime::Handle;
 
-use crate::children::{Backoff, Proc, proc_cmdline};
-use crate::trust::{
-    ConfirmationFile, NtpProbe, TrustEvent, TrustTracker, boot_id,
-};
+use crate::children::{Backoff, Proc, end_leftover, proc_cmdline};
+use crate::experiment::Experiments;
+use crate::presence::Presence;
+use crate::trust::{ConfirmationFile, NtpProbe, TrustEvent, TrustTracker, boot_id};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_millis(250);
-/// The supervisor's health and reactor list go to the datastore at most
+/// The supervisor's health and reactor list go to the datalogger at most
 /// this often (decision Q3: "a few seconds").
 pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(3);
-/// Deadline of the datastore's `open_experiment` / `close_experiment`
+/// Deadline of the datalogger's `open_experiment` / `close_experiment`
 /// (`close_experiment` commits what is held first).
-const DATASTORE_OP_DEADLINE: Duration = Duration::from_secs(20);
+const DATALOGGER_OP_DEADLINE: Duration = Duration::from_secs(20);
+/// How long a reactor process gets to stop at the supervisor's stop (its
+/// own bound is 25 s).
+const REACTOR_STOP: Duration = Duration::from_secs(45);
+/// How long the datalogger gets to stop: its own wait for the reactors'
+/// last messages is 30 s.
+const DATALOGGER_STOP: Duration = Duration::from_secs(40);
+/// How long the HAL gets to stop (all-off, watchdog stop).
+const HAL_STOP: Duration = Duration::from_secs(30);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -89,19 +100,16 @@ struct Coalescer<T> {
 
 impl<T: Clone> Coalescer<T> {
     fn new() -> Self {
-        Coalescer {
-            started: AtomicU64::new(0),
-            last: Mutex::new(None),
-        }
+        Coalescer { started: AtomicU64::new(0), last: Mutex::new(None) }
     }
 
     fn run<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let ticket = self.started.load(Ordering::SeqCst);
         let mut last = lock(&self.last);
-        if let Some((seq, v)) = &*last {
-            if *seq > ticket {
-                return Ok(v.clone());
-            }
+        if let Some((seq, v)) = &*last
+            && *seq > ticket
+        {
+            return Ok(v.clone());
         }
         let seq = self.started.fetch_add(1, Ordering::SeqCst) + 1;
         let v = f()?;
@@ -121,7 +129,7 @@ pub struct Config {
     pub socket_dir: PathBuf,
     pub data_dir: PathBuf,
     /// Directory holding `chibio-hal`, `chibio-reactor` and
-    /// `chibio-datastore`.
+    /// `chibio-datalogger`.
     pub bin_dir: PathBuf,
     /// The script library (`None`: `<data-dir>/scripts`): listed by
     /// `library`, and copied into each new experiment
@@ -141,8 +149,13 @@ pub struct Config {
     /// Interval of the durability tick (`wal_checkpoint(PASSIVE)`).
     pub wal_checkpoint_interval: Duration,
     pub ping_interval: Duration,
-    /// Consecutive failed polls after which a running child is killed.
+    /// Consecutive failed polls after which a running real-time child (the
+    /// HAL, a reactor) is stopped.
     pub max_poll_failures: u32,
+    /// A non-real-time child (the datalogger; the manager from WP7) is
+    /// stopped when its liveness call has not answered for this long
+    /// (proposal 14: 60 s to start).
+    pub nonrt_liveness_timeout: Duration,
     /// Time a new HAL / reactor process gets to answer.
     pub hal_ready_timeout: Duration,
     pub reactor_ready_timeout: Duration,
@@ -150,6 +163,9 @@ pub struct Config {
     /// Time a reactor process gets to exit after SIGTERM (restart) before
     /// SIGKILL.
     pub stop_grace: Duration,
+    /// At start, how long a process left by an earlier supervisor (it saw
+    /// the end of its parent pipe) gets to stop by itself before SIGTERM.
+    pub leftover_wait: Duration,
 }
 
 /// What to do with an unresponsive child: SIGTERM first (a process that is
@@ -175,12 +191,7 @@ fn escalate(term_sent: &mut Option<Instant>, now: Instant, grace: Duration) -> E
 }
 
 /// Applies [`escalate`] to `proc`.
-fn signal_unresponsive(
-    what: &str,
-    proc: Option<&Proc>,
-    term_sent: &mut Option<Instant>,
-    grace: Duration,
-) {
+fn signal_unresponsive(what: &str, proc: Option<&Proc>, term_sent: &mut Option<Instant>, grace: Duration) {
     let Some(p) = proc else { return };
     match escalate(term_sent, Instant::now(), grace) {
         Escalation::Term => {
@@ -195,7 +206,8 @@ fn signal_unresponsive(
     }
 }
 
-struct HalChild {
+/// A child process's book-keeping (the HAL, the datalogger).
+struct Child {
     proc: Option<Proc>,
     state: ProcessState,
     backoff: Backoff,
@@ -206,23 +218,72 @@ struct HalChild {
     /// When SIGTERM was sent to an unresponsive process (see [`Escalation`]).
     term_sent: Option<Instant>,
     last_poll: Option<Instant>,
+    /// The last answer of its liveness call (non-real-time children).
+    last_ok: Option<Instant>,
 }
 
-/// The datastore process.
-struct DsChild {
-    proc: Option<Proc>,
-    state: ProcessState,
-    backoff: Backoff,
-    next_spawn: Instant,
-    spawned_at: Instant,
-    ready: bool,
-    failures: u32,
-    /// When SIGTERM was sent to an unresponsive process (see [`Escalation`]).
-    term_sent: Option<Instant>,
-    last_poll: Option<Instant>,
-    /// The datastore instance the current experiment was opened in (a new
-    /// instance, or another experiment: open it again).
-    opened: Option<(u64, Option<String>)>,
+impl Child {
+    fn new(max_backoff: Duration, now: Instant) -> Child {
+        Child {
+            proc: None,
+            state: ProcessState::Stopped,
+            backoff: Backoff::new(max_backoff),
+            next_spawn: now,
+            spawned_at: now,
+            ready: false,
+            failures: 0,
+            term_sent: None,
+            last_poll: None,
+            last_ok: None,
+        }
+    }
+
+    /// Notes an exit; `true` if the process had exited.
+    fn reap(&mut self, what: &str, now: Instant) -> bool {
+        let Some(desc) = self.proc.as_mut().and_then(Proc::try_exited) else { return false };
+        let d = self.backoff.next_delay(self.spawned_at.elapsed());
+        tracing::error!("{what} exited ({desc}); respawning in {d:?}");
+        self.proc = None;
+        self.ready = false;
+        self.next_spawn = now + d;
+        self.state = ProcessState::Restarting { attempt: self.backoff.attempt, next_in_s: d.as_secs_f64(), last_exit: desc };
+        true
+    }
+
+    /// Records the result of a spawn.
+    fn spawned(&mut self, what: &str, res: std::io::Result<Proc>, now: Instant) {
+        match res {
+            Ok(p) => {
+                self.state = ProcessState::Starting;
+                self.proc = Some(p);
+                self.spawned_at = now;
+                self.failures = 0;
+                self.term_sent = None;
+                self.last_poll = None;
+                self.last_ok = None;
+            }
+            Err(e) => {
+                let d = self.backoff.next_delay(Duration::ZERO);
+                tracing::error!("cannot spawn {what}: {e}; retrying in {d:?}");
+                self.next_spawn = now + d;
+                self.state = ProcessState::Restarting {
+                    attempt: self.backoff.attempt,
+                    next_in_s: d.as_secs_f64(),
+                    last_exit: format!("spawn failed: {e}"),
+                };
+            }
+        }
+    }
+
+    /// Whether a liveness poll is due now (and notes it).
+    fn poll_due(&mut self, interval: Duration, now: Instant) -> bool {
+        let interval = if self.ready { interval } else { Duration::from_millis(500) };
+        let due = self.proc.is_some() && self.last_poll.is_none_or(|t| t.elapsed() >= interval);
+        if due {
+            self.last_poll = Some(now);
+        }
+        due
+    }
 }
 
 struct ReactorInner {
@@ -235,55 +296,70 @@ struct ReactorInner {
     /// When SIGTERM was sent to an unresponsive process (see [`Escalation`]).
     term_sent: Option<Instant>,
     last_poll: Option<Instant>,
-    last_status: Option<ReactorStatus>,
     version_checked: bool,
 }
 
 /// One device's reactor process.
 pub struct ReactorChild {
-    device: DeviceId,
+    pub(crate) device: DeviceId,
     socket: PathBuf,
-    client: ReactorClient,
+    pub(crate) client: ReactorClient,
     op: Mutex<()>,
     inner: Mutex<ReactorInner>,
 }
 
+impl ReactorChild {
+    fn new(device: &DeviceId, socket_dir: &Path, rt: &Handle, max_backoff: Duration) -> ReactorChild {
+        let socket = chibio_rpc::reactor_socket(socket_dir, device);
+        let now = Instant::now();
+        ReactorChild {
+            device: device.clone(),
+            client: ReactorClient::with_runtime(&socket, rt.clone()),
+            socket,
+            op: Mutex::new(()),
+            inner: Mutex::new(ReactorInner {
+                proc: None,
+                state: ProcessState::Stopped,
+                backoff: Backoff::new(max_backoff),
+                next_spawn: now,
+                spawned_at: now,
+                failures: 0,
+                term_sent: None,
+                last_poll: None,
+                version_checked: false,
+            }),
+        }
+    }
+}
+
 pub struct Supervisor {
-    cfg: Config,
-    clock: Arc<dyn Clock>,
+    pub(crate) cfg: Config,
+    pub(crate) clock: Arc<dyn Clock>,
     mono0: Instant,
     started: Instant,
     rt: Handle,
-    store: ExperimentStore,
     hal: HalClient,
     ntp: NtpProbe,
     trust: Mutex<TrustTracker>,
-    hal_child: Mutex<HalChild>,
+    hal_child: Mutex<Child>,
     hal_op: Mutex<()>,
     scan_op: Coalescer<Vec<DeviceSummary>>,
     rescan_requested: AtomicBool,
     hal_devices: Mutex<BTreeMap<DeviceId, DeviceSummary>>,
     reactors: Mutex<BTreeMap<DeviceId, Arc<ReactorChild>>>,
-    current: Mutex<Option<ExperimentFile>>,
-    exp_op: RwLock<()>,
     stopping: AtomicBool,
-    ds_child: Mutex<DsChild>,
+    ds_child: Mutex<Child>,
     ds_op: Mutex<()>,
-    datastore: SupervisorDatastore,
-    library: Arc<ScriptLibrary>,
-}
-
-fn io_err(e: StorageError) -> ControlError {
-    match e {
-        StorageError::NotFound(p) => ControlError::NotFound {
-            what: p.display().to_string(),
-        },
-        StorageError::Invalid(m) if m == "no current experiment" => ControlError::NoExperiment,
-        StorageError::Invalid(m) => ControlError::InvalidArgument { message: m },
-        e => ControlError::Io {
-            message: e.to_string(),
-        },
-    }
+    pub(crate) datalogger: SupervisorDatalogger,
+    /// Start order (proposal 7): the datalogger after the HAL, the
+    /// reactors after the datalogger.
+    hal_started: AtomicBool,
+    ds_started: AtomicBool,
+    /// The children's parent pipe (fd 3 in each).
+    pipe: ParentPipe,
+    presence: Presence,
+    /// Phase A's experiment lifecycle (interim, see [`crate::experiment`]).
+    pub(crate) exp: Experiments,
 }
 
 fn hal_err(e: HalError) -> ControlError {
@@ -291,106 +367,43 @@ fn hal_err(e: HalError) -> ControlError {
 }
 
 impl Supervisor {
-    /// Start-up steps that need no child: cleanup of `state/` leftovers, the
-    /// current experiment (repairing a missing or corrupt pointer *before*
-    /// any reactor reads it), its device list, and the clock trust state.
-    pub fn new(
-        mut cfg: Config,
-        clock: Arc<dyn Clock>,
-        rt: Handle,
-    ) -> anyhow::Result<Arc<Supervisor>> {
+    /// Start-up steps that need no child: the interim experiment state (the
+    /// pointer repaired before any reactor reads it), the clock trust, the
+    /// parent pipe.
+    pub fn new(mut cfg: Config, clock: Arc<dyn Clock>, rt: Handle) -> anyhow::Result<Arc<Supervisor>> {
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
         cfg.socket_dir = std::path::absolute(&cfg.socket_dir)?;
-        let store = ExperimentStore::new(Layout::new(&cfg.data_dir), Io::new(), clock.clone());
-        if let Err(e) = store.cleanup_stale_tmp() {
-            tracing::warn!("cleaning up leftovers: {e}");
-        }
-        let current = match store.current_experiment() {
-            Ok(Some(c)) => {
-                if c.recovered {
-                    tracing::warn!(folder = %c.folder, "current experiment pointer rebuilt by scanning");
-                }
-                tracing::info!(folder = %c.folder, name = %c.experiment.name, "current experiment");
-                Some(c.experiment)
-            }
-            Ok(None) => {
-                tracing::info!("no current experiment");
-                None
-            }
-            Err(e) => {
-                tracing::error!("reading the current experiment: {e}");
-                None
-            }
-        };
-
+        let (exp, newest) = Experiments::new(&cfg, clock.clone())?;
         // Clock trust: newest commit over all experiments, a confirmation
         // from this boot.
-        let newest = store
-            .list_experiments()
-            .iter()
-            .filter_map(|e| store.newest_commit_wall(&e.folder))
-            .max();
-        // Opens (checks) the current experiment's database and
-        // makes whatever the last run left in the WAL durable.
-        if let Some(c) = &current
-            && let Err(e) = store.tick(&c.folder)
-        {
-            tracing::error!(folder = %c.folder, "opening the experiment database: {e}");
-        }
-        let confirmed = Self::load_confirmation(store.layout());
+        let confirmed = load_confirmation(&exp.confirmation_path());
         let mut tracker = TrustTracker::new(newest, confirmed);
         let ntp = NtpProbe::new(&cfg.ntp_flag, cfg.timedatectl);
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
         let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
-        let datastore = SupervisorDatastore::new(datastore_socket(&cfg.socket_dir), "supervisor").with_options(
+        let datalogger = SupervisorDatalogger::new(datalogger_socket(&cfg.socket_dir), "supervisor").with_options(
             chibio_cq::service::CallOptions {
                 method_deadlines: ["open_experiment", "close_experiment"]
                     .into_iter()
-                    .map(|m| (m.to_string(), DATASTORE_OP_DEADLINE))
+                    .map(|m| (m.to_string(), DATALOGGER_OP_DEADLINE))
                     .collect(),
                 ..Default::default()
             },
         );
-        let library = ScriptLibrary::with_system(
-            cfg.system_script_dir.clone(),
-            cfg.script_dir.clone().unwrap_or_else(|| cfg.data_dir.join("scripts")),
-        )
-            .map_err(|e| anyhow::anyhow!("the script library: {e}"))?;
+        let pipe = ParentPipe::new().map_err(|e| anyhow::anyhow!("creating the parent pipe: {e}"))?;
+        let presence = Presence::new(chibio_cq::services::manager::socket_path(&cfg.socket_dir));
         let now = Instant::now();
         let sup = Arc::new(Supervisor {
-            ds_child: Mutex::new(DsChild {
-                proc: None,
-                state: ProcessState::Stopped,
-                backoff: Backoff::new(cfg.max_backoff),
-                next_spawn: now,
-                spawned_at: now,
-                ready: false,
-                failures: 0,
-                term_sent: None,
-                last_poll: None,
-                opened: None,
-            }),
+            ds_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             ds_op: Mutex::new(()),
-            datastore,
-            library,
-            hal_child: Mutex::new(HalChild {
-                proc: None,
-                state: ProcessState::Stopped,
-                backoff: Backoff::new(cfg.max_backoff),
-                next_spawn: now,
-                spawned_at: now,
-                ready: false,
-                failures: 0,
-                term_sent: None,
-                last_poll: None,
-            }),
+            datalogger,
+            hal_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             cfg,
             clock,
             mono0,
             started: now,
             rt,
-            store,
             hal,
             ntp,
             trust: Mutex::new(tracker),
@@ -399,49 +412,83 @@ impl Supervisor {
             rescan_requested: AtomicBool::new(false),
             hal_devices: Mutex::new(BTreeMap::new()),
             reactors: Mutex::new(BTreeMap::new()),
-            current: Mutex::new(current.clone()),
-            exp_op: RwLock::new(()),
             stopping: AtomicBool::new(false),
+            hal_started: AtomicBool::new(false),
+            ds_started: AtomicBool::new(false),
+            pipe,
+            presence,
+            exp,
         });
         sup.log_trust_events(&events);
         let t = lock(&sup.trust).status(sup.clock.wall());
         tracing::info!(trust = ?t.trust, ntp = t.ntp_synchronized, newest_commit = ?t.newest_commit_wall, "clock trust");
-        if let Some(c) = current {
-            sup.sync_devices(&c.folder);
-        }
         Ok(sup)
-    }
-
-    fn confirmation_path(layout: &Layout) -> PathBuf {
-        layout.root_state_dir().join("time_confirmation.json")
-    }
-
-    fn load_confirmation(layout: &Layout) -> Option<EpochMs> {
-        let bytes = std::fs::read(Self::confirmation_path(layout)).ok()?;
-        let f: ConfirmationFile = serde_json::from_slice(&bytes).ok()?;
-        (Some(&f.boot_id) == boot_id().as_ref()).then_some(f.confirmed_at)
     }
 
     fn mono_ms(&self) -> i64 {
         self.mono0.elapsed().as_millis() as i64
     }
 
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Starts the worker threads (datastore, HAL, scan, time, publish).
+    pub(crate) fn sleep_tick(&self) {
+        std::thread::sleep(TICK);
+    }
+
+    /// Ends the processes an earlier supervisor left (outside systemd;
+    /// under systemd `KillMode=mixed` has already ended them), then starts
+    /// the worker threads.
     pub fn start(self: &Arc<Self>) {
-        let s = self.clone();
-        spawn_thread("sup-datastore", move || s.ds_loop());
-        let s = self.clone();
-        spawn_thread("sup-publish", move || s.publish_loop());
+        self.end_leftovers();
         let s = self.clone();
         spawn_thread("sup-hal", move || s.hal_loop());
         let s = self.clone();
+        spawn_thread("sup-datalogger", move || s.ds_loop());
+        let s = self.clone();
         spawn_thread("sup-scan", move || s.scan_loop());
         let s = self.clone();
+        spawn_thread("sup-presence", move || s.presence.run());
+        let s = self.clone();
+        spawn_thread("sup-publish", move || s.publish_loop());
+        let s = self.clone();
         spawn_thread("sup-time", move || s.time_loop());
+        let s = self.clone();
+        spawn_thread("sup-experiment", move || s.exp.run(&s));
+    }
+
+    /// The holders of the stack's sockets and lock files in our socket
+    /// directory: the HAL (by its socket), the datalogger and the reactors
+    /// (by their lock files), each only if its command line says what it
+    /// is. Ended in parallel ([`end_leftover`]).
+    pub fn end_leftovers(&self) {
+        let dir = &self.cfg.socket_dir;
+        let is = |pid: &u32, bin: &str| proc_cmdline(*pid).is_some_and(|c| c.contains(bin));
+        let mut found: Vec<(String, u32)> = Vec::new();
+        if let Some(pid) = hal_peer_pid(&chibio_cq::services::hal::socket_path(dir)).filter(|p| is(p, "chibio-hal")) {
+            found.push(("chibio-hal".into(), pid));
+        }
+        if let Some(pid) = chibio_cq::pidlock::holder(&dir.join("datalogger.lock")).filter(|p| is(p, "chibio-datalogger")) {
+            found.push(("chibio-datalogger".into(), pid));
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("reactor-") && name.ends_with(".lock")
+                && let Some(pid) = chibio_cq::pidlock::holder(&e.path()).filter(|p| is(p, "chibio-reactor"))
+            {
+                found.push((format!("chibio-reactor ({name})"), pid));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let (wait, grace) = (self.cfg.leftover_wait, self.cfg.stop_grace);
+        std::thread::scope(|sc| {
+            for (what, pid) in &found {
+                sc.spawn(move || end_leftover(what, *pid, wait, grace));
+            }
+        });
     }
 
     // -----------------------------------------------------------------
@@ -467,6 +514,12 @@ impl Supervisor {
         lock(&self.hal_child).ready
     }
 
+    fn spawn_child(&self, name: &str, args: &[String]) -> std::io::Result<Proc> {
+        let bin = self.cfg.bin_dir.join(name);
+        tracing::info!("spawning {} {}", bin.display(), args.join(" "));
+        Proc::spawn(&bin, args, Some(self.pipe.read_fd()))
+    }
+
     fn hal_loop(self: Arc<Self>) {
         while !self.stopping() {
             self.hal_tick();
@@ -480,131 +533,56 @@ impl Supervisor {
             return;
         }
         let now = Instant::now();
-        let poll_due;
-        {
-            let mut guard = lock(&self.hal_child);
-            let h = &mut *guard;
-            if let Some(desc) = h.proc.as_mut().and_then(Proc::try_exited) {
-                let d = h.backoff.next_delay(h.spawned_at.elapsed());
-                tracing::error!("chibio-hal exited ({desc}); respawning in {d:?}");
-                h.proc = None;
-                h.ready = false;
-                h.next_spawn = now + d;
-                h.state = ProcessState::Restarting {
-                    attempt: h.backoff.attempt,
-                    next_in_s: d.as_secs_f64(),
-                    last_exit: desc,
-                };
-            }
+        let poll_due = {
+            let mut h = lock(&self.hal_child);
+            h.reap("chibio-hal", now);
             if h.proc.is_none() && now >= h.next_spawn {
-                let sock = chibio_cq::services::hal::socket_path(&self.cfg.socket_dir);
-                let adopt = hal_peer_pid(&sock)
-                    .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-hal")));
-                let spawned = match adopt {
-                    Some(pid) => {
-                        tracing::info!(pid, "adopting the running chibio-hal");
-                        Ok(Proc::adopt(pid))
-                    }
-                    None => {
-                        let bin = self.cfg.bin_dir.join("chibio-hal");
-                        let args = self.hal_args();
-                        tracing::info!("spawning {} {}", bin.display(), args.join(" "));
-                        Proc::spawn(&bin, &args)
-                    }
-                };
-                match spawned {
-                    Ok(p) => {
-                        h.state = ProcessState::Starting;
-                        h.proc = Some(p);
-                        h.spawned_at = now;
-                        h.failures = 0;
-                        h.term_sent = None;
-                        h.last_poll = None;
-                    }
-                    Err(e) => {
-                        let d = h.backoff.next_delay(Duration::ZERO);
-                        tracing::error!("cannot spawn chibio-hal: {e}; retrying in {d:?}");
-                        h.next_spawn = now + d;
-                        h.state = ProcessState::Restarting {
-                            attempt: h.backoff.attempt,
-                            next_in_s: d.as_secs_f64(),
-                            last_exit: format!("spawn failed: {e}"),
-                        };
-                    }
+                let res = self.spawn_child("chibio-hal", &self.hal_args());
+                h.spawned("chibio-hal", res, now);
+                if h.proc.is_some() {
+                    self.hal_started.store(true, Ordering::SeqCst);
                 }
             }
-            let interval = if h.ready {
-                self.cfg.ping_interval
-            } else {
-                Duration::from_millis(500)
-            };
-            poll_due = h.proc.is_some() && h.last_poll.is_none_or(|t| t.elapsed() >= interval);
-            if poll_due {
-                h.last_poll = Some(now);
-            }
-        }
+            h.poll_due(self.cfg.ping_interval, now)
+        };
         if !poll_due {
             return;
         }
-        let health = self.hal.with_deadline(chibio_rpc::deadlines::LIVENESS).hal_info();
+        let info = self.hal.with_deadline(chibio_rpc::deadlines::LIVENESS).hal_info();
         let mut h = lock(&self.hal_child);
-        let Some(pid) = h.proc.as_ref().map(Proc::pid) else {
-            return;
-        };
-        match health {
-            Ok(health) => {
+        let Some(pid) = h.proc.as_ref().map(Proc::pid) else { return };
+        match info {
+            Ok(info) => {
                 h.failures = 0;
                 h.term_sent = None;
                 if !h.ready {
                     h.ready = true;
                     h.state = ProcessState::Running { pid };
-                    tracing::info!(
-                        pid,
-                        backend = ?health.backend,
-                        "chibio-hal ready"
-                    );
-                    if health.version != VERSION {
-                        tracing::warn!(
-                            "chibio-hal version {} differs from ours ({VERSION})",
-                            health.version
-                        );
+                    tracing::info!(pid, backend = ?info.backend, "chibio-hal ready");
+                    if info.version != VERSION {
+                        tracing::warn!("chibio-hal version {} differs from ours ({VERSION})", info.version);
                     }
                     self.rescan_requested.store(true, Ordering::SeqCst);
                 }
             }
             Err(e) => {
+                let h = &mut *h;
                 if h.ready {
                     h.failures += 1;
-                    tracing::warn!(
-                        "chibio-hal health failed ({}/{}): {e}",
-                        h.failures,
-                        self.cfg.max_poll_failures
-                    );
+                    tracing::warn!("chibio-hal liveness failed ({}/{}): {e}", h.failures, self.cfg.max_poll_failures);
                     if h.failures >= self.cfg.max_poll_failures {
-                        let h = &mut *h;
-                        signal_unresponsive(
-                            "chibio-hal",
-                            h.proc.as_ref(),
-                            &mut h.term_sent,
-                            self.cfg.stop_grace,
-                        );
+                        signal_unresponsive("chibio-hal", h.proc.as_ref(), &mut h.term_sent, self.cfg.stop_grace);
                     }
                 } else if h.spawned_at.elapsed() > self.cfg.hal_ready_timeout {
                     tracing::error!("chibio-hal not ready after {:?}", self.cfg.hal_ready_timeout);
-                    let h = &mut *h;
-                    signal_unresponsive(
-                        "chibio-hal",
-                        h.proc.as_ref(),
-                        &mut h.term_sent,
-                        self.cfg.stop_grace,
-                    );
+                    signal_unresponsive("chibio-hal", h.proc.as_ref(), &mut h.term_sent, self.cfg.stop_grace);
                 }
             }
         }
     }
 
     // -----------------------------------------------------------------
-    // Datastore
+    // Datalogger (non-real-time)
     // -----------------------------------------------------------------
 
     fn ds_args(&self) -> Vec<String> {
@@ -616,162 +594,82 @@ impl Supervisor {
         ]
     }
 
-    fn ds_ready(&self) -> bool {
+    pub(crate) fn ds_ready(&self) -> bool {
         lock(&self.ds_child).ready
     }
 
     fn ds_loop(self: Arc<Self>) {
+        // Start order: the HAL first.
+        while !self.stopping() && !self.hal_started.load(Ordering::SeqCst) {
+            std::thread::sleep(TICK);
+        }
         while !self.stopping() {
             self.ds_tick();
             std::thread::sleep(TICK);
         }
     }
 
-    /// As [`hal_tick`](Self::hal_tick) for the datastore: exit, (re)spawn or
-    /// adoption, `health`; then the current experiment is opened in a
-    /// datastore that does not have it yet.
+    /// Exit, (re)spawn, liveness: a non-real-time child is stopped only by
+    /// its exit or when its `health` has not answered for
+    /// `nonrt_liveness_timeout`.
     fn ds_tick(&self) {
         let _op = lock(&self.ds_op);
         if self.stopping() {
             return;
         }
         let now = Instant::now();
-        let poll_due;
-        {
-            let mut guard = lock(&self.ds_child);
-            let d = &mut *guard;
-            if let Some(desc) = d.proc.as_mut().and_then(Proc::try_exited) {
-                let delay = d.backoff.next_delay(d.spawned_at.elapsed());
-                tracing::error!("chibio-datastore exited ({desc}); respawning in {delay:?}");
-                d.proc = None;
-                d.ready = false;
-                d.opened = None;
-                d.next_spawn = now + delay;
-                d.state = ProcessState::Restarting {
-                    attempt: d.backoff.attempt,
-                    next_in_s: delay.as_secs_f64(),
-                    last_exit: desc,
-                };
+        let poll_due = {
+            let mut d = lock(&self.ds_child);
+            if d.reap("chibio-datalogger", now) {
+                *lock(&self.exp.opened) = None;
             }
             if d.proc.is_none() && now >= d.next_spawn {
-                // One datastore per socket directory: it holds its lock for
-                // its whole life, so the holder is the one to adopt.
-                let lock_path = self.cfg.socket_dir.join("datastore.lock");
-                let adopt = chibio_cq::pidlock::holder(&lock_path)
-                    .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-datastore")));
-                let spawned = match adopt {
-                    Some(pid) => {
-                        tracing::info!(pid, "adopting the running chibio-datastore");
-                        Ok(Proc::adopt(pid))
-                    }
-                    None => {
-                        let bin = self.cfg.bin_dir.join("chibio-datastore");
-                        let args = self.ds_args();
-                        tracing::info!("spawning {} {}", bin.display(), args.join(" "));
-                        Proc::spawn(&bin, &args)
-                    }
-                };
-                match spawned {
-                    Ok(p) => {
-                        d.state = ProcessState::Starting;
-                        d.proc = Some(p);
-                        d.spawned_at = now;
-                        d.failures = 0;
-                        d.term_sent = None;
-                        d.last_poll = None;
-                    }
-                    Err(e) => {
-                        let delay = d.backoff.next_delay(Duration::ZERO);
-                        tracing::error!("cannot spawn chibio-datastore: {e}; retrying in {delay:?}");
-                        d.next_spawn = now + delay;
-                        d.state = ProcessState::Restarting {
-                            attempt: d.backoff.attempt,
-                            next_in_s: delay.as_secs_f64(),
-                            last_exit: format!("spawn failed: {e}"),
-                        };
-                    }
+                let res = self.spawn_child("chibio-datalogger", &self.ds_args());
+                d.spawned("chibio-datalogger", res, now);
+                if d.proc.is_some() {
+                    self.ds_started.store(true, Ordering::SeqCst);
                 }
             }
-            let interval = if d.ready { self.cfg.ping_interval } else { Duration::from_millis(500) };
-            poll_due = d.proc.is_some() && d.last_poll.is_none_or(|t| t.elapsed() >= interval);
-            if poll_due {
-                d.last_poll = Some(now);
-            }
+            d.poll_due(self.cfg.ping_interval, now)
+        };
+        if !poll_due {
+            return;
         }
-        if poll_due {
-            let health = self
-                .datastore
-                .with_options(chibio_cq::service::CallOptions {
-                    deadline: Some(chibio_rpc::deadlines::LIVENESS),
-                    ..Default::default()
-                })
-                .health();
-            let mut d = lock(&self.ds_child);
-            let Some(pid) = d.proc.as_ref().map(Proc::pid) else {
-                return;
-            };
-            match health {
-                Ok(_) => {
-                    d.failures = 0;
-                    d.term_sent = None;
-                    if !d.ready {
-                        d.ready = true;
-                        d.state = ProcessState::Running { pid };
-                        tracing::info!(pid, "chibio-datastore ready");
-                    }
+        let health = self
+            .datalogger
+            .with_options(chibio_cq::service::CallOptions {
+                deadline: Some(chibio_rpc::deadlines::LIVENESS),
+                ..Default::default()
+            })
+            .health();
+        let mut d = lock(&self.ds_child);
+        let Some(pid) = d.proc.as_ref().map(Proc::pid) else { return };
+        let d = &mut *d;
+        match health {
+            Ok(_) => {
+                d.last_ok = Some(Instant::now());
+                d.term_sent = None;
+                if !d.ready {
+                    d.ready = true;
+                    d.state = ProcessState::Running { pid };
+                    tracing::info!(pid, "chibio-datalogger ready");
                 }
-                Err(e) => {
-                    let d = &mut *d;
-                    if d.ready {
-                        d.failures += 1;
-                        tracing::warn!(
-                            "chibio-datastore health failed ({}/{}): {e}",
-                            d.failures,
-                            self.cfg.max_poll_failures
-                        );
-                        if d.failures >= self.cfg.max_poll_failures {
-                            signal_unresponsive("chibio-datastore", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
-                        }
-                    } else if d.spawned_at.elapsed() > self.cfg.hal_ready_timeout {
-                        tracing::error!("chibio-datastore not ready after {:?}", self.cfg.hal_ready_timeout);
-                        signal_unresponsive("chibio-datastore", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
-                    }
+            }
+            Err(e) => {
+                let since = d.last_ok.unwrap_or(d.spawned_at);
+                let limit = if d.ready { self.cfg.nonrt_liveness_timeout } else { self.cfg.hal_ready_timeout };
+                tracing::debug!("chibio-datalogger health failed: {e}");
+                if since.elapsed() > limit {
+                    tracing::error!("chibio-datalogger has not answered for {limit:?}");
+                    signal_unresponsive("chibio-datalogger", d.proc.as_ref(), &mut d.term_sent, self.cfg.stop_grace);
                 }
             }
         }
-        self.ds_open_current();
-    }
-
-    /// Opens the current experiment in a ready datastore that has not got
-    /// it (a new or restarted one; the datastore also reopens the pointer's
-    /// experiment itself at start). Not while an experiment operation runs:
-    /// that one opens or closes it.
-    fn ds_open_current(&self) {
-        let Some(instance) = self.datastore.instance_id() else { return };
-        let Some(_r) = self.exp_read() else { return };
-        let folder = lock(&self.current).as_ref().map(|c| c.folder.clone());
-        let want = Some((instance, folder.clone()));
-        {
-            let d = lock(&self.ds_child);
-            if !d.ready || d.opened == want {
-                return;
-            }
-        }
-        if let Some(f) = &folder {
-            match self.datastore.open_experiment(f) {
-                Ok(()) => tracing::info!(folder = %f, "experiment open in the datastore"),
-                Err(e) => {
-                    tracing::warn!(folder = %f, "opening the experiment in the datastore: {e} (retrying)");
-                    return;
-                }
-            }
-        }
-        lock(&self.ds_child).opened = want;
     }
 
     /// `publish_system` whenever the health or the reactor list changed (the
     /// supervisor's uptime aside), at most every
-    /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datastore.
+    /// [`SYSTEM_PUBLISH_INTERVAL`]; again in full to a restarted datalogger.
     fn publish_loop(self: Arc<Self>) {
         let mut sent: Option<(SystemHealth, Option<u64>)> = None;
         while !self.stopping() {
@@ -789,15 +687,15 @@ impl Supervisor {
             let health = self.health_now();
             let mut key = health.clone();
             key.supervisor_uptime_s = 0.0;
-            let instance = self.datastore.instance_id();
+            let instance = self.datalogger.instance_id();
             if sent.as_ref().is_some_and(|(k, i)| *k == key && *i == instance && instance.is_some()) {
                 continue;
             }
             let p = SystemPublish { reactors: health.reactors.clone(), health };
-            sent = match self.datastore.publish_system(&p) {
+            sent = match self.datalogger.publish_system(&p) {
                 // The send learned the instance from the hello's answer:
                 // one that only shows now gets the next send as well.
-                Ok(()) => (self.datastore.instance_id() == instance).then_some((key, instance)),
+                Ok(()) => (self.datalogger.instance_id() == instance).then_some((key, instance)),
                 Err(e) => {
                     tracing::debug!("publishing the system state: {e}");
                     None
@@ -857,31 +755,10 @@ impl Supervisor {
                 continue;
             }
             tracing::info!(device = %d.device_id, slot = ?d.slot, "new device: starting its reactor process");
-            let socket = chibio_rpc::reactor_socket(&self.cfg.socket_dir, &d.device_id);
-            let now = Instant::now();
-            let child = Arc::new(ReactorChild {
-                device: d.device_id.clone(),
-                client: ReactorClient::with_runtime(&socket, self.rt.clone()),
-                socket,
-                op: Mutex::new(()),
-                inner: Mutex::new(ReactorInner {
-                    proc: None,
-                    state: ProcessState::Stopped,
-                    backoff: Backoff::new(self.cfg.max_backoff),
-                    next_spawn: now,
-                    spawned_at: now,
-                    failures: 0,
-                    term_sent: None,
-                    last_poll: None,
-                    last_status: None,
-                    version_checked: false,
-                }),
-            });
+            let child = Arc::new(ReactorChild::new(&d.device_id, &self.cfg.socket_dir, &self.rt, self.cfg.max_backoff));
             reactors.insert(d.device_id.clone(), child.clone());
             let s = self.clone();
-            spawn_thread(&format!("sup-r-{}", short(&d.device_id)), move || {
-                s.reactor_loop(child)
-            });
+            spawn_thread(&format!("sup-r-{}", short(&d.device_id)), move || s.reactor_loop(child));
         }
     }
 
@@ -890,17 +767,16 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn reactor_args(&self, device: &DeviceId) -> Vec<String> {
-        let a = vec![
+        // No script directory: reactors read their scripts from the
+        // experiment's copy of the library.
+        vec![
             "--device".to_string(),
             device.to_string(),
             "--socket-dir".into(),
             self.cfg.socket_dir.display().to_string(),
             "--data-dir".into(),
             self.cfg.data_dir.display().to_string(),
-        ];
-        // No script directory: reactors read their scripts from the
-        // experiment's copy of the library.
-        a
+        ]
     }
 
     /// Releases every lease of `device` before a new process takes over
@@ -916,22 +792,17 @@ impl Supervisor {
         }
     }
 
-    /// Adopts the process holding the device's reactor lock (alive even if
-    /// it does not answer yet, e.g. while joining a long experiment), else
-    /// spawns a new one. Never two processes for one device.
+    /// Spawns the device's reactor process. Never two processes for one
+    /// device: while something holds the device's lock (a process that
+    /// hasn't finished exiting) it fails, and is retried with back-off.
     fn spawn_reactor(&self, r: &ReactorChild) -> std::io::Result<Proc> {
-        let lock = chibio_rpc::reactor_lock(&self.cfg.socket_dir, &r.device);
-        if let Some(pid) = chibio_rpc::pidlock::holder(&lock)
-            .filter(|pid| proc_cmdline(*pid).is_some_and(|c| c.contains("chibio-reactor")))
-        {
-            tracing::info!(device = %r.device, pid, "adopting the running reactor process");
-            return Ok(Proc::adopt(pid));
+        let lock_path = chibio_rpc::reactor_lock(&self.cfg.socket_dir, &r.device);
+        if let Some(pid) = chibio_rpc::pidlock::holder(&lock_path) {
+            return Err(std::io::Error::other(format!("the reactor lock is still held (pid {pid})")));
         }
         self.force_release(&r.device);
-        let bin = self.cfg.bin_dir.join("chibio-reactor");
         let args = self.reactor_args(&r.device);
-        tracing::info!(device = %r.device, "spawning {} {}", bin.display(), args.join(" "));
-        Proc::spawn(&bin, &args)
+        self.spawn_child("chibio-reactor", &args)
     }
 
     fn reactor_loop(self: Arc<Self>, r: Arc<ReactorChild>) {
@@ -956,13 +827,11 @@ impl Supervisor {
                 tracing::error!(device = %r.device, "reactor process exited ({desc}); respawning in {d:?}");
                 i.proc = None;
                 i.next_spawn = now + d;
-                i.state = ProcessState::Restarting {
-                    attempt: i.backoff.attempt,
-                    next_in_s: d.as_secs_f64(),
-                    last_exit: desc,
-                };
+                i.state = ProcessState::Restarting { attempt: i.backoff.attempt, next_in_s: d.as_secs_f64(), last_exit: desc };
+                self.presence.notify(&r.device, PresenceState::Gone);
             }
-            if i.proc.is_none() && now >= i.next_spawn {
+            // Start order: the datalogger first.
+            if i.proc.is_none() && now >= i.next_spawn && self.ds_started.load(Ordering::SeqCst) {
                 drop(i);
                 let res = self.spawn_reactor(r);
                 i = lock(&r.inner);
@@ -1002,167 +871,65 @@ impl Supervisor {
             return;
         }
         // Liveness is decided by `ping`, which the reactor answers from
-        // memory, without the HAL and without the status lock. `status()`
-        // can block behind the adapter's HAL calls, so
-        // its failure must not count towards killing a healthy process.
+        // memory, without the HAL.
         let ping = r.client.with_deadline(chibio_rpc::deadlines::LIVENESS).ping();
-        let mut alive = false;
-        {
-            let mut i = lock(&r.inner);
-            let Some(pid) = i.proc.as_ref().map(Proc::pid) else {
-                return;
-            };
-            match &ping {
-                Ok(p) => {
-                    alive = true;
-                    i.failures = 0;
-                    i.term_sent = None;
-                    if !matches!(i.state, ProcessState::Running { .. }) {
-                        tracing::info!(device = %r.device, pid, "reactor process up");
-                        i.state = ProcessState::Running { pid };
-                    }
-                    if !std::mem::replace(&mut i.version_checked, true) && p.version != VERSION {
-                        tracing::warn!(device = %r.device, "chibio-reactor version {} differs from ours ({VERSION})", p.version);
-                    }
+        let mut i = lock(&r.inner);
+        let Some(pid) = i.proc.as_ref().map(Proc::pid) else { return };
+        match &ping {
+            Ok(p) => {
+                i.failures = 0;
+                i.term_sent = None;
+                if !matches!(i.state, ProcessState::Running { .. }) {
+                    tracing::info!(device = %r.device, pid, "reactor process up");
+                    i.state = ProcessState::Running { pid };
+                    self.presence.notify(&r.device, PresenceState::Present);
                 }
-                Err(e) => {
-                    let i = &mut *i;
-                    let unresponsive = if matches!(i.state, ProcessState::Running { .. }) {
-                        i.failures += 1;
-                        tracing::warn!(device = %r.device, "ping failed ({}/{}): {e}", i.failures, self.cfg.max_poll_failures);
-                        i.failures >= self.cfg.max_poll_failures
-                    } else {
-                        i.spawned_at.elapsed() > self.cfg.reactor_ready_timeout
-                    };
-                    if unresponsive {
-                        signal_unresponsive(
-                            &format!("reactor process of {}", r.device),
-                            i.proc.as_ref(),
-                            &mut i.term_sent,
-                            self.cfg.stop_grace,
-                        );
-                    }
+                if !std::mem::replace(&mut i.version_checked, true) && p.version != VERSION {
+                    tracing::warn!(device = %r.device, "chibio-reactor version {} differs from ours ({VERSION})", p.version);
                 }
             }
-        }
-        if alive {
-            // For reconciliation only: a failure here says nothing about
-            // the process's health.
-            match r.client.with_deadline(chibio_rpc::deadlines::LIVENESS).status() {
-                Ok(st) => {
-                    lock(&r.inner).last_status = Some(st.clone());
-                    self.reconcile(r, &st);
-                }
-                Err(e) => {
-                    tracing::debug!(device = %r.device, "status failed (not counted): {e}");
+            Err(e) => {
+                let i = &mut *i;
+                let unresponsive = if matches!(i.state, ProcessState::Running { .. }) {
+                    i.failures += 1;
+                    tracing::warn!(device = %r.device, "ping failed ({}/{}): {e}", i.failures, self.cfg.max_poll_failures);
+                    i.failures >= self.cfg.max_poll_failures
+                } else {
+                    i.spawned_at.elapsed() > self.cfg.reactor_ready_timeout
+                };
+                if unresponsive {
+                    signal_unresponsive(
+                        &format!("reactor process of {}", r.device),
+                        i.proc.as_ref(),
+                        &mut i.term_sent,
+                        self.cfg.stop_grace,
+                    );
                 }
             }
         }
     }
 
-    /// Brings the process's experiment in line with the current one, and
-    /// refreshes the cached device list when a device joined.
-    fn reconcile(&self, r: &ReactorChild, st: &ReactorStatus) {
-        if st.joined {
-            if let Some(e) = &st.experiment {
-                self.note_joined(&e.folder, &r.device);
-            }
-        }
-        let Some(_g) = self.exp_read() else {
-            return;
-        };
-        let current = lock(&self.current).clone();
-        match (&current, &st.experiment) {
-            (Some(c), e) if e.as_ref().map(|e| &e.folder) != Some(&c.folder) => {
-                tracing::info!(device = %r.device, experiment = %c.folder, "telling the reactor to join the current experiment");
-                if let Err(e) = r.client.join_experiment(self.exp_ref(c)) {
-                    tracing::warn!(device = %r.device, "join_experiment failed: {e}");
-                }
-            }
-            (None, Some(e)) => {
-                tracing::info!(device = %r.device, experiment = %e.folder, "the reactor still has an ended experiment: leave");
-                if let Err(e) = r.client.leave_experiment() {
-                    tracing::warn!(device = %r.device, "leave_experiment failed: {e}");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The read side of `exp_op`, or `None` while `create_experiment` /
-    /// `end_experiment` runs. A poisoned lock (a panicked writer) still
-    /// guards nothing, so it is not "busy".
-    fn exp_read(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        match self.exp_op.try_read() {
-            Ok(g) => Some(g),
-            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// A reactor reports `joined`: its first commit registered it in the
-    /// database; refresh the cached device list.
-    fn note_joined(&self, folder: &str, device: &DeviceId) {
-        let known = lock(&self.current)
-            .as_ref()
-            .is_none_or(|c| c.folder != folder || c.devices.contains(device));
-        if !known {
-            self.sync_devices(folder);
-        }
-    }
-
-    /// Re-reads the joined devices (and names) of the current experiment
-    /// from its database.
-    fn sync_devices(&self, folder: &str) {
-        let mut cur = lock(&self.current);
-        let Some(c) = cur.as_mut() else { return };
-        if c.folder != folder {
-            return;
-        }
-        match self.store.read_experiment(folder) {
-            Ok(e) => {
-                for d in e.devices.iter().filter(|d| !c.devices.contains(d)) {
-                    tracing::info!(device = %d, experiment = %folder, "device joined the experiment");
-                }
-                *c = e;
-            }
-            Err(e) => tracing::error!("reading {folder}: {e}"),
-        }
-    }
-
-    fn exp_ref(&self, e: &ExperimentFile) -> ExperimentRef {
-        ExperimentRef {
-            folder: e.folder.clone(),
-            path: self
-                .store
-                .layout()
-                .experiment_dir(&e.folder)
-                .display()
-                .to_string(),
-            name: e.name.clone(),
-        }
-    }
-
-    fn info(&self, e: ExperimentFile, current: bool) -> ExperimentInfo {
-        ExperimentInfo {
-            path: self
-                .store
-                .layout()
-                .experiment_dir(&e.folder)
-                .display()
-                .to_string(),
-            db_path: self.store.db_path(&e.folder).display().to_string(),
-            file: e,
-            current,
-        }
-    }
-
-    fn running_reactors(&self) -> Vec<Arc<ReactorChild>> {
+    /// The reactor processes that answered their `ping`.
+    pub(crate) fn running_reactors(&self) -> Vec<Arc<ReactorChild>> {
         lock(&self.reactors)
             .values()
-            .filter(|r| lock(&r.inner).proc.is_some())
+            .filter(|r| matches!(lock(&r.inner).state, ProcessState::Running { .. }))
             .cloned()
             .collect()
+    }
+
+    /// The reactor processes that exist (answering or not yet).
+    pub(crate) fn live_reactors(&self) -> Vec<Arc<ReactorChild>> {
+        lock(&self.reactors).values().filter(|r| lock(&r.inner).proc.is_some()).cloned().collect()
+    }
+
+    /// `presence_ping`: every running reactor's presence once more.
+    fn presence_ping(&self) {
+        let running = self.running_reactors();
+        tracing::info!(reactors = running.len(), "presence_ping: sending every running reactor's presence");
+        for r in running {
+            self.presence.notify(&r.device, PresenceState::Present);
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1170,44 +937,7 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn time_loop(self: Arc<Self>) {
-        let mut last_commit_scan = Instant::now();
-        let mut last_tick = Instant::now();
-        let mut wal_watch = WalWatch::new(WAL_ALERT_BYTES);
         while !self.stopping() {
-            if last_commit_scan.elapsed() >= Duration::from_secs(60) {
-                last_commit_scan = Instant::now();
-                let tick_due = last_tick.elapsed() >= self.cfg.wal_checkpoint_interval;
-                if tick_due {
-                    last_tick = Instant::now();
-                }
-                if let Some(c) = lock(&self.current).clone() {
-                    // The durability tick (every `wal_checkpoint_interval`,
-                    // 15 min): every process's commits become durable.
-                    if tick_due {
-                        match self.store.tick(&c.folder) {
-                            Ok(r) if r.busy => tracing::debug!("durability tick: busy ({} WAL frames)", r.wal_frames),
-                            Ok(r) => {
-                                // A reader that never ends its transaction keeps the WAL from
-                                // being reset: it grows until the disk is full.
-                                match wal_watch.observe(r.wal_live_bytes()) {
-                                    WalAlert::Raised(b) => tracing::error!(
-                                        "the WAL of {} is {} MB (limit {} MB) after the checkpoint: a reader holds \
-                                         it up (a hung history query or an external tool?)",
-                                        c.folder,
-                                        b >> 20,
-                                        wal_watch.limit >> 20
-                                    ),
-                                    WalAlert::Cleared => tracing::info!("the WAL of {} is back to normal", c.folder),
-                                    WalAlert::None => {}
-                                }
-                            }
-                            Err(e) => tracing::error!("durability tick: {e}"),
-                        }
-                    }
-                    let n = self.store.newest_commit_wall(&c.folder);
-                    lock(&self.trust).note_commit_wall(n);
-                }
-            }
             let ntp = self.ntp.synchronized();
             let ev = lock(&self.trust).update(ntp, self.clock.wall(), self.mono_ms());
             self.log_trust_events(&ev);
@@ -1220,28 +950,27 @@ impl Supervisor {
         }
     }
 
+    /// The newest commit time of the current experiment (from the interim
+    /// experiment code).
+    pub(crate) fn note_commit_wall(&self, newest: Option<EpochMs>) {
+        lock(&self.trust).note_commit_wall(newest);
+    }
+
+    pub(crate) fn trust_now(&self) -> ClockTrust {
+        lock(&self.trust).trust()
+    }
+
     fn log_trust_events(&self, ev: &[TrustEvent]) {
         for e in ev {
             match e {
-                TrustEvent::Changed { from, to } => {
-                    tracing::info!("clock trust: {from:?} -> {to:?}")
-                }
-                TrustEvent::Stepped {
-                    delta_ms,
-                    discrepancy: true,
-                } => tracing::warn!(
+                TrustEvent::Changed { from, to } => tracing::info!("clock trust: {from:?} -> {to:?}"),
+                TrustEvent::Stepped { delta_ms, discrepancy: true } => tracing::warn!(
                     delta_s = *delta_ms as f64 / 1000.0,
                     "clock_discrepancy: NTP corrected the user-confirmed time by {:.3} s (no data is rewritten)",
                     *delta_ms as f64 / 1000.0
                 ),
-                TrustEvent::Stepped {
-                    delta_ms,
-                    discrepancy: false,
-                } => {
-                    tracing::warn!(
-                        "the wall clock stepped by {:.3} s",
-                        *delta_ms as f64 / 1000.0
-                    )
+                TrustEvent::Stepped { delta_ms, discrepancy: false } => {
+                    tracing::warn!("the wall clock stepped by {:.3} s", *delta_ms as f64 / 1000.0)
                 }
                 TrustEvent::NtpBeforeCommit { wall, newest } => tracing::warn!(
                     "NTP reports synchronisation, but the wall clock ({}) is before the newest checkpoint ({}): \
@@ -1257,50 +986,27 @@ impl Supervisor {
         lock(&self.trust).status(self.clock.wall())
     }
 
-    fn apply_confirmation(&self, now: EpochMs) -> ControlResult<TimeStatus> {
+    pub(crate) fn apply_confirmation(&self, now: EpochMs) -> ControlResult<TimeStatus> {
         let mut t = lock(&self.trust);
         if t.trust().is_trusted() {
             tracing::info!(trust = ?t.trust(), "confirm_time ignored: the clock is already trusted");
             return Ok(t.status(self.clock.wall()));
         }
         if now < MIN_PLAUSIBLE_WALL || now > MAX_PLAUSIBLE_WALL {
-            return Err(ControlError::InvalidArgument {
-                message: format!("implausible time {} ms", now.0),
-            });
+            return Err(ControlError::InvalidArgument { message: format!("implausible time {} ms", now.0) });
         }
         let before = self.clock.wall();
         if self.cfg.set_system_clock {
-            self.clock
-                .set_system_time(now)
-                .map_err(|e| ControlError::Internal {
-                    message: e.to_string(),
-                })?;
+            self.clock.set_system_time(now).map_err(|e| ControlError::Internal { message: e.to_string() })?;
         } else {
             tracing::warn!("--no-set-system-clock: the system clock is NOT set");
         }
         t.confirm_user(now, self.mono_ms());
-        tracing::info!(
-            confirmed = now.0,
-            previous = before.0,
-            delta_s = now.seconds_since(before),
-            "time confirmed by the user"
-        );
+        tracing::info!(confirmed = now.0, previous = before.0, delta_s = now.seconds_since(before), "time confirmed by the user");
         if let Some(b) = boot_id() {
-            let path = Self::confirmation_path(self.store.layout());
-            let f = ConfirmationFile {
-                boot_id: b,
-                confirmed_at: now,
-            };
-            let res = self
-                .store
-                .io()
-                .create_dir_all(&self.store.layout().root_state_dir())
-                .and_then(|()| {
-                    self.store
-                        .io()
-                        .write_atomic(&path, &serde_json::to_vec_pretty(&f).unwrap_or_default())
-                });
-            if let Err(e) = res {
+            let path = self.exp.confirmation_path();
+            let f = ConfirmationFile { boot_id: b, confirmed_at: now };
+            if let Err(e) = self.exp.write_state_file(&path, &serde_json::to_vec_pretty(&f).unwrap_or_default()) {
                 tracing::warn!("writing {}: {e}", path.display());
             }
         }
@@ -1311,8 +1017,10 @@ impl Supervisor {
     // Shutdown
     // -----------------------------------------------------------------
 
-    /// SIGTERM path: reactors stop (they checkpoint), then the HAL
-    /// (all-off, watchdog stop).
+    /// SIGTERM path, in the reverse start order (proposal 7): the reactors
+    /// (each sends its final records and a commit), the datalogger (it
+    /// writes what still arrives, then exits), the HAL (all-off, watchdog
+    /// low). The manager comes first from WP7 on.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         let reactors: Vec<Arc<ReactorChild>> = lock(&self.reactors).values().cloned().collect();
@@ -1330,23 +1038,25 @@ impl Supervisor {
         std::thread::scope(|s| {
             for (dev, p) in procs.iter_mut() {
                 s.spawn(move || {
-                    let d = p.wait_timeout(Duration::from_secs(45)).unwrap_or_else(|| {
-                        tracing::warn!(device = %dev, "reactor process did not stop in 45 s: SIGKILL");
+                    let d = p.wait_timeout(REACTOR_STOP).unwrap_or_else(|| {
+                        tracing::warn!(device = %dev, "reactor process did not stop in {REACTOR_STOP:?}: SIGKILL");
                         p.kill()
                     });
                     tracing::info!(device = %dev, "reactor process stopped ({d})");
                 });
             }
         });
-        // The datastore after the reactors (it commits their final
-        // checkpoints), before the HAL.
+        for (dev, _) in &procs {
+            self.presence.notify(dev, PresenceState::Gone);
+        }
+        self.presence.stop();
         {
             let _op = lock(&self.ds_op);
             let mut d = lock(&self.ds_child);
             if let Some(mut p) = d.proc.take() {
-                tracing::info!(pid = p.pid(), "stopping chibio-datastore");
-                let desc = p.terminate(Duration::from_secs(30));
-                tracing::info!("chibio-datastore stopped ({desc})");
+                tracing::info!(pid = p.pid(), "stopping chibio-datalogger");
+                let desc = p.terminate(DATALOGGER_STOP);
+                tracing::info!("chibio-datalogger stopped ({desc})");
             }
             d.state = ProcessState::Stopped;
             d.ready = false;
@@ -1355,41 +1065,42 @@ impl Supervisor {
         let mut h = lock(&self.hal_child);
         if let Some(mut p) = h.proc.take() {
             tracing::info!(pid = p.pid(), "stopping chibio-hal");
-            let d = p.terminate(Duration::from_secs(30));
+            let d = p.terminate(HAL_STOP);
             tracing::info!("chibio-hal stopped ({d})");
         }
         h.state = ProcessState::Stopped;
         h.ready = false;
         drop(h);
-        // The reactors have committed their final checkpoints: make them
-        // durable and truncate the WAL.
-        self.store.close();
+        self.exp.close();
     }
 
+    // -----------------------------------------------------------------
+    // The published system state (phase A's `publish_system`)
+    // -----------------------------------------------------------------
+
     fn list_reactors_now(&self) -> Vec<ReactorEntry> {
-        let names = lock(&self.current).as_ref().map(|c| c.reactor_names.clone()).unwrap_or_default();
+        let names = self.exp.names();
         let reactors: Vec<Arc<ReactorChild>> = lock(&self.reactors).values().cloned().collect();
         reactors.iter().map(|r| self.reactor_entry(r, &names)).collect()
     }
 
-    /// `ControlService::health` (also what goes to the datastore).
+    /// What goes to the datalogger.
     fn health_now(&self) -> SystemHealth {
-        // Well inside the caller's deadline, so a hung HAL shows up as "HAL
-        // not reachable" instead of a timeout of this call.
+        // Well inside the publish interval, so a hung HAL shows up as "HAL
+        // not reachable".
         let (hal, hal_info) = if self.hal_ready() {
             let c = self.hal.with_deadline(Duration::from_secs(5));
             (hal_health(&c), c.hal_info().ok())
         } else {
             (None, None)
         };
-        let experiment = lock(&self.current).clone().map(|e| self.info(e, true));
         SystemHealth {
             hal_process: lock(&self.hal_child).state.clone(),
             hal,
             hal_info,
             reactors: self.list_reactors_now(),
             time: self.time_status_now(),
-            experiment,
+            experiment: self.exp.current_info(),
             supervisor_uptime_s: self.started.elapsed().as_secs_f64(),
             version: VERSION.to_string(),
         }
@@ -1397,17 +1108,23 @@ impl Supervisor {
 
     fn reactor_entry(&self, r: &ReactorChild, names: &BTreeMap<DeviceId, String>) -> ReactorEntry {
         let info = lock(&self.hal_devices).get(&r.device).cloned();
-        let i = lock(&r.inner);
+        let process = lock(&r.inner).state.clone();
         ReactorEntry {
             device_id: r.device.clone(),
             slot: info.as_ref().map(|d| d.slot),
             name: names.get(&r.device).cloned(),
             hal_state: info.map_or(DeviceState::Absent, |d| d.state),
-            process: i.state.clone(),
+            process,
             socket: r.socket.display().to_string(),
-            run_state: i.last_status.as_ref().map(|s| s.run_state.clone()),
+            run_state: self.exp.run_state(&r.device),
         }
     }
+}
+
+fn load_confirmation(path: &Path) -> Option<EpochMs> {
+    let bytes = std::fs::read(path).ok()?;
+    let f: ConfirmationFile = serde_json::from_slice(&bytes).ok()?;
+    (Some(&f.boot_id) == boot_id().as_ref()).then_some(f.confirmed_at)
 }
 
 /// The HAL's health, all its pages in one (`SystemHealth::hal`); `None`
@@ -1426,7 +1143,7 @@ fn hal_health(hal: &HalClient) -> Option<HalHealth> {
 
 /// The pid of the process serving the HAL socket `path` (a command-queue
 /// socket), if one does.
-fn hal_peer_pid(path: &std::path::Path) -> Option<u32> {
+fn hal_peer_pid(path: &Path) -> Option<u32> {
     use std::os::fd::AsFd;
     let fd = chibio_cq::sock::connect(path, Duration::from_millis(100), 4096).ok()?;
     chibio_cq::sock::peer_pid(fd.as_fd()).filter(|&p| p > 0)
@@ -1438,54 +1155,7 @@ fn short(d: &DeviceId) -> String {
 }
 
 fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(f)
-        .expect("spawning a supervisor thread");
-}
-
-/// Raises the alert when the live WAL size crosses the limit (once, and
-/// again after it has been back below it), and reports the recovery.
-struct WalWatch {
-    limit: u64,
-    over: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum WalAlert {
-    None,
-    Raised(u64),
-    Cleared,
-}
-
-impl WalWatch {
-    fn new(limit: u64) -> Self {
-        WalWatch { limit, over: false }
-    }
-
-    fn observe(&mut self, live_bytes: u64) -> WalAlert {
-        match (self.over, live_bytes > self.limit) {
-            (false, true) => {
-                self.over = true;
-                WalAlert::Raised(live_bytes)
-            }
-            (true, false) => {
-                self.over = false;
-                WalAlert::Cleared
-            }
-            _ => WalAlert::None,
-        }
-    }
-}
-
-fn validate_name(name: &str, max: usize, what: &str) -> ControlResult<()> {
-    let n = name.chars().count();
-    if n == 0 || n > max || name.trim().is_empty() || name.chars().any(char::is_control) {
-        return Err(ControlError::InvalidArgument {
-            message: format!("{what} must be 1-{max} printable characters"),
-        });
-    }
-    Ok(())
+    std::thread::Builder::new().name(name.to_string()).spawn(f).expect("spawning a supervisor thread");
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,21 +1166,16 @@ fn validate_name(name: &str, max: usize, what: &str) -> ControlResult<()> {
 pub struct Served(pub Arc<Supervisor>);
 
 impl ControlService for Served {
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
-        Ok(self.0.list_reactors_now())
-    }
-
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         if !self.0.hal_ready() {
-            return Err(ControlError::Unavailable {
-                message: "the HAL is not running".into(),
-            });
+            return Err(ControlError::Unavailable { message: "the HAL is not running".into() });
         }
         self.0.do_rescan().map_err(hal_err)
     }
 
-    fn health(&self) -> ControlResult<SystemHealth> {
-        Ok(self.0.health_now())
+    fn presence_ping(&self) -> ControlResult<()> {
+        self.0.presence_ping();
+        Ok(())
     }
 
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
@@ -1518,13 +1183,9 @@ impl ControlService for Served {
         let r = lock(&s.reactors)
             .get(device)
             .cloned()
-            .ok_or_else(|| ControlError::NotFound {
-                what: format!("reactor process for {device}"),
-            })?;
+            .ok_or_else(|| ControlError::NotFound { what: format!("reactor process for {device}") })?;
         if s.stopping() {
-            return Err(ControlError::InvalidState {
-                message: "the supervisor is shutting down".into(),
-            });
+            return Err(ControlError::InvalidState { message: "the supervisor is shutting down".into() });
         }
         let _op = lock(&r.op);
         let old = lock(&r.inner).proc.take();
@@ -1533,6 +1194,7 @@ impl ControlService for Served {
             let d = p.terminate(s.cfg.stop_grace);
             if p.try_exited().is_some() {
                 tracing::info!(device = %device, "reactor process stopped ({d})");
+                s.presence.notify(device, PresenceState::Gone);
             } else {
                 // Never a second process for the device: keep watching this
                 // one (the poll loop handles its eventual exit).
@@ -1543,15 +1205,7 @@ impl ControlService for Served {
                 });
             }
         }
-        // The lock is still held by a process we do not own, or by
-        // something the old process left behind: do not adopt or duplicate.
-        let lock_path = chibio_rpc::reactor_lock(&s.cfg.socket_dir, device);
-        let res = match chibio_rpc::pidlock::holder(&lock_path) {
-            Some(pid) => Err(std::io::Error::other(format!(
-                "the reactor lock is still held (pid {pid})"
-            ))),
-            None => s.spawn_reactor(&r),
-        };
+        let res = s.spawn_reactor(&r);
         let mut i = lock(&r.inner);
         i.backoff.reset();
         match res {
@@ -1566,14 +1220,8 @@ impl ControlService for Served {
             }
             Err(e) => {
                 i.next_spawn = Instant::now() + Duration::from_secs(1);
-                i.state = ProcessState::Restarting {
-                    attempt: 1,
-                    next_in_s: 1.0,
-                    last_exit: format!("spawn failed: {e}"),
-                };
-                Err(ControlError::Internal {
-                    message: format!("restarting chibio-reactor: {e}"),
-                })
+                i.state = ProcessState::Restarting { attempt: 1, next_in_s: 1.0, last_exit: format!("spawn failed: {e}") };
+                Err(ControlError::Internal { message: format!("restarting chibio-reactor: {e}") })
             }
         }
     }
@@ -1587,243 +1235,47 @@ impl ControlService for Served {
     }
 
     fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()> {
-        if let Some(n) = &name {
-            validate_name(n, 40, "a reactor name")?;
-        }
-        let s = &self.0;
-        let mut cur = lock(&s.current);
-        let c = cur.as_mut().ok_or(ControlError::NoExperiment)?;
-        *c = s
-            .store
-            .set_reactor_name(&c.folder, device, name.as_deref())
-            .map_err(io_err)?;
-        Ok(())
+        self.0.exp.set_reactor_name(device, name)
     }
 
     fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        let s = &self.0;
-        validate_name(&request.name, 200, "an experiment name")?;
-        let _w = s.exp_op.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = s.store.current_experiment().map_err(io_err)? {
-            return Err(ControlError::ExperimentActive { folder: c.folder });
-        }
-        if let Some(t) = request.confirm_time {
-            s.apply_confirmation(t)?;
-        }
-        let trust = lock(&s.trust).trust();
-        if !trust.is_trusted() {
-            return Err(ControlError::ClockUnconfirmed);
-        }
-        let created = s.clock.wall();
-        let mut exp = s
-            .store
-            .create_experiment(&request.name, created, trust, BTreeMap::new(), s.library.roots(), &|root, path| {
-                s.library.describe(root, path)
-            })
-            .map_err(io_err)?;
-        if let Some(c) = &request.default_config {
-            exp = s.store.set_default_config(&exp.folder, c).map_err(io_err)?;
-        }
-        s.store.set_current(&exp.folder, created).map_err(io_err)?;
-        *lock(&s.current) = Some(exp.clone());
-        tracing::info!(folder = %exp.folder, name = %exp.name, "experiment created");
-        // Before the reactors join: their `open` needs it. A datastore that
-        // is down gets it when it is back (`ds_open_current`); the reactors
-        // retry their `open` until then.
-        match s.datastore.open_experiment(&exp.folder) {
-            Ok(()) => {
-                let instance = s.datastore.instance_id();
-                lock(&s.ds_child).opened = instance.map(|i| (i, Some(exp.folder.clone())));
-            }
-            Err(e) => tracing::warn!(folder = %exp.folder, "opening the experiment in the datastore: {e} (retrying)"),
-        }
-        let r = s.exp_ref(&exp);
-        let reactors = s.running_reactors();
-        std::thread::scope(|sc| {
-            for rc in &reactors {
-                let r = r.clone();
-                sc.spawn(move || {
-                    // Inside the caller's DEFAULT deadline (30 s); a
-                    // slower join is finished by the reconciliation poll.
-                    if let Err(e) = rc.client.with_deadline(Duration::from_secs(10)).join_experiment(r) {
-                        tracing::warn!(device = %rc.device, "join_experiment failed: {e} (will retry)");
-                    }
-                });
-            }
-        });
-        Ok(s.info(exp, true))
+        self.0.exp.create_experiment(&self.0, request)
     }
 
     fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
-        let s = &self.0;
-        Ok(lock(&s.current).clone().map(|e| s.info(e, true)))
+        self.0.exp.current_experiment()
     }
 
     fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
-        let s = &self.0;
-        let cur = lock(&s.current).as_ref().map(|c| c.folder.clone());
-        let mut v: Vec<ExperimentInfo> = s
-            .store
-            .list_experiments()
-            .into_iter()
-            .map(|e| {
-                let is = cur.as_deref() == Some(e.folder.as_str());
-                s.info(e, is)
-            })
-            .collect();
-        v.reverse();
-        Ok(v)
+        self.0.exp.list_experiments()
     }
 
     fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
-        let s = &self.0;
-        let _w = s.exp_op.write().unwrap_or_else(|e| e.into_inner());
-        let cur = s
-            .store
-            .current_experiment()
-            .map_err(io_err)?
-            .ok_or(ControlError::NoExperiment)?;
-        tracing::info!(folder = %cur.folder, "ending the experiment");
-        let reactors = s.running_reactors();
-        let errors: Vec<String> = std::thread::scope(|sc| {
-            let hs: Vec<_> = reactors
-                .iter()
-                .map(|rc| sc.spawn(move || (rc.device.clone(), rc.client.leave_experiment())))
-                .collect();
-            hs.into_iter()
-                .filter_map(|h| match h.join() {
-                    Ok((_, Ok(()))) => None,
-                    Ok((d, Err(ControlError::Unavailable { message }))) => {
-                        tracing::warn!(device = %d, "leave_experiment: process unreachable ({message}); continuing");
-                        None
-                    }
-                    Ok((d, Err(e))) => Some(format!("{d}: {e}")),
-                    Err(_) => Some("a leave_experiment thread panicked".into()),
-                })
-                .collect()
-        });
-        if !errors.is_empty() {
-            return Err(ControlError::Internal {
-                message: format!(
-                    "leave_experiment failed ({}); the experiment is still current",
-                    errors.join("; ")
-                ),
-            });
-        }
-        // The reactors have recorded their final state: the datastore
-        // commits what it holds and stops taking records; then complete the
-        // device list, mark the experiment ended, clear the pointer.
-        s.datastore.close_experiment(&cur.folder).map_err(|e| {
-            ControlError::Unavailable {
-                message: format!("closing the experiment in the datastore: {e}; the experiment is still current"),
-            }
-        })?;
-        lock(&s.ds_child).opened = None;
-        *lock(&s.current) = Some(cur.experiment.clone());
-        s.sync_devices(&cur.folder);
-        // `current` guards every metadata write: a concurrent
-        // name change cannot interleave with the end.
-        let ended = {
-            let mut g = lock(&s.current);
-            let ended = s
-                .store
-                .end_experiment(&cur.folder, s.clock.wall())
-                .map_err(io_err)?;
-            s.store.clear_current().map_err(io_err)?;
-            *g = None;
-            ended
-        };
-        // A reactor process that (re)started meanwhile may have read the
-        // pointer before it was cleared: leave once more (best effort; the
-        // reconciliation poll catches the rest).
-        std::thread::scope(|sc| {
-            for rc in s.running_reactors() {
-                sc.spawn(move || {
-                    if let Err(e) = rc.client.with_deadline(Duration::from_secs(5)).leave_experiment() {
-                        tracing::debug!(device = %rc.device, "leave_experiment after the end: {e}");
-                    }
-                });
-            }
-        });
-        // Everything is committed: a truncating checkpoint leaves the
-        // ended experiment's database without a WAL.
-        s.store.close();
-        tracing::info!(folder = %ended.folder, devices = ended.devices.len(), "experiment ended");
-        Ok(s.info(ended, false))
+        self.0.exp.end_experiment(&self.0)
     }
 
     fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
-        let s = &self.0;
-        // `current` guards the metadata writes (as for the reactor names),
-        // including the end of the experiment.
-        let mut cur = lock(&s.current);
-        let current_folder = cur.as_ref().map(|c| c.folder.clone());
-        let folder = match experiment {
-            Some(f) => f,
-            None => current_folder.clone().ok_or(ControlError::NoExperiment)?,
-        };
-        let file = s.store.set_notes(&folder, &notes).map_err(io_err)?;
-        let is_current = current_folder.as_deref() == Some(folder.as_str());
-        if is_current {
-            *cur = Some(file.clone());
-        }
-        Ok(s.info(file, is_current))
+        self.0.exp.set_experiment_notes(experiment, notes)
     }
 
     fn delete_experiment(&self, experiment: String) -> ControlResult<()> {
-        let s = &self.0;
-        let _w = s.exp_op.write().unwrap_or_else(|e| e.into_inner());
-        // Also guards the metadata writes.
-        let cur = lock(&s.current);
-        if cur.as_ref().is_some_and(|c| c.folder == experiment) {
-            return Err(ControlError::InvalidState { message: "the current experiment cannot be deleted: end it first".into() });
-        }
-        s.store.delete_experiment(&experiment).map_err(io_err)?;
-        tracing::info!(folder = %experiment, "experiment deleted");
-        Ok(())
+        self.0.exp.delete_experiment(experiment)
     }
 
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<chibio_api::control::ExperimentState> {
-        let s = &self.0;
-        let current = lock(&s.current).as_ref().map(|c| c.folder.clone());
-        let folder = experiment.or(current).ok_or(ControlError::NoExperiment)?;
-        let db = s.store.checked_db_path(&folder).map_err(io_err)?;
-        let experiment = self
-            .list_experiments()?
-            .into_iter()
-            .find(|e| e.file.folder == folder)
-            .ok_or_else(|| ControlError::NotFound { what: format!("experiment {folder}") })?;
-        let reactors = experiment
-            .file
-            .devices
-            .iter()
-            .map(|d| chibio_control::storage::state::from_db(&db, d))
-            .collect::<ControlResult<_>>()?;
-        Ok(chibio_api::control::ExperimentState { experiment, reactors })
+    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
+        self.0.exp.experiment_state(experiment)
     }
 
     fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        let s = &self.0;
-        let current = lock(&s.current).as_ref().map(|c| c.folder.clone());
-        let folder = request
-            .experiment
-            .clone()
-            .or(current.clone())
-            .ok_or(ControlError::NoExperiment)?;
-        if Some(&folder) == current.as_ref() {
-            s.sync_devices(&folder);
-        }
-        let mut req = request;
-        req.experiment = Some(folder);
-        chibio_control::storage::export_csv(&s.store, &req).map_err(io_err)
+        self.0.exp.export_csv(request)
     }
 
     fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        Ok(self.0.library.list())
+        self.0.exp.library()
     }
 
     fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        self.0.library.info(path)
+        self.0.exp.script_info(path)
     }
 
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
@@ -1843,6 +1295,7 @@ pub fn absolute(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chibio_api::control::{ExperimentRef, ReactorStatus};
     use std::sync::atomic::AtomicUsize;
 
     fn test_config(dir: &Path) -> Config {
@@ -1862,10 +1315,12 @@ mod tests {
             wal_checkpoint_interval: Duration::from_secs(900),
             ping_interval: Duration::from_secs(3600),
             max_poll_failures: 3,
+            nonrt_liveness_timeout: Duration::from_secs(60),
             hal_ready_timeout: Duration::from_secs(5),
             reactor_ready_timeout: Duration::from_secs(5),
             max_backoff: Duration::from_secs(1),
             stop_grace: Duration::from_secs(2),
+            leftover_wait: Duration::from_secs(1),
         }
     }
 
@@ -1892,26 +1347,7 @@ mod tests {
     }
 
     fn add_reactor(s: &Arc<Supervisor>, device: &DeviceId) -> Arc<ReactorChild> {
-        let socket = chibio_rpc::reactor_socket(&s.cfg.socket_dir, device);
-        let now = Instant::now();
-        let r = Arc::new(ReactorChild {
-            device: device.clone(),
-            client: ReactorClient::with_runtime(&socket, s.rt.clone()),
-            socket,
-            op: Mutex::new(()),
-            inner: Mutex::new(ReactorInner {
-                proc: None,
-                state: ProcessState::Stopped,
-                backoff: Backoff::new(s.cfg.max_backoff),
-                next_spawn: now,
-                spawned_at: now,
-                failures: 0,
-                term_sent: None,
-                last_poll: None,
-                last_status: None,
-                version_checked: false,
-            }),
-        });
+        let r = Arc::new(ReactorChild::new(device, &s.cfg.socket_dir, &s.rt, s.cfg.max_backoff));
         lock(&s.reactors).insert(device.clone(), r.clone());
         r
     }
@@ -1944,6 +1380,7 @@ mod tests {
 
     #[test]
     fn the_wal_alert_is_raised_once_and_cleared() {
+        use crate::experiment::{WalAlert, WalWatch};
         let mut w = WalWatch::new(100);
         assert_eq!(w.observe(100), WalAlert::None);
         assert_eq!(w.observe(101), WalAlert::Raised(101));
@@ -1958,19 +1395,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
-        assert!(s.exp_read().is_some());
+        assert!(s.exp.exp_read().is_some());
         {
-            let _w = s.exp_op.write().unwrap();
-            assert!(s.exp_read().is_none(), "a running operation is busy");
+            let _w = s.exp.exp_op.write().unwrap();
+            assert!(s.exp.exp_read().is_none(), "a running operation is busy");
         }
         let s2 = s.clone();
         let _ = std::thread::spawn(move || {
-            let _w = s2.exp_op.write().unwrap();
+            let _w = s2.exp.exp_op.write().unwrap();
             panic!("poison exp_op");
         })
         .join();
-        assert!(s.exp_op.is_poisoned());
-        assert!(s.exp_read().is_some(), "reconciliation must keep running");
+        assert!(s.exp.exp_op.is_poisoned());
+        assert!(s.exp.exp_read().is_some(), "reconciliation must keep running");
     }
 
     /// A fake `chibio-reactor` takes the pid lock, records each start, and
@@ -2026,17 +1463,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Datastore: child, experiments, library
+    // Datalogger: child, experiments, library
     // -----------------------------------------------------------------
 
-    /// An in-process datastore answering on the supervisor's socket
-    /// directory (the fake `chibio-datastore` processes below cannot).
-    fn serve_datastore(s: &Supervisor) -> (Arc<chibio_datastore::Datastore>, chibio_cq::server::Server) {
-        let ds = chibio_datastore::Datastore::new(
+    /// An in-process datalogger answering on the supervisor's socket
+    /// directory (the fake `chibio-datalogger` processes below cannot).
+    fn serve_datalogger(s: &Supervisor) -> (Arc<chibio_datalogger::Datalogger>, chibio_cq::server::Server) {
+        let ds = chibio_datalogger::Datalogger::new(
             chibio_clock::SystemClock::shared(),
-            chibio_datastore::DatastoreConfig::new(&s.cfg.data_dir),
+            chibio_datalogger::DataloggerConfig::new(&s.cfg.data_dir),
         );
-        let server = chibio_datastore::serve::serve(chibio_datastore::serve::server_builder(&s.cfg.socket_dir), ds.clone())
+        let server = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&s.cfg.socket_dir), ds.clone())
             .unwrap();
         (ds, server)
     }
@@ -2058,15 +1495,15 @@ mod tests {
         }
     }
 
-    /// A fake `chibio-datastore` takes `datastore.lock` as the real one
+    /// A fake `chibio-datalogger` takes `datalogger.lock` as the real one
     /// does, counts its starts, and idles.
     #[test]
     #[cfg(target_os = "linux")] // needs flock(1)
-    fn the_datastore_is_started_restarted_and_adopted() {
+    fn the_datalogger_is_started_restarted_and_a_leftover_ended() {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
-        let lock_path = s.cfg.socket_dir.join("datastore.lock");
+        let lock_path = s.cfg.socket_dir.join("datalogger.lock");
         let starts = d.path().join("starts");
         let script = format!(
             "#!/bin/bash\n\
@@ -2078,13 +1515,13 @@ mod tests {
             starts = starts.display(),
             lock = lock_path.display(),
         );
-        let bin = s.cfg.bin_dir.join("chibio-datastore");
+        let bin = s.cfg.bin_dir.join("chibio-datalogger");
         std::fs::write(&bin, script).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let (_ds, server) = serve_datastore(&s);
+        let (_ds, server) = serve_datalogger(&s);
         let n_starts = || std::fs::read_to_string(&starts).unwrap_or_default().lines().count();
         let holder = || chibio_cq::pidlock::holder(&lock_path);
 
@@ -2093,14 +1530,15 @@ mod tests {
         let args = std::fs::read_to_string(&starts).unwrap();
         assert!(
             args.contains(&format!("--socket-dir {}", s.cfg.socket_dir.display()))
-                && args.contains(&format!("--data-root {}", s.cfg.data_dir.display())),
+                && args.contains(&format!("--data-root {}", s.cfg.data_dir.display()))
+                && args.trim_end().ends_with("--parent-pipe 3"),
             "{args}"
         );
         let pid = ds_pid(&s).unwrap();
         assert_eq!(holder(), Some(pid));
 
         // It dies: respawned (after the back-off).
-        // SAFETY: kill(2) on the fake datastore this test started.
+        // SAFETY: kill(2) on the fake datalogger this test started.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         tick_until(&s, "restarted", |s| ds_pid(s).is_some_and(|p| p != pid) && n_starts() == 2);
         let pid = ds_pid(&s).unwrap();
@@ -2108,22 +1546,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        // A new supervisor adopts the running one.
+        // A new supervisor ends the one left running (no adoption): it had a
+        // parent pipe, so it gets `leftover_wait` (1 s) first, then SIGTERM.
         let s2 = test_supervisor(d.path(), &rt);
-        tick_until(&s2, "adopted", |s| ds_pid(s) == Some(pid));
-        assert_eq!(n_starts(), 2, "adopted, not spawned");
-
-        // SAFETY: as above (cleanup).
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let t0 = Instant::now();
+        s2.end_leftovers();
+        assert!(t0.elapsed() >= Duration::from_secs(1), "waited for it to stop by itself first");
+        assert_eq!(holder(), None, "the leftover was ended");
+        assert_eq!(n_starts(), 2);
         server.shutdown();
     }
 
     #[test]
-    fn experiments_are_opened_and_closed_in_the_datastore() {
+    fn experiments_are_opened_and_closed_in_the_datalogger() {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
-        let (ds, server) = serve_datastore(&s);
+        let (ds, server) = serve_datalogger(&s);
         let served = Served(s.clone());
         let create = |name: &str| {
             served
@@ -2142,15 +1581,15 @@ mod tests {
         let wal = PathBuf::from(format!("{}-wal", ended.db_path));
         assert!(std::fs::metadata(&wal).map_or(true, |m| m.len() == 0), "the WAL is truncated");
 
-        // A datastore that (re)starts without it gets the current one.
+        // A datalogger that (re)starts without it gets the current one.
         let e = create("two");
         server.shutdown();
         drop(ds);
-        let (ds, server) = serve_datastore(&s);
+        let (ds, server) = serve_datalogger(&s);
         assert_eq!(ds.health().experiment, None);
         lock(&s.ds_child).ready = true;
-        s.datastore.health().unwrap(); // learns the new instance
-        s.ds_open_current();
+        s.datalogger.health().unwrap(); // learns the new instance
+        s.exp.open_current(&s);
         assert_eq!(ds.health().experiment.as_deref(), Some(e.file.folder.as_str()));
         server.shutdown();
     }
@@ -2266,10 +1705,10 @@ mod tests {
         ControlError::NotFound { what: "stub".into() }
     }
 
-    /// Fails on the old code: `status()` failures counted towards the kill, so
-    /// the third tick sent SIGKILL to a reactor that answered `ping`.
+    /// Liveness is `ping` alone: a reactor whose other calls fail (as one
+    /// whose `status()` is stuck behind a slow HAL) is not killed.
     #[test]
-    fn a_failing_status_does_not_count_towards_the_kill() {
+    fn a_reactor_that_answers_ping_is_not_killed() {
         let d = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = test_supervisor(d.path(), &rt);
@@ -2277,7 +1716,7 @@ mod tests {
         let r = add_reactor(&s, &dev);
         let listener = std::os::unix::net::UnixListener::bind(&r.socket).unwrap();
         let server = chibio_rpc::server::serve_reactor(rt.handle(), listener, Arc::new(PingOnly)).unwrap();
-        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()]).unwrap();
+        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None).unwrap();
         let pid = proc.pid();
         {
             let mut i = lock(&r.inner);

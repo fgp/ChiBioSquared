@@ -3,6 +3,9 @@
 //! command queue on `<socket-dir>/hal.sock` and `hal.ext.sock`. See `chibio_hal::server` for the start-up
 //! and shutdown sequences and docs/DEVELOPMENT.md for how to run it.
 //!
+//! With `--parent-pipe 3` (from the supervisor) an end of file on that fd
+//! is a SIGTERM (`chibio_cq::parent_pipe`): the supervisor is gone.
+//!
 //! Exit codes: 0 after a graceful shutdown on SIGTERM/SIGINT, 1 if it could
 //! not start (invalid configuration, legacy service running, hardware lock
 //! held, hardware not accessible, socket in use). A second signal during
@@ -68,6 +71,11 @@ struct Cli {
     /// Sim: doubling time of a thin culture at 37 °C, in minutes.
     #[arg(long)]
     sim_doubling_time: Option<f64>,
+    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// passes 3): at its end of file the HAL shuts down as on SIGTERM
+    /// (all outputs off first).
+    #[arg(long)]
+    parent_pipe: Option<i32>,
 }
 
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -136,6 +144,9 @@ fn wait_for_signal() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(fd) = cli.parent_pipe {
+        chibio_cq::parent_pipe::watch(fd).context("the parent pipe")?;
+    }
     let cfg = server::load_config(cli.config.as_deref())?;
     let socket_dir = chibio_cq::sock::socket_dir(cli.socket_dir.as_deref());
     match cli.backend {

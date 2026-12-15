@@ -830,17 +830,12 @@ impl FakeSupervisor {
 }
 
 impl ControlService for FakeSupervisor {
-    fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>> {
-        self.beh.enter("list_reactors".into())?;
-        Ok(reactor_entries())
-    }
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
         self.beh.enter("rescan".into())?;
         Ok(device_summaries())
     }
-    fn health(&self) -> ControlResult<SystemHealth> {
-        self.beh.enter("health".into())?;
-        Ok(system_health())
+    fn presence_ping(&self) -> ControlResult<()> {
+        self.beh.enter("presence_ping".into())
     }
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
         self.beh.enter(format!("restart_reactor {device}"))

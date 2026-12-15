@@ -1,5 +1,5 @@
 //! `chibioctl reactor … records|history|updates`, `experiment history` and
-//! `watch` end to end: the binary against a real datastore served on the
+//! `watch` end to end: the binary against a real datalogger served on the
 //! command queue, and a test database, without a supervisor (`--data-dir`).
 
 use std::io::{BufRead, BufReader};
@@ -15,9 +15,9 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::SystemClock;
 use chibio_cq::Server;
-use chibio_cq::services::datastore::{ReactorDatastore, socket_path};
-use chibio_datastore::db::SupervisorDb;
-use chibio_datastore::{Datastore, DatastoreConfig, serve};
+use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
+use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish};
 use serde_json::Value as Json;
 
@@ -42,7 +42,7 @@ fn sample(seq: u64) -> Record {
     }
 }
 
-fn create_db(cfg: &DatastoreConfig, folder: &str) {
+fn create_db(cfg: &DataloggerConfig, folder: &str) {
     let p = cfg.db_path(folder);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let meta = ExperimentMeta {
@@ -58,18 +58,18 @@ fn create_db(cfg: &DatastoreConfig, folder: &str) {
 }
 
 /// A data root with the current experiment `FOLDER` (and an older one),
-/// and a datastore serving it.
+/// and a datalogger serving it.
 struct Rig {
     tmp: tempfile::TempDir,
-    ds: Arc<Datastore>,
+    ds: Arc<Datalogger>,
     server: Option<Server>,
-    reactor: ReactorDatastore,
+    reactor: ReactorDatalogger,
 }
 
 impl Rig {
     fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = DatastoreConfig { commit_interval: Duration::from_secs(3600), ..DatastoreConfig::new(tmp.path().join("data")) };
+        let cfg = DataloggerConfig { commit_interval: Duration::from_secs(3600), ..DataloggerConfig::new(tmp.path().join("data")) };
         create_db(&cfg, OLD);
         create_db(&cfg, FOLDER);
         // The supervisor's pointer to the current experiment.
@@ -79,10 +79,10 @@ impl Rig {
             SystemClock::shared(),
         );
         store.set_current(FOLDER, EpochMs(1_796_800_000_000)).unwrap();
-        let ds = Datastore::new(SystemClock::shared(), cfg);
+        let ds = Datalogger::new(SystemClock::shared(), cfg);
         // The old experiment: a few committed records.
         ds.open_experiment(OLD).unwrap();
-        let reactor = ReactorDatastore::new(socket_path(&tmp.path().join("sock")), "test-reactor");
+        let reactor = ReactorDatalogger::new(socket_path(&tmp.path().join("sock")), "test-reactor");
         let mut r = Rig { tmp, ds, server: None, reactor };
         r.server = Some(serve::serve(serve::server_builder(&r.sock_dir()), r.ds.clone()).unwrap());
         r.append(OLD, 1..=3);
@@ -105,7 +105,7 @@ impl Rig {
         self.reactor.append(&batch).unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while !self.ds.health().devices.iter().any(|d| d.device == dev() && d.last_seq >= last) {
-            assert!(std::time::Instant::now() < until, "the datastore didn't get {last}");
+            assert!(std::time::Instant::now() < until, "the datalogger didn't get {last}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -136,7 +136,7 @@ fn seqs_of_lines(out: &str) -> Vec<u64> {
     out.lines().map(|l| serde_json::from_str::<Json>(l).unwrap()["seq"].as_u64().unwrap()).collect()
 }
 
-/// Committed (1..=10) and only in the datastore (11..=15).
+/// Committed (1..=10) and only in the datalogger (11..=15).
 fn rig_with_records() -> Rig {
     let r = Rig::new();
     r.append(FOLDER, 1..=10);
@@ -146,7 +146,7 @@ fn rig_with_records() -> Rig {
 }
 
 #[test]
-fn records_from_the_database_and_the_datastore() {
+fn records_from_the_database_and_the_datalogger() {
     let r = rig_with_records();
     let all = |extra: &[&str]| {
         let mut a = vec!["reactor", DEV, "records"];
@@ -170,14 +170,14 @@ fn records_from_the_database_and_the_datastore() {
 }
 
 #[test]
-fn records_without_the_datastore_are_the_database() {
+fn records_without_the_datalogger_are_the_database() {
     let mut r = rig_with_records();
     r.server.take().unwrap().shutdown();
     let data = r.data_dir();
     let o = r.run(&["--json", "reactor", DEV, "records", "--limit", "100", "--data-dir", data.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(seqs_of_lines(&String::from_utf8(o.stdout).unwrap()), (1..=10).collect::<Vec<_>>());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("datastore is not reachable"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("datalogger is not reachable"));
 }
 
 #[test]
@@ -287,9 +287,9 @@ fn watch_prints_live_items_and_listens_again_after_a_restart() {
     r.ds.commit_now().unwrap();
     assert!(w.until(|l| l.contains("Committed")).last().unwrap().contains("17"));
 
-    // The datastore restarts: watch listens again after its last record.
+    // The datalogger restarts: watch listens again after its last record.
     r.server.take().unwrap().shutdown();
-    let ds = Datastore::new(SystemClock::shared(), r.ds.config().clone());
+    let ds = Datalogger::new(SystemClock::shared(), r.ds.config().clone());
     ds.open_experiment(FOLDER).unwrap();
     r.ds = ds;
     r.server = Some(serve::serve(serve::server_builder(&r.sock_dir()), r.ds.clone()).unwrap());

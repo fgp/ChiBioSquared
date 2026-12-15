@@ -152,7 +152,7 @@ lease expiry (<= 30 s) instead of at once.
 the simplification is in docs/todos.md), and the reactor process binds its
 RPC socket only after `join_current()` returned
 (`crates/chibio-control/src/main.rs:152-160`). The supervisor tolerates
-this (it adopts by the pid lock and allows `reactor_ready_timeout` = 600 s),
+this (it allows `reactor_ready_timeout` = 600 s),
 but a join that takes longer gets the process killed, in a loop, and after
 a reboot up to eight reactors do this at once on one core. The join time
 for a multi-week run was never measured.
@@ -286,18 +286,6 @@ on (`crates/chibio-hal-core/src/executor.rs`), but the panic hook of the
 (`crates/chibio-hal/src/main.rs:94-107`), which includes the executors. A
 HAL exit power-cycles every reactor. Decide which behaviour is intended.
 (Documentation clean-up, 2026-12-10.)
-
-### The adopted HAL exited after a supervisor kill on the device
-In the device kill test the supervisor was killed with SIGKILL; systemd
-restarted it and the new supervisor adopted the running HAL and reactors
-(`crates/chibio-supervisor/src/supervisor.rs:421-426`). The adopted HAL then
-exited and was respawned after 1 s; the cause was not established. A HAL
-exit stops the watchdog, so every reactor loses power and is re-initialised:
-a supervisor crash is then not transparent to the reactors. The host
-full-stack test (`crates/chibio-supervisor/tests/full_stack.rs`,
-`kill_tests`) passes this step. Not re-verified on the current code; see
-docs/measurements/validation-2026-12-09.md, "Kill and adoption on the
-device". (On-device validation, 2026-12-09.)
 
 ### One reactor's IR sensor is noisy
 The reactor that was in slot M0 in the thermostat convergence test: ±1 °C single-reading jumps during the ramp and ≈ 0.6 °C spikes at steady

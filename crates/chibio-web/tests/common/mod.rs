@@ -21,9 +21,9 @@ use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
 use chibio_api::vars::*;
 use chibio_clock::SystemClock;
 use chibio_cq::Server;
-use chibio_cq::services::datastore::{ReactorDatastore, SendFailure, SupervisorDatastore};
-use chibio_datastore::db::SupervisorDb;
-use chibio_datastore::{Datastore, DatastoreConfig};
+use chibio_cq::services::datalogger::{ReactorDatalogger, SendFailure, SupervisorDatalogger};
+use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish, SystemPublish};
 use chibio_rpc::runtime::global_handle;
 use chibio_rpc::server::{serve_reactor, serve_supervisor};
@@ -261,7 +261,7 @@ impl FakeReactor {
         e.updated = Some(EpochMs(updated));
     }
 
-    /// What the reactor publishes to the datastore: its whole state.
+    /// What the reactor publishes to the datalogger: its whole state.
     pub fn state_publish(&self) -> StatePublish {
         let status = self.status_of();
         let st = self.st.lock().unwrap();
@@ -551,14 +551,14 @@ pub struct SupState {
     pub hal_up: bool,
 }
 
-/// The datastore of the stack; replaced when it "restarts".
-pub type DsSlot = Arc<Mutex<Arc<Datastore>>>;
+/// The datalogger of the stack; replaced when it "restarts".
+pub type DsSlot = Arc<Mutex<Arc<Datalogger>>>;
 
 pub struct FakeSupervisor {
     pub st: Mutex<SupState>,
     pub reactors: Vec<Arc<FakeReactor>>,
     /// As the real supervisor: a new experiment gets its database and is
-    /// opened in the datastore; an ended one is closed.
+    /// opened in the datalogger; an ended one is closed.
     pub ds: DsSlot,
 }
 
@@ -620,7 +620,7 @@ impl FakeSupervisor {
                 notes: String::new(),
                 default_config: None,
             },
-            db_path: chibio_datastore::db::db_path(&path.join(&folder)).to_string_lossy().into_owned(),
+            db_path: chibio_datalogger::db::db_path(&path.join(&folder)).to_string_lossy().into_owned(),
             path: path.join(&folder).to_string_lossy().into_owned(),
             current,
         }
@@ -860,8 +860,8 @@ impl ControlService for FakeSupervisor {
 // ---------------------------------------------------------------------------
 
 /// The stack: fake supervisor and reactors served over tarpc as today, and a
-/// **real** datastore (`chibio-datastore`, served on the command queue) with
-/// real experiment databases in the temp dir. The fakes feed the datastore
+/// **real** datalogger (`chibio-datalogger`, served on the command queue) with
+/// real experiment databases in the temp dir. The fakes feed the datalogger
 /// the way the reactors and the supervisor will (WP5): `append`, `publish`
 /// and `publish_system` from a [`Feeder`] thread.
 pub struct Stack {
@@ -872,15 +872,15 @@ pub struct Stack {
     pub a: Arc<FakeReactor>,
     pub b: Arc<FakeReactor>,
     pub ds: DsSlot,
-    pub ds_cfg: DatastoreConfig,
+    pub ds_cfg: DataloggerConfig,
     server: Mutex<Option<Server>>,
-    /// The open experiment of a stopped datastore.
+    /// The open experiment of a stopped datalogger.
     stopped: Mutex<Option<String>>,
     stream_buffer: Option<usize>,
     pub feeder: Feeder,
 }
 
-/// The experiment the datastore has open when a stack starts (the fake
+/// The experiment the datalogger has open when a stack starts (the fake
 /// supervisor reports none: the stream works without one).
 pub const BOOT: &str = "2026-12-08T15-00-00_boot";
 
@@ -888,10 +888,10 @@ pub const BOOT: &str = "2026-12-08T15-00-00_boot";
 pub const LINGER: Duration = Duration::from_millis(300);
 pub const BACKOFF: Duration = Duration::from_millis(100);
 
-type FeedOp = Box<dyn FnOnce(&ReactorDatastore, &SupervisorDatastore) + Send>;
+type FeedOp = Box<dyn FnOnce(&ReactorDatalogger, &SupervisorDatalogger) + Send>;
 
-/// One thread that sends everything the fakes send to the datastore: one
-/// connection, so the datastore receives it in order (as a reactor's
+/// One thread that sends everything the fakes send to the datalogger: one
+/// connection, so the datalogger receives it in order (as a reactor's
 /// `ds-send` thread), and it stays open, so the devices stay connected.
 pub struct Feeder {
     tx: Mutex<std::sync::mpsc::Sender<(FeedOp, std::sync::mpsc::Sender<()>)>>,
@@ -901,8 +901,8 @@ impl Feeder {
     fn new(sock: PathBuf) -> Feeder {
         let (tx, rx) = std::sync::mpsc::channel::<(FeedOp, std::sync::mpsc::Sender<()>)>();
         std::thread::spawn(move || {
-            let reactor = ReactorDatastore::new(&sock, "fake-reactors");
-            let sup = SupervisorDatastore::new(&sock, "fake-supervisor");
+            let reactor = ReactorDatalogger::new(&sock, "fake-reactors");
+            let sup = SupervisorDatalogger::new(&sock, "fake-supervisor");
             for (op, done) in rx {
                 op(&reactor, &sup);
                 let _ = done.send(());
@@ -912,7 +912,7 @@ impl Feeder {
     }
 
     /// Runs `op` on the feeder thread and waits for it.
-    pub fn run(&self, op: impl FnOnce(&ReactorDatastore, &SupervisorDatastore) + Send + 'static) {
+    pub fn run(&self, op: impl FnOnce(&ReactorDatalogger, &SupervisorDatalogger) + Send + 'static) {
         let (done, wait) = std::sync::mpsc::channel();
         self.tx.lock().unwrap().send((Box::new(op), done)).unwrap();
         wait.recv().unwrap();
@@ -1018,7 +1018,7 @@ impl Stack {
         Stack::with_options(time, None)
     }
 
-    /// With the datastore's per-subscriber send buffer set (a small one
+    /// With the datalogger's per-subscriber send buffer set (a small one
     /// drops a slow subscriber quickly).
     pub fn with_stream_buffer(bytes: usize) -> Stack {
         Stack::with_options(synced(), Some(bytes))
@@ -1026,11 +1026,11 @@ impl Stack {
 
     pub fn with_options(time: TimeStatus, stream_buffer: Option<usize>) -> Stack {
         let dir = tempfile::tempdir().unwrap();
-        // The datastore: never commits by itself (the tests commit), so its
+        // The datalogger: never commits by itself (the tests commit), so its
         // window holds everything.
-        let ds_cfg = DatastoreConfig { commit_interval: Duration::from_secs(3600), ..DatastoreConfig::new(dir.path().join("data")) };
+        let ds_cfg = DataloggerConfig { commit_interval: Duration::from_secs(3600), ..DataloggerConfig::new(dir.path().join("data")) };
         create_db(&ds_cfg.db_path(BOOT), BOOT, "boot", NOW);
-        let ds = Datastore::new(SystemClock::shared(), ds_cfg.clone());
+        let ds = Datalogger::new(SystemClock::shared(), ds_cfg.clone());
         ds.open_experiment(BOOT).unwrap();
         let ds: DsSlot = Arc::new(Mutex::new(ds));
         let h = global_handle();
@@ -1065,7 +1065,7 @@ impl Stack {
         let ctl: Arc<dyn ControlService> = sup.clone();
         std::mem::forget(serve_supervisor(&h, l, ctl).unwrap());
         let cfg = chibio_web::Config { linger: LINGER, backoff: BACKOFF, ..chibio_web::Config::in_dir(dir.path()) };
-        let ds_sock = cfg.datastore_socket.clone();
+        let ds_sock = cfg.datalogger_socket.clone();
         let state = chibio_web::AppState::with_library(cfg, Arc::new(TestLibrary(a.clone())));
         let s = Stack {
             app: chibio_web::router(state.clone()),
@@ -1081,7 +1081,7 @@ impl Stack {
             feeder: Feeder::new(ds_sock),
             dir,
         };
-        s.serve_datastore();
+        s.serve_datalogger();
         // What the supervisor and the reactors publish once they run, and a
         // few records of A.
         s.publish_system();
@@ -1091,45 +1091,45 @@ impl Stack {
         s
     }
 
-    fn serve_datastore(&self) {
-        let mut b = chibio_datastore::serve::server_builder(self.dir.path());
+    fn serve_datalogger(&self) {
+        let mut b = chibio_datalogger::serve::server_builder(self.dir.path());
         if let Some(n) = self.stream_buffer {
             b = b.stream_buffer(n);
         }
-        let ds = self.datastore();
-        *self.server.lock().unwrap() = Some(chibio_datastore::serve::serve(b, ds).unwrap());
+        let ds = self.datalogger();
+        *self.server.lock().unwrap() = Some(chibio_datalogger::serve::serve(b, ds).unwrap());
     }
 
-    /// The datastore (the current one: it may have restarted).
-    pub fn datastore(&self) -> Arc<Datastore> {
+    /// The datalogger (the current one: it may have restarted).
+    pub fn datalogger(&self) -> Arc<Datalogger> {
         self.ds.lock().unwrap().clone()
     }
 
-    /// The experiment the datastore has open.
+    /// The experiment the datalogger has open.
     pub fn ds_folder(&self) -> String {
-        self.datastore().health().experiment.expect("an open experiment")
+        self.datalogger().health().experiment.expect("an open experiment")
     }
 
-    /// The datastore crashes (what it holds uncommitted is lost) and a new
+    /// The datalogger crashes (what it holds uncommitted is lost) and a new
     /// one starts on the same data and sockets, with the same experiment.
-    pub fn restart_datastore(&self) {
-        self.stop_datastore();
-        self.start_datastore();
+    pub fn restart_datalogger(&self) {
+        self.stop_datalogger();
+        self.start_datalogger();
     }
 
-    /// The datastore stops serving (it crashed).
-    pub fn stop_datastore(&self) {
+    /// The datalogger stops serving (it crashed).
+    pub fn stop_datalogger(&self) {
         *self.stopped.lock().unwrap() = Some(self.ds_folder());
         self.server.lock().unwrap().take().unwrap().shutdown();
     }
 
-    /// A new datastore starts with the experiment the stopped one had open.
-    pub fn start_datastore(&self) {
+    /// A new datalogger starts with the experiment the stopped one had open.
+    pub fn start_datalogger(&self) {
         let folder = self.stopped.lock().unwrap().take().expect("stopped");
-        let ds = Datastore::new(SystemClock::shared(), self.ds_cfg.clone());
+        let ds = Datalogger::new(SystemClock::shared(), self.ds_cfg.clone());
         ds.open_experiment(&folder).unwrap();
         *self.ds.lock().unwrap() = ds;
-        self.serve_datastore();
+        self.serve_datalogger();
     }
 
     /// The supervisor publishes its health and reactor list.
@@ -1145,7 +1145,7 @@ impl Stack {
     }
 
     /// Device `d` appends samples `seqs` to the open experiment; returns
-    /// once the datastore has them.
+    /// once the datalogger has them.
     pub fn append(&self, d: &str, seqs: std::ops::RangeInclusive<u64>) {
         let last = *seqs.end();
         let folder = self.ds_folder();
@@ -1154,7 +1154,7 @@ impl Stack {
         self.feeder.run(move |r, _| {
             for chunk in records.chunks(50) {
                 let batch = AppendBatch { device: device.clone(), folder: folder.clone(), records: chunk.to_vec(), checkpoint: None };
-                // A full buffer (a datastore busy with a slow subscriber):
+                // A full buffer (a datalogger busy with a slow subscriber):
                 // as a reactor, keep the batch and retry.
                 loop {
                     match r.append(&batch) {
@@ -1168,16 +1168,16 @@ impl Stack {
         self.wait_last_seq(d, last);
     }
 
-    /// Waits until the datastore has seen `seq` of `d`.
+    /// Waits until the datalogger has seen `seq` of `d`.
     pub fn wait_last_seq(&self, d: &str, seq: u64) {
         wait_until(&format!("{d} at seq {seq}"), || {
-            self.datastore().health().devices.iter().any(|h| h.device.as_str() == d && h.last_seq >= seq)
+            self.datalogger().health().devices.iter().any(|h| h.device.as_str() == d && h.last_seq >= seq)
         });
     }
 
-    /// Commits what the datastore holds.
+    /// Commits what the datalogger holds.
     pub fn commit(&self) {
-        self.datastore().commit_now().unwrap();
+        self.datalogger().commit_now().unwrap();
     }
 
     pub async fn call(&self, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, Json) {
