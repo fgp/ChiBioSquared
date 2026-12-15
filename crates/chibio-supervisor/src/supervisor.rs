@@ -60,9 +60,9 @@ use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
 use chibio_cq::parent_pipe::ParentPipe;
 use chibio_cq::services::datalogger::{SupervisorDatalogger, socket_path as datalogger_socket};
 use chibio_cq::services::hal::HalClient;
-use chibio_rpc::client::ReactorClient;
+use chibio_cq::service::deadlines::LIVENESS;
+use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_store_read::SystemPublish;
-use tokio::runtime::Handle;
 
 use crate::children::{Backoff, Proc, end_leftover, proc_cmdline};
 use crate::experiment::Experiments;
@@ -309,12 +309,12 @@ pub struct ReactorChild {
 }
 
 impl ReactorChild {
-    fn new(device: &DeviceId, socket_dir: &Path, rt: &Handle, max_backoff: Duration) -> ReactorChild {
-        let socket = chibio_rpc::reactor_socket(socket_dir, device);
+    fn new(device: &DeviceId, socket_dir: &Path, max_backoff: Duration) -> ReactorChild {
+        let socket = reactor_wire::socket_path(socket_dir, device);
         let now = Instant::now();
         ReactorChild {
             device: device.clone(),
-            client: ReactorClient::with_runtime(&socket, rt.clone()),
+            client: ReactorClient::new(&socket, "supervisor"),
             socket,
             op: Mutex::new(()),
             inner: Mutex::new(ReactorInner {
@@ -337,7 +337,6 @@ pub struct Supervisor {
     pub(crate) clock: Arc<dyn Clock>,
     mono0: Instant,
     started: Instant,
-    rt: Handle,
     hal: HalClient,
     ntp: NtpProbe,
     trust: Mutex<TrustTracker>,
@@ -370,7 +369,7 @@ impl Supervisor {
     /// Start-up steps that need no child: the interim experiment state (the
     /// pointer repaired before any reactor reads it), the clock trust, the
     /// parent pipe.
-    pub fn new(mut cfg: Config, clock: Arc<dyn Clock>, rt: Handle) -> anyhow::Result<Arc<Supervisor>> {
+    pub fn new(mut cfg: Config, clock: Arc<dyn Clock>) -> anyhow::Result<Arc<Supervisor>> {
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
         cfg.socket_dir = std::path::absolute(&cfg.socket_dir)?;
         let (exp, newest) = Experiments::new(&cfg, clock.clone())?;
@@ -403,7 +402,6 @@ impl Supervisor {
             clock,
             mono0,
             started: now,
-            rt,
             hal,
             ntp,
             trust: Mutex::new(tracker),
@@ -548,7 +546,7 @@ impl Supervisor {
         if !poll_due {
             return;
         }
-        let info = self.hal.with_deadline(chibio_rpc::deadlines::LIVENESS).hal_info();
+        let info = self.hal.with_deadline(LIVENESS).hal_info();
         let mut h = lock(&self.hal_child);
         let Some(pid) = h.proc.as_ref().map(Proc::pid) else { return };
         match info {
@@ -638,7 +636,7 @@ impl Supervisor {
         let health = self
             .datalogger
             .with_options(chibio_cq::service::CallOptions {
-                deadline: Some(chibio_rpc::deadlines::LIVENESS),
+                deadline: Some(LIVENESS),
                 ..Default::default()
             })
             .health();
@@ -755,7 +753,7 @@ impl Supervisor {
                 continue;
             }
             tracing::info!(device = %d.device_id, slot = ?d.slot, "new device: starting its reactor process");
-            let child = Arc::new(ReactorChild::new(&d.device_id, &self.cfg.socket_dir, &self.rt, self.cfg.max_backoff));
+            let child = Arc::new(ReactorChild::new(&d.device_id, &self.cfg.socket_dir, self.cfg.max_backoff));
             reactors.insert(d.device_id.clone(), child.clone());
             let s = self.clone();
             spawn_thread(&format!("sup-r-{}", short(&d.device_id)), move || s.reactor_loop(child));
@@ -796,8 +794,8 @@ impl Supervisor {
     /// device: while something holds the device's lock (a process that
     /// hasn't finished exiting) it fails, and is retried with back-off.
     fn spawn_reactor(&self, r: &ReactorChild) -> std::io::Result<Proc> {
-        let lock_path = chibio_rpc::reactor_lock(&self.cfg.socket_dir, &r.device);
-        if let Some(pid) = chibio_rpc::pidlock::holder(&lock_path) {
+        let lock_path = reactor_wire::lock_path(&self.cfg.socket_dir, &r.device);
+        if let Some(pid) = chibio_cq::pidlock::holder(&lock_path) {
             return Err(std::io::Error::other(format!("the reactor lock is still held (pid {pid})")));
         }
         self.force_release(&r.device);
@@ -872,7 +870,7 @@ impl Supervisor {
         }
         // Liveness is decided by `ping`, which the reactor answers from
         // memory, without the HAL.
-        let ping = r.client.with_deadline(chibio_rpc::deadlines::LIVENESS).ping();
+        let ping = r.client.with_deadline(LIVENESS).ping();
         let mut i = lock(&r.inner);
         let Some(pid) = i.proc.as_ref().map(Proc::pid) else { return };
         match &ping {
@@ -1324,13 +1322,12 @@ mod tests {
         }
     }
 
-    fn test_supervisor(dir: &Path, rt: &tokio::runtime::Runtime) -> Arc<Supervisor> {
-        test_supervisor_with(dir, rt, |_| {})
+    fn test_supervisor(dir: &Path) -> Arc<Supervisor> {
+        test_supervisor_with(dir, |_| {})
     }
 
     fn test_supervisor_with(
         dir: &Path,
-        rt: &tokio::runtime::Runtime,
         tweak: impl FnOnce(&mut Config),
     ) -> Arc<Supervisor> {
         for d in ["sock", "data", "bin"] {
@@ -1338,16 +1335,11 @@ mod tests {
         }
         let mut cfg = test_config(dir);
         tweak(&mut cfg);
-        Supervisor::new(
-            cfg,
-            chibio_clock::SystemClock::shared(),
-            rt.handle().clone(),
-        )
-        .unwrap()
+        Supervisor::new(cfg, chibio_clock::SystemClock::shared()).unwrap()
     }
 
     fn add_reactor(s: &Arc<Supervisor>, device: &DeviceId) -> Arc<ReactorChild> {
-        let r = Arc::new(ReactorChild::new(device, &s.cfg.socket_dir, &s.rt, s.cfg.max_backoff));
+        let r = Arc::new(ReactorChild::new(device, &s.cfg.socket_dir, s.cfg.max_backoff));
         lock(&s.reactors).insert(device.clone(), r.clone());
         r
     }
@@ -1393,8 +1385,7 @@ mod tests {
     #[test]
     fn a_poisoned_exp_op_is_not_busy() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let s = test_supervisor(d.path(), &rt);
+        let s = test_supervisor(d.path());
         assert!(s.exp.exp_read().is_some());
         {
             let _w = s.exp.exp_op.write().unwrap();
@@ -1416,10 +1407,9 @@ mod tests {
     #[cfg(target_os = "linux")] // needs flock(1)
     fn restart_fails_while_the_reactor_lock_is_still_held() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let s = test_supervisor(d.path(), &rt);
+        let s = test_supervisor(d.path());
         let dev = DeviceId::new("M0-test0001").unwrap();
-        let lock_path = chibio_rpc::reactor_lock(&s.cfg.socket_dir, &dev);
+        let lock_path = reactor_wire::lock_path(&s.cfg.socket_dir, &dev);
         let starts = d.path().join("starts");
         let orphan = d.path().join("orphan.pid");
         let script = format!(
@@ -1501,8 +1491,7 @@ mod tests {
     #[cfg(target_os = "linux")] // needs flock(1)
     fn the_datalogger_is_started_restarted_and_a_leftover_ended() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let s = test_supervisor(d.path(), &rt);
+        let s = test_supervisor(d.path());
         let lock_path = s.cfg.socket_dir.join("datalogger.lock");
         let starts = d.path().join("starts");
         let script = format!(
@@ -1548,7 +1537,7 @@ mod tests {
 
         // A new supervisor ends the one left running (no adoption): it had a
         // parent pipe, so it gets `leftover_wait` (1 s) first, then SIGTERM.
-        let s2 = test_supervisor(d.path(), &rt);
+        let s2 = test_supervisor(d.path());
         let t0 = Instant::now();
         s2.end_leftovers();
         assert!(t0.elapsed() >= Duration::from_secs(1), "waited for it to stop by itself first");
@@ -1560,8 +1549,7 @@ mod tests {
     #[test]
     fn experiments_are_opened_and_closed_in_the_datalogger() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let s = test_supervisor(d.path(), &rt);
+        let s = test_supervisor(d.path());
         let (ds, server) = serve_datalogger(&s);
         let served = Served(s.clone());
         let create = |name: &str| {
@@ -1597,11 +1585,10 @@ mod tests {
     #[test]
     fn the_library_is_listed_and_described_from_the_script_dir() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let scripts = d.path().join("scripts");
         std::fs::create_dir_all(scripts.join("lab")).unwrap();
         std::fs::write(scripts.join("lab/a.rhai"), "describe(#{ title: \"A\" });\n").unwrap();
-        let s = Served(test_supervisor_with(d.path(), &rt, |c| c.script_dir = Some(scripts.clone())));
+        let s = Served(test_supervisor_with(d.path(), |c| c.script_dir = Some(scripts.clone())));
         let l = s.library().unwrap();
         assert!(l.iter().any(|e| e.path == "lab/a.rhai"), "{l:?}");
         assert_eq!(s.script_info("lab/a.rhai").unwrap().title, "A");
@@ -1710,12 +1697,14 @@ mod tests {
     #[test]
     fn a_reactor_that_answers_ping_is_not_killed() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let s = test_supervisor(d.path(), &rt);
+        let s = test_supervisor(d.path());
         let dev = DeviceId::new("M0-test0001").unwrap();
         let r = add_reactor(&s, &dev);
-        let listener = std::os::unix::net::UnixListener::bind(&r.socket).unwrap();
-        let server = chibio_rpc::server::serve_reactor(rt.handle(), listener, Arc::new(PingOnly)).unwrap();
+        let server = reactor_wire::serve(
+            reactor_wire::server_builder().listener(&r.socket),
+            Arc::new(reactor_wire::SyncReactor::new(Arc::new(PingOnly))),
+        )
+        .unwrap();
         let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None).unwrap();
         let pid = proc.pid();
         {
@@ -1745,10 +1734,9 @@ mod tests {
     #[test]
     fn an_unresponsive_reactor_gets_sigterm_before_sigkill() {
         let d = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
         // A zero ready timeout makes the first failed ping count as "not
         // answering".
-        let s = test_supervisor_with(d.path(), &rt, |c| {
+        let s = test_supervisor_with(d.path(), |c| {
             c.reactor_ready_timeout = Duration::ZERO;
             c.stop_grace = Duration::from_secs(30);
         });

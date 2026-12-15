@@ -3,8 +3,10 @@
 //! itself.
 //!
 //! Start-up: the interim experiment state (pointer repaired before any
-//! reactor reads it), clock trust, the parent pipe → serve
-//! `ControlService` on `<socket-dir>/control.sock` → end what an earlier
+//! reactor reads it), clock trust, the parent pipe → serve its method
+//! table on the command queue (`<socket-dir>/control.sock` for the
+//! reactors, `control.ext.sock` for outside clients; lanes `api` and
+//! `experiment`) → end what an earlier
 //! supervisor left → start, in this order, `chibio-hal`,
 //! `chibio-datalogger`, and once the HAL answers and has scanned, one
 //! `chibio-reactor --device <id>` per present device. Each child gets the
@@ -17,6 +19,7 @@
 //! SIGTERM / SIGINT: stop the reactor processes (they send their final
 //! records and commit), then the datalogger (it writes what still
 //! arrives), then the HAL (all-off, watchdog stop), stop serving, exit 0.
+//! Signals are counted by a plain handler; the process links no tokio.
 
 mod children;
 mod experiment;
@@ -26,11 +29,12 @@ mod trust;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
 use chibio_clock::SystemClock;
-use chibio_rpc::runtime::RpcRuntime;
+use chibio_cq::services::supervisor::{self as wire, SyncSupervisor};
 use clap::{Parser, ValueEnum};
 
 use supervisor::{Config, Served, Supervisor};
@@ -139,11 +143,28 @@ struct Args {
     sim_watchdog_powers_reactors: bool,
 }
 
+/// SIGTERM and SIGINT received so far.
+static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: installing a handler that only touches an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the supervision.
     let _log = chibio_cq::logging::init("info");
     let args = Args::parse();
-    let socket_dir = chibio_rpc::socket_dir(args.socket_dir.as_deref());
+    let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     let bin_dir = match args.bin_dir {
         Some(d) => d,
         None => std::env::current_exe()
@@ -215,30 +236,19 @@ fn main() -> anyhow::Result<()> {
         "chibio-supervisor starting"
     );
 
-    let rt = RpcRuntime::new().context("RPC runtime")?;
-    let control_socket = chibio_rpc::control_socket(&cfg.socket_dir);
-    let sup = Supervisor::new(cfg, SystemClock::shared(), rt.handle())?;
-    let listener = chibio_rpc::sock::bind(&control_socket).with_context(|| {
-        format!(
-            "binding {} (is another supervisor running?)",
-            control_socket.display()
-        )
-    })?;
-    let server =
-        chibio_rpc::server::serve_supervisor(&rt.handle(), listener, Arc::new(Served(sup.clone())))
-            .context("serving ControlService")?;
-    tracing::info!(socket = %control_socket.display(), "serving ControlService");
+    let sup = Supervisor::new(cfg, SystemClock::shared())?;
+    let socket_dir = sup.cfg.socket_dir.clone();
+    let builder =
+        wire::server_builder().listener(wire::socket_path(&socket_dir)).ext_listener(wire::ext_socket_path(&socket_dir));
+    let server = wire::serve(builder, Arc::new(SyncSupervisor::new(Arc::new(Served(sup.clone())))))
+        .with_context(|| format!("serving in {} (is another supervisor running?)", socket_dir.display()))?;
+    tracing::info!(paths = ?server.paths(), "serving");
     sup.start();
 
-    rt.handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => tracing::info!("SIGTERM: shutting down"),
-            _ = int.recv() => tracing::info!("SIGINT: shutting down"),
-        }
-    });
+    while SIGNALS.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!("SIGTERM or SIGINT: shutting down");
 
     sup.shutdown();
     server.shutdown();

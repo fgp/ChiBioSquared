@@ -41,7 +41,8 @@ use chibio_api::ids::DeviceId;
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::{Clock, SystemClock};
-use chibio_rpc::client::{ReactorClient, SupervisorClient};
+use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
+use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 
 const PROBE: &str = r#"
 export("n", #{ default: 0, record: true });
@@ -246,11 +247,11 @@ impl Stack {
     }
 
     fn client(&self) -> SupervisorClient {
-        SupervisorClient::new(chibio_rpc::control_socket(self.sock.path()))
+        SupervisorClient::new(supervisor_wire::ext_socket_path(self.sock.path()), "full-stack")
     }
 
     fn reactor(&self, d: &DeviceId) -> ReactorClient {
-        ReactorClient::new(chibio_rpc::reactor_socket(self.sock.path(), d))
+        ReactorClient::new(reactor_wire::ext_socket_path(self.sock.path(), d), "full-stack")
     }
 
     fn sup_pid(&self) -> u32 {
@@ -307,7 +308,7 @@ impl Stack {
             let l: Vec<Up> = d
                 .iter()
                 .filter_map(|d| {
-                    let pid = chibio_rpc::pidlock::holder(&chibio_rpc::reactor_lock(self.sock.path(), &d.device_id))?;
+                    let pid = chibio_cq::pidlock::holder(&reactor_wire::lock_path(self.sock.path(), &d.device_id))?;
                     self.reactor(&d.device_id).status().ok()?;
                     Some(Up { device_id: d.device_id.clone(), pid })
                 })
@@ -748,7 +749,8 @@ fn kill_tests() {
     let pids: Vec<u32> = l.iter().map(pid_of).collect();
     st.stop();
     assert!(pids.iter().all(|p| !alive(*p)));
-    assert!(!chibio_rpc::control_socket(st.sock.path()).exists());
+    assert!(!supervisor_wire::socket_path(st.sock.path()).exists());
+    assert!(!supervisor_wire::ext_socket_path(st.sock.path()).exists());
 }
 
 #[test]
@@ -804,9 +806,11 @@ fn clock_trust_and_pointer_repair() {
     assert!(n.current);
     assert_eq!(n.file.notes, "first notes");
     assert_eq!(sup.current_experiment().unwrap().unwrap().file.notes, "first notes");
+    // Notes over the limit (64 KiB) don't fit a command-queue message: the
+    // client refuses to send them.
     assert!(matches!(
         sup.set_experiment_notes(None, "x".repeat(64 * 1024 + 1)).unwrap_err(),
-        ControlError::InvalidArgument { .. }
+        ControlError::Internal { message } if message.contains("larger than the maximum message")
     ));
     assert!(matches!(
         sup.set_experiment_notes(Some("no-such-folder".into()), "x".into()).unwrap_err(),

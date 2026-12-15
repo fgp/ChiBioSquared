@@ -198,7 +198,7 @@ impl Experiments {
         let reactors = sup.running_reactors();
         std::thread::scope(|sc| {
             for r in &reactors {
-                sc.spawn(move || match r.client.with_deadline(chibio_rpc::deadlines::LIVENESS).status() {
+                sc.spawn(move || match r.client.with_deadline(chibio_cq::service::deadlines::LIVENESS).status() {
                     Ok(st) => {
                         lock(&self.statuses).insert(r.device.clone(), st.clone());
                         self.reconcile(r, &st);
