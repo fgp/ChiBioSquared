@@ -65,10 +65,12 @@ impl<B: Backend> Inner<B> {
         }
     }
 
-    /// The earliest pump end, pulse end or spin-up step over all devices.
+    /// The earliest pump end, pulse end or spin-up step over all devices,
+    /// or `wait_events` deadline.
     fn next_timer(&self) -> Option<MonoTime> {
+        let polls = self.hub.next_deadline();
         let st = self.lock();
-        st.devices
+        let t = st.devices
             .values()
             .flat_map(|d| {
                 let pumps = d.pumps.values().map(|p| p.until);
@@ -81,13 +83,16 @@ impl<B: Backend> Inner<B> {
                     .map(|sp| sp.step_until);
                 pumps.chain(pulses).chain(spin)
             })
-            .min()
+            .min();
+        t.into_iter().chain(polls).min()
     }
 
     /// Fires the pump / spin-up deadlines that are due and queues the safety
     /// passes that write them (at the front of the slot's executor).
     pub(crate) fn timer_tick(self: &Arc<Self>) {
         let now = self.now();
+        // Long polls whose `max_wait` ran out are answered empty.
+        self.hub.expire(now);
         let mut st = self.lock();
         let ids: Vec<DeviceId> = st.devices.keys().cloned().collect();
         for id in ids {
@@ -111,6 +116,7 @@ impl<B: Backend> Inner<B> {
     pub(crate) fn safety_tick(self: &Arc<Self>) {
         let now = self.now();
         let cfg = &self.cfg.safety;
+        self.hub.expire(now);
         let mut st = self.lock();
         let ids: Vec<DeviceId> = st.devices.keys().cloned().collect();
         for id in ids {
@@ -197,13 +203,31 @@ impl<B: Backend> Inner<B> {
     // -----------------------------------------------------------------
 
     pub(crate) fn maintenance_loop(self: Arc<Self>) {
+        self.maintenance(); // returns when stopping
+        self.close_maint_queue();
+    }
+
+    /// The maintenance loop: what is queued for `hal-maint` (requested
+    /// scans, re-probes, fault injection) as it comes, the periodic work
+    /// every `safety_tick`.
+    fn maintenance(self: &Arc<Self>) {
         let mut last_recover: Option<MonoTime> = None;
         let mut reinit_at: Option<MonoTime> = None;
         let mut next_auto = self.cfg.auto_scan.map(|d| self.now() + d);
+        let mut next_tick = self.now() + self.cfg.safety_tick;
         loop {
-            if !self.sleep_until(self.now() + self.cfg.safety_tick) {
+            // Lowered before the queue is read: a request queued after
+            // this is seen by the wait below.
+            self.maint_wake.take();
+            if self.stop.is_raised() {
                 return;
             }
+            self.run_maint_queue();
+            if self.now() < next_tick {
+                self.clock.wait_until(Some(next_tick), Some(&self.maint_wake));
+                continue;
+            }
+            next_tick = self.now() + self.cfg.safety_tick;
             let now = self.now();
 
             // Bus recovery: at most once per `bus_recover_interval` while the

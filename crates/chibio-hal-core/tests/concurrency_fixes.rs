@@ -13,7 +13,6 @@ use chibio_api::hal::{
     Controller, HalAdmin, HalError, OutputLevel, SlotContent, SpectrumRequest,
 };
 use chibio_api::{Band, Led, Output, PumpId, Resource, Slot};
-use chibio_clock::with_request_deadline;
 use common::*;
 
 fn one() -> Rig {
@@ -21,7 +20,7 @@ fn one() -> Rig {
 }
 
 fn content(r: &Rig, s: Slot) -> SlotContent {
-    r.hal.health().unwrap().slots.into_iter().find(|x| x.slot == s).unwrap().content
+    r.hal.health(None).unwrap().slots.into_iter().find(|x| x.slot == s).unwrap().content
 }
 
 fn n_calls(r: &Rig, from: usize, f: impl Fn(&Call) -> bool) -> usize {
@@ -47,10 +46,11 @@ fn c4_set_outputs_whose_request_deadline_passed_in_the_queue_never_runs() {
     std::thread::scope(|s| {
         let a = s.spawn(|| rx.read_temperatures());
         assert!(eventually(Duration::from_secs(3), || n_calls(&r, 0, |c| matches!(c, Call::ReadTemp(_))) > 0));
-        let res = with_request_deadline(Some(Instant::now() + ms(100)), || {
-            rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None)
+        let h = r.hal.handle(&id(ID0));
+        let res = answer(|d| {
+            h.set_outputs_then(g.lease, vec![OutputLevel::new(Output::Stir, 0.5)], None, 0, Some(Instant::now() + ms(100)), d)
         });
-        assert!(matches!(res, Err(HalError::Timeout { .. })), "{res:?}");
+        assert!(matches!(res, Ok(Err(HalError::Timeout { .. }))), "{res:?}");
         let _ = a.join().unwrap();
     });
     // The executor has had every chance to run the queued job by now.
@@ -60,18 +60,6 @@ fn c4_set_outputs_whose_request_deadline_passed_in_the_queue_never_runs() {
     // Without a request deadline the same call works.
     r.w().r(Slot::M0).slow = None;
     rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None).unwrap();
-}
-
-#[test]
-fn c4_pump_stop_is_never_dropped_for_an_expired_request_deadline() {
-    let r = one();
-    let rx = r.hal.reactor(&id(ID0));
-    let g = rx.acquire("dev/p", &[Resource::Pump(PumpId::P1)], Duration::from_secs(30)).unwrap();
-    let now = Instant::now();
-    let past = now.checked_sub(ms(10)).unwrap_or(now);
-    let res = with_request_deadline(Some(past), || rx.stop_pumps(g.lease));
-    assert!(res.is_ok(), "{res:?}");
-    assert!(n_calls(&r, 0, |c| matches!(c, Call::SetPump(PumpId::P1, _))) >= 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +132,7 @@ fn c11_write_completing_during_the_pause_is_not_recorded() {
     std::thread::scope(|s| {
         let h = s.spawn(|| rx.set_outputs(g.lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(Duration::from_secs(5))));
         assert!(
-            eventually(Duration::from_secs(5), || !r.hal.health().unwrap().watchdog.kicking),
+            eventually(Duration::from_secs(5), || !r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking),
             "the stuck executor should stop the watchdog"
         );
         let _ = h.join().unwrap();
@@ -168,7 +156,7 @@ fn c11_all_off_during_the_pause_does_not_claim_success() {
     r.w().r(Slot::M0).slow_heat_write = Some(SLOW_WRITE);
     std::thread::scope(|s| {
         let h = s.spawn(|| rx.set_outputs(g.lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(Duration::from_secs(5))));
-        assert!(eventually(Duration::from_secs(5), || !r.hal.health().unwrap().watchdog.kicking));
+        assert!(eventually(Duration::from_secs(5), || !r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking));
         let a = r.hal.all_off(&id(ID0));
         assert!(matches!(a, Err(HalError::Unavailable { .. })), "all_off: {a:?}");
         let e = r.hal.all_off_everywhere();

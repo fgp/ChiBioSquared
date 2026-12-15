@@ -17,7 +17,9 @@ use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
 
 use crate::data::{ExperimentFile, Record};
-use crate::hal::{HalError, HalHealth, LedVersion, ReactorState, ScanResult, Spectrum, SpectrumRequest, Temperatures};
+use crate::hal::{
+    DeviceState, DeviceSummary, HalError, HalHealth, LedVersion, ReactorState, Spectrum, SpectrumRequest, Temperatures,
+};
 use crate::ids::{Band, DeviceId, ManualSession, Output, Slot};
 use crate::safety::HeaterLock;
 use crate::time::TimeStatus;
@@ -720,7 +722,8 @@ pub struct ReactorEntry {
     pub slot: Option<Slot>,
     /// Readable name in the current experiment.
     pub name: Option<String>,
-    pub hal_state: ReactorState,
+    /// From the HAL's device list (`Absent` if it isn't in a slot).
+    pub hal_state: DeviceState,
     pub process: ProcessState,
     /// Unix socket of its `ReactorControl` (docs/design.md, "Communication").
     pub socket: String,
@@ -866,7 +869,7 @@ pub trait ControlService: Send + Sync {
     fn list_reactors(&self) -> ControlResult<Vec<ReactorEntry>>;
 
     /// HAL scan now; spawns processes for new devices. Deadline 60 s.
-    fn rescan(&self) -> ControlResult<ScanResult>;
+    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>>;
 
     fn health(&self) -> ControlResult<SystemHealth>;
 

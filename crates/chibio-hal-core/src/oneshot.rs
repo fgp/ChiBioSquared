@@ -42,31 +42,6 @@ impl<T> OneShot<T> {
     }
 }
 
-impl<T> OneShot<T> {
-    /// Like [`wait_take`](Self::wait_take) but gives up (`None`) once the
-    /// request `deadline` has passed (`None`: waits for ever). The value, if
-    /// it arrives later, is lost.
-    pub(crate) fn wait_take_until(
-        &self,
-        clock: &dyn Clock,
-        deadline: Option<std::time::Instant>,
-    ) -> Option<T> {
-        let Some(deadline) = deadline else {
-            return Some(self.wait_take(clock));
-        };
-        loop {
-            if let Some(v) = self.val.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                return Some(v);
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            clock.wait_until(Some(clock.now() + left), Some(&self.sig));
-        }
-    }
-}
-
 impl<T: Clone> OneShot<T> {
     /// Waits for the value and clones it (many waiters).
     pub(crate) fn wait_clone(&self, clock: &dyn Clock) -> T {

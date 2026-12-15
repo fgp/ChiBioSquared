@@ -1,5 +1,13 @@
 //! Reactor operations: the [`Reactor`] handle, the safety pass, chip
 //! initialisation and the admin operations.
+//!
+//! Every operation that runs a job has a completion form (`…_then`,
+//! proposal 4.6): it validates, queues the job and returns at once; whoever
+//! finishes the job (an executor, the event hub, `hal-safety`, `hal-maint`)
+//! calls `done`. The blocking [`Reactor`] and `HalAdmin` methods call the
+//! completion form and wait for `done` through the `Clock`, so the
+//! virtual-clock tests and the in-process users keep their interface. The
+//! command-queue server answers from `done` without a thread waiting.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,13 +20,14 @@ use chibio_api::hal::{
     LeaseGrant, OutputLevel, Reactor, ReactorInfo, ReactorState, Spectrum, SpectrumRequest,
     Temperatures, TimedAction,
 };
+use chibio_api::limits::MAX_ACTIVE_FAULTS;
 use chibio_api::safety::stir_spinup;
 use chibio_api::{DeviceId, Direction, LeaseId, Output, PumpId, Resource, Slot};
 
 use crate::executor::Beat;
 use crate::interlock::Reading;
 use crate::state::{Lease, OutState, PulseState, Spinup, State, Tagged, drive};
-use crate::{Inner, OpError, envelope, scan};
+use crate::{Deadline, Done, Inner, Join, OpError, SeqCheck, SeqDone, envelope, scan};
 
 /// A [`Reactor`] handle: routes every call by device ID.
 pub struct ReactorHandle<B: Backend> {
@@ -57,17 +66,21 @@ struct Planned {
     written_at: Option<chibio_clock::MonoTime>,
 }
 
-impl<B: Backend> Reactor for ReactorHandle<B> {
-    fn device_id(&self) -> &DeviceId {
-        &self.id
-    }
+/// Whether `set_outputs` with these levels only switches off (all 0, or
+/// none): `safety`, never refused as stale (proposal 4.8).
+pub fn levels_off(levels: &[OutputLevel]) -> bool {
+    levels.iter().all(|l| l.level == 0.0)
+}
 
-    fn info(&self) -> HalResult<ReactorInfo> {
+impl<B: Backend> ReactorHandle<B> {
+    /// `Reactor::info`.
+    pub fn info_now(&self) -> HalResult<ReactorInfo> {
         let now = self.inner.now();
         Ok(self.inner.lock().device(&self.id)?.info(now))
     }
 
-    fn acquire(
+    /// `Reactor::acquire` (answered at once: it only takes the state lock).
+    pub fn acquire_now(
         &self,
         holder: &str,
         resources: &[Resource],
@@ -113,6 +126,7 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                 holder: holder.to_string(),
                 resources: resources.to_vec(),
                 expires: now + duration,
+                seq: 0,
             },
         );
         let boot_epoch = d.boot_epoch;
@@ -127,11 +141,13 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
         })
     }
 
-    fn renew(&self, lease: LeaseId, duration: Duration) -> HalResult<LeaseGrant> {
+    /// `Reactor::renew`: the lease is extended at once; the power-loss
+    /// check runs on the executor.
+    pub fn renew_then(&self, lease: LeaseId, duration: Duration, deadline: Deadline, done: Done<LeaseGrant>) {
         let i = &self.inner;
-        i.check_running()?;
-        envelope::lease_duration(&i.cfg.safety, duration)?;
-        {
+        let extended = (|| {
+            i.check_running()?;
+            envelope::lease_duration(&i.cfg.safety, duration)?;
             let now = i.now();
             let mut st = i.lock();
             let d = st.device_mut(&self.id)?;
@@ -147,58 +163,82 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
             if let Some(l) = d.leases.get_mut(&lease) {
                 l.expires = now + duration;
             }
+            Ok(())
+        })();
+        if let Err(e) = extended {
+            return done(Err(e));
         }
         // Power-loss check: re-initialise if the chips were reset.
         let id = self.id.clone();
-        let boot_epoch = i.device_op(&self.id, "renew", move |inner, sb, slot| {
-            if sb.power_lost()? {
-                tracing::warn!(device = %id, %slot, "power loss detected: re-initialising");
-                inner.lock().device_mut(&id)?.init_pending = true;
-                inner.init_device(sb, slot, &id)?;
-            }
-            Ok(inner.lock().device(&id)?.boot_epoch)
-        })?;
-        Ok(LeaseGrant {
-            lease,
-            duration,
-            boot_epoch,
-        })
+        i.device_op_then(
+            deadline,
+            &self.id,
+            "renew",
+            None,
+            move |inner, sb, slot| {
+                if sb.power_lost()? {
+                    tracing::warn!(device = %id, %slot, "power loss detected: re-initialising");
+                    inner.lock().device_mut(&id)?.init_pending = true;
+                    inner.init_device(sb, slot, &id)?;
+                }
+                Ok(inner.lock().device(&id)?.boot_epoch)
+            },
+            crate::plain(Box::new(move |r: HalResult<u64>| {
+                done(r.map(|boot_epoch| LeaseGrant { lease, duration, boot_epoch }))
+            })),
+        );
     }
 
-    fn release(&self, lease: LeaseId) -> HalResult<()> {
+    /// `Reactor::release`: the lease is dropped at once; `done` once the
+    /// safety pass that safes its resources ran (a `safety` request: no
+    /// deadline).
+    pub fn release_then(&self, lease: LeaseId, done: Done<()>) {
         let i = &self.inner;
-        i.check_running()?;
         let now = i.now();
-        let pass = {
+        let r = i.check_running().and_then(|()| {
             let mut st = i.lock();
             let d = st.device_mut(&self.id)?;
             let live = d.live_lease(lease, now).is_ok();
             if !d.drop_lease(lease) {
                 return Err(HalError::LeaseExpired { lease });
             }
-            let p = i.pass_now(&mut st, &self.id);
-            if !live {
-                return Err(HalError::LeaseExpired { lease });
+            Ok((live, st.pass_slot(&self.id)))
+        });
+        match r {
+            Err(e) => done(Err(e)),
+            Ok((live, slot)) => {
+                if !live {
+                    if let Some(s) = slot {
+                        i.queue_pass(s, &self.id, Box::new(|_| ()));
+                    }
+                    return done(Err(HalError::LeaseExpired { lease }));
+                }
+                match slot {
+                    Some(s) => i.queue_pass(s, &self.id, done),
+                    None => done(Ok(())),
+                }
             }
-            p
-        };
-        match pass {
-            Some(p) => i.wait(&p),
-            None => Ok(()),
         }
     }
 
-    fn set_outputs(
+    /// `Reactor::set_outputs`, with the per-lease sequence number `seq` (0:
+    /// none). All levels 0 is a switch-off: never stale.
+    pub fn set_outputs_then(
         &self,
         lease: LeaseId,
-        levels: &[OutputLevel],
+        levels: Vec<OutputLevel>,
         ttl: Option<Duration>,
-    ) -> HalResult<()> {
+        seq: u64,
+        deadline: Deadline,
+        done: SeqDone<()>,
+    ) {
         let i = &self.inner;
-        envelope::set_outputs(&i.cfg.safety, levels, ttl)?;
-        let levels = levels.to_vec();
+        if let Err(e) = envelope::set_outputs(&i.cfg.safety, &levels, ttl) {
+            return done(Ok(Err(e)));
+        }
+        let check = SeqCheck { lease, seq, off: levels_off(&levels) };
         let id = self.id.clone();
-        i.device_op(&self.id, "set_outputs", move |inner, sb, slot| {
+        i.device_op_then(deadline, &self.id, "set_outputs", Some(check), move |inner, sb, slot| {
             let now = inner.now();
             let wall = inner.clock.wall();
             let cfg = &inner.cfg.safety;
@@ -365,21 +405,30 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                 Some(e) => Err(e.into()),
                 None => Ok(()),
             }
-        })
+        }, done)
     }
 
-    fn run_pump(
+    /// `Reactor::run_pump`, with the per-lease sequence number `seq`.
+    /// Duration 0 is a switch-off: never stale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_pump_then(
         &self,
         lease: LeaseId,
         pump: PumpId,
         direction: Direction,
         duration: Duration,
         tag: Option<ActionTag>,
-    ) -> HalResult<()> {
+        seq: u64,
+        deadline: Deadline,
+        done: SeqDone<()>,
+    ) {
         let i = &self.inner;
-        envelope::pump_duration(&i.cfg.safety, duration)?;
+        if let Err(e) = envelope::pump_duration(&i.cfg.safety, duration) {
+            return done(Ok(Err(e)));
+        }
+        let check = SeqCheck { lease, seq, off: duration.is_zero() };
         let id = self.id.clone();
-        i.device_op(&self.id, "run_pump", move |inner, sb, slot| {
+        i.device_op_then(deadline, &self.id, "run_pump", Some(check), move |inner, sb, slot| {
             let now = inner.now();
             {
                 let st = inner.lock();
@@ -445,21 +494,30 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                 inner.request_pass(&mut st, &id);
             }
             r.map_err(OpError::from)
-        })
+        }, done)
     }
 
-    fn pulse(
+    /// `Reactor::pulse`, with the per-lease sequence number `seq`: a
+    /// switch-on, checked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pulse_then(
         &self,
         lease: LeaseId,
         output: Output,
         level: f64,
         duration: Duration,
         tag: Option<ActionTag>,
-    ) -> HalResult<()> {
+        seq: u64,
+        deadline: Deadline,
+        done: SeqDone<()>,
+    ) {
         let i = &self.inner;
-        envelope::pulse(&i.cfg.safety, output, level, duration)?;
+        if let Err(e) = envelope::pulse(&i.cfg.safety, output, level, duration) {
+            return done(Ok(Err(e)));
+        }
+        let check = SeqCheck { lease, seq, off: false };
         let id = self.id.clone();
-        i.device_op(&self.id, "pulse", move |inner, sb, slot| {
+        i.device_op_then(deadline, &self.id, "pulse", Some(check), move |inner, sb, slot| {
             let now = inner.now();
             {
                 let st = inner.lock();
@@ -513,55 +571,51 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                 inner.request_pass(&mut st, &id);
             }
             r.map_err(OpError::from)
-        })
+        }, done)
     }
 
-    fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<ActionEvents> {
+    /// `Reactor::wait_events`: answered at once if there are completions
+    /// after `after_seq` (at most `MAX_EVENTS_PER_WAIT`), else registered
+    /// with the event hub, which answers when one is recorded; `hal-safety`
+    /// answers it empty after `max_wait`.
+    pub fn wait_events_then(&self, after_seq: u64, max_wait: Duration, done: Done<ActionEvents>) {
         let i = &self.inner;
-        envelope::event_wait(max_wait)?;
-        i.check_running()?;
-        let deadline = i.now() + max_wait;
-        // Registered before the first check: a completion in between raises
-        // the signal, so none is missed.
-        let sig = i.hub.register();
-        let r = (|| loop {
-            sig.take();
-            {
-                let now = i.now();
-                let st = i.lock();
-                let d = st.device(&self.id)?;
-                let (events, truncated) = d.events_after(after_seq, now);
-                if !events.is_empty() {
-                    return Ok(ActionEvents {
-                        instance_id: i.hub.instance_id,
-                        events,
-                        truncated,
-                    });
-                }
-                if st.shutting_down {
-                    return Err(HalError::Unavailable {
-                        message: "HAL is shutting down".into(),
-                    });
-                }
-                if now >= deadline {
-                    return Ok(ActionEvents {
-                        instance_id: i.hub.instance_id,
-                        events,
-                        truncated: false,
-                    });
+        if let Err(e) = envelope::event_wait(max_wait).and_then(|()| i.check_running()) {
+            return done(Err(e));
+        }
+        let now = i.now();
+        let found = {
+            let st = i.lock();
+            if st.shutting_down {
+                Err(HalError::Unavailable { message: "HAL is shutting down".into() })
+            } else {
+                match st.device(&self.id) {
+                    Err(e) => Err(e),
+                    Ok(d) => {
+                        let (events, truncated) = d.events_after(after_seq, now);
+                        if events.is_empty() && !max_wait.is_zero() {
+                            // Under the state lock, where completions are
+                            // recorded: none is missed.
+                            i.hub.register(self.id.clone(), after_seq, now + max_wait, done);
+                            drop(st);
+                            i.wake.raise();
+                            return;
+                        }
+                        Ok((events, truncated))
+                    }
                 }
             }
-            i.clock.wait_until(Some(deadline), Some(&sig));
-        })();
-        i.hub.unregister(&sig);
-        r
+        };
+        done(found.map(|(events, truncated)| ActionEvents { instance_id: i.hub.instance_id, events, truncated }));
     }
 
-    fn stop_pumps(&self, lease: LeaseId) -> HalResult<()> {
+    /// `Reactor::stop_pumps`, with the per-lease sequence number `seq`: a
+    /// switch-off (a `safety` request: no deadline, never stale).
+    pub fn stop_pumps_then(&self, lease: LeaseId, seq: u64, done: SeqDone<()>) {
         let id = self.id.clone();
-        // A safety operation: never abandoned for a request deadline.
+        let check = SeqCheck { lease, seq, off: true };
         self.inner
-            .device_op_safety(&self.id, "stop_pumps", move |inner, sb, _slot| {
+            .device_op_then(None, &self.id, "stop_pumps", Some(check), move |inner, sb, _slot| {
                 let now = inner.now();
                 let pumps: Vec<PumpId> = {
                     let st = inner.lock();
@@ -616,13 +670,14 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                     }
                     None => Ok(()),
                 }
-            })
+            }, done)
     }
 
-    fn read_temperatures(&self) -> HalResult<Temperatures> {
+    /// `Reactor::read_temperatures`.
+    pub fn read_temperatures_then(&self, deadline: Deadline, done: Done<Temperatures>) {
         let id = self.id.clone();
         self.inner
-            .device_op(&self.id, "read_temperatures", move |inner, sb, _slot| {
+            .device_op_then(deadline, &self.id, "read_temperatures", None, move |inner, sb, _slot| {
                 // Slot- or bus-level errors win over everything else, and end
                 // the job at once: no further select of a jammed slot.
                 let int = sb.read_temperature(TempSensor::Internal);
@@ -666,14 +721,16 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                     ir: ir_val,
                     ir_glitch,
                 })
-            })
+            }, crate::plain(done))
     }
 
-    fn measure_spectrum(&self, req: &SpectrumRequest) -> HalResult<Spectrum> {
-        envelope::spectrum(req)?;
-        let req = req.clone();
+    /// `Reactor::measure_spectrum`.
+    pub fn measure_spectrum_then(&self, req: SpectrumRequest, deadline: Deadline, done: Done<Spectrum>) {
+        if let Err(e) = envelope::spectrum(&req) {
+            return done(Err(e));
+        }
         let id = self.id.clone();
-        self.inner.device_op(&self.id, "measure_spectrum", move |inner, sb, slot| {
+        self.inner.device_op_then(deadline, &self.id, "measure_spectrum", None, move |inner, sb, slot| {
             // 1. Remember and plan the illumination changes.
             let (changes, boot_epoch) = {
                 let st = inner.lock();
@@ -763,7 +820,53 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
                 slot,
                 boot_epoch,
             })
-        })
+        }, crate::plain(done))
+    }
+}
+
+impl<B: Backend> Reactor for ReactorHandle<B> {
+    fn device_id(&self) -> &DeviceId {
+        &self.id
+    }
+    fn info(&self) -> HalResult<ReactorInfo> {
+        self.info_now()
+    }
+    fn acquire(&self, holder: &str, resources: &[Resource], duration: Duration) -> HalResult<LeaseGrant> {
+        self.acquire_now(holder, resources, duration)
+    }
+    fn renew(&self, lease: LeaseId, duration: Duration) -> HalResult<LeaseGrant> {
+        self.inner.wait_done(|d| self.renew_then(lease, duration, None, d))
+    }
+    fn release(&self, lease: LeaseId) -> HalResult<()> {
+        self.inner.wait_done(|d| self.release_then(lease, d))
+    }
+    fn set_outputs(&self, lease: LeaseId, levels: &[OutputLevel], ttl: Option<Duration>) -> HalResult<()> {
+        self.inner.wait_seq(|d| self.set_outputs_then(lease, levels.to_vec(), ttl, 0, None, d))
+    }
+    fn run_pump(
+        &self,
+        lease: LeaseId,
+        pump: PumpId,
+        direction: Direction,
+        duration: Duration,
+        tag: Option<ActionTag>,
+    ) -> HalResult<()> {
+        self.inner.wait_seq(|d| self.run_pump_then(lease, pump, direction, duration, tag, 0, None, d))
+    }
+    fn pulse(&self, lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>) -> HalResult<()> {
+        self.inner.wait_seq(|d| self.pulse_then(lease, output, level, duration, tag, 0, None, d))
+    }
+    fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<ActionEvents> {
+        self.inner.wait_done(|d| self.wait_events_then(after_seq, max_wait, d))
+    }
+    fn stop_pumps(&self, lease: LeaseId) -> HalResult<()> {
+        self.inner.wait_seq(|d| self.stop_pumps_then(lease, 0, d))
+    }
+    fn read_temperatures(&self) -> HalResult<Temperatures> {
+        self.inner.wait_done(|d| self.read_temperatures_then(None, d))
+    }
+    fn measure_spectrum(&self, req: &SpectrumRequest) -> HalResult<Spectrum> {
+        self.inner.wait_done(|d| self.measure_spectrum_then(req.clone(), None, d))
     }
 }
 
@@ -1018,30 +1121,31 @@ impl<B: Backend> Inner<B> {
         }
     }
 
-    pub(crate) fn force_release(
-        self: &Arc<Self>,
-        id: &DeviceId,
-        prefix: Option<&str>,
-    ) -> HalResult<u32> {
-        let pass = {
+    /// `HalAdmin::force_release`: the leases are dropped at once; `done`
+    /// once the safety pass that safes their resources ran.
+    pub(crate) fn force_release_then(self: &Arc<Self>, id: &DeviceId, prefix: Option<&str>, done: Done<u32>) {
+        let r = {
             let mut st = self.lock();
-            let d = st.device_mut(id)?;
-            let ids: Vec<_> = d
-                .leases
-                .iter()
-                .filter(|(_, l)| prefix.is_none_or(|p| l.holder.starts_with(p)))
-                .map(|(k, _)| *k)
-                .collect();
-            for l in &ids {
-                d.drop_lease(*l);
-            }
-            tracing::info!(device = %id, n = ids.len(), ?prefix, "leases force-released");
-            (ids.len() as u32, self.pass_now(&mut st, id))
+            st.device_mut(id).map(|d| {
+                let ids: Vec<_> = d
+                    .leases
+                    .iter()
+                    .filter(|(_, l)| prefix.is_none_or(|p| l.holder.starts_with(p)))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for l in &ids {
+                    d.drop_lease(*l);
+                }
+                tracing::info!(device = %id, n = ids.len(), ?prefix, "leases force-released");
+                ids.len() as u32
+            })
+            .map(|n| (n, st.pass_slot(id)))
         };
-        if let Some(p) = pass.1 {
-            self.wait(&p)?;
+        match r {
+            Err(e) => done(Err(e)),
+            Ok((n, None)) => done(Ok(n)),
+            Ok((n, Some(slot))) => self.queue_pass(slot, id, Box::new(move |r| done(r.map(|()| n)))),
         }
-        Ok(pass.0)
     }
 
     /// Submits an all-off job for the device in `slot` (bypassing the Ready
@@ -1050,12 +1154,8 @@ impl<B: Backend> Inner<B> {
     /// `hazard`: the caller just dropped bookkeeping of a hazardous output on
     /// this slot (`Dropped::hazard`); if the all-off then fails, that must
     /// stay visible to the jam / fault paths.
-    fn submit_all_off(
-        self: &Arc<Self>,
-        slot: Slot,
-        hazard: Option<std::time::Duration>,
-    ) -> std::sync::Arc<crate::oneshot::OneShot<HalResult<()>>> {
-        self.submit_slot(slot, "all_off", true, move |inner, sb| {
+    fn submit_all_off(self: &Arc<Self>, slot: Slot, hazard: Option<std::time::Duration>, done: Done<()>) {
+        self.submit_slot_then(slot, "all_off", true, move |inner, sb| {
             // Quarantined meanwhile (a job ahead of this one jammed the
             // slot): do not select it again; the jam path covers it.
             if inner.slot_jammed(slot) {
@@ -1099,11 +1199,13 @@ impl<B: Backend> Inner<B> {
             Err(HalError::Bus {
                 message: e.to_string(),
             })
-        })
+        }, done)
     }
 
-    pub(crate) fn all_off_device(self: &Arc<Self>, id: &DeviceId) -> HalResult<()> {
-        let job = {
+    /// `HalAdmin::all_off`: leases and bookkeeping dropped at once, `done`
+    /// once the all-off job ran.
+    pub(crate) fn all_off_device_then(self: &Arc<Self>, id: &DeviceId, done: Done<()>) {
+        let slot = (|| {
             let mut st = self.lock();
             let d = st.device_mut(id)?;
             d.leases.clear();
@@ -1119,32 +1221,42 @@ impl<B: Backend> Inner<B> {
                 // unpowered": device operations fail with `Unavailable` meanwhile). The
                 // bookkeeping is gone; the pause marked any hazard for a
                 // confirmed off or a power cycle.
-                _ if st.paused => return Err(crate::paused_error()),
+                _ if st.paused => Err(crate::paused_error()),
                 Some(s)
                     if !matches!(
                         st.slots.get(&s),
                         Some(crate::state::SlotKind::Jammed { .. })
                     ) =>
                 {
-                    Some(self.submit_all_off(s, hazard))
+                    Ok(Some((s, hazard)))
                 }
-                _ => None,
+                _ => Ok(None),
             }
+        })();
+        let slot = match slot {
+            Err(e) => return done(Err(e)),
+            Ok(s) => s,
         };
-        let r = match job {
-            Some(j) => self.wait(&j),
-            None => Ok(()),
-        };
-        // The all-off was applied (or could not be; nothing more can be done
-        // for the actions it dropped).
-        let t = self.now();
-        if let Ok(d) = self.lock().device_mut(id) {
-            d.complete_pending(None, t);
+        // Once the all-off was applied (or could not be; nothing more can be
+        // done for the actions it dropped).
+        let me = self.clone();
+        let id2 = id.clone();
+        let finish: Done<()> = Box::new(move |r| {
+            let t = me.now();
+            if let Ok(d) = me.lock().device_mut(&id2) {
+                d.complete_pending(None, t);
+            }
+            done(r)
+        });
+        match slot {
+            None => finish(Ok(())),
+            Some((s, hazard)) => self.submit_all_off(s, hazard, finish),
         }
-        r
     }
 
-    pub(crate) fn all_off_everywhere(self: &Arc<Self>) -> HalResult<()> {
+    /// `HalAdmin::all_off_everywhere`: one all-off job per slot, joined; the
+    /// last to finish answers.
+    pub(crate) fn all_off_everywhere_then(self: &Arc<Self>, done: Done<()>) {
         let jobs = {
             let mut st = self.lock();
             let now = self.now();
@@ -1172,27 +1284,22 @@ impl<B: Backend> Inner<B> {
                 })
                 .map(|(s, _)| *s)
                 .collect();
-            let jobs: Vec<_> = slots
-                .into_iter()
-                .map(|s| self.submit_all_off(s, hazards.get(&s).copied()))
-                .collect();
+            let jobs: Vec<_> = slots.into_iter().map(|s| (s, hazards.get(&s).copied())).collect();
             (jobs, paused)
         };
-        // While paused nothing can be written: no claim of success.
         let (jobs, paused) = jobs;
-        let mut first = if paused { Err(crate::paused_error()) } else { Ok(()) };
-        for j in jobs {
-            if let Err(e) = self.wait(&j) {
-                if first.is_ok() {
-                    first = Err(e);
-                }
+        let me = self.clone();
+        let parts = Join::new(jobs.len(), Box::new(move |r: HalResult<()>| {
+            let t = me.now();
+            for d in me.lock().devices.values_mut() {
+                d.complete_pending(None, t);
             }
+            // While paused nothing can be written: no claim of success.
+            done(if paused { Err(crate::paused_error()) } else { r })
+        }));
+        for ((s, hazard), part) in jobs.into_iter().zip(parts) {
+            self.submit_all_off(s, hazard, part);
         }
-        let t = self.now();
-        for d in self.lock().devices.values_mut() {
-            d.complete_pending(None, t);
-        }
-        first
     }
 
     pub(crate) fn reset_fault(self: &Arc<Self>, id: &DeviceId) -> HalResult<ReactorInfo> {
@@ -1224,22 +1331,32 @@ impl<B: Backend> Inner<B> {
         }
     }
 
-    pub(crate) fn reset_heater_lock(self: &Arc<Self>, id: &DeviceId) -> HalResult<()> {
-        {
-            let st = self.lock();
-            let d = st.device(id)?;
-            if !d.interlock.is_locked() {
-                return Ok(());
-            }
+    /// `HalAdmin::reset_heater_lock`: an IR read on the executor.
+    pub(crate) fn reset_heater_lock_then(self: &Arc<Self>, id: &DeviceId, deadline: Deadline, done: Done<()>) {
+        let locked = self.lock().device(id).map(|d| d.interlock.is_locked());
+        match locked {
+            Err(e) => return done(Err(e)),
+            Ok(false) => return done(Ok(())),
+            Ok(true) => {}
         }
         let id2 = id.clone();
-        self.device_op(id, "reset_heater_lock", move |inner, sb, _slot| {
+        self.device_op_then(deadline, id, "reset_heater_lock", None, move |inner, sb, _slot| {
             let raw = sb.read_temperature(TempSensor::Ir);
             let (r, _) = inner.feed_ir(&id2, raw.as_ref().ok().copied());
             let mut st = inner.lock();
             let d = st.device_mut(&id2)?;
             d.interlock.admin_reset(&inner.cfg.safety, &r)?;
             Ok(())
-        })
+        }, crate::plain(done))
+    }
+
+    /// `HalAdmin::fault_inject` (on `hal-maint`): at most
+    /// [`MAX_ACTIVE_FAULTS`] at a time.
+    pub(crate) fn fault_inject_now(&self, spec: chibio_api::fault::FaultSpec) -> HalResult<chibio_api::fault::FaultId> {
+        spec.validate().map_err(HalError::invalid)?;
+        if self.backend.fault_list().map_err(crate::sim_admin_error)?.len() >= MAX_ACTIVE_FAULTS {
+            return Err(HalError::invalid(format!("at most {MAX_ACTIVE_FAULTS} active faults")));
+        }
+        self.backend.fault_inject(spec).map_err(crate::sim_admin_error)
     }
 }

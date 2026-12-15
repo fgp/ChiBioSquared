@@ -33,7 +33,6 @@ use chibio_api::backend::{
     BackendError, PumpDrive, ShotResult, SlotBackend, SlotInit, SpectrumShot, TempSensor,
 };
 use chibio_api::{DeviceId, Output, PumpId};
-use chibio_api::hal::ExecutorStatus;
 use chibio_clock::{Clock, MonoTime, Signal};
 
 /// A unit of work for one slot.
@@ -158,6 +157,20 @@ struct ExecState<S> {
     stopped: bool,
 }
 
+/// An executor's state, for the health and the watchdog gate.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutorStatus {
+    pub slot: Slot,
+    /// The operation running now, if any.
+    pub current_op: Option<&'static str>,
+    /// How long the current operation has been running.
+    pub busy_for: Duration,
+    pub queue_len: u32,
+    /// The running job made no progress for longer than
+    /// `executor_stuck_after`.
+    pub stuck: bool,
+}
+
 /// The shared side of an executor (the thread owns the backend).
 pub(crate) struct Exec<S> {
     pub(crate) slot: Slot,
@@ -228,7 +241,7 @@ impl<S: SlotBackend> Exec<S> {
                     .unwrap_or_else(|e| e.into_inner())
                     .unwrap_or(since)
                     .max(since);
-                (Some(n.to_string()), now - since, now - beat)
+                (Some(n), now - since, now - beat)
             }
             None => (None, Duration::ZERO, Duration::ZERO),
         };

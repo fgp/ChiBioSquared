@@ -18,9 +18,9 @@ fn bad(msg: impl Into<String>) -> HalError {
 }
 
 pub(crate) fn holder(h: &str) -> Result<(), HalError> {
-    let n = h.chars().count();
-    if n == 0 || n > 64 || h.chars().any(|c| c.is_control()) {
-        return Err(bad("holder must be 1-64 printable characters"));
+    use chibio_api::limits::MAX_HOLDER_NAME;
+    if h.is_empty() || h.len() > MAX_HOLDER_NAME || h.chars().any(|c| c.is_control()) {
+        return Err(bad(format!("holder must be 1-{MAX_HOLDER_NAME} bytes of printable characters")));
     }
     Ok(())
 }

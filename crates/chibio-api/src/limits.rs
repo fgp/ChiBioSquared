@@ -54,6 +54,14 @@ pub const MAX_SCRIPTS_PER_REACTOR: usize = 16;
 /// A lease holder's name, in bytes (`acquire`: `InvalidArgument`).
 pub const MAX_HOLDER_NAME: usize = 64;
 
+/// Completions in one HAL `wait_events` answer; the rest come with the
+/// next call, at once (it continues after the last `seq`).
+pub const MAX_EVENTS_PER_WAIT: usize = 16;
+
+/// Active simulated faults (`fault_inject` refuses more; sim and tests
+/// only).
+pub const MAX_ACTIVE_FAULTS: usize = 16;
+
 /// The devices listed in a datalogger `FlushReport`; the rest are counted.
 /// Also the number of devices a `ListenRequest` is sized for.
 pub const MAX_BOARD_DEVICES: usize = 32;
