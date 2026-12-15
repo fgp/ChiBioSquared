@@ -242,9 +242,9 @@ Removed (ids free): `open` (10).
 * **`flush`**: before it queues it, the dispatcher reads every
   connection to its current end; the answer comes after the commit.
   `FlushReport {devices: BTreeMap<DeviceId, Committed | NoState>}`:
-  `NoState` for a device with no marker since the datalogger's start;
-  the manager retries the `flush` about once a second until the device
-  it resumes is `Committed`.
+  `NoState` for a device with no marker since the datalogger's start.
+  `flush` never waits for a marker, and the manager doesn't retry: it
+  reads the newest stored checkpoint.
 * **The system state** is kept in memory, the newest only (latest
   wins), and never written to the database. It is relayed to the
   subscriber whether an experiment is open or not. The `system` records
@@ -379,9 +379,11 @@ and the reactor's stops on the urgent lane, 6.1):
   saved and other; `run` is the active set, timers, experiment times,
   segments); after a new connection the whole state in slices. No
   `full` flag.
-* `CheckpointMarker {device, counter: u64, last_record_seq: u64}`:
-  `counter` increases per reactor process; `last_record_seq` is the last
-  record sent before the marker.
+* `CheckpointMarker {device, experiment: String, generation: u64,
+  counter: u64, last_record_seq: u64}`: `counter` increases per reactor
+  process; `last_record_seq` is the last record sent before the marker;
+  the datalogger writes the state only into the experiment named, and
+  drops a marker whose experiment isn't open.
 * `ForcedCommit {device, folder, marker: u64, run_config:
   Option<RunConfig>, now: EpochMs}`: `marker` is the counter of the
   marker sent just before; no records, no checkpoint.

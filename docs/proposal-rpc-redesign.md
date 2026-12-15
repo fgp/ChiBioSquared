@@ -629,7 +629,9 @@ the consistent state as the device's checkpoint row, with the marker's
 `last_record_seq`, if it changed since the last write; the records up to
 that `seq` are in the same transaction. A state without a run part (the
 reactor isn't running) is relayed but never written, so an idle reactor
-never overwrites a stored checkpoint. The live view (`state` items)
+never overwrites a stored checkpoint. Each marker names the experiment
+and the join generation; the datalogger writes a state only into the
+experiment it names, and drops a marker for any other. The live view (`state` items)
 uses the newest updates at once; the run part is not handed to clients.
 A new connection drops both; the full state then follows in slices,
 ending with a marker. A crash loses at most the last commit interval.
@@ -641,7 +643,7 @@ the marker following before the next handler's updates.
 
 | Call | Class | What |
 |---|---|---|
-| `append` | `OneWay` | records. On `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
+| `append` | `OneWay` | records. On `EAGAIN` nothing was delivered: the reactor keeps the batch and retries it, holding everything behind it, so order holds. If it gives up after a few seconds it drops the batch (a marked gap), closes the connection, and the next connection starts with the full state and a marker |
 | `publish` | `OneWay` | a reactor's state delta. A publish or marker lost on `EAGAIN` closes the connection, so the datalogger never merges an incomplete set: it drops the device's state and gets a full set and a marker on the new one |
 | `checkpoint` | `OneWay` | a reactor's marker: everything sent before it is a consistent state |
 | `publish_system` | `OneWay` | the supervisor's system state, as `publish`; its `system` events retried as `append` |
@@ -764,9 +766,11 @@ It holds no state and calls nobody; the senders notice by themselves:
 
 Until a device's first marker after the restart the datalogger has no
 consistent state for it and writes no checkpoint for it. `flush` answers
-per device: committed, or no consistent state yet; the manager retries
-the `flush` about once a second until the device it resumes is
-committed. A forced `commit` names a marker on the same connection, so
+per device: committed, or no consistent state; it doesn't wait for a
+marker. The manager doesn't retry: it reads the newest stored
+checkpoint, which is valid. A device being resumed has crashed and can't
+send a marker anyway; what it had not committed before is lost, as in
+any crash. A forced `commit` names a marker on the same connection, so
 that marker is always held. While the
 datalogger is down nobody sees live system state; the manager reports it
 down (6.6), and `health` stays available through the manager's
@@ -1494,7 +1498,8 @@ WP7.
     every reactor re-sends its full state and a marker within about 1 s
     of the restart, and the next commit writes consistent checkpoints;
   - `flush` before a device's first marker after a datalogger restart
-    reports no consistent state for it; the manager retries;
+    reports no consistent state for it, and the manager resumes the
+    device from its newest stored checkpoint;
   - the datalogger restarted in the middle of a reactor's full set: it
     drops the partial set, gets a full set and a marker on the new
     connection, and stores no checkpoint from the partial one;
@@ -1674,3 +1679,6 @@ The user's choices (all 2026-12-15):
 * Checkpoints are built by the datalogger from the state publishes and
   the reactor's `checkpoint` markers, written at each commit; forced
   commits name a marker and carry no data.
+* Forced commits go through `ds-send`, on the same connection as the
+  updates and markers, so they can't overtake them. `flush` doesn't wait
+  for markers; the manager resumes from the newest stored checkpoint.
