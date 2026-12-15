@@ -143,17 +143,17 @@ over to codec CPU or to a socket round trip; V0 measures the device.
                     ── ping, health (liveness) ──► reactors, HAL, datalogger
   chibio-reactor ── hardware ops ──► chibio-hal
                  ── time_status ──► chibio-supervisor
-                 ── state, markers, events, commit ──► chibio-datalogger ── history, events, state ──► experiment.sqlite
+                 ── values, events, markers ──► chibio-datalogger ── history, events, state ──► experiment.sqlite
 ```
 
 | Caller | Callee | Over | For |
 |---|---|---|---|
 | reactor | HAL | cq | the `Reactor` operations of its device; `hal_info`; `wait_events` |
 | reactor | supervisor | cq | `time_status` every 2 s |
-| reactor | datalogger | cq | `append`, `publish`, `checkpoint` (one-way); `commit` (request); all on one connection |
+| reactor | datalogger | cq | `event`, `value`, `checkpoint`, all one-way, on one connection |
 | supervisor | HAL | cq | `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_*` |
 | supervisor | reactors | cq | `ping` |
-| supervisor | datalogger | cq | `health` (liveness); `publish_system` (one-way) |
+| supervisor | datalogger | cq | `health` (liveness); `value`, `event` (one-way) |
 | supervisor | manager | cq | presence notices (one-way) |
 | manager | supervisor | cq | `presence_ping` (one-way); the outside clients' calls, forwarded on demand |
 | manager | reactors | cq | `join`, `resume`, `run`, `stop`, `lifecycle_state`; forwarded commands |
@@ -173,7 +173,7 @@ presence notices are one-way and never block it.
 | `chibio-hal` | the hardware: executors, leases, safety, watchdog | no | no | no | yes |
 | `chibio-reactor` ×N | one reactor's scripts, variables, adapters, manual control | no | no | yes | yes |
 | `chibio-supervisor` | start, stop and watch the processes; presence notices; system state; clock trust | no | no | no | yes |
-| `chibio-datalogger` | the data stream: appends, state, system state (memory only), commits, the subscription | writes | no | no | no |
+| `chibio-datalogger` | the data stream: events, values, markers, system state (memory only), commits, the subscription | writes | no | no | no |
 | `chibio-manager` | experiments and the database, joins and resumes, the outside clients' only backend | reads and writes | yes | yes (`chibio-script`) | no |
 | `chibio-web` | UI, only through the manager; its own systemd unit | no | yes | no | no |
 | `chibioctl` | command line, only through the manager (offline mode: 9.2) | no | yes | no | no |
@@ -279,19 +279,19 @@ mailbox), hide peer death, need its own life cycle and wake-ups without
 
   | Message | Estimate | Bounded by |
   |---|---|---|
-  | a control call or reply (`ping`/`PingInfo`, `lifecycle_state`, `run`, `stop`, `activate_script`, `release_manual`, `manual_keepalive`, `presence_ping`, a presence notice, `open_experiment`, `commit` and `CommitReport`, `time_status`) | 50–300 B | fixed fields; ids and folder names as above; `manual_keepalive` at most 17 resources |
+  | a control call or reply (`ping`/`PingInfo`, `lifecycle_state`, `run`, `stop`, `activate_script`, `release_manual`, `manual_keepalive`, `presence_ping`, a presence notice, `open_experiment`, `time_status`) | 50–300 B | fixed fields; ids and folder names as above; `manual_keepalive` at most 17 resources |
   | `set_value`, `manual_set` (request and reply) | at most about 2.3 KB | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` |
   | one state entry (key, value, metadata) | at most about 3.1 KB | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` + metadata (`MAX_META_TEXT` and fixed fields, about 0.9 KB); the metadata holds no value of its own |
-  | a `publish` slice, a `resume` chunk, a `publish_system` slice, a `State` or `System` stream item | below 4 KiB, at least one entry | filled entry by entry; the largest entry plus envelope (device, experiment, generation, index) is about 3.3 KB |
-  | a `checkpoint` marker, a `Marker` item | about 250 B | fixed fields |
-  | `append`, a `Records` item | below 4 KiB, at least one event | split between events; one event at most about 1.5 KB (small fixed fields, texts cut to `MAX_EVENT_TEXT`) |
-  | `join`; a forced `commit` with the run configuration | about 170 B per script (name, path, SHA-256 in hex, the name again in `activate`); 16 scripts about 2.8 KB, so a realistic set (15 or fewer) fits | `MAX_SCRIPTS_PER_REACTOR` and the manager's size check of the set |
+  | a `value` message, a `resume` chunk, a `Values` stream item | below 4 KiB, at least one entry | filled entry by entry; the largest entry plus envelope (device, experiment, generation, index) is about 3.3 KB |
+  | a `checkpoint` marker (with its `commit` flag), a `Marker` item | about 250 B | fixed fields |
+  | an `event` message, an `Events` item | below 4 KiB, at least one event | split between events; one event at most about 1.5 KB (small fixed fields, texts cut to `MAX_EVENT_TEXT`) |
+  | `join` | about 170 B per script (name, path, SHA-256 in hex, the name again in `activate`); 16 scripts about 2.8 KB, so a realistic set (15 or fewer) fits | `MAX_SCRIPTS_PER_REACTOR` and the manager's size check of the set |
   | `manual_measure` request and reply (`MeasureResult`) | at most about 600 B | at most 11 bands, 13 illumination outputs; a spectrum reading about 25 B |
   | HAL `measure_spectrum`, `read_temperatures`, `sim_snapshot` | 0.1–1.3 KB | fixed: 11 bands, 13 outputs, 4 pumps |
   | HAL `info` (`ReactorInfo`) | about 1 KB, at most about 3.6 KB | 13 outputs, 4 pumps; at most 17 leases (one resource each at least), holder names 64 B. A faulted device has no leases and no outputs, so its fault detail (`MAX_EVENT_TEXT`) never adds to them (at most about 1.5 KB) |
   | HAL `hal_info` (`HalInfo`: backend, version, `started_at`, `SafetyConfig`) | about 500 B | fixed fields; static, read once (no `uptime`: derived from `started_at`) |
   | HAL `health` (trimmed `HalHealth`, the supervisor's only) | about 0.6 KB (healthy 10 B, bus state 30 B, watchdog state 30 B, 8 slots about 50 B each); a page at most below 4 KiB | paged by slot: the first page holds the HAL-wide part (texts at most 2 × `MAX_EVENT_TEXT`), then slots until full (one slot at most about 1.2 KB); normally one page |
-  | a health key in the stream (`hal/…`, `system/…`, `datalogger/…`) | 30–150 B, with a text at most about 1.2 KB | one small value per key (5.1), texts `MAX_EVENT_TEXT`; travels as an entry of a `publish_system` slice or `System` item |
+  | a health key in the stream (`hal/…`, `system/…`, `datalogger/…`) | 30–150 B, with a text at most about 1.2 KB | one small value per key (5.1), texts `MAX_EVENT_TEXT`; travels as an entry of the supervisor's `value` messages or a `Values` item |
   | HAL `wait_events` (`ActionEvents`) | at most about 2 KB | at most 16 completions per reply (about 120 B each); the rest come with the next call at once, as it continues after the last `seq` |
   | HAL `fault_list` | at most about 3.2 KB | at most 16 active faults (`fault_inject` refuses more; sim and tests only) |
   | HAL `devices`, `scan` (and the supervisor's `rescan`) | one `ReactorInfo` per known device: **unbounded** | **open** (14): proposed as pages |
@@ -652,7 +652,9 @@ else:
 * each reactor's **checkpoint markers**: everything sent before a marker
   gives a consistent state. A marker also takes the place of a sample:
   it carries a `seq`, the wall and experiment time, and from it the
-  datalogger derives the history (below);
+  datalogger derives the history (below). A marker is an offer: "this
+  is a consistent state; you may commit it". With `commit: true` it is
+  a command: commit it now (below);
 * each reactor's **event records**, sent without acknowledgement. They
   are the only records on the wire; there are no sample records. Each
   is made by the runtime with small fixed fields; its free texts (the
@@ -663,7 +665,12 @@ else:
   increasing; gaps are marked with a `records_lost` event, duplicates
   dropped;
 * the supervisor's system state, latest value wins, in memory only;
-* one commit per `commit_interval` (60 s by default) for all devices.
+* one commit per `commit_interval` (60 s by default) for all devices,
+  and one at each marker with `commit: true`.
+
+All of it arrives as three one-way methods: `value` (keyed entries),
+`event` (event records) and `checkpoint` (a marker). The supervisor
+sends `value` and `event` only, without a device and without markers.
 
 **A reactor's state is a set of keys**, each with one value. All of it
 is keys, on the wire, in the datalogger, in the database and in the
@@ -673,7 +680,7 @@ manager:
 |---|---|
 | `var/<name>` | a declared variable |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/…` | the run part: `run/active/<script>`, `run/elapsed_s`, `run/last_commit_wall`, `run/boot`, `run/segment`, `run/segment_tentative`, `run/unresolved/<segment>`, `run/last_flushed_seq`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>` |
+| `run/…` | the run part: `run/active/<script>`, `run/elapsed_s`, `run/last_commit_wall`, `run/boot`, `run/segment`, `run/segment_tentative`, `run/unresolved/<segment>`, `run/last_flushed_seq`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and SHA-256, set at a first start; the run configuration) |
 | `status/…` | the reactor's status, one key per part; shown, never resumed |
 
 * **An entry** is a key, a value or none, and optional metadata. An
@@ -724,15 +731,16 @@ manager:
 **Full state as slices.** When a sender's connection is new (its start,
 a datalogger restart, a connection closed after a failed send), the
 datalogger drops whatever it still holds for that sender. The sender
-then sends its whole state as several ordinary publishes, each a slice
-below `MAX_MESSAGE` (4.2), split between any two entries, then a marker.
+then sends its whole state as several ordinary `value` messages, each a
+slice below `MAX_MESSAGE` (4.2), split between any two entries, then a
+marker.
 There is no `full` flag: nothing can go stale, since the state starts
 empty on every new connection, and a lost send closes the connection,
 so the next one starts with a full set again.
 
 **Checkpoint markers are the reactor's job.** A reactor sends its
-events, publishes, markers and forced commits from its `ds-send` thread
-over one connection, so they arrive in order. It sends a `checkpoint`
+events, values and markers from its `ds-send` thread over one
+connection, so they arrive in order and are processed in order. It sends a `checkpoint`
 marker whenever everything it sent before gives a consistent state:
 after the updates that follow a handler run, an API write
 (`set_value`, a manual change, an activation or deactivation) or its
@@ -746,7 +754,18 @@ the experiment and join generation, if any; while the reactor runs an
 experiment also its own `seq` (after every event sent before it), the
 wall time, the experiment time, whether the time is tentative, the
 segment and the slot: what a record's header holds. An idle reactor's
-markers have no `seq`.
+markers have no `seq`. It also carries `commit`, normally `false`.
+
+**Commit markers.** At `run` (first start or resume), `stop`, the
+restart for a wedged script and shutdown the reactor sets `commit:
+true`. The datalogger then commits that consistent state, with the
+records up to the marker's `seq`, right away instead of at its next
+interval. It is one-way: the reactor never waits for the datalogger,
+and nothing answers. A commit marker that can't be committed (database
+busy, datalogger stopping or down) is handled like any other: its state
+is committed at the next interval, by the drain, or lost with the
+datalogger. Whoever needs certainty that a state is on disk asks the
+datalogger with `flush` (the manager, 6.2, 6.4).
 
 **History comes from the markers.** The reactor builds no samples:
 where it made a sample of the `record` variables after a successful
@@ -772,7 +791,8 @@ copy). It relays both, updates and markers, in its stream (5.2). A new
 connection drops both; the full set then follows in slices, ending with
 a marker. Until that marker the device has no consistent state.
 
-**At each commit** it writes, per device whose marker names the open
+**At each commit** (the interval, a commit marker, `flush`) it writes,
+per device whose marker names the open
 experiment, the consistent state's changed keys into the `state` table
 and deletes its removed keys, in the same transaction as the events and
 history rows up to the marker's `seq`; that `seq` and the time go into
@@ -792,12 +812,10 @@ current state with plain SQL.
 
 | Call | Class | What |
 |---|---|---|
-| `append` | `OneWay` | event records (the only records on the wire). On `EAGAIN` nothing was delivered: the reactor keeps the batch and retries it, holding everything behind it, so order holds. If it gives up after a few seconds it drops the batch (a marked gap), closes the connection, and the next connection starts with the full state and a marker |
-| `publish` | `OneWay` | a reactor's changed entries. A publish or marker lost on `EAGAIN` closes the connection, so the datalogger never merges an incomplete set: it drops the device's state and gets a full set and a marker on the new one |
-| `checkpoint` | `OneWay` | a reactor's marker: everything sent before it is a consistent state; with a `seq` and the times while it runs an experiment, the point of the history rows |
-| `publish_system` | `OneWay` | the supervisor's system state, as `publish`; its `system` events retried as `append` |
-| `commit` | lane `store` | a reactor's forced points (`run`, `stop`, the restart for a wedged script): it names a marker and carries no data; the answer comes after the consistent state up to that marker is committed. `run_config` (a first start only) is names, paths and hashes, stored as it comes |
-| `flush` | lane `store` | commit everything held now; from the manager before it reads a resume state |
+| `event` | `OneWay` | event records (the only records on the wire). On `EAGAIN` nothing was delivered: the reactor keeps the batch and retries it, holding everything behind it, so order holds. If it gives up after a few seconds it drops the batch (a marked gap), closes the connection, and the next connection starts with the full state and a marker. From the supervisor: its `system` events, no device, retried the same way |
+| `value` | `OneWay` | changed keyed entries: a reactor's, or the supervisor's system state (no device). A `value` or marker lost on `EAGAIN` closes the connection, so the datalogger never merges an incomplete set: it drops the sender's state and gets a full set (and, from a reactor, a marker) on the new one |
+| `checkpoint` | `OneWay` | a reactor's marker: everything sent before it is a consistent state; with a `seq` and the times while it runs an experiment, the point of the history rows; with `commit: true`, commit it now |
+| `flush` | lane `store` | commit everything held now and answer when it is on disk; from the manager before it reads a resume state, after `stop` for a leave and an end (6.2) |
 | `open_experiment`, `close_experiment` | lane `store` | from the manager; `open_experiment` is idempotent |
 | `listen` | `Listen` | the subscription (5.2), the manager's only |
 | `health` | `Inline` | from the supervisor: liveness only (incarnation, healthy); the health data are `datalogger/…` keys in its own stream |
@@ -806,8 +824,9 @@ current state with plain SQL.
 gets and checks nothing against the database. At start it reads the
 current-experiment pointer (a file). `flush` is a write: before it queues
 one, the dispatcher reads every connection to its current end, so the
-last appends of a reactor process that has ended are on the board when
-the flush commits.
+last events and markers of a reactor (a commit marker sent just before
+included, also from a process that has ended) are on the board when the
+flush commits.
 
 **The system state, health included,** is keyed state like a reactor's:
 one small value per key, only changes sent, everything after a
@@ -836,15 +855,15 @@ false}`).
 **Threads:** the dispatchers; the lane `store`; the committer; the
 shutdown writer (5.3). The committer copies what it commits out of the
 board under the board's lock and never holds that lock while it writes or
-syncs, so `append`, `listen` and the stream never wait for the flash.
+syncs, so `event`, `value`, `listen` and the stream never wait for the flash.
 
 **Another writer in the way.** The manager writes metadata and runs
 `query` on the same database. The datalogger's connections use a busy
 timeout of 1 s. A commit that still finds the database locked fails; the
 committer keeps the records on the board and tries again at the next
-interval (the board grows by about 25 records per reactor and minute),
-and a forced `commit` fails with `Unavailable`, which the reactor handles
-as a datalogger that is down. A long read elsewhere doesn't block it, but
+interval (the board grows by about 25 records per reactor and minute);
+a commit marker waits for that interval too, and `flush` fails with
+`Unavailable` (the manager retries). A long read elsewhere doesn't block it, but
 the WAL can't be checkpointed past it and grows until it ends.
 
 ### 5.2 The board and the subscription
@@ -870,19 +889,19 @@ slow. No reply, no request id. The items, in order:
 2. **the state snapshot**, if asked for: per device everything it holds
    (the consistent state, its last marker, then the pending updates), and
    the newest system state;
-3. **the backlog**: the records held above `after` (events as `records`
+3. **the backlog**: the records held above `after` (events as `events`
    items, history rows as `history` items), per device in `seq` order;
-4. **live items:**
+4. **live items**, mirroring what the senders send (`values`, `events`,
+   `marker`), plus what only the datalogger knows:
 
 | Item | Content |
 |---|---|
-| `records` | device, a batch of event records in `seq` order, split between events |
+| `values` | device, changed entries, relayed as they arrive; without a device, the system state |
+| `events` | device, a batch of event records in `seq` order, split between events; without a device, the `system` events |
+| `marker` | device, the marker (counter, experiment, generation, `commit`, and `seq` and times while running): the values before it are consistent |
 | `history` | device, one history row value: the marker's `seq` and times, one variable and its value; relayed as the datalogger derives them at markers, and in the backlog |
-| `state` | device, changed entries, relayed as they arrive |
-| `marker` | device, the marker (counter, experiment, generation, and `seq` and times while running): the updates before it are consistent |
 | `committed` | device, `committed_seq`: everything up to it is in the database |
 | `connection` | device, connected or stale (its reactor's link dropped or came back); connected means the device's state starts over, and a full set and a marker follow |
-| `system` | the system state as published, and its `system` events |
 
 **Rules:**
 * **Too slow:** on `EAGAIN` the datalogger closes the subscription. It
@@ -899,8 +918,8 @@ slow. No reply, no request id. The items, in order:
 * **A new incarnation** (the datalogger restarted) means reload from the
   database; the old incarnation's uncommitted records are lost and marked
   as a gap.
-* **Item size:** every item is below `MAX_MESSAGE` (4.2): `records`
-  split between events, `state` and `system` between entries, a
+* **Item size:** every item is below `MAX_MESSAGE` (4.2): `events`
+  split between events, `values` between entries, a
   `history` item is one value.
 * **One-off reads use the same command:** `listen`, read up to the
   backlog's end (`start`'s `last_seq`), close. The manager, as the one
@@ -913,16 +932,15 @@ The datalogger encodes each item once for all subscribers.
 
 **On stop** (SIGTERM or EOF on the supervisor's pipe) the datalogger
 commits as much as it can. After a supervisor crash every child learns
-of it at the same moment, so the reactors' last appends may still be on
-their way. The datalogger:
-1. from then on refuses any forced `commit` at once (`Unavailable`), so
-   no caller hangs on it;
-2. commits everything it holds, with each device's consistent state;
-3. hands each append batch that still arrives, and each marker's
-   history rows and consistent state, to the shutdown writer, which
+of it at the same moment, so the reactors' last events and markers may
+still be on their way. The datalogger:
+1. commits everything it holds, with each device's consistent state;
+2. hands each event batch that still arrives, and each marker's
+   history rows and consistent state (a commit marker like any other),
+   to the shutdown writer, which
    writes each in a transaction of its own (up to 64 records; with WAL
    and `synchronous=NORMAL` no fsync each);
-4. when every reactor's connection has reached its end, or after 30 s,
+3. when every reactor's connection has reached its end, or after 30 s,
    runs a `PASSIVE` WAL checkpoint (doesn't wait for readers, ignores
    busy) and exits.
 
@@ -934,8 +952,8 @@ It holds no state and calls nobody; the senders notice by themselves:
   idle. It reconnects, about once a second while the datalogger is
   down, and on every new connection sends its full state in slices, then
   a marker;
-* the supervisor's `sup-publish` does the same with the system state,
-  without a marker (it isn't stored).
+* the supervisor's `sup-publish` does the same with the system state
+  (`value`), without a marker (it isn't stored).
 
 Until a device's first marker after the restart the datalogger has no
 consistent state for it and writes nothing to `state` for it. `flush`
@@ -943,8 +961,7 @@ answers per device: committed, or no consistent state; it doesn't wait
 for a marker. The manager doesn't retry: it reads the stored state,
 which is consistent. A device being resumed has crashed and can't
 send a marker anyway; what it had not committed before is lost, as in
-any crash. A forced `commit` names a marker on the same connection, so
-that marker is always held. While the
+any crash. While the
 datalogger is down nobody sees live system state or health; the
 manager reports it down (6.6). Joins never depend on the datalogger, except the `flush`
 before a resume (6.4).
@@ -1011,15 +1028,18 @@ which to activate) and whether it has left.
 `create_experiment` answers after step 3; the joins run in the
 background, their errors in each reactor's status.
 
-**Leave** (`leave_device`): mark the device left in `members`, then
-`stop` its reactor. **Add** (`add_device`): a new `members` row, then
+**Leave** (`leave_device`): mark the device left in `members`, `stop`
+its reactor, then `flush`, so the device's final state is on disk when
+the leave answers. **Add** (`add_device`): a new `members` row, then
 the join as for a late device.
 
 **End**, in this order:
 1. write an "ending" mark into the database; from now on no reactor is
    joined to this experiment;
-2. `stop` the reactor of every device (each makes its forced commit);
-3. `close_experiment` at the datalogger;
+2. `stop` the reactor of every device (each sends its final values and a
+   commit marker);
+3. `flush` at the datalogger, so those final states are on disk (it
+   reads every connection to its end first); then `close_experiment`;
 4. write the end;
 5. clear the current-experiment pointer;
 6. run the WAL `TRUNCATE` checkpoint, now that the datalogger has closed
@@ -1056,8 +1076,8 @@ are not available to a running experiment.
 
 **Paths and hashes, never text.** Scripts never travel over the command
 queue. A reactor is told scripts by name, path in the experiment's copy
-and SHA-256 (in `join`); the run configuration in
-a forced `commit` holds the same. There is no inline script source;
+and SHA-256 (in `join`); the run configuration, sent by the reactor at
+its first start as `run/config/<script>` keys, holds the same. There is no inline script source;
 `chibioctl` names library paths.
 
 **The hash rule: running fails hard; documentation never fails.**
@@ -1132,7 +1152,8 @@ acts on that, except after a join refused for a script error, which
 waits for the next notice. On `gone` it stops working on that device.
 
 **The resume state.** Before it reads, the manager asks the datalogger to
-`flush`. Then it reads the device's rows of the `state` table (the
+`flush`; that also commits the crashed process's last (commit) marker,
+read off its connection first. Then it reads the device's rows of the `state` table (the
 `var/`, `script/` and `run/` keys; not `status/`) and the highest `seq`
 stored for it (in `records` or `state_commits`: a marker without a
 history row still used its `seq`), and sends them as resume chunks (8):
@@ -1142,6 +1163,13 @@ every stored `seq`, so no `seq` collides. A crash loses what happened since the 
 one commit interval; a script deactivated after it is active again. If the datalogger
 is down the `flush` fails; the manager retries each second and the
 reactor stays `idle`.
+
+**After `run` the manager doesn't `flush`.** `run` doesn't depend on the
+datalogger: the reactor sends its state with a commit marker and runs.
+If that state never reaches the disk (the datalogger down or busy), it
+is lost like any uncommitted interval, and the next resume's `flush`
+and read start from what is stored (nothing stored: a first start
+again).
 
 **A late device** joins when its reactor appears; without stored state
 it is a first start.
@@ -1253,9 +1281,9 @@ are coalesced. One thread on one connection, so they arrive in order. On
 `presence_ping` it sends every reactor's presence once more, with the
 same retry.
 
-**System state** (`sup-publish`): `publish_system` to the datalogger
-(5.1), one-way and non-blocking; the supervisor never waits on the
-datalogger.
+**System state** (`sup-publish`): `value` and `event` to the datalogger
+(5.1), without a device and without markers, one-way and non-blocking;
+the supervisor never waits on the datalogger.
 
 **Children die with it**, also outside systemd, through a pipe. Not
 `PR_SET_PDEATHSIG`: it fires when the *thread* that started the child
@@ -1277,7 +1305,7 @@ The web is not a child and has no pipe watcher.
 **The unit** uses `KillMode=mixed`: SIGTERM to the supervisor only,
 SIGKILL to whatever is left in the control group after `TimeoutStopSec`.
 On SIGTERM the supervisor stops the children in order: the manager; the
-reactors (each sends its final updates and a marker); the datalogger; the
+reactors (each sends its final values and a commit marker); the datalogger; the
 HAL (all-off, watchdog low). Then it exits.
 
 **A supervisor death restarts the whole stack.** The children shut down
@@ -1328,14 +1356,16 @@ answered before the next (details and refusals in rpc-methods.md):
 * **`run(experiment, generation, chunks)`**, in `loaded`: refused,
   staying `loaded`, unless every chunk from 0 to `chunks - 1` arrived
   exactly once; the manager then sends `stop` and starts over. With
-  `chunks = 0` it is a first start: its state, a marker and a forced
-  `commit` with the run configuration, then the scripts to activate
-  start, events and markers numbered from 1. Otherwise it restores from the keyed
-  map of all chunks (active scripts, their fields, timers, last runs,
-  variables), numbers events and markers from `run/next_seq`, and sends its state, a marker and a forced `commit`. If the
-  forced commit fails, `run` fails and the reactor stays `loaded`.
+  `chunks = 0` it is a first start: its state, the run configuration
+  (`run/config/<script>` keys) and a commit marker, then the scripts to
+  activate start, events and markers numbered from 1. Otherwise it
+  restores from the keyed map of all chunks (active scripts, their
+  fields, timers, last runs, variables, the run configuration), numbers
+  events and markers from `run/next_seq`, and sends its state and a
+  commit marker. `run` doesn't wait for the datalogger and doesn't
+  depend on it (6.4).
 * **`stop(experiment, generation)`**, from any state: from `running` its
-  last updates, a marker and the forced commit first; then every script
+  last values and a commit marker first; then every script
   thread shut down, manual sessions ended, leases released (outputs off),
   state reset: `idle`. In `idle` it answers `Ok`.
 * **`lifecycle_state()`**, `Inline` (a snapshot under a leaf lock, never
@@ -1355,7 +1385,7 @@ are at most `MAX_KEY_BYTES` and a key's metadata texts at most
 `MAX_META_TEXT`, both checked when the script loads. Timers, last runs
 and the status are small by their shape, one key each (the status one
 key per part, per script where it lists scripts). So one entry is at
-most about 3.1 KB, and chunks and publish slices split only between
+most about 3.1 KB, and chunks and `value` slices split only between
 entries and always hold at least one (4.2).
 
 **One keyed view, own structures.** The runtime keeps its own
@@ -1378,28 +1408,27 @@ message.
 a handler run takes the place of the sample of the `record` variables it
 used to make, and the datalogger derives the history rows from it
 (5.1). `record` only says which variables get history rows; it changes
-nothing in what the reactor streams, checkpoints or shows. What the
-reactor appends are event records only.
+nothing in what the reactor streams, checkpoints or shows. Its `event`
+messages carry event records only.
 
 **A datalogger restart** is seen by `ds-send` at once, as EOF on its
 connection, also while the reactor is idle. It reconnects (about once a
 second while the datalogger is down) and on every new connection sends
 its full state in slices, then a marker (5.3).
 
-**Forced commits** (`run`, `stop`, and the restart for a wedged script):
-the reactor sends a marker, then `commit` with that marker's counter and
-no data (at a first start's `run` also the run configuration). The
-datalogger answers after it has committed the consistent state up to
-that marker.
+**Commit markers** (`run`, `stop`, the restart for a wedged script,
+shutdown): the reactor sends the marker with `commit: true` and goes on;
+it never waits for the datalogger (5.1). Durability, where needed, is
+the manager's `flush`.
 
 **No database.** The reactor links no SQLite and never opens the
 database, not even read-only. It gets script paths and hashes in `join`,
 the stored state and next `seq` in `resume`, and asks the datalogger for
 nothing.
 
-**Its last messages** at shutdown are its final events and updates and
-a marker. It then closes the connection. It makes no forced `commit` at
-shutdown, since the datalogger may already be stopping.
+**Its last messages** at shutdown are its final events and values and a
+commit marker. It then closes the connection. If the datalogger is
+already stopping, its drain handles the marker like any other (5.3).
 
 ## 9. The web and `chibioctl`
 
@@ -1475,8 +1504,8 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 * **no priority inversion on the control path:** RT processes wait only
   on RT processes there, and every RT process logs through the
   non-blocking `tracing` writer, which drops lines (and counts them) when
-  its buffer is full. The forced commits at `run` and `stop` wait on the
-  datalogger, which is acceptable off the control path;
+  its buffer is full. The reactor never waits on the non-RT datalogger:
+  everything it sends there is one-way, commit markers included;
 * the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
   way out stay alive.
 
@@ -1492,9 +1521,9 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 | the supervisor dies | every child shuts down through the pipe; the HAL switches off and the reactors lose power (accepted, 7) | the whole stack restarts; the manager's ping brings the presence; every member reactor resumes from its stored state |
 | the manager dies or hangs | outside cut off; no create, end or resume; running reactors go on | the supervisor restarts it (non-RT: by exit or the long timeout); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
 | a reactor restarts while the manager is down | it stays `idle` (accepted) | the notice is retried each second; joined after the manager's start |
-| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), the records marked as a gap; no live system state; forced commits fail; resumes wait (`flush` retried) | the supervisor restarts it; it reads the pointer itself; subscribers see a new incarnation and reload; the reactors' `ds-send` and the supervisor's `sup-publish` see EOF, reconnect about once a second and re-send their full state, a reactor's ending with a marker; the manager's live state for a device is replaced at its first marker; nothing stored for a device before that marker, `flush` reports it and the manager resumes from what is stored |
-| the datalogger is stopped | forced commits refused at once; the last appends written as they arrive, up to 30 s | — |
-| the database is busy (manager write, `query`) | commits fail after 1 s; forced commits `Unavailable`; the board grows | the committer retries at the next interval |
+| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), the records marked as a gap; no live system state; commit markers lost like any item; `run` and `stop` go on; resumes, leaves and ends wait (`flush` retried) | the supervisor restarts it; it reads the pointer itself; subscribers see a new incarnation and reload; the reactors' `ds-send` and the supervisor's `sup-publish` see EOF, reconnect about once a second and re-send their full state, a reactor's ending with a marker; the manager's live state for a device is replaced at its first marker; nothing stored for a device before that marker, `flush` reports it and the manager resumes from what is stored |
+| the datalogger is stopped | the last events and markers, commit markers included, written as they arrive, up to 30 s | — |
+| the database is busy (manager write, `query`) | commits fail after 1 s, commit markers included; `flush` `Unavailable`; the board grows | the committer retries at the next interval; the manager retries `flush` |
 | a cq send finds a full buffer | request: `Unavailable`, not delivered; reply or stream item: the connection is closed | the client reconnects; a subscriber re-sends `listen` with its last `seq`s |
 | a stale "on" arrives after a newer request | dropped if expired; refused by the per-lease number | — |
 | a stale "off" arrives after a newer "on" | applied (the safe direction) | the reactor's next request |
@@ -1625,8 +1654,8 @@ themselves. **WP0b**, the phase B method tables, is signed off.
 * The unit: `KillMode=mixed`; stop order manager, reactors (final
   updates and marker), datalogger, HAL; the web stays its own unit.
 * The datastore renamed `chibio-datalogger`, with its stop sequence
-  (5.3); the reactor's final updates and marker as its last messages, no
-  forced commit at shutdown.
+  (5.3); the reactor's final values and a commit marker as its last
+  messages.
 * Health as keyed state (5.1): the supervisor publishes `hal/…` (from
   its liveness poll of the HAL's trimmed, paged `health`) and
   `system/…`, the datalogger its `datalogger/…` keys into its own stream;
@@ -1642,7 +1671,8 @@ themselves. **WP0b**, the phase B method tables, is signed off.
   (lifecycle, SQLite, Rhai) stays only as the interim caller of the
   reactors until WP13b moves it to the manager and deletes it.
 * The presence notices and `presence_ping` (7); the system state via
-  `sup-publish` (5.1), health included.
+  `sup-publish` (5.1) as `value` and `event` without a device, health
+  included; `publish_system` goes.
 * Non-RT children judged by exit or the long health timeout.
 * Tests: supervisor `SIGKILL`ed: every child exits through the pipe, the
   HAL switches off first, the stack comes back; notices against a fake
@@ -1654,8 +1684,8 @@ themselves. **WP0b**, the phase B method tables, is signed off.
   experiment open is relayed and not stored, with one open it is
   committed; the datalogger stopped under load (8 simulated reactors
   appending): nothing that reached it before the end of its stream is
-  lost, and it exits within the bound; a forced `commit` during the drain
-  is refused at once.
+  lost, and it exits within the bound; a commit marker during the drain
+  is written by the shutdown writer.
 * Done when: these tests and the supervisor's and datalogger's existing
   tests pass on the host.
 
@@ -1695,7 +1725,9 @@ WP7.
   ending mark.
 * The reactor's state machine (8): `join`, `resume`, `run`, `stop`,
   `lifecycle_state`; the generation check; `run` refused unless every
-  chunk came exactly once; the first start's forced commit.
+  chunk came exactly once; the commit markers at `run` and `stop`, the
+  first start's `run/config/<script>` keys; `flush` after `stop` in
+  leave and end.
 * In the manager: the presence listener, the start ping, the state query
   and what follows (6.4); `flush`, the device's `state` rows and highest
   `seq` (records or `state_commits`), sent as chunks of entries below
@@ -1730,9 +1762,12 @@ WP7.
   `MARKER_DELAY` after a change; with `seq`, wall and experiment time,
   tentative flag, segment and slot while running; the datalogger's
   consistent and pending state per device, merged at a marker, relayed
-  with the markers; `commit` naming a marker.
+  with the markers. The one-way methods `event` (formerly `append`),
+  `value` (formerly `publish` and `publish_system`) and `checkpoint`
+  with its `commit` flag; `commit`, `ForcedCommit` and `CommitReport`
+  go.
 * History from markers (5.1): the reactor's sample building goes
-  (`append` carries events only); at each marker with a `seq` the
+  (`event` carries events only); at each marker with a `seq` the
   datalogger derives a `records` row and one `sample_values` row per
   `record` variable changed since the previous marker, every `record`
   variable at the first marker after a new connection and of a segment;
@@ -1808,10 +1843,11 @@ WP7.
   - the datalogger restarted in the middle of a reactor's full set: it
     drops the partial set, gets a full set and a marker on the new
     connection, and stores nothing from the partial one;
-  - a publish lost on `EAGAIN`: the connection is closed and the stored
+  - a `value` lost on `EAGAIN`: the connection is closed and the stored
     state never holds an incomplete set;
-  - a forced `commit` answers only after the state up to its marker is
-    in the database;
+  - a commit marker is committed at once, without waiting for the
+    interval; `run` and `stop` succeed with the datalogger down; a
+    `flush` after `stop` has the final state on disk;
   - the datalogger down at a resume: the manager retries `flush`, the
     reactor stays `idle` until it works;
   - a reactor killed at the `RLIMIT_RTTIME` hard limit (a spinning script
@@ -1823,7 +1859,8 @@ WP7.
 **WP13c live data, reads and the clients.** Opus for the manager, Sonnet
 for `chibioctl`. After WP13b.
 * The manager as the datalogger's one subscriber; `watch_next` with its
-  window and cursor; `System` items passed on, `Datalogger {up}` when the
+  window and cursor; `System` items from the datalogger's device-less
+  `values` and `events` items, `Datalogger {up}` when the
   subscription breaks or comes back; `open` and the `Gone` item removed
   from the datalogger.
 * The live state in the manager (6.6): consistent state and pending
@@ -2030,12 +2067,18 @@ The user's choices (all 2026-12-15):
   needs more with keyed state, slices, markers and resume as entry
   slices. `MAX_VALUE_BYTES` drops to about 2 KiB, keys and metadata
   texts are capped where declared.
-* The stored state is built by the datalogger from the state publishes
-  and the reactor's `checkpoint` markers, written at each commit; forced
-  commits name a marker and carry no data.
-* Forced commits go through `ds-send`, on the same connection as the
-  updates and markers, so they can't overtake them. `flush` doesn't wait
-  for markers; the manager resumes from the stored state.
+* The stored state is built by the datalogger from the `value` messages
+  and the reactor's `checkpoint` markers, written at each commit.
+  `flush` doesn't wait for markers; the manager resumes from the stored
+  state.
+* Three one-way methods to the datalogger: `event` (formerly `append`),
+  `value` (formerly `publish`; the supervisor's `publish_system` too, no
+  device, no markers) and `checkpoint`.
+* No `commit` method: a marker is an offer to commit; `commit: true`
+  (at `run`, `stop`, the wedge restart and shutdown) makes it a command
+  to commit now. One-way: the reactor never waits for the datalogger.
+  Durability is asked for with the manager's `flush` (resume, leave,
+  end). The run configuration travels as `run/config/<script>` keys.
 * **All reactor state is keyed** (the wire, the datalogger, the database,
   the manager): one kind of entry, a key (`var/`, `script/`, `run/`,
   `status/`), a value or none, optional metadata; no value a growing
