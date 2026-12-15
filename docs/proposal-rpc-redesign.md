@@ -25,8 +25,10 @@ Related:
   JSON, no blocking pool and no tarpc on these paths.
 * **Each serving process has one dispatcher thread.** It reads requests from
   all its connections, checks their deadlines and dispatches each one: it
-  answers it at once, queues it on the executor that will answer it, or
-  hands it to a small worker pool. Any thread can send the reply when it is
+  answers it at once, queues it on the existing thread that will answer
+  it (in the HAL: an executor, `hal-maint`), or queues it on a fixed lane
+  thread for slow work (reactor, supervisor, datastore). No thread is ever
+  created to answer a command. Any thread can send the reply when it is
   ready. Nothing ever blocks in the dispatcher.
 * **Sends never block.** A full socket buffer (`EAGAIN`) is an error. On a
   request it means "the receiver is stuck or overloaded", and the caller
@@ -458,12 +460,16 @@ the others. It checks the header and the hello, then dispatches by the
 method's **class**. The class is declared once with the method (5.6) and
 replaces today's `Run`.
 
+**No thread is created to answer a command.** Every request is answered by
+a thread that exists for the life of the process: the dispatcher, an
+existing HAL thread, or a fixed **lane**. A lane is one long-lived thread
+with a FIFO queue, for one kind of slow work.
+
 | Class | The dispatcher | Who replies |
 |---|---|---|
 | `Inline` | runs the handler itself | the dispatcher |
-| `Deferred` | validates, then queues a job with a `Responder` | whoever finishes the job: the executor, the event hub, `hal-safety` |
-| `Worker` | hands the request to the process's worker pool (`cq-worker-N`, 2 by default) | the worker |
-| `Thread` | starts a thread for the request (today's `api-hal` and safety threads) | that thread |
+| `Deferred` | validates, then queues a job with a `Responder` on a thread that already exists | whoever finishes the job: an executor, the event hub, `hal-safety`, `hal-maint` |
+| `Lane(name)` | queues the request on that lane | the lane's thread |
 | `OneWay` | runs the handler; there is no reply | — |
 
 **Rules for the classes:**
@@ -474,40 +480,53 @@ replaces today's `Run`.
 
   This rules out more than it seems. Reactor `status` and `script_state`
   take `host.inner`, which `Host::start` holds across `compile_all`
-  (`runtime/host.rs:380-392`), so they are `Worker` until that lock's
-  scope is narrowed (a todo, not part of this work). `validate_config`
-  compiles: `Worker`.
-* **Never `Worker`:** calls that must never be dropped or delayed:
-  `safety` and `always` calls that can wait for a long time. Two workers
-  busy with `measure` (60 s) or a `join` waiting for the lifecycle lock
-  must not hold up a stop. These get `Thread`:
-  - reactor `deactivate_script`, `deactivate_all`, `leave_experiment`,
-    `release_manual`;
-  - HAL `force_release`, `reset_heater_lock`;
-  - supervisor `end_experiment`.
-
-  `Thread` is bounded like today's safety threads (64 per process). Above
-  that it falls back to the pool and logs an error.
+  (`runtime/host.rs:380-392`), so they go to a lane until that lock's scope
+  is narrowed (a todo, not part of this work). `validate_config` compiles,
+  so it goes to a lane too.
+* **Lanes are chosen so that a stop never waits behind unrelated slow
+  work.** In the reactor, `measure` (up to 60 s) has a lane of its own. The
+  stops are on the lifecycle lane: they wait for the lifecycle lock anyway,
+  today as here.
 * **HAL switch-offs that wait for several jobs** (`all_off`,
-  `all_off_everywhere`, `release`'s safety pass) become `Deferred` with a
-  join counter. The last job to finish runs the completion
-  (`complete_pending`, `ops.rs:1021-1045`) and replies. No thread waits.
-* **Nested calls.** A handler that makes a cq call is `Worker` or
-  `Thread`, never `Inline`. Example: supervisor `health`, which asks the
-  HAL with a 5 s deadline. Its pool can't be starved by long calls:
-  `export_csv` (120 s) and `create_experiment` are `Thread`.
+  `all_off_everywhere`, `release`'s and `force_release`'s safety pass)
+  become `Deferred` with a join counter. The last job to finish runs the
+  completion (`complete_pending`, `ops.rs:1021-1045`) and replies. No
+  thread waits.
+* **Nested calls.** A handler that makes a cq call is on a lane, never
+  `Inline`. Example: supervisor `health`, which asks the HAL with a 5 s
+  deadline.
 
 **Every method is classified in WP0**, with the locks it takes (file and
 line), not only the examples here. A first assignment:
 
-| Process | `Inline` | `Deferred` | `Worker` | `Thread` |
-|---|---|---|---|---|
-| HAL | `info`, `health`, `devices`, `acquire`, `fault_list` | `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `wait_events`, `all_off`, `all_off_everywhere` | `scan`, `reset_fault`, `reprobe_slot`, `sim_*`, `fault_inject`, `fault_clear` | `force_release`, `reset_heater_lock` |
-| reactor | `ping`, `variables`, `manual_keepalive` | — | `status`, `script_state`, `set_variable`, `manual_set`, `validate_config`, `activate_script`, `measure`, `join`, `join_experiment` | `deactivate_script`, `deactivate_all`, `leave_experiment`, `release_manual` |
-| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `experiment_state`, `restart_reactor`, `reset_*`, `library` | `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
-| datastore | `health`, `listen` | — | `open`, `commit`, `open_experiment`, `close_experiment` | — |
+| Process | `Inline` | `Deferred` | Lanes |
+|---|---|---|---|
+| HAL | `info`, `health`, `devices`, `acquire`, `fault_list`, `sim_snapshot` | on the executors: `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `reset_heater_lock`, `all_off`, `all_off_everywhere`, `force_release`, `sim_set_od`; on the event hub: `wait_events`; on `hal-maint`: `scan`, `reset_fault`, `reprobe_slot`, `fault_inject`, `fault_clear` | none |
+| reactor | `ping`, `variables`, `manual_keepalive` | — | `api` (short calls): `status`, `script_state`, `set_variable`, `manual_set`, `release_manual`, `validate_config`; `lifecycle`: `join`, `join_experiment`, `leave_experiment`, `activate_script`, `deactivate_script`, `deactivate_all`; `measure`: `measure` |
+| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `api`: `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `restart_reactor`, `reset_*`, `library`; `experiment`: `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
+| datastore | `health`, `listen` | — | `store`: `open`, `commit`, `open_experiment`, `close_experiment` |
 
 The datastore's `append` and `publish` are `OneWay`.
+
+**Why the HAL needs no lane.** Every HAL operation already has a thread
+that does its work:
+* device operations run on the slot's executor (`hal-exec-Mx`);
+* scans and re-probes are what `hal-maint` already does on its own (the
+  auto-scan; a requested scan is coalesced with a running one,
+  `scan.rs:100-125`);
+* expiries are `hal-safety`'s job.
+
+The dispatcher only queues and records who to answer. A requested scan is
+queued for `hal-maint`, which runs it and replies.
+
+**What a lane costs.** Requests on a lane wait for the ones in front of
+them, where today each got its own blocking-pool thread. That is intended:
+* the reactor's lifecycle calls serialise on the lifecycle lock anyway;
+* the supervisor's experiment operations serialise on `exp_op` anyway;
+* the reactor's and supervisor's `api` lanes run only short calls.
+
+A `mutate` request that waited on a lane past its deadline is dropped when
+its turn comes, like an expired executor job.
 
 **Deadlines.** Every method still declares `mutate`, `always` or `safety`.
 * The dispatcher drops an expired `mutate` request before dispatching it,
@@ -576,7 +595,7 @@ if the priorities report's §6 goes ahead. The RPC service's dispatcher
 **Start-up and shutdown** stay as they are: bind only once ready (the HAL
 after `HalCore::start`). On SIGTERM: stop accepting, `shutdown()` every
 connection, then the process's own shutdown (HAL: all-off, watchdog low).
-`Worker`, `Thread` and `Deferred` replies after that are dropped.
+Replies from lanes and `Deferred` jobs after that are dropped.
 
 ### 5.5 What the HAL core needs
 
@@ -609,8 +628,10 @@ form passes `done` as the reply. The details:
 * **The deadline** becomes an explicit argument on these paths. It
   replaces the thread-local request deadline
   (`chibio_clock::request_deadline`), which `device_op` reads today.
-* **Not converted:** operations without a completion form run in the
-  `Worker` or `Thread` class (5.4).
+* **Scans** (`scan`, `reset_fault`, `reprobe_slot`) are queued for
+  `hal-maint`, which runs them as it runs the auto-scan and calls `done`.
+* **Every HAL operation** is `Inline` or `Deferred`; the HAL has no lane
+  and no worker (5.4).
 
 ### 5.6 One declaration, two transports
 
@@ -692,14 +713,14 @@ The protocol of its §3.2 and §3.4 maps onto the queue as follows:
 |---|---|---|
 | `append(device, folder, records, checkpoint?)` | `OneWay` | one-way; on `EAGAIN` the reactor keeps the batch and retries for a few seconds, then drops it (a gap) |
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
-| `open(device, folder) -> Loaded` | `Worker` | request |
-| `commit(device, folder, records, checkpoint, run_config?)` | `Worker` | request: the forced points |
+| `open(device, folder) -> Loaded` | lane `store` | request |
+| `commit(device, folder, records, checkpoint, run_config?)` | lane `store` | request: the forced points |
 | `listen(ListenRequest)`, then stream items until the client closes | `Inline` | subscription (6.1) |
-| `health`, `open_experiment`, `close_experiment` | `Inline` / `Worker` | from the supervisor |
+| `health`, `open_experiment`, `close_experiment` | `Inline` / lane `store` | from the supervisor |
 
 The datastore runs no queries (collector proposal §3.1). Its threads are:
 * the dispatcher;
-* a worker, for `open` and `commit`;
+* the lane `store`, for `open` and `commit`;
 * the committer, which commits every `commit_interval`, 60 s by default.
 
 The committer copies what it commits out of the board under the board's
@@ -839,8 +860,8 @@ question.
   buffer. On the tarpc side, tarpc's limit of 32 in flight per connection
   still applies between the web and the RPC service, so the web keeps its
   guards (`backend.rs`), unchanged.
-* **The urgent lane.** Switch-off calls (class `safety`, or `always` with
-  `Thread`) bypass the RPC service's limits. On the cq side they use their own
+* **The urgent lane.** Switch-off calls (class `safety`, and the reactor's
+  stops) bypass the RPC service's limits. On the cq side they use their own
   connection per target, so they never wait behind a full ordinary
   connection. Ordinary and urgent calls are therefore not ordered against
   each other (5.4, "Order").
@@ -885,10 +906,14 @@ today. See Q2.
 
 | Process | Today | After |
 |---|---|---|
-| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls (rare), executors, hal-safety, hal-maint, hal-watchdog |
-| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls (the stops), coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
-| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls, sup-* |
-| datastore | — | `cq-dispatch`, `cq-dispatch-ext`, `cq-worker`, committer |
+| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, executors, hal-safety, hal-maint, hal-watchdog |
+| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `lifecycle`, `measure`, coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
+| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, lanes `api`, `experiment`, sup-* |
+| datastore | — | `cq-dispatch`, `cq-dispatch-ext`, lane `store`, committer |
+
+Every thread in the stack's four processes exists for the life of the
+process (or of its script or measurement, as today); none is created per
+request.
 | RPC service | — | tokio (2 workers) |
 | web | tokio | tokio, live thread |
 
@@ -933,7 +958,7 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    `Inline` handler that blocks stalls every connection of that listener.
    Today the blocking pool isolates handlers from each other. That is why
    the rules for `Inline` are strict (5.4) and the reactor's `status` is
-   `Worker` for now. Mitigations:
+   on a lane for now. Mitigations:
    - the debug-build assertion;
    - the supervisor's liveness polls.
 5. **Fewer ordering guarantees between callers.** Today all threads of a
@@ -942,9 +967,10 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    connection they were at least read in the order they were sent. The
    adapters are unaffected (`StepLock`); other callers and the RPC service's
    two lanes are (5.4, "Order").
-6. **Worker pools can be starved.** A pool of two can be held by two long
-   calls. Calls that must not wait therefore have their own class,
-   `Thread` (5.4). A misclassified method is a new way for a stop to be
+6. **Lanes queue.** Today each request got a thread of its own; here
+   requests on one lane wait for each other. The lanes are cut along the
+   locks that serialise the work anyway (5.4), so little real waiting is
+   added. But a method on the wrong lane is a new way for a stop to be
    delayed, so the classification is part of the contract and reviewed in
    WP0.
 7. **More processes.** The datastore and the RPC service are two more processes
@@ -962,9 +988,9 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
 10. **Captures are binary.** Reading them needs `chibioctl cq-decode`
     (MessagePack to JSON).
 11. **Thread-local connections** depend on the threads that use them. A
-    thread that ends closes its connection; a process with many
-    short-lived threads reconnects often. `Thread` calls are rare, and
-    they reconnect.
+    thread that ends closes its connection. Since requests are answered by
+    long-lived threads, this only affects script and measure threads,
+    which live for minutes or more.
 12. **The web reads SQLite.** Its reads must follow the reader rules, or a
     read transaction left open grows the WAL. This is collector proposal
     §3.6, not new here, but now the web carries that risk.
@@ -985,7 +1011,7 @@ What it avoids from today:
 |---|---|---|---|
 | Transport code we own | glue around tarpc (~1800 lines, three hand-kept method lists) | `chibio-cq` (~2500) plus the macro (~300) and hand-written adapters, one method list | larger; more of it is real logic |
 | Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the RPC service and web only; `rmp-serde` | fewer moving parts on the control path |
-| Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0 for hot calls; 1 for `Worker`/`Thread` calls | simpler |
+| Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0: every request is answered by a thread that already exists | simpler |
 | Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue, worker, own thread | about the same, but explicit per method |
 | Processes | supervisor, HAL, N reactors, web | + datastore, + RPC service | more |
 | Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datastore → SQLite → web, datastore → web | different, not simpler: the collector proposal's trade-off |
@@ -1051,7 +1077,7 @@ Its numbers replace the host estimates in sections 3 and 9.
   - the new `DatastoreService` (ingest, `listen`, admin) and `Locate`;
   - `Record.seq` with gaps, and the `records_lost` event.
 * The method tables (5.6). For **every** method: command id, class
-  (`Inline`, `Deferred`, `Worker`, `Thread`, `OneWay`), `mutate`/`always`/
+  (`Inline`, `Deferred` and on which thread, the lane, `OneWay`), `mutate`/`always`/
   `safety`, deadline group, and for `Inline` the locks it takes (file and
   line).
 * design.md §2, §3 (rewritten: transport, classes, deadlines, errors),
@@ -1075,7 +1101,7 @@ Contents:
 * the dispatcher with its classes, round-robin fairness, drain before
   close, shutdown, and the second listener;
 * `Responder` (`Arc<Conn>` with `OwnedFd`);
-* the worker pool and `Thread`;
+* lanes;
 * the error mapping.
 
 Tests over real sockets:
@@ -1219,7 +1245,7 @@ Done when:
 HAL until WP3 lands.
 * Reactor:
   - `HalClient` and `SupervisorClient` over cq;
-  - `serve_reactor` over cq with its classes (`Thread` for the stops),
+  - `serve_reactor` over cq with its classes and lanes,
     replacing the `api-hal` threads and the `off_runtime` helper;
   - signals without tokio.
 * Supervisor: its server and clients over cq; spawning and adopting the
@@ -1343,11 +1369,11 @@ deadlines), but it wasn't ready for sign-off.
 
 | # | Finding | Change |
 |---|---|---|
-| B1 | A 2-thread worker pool could delay switch-offs behind long calls; several HAL safety calls had no class | the `Thread` class; a first classification of every method; `all_off`, `all_off_everywhere` and `release` as `Deferred` with a join counter (5.4) |
+| B1 | A 2-thread worker pool could delay switch-offs behind long calls; several HAL safety calls had no class | lanes cut along the existing locks (`measure` on its own lane, the stops on the lifecycle lane); no threads per request (the user); a first classification of every method; `all_off`, `all_off_everywhere`, `release` and `force_release` as `Deferred` with a join counter (5.4) |
 | B2 | The dispatcher's heartbeat in the watchdog gate was a new way to cut power, against the user's instruction of 2026-12-11 | removed (section 4, 5.4) |
 | B3 | A switch-off could be lost: while a new connection waits for the hello's answer, or when a closing connection's queued requests are dropped | hello sent back to back with the first request; `safety` calls connect within their own deadline; drain before close; tests (5.2–5.4, WP1, WP3) |
 | B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages, no fragments (the user: "plenty"); `experiment_state` read from the database; `ENOBUFS` means not delivered (5.1) |
-| B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are `Worker`; WP0 lists every `Inline` handler's locks (5.4) |
+| B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are on the `api` lane; WP0 lists every `Inline` handler's locks (5.4) |
 | I1 | The stale-on fix was claimed too broadly | narrowed; the per-lease sequence number is Q6 (5.4) |
 | I2 | The tarpc leg rebuilds fresh deadlines in the RPC service | the absolute deadline is carried over tarpc too (5.2, 5.6) |
 | I3 | `thread_local::ThreadLocal` neither closes connections at thread exit nor protects a reused thread id | `std::thread_local!`, stale replies discarded, `SOCK_CLOEXEC` (5.1, 5.3) |
