@@ -152,21 +152,22 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 ## 4. Processes and links
 
 ```
-                       ┌───────────── outside the stack ──────────────┐
-   browser ── HTTP ──► chibio-web ─── tarpc/JSON ──►┐      chibioctl ─┤
-                         │   │                      │                 │
-          read-only      │   └─ subscription (cq) ─►│◄── tarpc/JSON ──┘
-          SQLite ◄───────┘                          ▼
-                                             chibio-rpc
-   ─────────────────────────── command queue (cq) ───────────────────────────
-     chibio-supervisor ◄──────────► chibio-hal ◄───── chibio-reactor ×N
-          │   ▲                                       │  ▲
-          │   └──────── time_status ──────────────────┤  │ commands (via RPC service)
-          ▼                                           ▼
-     chibio-datastore ◄── records, state (one-way) ───┘
-          │
-          ▼
-     experiment.sqlite
+  outside the stack
+  ─────────────────
+  browser ── HTTP ──► chibio-web ──── tarpc/JSON ────► chibio-rpc ◄── tarpc/JSON ── chibioctl
+                       │      │                          │ (RPC service)
+     read-only SQLite ◄┘      │ live subscription (cq)   │ forwards every call (cq)
+                              │                          ▼
+  ────────────────────────────┼──── command queue (cq) ───────────────────────────────
+  inside the stack            │
+                              │      chibio-supervisor ◄──────► chibio-hal
+                              │          │   ▲                     ▲
+                              │          │   └── time_status ──┐   │ hardware ops
+                              ▼          ▼                     │   │
+                       chibio-datastore ◄── records, state ── chibio-reactor ×N
+                              │             (one-way)
+                              ▼
+                       experiment.sqlite
 ```
 
 | Caller | Callee | Over | For |
