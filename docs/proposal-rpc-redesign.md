@@ -1012,6 +1012,14 @@ needs: no SQLite, no Rhai, no experiment lifecycle.
   that started the child exits, and the supervisor starts children from
   several threads (restarts, the API lane). Under systemd the unit's
   `KillMode=control-group` stop does the same a second time.
+* *The datalogger commits as much as it can when it is told to stop*
+  (SIGTERM or the pipe's EOF; user, 2026-12-15). All children learn of
+  the supervisor's end at the same moment, so the reactors' last appends
+  may still be on their way: the datalogger keeps accepting appends until
+  every reactor connection has closed or 2 s have passed, then commits
+  everything it holds, with the newest checkpoints, runs a WAL checkpoint
+  and exits. The reactors, on their side, flush their send queue before
+  they close (no forced commit: the datalogger may already be going).
 * *The datalogger restarts:* it reads the current-experiment pointer
   itself; nobody reopens anything.
 * *RPC server down:* no experiment can be created or ended and the UI is
