@@ -1009,6 +1009,11 @@ batch ended, so the joining of committed and live data happens in one
 place. A new incarnation tells the client to reload. The web keeps its
 SSE events to the browser unchanged on top of it.
 
+**The reactor links no SQLite** (user, 2026-12-15). It only ever
+receives script paths and hashes; it never opens the database, not even
+read-only. How the hashes reach it at join and at resume is in the WP13
+entry.
+
 **`query(sql, params) -> {columns, rows}`**, an expert interface, exposed
 as `chibioctl db query` (the device's own `sqlite3` is too old to open the
 databases). It runs the SQL as given on a normal read-write connection,
@@ -1414,6 +1419,24 @@ SQLite, Rhai and the experiment lifecycle; the web and `chibioctl` drop
 SQLite and the command-queue client and use only the RPC server
 (`chibioctl db query`). Measure the supervisor's binary size and RSS
 before and after.
+
+**WP14 real-time priorities.** Opus. Phase B, after WP13. Following the
+priorities report (`docs/measurements/process-priorities.md` §8, branch
+`proposal-realtime-threads`): the supervisor, the HAL and the reactors run
+real-time; the datalogger, the RPC server, the web and `chibioctl` don't.
+None of the RT processes links tokio or SQLite (user, 2026-12-15). To
+settle in the package, on the single core:
+* script threads: a user script stuck in a loop must not starve the
+  non-RT processes; only the reactor's control and I/O threads RT if its
+  structure allows, else the reactors at a low RT priority;
+* order: the HAL's executors and watchdog highest, then the supervisor's
+  monitoring, then the reactors;
+* no priority inversion on the control path: RT processes wait only on RT
+  processes there; every RT process logs through the non-blocking writer;
+  the forced commits at join, leave and resume wait on the datalogger,
+  which is acceptable off the control path;
+* the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
+  way out stay alive.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
 phases:
