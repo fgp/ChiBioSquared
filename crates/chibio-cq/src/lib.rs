@@ -19,7 +19,7 @@
 //!   [`CqListen`] (subscriptions) and, with the `tokio` feature, `CqMux`
 //!   (many calls in flight on one connection).
 //! * Typed services (proposal 5.6): the [`service!`] macro generates a
-//!   service's wire layer from its method table ([`service`] has its
+//!   service's wire layer from its method table ([`mod@service`] has its
 //!   run-time pieces); [`services`] holds the stack's tables (HAL, reactor,
 //!   supervisor) and the adapters onto the `chibio-api` traits.
 //!
