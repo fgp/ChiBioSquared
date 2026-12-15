@@ -209,12 +209,15 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   they change, counters (`hal/counters`) at most every 10 s, everything
   after a new connection, in slices. Events worth keeping (a fault, an
   alert, a reactor process restart) go as `event` with source `system`,
-  kept up to the byte cap like a reactor's. Its threads send directly,
-  non-blocking (the mutex only for multi-message batches, checkpoints and reconnects); there is no sender
-  or connect thread. When the connection is down, the thread that next
-  sends reconnects and sends the full system state blocking, like a
-  reactor (proposal 5.1, "Full buffers"); the others wait on the mutex
-  meanwhile. Otherwise the supervisor never waits on the datalogger.
+  kept up to the byte cap per thread like a reactor's. Each publishing
+  thread sends directly, non-blocking, on its own connection
+  (`supervisor/<thread>`), every entry with its write version, with no
+  lock; there is no sender or connect thread. When a thread's
+  connection is down, its next send reconnects and sends its own keys
+  blocking, like a reactor's thread; the thread that watches the
+  processes sends the whole system state, woken by `cq-dispatch` when
+  its connection closes (proposal 5.1, "Full buffers"). Only that
+  thread waits; otherwise the supervisor never waits on the datalogger.
 
 ### Datalogger (`datalogger.sock`, `datalogger.ext.sock`)
 
@@ -227,7 +230,7 @@ the data stream are in 5.1–5.3.
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
 | 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
-| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
+| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
 | 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
@@ -239,20 +242,25 @@ uses `value` and `event`), `open` (10), `commit` (11; a checkpoint with
 table replaces phase A's in one step, together with every sender
 (proposal 13, WP13b1), so old and new never meet on the wire.
 
-* **One connection per sender.** A reactor's threads share one
-  connection for its `event`, `value` and `checkpoint`; it is named in
-  the hello (`reactor-<device>/ds`), and the three methods carry no
-  device. The supervisor's connection (`supervisor/ds`) is the
-  device-less system sender. Live sends are non-blocking and, for a
-  one-message batch, take no lock (a `SOCK_SEQPACKET` send is atomic);
-  multi-message batches, checkpoints and the reconnect take the
-  connection's mutex, so a checkpoint never falls inside a batch. There is
-  no sender or connect thread: when the connection is down, the thread
-  that next sends reconnects and, under the mutex, sends the full state
-  blocking, then its own update, the queued events and a checkpoint; a
-  live send's `EAGAIN` loses the send and closes the connection (proposal 5.1, "Full buffers"). Each
-  connection's messages are processed in order; a batch splits between
-  any two entries or events, below `MAX_MESSAGE`.
+* **One connection per sending thread.** Each of a reactor's sending
+  threads (scripts, coordinator, lanes `api` and `lifecycle`) has its
+  own connection for its `event`, `value` and `checkpoint`, named in
+  the hello (`reactor-<device>/<thread>`, with the process's
+  `instance_id`); the three methods carry no device. The supervisor's
+  connections (`supervisor/<thread>`) are the device-less system
+  sender. Live sends are non-blocking, with no lock and no sender or
+  connect thread. When a thread's connection is down, its next send
+  reconnects and sends, blocking, its full state (its keys and kept
+  removals; the coordinator's is the whole keyed view, and
+  `cq-dispatch` wakes it on `EPOLLRDHUP`), then its own update, its
+  queued events and a checkpoint; a live send's `EAGAIN` loses the send
+  and closes that connection (proposal 5.1, "Full buffers"). Each
+  connection's messages are processed in order, with no order between
+  connections: the newest version wins per key, `checkpoint` covers
+  its own connection, and a device's consistent state combines its
+  connections' last checkpoints; a commit checkpoint first reads the
+  device's other connections to their current end. A batch splits
+  between any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
   its stream (`experiment`, `last_commit`, `alert/<kind>`,
@@ -265,7 +273,8 @@ table replaces phase A's in one step, together with every sender
   committed (for a device holding behind a commit checkpoint: after its
   marker comes out of the held queue). `FlushReport {devices:
   BTreeMap<DeviceId, Committed | NoState>, more: u32}`: `NoState` for a
-  device with no checkpoint since the datalogger's start; at most 32
+  device without its coordinator's checkpoint since its state started
+  over (the datalogger's start, a restarted reactor); at most 32
   devices listed, the rest counted. `flush` never waits for a
   checkpoint.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
@@ -277,7 +286,8 @@ table replaces phase A's in one step, together with every sender
     first_seq_held, last_seq, committed_seq, connected, covered}` per
     device;
   - `Values`: a device (none for the system state) and a `ValueBatch`,
-    split between entries;
+    split between entries; a device's are the entries a checkpoint
+    changed in its consistent state, sent just before that checkpoint;
   - `Events`: a device (none for `system` events) and stored `Record`s,
     each with the datalogger's `seq`, times, segment and slot, split
     between events;
@@ -287,7 +297,8 @@ table replaces phase A's in one step, together with every sender
     var, value}`: one history value;
   - `Committed {device, committed_seq}`;
   - `Connection {device, connected}`: connected means the device's state
-    starts over.
+    starts over (the datalogger's start, a restarted reactor); not
+    connected, none of its connections is open.
 
 ### Manager
 
@@ -426,13 +437,15 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   text, cut where made; an event's texts together);
   `MAX_SCRIPTS_PER_REACTOR` 16; `MAX_KEYS_PER_SCRIPT` 256;
   `MAX_PENDING_PER_SCRIPT` 100; the byte caps `MAX_UNSENT_EVENT_BYTES`
-  (per sender, 256 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
+  (per sending thread, 64 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
   queue of held and uncommitted items, 4 MiB; when full it stops
   reading the senders, 5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
   checkpoint (about 1 s). Every message type is below `MAX_MESSAGE` by
   construction; a test asserts each type's largest encoding.
-* `Entry {key: String, value: Option<Value>, meta: Option<Meta>}`: one
-  kind of entry. Keys (5.1): `var/<name>`, `script/<script>/<field>`,
+* `Entry {key: String, value: Option<Value>, version: u64, meta:
+  Option<Meta>}`: one kind of entry. `version` is the sender's store
+  write version (one counter per process, removals included); the
+  datalogger keeps the highest per key. Keys (5.1): `var/<name>`, `script/<script>/<field>`,
   `run/…` (`run/experiment`, `run/generation`, `run/slot`,
   `run/segment`, `run/time_base`, `run/active/<script>`,
   `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`,
@@ -456,8 +469,9 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   `t_exp`, `t_tentative`, `segment` and `slot`, giving the stored
   `Record`. `records_lost` (source `reactor` or `datalogger`): `data` =
   `{count: Option<u64>, from, to}` (times if known).
-* `checkpoint(commit: bool, sync: bool)`, its only arguments: `commit`
-  asks the datalogger to commit exactly this state now, `sync` (implies
+* `checkpoint(commit: bool, sync: bool)`, its only arguments, for the
+  connection it is sent on: `commit` asks the datalogger to commit the
+  device's consistent state now, `sync` (implies
   `commit`) also to force it to flash; nothing answers.
 * `PresenceNotice {device: DeviceId, presence: Present | Gone}`: no
   process number.
