@@ -13,12 +13,16 @@ tokio = ["dep:tokio"]
 
 [dependencies]
 chibio-api = { workspace = true }
+# The datastore's protocol types (docs/rpc-methods.md, "Datastore").
+chibio-store-read = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 rmp-serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# The non-blocking log writer (`logging`).
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -8,7 +8,7 @@
 //! | [`hal`] | [`hal_methods!`](crate::hal_methods!) | [`hal::HalClient`] (`Controller`, `HalAdmin`, `Reactor` via `device`) | [`hal::SyncHal`] |
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
-//! | datastore | **not yet** (WP4b), see below | | |
+//! | [`datastore`] | [`datastore_methods!`](crate::datastore_methods!) | [`datastore::ReactorDatastore`], [`datastore::SupervisorDatastore`], [`datastore::DatastoreListen`] | served by `chibio-datastore` |
 //!
 //! # The tables
 //!
@@ -31,16 +31,8 @@
 //!
 //! Type names in the tables are resolved in [`prelude`], which the
 //! table's header names (`types: [...]`) and every callback glob-imports.
-//!
-//! # Datastore (WP4b)
-//!
-//! The datastore's table (`datastore_methods!`, docs/rpc-methods.md,
-//! "Datastore") goes here, beside the others, once its types exist in
-//! `chibio-store-read`: a module `datastore` expanding it with `service!`
-//! (the macro already handles `OneWay` and `Listen` rows), its types added
-//! to the prelude (or a prelude of its own, named in its header), and its
-//! hand-written adapters.
 
+pub mod datastore;
 pub mod hal;
 pub mod reactor;
 pub mod supervisor;
@@ -65,6 +57,10 @@ pub mod prelude {
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
+    pub use chibio_store_read::{
+        AppendBatch, CommitReport, DatastoreHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
+        SystemPublish,
+    };
 
     pub use crate::service::deadlines::*;
 
@@ -262,6 +258,46 @@ macro_rules! supervisor_methods {
             30 library() -> Vec<LibraryEntry> [Lane(api), read, DEFAULT];
             /// One library script's declarations.
             31 script_info(path: String) -> ScriptInfo [Lane(api), read, DEFAULT];
+        }
+    };
+}
+
+/// The datastore's method table (docs/rpc-methods.md, "Datastore"; sockets
+/// `datastore.sock`, `datastore.ext.sock`). One lane, `store`; the
+/// committer is the datastore's own thread. The one-way rows' kind and
+/// deadline are unused (the grammar needs them).
+#[macro_export]
+macro_rules! datastore_methods {
+    ($callback:path $(, $($extra:tt)*)?) => {
+        $callback! {
+            $($($extra)*)?
+            service datastore {
+                name: "datastore",
+                error: ControlError,
+                types: [$crate::services::prelude],
+            }
+            /// The datastore's health (the supervisor includes it in its own).
+            1 health() -> DatastoreHealth [Inline, read, DEFAULT];
+            /// Reactor: new records (and the newest checkpoint), unacknowledged.
+            2 append(batch: AppendBatch) -> () [OneWay, always, DEFAULT];
+            /// Reactor: its state; latest value wins.
+            3 publish(state: StatePublish) -> () [OneWay, always, DEFAULT];
+            /// Supervisor: its health and the reactor list (decision Q3).
+            4 publish_system(system: SystemPublish) -> () [OneWay, always, DEFAULT];
+            /// Reactor, at a join or resume: commits what is held, then loads
+            /// the device.
+            10 open(device: DeviceId, folder: String) -> Loaded [Lane(store), always, STOP];
+            /// Reactor: a forced commit (join, resume, leave, clean
+            /// shutdown); answered after the commit.
+            11 commit(commit: ForcedCommit) -> CommitReport [Lane(store), always, STOP];
+            /// Supervisor: starts taking records for an experiment.
+            12 open_experiment(folder: String) -> () [Lane(store), always, DEFAULT];
+            /// Supervisor: commits, checkpoints and stops taking records for
+            /// an experiment.
+            13 close_experiment(folder: String) -> () [Lane(store), always, LONG];
+            /// A subscription: `Start`, the state snapshot, the backlog, then
+            /// live items (proposal 6.1).
+            20 listen(request: ListenRequest) -> StreamItem [Listen, read, DEFAULT];
         }
     };
 }
