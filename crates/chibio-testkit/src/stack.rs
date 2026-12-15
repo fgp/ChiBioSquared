@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::control::{
-    ControlService, CreateExperiment, ProcessState, ReactorControl, ReactorStatus, RunConfig, RunState,
+    ControlService, CreateExperiment, ReactorControl, ReactorStatus, RunConfig, RunState,
 };
 use chibio_api::fault::{self, FaultId, FaultKind, FaultSpec, FaultTarget, Schedule};
 use chibio_api::hal::{Controller, HalAdmin, HalHealth, Reactor, ReactorState};
@@ -228,7 +228,6 @@ pub struct StackRig {
     safety: SafetyConfig,
     hal: HalClient,
     hal_ctl: HalClient,
-    sup_obs: SupervisorClient,
     sup_ctl: SupervisorClient,
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
@@ -421,7 +420,6 @@ impl StackRig {
         let hal_path = chibio_cq::services::hal::ext_socket_path(sock.path());
         let sup_path = chibio_rpc::control_socket(sock.path());
         let mut rig = StackRig {
-            sup_obs: SupervisorClient::new(&sup_path).with_deadline(obs),
             sup_ctl: SupervisorClient::new(&sup_path).with_deadline(ctl),
             hal: HalClient::new(&hal_path, "stack-rig/obs").with_deadline(obs),
             hal_ctl: HalClient::new(&hal_path, "stack-rig").with_deadline(ctl),
@@ -465,15 +463,20 @@ impl StackRig {
         }
         wait_until("the control socket", Duration::from_secs(60), || rig.sup_ctl.time_status().ok())?;
         let n = rig.opts.reactors;
+        // The supervisor has no `list_reactors` any more (WP13a): the HAL's
+        // devices, each with a reactor process that answers `status`.
         let list = wait_until(&format!("{n} running reactor processes"), Duration::from_secs(90), || {
-            let l = rig.sup_ctl.list_reactors().ok()?;
-            (l.len() == n && l.iter().all(|r| matches!(r.process, ProcessState::Running { .. }) && r.run_state.is_some())).then(|| {
-                let mut l = l;
-                l.sort_by_key(|r| r.slot);
-                l
-            })
+            let mut l = rig.hal_ctl.devices().ok()?;
+            l.sort_by_key(|d| d.slot);
+            let up = l.iter().all(|d| {
+                ReactorClient::new(chibio_rpc::reactor_socket(rig.sock.path(), &d.device_id))
+                    .with_deadline(obs)
+                    .status()
+                    .is_ok()
+            });
+            (l.len() == n && up).then_some(l)
         })?;
-        rig.devices = list.iter().map(|r| r.device_id.clone()).collect();
+        rig.devices = list.iter().map(|d| d.device_id.clone()).collect();
         for d in &rig.devices {
             let p = chibio_rpc::reactor_socket(rig.sock.path(), d);
             rig.reactors_obs.push(ReactorClient::new(&p).with_deadline(obs));
@@ -899,20 +902,22 @@ impl StackRig {
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
         }
-        if let Ok(l) = self.sup_obs.list_reactors() {
-            for r in l {
-                if let Some(i) = self.devices.iter().position(|d| *d == r.device_id) {
-                    if let ProcessState::Running { pid } = r.process {
-                        self.pids.insert(format!("reactor{i}"), pid);
-                    }
-                }
+        // The reactors hold their lock files, the HAL serves its socket
+        // (the supervisor has no `health` and `list_reactors` any more).
+        for (i, d) in self.devices.iter().enumerate() {
+            if let Some(pid) = chibio_rpc::pidlock::holder(&chibio_rpc::reactor_lock(self.sock.path(), d)) {
+                self.pids.insert(format!("reactor{i}"), pid);
             }
         }
         if !self.stopped.contains("hal") {
-            if let Ok(h) = self.sup_obs.health() {
-                if let ProcessState::Running { pid } = h.hal_process {
-                    self.pids.insert("hal".into(), pid);
-                }
+            use std::os::fd::AsFd;
+            let path = chibio_cq::services::hal::socket_path(self.sock.path());
+            if let Some(pid) = chibio_cq::sock::connect(&path, Duration::from_millis(200), 4096)
+                .ok()
+                .and_then(|fd| chibio_cq::sock::peer_pid(fd.as_fd()))
+                .filter(|&p| p > 0)
+            {
+                self.pids.insert("hal".into(), pid);
             }
         }
     }

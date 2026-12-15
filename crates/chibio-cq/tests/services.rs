@@ -390,9 +390,9 @@ fn supervisor_every_method() {
     let client = SupervisorClient::new(&path, "test");
     let id = m0();
 
-    assert_eq!(client.list_reactors().unwrap(), reactor_entries());
     assert_eq!(client.rescan().unwrap(), device_summaries());
-    assert_eq!(client.health().unwrap(), system_health());
+    // One-way: it arrives before the calls after it on this connection.
+    client.presence_ping().unwrap();
     client.restart_reactor(&id).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
     assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).unwrap(), time_status());
@@ -418,11 +418,12 @@ fn supervisor_every_method() {
 
     let calls = fake.beh.calls();
     assert!(calls.contains(&format!("restart_reactor {id}")));
+    assert!(calls.contains(&"presence_ping".to_string()), "{calls:?}");
     assert!(calls.contains(&format!("create_experiment {ce:?}")));
     assert!(calls.contains(&format!("export_csv {er:?}")));
     assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
     assert!(calls.contains(&"script_info std/thermostat.rhai".to_string()));
-    assert_eq!(calls.len(), 21);
+    assert_eq!(calls.len(), 20);
 }
 
 // ---------------------------------------------------------------------
@@ -682,8 +683,9 @@ fn tables_expand_again_in_another_crate() {
     assert!(hal_names::NAMES.contains(&(4, "hal_info")));
     assert_eq!(reactor_names::NAMES.len(), 16);
     assert!(reactor_names::NAMES.contains(&(30, "measure")));
-    assert_eq!(supervisor_names::NAMES.len(), 19);
+    assert_eq!(supervisor_names::NAMES.len(), 18);
     assert!(supervisor_names::NAMES.contains(&(31, "script_info")));
+    assert!(supervisor_names::NAMES.contains(&(40, "presence_ping")));
     assert_eq!(hal::lanes(), Vec::<&str>::new());
     assert_eq!(reactor::lanes(), vec!["api", "lifecycle", "measure"]);
     assert_eq!(supervisor::lanes(), vec!["api", "experiment"]);

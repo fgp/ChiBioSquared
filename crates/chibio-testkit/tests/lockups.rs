@@ -570,14 +570,14 @@ fn supervisor_stop_45s_runs_are_unaffected() {
 
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
-fn supervisor_kill_new_supervisor_adopts_the_children() {
+fn supervisor_kill_restarts_the_stack() {
+    // Since WP13a a supervisor death restarts the whole stack (proposal 7):
+    // the children exit through the parent pipe, the new supervisor starts
+    // them afresh (V11's "pids unchanged" no longer holds for this case).
     let mut run = go(Case::new("supervisor-kill", Process::Supervisor, 100.0, None));
-    // V11 (strict) already checks that the HAL and reactor pids did not change.
     let kill = run.stop_t();
-    let s = run.rig.supervisor().list_reactors();
-    match s {
-        Ok(l) if l.len() == 1 => {}
-        other => run.problem(format!("the new supervisor does not list the reactor: {other:?}")),
+    if let Err(e) = chibio_api::control::ReactorControl::status(run.rig.reactor(0)) {
+        run.problem(format!("the reactor does not answer after the stack restarted: {e}"));
     }
     if !run.rig.trace().iter().any(|s| s.t > kill && s.pids.iter().any(|(n, p)| n == "supervisor" && *p != 0)) {
         run.problem("no supervisor pid after the kill".into());
