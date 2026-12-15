@@ -177,8 +177,8 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
 ### Supervisor (`control.sock`, `control.ext.sock`)
 
 One lane, `api`, plus two sender threads (not lanes): `sup-presence`,
-which sends the presence notices to the manager, and `sup-publish`,
-which publishes the system state to the datalogger (7). Nobody polls it:
+which sends the presence notices to the manager, and `sup-ds-connect`,
+which connects to the datalogger and sends the full system state (7). Nobody polls it:
 its health and reactor list are keyed state in the stream (`hal/…`,
 `system/…`); the manager forwards only the calls below.
 
@@ -201,7 +201,7 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
 
 * **`presence_ping`**: the supervisor re-sends the presence of every
   reactor it runs, once, with the usual retry.
-* **The system state.** `sup-publish` sends the datalogger
+* **The system state.** The supervisor sends the datalogger
   `value(ValueBatch)` and `event(EventBatch)` without a device and
   without checkpoints, one-way and non-blocking, as keyed entries (5.1):
   `hal/…` from its liveness poll of the HAL's `health`, `system/…` its
@@ -209,11 +209,11 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
   they change, counters (`hal/counters`) at most every 10 s, everything
   after a new connection, in slices. Events worth keeping (a fault, an
   alert, a reactor process restart) go as `event` with source `system`,
-  kept up to the byte cap like a reactor's. `sup-publish` uses blocking
-  sends on its own thread, like a reactor's `ds-send` (5.1, "Full
-  buffers"). Only that
-  thread waits; the rest of the supervisor never waits on the
-  datalogger.
+  kept up to the byte cap like a reactor's. Its threads send directly,
+  non-blocking, under the connection's short mutex; only
+  `sup-ds-connect` sends blocking, the full system state after a new
+  connection, like a reactor's `ds-connect` (proposal 5.1, "Full
+  buffers"). The rest of the supervisor never waits on the datalogger.
 
 ### Datalogger (`datalogger.sock`, `datalogger.ext.sock`)
 
@@ -238,13 +238,18 @@ uses `value` and `event`), `open` (10), `commit` (11; a checkpoint with
 table replaces phase A's in one step, together with every sender
 (proposal 13, WP13b1), so old and new never meet on the wire.
 
-* **One connection per sender.** A reactor's `ds-send` thread carries
-  its `event`, `value` and `checkpoint` on one connection; it names
-  itself in the hello (`reactor-<device>/ds-send`), and the three
-  methods carry no device. The supervisor's connection is the
-  device-less system sender. Each connection's messages are processed in
-  order; a batch splits between any two entries or events, below
-  `MAX_MESSAGE`.
+* **One connection per sender.** A reactor's threads share one
+  connection for its `event`, `value` and `checkpoint`; it is named in
+  the hello (`reactor-<device>/ds`), and the three methods carry no
+  device. The supervisor's connection (`supervisor/ds`) is the
+  device-less system sender. Live sends are non-blocking, each batch and
+  each checkpoint under the connection's mutex, so a batch's messages
+  stay together and a checkpoint follows the batches it covers; the full
+  state after a new connection is sent blocking by the connect thread
+  (`ds-connect`, `sup-ds-connect`); a live send's `EAGAIN` loses the
+  send and closes the connection (proposal 5.1, "Full buffers"). Each
+  connection's messages are processed in order; a batch splits between
+  any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
   its stream (`experiment`, `last_commit`, `alert/<kind>`,
