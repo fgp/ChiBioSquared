@@ -94,7 +94,9 @@ impl ClientOptions {
         }
     }
 
-    pub(crate) fn hello_message(&self) -> Vec<u8> {
+    /// The encoded hello message, for tools that speak the wire format
+    /// directly.
+    pub fn hello_message(&self) -> Vec<u8> {
         let hello = Hello {
             service: self.service.clone(),
             version: self.build_version.clone(),
@@ -129,6 +131,38 @@ pub(crate) fn open(path: &Path, opts: &ClientOptions, timeout: Duration) -> Resu
     })?;
     sock::send(fd.as_fd(), &opts.hello_message()).map_err(not_delivered)?;
     Ok(fd)
+}
+
+/// The error for a send that found the connection closed. If the server
+/// refused our hello and closed, its reason is still queued for us: report
+/// that instead of a bare "closed".
+fn failed_send(conn: &ThreadConn, e: SendError) -> CqError {
+    if matches!(e, SendError::PeerGone) {
+        if let Some(refusal) = queued_hello_refusal(conn.fd.as_fd()) {
+            return refusal;
+        }
+    }
+    not_delivered(e)
+}
+
+fn queued_hello_refusal(fd: std::os::fd::BorrowedFd<'_>) -> Option<CqError> {
+    RECV_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        loop {
+            match sock::recv(fd, &mut buf) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    if let Ok(Message::Reply(h, body)) = wire::parse(&buf[..n]) {
+                        if h.request_id == 0 && h.status == Status::Refused {
+                            return Some(CqError::Refused(decode_refusal(body)));
+                        }
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ECONNRESET) => continue,
+                Err(_) => return None,
+            }
+        }
+    })
 }
 
 pub(crate) fn decode_refusal(body: &[u8]) -> Refusal {
@@ -272,13 +306,17 @@ impl CqClient {
             Err(SendError::PeerGone) if reused => {
                 conns.remove(&self.id);
                 let mut fresh = self.connect(connect_timeout)?;
-                let r = send(&mut fresh).map_err(not_delivered);
-                conns.insert(self.id, fresh);
-                r
+                match send(&mut fresh) {
+                    Ok(id) => {
+                        conns.insert(self.id, fresh);
+                        Ok(id)
+                    }
+                    Err(e) => Err(failed_send(&fresh, e)),
+                }
             }
             Err(e @ (SendError::PeerGone | SendError::Other(_))) => {
-                conns.remove(&self.id);
-                Err(not_delivered(e))
+                let conn = conns.remove(&self.id).expect("present");
+                Err(failed_send(&conn, e))
             }
             Err(e) => Err(not_delivered(e)),
         }
@@ -329,6 +367,10 @@ impl CqClient {
                 Ok(0) => return Err(CqError::unavailable("connection closed by the server")),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                // The server closed with our requests unread. The error is
+                // reported once, possibly before messages still queued for
+                // us (a refused hello's reason); end of file follows them.
+                Err(e) if e.raw_os_error() == Some(libc::ECONNRESET) => continue,
                 Err(e) => return Err(CqError::unavailable(e)),
             };
             let (h, body) = match wire::parse(&buf[..n]) {

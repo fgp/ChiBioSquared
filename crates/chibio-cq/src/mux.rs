@@ -101,9 +101,15 @@ impl CqMux {
             w.map.insert(id, tx);
         }
         let h = client::request_header(MsgKind::Request, command, id, deadline.as_nanos());
-        if let Err(e) = sock::send(self.inner.fd.get_ref().as_fd(), &wire::encode_request(&h, body)) {
-            self.inner.waiters.lock().unwrap().map.remove(&id);
-            return Err(client::not_delivered(e));
+        match sock::send(self.inner.fd.get_ref().as_fd(), &wire::encode_request(&h, body)) {
+            Ok(()) => {}
+            // The reader is about to see the end of the connection, and
+            // fails this waiter with the reason (e.g. a refused hello).
+            Err(sock::SendError::PeerGone) => {}
+            Err(e) => {
+                self.inner.waiters.lock().unwrap().map.remove(&id);
+                return Err(client::not_delivered(e));
+            }
         }
         match tokio::time::timeout(deadline.saturating_add(GRACE).remaining(), rx).await {
             Ok(Ok(r)) => r,
