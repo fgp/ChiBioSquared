@@ -1,8 +1,8 @@
 # Proposal: a command queue between the stack's processes
 
-Status: proposal for discussion, 2026-12-15. It works out the user's
-draft (`docs/rpc-redesign.txt`) and gives an implementation plan. It isn't
-implemented. It changes shared contracts (`chibio-api`, `chibio-rpc`,
+Status: proposal for discussion, 2026-12-15, revised after an independent
+review (section 13). It works out the user's draft (`docs/rpc-redesign.txt`)
+and gives an implementation plan. It isn't implemented. It changes shared contracts (`chibio-api`, `chibio-rpc`,
 design.md §2, §3, §7, §9, hal.md), so it needs the user's sign-off before
 any work starts.
 
@@ -29,10 +29,10 @@ Related:
   hands it to a small worker pool. Any thread can send the reply when it is
   ready. Nothing ever blocks in the dispatcher.
 * **Sends never block.** A full socket buffer (`EAGAIN`) is an error. On a
-  request it means "the receiver is stuck or overloaded"; the caller gets
-  `Unavailable` and knows the request was **not** delivered. On a reply the
-  server closes the connection. The buffers are sized so that this never
-  happens in normal operation.
+  request it means "the receiver is stuck or overloaded", and the caller
+  gets `Unavailable`. On a reply or a stream item the server closes the
+  connection. The buffers are sized so that this never happens in normal
+  operation.
 * **Callers use one connection per thread.** It is made lazily and is local
   to the thread, so threads need no lock and no receiver thread. A call is
   `send`, then `poll` and `recv` on the caller's own thread until the
@@ -54,9 +54,14 @@ Related:
   process. That thread starts with the first browser and stops after the
   last. The web no longer polls the reactors.
 * **One declaration per service.** The `chibio-api` traits stay the
-  interface. One macro in `chibio-rpc` generates from a single method list:
-  the command-queue client and server, the tarpc service, and the
-  gateway's forwarding. Each implements or calls the same trait.
+  interface. One macro in `chibio-rpc` generates the wire layer from a
+  single method list: command ids, classes, deadline groups, codecs and
+  the tarpc service. Thin hand-written adapters implement the traits on
+  top, for the cq client, the tarpc client and the gateway.
+* **Order of work:** first the transport, the datastore and the web's
+  subscription, which removes the polling, the measured cost. The reactors
+  keep serving tarpc then. Second, the HAL, reactors and supervisor move to
+  the command queue, and the gateway arrives (section 11).
 
 ## 2. Today, in short
 
@@ -89,9 +94,12 @@ Most of that comes from the web's per-second polls of `status`,
 
 ## 3. Measurements for this proposal (host)
 
-All of these run on the development host, an x86 desktop. The device is
-about 35× slower for this kind of work: 43 µs against 1.6 ms for the
-empty tarpc call.
+All of these run on the development host, an x86 desktop with several
+cores. The empty tarpc call took 43 µs there and 1.6 ms on the device
+(37×). That factor comes from a call heavy in thread hand-offs, on several
+cores against one, so it **doesn't carry over** to codec CPU or to a socket
+round trip. There is no device number for the command queue yet; step V0
+(section 11) measures it before the user signs off.
 
 **Transport.** A blocking round trip of a 64-byte request and a 32-byte
 reply over a connected `SOCK_SEQPACKET` pair takes **9.4 µs median and
@@ -118,9 +126,9 @@ Three conclusions:
    Those attributes need a self-describing format. They also define the
    JSON forms of the HTTP API, so they can't simply be removed.
 2. **The codec isn't the cost.** On the hot path, encoding and decoding a
-   control message takes about 2 µs on the host in any format, roughly
-   70 µs on the device. That is a few percent of today's 1.6 ms round
-   trip; the rest is hand-offs. For bulk data, decoding dominates and the
+   control message takes about 2 µs on the host in any format. Even
+   scaled by the hand-off-heavy 37×, that is a few percent of today's
+   1.6 ms round trip; the rest is hand-offs. For bulk data, decoding dominates and the
    format changes it by 10–20 %. Not sending the data at all saves 100 %:
    deltas instead of snapshots, and the web reading the database directly.
 3. **JSON loses float precision today.** In a test of 100 000 floats,
@@ -128,13 +136,17 @@ Three conclusions:
    `float_roundtrip` feature is off. MessagePack carries floats as 8 raw
    bytes and is exact.
 
-**Socket limits.** With the default send buffer (212 992 B on the host
-and, by kernel default, on the device):
+**Socket limits.** With the default send buffer (212 992 B on the host;
+probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 * 26 messages of 4 KiB were queued before `EAGAIN`. A send never wrote
   part of a message.
 * A 300 KB message failed at once with `EMSGSIZE`.
 * The `net.unix.max_dgram_qlen` limit (10 messages) didn't apply to a
   connected pair, since 26 were queued.
+* **Large messages.** The kernel puts at most about 64 KiB of a unix
+  datagram into page fragments (`MAX_SKB_FRAGS` pages); the rest must be
+  one contiguous allocation. Messages are therefore capped at 64 KiB and
+  larger ones are split (5.2).
 
 ## 4. Processes and links
 
@@ -174,9 +186,19 @@ and, by kernel default, on the device):
 HAL". Today there is no watchdog process. The watchdog is the
 `hal-watchdog` thread inside the HAL. It toggles the pin only while its
 gate holds: no stuck executor, no bus fault, no controlled power cycle
-(hal.md, "Watchdog"). This proposal keeps that and adds the dispatcher's
-heartbeat to the gate (5.4). A separate watchdog process is open question
-Q1 (section 12).
+(hal.md, "Watchdog"). This proposal keeps that unchanged. It doesn't add
+the dispatcher to the gate: that would be a new way to cut power to every
+reactor, and isn't needed for safety. With a dead dispatcher the leases and
+TTLs expire, and `hal-safety` switches the outputs off. A separate watchdog
+process is open question Q1 (section 12).
+
+**Two listeners in each serving process.** Each process listens twice:
+* `<name>.sock` for the stack's own processes;
+* `<name>.ext.sock` for the gateway, served by a second dispatcher.
+
+The stack's dispatcher can then run at the stack's priority, including
+real time if the priorities report's §6 goes ahead. Outside requests are
+handled at normal priority and never in front of a reactor's.
 
 ## 5. The command queue
 
@@ -224,21 +246,38 @@ received length is a protocol error, and the connection is closed.
 The priorities report rejected shared memory for the same reasons (§8.3
 option 3).
 
-**Buffer sizes.** Every cq socket sets `SO_SNDBUF` with `SO_SNDBUFFORCE`
-(the stack runs as root, so no sysctl changes) to `CQ_SNDBUF` = 1 MiB.
-`MAX_MESSAGE` = 512 KiB:
-* A larger request is refused by the sender with `TooLarge`.
-* A larger reply is replaced by a `TooLarge` error reply.
+**Messages and buffers.**
 
-The largest messages today:
-* `join(config)` with inline sources: the seven standard scripts together
-  are 67 KB;
-* `library`;
-* `experiment_state`.
+* **Size.** `MAX_MESSAGE` = 64 KiB. That is what the kernel can carry in
+  a unix datagram without one large contiguous allocation (section 3). A
+  larger body is split into **fragments**: messages with the `more` flag
+  and the same request id, reassembled by the receiver, up to
+  `MAX_BODY` = 4 MiB.
 
-History and record pages no longer cross the queue (section 7). On a host
-without root (tests), `SO_SNDBUF` is capped by `wmem_max`, which is 4 MiB
-on the development host.
+  Bodies that are split today:
+  * `join(config)` with inline sources (the standard set is 67 KB);
+  * `library`;
+  * `experiment_state`.
+
+  A fragmented request is dispatched only when complete. A fragmented
+  reply or stream item takes buffer space fragment by fragment, with the
+  same `EAGAIN` rule.
+* **Buffers, per link** (`SO_SNDBUF`, with `SO_SNDBUFFORCE` as root, set
+  on both the connecting and the accepted socket):
+
+  | Link | Size |
+  |---|---|
+  | call connections (one call at a time) | 256 KiB: a fragmented message and its reply |
+  | multiplexed connections, one-way streams to the datastore, subscriptions | 1 MiB |
+
+  On a host without root (tests) `SO_SNDBUF` is capped by `wmem_max`, 4 MiB
+  on the development host.
+* **Socket hygiene.**
+  - Every socket is `SOCK_CLOEXEC`, because the supervisor spawns children.
+  - Every send uses `MSG_NOSIGNAL`.
+  - `EPIPE`, `ENOTCONN` and `ECONNREFUSED` mean the peer is gone.
+  - `ENOBUFS` and `ENOMEM` (no kernel memory) mean "not delivered", like
+    `EAGAIN`.
 
 ### 5.2 Messages
 
@@ -250,7 +289,7 @@ All integers are little-endian.
 |---|---|---|
 | `total_len` | u32 | the whole message; must equal the received length |
 | `kind` | u8 | 1 request, 2 one-way, 3 reply, 4 stream item, 5 hello |
-| `flags` | u8 | reserved, 0 |
+| `flags` | u8 | bit 0 `more`: another fragment follows (5.1) |
 | `command` | u16 | method id within the service |
 | `sender` | u32 | the sender's pid, for logs; checked against `SO_PEERCRED` |
 | `request_id` | u64 | chosen by the client, unique per connection; 0 for one-way |
@@ -264,7 +303,7 @@ All integers are little-endian.
 |---|---|---|
 | `total_len` | u32 | as above |
 | `kind` | u8 | 3 |
-| `status` | u8 | 0 ok; 1 domain error; 2 refused (expired, busy, too large, unknown command, protocol error) |
+| `status` | u8 | 0 ok; 1 domain error; 2 refused (expired, busy, too large, unknown command, protocol error); bit 7 `more` |
 | `command` | u16 | echoed |
 | `sender` | u32 | the server's pid |
 | `request_id` | u64 | echoed |
@@ -278,29 +317,42 @@ Two fields are added to the draft:
   that waited in a socket buffer while the HAL stalled therefore arrives
   with a fresh deadline: part (1) of the open issue "A stale 'on' can
   still overtake a newer 'off'". `CLOCK_MONOTONIC` is the same for all
-  processes on one machine, so an absolute deadline needs no conversion
-  and nothing can make it fresh again.
+  processes on one machine, so an absolute deadline can't become fresh
+  again.
+
+  Each side reads it with its own `clock_gettime(CLOCK_MONOTONIC)` type
+  (`MonoTime` and `Instant` can't be built from raw nanoseconds).
+
+  Outside clients are covered too: the web and `chibioctl` put the same
+  absolute deadline into their tarpc requests (a field the generated
+  tarpc methods carry, 5.6). A gateway that stalls with a request buffered
+  can't make it fresh either.
 * **The status byte** of the reply. It separates the server's domain
   answer from a refusal by the queue itself, with no extra envelope in
   the body.
 
 **Hello.** The first message on a connection, sent by the client. It
 carries:
-* the service name,
-* the build version,
-* a `protocol` hash: a hash of the service's method list and of the
-  versions in its argument and result types, generated by the macro;
+* the service name;
+* the build version;
 * the client's name (`reactor-<id>/adapters`, …, for logs).
 
 The server answers with its own build version and an `instance_id`,
 random per process start. On a mismatch the server closes the connection
 and logs it.
 
-All binaries are built from one commit (design.md §3.6). The hello only
-turns a deployment mistake into a clear error instead of garbled
-decoding. A changed `instance_id` on reconnect tells the client the server
-restarted. Today `wait_events` does this on its own; with the hello every
-client can.
+* **It doesn't hold up the first call.** The client sends the hello and
+  its first request back to back. The server checks the hello before it
+  dispatches anything else on that connection. A switch-off sent on a new
+  connection to a stalled HAL therefore waits in the socket buffer, as it
+  does today, instead of failing while the client waits for the hello's
+  answer.
+* **Why it exists.** All binaries are built from one commit (design.md
+  §3.6), so no protocol hash is needed. The hello only turns a deployment
+  mistake into a clear error instead of garbled decoding.
+* **Restarts.** A changed `instance_id` on reconnect tells the client the
+  server restarted. Today `wait_events` does this on its own; with the
+  hello every client can.
 
 **Body codec: MessagePack (`rmp-serde`, named fields).**
 * It is the only binary candidate that encodes every type unchanged
@@ -322,15 +374,21 @@ Not chosen:
 
 **One connection per thread.** A client object (`CqClient<S>`) holds the
 socket path and its options. It keeps a connection for each thread that
-uses it, made at that thread's first call: `ThreadLocal<Conn>`, from the
-`thread_local` crate.
+uses it, made at that thread's first call. The connection lives in a
+`std::thread_local!` map keyed by the client's id, so it is closed when
+its thread exits.
+
+The `thread_local` crate's `ThreadLocal` doesn't fit: it keeps a value
+after its thread ends, and hands it to a later thread with the same id,
+possibly with an unread reply.
 
 A call:
 1. encodes the request;
 2. `send(MSG_DONTWAIT)`;
 3. `poll`s its own connection until the deadline (plus 250 ms grace, as
    today);
-4. `recv`s and checks the request id;
+4. `recv`s; a reply with an older request id (a late reply to a call
+   that timed out) is discarded, not an error;
 5. decodes.
 
 There is no lock, no receiver thread and no hand-off. A thread has at
@@ -341,12 +399,12 @@ that the draft considers comes with it.
 
 | Event | Result for the caller |
 |---|---|
-| `EAGAIN` on send | `Unavailable("busy")`. **Not delivered** (new: today a refused request and a lost one look the same). The connection stays |
-| `EMSGSIZE`, larger than `MAX_MESSAGE` | `TooLarge`, not delivered |
-| no reply by deadline + grace | `Timeout`. Outcome unknown; the connection is closed, so a late reply can't be taken for the next call's |
+| `EAGAIN`, `ENOBUFS` on send | `Unavailable("busy")`, not delivered. The connection stays. On a call connection (one call at a time) this practically can't happen; it matters for the multiplexed and one-way links. A stuck server is seen on call connections, as today, only by the timeout |
+| larger than `MAX_BODY` | `TooLarge`, not delivered |
+| no reply by deadline + grace | `Timeout`. Outcome unknown. The connection stays, and the late reply is discarded by its id |
 | EOF, `ECONNRESET` | `Unavailable`. Outcome unknown; reconnect at the next call |
 | reply status 2 | `Timeout` (expired), `Unavailable` (busy, shutting down) or `Internal` (unknown command, protocol error), as today |
-| connect fails | `Unavailable` (`Timeout` if the 1 s connect time runs out) |
+| connect fails | `Unavailable` (`Timeout` if the connect time runs out). The connect time is 1 s, but for `safety` calls it is the call's own deadline, so a switch-off from a new thread isn't lost to a slow accept |
 
 There are no retries, as today (design.md §3.5).
 
@@ -372,63 +430,133 @@ of the reactor's pool (5.4), which keeps its connections.
 
 ### 5.4 Server side
 
-**The dispatcher.** One thread per serving process (`cq-dispatch`). It
-runs `epoll` over the listening socket and all connections. Per
-connection it reads at most 16 messages per wake-up, round-robin, so one
-busy client can't starve the others. It checks the header and the hello,
-then dispatches by the method's **class**. The class is declared once
-with the method (5.6) and replaces today's `Run`:
+**The dispatcher.** One thread per listener (`cq-dispatch`, and
+`cq-dispatch-ext` for the gateway's listener, section 4). It runs `epoll`
+over the listening socket and its connections. Per connection it reads at
+most 16 messages per wake-up, round-robin, so one busy client can't starve
+the others. It checks the header and the hello, then dispatches by the
+method's **class**. The class is declared once with the method (5.6) and
+replaces today's `Run`.
 
-| Class | The dispatcher | Who replies | Examples |
-|---|---|---|---|
-| `Inline` | runs the handler itself; it must not block or wait for a lock held across I/O | the dispatcher | HAL `info`, `health`, `devices`, `acquire` (state mutex only); reactor `ping`, `status`, `variables`; supervisor `time_status` |
-| `Deferred` | validates, queues a job with a `Responder` | whoever finishes the job: the executor, the event hub, the safety thread | HAL `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `wait_events`, `all_off` |
-| `Worker` | hands the request to the process's worker pool (`cq-worker-N`, 2 by default) | the worker | reactor `join`, `measure`, `activate_script`, `deactivate_*`, `join_experiment`, `leave_experiment`; supervisor `create_experiment`, `end_experiment`, `export_csv`; HAL `scan`, `reset_fault`, `reprobe_slot`, the fault and sim calls |
-| `OneWay` | runs the handler; there is no reply | — | datastore `append`, `publish` |
+| Class | The dispatcher | Who replies |
+|---|---|---|
+| `Inline` | runs the handler itself | the dispatcher |
+| `Deferred` | validates, then queues a job with a `Responder` | whoever finishes the job: the executor, the event hub, `hal-safety` |
+| `Worker` | hands the request to the process's worker pool (`cq-worker-N`, 2 by default) | the worker |
+| `Thread` | starts a thread for the request (today's `api-hal` and safety threads) | that thread |
+| `OneWay` | runs the handler; there is no reply | — |
 
-**Deadlines.** The dispatcher drops a request whose deadline has passed
-before dispatching it, unless the method is an always-run method (below);
-it sends `refused: expired`. A `Deferred` job carries the deadline, and
-the executor checks it when the job starts (`device_op_until`, unchanged).
-A job whose caller timed out is skipped there, as today.
+**Rules for the classes:**
 
-**The rule of design.md §3.2 stays**: a switch-on never runs after its
-deadline; a switch-off is never dropped. Every method still declares
-`mutate`, `always` or `safety`:
-* `safety` and `always` requests are never expired by the dispatcher.
+* **`Inline`** handlers take only leaf locks: locks never held across I/O,
+  a compile or a script run. They make no cq call and wait for nothing. A
+  debug build asserts that an `Inline` handler took less than 5 ms.
+
+  This rules out more than it seems. Reactor `status` and `script_state`
+  take `host.inner`, which `Host::start` holds across `compile_all`
+  (`runtime/host.rs:380-392`), so they are `Worker` until that lock's
+  scope is narrowed (a todo, not part of this work). `validate_config`
+  compiles: `Worker`.
+* **Never `Worker`:** calls that must never be dropped or delayed:
+  `safety` and `always` calls that can wait for a long time. Two workers
+  busy with `measure` (60 s) or a `join` waiting for the lifecycle lock
+  must not hold up a stop. These get `Thread`:
+  - reactor `deactivate_script`, `deactivate_all`, `leave_experiment`,
+    `release_manual`;
+  - HAL `force_release`, `reset_heater_lock`;
+  - supervisor `end_experiment`.
+
+  `Thread` is bounded like today's safety threads (64 per process). Above
+  that it falls back to the pool and logs an error.
+* **HAL switch-offs that wait for several jobs** (`all_off`,
+  `all_off_everywhere`, `release`'s safety pass) become `Deferred` with a
+  join counter. The last job to finish runs the completion
+  (`complete_pending`, `ops.rs:1021-1045`) and replies. No thread waits.
+* **Nested calls.** A handler that makes a cq call is `Worker` or
+  `Thread`, never `Inline`. Example: supervisor `health`, which asks the
+  HAL with a 5 s deadline. Its pool can't be starved by long calls:
+  `export_csv` (120 s) and `create_experiment` are `Thread`.
+
+**Every method is classified in WP0**, with the locks it takes (file and
+line), not only the examples here. A first assignment:
+
+| Process | `Inline` | `Deferred` | `Worker` | `Thread` |
+|---|---|---|---|---|
+| HAL | `info`, `health`, `devices`, `acquire`, `fault_list` | `set_outputs`, `run_pump`, `pulse`, `renew`, `release`, `stop_pumps`, `read_temperatures`, `measure_spectrum`, `wait_events`, `all_off`, `all_off_everywhere` | `scan`, `reset_fault`, `reprobe_slot`, `sim_*`, `fault_inject`, `fault_clear` | `force_release`, `reset_heater_lock` |
+| reactor | `ping`, `variables`, `manual_keepalive` | — | `status`, `script_state`, `set_variable`, `manual_set`, `validate_config`, `activate_script`, `measure`, `join`, `join_experiment` | `deactivate_script`, `deactivate_all`, `leave_experiment`, `release_manual` |
+| supervisor | `time_status`, `list_reactors`, `current_experiment` | — | `health`, `rescan`, `confirm_time`, names, notes, `list_experiments`, `experiment_state`, `restart_reactor`, `reset_*`, `library` | `create_experiment`, `end_experiment`, `delete_experiment`, `export_csv` |
+| datastore | `health`, `recent`, `subscribe` | — | `open`, `commit`, `open_experiment`, `close_experiment` | — |
+
+The datastore's `append` and `publish` are `OneWay`.
+
+**Deadlines.** Every method still declares `mutate`, `always` or `safety`.
+* The dispatcher drops an expired `mutate` request before dispatching it,
+  and answers `refused: expired`.
+* `safety` and `always` requests are never expired.
+* A `Deferred` job carries the deadline, and the executor checks it when
+  the job starts (`device_op_until`, unchanged): a job whose caller timed
+  out is skipped there, as today.
 * `safety` jobs go to the front of the executor queue, as today
   (`pass_now`, `submit_all_off`).
 
-The safety threads (`chibio-rpc-safety`, up to 64) go away: they existed
-because a blocking-pool thread could be parked behind a stuck executor.
-The dispatcher never waits, so a switch-off is queued as soon as it is
-read.
+The rule of design.md §3.2 therefore stays: a switch-on never runs after
+its deadline, and a switch-off is never dropped.
+
+**Closing a connection never drops a request.** On `EPOLLHUP` or EOF the
+dispatcher first reads and dispatches everything still queued on the
+connection, then closes it. A client that timed out and went away has
+still delivered its switch-off. (Its reply is dropped.)
 
 **Order.** The dispatcher handles one connection's requests in the order
 they were sent, and queues `Deferred` jobs on the executor in that order.
-Together with the absolute deadline this **fixes the open issue** "A stale
-'on' can still overtake a newer 'off' inside the HAL RPC server" for
-requests on one connection. Requests from different threads were never
-ordered, today or here; the adapters serialise their own calls through the
-`StepLock`.
 
-**Replies from other threads.** `Responder` holds the connection (an `Arc`
-of the fd) and the request id. `respond(result)` encodes and sends with
-`MSG_DONTWAIT`. On `EAGAIN` it shuts the connection down: the client sees
-EOF, its outstanding calls fail as "outcome unknown", and it reconnects. A
-`Responder` dropped without an answer sends `Unavailable` (today's
-`OneShot` semantics). A reply to a connection that has closed is dropped.
+This narrows the open issue "A stale 'on' can still overtake a newer
+'off' inside the HAL RPC server", but doesn't close it:
+* **Fixed:** the absolute deadline removes the "fresh deadline" part, and
+  per-connection order removes reordering inside the server for calls
+  that share a connection.
+* **Covered:** the adapters' calls, because the adapters serialise them
+  through the `StepLock` (`adapters/steplock.rs`). Each call is answered
+  before the next is made.
+* **Not fixed:** calls on different connections, for example:
+  - two unserialised threads;
+  - the gateway's ordinary and urgent lanes (a `manual_set` on, then a
+    `release_manual` on the urgent lane);
+  - a stall shorter than the 30 s deadline.
 
-**Stuck detection.** The dispatcher bumps a heartbeat on every loop. The
-HAL's watchdog gate adds "dispatcher heartbeat older than 2 s" to its
-conditions. A HAL that can no longer read requests then stops toggling,
-exactly like a stuck executor. In the reactor and the supervisor, the
-supervisor's `ping` already covers this (it is `Inline`).
+The open issue's own fix, a per-lease sequence number in
+`set_outputs`, `run_pump` and `pulse`, is cheap now that the header is
+ours. It stays a separate decision (docs/todos.md), since it adds a
+rejection case to the HAL.
+
+**Replies from other threads.** `Responder` holds an `Arc<Conn>` that owns
+the fd (`OwnedFd`) and the request id; raw fd numbers are never kept, so a
+reused number can't receive someone else's reply.
+* `respond(result)` encodes and sends with `MSG_DONTWAIT | MSG_NOSIGNAL`.
+* On `EAGAIN` it shuts the connection down. The client sees EOF, its
+  outstanding calls fail as "outcome unknown", and it reconnects.
+* A `Responder` dropped without an answer sends `Unavailable` (today's
+  `OneShot` semantics).
+* A reply to a connection that has closed is dropped.
+* After a `shutdown()` the dispatcher removes the fd from `epoll` at once,
+  so a level-triggered `HUP` can't spin the loop. The fd itself closes
+  when the last `Responder` is gone: one queued behind a stuck executor
+  keeps it open until then.
+
+**Stuck detection.** The dispatchers are not in the watchdog's gate
+(section 4). The supervisor's `health` and `ping` calls (both `Inline`)
+time out when a dispatcher hangs, and the supervisor restarts that
+process, as for any hung child today.
+
+**Priority.** The stack's dispatcher (`cq-dispatch`) runs at the priority
+of the threads it serves: in the HAL, at the executors' priority, real time
+if the priorities report's §6 goes ahead. The gateway's dispatcher
+(`cq-dispatch-ext`) and the workers run at normal priority.
 
 **Start-up and shutdown** stay as they are: bind only once ready (the HAL
 after `HalCore::start`). On SIGTERM: stop accepting, `shutdown()` every
 connection, then the process's own shutdown (HAL: all-off, watchdog low).
-`Worker` and `Deferred` replies after that are dropped.
+`Worker`, `Thread` and `Deferred` replies after that are dropped.
 
 ### 5.5 What the HAL core needs
 
@@ -441,20 +569,28 @@ fn set_outputs_then(&self, dev, lease, levels, ttl, deadline: Option<MonoTime>,
                     done: impl FnOnce(HalResult<()>) + Send + 'static);
 ```
 
-`device_op_until` already builds a job and a reply. The completion form
-passes `done` as the reply. The synchronous trait methods become "call
-`_then`, wait for `done`", so the in-process users are unchanged (tests,
-`chibioctl script test`, `chibio-hal-diag`). Ops that aren't converted run
-in the `Worker` class.
+`device_op_until` already builds a job and a reply, and its `f` is already
+`Fn + Sync` in an `Arc` (`hal-core/src/lib.rs:311-371`). The completion
+form passes `done` as the reply. The details:
 
-`wait_events` registers its `Responder` with the `EventHub` instead of
-parking a thread. `notify` answers every registered waiter whose
-`after_seq` is now covered. A timer wheel on the dispatcher (its `epoll`
-timeout) answers the ones whose `max_wait` ran out.
-
-The thread-local request deadline (`chibio_clock::request_deadline`) is
-replaced by the explicit `deadline` argument on these paths. Code that
-reads it today (`device_op`) gets the argument instead.
+* **A device that moved.** Today the waiting thread re-routes up to three
+  times. In the completion form the job itself re-submits to the new
+  slot's executor, with the remaining count.
+* **The synchronous wrappers** become "call `_then`, wait for `done`".
+  They keep waiting through the `Clock` with the deadline
+  (`wait_take_until`), so the virtual-clock tests (design.md, invariant 14)
+  and the in-process users (tests, `chibioctl script test`,
+  `chibio-hal-diag`) don't change.
+* **`wait_events`** registers its `Responder` with the `EventHub` instead
+  of parking a thread. `notify` answers every registered waiter whose
+  `after_seq` is now covered. Expiry runs on `hal-safety`, which already
+  waits on the `Clock`. One implementation then serves the in-process and
+  the cq path, in virtual and real time.
+* **The deadline** becomes an explicit argument on these paths. It
+  replaces the thread-local request deadline
+  (`chibio_clock::request_deadline`), which `device_op` reads today.
+* **Not converted:** operations without a completion form run in the
+  `Worker` or `Thread` class (5.4).
 
 ### 5.6 One declaration, two transports
 
@@ -478,20 +614,36 @@ chibio_service! {
   (today's rule `set_outputs` with all levels 0).
 * The command numbers are explicit, and the macro checks they are unique.
 
-It generates:
+**The macro generates the wire layer only:**
+* the command ids, classes, `mutate`/`always`/`safety` and deadline
+  groups;
+* a request and reply type per method, and their codecs;
+* the cq dispatch table, which calls a generated `HalServerOps` trait
+  with one flat method per table row;
+* the tarpc service, with the absolute deadline as an extra argument
+  (5.2), and its async client.
+
+**The adapters stay hand-written.** They are short and change rarely:
 * `cq::HalClient`: implements the `chibio-api` traits (`Controller`,
-  `Reactor` through `.device(id)`, `HalAdmin`) over the command queue;
-* `cq::serve_hal(impl HalServerOps)`: the dispatch table, with the classes;
-* the tarpc service and its server over **any** implementation of the
-  trait. The gateway passes a `cq::HalClient`, which is all of its
-  forwarding;
-* the async tarpc client for the web and `chibioctl`;
-* the `protocol` hash for the hello.
+  `Reactor` through `.device(id)`, `HalAdmin`) over the generated calls.
+* `HalServerOps` for `HalCore`: maps the flat methods onto the trait
+  methods and the completion forms.
+* The gateway's forwarding: one generic function per service, from tarpc
+  request to cq request.
+
+Mapping flat methods with owned arguments onto `Controller`/`Reactor`/
+`HalAdmin`, with their `&str` and slice arguments, would make the macro
+large and hard to read, for little gain.
 
 So every component is still written against the `chibio-api` traits: the
 in-process `HalCore`, the cq client, the tarpc client and the fakes in
-tests are interchangeable, as design.md §2.2 says today. A method added to
-a trait is added in one table.
+tests are interchangeable, as design.md §2.2 says today. A new method is
+added in its table and in the trait; the compiler then points at each
+adapter that needs it.
+
+**Values JSON can't carry.** MessagePack can carry NaN and infinity; JSON
+can't. The round-trip tests cover what crosses both transports, and the
+gateway refuses a non-finite float it can't send on, with a clear error.
 
 ## 6. The datastore
 
@@ -511,12 +663,19 @@ The protocol of its §3.2 and §3.4 maps onto the queue as follows:
 | `publish(device, state_delta)` | `OneWay` | one-way; latest value wins in the sender, so `EAGAIN` just merges into the next send |
 | `open(device, folder) -> Loaded` | `Worker` | request |
 | `commit(device, folder, records, checkpoint, run_config?)` | `Worker` | request: the forced points |
-| `subscribe(SubscribeRequest) -> SubscribeStart`, then stream items | `Inline` | subscription (6.1) |
+| `recent(device, after_seq, limit) -> RecentPage` | `Inline` | request: records the board holds above `after_seq`, paged (6.1) |
+| `state(device) -> DeviceState` | `Inline` | request: the newest state of one device |
+| `subscribe(SubscribeRequest) -> SubscribeStart`, then stream items | `Inline` | subscription: live items only (6.1) |
 | `health`, `open_experiment`, `close_experiment` | `Inline` / `Worker` | from the supervisor |
 
-The datastore runs no queries (collector proposal §3.1). Its threads are
-the dispatcher, a worker (for `open` and `commit`) and the committer, which
-commits every `commit_interval`, 60 s by default.
+The datastore runs no queries (collector proposal §3.1). Its threads are:
+* the dispatcher;
+* a worker, for `open` and `commit`;
+* the committer, which commits every `commit_interval`, 60 s by default.
+
+The committer copies what it commits out of the board under the board's
+lock. It never holds that lock while it writes or syncs, so `append`,
+`recent` and the stream are never delayed by the flash.
 
 ### 6.1 The board and its subscriptions
 
@@ -526,31 +685,56 @@ The draft's "board" is the datastore's memory:
   intervals;
 * the newest state (variables, status, script states).
 
-**`subscribe`.** A client (the web's live thread, `chibioctl watch`) sends:
-* `subscribe {devices: all | [..], after: {device: seq}, state: bool}`.
+**Catching up is pulled, the live stream is pushed.** Pushing a backlog
+of two commit intervals for all devices without blocking could overflow
+the subscriber's buffer at every start: the subscriber is closed,
+reconnects, and gets the same burst again. So the protocol has two parts:
 
-The reply:
-* `SubscribeStart {incarnation, per device: {first_seq_held, last_seq,
-  committed_seq}, state snapshot if asked}`;
-* then the records with `seq > after` that the board holds.
+1. **`subscribe {devices: all | [..], state: bool}`.** The reply is
+   `SubscribeStart`:
+   - the datastore's `incarnation`;
+   - per device: `first_seq_held`, `last_seq`, `committed_seq`, and
+     connected or stale;
+   - the state snapshot, if asked for.
 
-After that the datastore sends a **stream item** for every new record
-batch and every state change. Each item carries the device, the seq range
-or state version, and the body.
+   From then on every new record batch and every state change is pushed
+   as a **stream item**.
+2. **`recent(device, after_seq, limit)`** pages through the records the
+   board holds, from where the client's copy ends up to `last_seq` of the
+   start. It is an ordinary request on a second connection, so a long
+   catch-up never sits in the stream's buffer.
+
+The client applies the stream items it receives meanwhile after the pages
+(by `seq`; duplicates are dropped). A page answers `covered = false` if
+`after_seq` is below `first_seq_held`. The client then reads the database
+up to `committed_seq` first. Those records are committed, because the
+window holds more than two commits.
+
+**Stream items:**
+
+| Item | Content |
+|---|---|
+| `records` | device, a batch of records in `seq` order |
+| `state` | device, a state delta and its version (collector proposal §3.4) |
+| `committed` | device, `committed_seq`: everything up to it is in the database. Lets the web drop its copy of uncommitted records |
+| `connection` | device, connected or stale (its reactor's link dropped or came back) |
+| `gone` | device: no longer in the supervisor's list (Q3) |
+
+**Rules:**
 
 * **Too slow.** On `EAGAIN` the datastore closes the subscription, as the
-  draft says. The client reconnects and subscribes again with its last
-  `seq` per device.
-* **The window moved past it.** If `after` is below `first_seq_held`, the
-  reply says so per device. The client then reads the records from the
-  database up to `committed_seq` (they are committed: the window covers
-  more than two commits) and subscribes again from there.
+  draft says. The client reconnects and starts again at step 1. It only
+  pulls what it lacks.
 * **A new incarnation** (the datastore restarted) means: reload from the
   database. The uncommitted records of the old incarnation are lost and
   marked as a gap.
 * **Item size.** A device's batch is bounded by its records per commit
-  interval, about 25 per minute. An item larger than `MAX_MESSAGE` is
-  split.
+  interval, about 25 per minute. An item larger than `MAX_MESSAGE` is sent
+  in fragments (5.1).
+* **History without a live thread.** `recent` is a plain request, so
+  `chibioctl history` or the web's first page load can merge the
+  uncommitted records with the database without subscribing (collector
+  proposal §3.6).
 
 Sending the stream costs the datastore one encode per item. The same bytes
 go to every subscriber; with one web process that is one.
@@ -568,18 +752,34 @@ These go away:
 
 ### 7.1 `chibio-gateway`
 
-A small process that serves `hal.json.sock`, `reactor-<id>.json.sock` and
-`control.json.sock`: today's tarpc services, generated (5.6), on its own
-tokio runtime. Every call is forwarded over a `CqMux` to the process that
-serves it, with the caller's deadline. It holds no state except the
-connections.
+A small process that serves today's tarpc services, generated (5.6), on its
+own tokio runtime:
+* `control.json.sock`: the supervisor;
+* `hal.json.sock`: the HAL;
+* `reactors.json.sock`: every reactor. Each method gets the device as an
+  extra argument, so the gateway needs no socket per reactor, and no
+  client needs the reactor list to open one.
+
+Every call is forwarded over a `CqMux` to the `.ext.sock` listener of the
+process that serves it (section 4), with the caller's absolute deadline
+(5.2). The gateway learns the reactors' sockets from the supervisor's
+`list_reactors`, kept for 1 s as the web does today. It holds no other
+state.
 
 It adds one service, `Locate`:
 * `locate() -> {data_root, current_experiment: {folder, database path},
-  script_dirs, datastore_socket, reactors: [{device, socket}]}`.
+  datastore_socket, reactors: [device]}`.
 
-That is how the draft's "information about where the database is located,
-and similarly for scripts" reaches clients.
+That is how the draft's "information about where the database is
+located" reaches clients.
+
+**The scripts: a deviation from the draft.** The draft says the gateway
+gives the scripts' location the same way. But the script library is more
+than files: listing it compiles each script for its declarations (titles,
+variables). That is the supervisor's `library` call (collector proposal
+§3.8, the user's decision), and the gateway forwards it like any call.
+`locate` gives no script directories, so there aren't two answers to one
+question.
 
 * **Datastore calls.** The gateway doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
@@ -588,17 +788,17 @@ and similarly for scripts" reaches clients.
   HAL. A gateway that is down only cuts off the outside: the stack runs
   on.
 * **Load limits.** It runs in the web's scheduling class (priorities
-  report layer 1: nice, autogroup), so outside load is held back before
-  it reaches the stack. Today's limits move from the web into the gateway:
-  - at most 30 requests in flight per target;
-  - the urgent lane for switch-off calls, now chosen by the method's class
-    `safety` rather than by hand.
-
-  A burst of outside calls therefore never fills a cq buffer. The web keeps
-  only its HTTP-level timeouts.
-* **The urgent lane.** Switch-off calls bypass the gateway's limits. On
-  the cq side they use their own connection per target, so they never wait
-  behind a full ordinary connection.
+  report layer 1: nice, autogroup), so outside load is held back before it
+  reaches the stack. Towards the stack it allows at most 30 requests in
+  flight per target. A burst of outside calls therefore never fills a cq
+  buffer. On the tarpc side, tarpc's limit of 32 in flight per connection
+  still applies between the web and the gateway, so the web keeps its
+  guards (`backend.rs`), unchanged.
+* **The urgent lane.** Switch-off calls (class `safety`, or `always` with
+  `Thread`) bypass the gateway's limits. On the cq side they use their own
+  connection per target, so they never wait behind a full ordinary
+  connection. Ordinary and urgent calls are therefore not ordered against
+  each other (5.4, "Order").
 
 ### 7.2 The web
 
@@ -609,7 +809,7 @@ and similarly for scripts" reaches clients.
   `chibio-store-read`, the reader rules of design.md §7.11, and the
   collector proposal §3.6:
   - the merge with uncommitted records is a library function;
-  - the uncommitted records come from the subscription's start.
+  - the uncommitted records come from the datastore's `recent` (6.1).
 * **The live thread.** It is created when the first SSE client connects,
   and ends 30 s after the last one leaves (so a page reload doesn't restart
   it). It is a plain thread with a blocking `CqMux`:
@@ -640,10 +840,10 @@ today. See Q2.
 
 | Process | Today | After |
 |---|---|---|
-| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, 2 `cq-worker`, executors, hal-safety, hal-maint, hal-watchdog |
-| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, 2 `cq-worker`, coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
-| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, 2 `cq-worker`, sup-* |
-| datastore | — | `cq-dispatch`, `cq-worker`, committer |
+| HAL | 2 tokio workers, blocking pool (one thread per request in progress), up to 64 safety threads, executors, hal-safety, hal-maint, hal-watchdog | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls (rare), executors, hal-safety, hal-maint, hal-watchdog |
+| reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls (the stops), coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
+| supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls, sup-* |
+| datastore | — | `cq-dispatch`, `cq-dispatch-ext`, `cq-worker`, committer |
 | gateway | — | tokio (2 workers) |
 | web | tokio | tokio, live thread |
 
@@ -655,51 +855,74 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
 
 1. **We own the protocol.** tarpc gave us framing, request ids, deadlines,
    concurrency limits, cancellation and reconnects, tested by others. Now
-   it is our code, and every corner needs our own tests: partial reads,
-   replies after close, `EAGAIN` on each side, hello mismatches,
-   reconnects, fairness. Estimated new code: about 1500 lines for
-   `chibio-cq` and the macro. `chibio-rpc` today is 1800 lines, most of
-   which (the tarpc glue) goes or becomes generated.
+   it is our code, and every corner needs our own tests:
+   - fragments;
+   - replies after close;
+   - `EAGAIN` on each side;
+   - hello mismatches;
+   - reconnects;
+   - fairness;
+   - draining before close;
+   - fd lifetimes.
+
+   Estimated new code: about 2500 lines for `chibio-cq` (client, blocking
+   and async mux, two dispatchers, fragments, hello) and 300 for the
+   wire-layer macro, plus tests of about the same size. `chibio-rpc` today
+   is 1800 lines, most of which (the tarpc glue) goes or becomes
+   generated.
 2. **Two RPC systems.** The command queue inside, tarpc outside, joined by
    the macro. A change to a service is still one table, but there are two
    transports to understand, debug and test. Each `chibio-api` type is
-   encoded in two formats, which the round-trip tests must cover.
+   encoded in two formats, which the round-trip tests must cover,
+   including floats that JSON can't carry (5.6).
 3. **`EAGAIN` closes connections.** Today a stalled server (`SIGSTOP`, CPU
    starvation, a long fsync) builds up a queue that drains later. Here:
-   - a full send buffer refuses the caller's request at once;
-   - a slow client loses its connection on a full reply buffer.
+   - a slow client loses its connection when a reply finds the buffer
+     full;
+   - a slow subscriber loses its subscription.
 
-   With 1 MiB buffers and small messages this needs thousands of queued
-   requests, so it really means "stuck". But it turns overload into
-   `Unavailable` errors sooner, and every closed connection makes the
-   outcome of its pending calls unknown. The lock-up tests (testkit
-   `lockups.rs`) must show it doesn't cause storms of reconnects or
-   failed script actions.
-4. **One dispatcher per process is a single point of slowness.** An
-   `Inline` handler that blocks (a lock held across I/O, an allocation
-   storm) stalls every connection of that process. Today the blocking pool
-   isolates handlers from each other. Mitigations:
-   - the class of each method is reviewed;
-   - `Inline` handlers may only take leaf locks;
-   - the dispatcher's heartbeat is in the watchdog gate (HAL) and the
-     liveness ping (others);
-   - a debug build asserts that an `Inline` handler took less than 5 ms.
-5. **More processes.** The datastore and the gateway are two more processes
+   Call connections hold one call at a time, so this doesn't affect them,
+   but every closed connection makes the outcome of its pending calls
+   unknown. The lock-up tests (testkit `lockups.rs`) must show it doesn't
+   cause storms of reconnects or failed script actions.
+4. **One dispatcher per listener is a single point of slowness.** An
+   `Inline` handler that blocks stalls every connection of that listener.
+   Today the blocking pool isolates handlers from each other. That is why
+   the rules for `Inline` are strict (5.4) and the reactor's `status` is
+   `Worker` for now. Mitigations:
+   - the debug-build assertion;
+   - the supervisor's liveness polls.
+5. **Fewer ordering guarantees between callers.** Today all threads of a
+   reactor share one connection. Here they have about ten. Requests on
+   different connections were never ordered, but on one shared
+   connection they were at least read in the order they were sent. The
+   adapters are unaffected (`StepLock`); other callers and the gateway's
+   two lanes are (5.4, "Order").
+6. **Worker pools can be starved.** A pool of two can be held by two long
+   calls. Calls that must not wait therefore have their own class,
+   `Thread` (5.4). A misclassified method is a new way for a stop to be
+   delayed, so the classification is part of the contract and reviewed in
+   WP0.
+7. **More processes.** The datastore and the gateway are two more processes
    to supervise, adopt and restart: about 3–5 MB RSS each on a 483 MB
-   board, and two more crash scenarios. The datastore is a single point of
-   data loss: up to one commit interval of all reactors (collector proposal
-   §6.2, accepted by the user).
-6. **An extra hop for the web's commands:** web → gateway → reactor.
+   board, two more binaries in the small flash (about 1 GB free), and two
+   more crash scenarios. The datastore is a single point of data loss: up
+   to one commit interval of all reactors (collector proposal §6.2,
+   accepted by the user).
+8. **An extra hop for the web's commands:** web → gateway → reactor.
    Estimated +0.5–1 ms on the device; invisible next to HTTP.
-7. **Message size limit.** A payload above 512 KiB fails, where tarpc
-   accepted anything. Nothing on the queue comes close today, but large
-   new payloads must be split or go through the database.
-8. **Captures are binary.** Reading them needs `chibioctl cq-decode`
-   (MessagePack to JSON).
-9. **Thread-local connections** depend on the threads that use them. A
-   thread that ends closes its connection. A process with many short-lived
-   threads reconnects often: this is why `api-hal` becomes a pool.
-10. **The web reads SQLite.** Its reads must follow the reader rules, or a
+9. **Message size.** Bodies above 64 KiB travel in fragments, and above
+   4 MiB not at all, where tarpc accepted anything in one frame. Large
+   new payloads must be split or go through the database. A message can
+   also fail for lack of kernel memory (`ENOBUFS`), which tarpc's stream
+   socket never showed.
+10. **Captures are binary.** Reading them needs `chibioctl cq-decode`
+    (MessagePack to JSON).
+11. **Thread-local connections** depend on the threads that use them. A
+    thread that ends closes its connection; a process with many
+    short-lived threads reconnects often. `Thread` calls are rare, and
+    they reconnect.
+12. **The web reads SQLite.** Its reads must follow the reader rules, or a
     read transaction left open grows the WAL. This is collector proposal
     §3.6, not new here, but now the web carries that risk.
 
@@ -707,42 +930,47 @@ What it avoids from today:
 * tokio and JSON on the control path;
 * thread hand-offs: from three or four per side to at most one, the
   dispatcher to the executor;
-* the stale-on issue;
 * deadlines that come back fresh;
-* the safety-thread cap;
-* the in-flight limit of 32 per connection;
+* the in-flight limit of 32 per connection inside the stack;
 * the per-second polling of every reactor;
-* the history load inside the control processes.
+* the history load inside the control processes;
+* outside load in front of the stack's own requests (the second listener).
 
 ## 10. Complexity
 
 | Aspect | Today | After | |
 |---|---|---|---|
-| Transport code we own | glue around tarpc (~1800 lines, three hand-kept method lists) | `chibio-cq` (~1500) plus the macro (~400), one method list | about the same size; more of it is real logic |
-| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the gateway and web only; `rmp-serde`, `thread_local` | fewer moving parts on the control path |
-| Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0 | simpler |
-| Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue or worker | simpler |
+| Transport code we own | glue around tarpc (~1800 lines, three hand-kept method lists) | `chibio-cq` (~2500) plus the macro (~300) and hand-written adapters, one method list | larger; more of it is real logic |
+| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the gateway and web only; `rmp-serde` | fewer moving parts on the control path |
+| Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0 for hot calls; 1 for `Worker`/`Thread` calls | simpler |
+| Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue, worker, own thread | about the same, but explicit per method |
 | Processes | supervisor, HAL, N reactors, web | + datastore, + gateway | more |
 | Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datastore → SQLite → web, datastore → web | different, not simpler: the collector proposal's trade-off |
-| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + gateway down, + hello mismatch, + seq gaps | more |
+| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + gateway down, + hello mismatch, + seq gaps, + fragments, + `ENOBUFS` | more |
 
-**Overall:** the code is about the same size. Runtime behaviour is
-simpler: fewer threads, one place per process where requests enter, no
-hidden async. The system as a whole is somewhat more complex: two more
-processes, two transports, a subscription protocol.
-
-The datastore and the gateway are independent of the command queue. The
-command queue alone (sections 5 and 8, without 6 and 7) is a smaller step:
-- the HAL, reactors and supervisor switch to cq;
-- a gateway serves the web and `chibioctl` as today;
-- the web keeps polling the reactors, through the gateway.
-
-The plan below takes that step first (phase A), so it can be measured
-before the datastore lands (phase B).
+**Overall:**
+* **Code:** a little larger.
+* **Runtime behaviour:** simpler. There are fewer threads, two places per
+  process where requests enter, and no hidden async. Every method's class
+  is written down.
+* **The system as a whole:** more complex. It has two more processes, two
+  transports and a subscription protocol.
+* **Where the gain is:** what pays for this is the polling and the hand-offs
+  that go away. The codec contributes little.
 
 ## 11. Implementation plan
 
-Branches:
+**Order.** The review's advice (section 13) is taken:
+* **Phase A** adds the command queue, the datastore and the web's
+  subscription. The reactors still serve tarpc, and there is no gateway.
+  This removes the polling, the measured cost, and exercises the new
+  transport off the safety path.
+* **Phase B** then moves the HAL, the reactors and the supervisor to the
+  command queue and adds the gateway.
+
+One large change at a time, each measured.
+
+**Branches.**
 * `proposal-rpc-redesign` is the integration branch for this work.
 * Each work package runs on its own branch from it (`rpc-wp-<n>-<topic>`),
   in its own worktree, done by a subagent.
@@ -750,11 +978,25 @@ Branches:
   `proposal-rpc-redesign`.
 * Nothing is pushed or merged into `master` without the user.
 
-Models:
-* **Opus** for the packages with concurrency or safety logic: WP1, WP3,
-  WP4, WP5.
-* **Sonnet** for the mechanical ones: WP7, WP8, WP10, and the porting of
-  tests in WP9.
+**Models.**
+* **Opus** for every package with concurrency, safety or protocol logic:
+  WP1, WP2, WP3, WP4, WP5, WP6, WP7.
+* **Sonnet** for WP8 (chibioctl), WP10 (docs), WP11 (deploy), and for
+  porting existing tests inside the packages. Opus reviews the failures.
+
+### Before sign-off
+
+**V0 device spike (one day).** With the user's OK, after the running
+experiment, in `/root/chibio/dev/proposal-rpc-redesign/`, without
+actuators and without the hardware lock: the WP1 prototype's benchmark on
+the device. It measures:
+* the round-trip latency and CPU per call of `SOCK_SEQPACKET` against
+  today's tarpc (`latency.rs`);
+* the default send buffer and the limit of `SO_SNDBUFFORCE`;
+* a 64 KiB message under memory pressure;
+* the CPU of MessagePack against JSON for `VarSnapshot` and records.
+
+Its numbers replace the host estimates in sections 3 and 9.
 
 ### Phase 0: contracts (needs the user's sign-off)
 
@@ -763,220 +1005,328 @@ Models:
   - `ReactorControl` without `history`, `variable_updates`, `records` and
     `library`;
   - `ControlService` without `experiment_history`, with `library`;
-  - the new `DatastoreService` (ingest, subscribe, admin) and `Locate`;
+  - the new `DatastoreService` (ingest, `recent`, `state`, `subscribe`,
+    admin) and `Locate`;
   - `Record.seq` with gaps, and the `records_lost` event.
-* The method tables (5.6) with command ids, classes and deadline groups.
+* The method tables (5.6). For **every** method: command id, class
+  (`Inline`, `Deferred`, `Worker`, `Thread`, `OneWay`), `mutate`/`always`/
+  `safety`, deadline group, and for `Inline` the locks it takes (file and
+  line).
 * design.md §2, §3 (rewritten: transport, classes, deadlines, errors),
   §7.6–7.8, §7.11, §9; hal.md "Interface" (deadlines over cq, the
   completion form).
 * Bring the collector proposal into this branch.
+* Agree with the owner of `proposal-realtime-threads` on the dispatcher's
+  priority (5.4) and on the adapters' and executors' threads.
 * Done when: the docs are reviewed and the user signs off.
 
-### Phase A: the command queue
+### Phase A: transport, datastore, subscription
 
 **WP1 `chibio-cq` crate.** Opus.
-* Contents:
-  - the SEQPACKET bind and connect;
-  - the header, hello and protocol hash;
-  - `CqClient` with thread-local connections, and `CqMux` (blocking and
-    `AsyncFd`);
-  - the dispatcher with its classes, round-robin fairness, the
-    heartbeat, a timer wheel for deferred timeouts, and shutdown;
-  - `Responder`;
-  - the error mapping.
-* Tests over real sockets:
-  - round trips;
-  - `EAGAIN` on request (not delivered, connection kept);
-  - `EAGAIN` on reply (connection closed, waiters see `Unavailable`);
-  - an expired request is not dispatched;
-  - safety calls are never dropped;
-  - order per connection;
-  - fairness under one flooding client;
-  - oversize messages;
-  - hello mismatch;
-  - peer death;
-  - reconnect after a server restart (new `instance_id`);
-  - `SO_SNDBUFFORCE` without root (falls back to capped `SO_SNDBUF`, with
-    a warning);
-  - more than 10 queued messages on a connected pair (`max_dgram_qlen`
-    doesn't apply);
-  - many threads with their own connections.
-* The latency benchmark (port of `chibio-rpc/tests/latency.rs`).
-* Done when: all of these pass on the host; clippy is clean.
 
-**WP2 the service macro.** Opus. After WP1.
-* `chibio_service!` generates the cq client and server, the tarpc service,
-  the async client, the gateway forwarding and the protocol hash, from the
-  three tables.
-* Port `chibio-rpc/tests/roundtrip.rs` to run every method over cq, over
-  tarpc, and over tarpc → gateway → cq, with the fake implementations of
-  `tests/common`.
-* `rmp-serde` round trip of every fixture type, including the float
-  exactness.
-* Done when: all fixtures round-trip on all three paths.
+Contents:
+* the SEQPACKET bind and connect, `SOCK_CLOEXEC`, `MSG_NOSIGNAL`;
+* the header, fragments and hello (sent back to back with the first
+  request);
+* `CqClient` with `std::thread_local!` connections, and `CqMux` (blocking
+  and `AsyncFd`);
+* the dispatcher with its classes, round-robin fairness, drain before
+  close, shutdown, and the second listener;
+* `Responder` (`Arc<Conn>` with `OwnedFd`);
+* the worker pool and `Thread`;
+* the error mapping.
 
-**WP3 HAL on cq.** Opus. After WP2.
-* `HalCore`: the completion forms (5.5) of the `Deferred` operations, and
-  `wait_events` with `Responder`s in the `EventHub`. The synchronous trait
-  methods are rebuilt on top.
-* `chibio-hal`: `serve_hal` over cq; the dispatcher's heartbeat in the
-  watchdog gate; start-up and shutdown order unchanged.
-* A regression test for the stale-on issue:
-  - the HAL is stopped (SIGSTOP) with an "on" and then an "off" buffered;
-  - on resume, the expired "on" is dropped, and the "off" is applied
-    last.
-* `chibio-hal-client` over cq.
-* Done when: `chibio-hal` tests (`server_sim.rs`) and hal-core tests pass.
+Tests over real sockets:
+* round trips and fragments;
+* `EAGAIN` and `ENOBUFS` on a request (not delivered, connection kept);
+* `EAGAIN` on a reply (connection closed, waiters see `Unavailable`);
+* an expired `mutate` request is not dispatched; `safety` calls are never
+  dropped;
+* order per connection;
+* fairness under one flooding client;
+* oversize bodies; hello mismatch;
+* peer death;
+* reconnect after a server restart (new `instance_id`);
+* **draining:** client sends then exits; the server dispatches anyway;
+* **a switch-off from a new thread to a stalled server:**
+  - the server is stopped;
+  - a new thread connects, sends the hello and the off, and exits;
+  - the server resumes and applies the off;
+* thread exit closes the connection, and thread-id reuse gets no stale
+  reply;
+* an fd-leak soak (connections opened and closed for an hour of
+  simulated load);
+* 100 connections (8 reactors);
+* a blocked `Inline` handler (the debug assertion fires; other
+  listeners keep working);
+* `SO_SNDBUFFORCE` without root (falls back with a warning);
+* more than 10 queued messages on a connected pair.
 
-**WP5a reactor and supervisor on cq.** Opus. After WP2; can run alongside
-WP3, as it uses a fake HAL until WP3 lands.
-* Reactor:
-  - `HalClient` and `SupervisorClient` over cq;
-  - `serve_reactor` over cq with the worker pool, replacing `api-hal`
-    threads and the `off_runtime` helper;
-  - signals without tokio.
-* Supervisor:
-  - its server and clients over cq;
-  - spawning and adopting the gateway.
-* Done when: `chibio-control/tests/rpc.rs` and the supervisor unit tests
-  pass.
+Also the latency benchmark (port of `chibio-rpc/tests/latency.rs`).
 
-**WP7 gateway.** Sonnet. After WP2.
-* The `chibio-gateway` binary: the generated tarpc servers over `CqMux`
-  clients, `locate`, the lanes and limits moved from `chibio-web`, and
-  adoption by the supervisor.
-* The web and `chibioctl` point at the gateway's sockets. The web routes
-  are unchanged, and the web still polls through the gateway in phase A.
-* Done when: `chibio-web/tests` pass against fakes served over cq through
-  the gateway.
+Done when: all of these pass on the host; clippy is clean.
 
-**WP9a stack tests for phase A.** Sonnet, with Opus for reviewing failures.
-* testkit `StackRig` starts the gateway.
-* `full_stack.rs`, `stack_faults.rs`, `lockups.rs` (T2, `--ignored`) and
-  the CI smoke test (`scripts/ci/sim-smoke.sh`).
-* New lock-up cases:
-  - `SIGSTOP` of the HAL dispatcher's process with full buffers;
-  - `SIGSTOP` of a reactor while the HAL replies to it;
-  - the gateway killed while the web streams.
-* Done when: the whole host suite passes, including the `--ignored` T2
-  suites.
+**WP2 the wire-layer macro.** Opus. After WP1.
+* `chibio_service!` generates the ids, classes, request and reply types,
+  codecs, the cq dispatch tables and the tarpc services, with the absolute
+  deadline (5.6).
+* The hand-written adapters for the datastore's service, which phase A
+  needs. The others come with phase B.
+* `rmp-serde` round trip of every fixture type in `chibio-rpc/tests/common`,
+  including float exactness and non-finite floats.
+* Done when: all fixtures round-trip in both codecs.
 
-**V1 host measurements.** The latency benchmark (cq against today's
-tarpc), and CPU per call. Done with the phase A merge.
+**WP4 datastore.** Opus. Alongside WP2, after WP1.
 
-**V2 the on-device simulator.** After phase A merges into the integration
-branch, and with the user's OK to use the device (hardware lock, own
-directory, no actuators):
-* `deploy/fault-campaign.sh --set device-sim`;
-* the latency benchmark on the device;
-* the CPU of the stack at idle with 4 simulated reactors and one browser
-  (`pidstat`), against today's numbers (priorities report §3.2).
+Collector proposal steps 2–3:
+* gaps in `seq` in `ReactorDb`, `records_lost`, duplicates dropped;
+* the history merge as a `chibio-store-read` function;
+* the `chibio-datastore` binary with the moved `ReactorDb` and the
+  committer (never holding the board's lock while writing);
+* the board and its window; `recent`, `state`, `subscribe` and the stream
+  items of 6.1; the incarnation; `EAGAIN` closing a subscription.
 
-### Phase B: the datastore
+Tests:
+* the multi-process crash test: kill the reactor, the datastore, or both;
+  gaps are marked and nothing is duplicated;
+* catching up across a commit;
+* a slow subscriber dropped, then catching up through `recent` and the
+  database without a livelock.
 
-Can start alongside phase A, as storage work, but merges after it.
-
-**WP4 datastore.** Opus.
-* Collector proposal steps 2–3:
-  - gaps in `seq` in `ReactorDb`, `records_lost`, duplicates dropped;
-  - the history merge as a `chibio-store-read` function;
-  - the `chibio-datastore` binary with the moved `ReactorDb`, the
-    committer, the board and window, `subscribe` with its stream items,
-    the incarnation, `EAGAIN` close.
-* Tests:
-  - the multi-process crash test (kill reactor, datastore, both; gaps
-    marked; nothing duplicated);
-  - subscription catch-up across a commit;
-  - a slow subscriber being dropped and catching up from the database.
-
-**WP5b reactor and supervisor on the datastore.** Opus. After WP4.
+**WP5 reactor and supervisor on the datastore.** Opus. After WP4.
 * Reactor:
   - `DataSink` as a send queue with `ds-send`;
   - `open` and `commit` at the forced points;
   - the state publisher (collector proposal §3.4);
-  - the read calls removed.
+  - the read calls (`history`, `variable_updates`, `records`) removed.
+
+  The reactor still serves tarpc for commands.
 * Supervisor:
   - starts and adopts the datastore;
   - the history relay removed;
   - `library` with its cache;
-  - the WAL `TRUNCATE` at the end of an experiment.
+  - the WAL `TRUNCATE` at the end of an experiment;
+  - publishes its health and the reactor list to the datastore (Q3).
 
-**WP8 web and chibioctl on the datastore.** Sonnet. After WP4 and WP7.
+**WP8 web and chibioctl on the datastore.** Opus for the web's live
+thread, Sonnet for `chibioctl`. After WP5.
 * Web:
-  - history and records from SQLite;
+  - history and records from SQLite plus `recent`;
   - the live thread on the subscription, with SSE events unchanged;
-  - `stream.rs`'s poller removed.
+  - `stream.rs`'s poller removed;
+  - commands still direct to the reactors over tarpc.
 * `chibioctl`: `history`, `records`, `updates` and `watch`.
 * Done when: the web tests (fake datastore over cq, a test database) and
   the browser app pass. The browser app is checked by hand in the preview
   with the simulator stack.
 
-**WP9b stack tests for phase B.**
-* testkit invariants:
-  - V9 becomes "increasing, gaps only with a marker";
-  - the crash test;
-  - the fault campaign's runner starts the datastore.
-* All T2 suites again.
+**WP9a stack tests for phase A.** Sonnet for porting, Opus for failures.
+* testkit `StackRig` and the campaign runner start the datastore;
+  invariant V9 becomes "increasing, gaps only with a marker".
+* `full_stack.rs`, `stack_faults.rs`, `lockups.rs` (T2, `--ignored`) and
+  the CI smoke test (`scripts/ci/sim-smoke.sh`).
+* New lock-up cases:
+  - `SIGSTOP` of the datastore while the reactors append and the web
+    streams;
+  - the datastore killed during a commit.
 
-**WP10 docs.** Sonnet, checked by the coordinating session.
-* design.md, hal.md, DEVELOPMENT.md (new processes, `chibioctl
-  cq-decode`, the subscription), usermanual.md (configuration of the
-  commit interval), FAULT-TEST-PLAN.md (new failure cases), openissues.md
-  (the stale-on entry closed, the new entries from section 9).
+**WP11a deploy.** Sonnet.
+* `deploy/build.sh`, `deploy.sh`, `fault-campaign.sh` and the systemd
+  set-up know the datastore.
+* Measure its stripped size and RSS. If the flash or RSS budget is tight,
+  propose one multi-call binary for the stack (the user decides).
+
+**V1 host.** The whole host suite, including the `--ignored` T2 suites.
+CPU of the stack with 4 simulated reactors and one browser, against
+`master`.
+
+**V2 on-device simulator, phase A.** With the user's OK (hardware lock,
+own directory, no actuators):
+* `deploy/fault-campaign.sh --set device-sim`;
+* CPU at idle with 4 simulated reactors and one browser (`pidstat`)
+  against the priorities report §3.2;
+* flash write volume at a 60 s commit interval against today
+  (`/sys/block/mmcblk1/stat`).
+
+Done when:
+* the campaign set passes as on `master`;
+* CPU at idle is lower (the polling is gone);
+* the flash writes are not higher.
+
+### Phase B: the stack on the command queue, and the gateway
+
+**WP3 HAL on cq.** Opus.
+* `HalCore`:
+  - the completion forms (5.5): re-routing from the job, the synchronous
+    wrappers on the `Clock`;
+  - `wait_events` with `Responder`s in the `EventHub`, expiring on
+    `hal-safety`;
+  - the explicit deadline;
+  - the join counter for `all_off`, `all_off_everywhere` and `release`.
+* `chibio-hal`: `serve_hal` over cq with both listeners; start-up and
+  shutdown order unchanged; `chibio-hal-client` over cq.
+* Tests:
+  - the stale-on scenario in its narrowed form (5.4): the HAL is stopped
+    with an expired "on" and an "off" buffered on one connection; on
+    resume the "on" is dropped and the "off" applied;
+  - a switch-off sent on a fresh connection to a stopped HAL is applied
+    on resume.
+* Done when: `chibio-hal` tests (`server_sim.rs`) and hal-core tests
+  pass, the virtual-clock tests included.
+
+**WP6 reactor and supervisor on cq.** Opus. Alongside WP3, against a fake
+HAL until WP3 lands.
+* Reactor:
+  - `HalClient` and `SupervisorClient` over cq;
+  - `serve_reactor` over cq with its classes (`Thread` for the stops),
+    replacing the `api-hal` threads and the `off_runtime` helper;
+  - signals without tokio.
+* Supervisor: its server and clients over cq; spawning and adopting the
+  gateway.
+* Done when: `chibio-control/tests/rpc.rs` and the supervisor unit tests
+  pass.
+
+**WP7 gateway.** Opus. After WP2.
+* `chibio-gateway`:
+  - the generated tarpc servers over `CqMux` clients;
+  - `reactors.json.sock` with the device argument;
+  - `locate`;
+  - the in-flight limits and the urgent lane;
+  - the absolute deadline from the tarpc request;
+  - adoption by the supervisor.
+* The web and `chibioctl` point at the gateway's sockets; their commands
+  and routes are unchanged. `chibioctl --direct` (Q2).
+* Tests:
+  - `chibio-web/tests` against fakes served over cq through the gateway;
+  - the gateway stopped (`SIGSTOP`) with a `manual_set` buffered: it
+    expires;
+  - the gateway killed while the web streams.
+
+**WP9b stack tests for phase B.**
+* All T2 suites again.
+* New lock-up cases:
+  - `SIGSTOP` of the HAL with full buffers;
+  - `SIGSTOP` of a reactor while the HAL replies to it (`EAGAIN`, closed
+    connection, reconnect without a storm);
+  - a reactor with a long `measure` in both workers while a stop arrives.
+
+**WP11b deploy.** The gateway in the deploy and campaign scripts, as
+WP11a.
+
+**WP10 docs.** Sonnet, checked by the coordinating session. Through both
+phases:
+* design.md, hal.md;
+* DEVELOPMENT.md: new processes, `chibioctl cq-decode`, the subscription;
+* usermanual.md: configuration of the commit interval;
+* FAULT-TEST-PLAN.md: new failure cases;
+* openissues.md: the stale-on entry narrowed; the new entries from
+  section 9.
 
 ### Validation on the device
 
-Only after the running experiment, and with the user's OK for each step,
-following the `deploy-and-run-on-device` skill.
+Only with the user's OK for each step, following the
+`deploy-and-run-on-device` skill.
 
-* **V3** the simulator stack on the device again, for phase B: the
-  device-sim set, CPU and latency, flash write volume at a 60 s commit
-  interval against today's (`/sys/block/mmcblk1/stat`).
-* **V4** real hardware: the device-h0, h2 and h1 sets of the fault
-  campaign, then a supervised run with the standard scripts on all
-  connected reactors (stirring 0.5 with the legacy spin-up, heater within
-  the rules of the skill), comparing control output with today's build.
-* Done when: the campaign sets pass as they do on `master` today; CPU at
-  idle is lower; no new open issues of severity "data" or "safety".
+* **V3** the simulator stack on the device for phase B: the device-sim set,
+  CPU and latency against phase A.
+* **V4** real hardware:
+  - the device-h0, h2 and h1 sets of the fault campaign;
+  - then a supervised run with the standard scripts on all connected
+    reactors (stirring 0.5 with the legacy spin-up, heater within the rules
+    of the skill), comparing control output with today's build.
+* Done when:
+  - the campaign sets pass as they do on `master` today;
+  - the latency of a HAL call is lower than today's;
+  - there are no new open issues of severity "data" or "safety".
 
 ### Order and parallelism
 
 ```
-WP0 ─► WP1 ─► WP2 ─┬─► WP3 ─┐
-                   ├─► WP5a ┼─► WP9a ─► V1 ─► V2 ─┐
-                   └─► WP7 ─┘                     │
-WP0 ─► WP4 ─► WP5b ─► WP8 (needs WP7) ─► WP9b ─► V3 ─► V4
-WP10 alongside, closing with V4
+V0 ─► WP0 ─► WP1 ─┬─► WP2 ─────────────┐
+                  └─► WP4 ─► WP5 ─► WP8 ┴─► WP9a, WP11a ─► V1 ─► V2
+                                                                  │
+          WP3 ─┐                                                  │
+          WP6 ─┼─► WP9b, WP11b ─► V3 ─► V4   (phase B starts after V2)
+          WP7 ─┘
+WP10 alongside both phases
 ```
 
 ## 12. Questions for the user
 
 * **Q1 Watchdog.** The draft names the watchdog as a party that talks to
   the HAL. Today it is a thread inside the HAL, gated on the HAL's own
-  health.
-  - Is a separate watchdog process meant: one that toggles the pin and
-    asks the HAL over cq whether it is alive?
-  - It would see a hung HAL dispatcher from outside. But the pin is
-    owned by the HAL process (I2C/GPIO stay in one process), so that
-    process would need the GPIO line, and both would have to agree who
-    toggles it.
-  - **Proposed:** keep it in the HAL and add the dispatcher's heartbeat
-    to its gate (5.4).
+  health. Is a separate watchdog process meant: one that toggles the pin
+  and asks the HAL over cq whether it is alive?
+  - **Against it:** the pin is owned by the HAL process (I2C and GPIO
+    stay in one process), and any new reason to stop toggling is a new
+    way to cut power to every reactor.
+  - **Proposed:** keep the watchdog in the HAL, unchanged; no new link
+    and no new gate condition (section 4).
 * **Q2 Gateway.**
-  - Separate process (proposed), or inside the supervisor? Separate
-    keeps outside load away from the supervisor and survives a
-    supervisor restart. Inside saves a process and a hop.
-  - Should the web and `chibioctl` speak cq directly instead? They are
-    Rust. That drops the gateway and the hop, but puts outside clients
-    on the stack's sockets, against the draft.
-* **Q3 Supervisor health on the board.** Should the supervisor also
-  publish its health and reactor list to the datastore? The web would
-  then poll nothing at all. Proposed: yes, in WP5b.
+  - **A process of its own (proposed),** as the draft asks: it keeps
+    outside load away from the supervisor and survives a supervisor
+    restart. Running it inside the supervisor would save a process and a
+    hop.
+  - **Or no gateway:** the web and `chibioctl` could speak cq directly to
+    the `.ext.sock` listeners. They are Rust. That drops a process and a
+    hop, but outside clients would then use the stack's protocol, against
+    the draft.
+  - **`chibioctl --direct`** for diagnosis when the gateway is down:
+    proposed yes.
+* **Q3 Supervisor health on the board.** Should the supervisor publish
+  its health and the reactor list to the datastore? The web would then
+  poll nothing at all, and the `gone` event gets a source. Proposed: yes,
+  in WP5.
 * **Q4 Codec.** MessagePack with named fields everywhere (proposed), or
   postcard with separate wire types for the HAL's hot calls? The
-  measurements say the codec is a few percent of a call.
-* **Q5 Order of work.**
-  - Phase A first and measured on the device-sim before phase B
-    (proposed), or both together?
-  - Should WP4 also wait for phase A, so that only one big change is in
-    flight at a time?
+  measurements say the codec is a few percent of a call. V0 checks this
+  on the device.
+* **Q5 Order of work.** Phase A (transport, datastore, subscription) first,
+  measured on the device-sim before phase B (HAL, reactors, supervisor,
+  gateway): proposed. Or the draft's order, the HAL path first?
+* **Q6 Stale-on fix.** Add the per-lease sequence number of the open issue
+  to the HAL now that the header is ours? It would add a rejection case to
+  the HAL ("stale request"), which is why it isn't part of this proposal.
+* **Q7 Device spike V0.** May the one-day benchmark on the device run
+  after the current experiment? It uses no actuators and doesn't take the
+  hardware lock.
+
+## 13. Review
+
+An independent review (2026-12-15) read the draft, this proposal and the
+code. Its verdict on the first version: the transport choice is sound
+(SEQPACKET, non-blocking sends, a connection per thread, absolute
+deadlines), but it wasn't ready for sign-off.
+
+### What it found, and what changed
+
+| # | Finding | Change |
+|---|---|---|
+| B1 | A 2-thread worker pool could delay switch-offs behind long calls; several HAL safety calls had no class | the `Thread` class; a first classification of every method; `all_off`, `all_off_everywhere` and `release` as `Deferred` with a join counter (5.4) |
+| B2 | The dispatcher's heartbeat in the watchdog gate was a new way to cut power, against the user's instruction of 2026-12-11 | removed (section 4, 5.4) |
+| B3 | A switch-off could be lost: while a new connection waits for the hello's answer, or when a closing connection's queued requests are dropped | hello sent back to back with the first request; `safety` calls connect within their own deadline; drain before close; tests (5.2–5.4, WP1, WP3) |
+| B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages with fragments up to 4 MiB; `ENOBUFS` means not delivered (5.1) |
+| B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are `Worker`; WP0 lists every `Inline` handler's locks (5.4) |
+| I1 | The stale-on fix was claimed too broadly | narrowed; the per-lease sequence number is Q6 (5.4) |
+| I2 | The tarpc leg rebuilds fresh deadlines in the gateway | the absolute deadline is carried over tarpc too (5.2, 5.6) |
+| I3 | `thread_local::ThreadLocal` neither closes connections at thread exit nor protects a reused thread id | `std::thread_local!`, stale replies discarded, `SOCK_CLOEXEC` (5.1, 5.3) |
+| I4 | `EAGAIN` on a call connection practically can't happen; the "not delivered" benefit was oversold | corrected; buffers sized per link (5.1, 5.3) |
+| I5 | Responder and fd lifetime | `Arc<Conn>` with `OwnedFd`, removed from `epoll` at shutdown (5.4) |
+| I6 | The completion form's details: re-routing, the `Clock`, `wait_events` expiry | written out; expiry on `hal-safety` (5.5) |
+| I7 | Pushing the backlog at subscription start can livelock; no `committed` item; no history without a live thread | catch-up pulled with `recent`, only live items pushed; new items; committer rule (6.1) |
+| I8 | Dispatcher priority not addressed | two listeners and dispatchers; priorities stated (section 4, 5.4) |
+| I9 | The 37× factor doesn't carry over; phase A's success test was wrong | measurement caveats; the V0 device spike; success criteria per phase (section 3, 11) |
+| I10 | Plan gaps: the gateway isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
+| minor | The protocol hash is redundant; per-reactor gateway sockets need the reactor list; `locate.script_dirs` duplicates `library`; NaN in JSON; `MSG_NOSIGNAL` and errno handling | each taken (5.1, 5.2, 5.6, 7.1) |
+
+### Suggestions taken over unchanged
+
+* The review's answers to Q1 (no watchdog process), Q3 (yes), Q4
+  (MessagePack) and Q5: reverse the order, so the polling goes first.
+
+### Not taken
+
+* None of the findings was rejected.
+* One alternative from the review isn't taken: turning on serde_json's
+  `float_roundtrip` and keeping JSON would give much of the codec's
+  benefit. The draft asks for a binary format, so MessagePack stays.
