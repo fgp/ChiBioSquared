@@ -409,7 +409,7 @@ slow work. Every method's class is in rpc-methods.md.
   but the reactor's phase, which the manager needs current for its join
   decisions, and it is not streamed.
 * **Lanes are cut so that a stop never waits behind unrelated slow
-  work.** In the reactor `measure` (up to 60 s) has its own lane; the
+  work.** In the reactor `manual_measure` (up to 60 s) has its own lane; the
   stops are on the `lifecycle` lane, where they wait for the lifecycle
   lock anyway.
 * **HAL switch-offs that need several jobs** (`all_off`,
@@ -1680,7 +1680,7 @@ of section 10.
 **WP9b stack tests.** All T2 suites again. New lock-up cases: `SIGSTOP`
 of the HAL with full buffers; `SIGSTOP` of a reactor while the HAL
 replies to it (`EAGAIN`, closed connection, reconnect without a storm); a
-reactor with a long `measure` while a stop arrives; `SIGSTOP` of the
+reactor with a long `manual_measure` while a stop arrives; `SIGSTOP` of the
 manager and of the datalogger under RT load: not killed in a loop.
 
 **WP11b deploy.** The manager and the datalogger in the deploy and
@@ -1836,3 +1836,5 @@ The user's choices (all 2026-12-15):
   a value; not streamed).
 * `validate_config` is the manager's, with `chibio-script`; the reactor
   has no such call.
+* The reactor's `measure` is called `manual_measure`: an on-demand
+  measurement by the user, grouped with the manual calls.

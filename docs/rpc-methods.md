@@ -80,7 +80,7 @@ runs, no output driven), `running`.
 | 27 | `resume(chunk: ResumeChunk) -> ()` | Lane(lifecycle) | always | DEFAULT | `loaded` | manager |
 | 28 | `run(request: RunRequest) -> ()` | Lane(lifecycle) | always | STOP | `loaded` | manager |
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
-| 30 | `measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
+| 30 | `manual_measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
 Removed (ids free): `validate_config` (21; the manager checks script sets itself with `chibio-script`), `status` (2), `variables` (3) and `script_state` (14), replaced by the manager's `state(device, prefix)`, answered from the datalogger stream (user, 2026-12-15), `join_experiment` (25), `leave_experiment` (26), and
 phase A's `join(config)`; id 20 is the new `join`.
@@ -262,7 +262,8 @@ and the reactor's stops on the urgent lane, 6.1):
 * `reactors.json.sock`, the device as first argument: `ping`,
   `set_value`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `activate_script`,
-  `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`.
+  `deactivate_script` (urgent), `deactivate_all` (urgent),
+  `manual_measure`.
   **Not exposed:** `join`, `resume`, `run`, `stop`,
   `lifecycle_state`. Only the manager drives a reactor's lifecycle; its
   phase is published under `status/`.
@@ -432,7 +433,7 @@ and the reactor's stops on the urgent lane, 6.1):
    no such call.
 5. **`deactivate_all` in `idle` and `loaded`:** a no-op `Ok`.
 6. **`stop` in `idle`:** `Ok`, nothing to do.
-7. **`measure` in `loaded`:** refused (`InvalidState`).
+7. **`manual_measure` (formerly `measure`) in `loaded`:** refused (`InvalidState`).
 8. **A resumed `run`** makes a forced commit too.
 9. **Values are small:** at most `MAX_VALUE_BYTES` each, refused where
    set (user: "we certainly won't push 64 KiB values around"); chunks
