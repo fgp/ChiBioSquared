@@ -642,10 +642,15 @@ manager:
   outputs with `persist: false` to their defaults and sends the changed
   keys; `persist` fields are kept. A resume restores only `var/`,
   `script/` and `run/` keys, never `status/`.
-* **Who may write:** `set_variable` and `manual_set` reach only the keys
-  writable today (user inputs, manual outputs), by the existing owner and
-  direction rules. Script fields, `run/…` and `status/…` are read-only
-  from outside.
+* **Who may write:** `set_value(key, value)` sets any key, ignoring
+  direction and owner: inputs, script outputs, script fields, `run/…`.
+  It is a debugging aid; nothing on the RPC side protects against
+  malicious callers, and a script that owns the key overwrites it at its
+  next write. Two exceptions: the actuator variables (kind `Raw` and
+  `RawConfig`, `hw.*`) are set only through `manual_set`, with its
+  session, dead-man switch and owner rules, and the heater is refused
+  there as today; `status/…` is derived and refused. The web's HTTP API
+  keeps its own, narrower rules.
 
 **Full state as slices.** When a sender's connection is new (its start,
 a datalogger restart, a connection closed after a failed send), the
@@ -661,7 +666,7 @@ records, publishes, markers and forced commits from its `ds-send` thread
 over one connection, so they arrive in order. It sends a `checkpoint`
 marker whenever everything it sent before gives a consistent state:
 after the updates that follow a handler run, an API write
-(`set_variable`, a manual change, an activation or deactivation) or its
+(`set_value`, a manual change, an activation or deactivation) or its
 start, and before any further update. It coalesces: it sends the
 updates of one or more handler runs, followed by a marker, at such a
 boundary, at the latest `MARKER_DELAY` (about 1 s) after the first
@@ -1222,7 +1227,7 @@ from a manager before its restart, can't act.
 
 **Values are small.** One value (a variable's value, or one field of a
 script's `persist` or `state`) encodes to at most `MAX_VALUE_BYTES`,
-about 4 KiB. It is refused where it is set: `set_variable` and
+about 4 KiB. It is refused where it is set: `set_value` and
 `manual_set` refuse a larger one, and a script that writes one gets a
 script error. Timers, last runs and the status are small by their
 shape, one key each. So chunks and publish slices split only between
@@ -1232,7 +1237,7 @@ entries and always hold at least one.
 structures (the variable store, each script's state committed per
 handler run, the timers); there is no internal merge of them. It
 exposes them as one keyed view (5.1) for publishing and restores from
-one keyed map at `run`. Writes from outside (`set_variable`,
+one keyed map at `run`. Writes from outside (`set_value`,
 `manual_set`) reach only the keys writable today; script fields,
 `run/…` and `status/…` are read-only from outside.
 
@@ -1542,14 +1547,14 @@ WP7.
   `seq`, sent as chunks of entries below 64 KiB with `run/next_seq`;
   `stop` for leave and end; one sequence per device, retried on failure.
 * `MAX_VALUE_BYTES` (its number settled here): refused by
-  `set_variable` and `manual_set`, a script error for a script that
+  `set_value` and `manual_set`, a script error for a script that
   writes one.
 * The keyed state (5.1): `Entry {key, value, meta}` with the key
   namespaces `var/`, `script/`, `run/`, `status/`; every timer, last run,
   active script and unresolved segment its own key; values any plain
   data, passed through unchanged; metadata in the first set and on
   change. The reactor's keyed view over its own structures and its
-  restore from one keyed map (8); `set_variable` and `manual_set` only on
+  restore from one keyed map (8); `set_value` and `manual_set` only on
   the keys writable today.
 * The full state as slices on a new connection, for the reactors and the
   supervisor; the datalogger drops a sender's state when its connection
@@ -1590,7 +1595,7 @@ WP7.
     exactly; a missing or repeated chunk makes `run` refused, and the
     manager starts over;
   - a delayed message with an old generation is refused;
-  - a value above `MAX_VALUE_BYTES` is refused by `set_variable`,
+  - a value above `MAX_VALUE_BYTES` is refused by `set_value`,
     `manual_set` and a script's write;
   - a reactor killed between an update and its marker resumes from the
     previous marker's state;
@@ -1600,7 +1605,8 @@ WP7.
     the next commit, in `state`;
   - a deactivation sends the reset `state` fields and `persist: false`
     outputs; a resume restores no `status/` key;
-  - `set_variable` refuses a script field, a `run/` and a `status/` key;
+  - `set_value` sets a script field and a `run/` key, refuses an actuator
+    variable (use `manual_set`) and a `status/` key;
   - a marker follows a change within `MARKER_DELAY`, also while idle; an
     idle reactor's state is relayed and never written to `state`;
   - a `record` variable with a non-scalar value: the error logged, the
@@ -1819,3 +1825,5 @@ The user's choices (all 2026-12-15):
   (`state(device, prefix)`, `watch_next` with a prefix filter;
   `variables` and `script_state` dropped). Resume chunks are plain slices
   of entries.
+* `set_value` (formerly `set_variable`) sets any key for debugging,
+  except actuator variables (only `manual_set`) and `status/`.

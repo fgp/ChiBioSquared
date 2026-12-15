@@ -70,7 +70,7 @@ runs, no output driven), `running`.
 | 1 | `ping() -> PingInfo` | Inline | read | LIVENESS (supervisor) / DEFAULT | all | supervisor; manager (forwarded) |
 | 2 | `status() -> ReactorStatus` | Lane(api) | read | DEFAULT | all | manager (forwarded) |
 | 4 | `lifecycle_state() -> LifecycleState` | Inline | read | DEFAULT | all | manager |
-| 10 | `set_variable(name, value) -> Value` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
+| 10 | `set_value(key, value) -> Value` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 | 11 | `manual_set(session, name, value) -> Value` | Lane(api) | mutate | DEFAULT | `idle`; `running` (only resources no active script owns, as today); `loaded`: `InvalidState` | manager (forwarded) |
 | 12 | `release_manual(session, resource) -> ()` | Lane(api) | always | DEFAULT | all (a no-op where nothing is held) | manager (forwarded, urgent) |
 | 13 | `manual_keepalive(session) -> Vec<String>` | Inline | always | DEFAULT | all (empty where nothing is held) | manager (forwarded, urgent) |
@@ -121,16 +121,17 @@ phase A's `join(config)`; id 20 is the new `join`.
   value, or one field of a script's `persist` or `state`) encodes to at
   most `MAX_VALUE_BYTES`, about 4 KiB, far below `MAX_MESSAGE` (the
   exact number is WP13b's). The limit is enforced where a value is set:
-  `set_variable` and `manual_set` refuse a larger one (`InvalidArgument`
+  `set_value` and `manual_set` refuse a larger one (`InvalidArgument`
   to the caller), and a script that writes one to a variable or to its
   private memory gets a script error. Timers, last runs and status parts
   are one key each and small by their shape. So no stored value is ever
   larger, and every publish slice and resume chunk holds at least one
   entry.
-* **Writable keys** (user, 2026-12-15). `set_variable` and `manual_set`
-  reach only the keys writable today (user inputs, manual outputs), by
-  the existing owner and direction rules; a script field, a `run/` or a
-  `status/` key is refused (`InvalidArgument`).
+* **Writable keys** (user, 2026-12-15). `set_value(key, value)` sets any
+  key, ignoring direction and owner (a debugging aid), except the
+  actuator variables (`Raw`, `RawConfig`: only `manual_set`, with session
+  and dead-man switch; the heater refused there) and `status/` keys
+  (`InvalidArgument`).
 * **The split into chunks** (manager): each `ResumeChunk` encodes below
   `MAX_MESSAGE` (64 KiB) with its header. The chunks are plain slices of
   the device's `state` rows (`var/`, `script/`, `run/`; never
@@ -223,7 +224,7 @@ Removed (ids free): `open` (10).
   for it and writes nothing to `state` for it.
 * **`checkpoint`** (proposal 5.1): the reactor sends it whenever
   everything it sent before gives a consistent state: after the updates
-  that follow a handler run, an API write (`set_variable`, a manual
+  that follow a handler run, an API write (`set_value`, a manual
   change, an activation or deactivation) or its start, before any
   further update; also while idle. It coalesces updates and sends them
   with a marker at such a boundary, at the latest `MARKER_DELAY` (about
@@ -299,7 +300,7 @@ and the reactor's stops on the urgent lane, 6.1):
 * `hal.json.sock`: every HAL method, signatures and deadlines as in the
   HAL table. Output requests go out with `seq` 0 (4.8).
 * `reactors.json.sock`, the device as first argument: `ping`, `status`,
-  `set_variable`, `manual_set`, `release_manual` (urgent),
+  `set_value`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `activate_script`,
   `deactivate_script` (urgent), `deactivate_all` (urgent), `measure`;
   and `validate_config(device, experiment: Option<String>, config:
@@ -465,7 +466,7 @@ and the reactor's stops on the urgent lane, 6.1):
 1. **Sequence numbers through the manager:** `seq` 0 is never refused as
    stale; the manager forwards outside clients' output requests with
    `seq` 0, and the user is told (4.8).
-2. **`set_variable` in `loaded`:** refused (`InvalidState`); `run`
+2. **`set_value` in `loaded`:** refused (`InvalidState`); `run`
    restores the variables.
 3. **Manual control:** in `running` as today (only resources no active
    script owns); a `join` ends every manual session first.
