@@ -54,7 +54,7 @@ fn standard_experiment_48h() {
     assert_eq!(c.status().unwrap().run_state, RunState::Joined);
 
     // Data: every record, contiguous, with slot and segment.
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert_eq!(recs[0].seq, 1);
     assert!(
@@ -88,9 +88,13 @@ fn standard_experiment_48h() {
     let t_last = cycle.last().unwrap().t_exp;
     assert!((t_last - hours * 3600.0).abs() < 120.0, "t_exp {t_last}");
     // History stays bounded.
-    let h = c
-        .history(chibio_api::control::HistoryQuery { names: vec!["cycle.od".into()], max_points: 200, ..Default::default() })
-        .unwrap();
+    let h = chibio_store_read::history_with(
+        &rig.exps.db_path(&rig.exp.folder),
+        &rig.id,
+        &chibio_api::control::HistoryQuery { names: vec!["cycle.od".into()], max_points: 200, ..Default::default() },
+        &[],
+    )
+    .unwrap();
     assert!(!h.series[0].points.is_empty() && h.series[0].points.len() <= 200);
 
     // Leaving the experiment flushes everything and writes the final

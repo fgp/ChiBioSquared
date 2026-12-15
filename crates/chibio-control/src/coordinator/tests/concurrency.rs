@@ -153,7 +153,7 @@ fn status_does_not_wait_for_a_hal_call() {
         inner: rig.hal.clone(),
         gate: gate.clone(),
     });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone()).unwrap();
+    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone(), rig.link()).unwrap();
     c.join_current().unwrap();
     rig.settle();
 
@@ -173,7 +173,6 @@ fn status_does_not_wait_for_a_hal_call() {
     std::thread::spawn(move || {
         for _ in 0..20 {
             c2.status().unwrap();
-            c2.history(Default::default()).unwrap();
         }
         c2.measure(chibio_api::control::MeasureRequest::Temperatures)
             .unwrap();
@@ -357,16 +356,16 @@ fn reactor_does_not_touch_the_current_pointer() {
     assert!(pointer.exists());
 }
 
-/// A record the writer refuses does not take the rest of the batch with
-/// it, and the stream stays in step with the writer.
+/// A record the database refuses does not take the rest of the batch with
+/// it, and the stream stays contiguous.
 #[test]
-fn flush_keeps_the_batch_when_a_record_is_refused() {
+fn a_refused_record_does_not_take_the_batch_with_it() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(5.0);
     let sink = &c.inner.sink;
-    sink.flush().unwrap();
+    sink.sync().unwrap();
     let before = sink.last_seq();
     // Three records; the middle one can never be written (NaN time).
     sink.event("test", "a", serde_json::json!({}));
@@ -374,12 +373,10 @@ fn flush_keeps_the_batch_when_a_record_is_refused() {
     sink.event("test", "c", serde_json::json!({}));
     let last = sink.last_seq();
     assert_eq!(last, before + 3);
-    assert_eq!(sink.flush().unwrap(), last, "all three were written");
-    let recs = all_records(&c);
-    assert_eq!(events(&recs, "a").len(), 1);
-    assert_eq!(events(&recs, "c").len(), 1);
-    assert_eq!(events(&recs, "record_dropped").len(), 0, "the tail is memory: only the file has it");
+    sink.sync().unwrap();
+    assert_eq!(sink.last_flushed_seq(), last, "all three were sent");
     let on_disk = db_records(&rig);
+    assert_eq!(events(&on_disk, "a").len(), 1);
     assert_gaps_marked(&on_disk);
     assert_eq!(on_disk.last().unwrap().seq, last);
     assert_eq!(events(&on_disk, "record_dropped").len(), 1);

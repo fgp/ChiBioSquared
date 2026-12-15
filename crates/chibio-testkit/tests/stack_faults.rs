@@ -254,7 +254,7 @@ fn status_of(rig: &StackRig) -> Option<chibio_api::control::ReactorStatus> {
 }
 
 fn newest_seq(rig: &StackRig) -> Option<u64> {
-    rig.reactor(0).records(chibio_api::control::RecordQuery { limit: 1, before_seq: Some(0), ..Default::default() }).ok().map(|p| p.last_seq)
+    chibio_testkit::stack::newest_committed_seq(&rig.db_path().ok()?, rig.device(0))
 }
 
 /// D1: the data directory is full for 40 s (writes to the reactor's files fail

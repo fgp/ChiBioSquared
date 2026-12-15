@@ -27,9 +27,10 @@ use clap::Parser;
 #[command(name = "chibio-datastore", version, about = "Chi.Bio datastore: records and state of the reactors")]
 struct Args {
     /// Socket directory: `datastore.sock`, `datastore.ext.sock`,
-    /// `datastore.lock`.
-    #[arg(long, env = "CHIBIO_SOCKET_DIR", default_value = chibio_datastore::DEFAULT_SOCKET_DIR)]
-    socket_dir: PathBuf,
+    /// `datastore.lock` (default: $CHIBIO_SOCKET_DIR or /tmp/chibio, as
+    /// the rest of the stack).
+    #[arg(long)]
+    socket_dir: Option<PathBuf>,
     /// Data root (`state/`, `experiments/`), as the supervisor's.
     #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_datastore::DEFAULT_DATA_ROOT)]
     data_root: PathBuf,
@@ -86,14 +87,15 @@ fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     install_signal_handlers();
+    let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        socket_dir = %args.socket_dir.display(),
+        socket_dir = %socket_dir.display(),
         data_root = %args.data_root.display(),
         commit_interval = ?args.commit_interval,
         "chibio-datastore starting"
     );
-    let dir = &args.socket_dir;
+    let dir = &socket_dir;
     if !dir.exists() {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         use std::os::unix::fs::PermissionsExt;

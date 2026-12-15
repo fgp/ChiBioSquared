@@ -614,7 +614,9 @@ struct V9 {
     /// its whole gap.
     last_seq: Vec<Option<u64>>,
     last_t_exp: Vec<f64>,
-    /// After a crash restart the stream may restart below what was seen.
+    /// After a crash restart the stream may restart below what was seen,
+    /// anywhere in the first observation after it: the records the crashed
+    /// process had sent but the rig had not read yet come first.
     reset: Vec<bool>,
 }
 
@@ -646,9 +648,11 @@ impl Invariant for V9 {
             if r.t_exp + 1e-6 < self.last_t_exp[i] && !self.reset[i] {
                 out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back: {:.3} after {:.3} (seq {})", r.t_exp, self.last_t_exp[i], r.seq)));
             }
-            self.reset[i] = false;
             self.last_seq[i] = Some(chibio_api::data::RecordsLost::covered_by(r));
             self.last_t_exp[i] = r.t_exp;
+        }
+        for o in &cx.obs.new_records {
+            self.reset[o.reactor] = false;
         }
     }
 }

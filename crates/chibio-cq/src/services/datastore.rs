@@ -78,7 +78,19 @@ impl ReactorDatastore {
     /// A client of the datastore at `path` (`datastore.sock`). Doesn't
     /// connect yet.
     pub fn new(path: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
-        ReactorDatastore { client: Client::new(path, client_name) }
+        // A one-way stream: the larger buffer of proposal 5.1, so that a
+        // datastore that stalls for a moment (a commit) doesn't refuse the
+        // next batch at once.
+        let mut hello = crate::ClientOptions::new(SERVICE, client_name, crate::service::BUILD_VERSION);
+        hello.send_buffer = crate::sock::STREAM_BUFFER;
+        ReactorDatastore { client: Client::with_hello(path, hello) }
+    }
+
+    /// The default path of the datastore's stack socket, given the
+    /// process's socket directory (`--socket-dir`, else
+    /// `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`: [`crate::sock::socket_dir`]).
+    pub fn default_path(socket_dir: Option<&Path>) -> PathBuf {
+        socket_path(&crate::sock::socket_dir(socket_dir))
     }
 
     /// The generated client underneath.

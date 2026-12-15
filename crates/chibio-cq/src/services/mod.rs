@@ -8,7 +8,7 @@
 //! | [`hal`] | [`hal_methods!`](crate::hal_methods!) | [`hal::HalClient`] (`Controller`, `HalAdmin`, `Reactor` via `device`) | [`hal::SyncHal`] |
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
-//! | [`datastore`] | [`datastore_methods!`](crate::datastore_methods!) | [`datastore::ReactorDatastore`], [`datastore::SupervisorDatastore`], [`datastore::DatastoreListen`] | served by `chibio-datastore` |
+//! | `datastore` (feature `datastore`) | [`datastore_methods!`](crate::datastore_methods!) | `datastore::ReactorDatastore`, `datastore::SupervisorDatastore`, `datastore::DatastoreListen` | served by `chibio-datastore` |
 //!
 //! # The tables
 //!
@@ -32,6 +32,7 @@
 //! Type names in the tables are resolved in [`prelude`], which the
 //! table's header names (`types: [...]`) and every callback glob-imports.
 
+#[cfg(feature = "datastore")]
 pub mod datastore;
 pub mod hal;
 pub mod reactor;
@@ -57,6 +58,7 @@ pub mod prelude {
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
+    #[cfg(feature = "datastore")]
     pub use chibio_store_read::{
         AppendBatch, CommitReport, DatastoreHealth, ForcedCommit, ListenRequest, Loaded, StatePublish, StreamItem,
         SystemPublish,

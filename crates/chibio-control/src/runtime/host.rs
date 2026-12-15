@@ -954,6 +954,12 @@ impl ScriptHost {
             })
     }
 
+    /// Every loaded script's committed `state` (the state publisher).
+    pub fn script_states(&self) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+        let g = lock(&self.inner);
+        g.slots.iter().map(|s| (s.info.name.clone(), lock(&s.ctx.state).committed_json())).collect()
+    }
+
     /// A consistent-enough snapshot for a checkpoint: committed states (never
     /// a working copy), timers, failures and the store's persisted values.
     /// Empty before the first start.

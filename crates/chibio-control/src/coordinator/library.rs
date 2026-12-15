@@ -1,24 +1,18 @@
-//! The script library and the configuration checks (docs/controlscripts.md,
-//! "describe, needs and the script library"):
-//! `ReactorControl::library` and `validate_config`, and the checks `join`
-//! runs before it attaches anything. All of it loads scripts only (top
-//! level, no side effects): nothing is attached, no hardware is touched, and
-//! it works in every reactor state.
+//! The configuration checks (docs/controlscripts.md, "describe, needs and
+//! the script library"): `validate_config`, and the checks `join` runs
+//! before it attaches anything. They load scripts only (top level, no side
+//! effects): nothing is attached, no hardware is touched, and they work in
+//! every reactor state. The library itself is served by the supervisor
+//! ([`crate::library`]).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
-use chibio_api::control::{
-    ConfigCheck, ConfigIssue, ControlError, ControlResult, LibraryScript, RunConfig,
-};
-use chibio_api::vars::is_identifier;
+use chibio_api::control::{ConfigCheck, ConfigIssue, ControlError, RunConfig};
 
 use super::Inner;
 use crate::runtime::ScriptInfo;
+use crate::library::error_text;
 use crate::storage::db::ScriptRow;
-
-/// Deepest directory level scanned below the library root (`std/custom/`).
-const MAX_DEPTH: usize = 3;
 
 /// What `check_config` found: the report, plus what `join` needs to go on.
 pub(crate) struct Checked {
@@ -43,15 +37,6 @@ impl Checked {
     }
 }
 
-fn error_text(e: &ControlError) -> String {
-    match e {
-        ControlError::Script { message, .. } | ControlError::InvalidArgument { message } => {
-            message.clone()
-        }
-        e => e.to_string(),
-    }
-}
-
 /// `a`, `a and b`, `a, b and c`.
 fn and_list(names: &[String]) -> String {
     match names {
@@ -61,84 +46,7 @@ fn and_list(names: &[String]) -> String {
     }
 }
 
-fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let name = e.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let (path, relp) = (e.path(), rel.join(&name));
-        match e.file_type() {
-            Ok(t) if t.is_dir() && depth < MAX_DEPTH => walk(&path, &relp, depth + 1, out),
-            Ok(t) if t.is_file() && path.extension().is_some_and(|x| x == "rhai") => {
-                out.push((path, relp))
-            }
-            _ => {}
-        }
-    }
-}
-
 impl Inner {
-    /// `ReactorControl::library`.
-    pub(crate) fn library_scripts(&self) -> ControlResult<Vec<LibraryScript>> {
-        let root = &self.cfg.script_dir;
-        let mut files = Vec::new();
-        walk(root, Path::new(""), 1, &mut files);
-        // Every file's stem is a namespace the others may refer to.
-        let stems: Vec<String> = files
-            .iter()
-            .filter_map(|(_, rel)| rel.file_stem()?.to_str().map(String::from))
-            .filter(|s| is_identifier(s))
-            .collect();
-        let mut out = Vec::new();
-        for (full, rel) in files {
-            let name = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let path = rel.to_string_lossy().replace('\\', "/");
-            let mut entry = LibraryScript {
-                title: name.clone(),
-                name: name.clone(),
-                path,
-                description: String::new(),
-                standard: false,
-                needs: Vec::new(),
-                owns: Vec::new(),
-                exports: Vec::new(),
-                error: None,
-            };
-            let loaded = std::fs::read_to_string(&full)
-                .map_err(|e| format!("reading {}: {e}", full.display()))
-                .and_then(|src| {
-                    let others: Vec<String> = stems.iter().filter(|s| **s != name).cloned().collect();
-                    self.host.inspect(&name, &src, &others).map_err(|e| error_text(&e))
-                });
-            match loaded {
-                Ok(info) => {
-                    let d = &info.decl;
-                    entry.title = d.title.clone().unwrap_or_else(|| name.clone());
-                    entry.description = d.description.clone().unwrap_or_default();
-                    entry.standard = d.standard;
-                    entry.needs = d.needs.clone();
-                    entry.owns = d.owns.clone();
-                    entry.exports = info.decl.vars.clone();
-                }
-                Err(e) => entry.error = Some(e),
-            }
-            out.push(entry);
-        }
-        // The standard set in its own order (RunConfig::standard), the rest by path.
-        let order: Vec<String> = RunConfig::standard().scripts.into_iter().map(|s| s.name).collect();
-        out.sort_by(|a, b| {
-            let rank = |s: &LibraryScript| {
-                order.iter().position(|n| *n == s.name).map_or((1, 0), |i| (0, i))
-            };
-            rank(a).cmp(&rank(b)).then_with(|| a.path.cmp(&b.path))
-        });
-        Ok(out)
-    }
-
     /// The checks of `join` and `validate_config`:
     ///
     /// Errors (a join is refused):

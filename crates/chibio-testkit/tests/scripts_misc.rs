@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chibio_api::control::{ReactorControl, RecordQuery};
+use chibio_api::control::ReactorControl;
 use chibio_api::ids::{Led, ManualSession, Output};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{Value, VarName};
@@ -249,25 +249,11 @@ fn keepalive(session: &str) -> Action {
 }
 /// All records of the event `name` of reactor 0, after the run.
 fn events_of(w: &Wrap, name: &str) -> Vec<chibio_api::data::Record> {
-    let c = w.coordinator(0);
-    let mut out = Vec::new();
-    let mut after = 0;
-    loop {
-        let page = c
-            .records(RecordQuery {
-                after_seq: after,
-                limit: 1000,
-                filter: chibio_api::control::RecordFilter { events: vec![name.to_string()], ..Default::default() },
-                ..Default::default()
-            })
-            .unwrap();
-        if page.records.is_empty() {
-            break;
-        }
-        after = page.records.last().unwrap().seq;
-        out.extend(page.records);
-    }
-    out
+    w.inner
+        .records_after(0, 0)
+        .into_iter()
+        .filter(|r| matches!(&r.body, chibio_api::data::RecordBody::Event { event, .. } if event == name))
+        .collect()
 }
 
 // ===========================================================================

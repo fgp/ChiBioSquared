@@ -1,12 +1,13 @@
 //! Coordinator tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
-//! a temporary data directory, inline scripts. Every thread that does
+//! a temporary data directory, an in-process datastore
+//! ([`LocalDatastore`]), inline scripts. Every thread that does
 //! simulated work (HAL core, adapters, scripts, monitor, coordinator) is a
 //! clock participant; the test thread drives time with `run_until`.
 
 mod api;
 mod concurrency;
+mod datastore;
 mod hal_poll;
-mod history;
 mod library;
 mod lifecycle;
 mod manual;
@@ -20,8 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chibio_api::control::{
-    ExperimentRef, ReactorControl, RecordQuery, RunConfig, RunState, ScriptSource as ApiSource,
-    ScriptSpec,
+    ExperimentRef, ReactorControl, RunConfig, RunState, ScriptSource as ApiSource, ScriptSpec,
 };
 use chibio_api::data::{BootTime, Record, RecordBody};
 use chibio_api::hal::{Controller, HalConfig};
@@ -29,9 +29,11 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::{Clock, EpochMs, VirtualClock};
+use chibio_datastore::{Datastore, DatastoreConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
+use super::datalink::{DatastoreLink, LocalDatastore};
 use super::trust::FixedTrust;
 use super::{BootClock, Coordinator, CoordinatorConfig};
 use crate::storage::{ExperimentStore, Io, Layout};
@@ -157,6 +159,9 @@ pub(super) struct Rig {
     /// The current boot of the machine; 0: not known (then every restart
     /// counts as a reboot).
     pub boot: Arc<AtomicU64>,
+    /// The datastore, with the rig's experiment open (as the supervisor
+    /// opens it). No committer thread: tests commit with `commit_now`.
+    pub ds: Arc<Datastore>,
 }
 
 impl Rig {
@@ -200,7 +205,10 @@ impl Rig {
             folder: e.folder.clone(),
             name: e.name,
         };
+        let ds = Datastore::new(clock.clone(), DatastoreConfig::new(dir.path()));
+        ds.open_experiment(&exp.folder).unwrap();
         Rig {
+            ds,
             clock,
             sim,
             hal: Arc::new(hal),
@@ -212,6 +220,11 @@ impl Rig {
             poll,
             boot: Arc::default(),
         }
+    }
+
+    /// The link to the rig's datastore.
+    pub fn link(&self) -> Arc<dyn DatastoreLink> {
+        Arc::new(LocalDatastore(self.ds.clone()))
     }
 
     pub fn config(&self) -> CoordinatorConfig {
@@ -232,6 +245,7 @@ impl Rig {
             self.clock.clone(),
             self.hal.clone(),
             self.trust.clone(),
+            self.link(),
         )
         .unwrap();
         let joined = c.join_current().unwrap();
@@ -309,8 +323,10 @@ impl Drop for Rig {
     }
 }
 
-/// Every committed record of the rig's device, read from the database.
+/// Every record of the rig's device in the database, after the datastore
+/// committed what it holds.
 pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
+    rig.ds.commit_now().unwrap();
     crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .records(&rig.id, 0, None)
@@ -321,6 +337,7 @@ pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
 /// commit): `[(last_record_seq, last_record_seq, run)]`, empty if there is
 /// none.
 pub(super) fn db_checkpoints(rig: &Rig) -> Vec<(u64, u64, chibio_api::data::RunCheckpoint)> {
+    rig.ds.commit_now().unwrap();
     let r = crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder)).unwrap();
     r.checkpoint(&rig.id)
         .unwrap()
@@ -334,24 +351,11 @@ pub(super) fn db_rw(rig: &Rig) -> rusqlite::Connection {
     rusqlite::Connection::open(rig.exps.db_path(&rig.exp.folder)).unwrap()
 }
 
-/// Every record of the run (flushed and buffered).
-pub(super) fn all_records(c: &Coordinator) -> Vec<Record> {
-    let mut out = Vec::new();
-    let mut after = 0;
-    loop {
-        let page = c
-            .records(RecordQuery {
-                after_seq: after,
-                limit: 1000, ..Default::default()
-            })
-            .unwrap();
-        if page.records.is_empty() {
-            break;
-        }
-        after = page.records.last().unwrap().seq;
-        out.extend(page.records);
-    }
-    out
+/// Every record of the run: what the coordinator has produced is sent and
+/// committed first.
+pub(super) fn all_records(rig: &Rig, c: &Coordinator) -> Vec<Record> {
+    c.sync_data().unwrap();
+    db_records(rig)
 }
 
 pub(super) fn events<'a>(recs: &'a [Record], name: &str) -> Vec<&'a Record> {

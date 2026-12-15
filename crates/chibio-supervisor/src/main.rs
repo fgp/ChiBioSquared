@@ -3,14 +3,16 @@
 //!
 //! Start-up: clock trust → current experiment (pointer repaired before any
 //! reactor reads it) → serve `ControlService` on `<socket-dir>/control.sock`
-//! → spawn `chibio-hal` and wait until it answers → `scan` → one
+//! → spawn `chibio-datastore` (opened on the current experiment) and
+//! `chibio-hal`, wait until the HAL answers → `scan` → one
 //! `chibio-reactor --device <id>` per present device. Children that survive
 //! an earlier supervisor (found by their sockets) are adopted instead of
 //! spawned. See `supervisor.rs` for monitoring, rescans and experiments, and
 //! docs/DEVELOPMENT.md ("Running the full stack").
 //!
 //! SIGTERM / SIGINT: stop the reactor processes (they write their final
-//! checkpoints), then the HAL (all-off, watchdog stop), stop serving, exit 0.
+//! checkpoints), then the datastore (it commits them), then the HAL
+//! (all-off, watchdog stop), stop serving, exit 0.
 
 mod children;
 mod supervisor;
@@ -52,8 +54,9 @@ struct Args {
     /// Data root (`state/`, `experiments/`).
     #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_control::storage::DEFAULT_DATA_DIR)]
     data_dir: PathBuf,
-    /// Directory of the `chibio-hal` and `chibio-reactor` binaries (default:
-    /// the directory of this executable).
+    /// Directory of the `chibio-hal`, `chibio-reactor` and
+    /// `chibio-datastore` binaries (default: the directory of this
+    /// executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,
     /// Script library for the reactors (default: their default,
@@ -114,14 +117,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
+    // Non-blocking: a stalled log reader must not stop the supervision.
+    let _log = chibio_cq::logging::init("info");
     let args = Args::parse();
     let socket_dir = chibio_rpc::socket_dir(args.socket_dir.as_deref());
     let bin_dir = match args.bin_dir {

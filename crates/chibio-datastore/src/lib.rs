@@ -64,9 +64,6 @@ pub use items::{Delivery, Item, MAX_ITEM_BYTES, MAX_MESSAGE, Subscriber};
 /// control runtime). Both take `CHIBIO_DATA_DIR`.
 pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
 
-/// Default socket directory of the binary.
-pub const DEFAULT_SOCKET_DIR: &str = "/run/chibio";
-
 /// Default commit interval (proposal-data-collector 3.5: today's power-loss
 /// behaviour).
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);

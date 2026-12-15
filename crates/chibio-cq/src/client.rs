@@ -272,7 +272,46 @@ impl CqClient {
             return Err(CqError::NotDelivered(NotDelivered::TooLarge));
         }
         let msg = wire::encode_request(&request_header(MsgKind::OneWay, command, 0, 0), body);
-        self.with_conns(|conns| self.send_on(conns, self.opts.connect_timeout, |_| msg.clone()).map(|_| ()))
+        self.with_conns(|conns| {
+            self.send_on(conns, self.opts.connect_timeout, |_| msg.clone())?;
+            self.read_queued(conns);
+            Ok(())
+        })
+    }
+
+    /// Reads, without waiting, what the server has queued for us on this
+    /// thread's connection. A connection that only carries one-way messages
+    /// never waits for a reply, so this is where it learns the hello's
+    /// answer: [`instance_id`](Self::instance_id) then shows a server
+    /// restart to a sender that only sends one-way messages (it must send
+    /// its whole state again). Late replies to calls that timed out are
+    /// dropped; an end of file drops the connection (the next send
+    /// reconnects).
+    fn read_queued(&self, conns: &mut HashMap<u64, ThreadConn>) {
+        let Some(conn) = conns.get_mut(&self.id) else { return };
+        let gone = RECV_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            loop {
+                let n = match sock::recv(conn.fd.as_fd(), &mut buf) {
+                    Ok(0) => return true,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                    Err(e) if e.raw_os_error() == Some(libc::ECONNRESET) => continue,
+                    Err(_) => return true,
+                };
+                match wire::parse(&buf[..n]) {
+                    Ok(Message::Reply(h, body)) if h.request_id == 0 => match hello_answer(&h, body) {
+                        Ok(instance) => self.note_instance(instance),
+                        Err(_) => return true,
+                    },
+                    Ok(_) => tracing::debug!("late message on a one-way connection discarded"),
+                    Err(_) => return true,
+                }
+            }
+        });
+        if gone {
+            conns.remove(&self.id);
+        }
     }
 
     fn with_conns<T>(&self, f: impl FnOnce(&mut HashMap<u64, ThreadConn>) -> Result<T, CqError>) -> Result<T, CqError> {

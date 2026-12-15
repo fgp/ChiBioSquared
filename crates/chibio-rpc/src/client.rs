@@ -329,10 +329,6 @@ async_client! {
     activate_script(name: String) -> () = DEFAULT;
     deactivate_script(name: String) -> () = STOP;
     deactivate_all() -> () = STOP;
-    history(query: HistoryQuery) -> HistoryRange = DEFAULT;
-    variable_updates(after_seq: u64, names: Vec<String>, limit: u32) -> VariableUpdates = DEFAULT;
-    records(query: RecordQuery) -> RecordPage = DEFAULT;
-    library() -> Vec<LibraryScript> = DEFAULT;
     validate_config(config: RunConfig) -> ConfigCheck = DEFAULT;
     measure(request: MeasureRequest) -> MeasureResult = MEASURE;
     join_experiment(experiment: ExperimentRef) -> () = STOP;
@@ -357,7 +353,8 @@ async_client! {
     delete_experiment(experiment: String) -> () = DEFAULT;
     experiment_state(experiment: Option<String>) -> ExperimentState = DEFAULT;
     export_csv(request: ExportRequest) -> ExportResult = LONG;
-    experiment_history(experiment: Option<String>, device: DeviceId, query: HistoryQuery) -> HistoryRange = DEFAULT;
+    library() -> Vec<LibraryEntry> = DEFAULT;
+    script_info(path: String) -> ScriptInfo = DEFAULT;
     reset_fault(device: DeviceId) -> () = SCAN;
     reset_heater_lock(device: DeviceId) -> () = DEFAULT;
 }
@@ -654,18 +651,6 @@ impl ReactorControl for ReactorClient {
     fn deactivate_all(&self) -> ControlResult<()> {
         self.run(|c| async move { c.deactivate_all().await })
     }
-    fn history(&self, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        self.run(|c| async move { c.history(query).await })
-    }
-    fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates> {
-        self.run(|c| async move { c.variable_updates(after_seq, names, limit).await })
-    }
-    fn records(&self, query: RecordQuery) -> ControlResult<RecordPage> {
-        self.run(|c| async move { c.records(query).await })
-    }
-    fn library(&self) -> ControlResult<Vec<LibraryScript>> {
-        self.run(|c| async move { c.library().await })
-    }
     fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
         self.run(|c| async move { c.validate_config(config).await })
     }
@@ -747,14 +732,12 @@ impl ControlService for SupervisorClient {
     fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
         self.run(|c| async move { c.export_csv(request).await })
     }
-    fn experiment_history(
-        &self,
-        experiment: Option<String>,
-        device: &DeviceId,
-        query: HistoryQuery,
-    ) -> ControlResult<HistoryRange> {
-        let device = device.clone();
-        self.run(|c| async move { c.experiment_history(experiment, device, query).await })
+    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
+        self.run(|c| async move { c.library().await })
+    }
+    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
+        let path = path.to_string();
+        self.run(|c| async move { c.script_info(path).await })
     }
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
         let device = device.clone();

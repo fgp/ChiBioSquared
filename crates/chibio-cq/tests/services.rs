@@ -20,7 +20,7 @@ use chibio_api::vars::Value;
 use chibio_cq::service::{CallOptions, CqCallError};
 use chibio_cq::services::hal::{self, HalClient, SyncHal};
 use chibio_cq::services::reactor::{self, ReactorClient, SyncReactor};
-use chibio_cq::services::supervisor::{self, Library, SupervisorClient, SyncSupervisor};
+use chibio_cq::services::supervisor::{self, SupervisorClient, SyncSupervisor};
 use chibio_cq::{MethodKind, MethodSpec, Request, Responder, Server, Service, StreamSink, codec};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -125,7 +125,6 @@ fn every_fixture_round_trips_through_messagepack() {
     rt(&spectrum());
     rt(&var_snapshot());
     rt(&run_config());
-    rt(&library_script());
     rt(&config_check());
     rt(&experiment_ref());
     rt(&script_statuses());
@@ -152,17 +151,9 @@ fn every_fixture_round_trips_through_messagepack() {
     rt(&experiment_state());
     rt(&heater_locks());
     rt(&faults());
-    rt(&LibraryEntry { path: "std/thermostat.rhai".into(), name: "thermostat".into(), mtime: EpochMs(1_796_743_800_123) });
-    let l = library_script();
-    rt(&ScriptInfo {
-        title: l.title,
-        description: l.description,
-        standard: l.standard,
-        needs: l.needs,
-        owns: l.owns,
-        exports: l.exports,
-        error: Some("bad".into()),
-    });
+    rt(&library_entries());
+    rt(&script_info());
+    rt(&ScriptInfo { error: Some("bad".into()), ..script_info() });
     rt(&());
     rt(&Duration::from_nanos(1_500_000_001));
     rt(&u64::MAX);
@@ -371,13 +362,6 @@ fn reactor_every_method() {
     client.join_experiment(experiment_ref()).unwrap();
     client.leave_experiment().unwrap();
 
-    // Off the queue until they leave the trait (WP5).
-    let internal = |r: ControlResult<()>| matches!(r, Err(ControlError::Internal { message }) if message.contains("not on the command queue"));
-    assert!(internal(client.library().map(|_| ())));
-    assert!(internal(client.history(HistoryQuery::default()).map(|_| ())));
-    assert!(internal(client.variable_updates(0, vec![], 10).map(|_| ())));
-    assert!(internal(client.records(RecordQuery::default()).map(|_| ())));
-
     let calls = fake.beh.calls();
     let mut expect = vec!["ping".to_string()];
     expect.extend(std::iter::repeat_n("status".to_string(), status_variants().len()));
@@ -391,29 +375,6 @@ fn reactor_every_method() {
     assert!(calls.contains(&"deactivate_all".to_string()));
     assert!(calls.contains(&format!("join_experiment {:?}", experiment_ref())));
     assert_eq!(calls.last().unwrap(), "leave_experiment");
-    assert!(!calls.iter().any(|c| c.starts_with("history") || c.starts_with("library") || c.starts_with("records")));
-}
-
-struct FakeLibrary;
-
-impl Library for FakeLibrary {
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        Ok(vec![LibraryEntry { path: "std/thermostat.rhai".into(), name: "thermostat".into(), mtime: EpochMs(5) }])
-    }
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        if path != "std/thermostat.rhai" {
-            return Err(ControlError::NotFound { what: path.into() });
-        }
-        Ok(ScriptInfo {
-            title: "Thermostat".into(),
-            description: String::new(),
-            standard: true,
-            needs: vec![],
-            owns: vec!["heater".into()],
-            exports: library_script().exports,
-            error: None,
-        })
-    }
 }
 
 #[test]
@@ -421,7 +382,7 @@ fn supervisor_every_method() {
     let dir = Dir::new();
     let fake = FakeSupervisor::new();
     let path = dir.path("control.sock");
-    let ops = SyncSupervisor::new(Arc::new(fake.clone())).with_library(Arc::new(FakeLibrary));
+    let ops = SyncSupervisor::new(Arc::new(fake.clone()));
     let _srv = supervisor::serve(supervisor::server_builder().listener(&path), Arc::new(ops)).unwrap();
     let client = SupervisorClient::new(&path, "test");
     let id = m0();
@@ -447,32 +408,18 @@ fn supervisor_every_method() {
     assert_eq!(client.experiment_state(Some("exp".into())).unwrap(), experiment_state());
     client.reset_fault(&id).unwrap();
     client.reset_heater_lock(&id).unwrap();
-    let r = client.experiment_history(None, &id, HistoryQuery::default());
-    assert!(matches!(r, Err(ControlError::Internal { .. })), "{r:?}");
-
-    // Not on ControlService yet: through the generated client.
-    let c = client.client();
-    assert_eq!(c.library(None).unwrap(), FakeLibrary.library().unwrap());
-    assert_eq!(c.script_info("std/thermostat.rhai".into(), None).unwrap().owns, vec!["heater".to_string()]);
-    let e = c.script_info("nope".into(), None).unwrap_err();
-    assert!(matches!(e, CqCallError::Domain(ControlError::NotFound { .. })), "{e:?}");
+    assert_eq!(client.library().unwrap(), library_entries());
+    assert_eq!(client.script_info("std/thermostat.rhai").unwrap(), script_info());
+    let e = client.script_info("nope").unwrap_err();
+    assert!(matches!(e, ControlError::NotFound { .. }), "{e:?}");
 
     let calls = fake.beh.calls();
     assert!(calls.contains(&format!("restart_reactor {id}")));
     assert!(calls.contains(&format!("create_experiment {ce:?}")));
     assert!(calls.contains(&format!("export_csv {er:?}")));
     assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    assert_eq!(calls.len(), 18);
-}
-
-#[test]
-fn supervisor_without_a_library_answers_internal() {
-    let dir = Dir::new();
-    let path = dir.path("control.sock");
-    let ops = SyncSupervisor::new(Arc::new(FakeSupervisor::new()));
-    let _srv = supervisor::serve(supervisor::server_builder().listener(&path), Arc::new(ops)).unwrap();
-    let e = supervisor::Client::new(&path, "test").library(None).unwrap_err().into_domain();
-    assert!(matches!(e, ControlError::Internal { .. }), "{e:?}");
+    assert!(calls.contains(&"script_info std/thermostat.rhai".to_string()));
+    assert_eq!(calls.len(), 21);
 }
 
 // ---------------------------------------------------------------------

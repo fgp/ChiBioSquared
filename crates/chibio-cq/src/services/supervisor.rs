@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chibio_api::control::{ControlResult, ControlService, HistoryQuery, HistoryRange};
+use chibio_api::control::{ControlResult, ControlService};
 
 use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 
@@ -17,8 +17,6 @@ fn domain<T>(r: Result<T, CqCallError<ControlError>>) -> ControlResult<T> {
 }
 
 /// The supervisor over the command queue: implements [`ControlService`].
-/// `library` and `script_info`, not on the trait yet (WP5), are on the
-/// generated [`Client`] ([`SupervisorClient::client`]).
 #[derive(Clone, Debug)]
 pub struct SupervisorClient {
     client: Client,
@@ -99,13 +97,11 @@ impl ControlService for SupervisorClient {
     fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
         domain(self.client.export_csv(request, None))
     }
-    fn experiment_history(
-        &self,
-        _experiment: Option<String>,
-        _device: &DeviceId,
-        _query: HistoryQuery,
-    ) -> ControlResult<HistoryRange> {
-        super::reactor::not_on_the_queue("experiment_history")
+    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
+        domain(self.client.library(None))
+    }
+    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
+        domain(self.client.script_info(path.to_string(), None))
     }
     fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
         domain(self.client.experiment_state(experiment, None))
@@ -118,40 +114,18 @@ impl ControlService for SupervisorClient {
     }
 }
 
-/// The library calls a [`SyncSupervisor`] answers, which `ControlService`
-/// doesn't have yet (WP5 adds them).
-pub trait Library: Send + Sync {
-    /// The script library, as paths.
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>>;
-    /// One library script's declarations.
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo>;
-}
-
-/// [`Ops`] over a blocking [`ControlService`] (and, optionally, a
-/// [`Library`]): answers each method on its lane's thread, with the
-/// deadline handling of [`run_sync`](crate::service::run_sync). Without a
-/// library, `library` and `script_info` answer `Internal`. For tests and
-/// in-process fakes, and a starting point for the supervisor's server
-/// (WP6).
+/// [`Ops`] over a blocking [`ControlService`]: answers each method on its
+/// lane's thread, with the deadline handling of
+/// [`run_sync`](crate::service::run_sync). For tests and in-process fakes,
+/// and a starting point for the supervisor's server (WP6).
 pub struct SyncSupervisor {
     inner: Arc<dyn ControlService>,
-    library: Option<Arc<dyn Library>>,
 }
 
 impl SyncSupervisor {
     /// Serves `inner`.
     pub fn new(inner: Arc<dyn ControlService>) -> Self {
-        SyncSupervisor { inner, library: None }
-    }
-
-    /// Serves `library` and `script_info` from `library`.
-    pub fn with_library(mut self, library: Arc<dyn Library>) -> Self {
-        self.library = Some(library);
-        self
-    }
-
-    fn lib(&self, method: &str) -> ControlResult<&dyn Library> {
-        self.library.as_deref().ok_or_else(|| ControlError::Internal { message: format!("{method}: no library served") })
+        SyncSupervisor { inner }
     }
 }
 
@@ -210,9 +184,9 @@ impl Ops for SyncSupervisor {
         answer_sync(call, reply, |a| self.inner.reset_heater_lock(&a.device))
     }
     fn library(&self, call: Call<library::Request>, reply: R<Vec<LibraryEntry>>) {
-        answer_sync(call, reply, |_| self.lib("library")?.library())
+        answer_sync(call, reply, |_| self.inner.library())
     }
     fn script_info(&self, call: Call<script_info::Request>, reply: R<ScriptInfo>) {
-        answer_sync(call, reply, |a| self.lib("script_info")?.script_info(&a.path))
+        answer_sync(call, reply, |a| self.inner.script_info(&a.path))
     }
 }

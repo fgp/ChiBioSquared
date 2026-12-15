@@ -347,24 +347,6 @@ impl ReactorService for ReactorServer {
     async fn deactivate_all(self, ctx: Context) -> ControlResult<()> {
         blocking(&ctx, Run::Always, move || self.inner.deactivate_all()).await
     }
-    async fn history(self, ctx: Context, query: HistoryQuery) -> ControlResult<HistoryRange> {
-        blocking(&ctx, Run::Read, move || self.inner.history(query)).await
-    }
-    async fn variable_updates(
-        self,
-        ctx: Context,
-        after_seq: u64,
-        names: Vec<String>,
-        limit: u32,
-    ) -> ControlResult<VariableUpdates> {
-        blocking(&ctx, Run::Read, move || self.inner.variable_updates(after_seq, names, limit)).await
-    }
-    async fn records(self, ctx: Context, query: RecordQuery) -> ControlResult<RecordPage> {
-        blocking(&ctx, Run::Read, move || self.inner.records(query)).await
-    }
-    async fn library(self, ctx: Context) -> ControlResult<Vec<LibraryScript>> {
-        blocking(&ctx, Run::Read, move || self.inner.library()).await
-    }
     async fn validate_config(self, ctx: Context, config: RunConfig) -> ControlResult<ConfigCheck> {
         blocking(&ctx, Run::Read, move || self.inner.validate_config(config)).await
     }
@@ -442,14 +424,11 @@ impl SupervisorService for SupervisorServer {
     async fn export_csv(self, ctx: Context, request: ExportRequest) -> ControlResult<ExportResult> {
         blocking(&ctx, Run::Always, move || self.inner.export_csv(request)).await
     }
-    async fn experiment_history(
-        self,
-        ctx: Context,
-        experiment: Option<String>,
-        device: DeviceId,
-        query: HistoryQuery,
-    ) -> ControlResult<HistoryRange> {
-        blocking(&ctx, Run::Read, move || self.inner.experiment_history(experiment, &device, query)).await
+    async fn library(self, ctx: Context) -> ControlResult<Vec<LibraryEntry>> {
+        blocking(&ctx, Run::Read, move || self.inner.library()).await
+    }
+    async fn script_info(self, ctx: Context, path: String) -> ControlResult<ScriptInfo> {
+        blocking(&ctx, Run::Read, move || self.inner.script_info(&path)).await
     }
     async fn reset_fault(self, ctx: Context, device: DeviceId) -> ControlResult<()> {
         blocking(&ctx, Run::Always, move || self.inner.reset_fault(&device)).await

@@ -7,9 +7,11 @@
 //! * Joins the current experiment from `state/current_experiment.json`
 //!   (resuming a run that was running).
 //! * Serves `ReactorControl` on `<socket-dir>/reactor-<device-id>.sock`.
+//! * Sends its records, checkpoints and current state to the datastore
+//!   (`<socket-dir>/datastore.sock`), and loads a run from it.
 //! * Clock trust: the supervisor's `time_status`, or systemd-timesyncd's flag
 //!   file when the supervisor is unreachable.
-//! * SIGTERM / SIGINT: stop serving, stop the scripts, flush the records,
+//! * SIGTERM / SIGINT: stop serving, stop the scripts, send the records,
 //!   write a forced checkpoint (the run resumes after a restart), release the
 //!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
 //!   and exits 1 without the final checkpoint.
@@ -22,7 +24,10 @@ use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
 use chibio_control::coordinator::trust::{ClockTrustSource, SupervisorTrust, TimesyncFile};
+use chibio_control::coordinator::datalink::DatastoreLink;
 use chibio_control::coordinator::{BootClock, Coordinator, CoordinatorConfig, Served};
+use chibio_cq::service::CallOptions;
+use chibio_cq::services::datastore::{ReactorDatastore, socket_path};
 use chibio_control::storage::DEFAULT_DATA_DIR;
 use chibio_rpc::client::{HalClient, SupervisorClient};
 use chibio_rpc::runtime::RpcRuntime;
@@ -35,6 +40,10 @@ const HAL_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3)
 const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(25);
 /// How long the hurried exit waits for the leases to be released.
 const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+/// Deadline of the datastore's `open` and `commit` (a commit of everything
+/// held): with the send queue's drain it stays within the coordinator's
+/// wait for a forced point (`sink::FORCED_WAIT`) and the shutdown bound.
+const DATASTORE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,6 +64,9 @@ struct Args {
     /// HAL socket (default: <socket-dir>/hal.sock).
     #[arg(long)]
     hal_socket: Option<PathBuf>,
+    /// Datastore socket (default: <socket-dir>/datastore.sock).
+    #[arg(long)]
+    datastore_socket: Option<PathBuf>,
     /// Script library (default: <data-dir>/scripts).
     #[arg(long)]
     script_dir: Option<PathBuf>,
@@ -86,12 +98,8 @@ fn install_panic_hook() {
 
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    // Non-blocking: a stalled log reader must not stop the control loops.
+    let log = chibio_cq::logging::init("info");
     let args = Args::parse();
     let device =
         DeviceId::new(args.device.clone()).map_err(|e| anyhow::anyhow!("--device: {e}"))?;
@@ -133,6 +141,16 @@ fn main() -> anyhow::Result<()> {
     };
     let hal: Arc<dyn Controller> =
         Arc::new(HalClient::with_runtime(&hal_socket, rt.handle()).with_options(hal_options));
+    let ds_socket = args.datastore_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
+    let datastore: Arc<dyn DatastoreLink> = Arc::new(
+        ReactorDatastore::new(&ds_socket, format!("reactor-{device}")).with_options(CallOptions {
+            method_deadlines: [("open", DATASTORE_DEADLINE), ("commit", DATASTORE_DEADLINE)]
+                .into_iter()
+                .map(|(m, d)| (m.to_string(), d))
+                .collect(),
+            ..Default::default()
+        }),
+    );
     let fallback = Box::new(TimesyncFile::default());
     let trust: Arc<dyn ClockTrustSource> = if args.no_supervisor {
         Arc::new(TimesyncFile::default())
@@ -150,7 +168,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(s) = args.script_dir {
         cfg.script_dir = s;
     }
-    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust)
+    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, trust, datastore)
         .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
     match coordinator.join_current() {
         Ok(Some(e)) => tracing::info!(experiment = %e.folder, "joined the current experiment"),
@@ -219,5 +237,6 @@ fn main() -> anyhow::Result<()> {
     });
     let _ = rx.recv_timeout(RELEASE_BOUND);
     tracing::error!("exiting without a final checkpoint");
+    drop(log);
     std::process::exit(1);
 }

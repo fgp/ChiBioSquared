@@ -142,15 +142,15 @@ fn flaky_run(rig: &Rig) -> (Arc<Coordinator>, Arc<Script>) {
         inner: rig.hal.clone(),
         script: script.clone(),
     });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone()).unwrap();
+    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.trust.clone(), rig.link()).unwrap();
     c.join_current().unwrap();
     rig.settle();
     rig.start(&c, &[("probe", PROBE)]);
     (c, script)
 }
 
-fn unavailable_events(c: &Coordinator) -> usize {
-    events(&all_records(c), "device_unavailable").len()
+fn unavailable_events(rig: &Rig, c: &Coordinator) -> usize {
+    events(&all_records(rig, c), "device_unavailable").len()
 }
 
 /// Fails on the old code: one failed poll paused the run.
@@ -163,7 +163,7 @@ fn failed_hal_polls_below_the_limit_do_not_pause() {
     }
     rig.run_for(10.0);
     assert!(script.info_errors.lock().unwrap().is_empty(), "polled");
-    assert_eq!(unavailable_events(&c), 0);
+    assert_eq!(unavailable_events(&rig, &c), 0);
     assert!(
         matches!(c.status().unwrap().run_state, RunState::Joined),
         "{:?}",
@@ -174,7 +174,7 @@ fn failed_hal_polls_below_the_limit_do_not_pause() {
         script.info_errors.lock().unwrap().push_back(timeout());
     }
     rig.run_for(10.0);
-    assert_eq!(unavailable_events(&c), 0);
+    assert_eq!(unavailable_events(&rig, &c), 0);
     rig.crash(c);
 }
 
@@ -186,7 +186,7 @@ fn three_failed_hal_polls_pause_and_the_run_resumes() {
         script.info_errors.lock().unwrap().push_back(timeout());
     }
     rig.run_for(10.0);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "device_unavailable").len(), 1);
     assert_eq!(events(&recs, "device_ready").len(), 1);
     assert!(matches!(c.status().unwrap().run_state, RunState::Joined));
@@ -200,7 +200,7 @@ fn a_refused_connection_pauses_at_once() {
     let (c, script) = flaky_run(&rig);
     script.info_errors.lock().unwrap().push_back(refused());
     rig.run_for(10.0);
-    assert_eq!(unavailable_events(&c), 1);
+    assert_eq!(unavailable_events(&rig, &c), 1);
     rig.crash(c);
 }
 
@@ -217,13 +217,13 @@ fn a_hal_restart_is_reapplied_once_with_or_without_a_pause() {
         *script.restart_offset_ms.lock().unwrap() = 12_345;
         rig.run_for(10.0);
         rig.run_for(10.0);
-        let recs = all_records(&c);
+        let recs = all_records(&rig, &c);
         let reapplied: Vec<_> = events(&recs, "outputs_reapplied")
             .into_iter()
             .filter(|r| event_data(r)["hal_restarted"] == true)
             .collect();
         assert_eq!(reapplied.len(), 1, "{failures} failed polls");
-        assert_eq!(unavailable_events(&c), usize::from(failures >= 3));
+        assert_eq!(unavailable_events(&rig, &c), usize::from(failures >= 3));
         assert!(matches!(c.status().unwrap().run_state, RunState::Joined));
         rig.crash(c);
     }
@@ -256,7 +256,7 @@ fn the_heater_lock_alert_goes_with_the_lock() {
         rig.run_for(10.0);
         assert_eq!(c.status().unwrap().alerts, others);
     }
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "heater_locked").len(), 2);
     assert_eq!(events(&recs, "heater_unlocked").len(), 2);
     rig.crash(c);

@@ -91,7 +91,7 @@ impl Run {
     /// Ends the run; no script may have failed or logged a warning.
     fn finish(self) {
         self.rig.stop(&self.c);
-        let recs = all_records(&self.c);
+        let recs = all_records(&self.rig, &self.c);
         for e in ["script_error", "script_log"] {
             let found: Vec<_> = events(&recs, e).into_iter().map(|r| (r.t_exp, event_data(r))).collect();
             assert!(found.is_empty(), "{e}: {found:?}");
@@ -446,7 +446,7 @@ fn nextgen_chemostat_raises_a_low_waste_rate() {
         assert_eq!(r.var("chemostat.pump2_rate"), p2);
     }
     r.rig.stop(&r.c);
-    let recs = all_records(&r.c);
+    let recs = all_records(&r.rig, &r.c);
     assert!(events(&recs, "script_error").is_empty());
     assert_eq!(events(&recs, "script_log").len(), 1);
 }
@@ -554,7 +554,7 @@ fn nextgen_chemostat_runs_the_pumps_at_most_all_the_time() {
     let (p1, p2) = (on(PumpId::P1), on(PumpId::P2));
     assert!(p1 > 500.0 && p2 >= p1 - 2.0, "{p1} s, {p2} s");
     r.rig.stop(&r.c);
-    assert!(events(&all_records(&r.c), "script_error").is_empty());
+    assert!(events(&all_records(&r.rig, &r.c), "script_error").is_empty());
 }
 
 /// A pause that begins while the chemostat settles: afterwards the next minute starts,
@@ -582,7 +582,7 @@ fn nextgen_chemostat_after_a_pause() {
         r.rig.run_for(150.0);
         let pumped = r.rig.sim.pump_on_total_s(Slot::M0, PumpId::P2).unwrap() - pumped;
         assert!(pumped > 25.0, "{pumped} s"); // in each of the three minutes
-        let recs = all_records(&r.c);
+        let recs = all_records(&r.rig, &r.c);
         let errors: Vec<_> = events(&recs, "script_error").into_iter().map(|r| (r.t_exp, event_data(r))).collect();
         assert!(errors.is_empty(), "{errors:?}");
         r.rig.stop(&r.c);
@@ -603,7 +603,7 @@ fn nextgen_od_shows_failed_measurements() {
     r.rig.run_for(120.0);
     assert!(status().contains("measuring"), "{}", status());
     r.rig.stop(&r.c);
-    let recs = all_records(&r.c);
+    let recs = all_records(&r.rig, &r.c);
     let logged = events(&recs, "script_log").into_iter().filter(|r| event_data(r)["message"].as_str().unwrap_or("").contains("OD measurement failed")).count();
     assert_eq!(logged, 1);
 }

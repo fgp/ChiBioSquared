@@ -35,7 +35,7 @@ fn deactivate_activate_within_one_cycle() {
     assert_eq!(c.host().status().len(), 1);
     assert!(c.host().active_scripts().contains(&"probe".to_string()));
 
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert_eq!(events(&recs, "joined").len(), 1);
     assert_eq!(events(&recs, "script_activated").len(), 7);
@@ -71,7 +71,7 @@ fn reactivation_within_experiment() {
     assert!((dt - 630.0).abs() < 5.0, "dt {dt}");
     assert_eq!(c.store().get("probe.missed").unwrap().as_f64().unwrap() as i64, 0);
     assert_eq!(c.store().get("probe.first").unwrap(), Value::Bool(false));
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     let last = samples(&recs, "probe").last().cloned().unwrap();
     assert_eq!(last.segment, 0);
@@ -140,7 +140,7 @@ fn faulted_device_pauses_and_resumes() {
     assert!(c.store().get("probe.missed").unwrap().as_f64().unwrap() as i64 >= 4);
     rig.run_for(60.0);
     assert_eq!(n(&c), 5);
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "device_unavailable").len(), 1);
     assert_eq!(events(&recs, "device_ready").len(), 1);
     assert_eq!(samples(&recs, "probe").last().unwrap().slot, Some(Slot::M2));
@@ -212,7 +212,7 @@ fn bad_scripts_are_refused_without_side_effects() {
     c.join(inline(&[("probe", PROBE)])).unwrap();
     c.activate_script("probe").unwrap();
     rig.settle();
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(recs[0].seq, 1);
     assert_eq!(events(&recs, "joined").len(), 1);
 }
@@ -311,7 +311,7 @@ fn resume_restores_the_active_set() {
     assert_eq!(c.host().active_scripts(), vec!["probe".to_string()]);
     let o = c.script_state("other").unwrap();
     assert_eq!(o["a"], 2, "persist restored for an inactive script");
-    let recs = all_records(&c);
+    let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "script_activated").len(), 2, "no activation records at a resume");
     assert_eq!(events(&recs, "resume").len(), 1);
     // And `other` can be activated again.

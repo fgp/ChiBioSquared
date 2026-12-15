@@ -239,36 +239,6 @@ impl RunConfig {
     }
 }
 
-/// One script of the library (`scripts/`), as declared by its top level
-/// (docs/controlscripts.md, "Declarations"): what the setup page offers before anything is
-/// attached.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LibraryScript {
-    /// The script's name when attached: the file's stem (`thermostat`).
-    pub name: String,
-    /// Path under the library root, as `ScriptSource::Library` takes it
-    /// (`std/thermostat.rhai`).
-    pub path: String,
-    /// Display title (`describe(#{ title })`); the name if not given.
-    pub title: String,
-    /// What the script does (`describe(#{ description })`).
-    pub description: String,
-    /// Part of the standard set (`describe(#{ standard: true })`):
-    /// preselected for a new reactor.
-    pub standard: bool,
-    /// Scripts that must be attached with it (`needs([...])`).
-    pub needs: Vec<String>,
-    /// Raw resource namespaces it owns (`own([...])`).
-    pub owns: Vec<String>,
-    /// Its variables and events, in declaration order, with full metadata
-    /// (`owner` is `script:<name>`).
-    pub exports: Vec<VarMeta>,
-    /// Set if the file could not be loaded (the other fields besides `name`,
-    /// `path` and `title` are then empty); the message names the problem.
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
 /// One script file of the library as the supervisor lists it
 /// (docs/rpc-methods.md, supervisor `library`): only where it is, so the
 /// list stays small; [`ScriptInfo`] has the declarations. The library's
@@ -286,8 +256,9 @@ pub struct LibraryEntry {
 }
 
 /// The declarations of one library script (docs/rpc-methods.md, supervisor
-/// `script_info`): [`LibraryScript`] without `path` and `name`, which the
-/// caller already has from its [`LibraryEntry`].
+/// `script_info`), loaded without attaching anything
+/// (docs/controlscripts.md, "Declarations"). `path` and `name` are in the
+/// caller's [`LibraryEntry`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptInfo {
     /// Display title (`describe(#{ title })`); the name if not given.
@@ -444,13 +415,14 @@ pub struct HistoryRange {
     /// One entry per requested name, in the order requested.
     pub series: Vec<RangeSeries>,
     /// The highest record `seq` of the device that the result includes
-    /// (committed or not). Live updates (`variable_updates`) with a higher
+    /// (committed or not). Live records (the datastore's stream) with a higher
     /// `seq` continue the series exactly.
     pub last_seq: u64,
 }
 
 /// One value of a variable at a time, from a `sample` record
-/// ([`ReactorControl::variable_updates`]).
+/// (live updates for a client that charts the history; derived from the
+/// datastore's records by the reader).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariableUpdate {
     /// `seq` of the record the value comes from.
@@ -680,11 +652,6 @@ pub trait ReactorControl: Send + Sync {
     /// joined already → `InvalidState`. Script errors → `Script`.
     fn join(&self, config: RunConfig) -> ControlResult<()>;
 
-    /// The script library with every script's declarations, loaded without
-    /// attaching anything (docs/controlscripts.md, "Declarations"): standard scripts first,
-    /// then by path. A file that does not load is listed with `error` set.
-    fn library(&self) -> ControlResult<Vec<LibraryScript>>;
-
     /// Dry run of [`join`](Self::join)'s checks: loads every script and
     /// checks the set as a whole (needed scripts, resources two scripts own,
     /// names), without changing anything and in any state. Problems are
@@ -711,28 +678,6 @@ pub trait ReactorControl: Send + Sync {
     /// Switches every script off ("stop" of one reactor, urgent). The reactor
     /// stays in the experiment. Accepted in every state of a joined reactor.
     fn deactivate_all(&self) -> ControlResult<()>;
-
-    /// Full variable history (docs/design.md, "Variable history and live updates"): downsampled
-    /// min/max/mean per bucket over a `t_exp` range, covering everything up to
-    /// now, committed to the database or not (the reactor merges the database
-    /// with its in-memory tail; nothing is lost or doubled around a flush).
-    /// `InvalidArgument` for an empty or non-finite range, `max_points`
-    /// outside 1..=10 000 or more than 64 names; `NoExperiment` while the
-    /// reactor has no experiment. For ended experiments use
-    /// `ControlService::experiment_history`.
-    fn history(&self, query: HistoryQuery) -> ControlResult<HistoryRange>;
-
-    /// Live values of recorded variables: the values of `sample` records with
-    /// `seq > after_seq` (all of them if `names` is empty), as
-    /// `{seq, t_exp, name, value}`, from the in-memory tail. At most `limit`
-    /// records (1..=1000) are examined per call. A client appends them to the
-    /// series it got from `history` (join: `seq > HistoryRange::last_seq`).
-    /// Poll again with `after_seq = last_seq`; `chibio-web` turns the batches
-    /// into a stream event.
-    fn variable_updates(&self, after_seq: u64, names: Vec<String>, limit: u32) -> ControlResult<VariableUpdates>;
-
-    /// Records from the data stream (flushed and buffered).
-    fn records(&self, query: RecordQuery) -> ControlResult<RecordPage>;
 
     /// A manual measurement (atomic HAL operation, `exclusive_optics` for OD
     /// and FP). Its result is also recorded as a `manual` sample if a run is
@@ -964,21 +909,18 @@ pub trait ControlService: Send + Sync {
     /// (the web service streams the file; nothing large crosses the RPC).
     fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult>;
 
-    /// Variable history of one device in an experiment: `experiment` is
-    /// a folder name, `None` = the current experiment. While the experiment
-    /// is current and the device's reactor process is up, the reactor answers
-    /// (`ReactorControl::history`: database plus uncommitted tail); otherwise
-    /// the supervisor answers from the experiment database alone (ended
-    /// experiments, a reactor that is restarting). The caller does not need
-    /// to know which. `NotFound` for an unknown experiment, `NoExperiment` if
-    /// `experiment` is `None` and none is current; an unknown device gives
-    /// empty series. `to_t_exp = None` means the end of the recorded data.
-    fn experiment_history(
-        &self,
-        experiment: Option<String>,
-        device: &DeviceId,
-        query: HistoryQuery,
-    ) -> ControlResult<HistoryRange>;
+    /// The script library as paths (docs/rpc-methods.md, supervisor
+    /// `library`): the standard scripts first (in the order of
+    /// [`RunConfig::standard`]), then by path. Only paths, names and
+    /// modification times, so the answer stays small; the declarations are
+    /// in [`script_info`](Self::script_info).
+    fn library(&self) -> ControlResult<Vec<LibraryEntry>>;
+
+    /// One library script's declarations (`path` as [`library`](Self::library)
+    /// lists it). A script that does not load is not an error: its
+    /// [`ScriptInfo::error`] says why. `NotFound` for a path that is not a
+    /// script of the library, `InvalidArgument` for one that leaves it.
+    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo>;
 
     /// The state of an experiment (`None` = the current one), from its
     /// database: up to a flush interval behind running reactors.
