@@ -45,7 +45,8 @@ Related:
   subscriber that can't keep up is disconnected and catches up from the
   database.
 * **Outside the stack** (`chibio-web`, `chibioctl`, tools) everything goes
-  through a **gateway** process (`chibio-gateway`). It serves today's
+  through the **RPC service**, a process of its own (`chibio-rpc`, as
+  the draft names it). It serves today's
   tarpc + JSON services and forwards each call over the command queue. It
   doesn't relay data. It tells clients where the databases, the scripts and
   the datastore's subscription socket are.
@@ -54,14 +55,14 @@ Related:
   process. That thread starts with the first browser and stops after the
   last. The web no longer polls the reactors.
 * **One declaration per service.** The `chibio-api` traits stay the
-  interface. One macro in `chibio-rpc` generates the wire layer from a
+  interface. One macro in `chibio-cq` generates the wire layer from a
   single method list: command ids, classes, deadline groups, codecs and
   the tarpc service. Thin hand-written adapters implement the traits on
-  top, for the cq client, the tarpc client and the gateway.
+  top, for the cq client, the tarpc client and the RPC service.
 * **Order of work:** first the transport, the datastore and the web's
   subscription, which removes the polling, the measured cost. The reactors
   keep serving tarpc then. Second, the HAL, reactors and supervisor move to
-  the command queue, and the gateway arrives (section 11).
+  the command queue, and the RPC service arrives (section 11).
 
 ## 2. Today, in short
 
@@ -156,11 +157,11 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
                          │   │                      │                 │
           read-only      │   └─ subscription (cq) ─►│◄── tarpc/JSON ──┘
           SQLite ◄───────┘                          ▼
-                                             chibio-gateway
+                                             chibio-rpc
    ─────────────────────────── command queue (cq) ───────────────────────────
      chibio-supervisor ◄──────────► chibio-hal ◄───── chibio-reactor ×N
           │   ▲                                       │  ▲
-          │   └──────── time_status ──────────────────┤  │ commands (via gateway)
+          │   └──────── time_status ──────────────────┤  │ commands (via RPC service)
           ▼                                           ▼
      chibio-datastore ◄── records, state (one-way) ───┘
           │
@@ -176,11 +177,11 @@ probably 163 840 B on the device's 32-bit kernel, to be checked in V0):
 | supervisor | HAL | cq | `health`, `scan`, `devices`, `force_release`, `reset_*` |
 | supervisor | reactors | cq | `ping`, `status`, `join_experiment`, `leave_experiment` |
 | supervisor | datastore | cq | `health`; `open_experiment`, `close_experiment`, `wal_truncate` |
-| gateway | all four | cq | forwarding the calls of outside clients |
-| web | gateway | tarpc/JSON | commands, supervisor calls, `locate` |
+| RPC service | all four | cq | forwarding the calls of outside clients |
+| web | RPC service | tarpc/JSON | commands, supervisor calls, `locate` |
 | web | datastore | cq subscription | live records and state |
 | web | databases | SQLite, read-only | history, records |
-| chibioctl | gateway | tarpc/JSON | all commands |
+| chibioctl | RPC service | tarpc/JSON | all commands |
 
 **The watchdog.** The draft says "the watchdog also communicates with the
 HAL". Today there is no watchdog process. The watchdog is the
@@ -194,7 +195,7 @@ process is open question Q1 (section 12).
 
 **Two listeners in each serving process.** Each process listens twice:
 * `<name>.sock` for the stack's own processes;
-* `<name>.ext.sock` for the gateway, served by a second dispatcher.
+* `<name>.ext.sock` for the RPC service, served by a second dispatcher.
 
 The stack's dispatcher can then run at the stack's priority, including
 real time if the priorities report's §6 goes ahead. Outside requests are
@@ -325,7 +326,7 @@ Two fields are added to the draft:
 
   Outside clients are covered too: the web and `chibioctl` put the same
   absolute deadline into their tarpc requests (a field the generated
-  tarpc methods carry, 5.6). A gateway that stalls with a request buffered
+  tarpc methods carry, 5.6). An RPC service that stalls with a request buffered
   can't make it fresh either.
 * **The status byte** of the reply. It separates the server's domain
   answer from a refusal by the queue itself, with no extra envelope in
@@ -410,7 +411,7 @@ There are no retries, as today (design.md §3.5).
 
 **A multiplexed connection** (`CqMux`), for the two clients that need many
 calls in flight:
-* The gateway, on tokio: `AsyncFd` around the socket, and a map from
+* The RPC service, on tokio: `AsyncFd` around the socket, and a map from
   request id to waiter.
 * The datastore subscription in the web, which reads stream items.
 
@@ -431,7 +432,7 @@ of the reactor's pool (5.4), which keeps its connections.
 ### 5.4 Server side
 
 **The dispatcher.** One thread per listener (`cq-dispatch`, and
-`cq-dispatch-ext` for the gateway's listener, section 4). It runs `epoll`
+`cq-dispatch-ext` for the RPC service's listener, section 4). It runs `epoll`
 over the listening socket and its connections. Per connection it reads at
 most 16 messages per wake-up, round-robin, so one busy client can't starve
 the others. It checks the header and the hello, then dispatches by the
@@ -520,7 +521,7 @@ This narrows the open issue "A stale 'on' can still overtake a newer
   before the next is made.
 * **Not fixed:** calls on different connections, for example:
   - two unserialised threads;
-  - the gateway's ordinary and urgent lanes (a `manual_set` on, then a
+  - the RPC service's ordinary and urgent lanes (a `manual_set` on, then a
     `release_manual` on the urgent lane);
   - a stall shorter than the 30 s deadline.
 
@@ -550,7 +551,7 @@ process, as for any hung child today.
 
 **Priority.** The stack's dispatcher (`cq-dispatch`) runs at the priority
 of the threads it serves: in the HAL, at the executors' priority, real time
-if the priorities report's §6 goes ahead. The gateway's dispatcher
+if the priorities report's §6 goes ahead. The RPC service's dispatcher
 (`cq-dispatch-ext`) and the workers run at normal priority.
 
 **Start-up and shutdown** stay as they are: bind only once ready (the HAL
@@ -597,7 +598,7 @@ form passes `done` as the reply. The details:
 Today the services are listed three times by hand: in `service.rs` (tarpc
 traits), `client.rs` (deadline groups) and `server.rs` (run classes). They
 become one table per service, given to a `macro_rules!` macro in
-`chibio-rpc`:
+`chibio-cq`:
 
 ```rust
 chibio_service! {
@@ -628,7 +629,7 @@ chibio_service! {
   `Reactor` through `.device(id)`, `HalAdmin`) over the generated calls.
 * `HalServerOps` for `HalCore`: maps the flat methods onto the trait
   methods and the completion forms.
-* The gateway's forwarding: one generic function per service, from tarpc
+* The RPC service's forwarding: one generic function per service, from tarpc
   request to cq request.
 
 Mapping flat methods with owned arguments onto `Controller`/`Reactor`/
@@ -641,9 +642,20 @@ tests are interchangeable, as design.md §2.2 says today. A new method is
 added in its table and in the trait; the compiler then points at each
 adapter that needs it.
 
+**Crates.**
+
+| Crate | Content | Used by |
+|---|---|---|
+| `chibio-cq` | lib: the transport (5.1–5.4), the macro, the service tables and the wire types, the cq clients and servers; no tokio, no tarpc | every process |
+| `chibio-rpc` | lib: the tarpc services and their async clients, generated from the same tables; bin `chibio-rpc`: the RPC service | the web, `chibioctl`, the RPC service |
+
+Each table is a `macro_rules!` list that both crates expand: `chibio-cq`
+into the cq side, `chibio-rpc` into the tarpc side. So the list exists
+once, and the control processes don't link tarpc or tokio.
+
 **Values JSON can't carry.** MessagePack can carry NaN and infinity; JSON
 can't. The round-trip tests cover what crosses both transports, and the
-gateway refuses a non-finite float it can't send on, with a clear error.
+RPC service refuses a non-finite float it can't send on, with a clear error.
 
 ## 6. The datastore
 
@@ -748,21 +760,21 @@ These go away:
 * in the web: the per-second `status`, `variables` and `variable_updates`
   on every reactor.
 
-## 7. Outside clients: the gateway and the web
+## 7. Outside clients: the RPC service and the web
 
-### 7.1 `chibio-gateway`
+### 7.1 `chibio-rpc`
 
 A small process that serves today's tarpc services, generated (5.6), on its
 own tokio runtime:
 * `control.json.sock`: the supervisor;
 * `hal.json.sock`: the HAL;
 * `reactors.json.sock`: every reactor. Each method gets the device as an
-  extra argument, so the gateway needs no socket per reactor, and no
+  extra argument, so the RPC service needs no socket per reactor, and no
   client needs the reactor list to open one.
 
 Every call is forwarded over a `CqMux` to the `.ext.sock` listener of the
 process that serves it (section 4), with the caller's absolute deadline
-(5.2). The gateway learns the reactors' sockets from the supervisor's
+(5.2). The RPC service learns the reactors' sockets from the supervisor's
 `list_reactors`, kept for 1 s as the web does today. It holds no other
 state.
 
@@ -773,29 +785,29 @@ It adds one service, `Locate`:
 That is how the draft's "information about where the database is
 located" reaches clients.
 
-**The scripts: a deviation from the draft.** The draft says the gateway
+**The scripts: a deviation from the draft.** The draft says the RPC service
 gives the scripts' location the same way. But the script library is more
 than files: listing it compiles each script for its declarations (titles,
 variables). That is the supervisor's `library` call (collector proposal
-§3.8, the user's decision), and the gateway forwards it like any call.
+§3.8, the user's decision), and the RPC service forwards it like any call.
 `locate` gives no script directories, so there aren't two answers to one
 question.
 
-* **Datastore calls.** The gateway doesn't forward reads to the datastore,
+* **Datastore calls.** The RPC service doesn't forward reads to the datastore,
   as the draft says. Clients subscribe to it directly (the socket is in
   `locate`) and read the database themselves.
 * **Where it runs.** It is started and adopted by the supervisor, like the
-  HAL. A gateway that is down only cuts off the outside: the stack runs
+  HAL. An RPC service that is down only cuts off the outside: the stack runs
   on.
 * **Load limits.** It runs in the web's scheduling class (priorities
   report layer 1: nice, autogroup), so outside load is held back before it
   reaches the stack. Towards the stack it allows at most 30 requests in
   flight per target. A burst of outside calls therefore never fills a cq
   buffer. On the tarpc side, tarpc's limit of 32 in flight per connection
-  still applies between the web and the gateway, so the web keeps its
+  still applies between the web and the RPC service, so the web keeps its
   guards (`backend.rs`), unchanged.
 * **The urgent lane.** Switch-off calls (class `safety`, or `always` with
-  `Thread`) bypass the gateway's limits. On the cq side they use their own
+  `Thread`) bypass the RPC service's limits. On the cq side they use their own
   connection per target, so they never wait behind a full ordinary
   connection. Ordinary and urgent calls are therefore not ordered against
   each other (5.4, "Order").
@@ -803,7 +815,7 @@ question.
 ### 7.2 The web
 
 * **Commands** (set a variable, manual control, activate, measure, join,
-  experiments, time) go to the gateway as today. The tarpc client is
+  experiments, time) go to the RPC service as today. The tarpc client is
   generated, and the routes are unchanged.
 * **History and records**: read-only from the databases, through
   `chibio-store-read`, the reader rules of design.md §7.11, and the
@@ -819,20 +831,20 @@ question.
   - it hands them to the tokio broadcast that exists today.
 
   The per-second poller (`stream.rs`) goes. The supervisor's `health` and
-  the reactor list stay a poll through the gateway, every 2 s, or come
+  the reactor list stay a poll through the RPC service, every 2 s, or come
   through the board (Q3).
-* **Manual sessions.** The keep-alive every 3 s goes through the gateway's
+* **Manual sessions.** The keep-alive every 3 s goes through the RPC service's
   urgent lane, as today.
 
 ### 7.3 `chibioctl`
 
-`chibioctl` talks to the gateway; its commands are unchanged. Two
+`chibioctl` talks to the RPC service; its commands are unchanged. Two
 exceptions:
 * `chibioctl history`, `records` and `updates` read the database (with
   `--data-dir`, as `export` does) plus the subscription.
 * `chibioctl watch` (new) prints the subscription.
 
-When the gateway is down, `chibioctl --direct` uses the cq clients
+When the RPC service is down, `chibioctl --direct` uses the cq clients
 directly. That is for diagnosis on the device, as `chibio-hal-client` is
 today. See Q2.
 
@@ -844,7 +856,7 @@ today. See Q2.
 | reactor | 2 tokio workers, helper runtime, blocking pool, `api-hal` per lifecycle call, coordinator, adapters, scripts, measure, script-completions, shutdown | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls (the stops), coordinator, adapters, scripts, measure, script-completions, `ds-send` (records and state to the datastore), shutdown |
 | supervisor | 2 tokio workers, helper, blocking pool, sup-* | `cq-dispatch`, `cq-dispatch-ext`, 2 `cq-worker`, `Thread` calls, sup-* |
 | datastore | — | `cq-dispatch`, `cq-dispatch-ext`, `cq-worker`, committer |
-| gateway | — | tokio (2 workers) |
+| RPC service | — | tokio (2 workers) |
 | web | tokio | tokio, live thread |
 
 There is no tokio left in the HAL, the reactors, the supervisor or the
@@ -896,20 +908,20 @@ datastore. The reactor keeps `tokio::signal` only for SIGTERM; a
    reactor share one connection. Here they have about ten. Requests on
    different connections were never ordered, but on one shared
    connection they were at least read in the order they were sent. The
-   adapters are unaffected (`StepLock`); other callers and the gateway's
+   adapters are unaffected (`StepLock`); other callers and the RPC service's
    two lanes are (5.4, "Order").
 6. **Worker pools can be starved.** A pool of two can be held by two long
    calls. Calls that must not wait therefore have their own class,
    `Thread` (5.4). A misclassified method is a new way for a stop to be
    delayed, so the classification is part of the contract and reviewed in
    WP0.
-7. **More processes.** The datastore and the gateway are two more processes
+7. **More processes.** The datastore and the RPC service are two more processes
    to supervise, adopt and restart: about 3–5 MB RSS each on a 483 MB
    board, two more binaries in the small flash (about 1 GB free), and two
    more crash scenarios. The datastore is a single point of data loss: up
    to one commit interval of all reactors (collector proposal §6.2,
    accepted by the user).
-8. **An extra hop for the web's commands:** web → gateway → reactor.
+8. **An extra hop for the web's commands:** web → RPC service → reactor.
    Estimated +0.5–1 ms on the device; invisible next to HTTP.
 9. **Message size.** Bodies above 64 KiB travel in fragments, and above
    4 MiB not at all, where tarpc accepted anything in one frame. Large
@@ -941,12 +953,12 @@ What it avoids from today:
 | Aspect | Today | After | |
 |---|---|---|---|
 | Transport code we own | glue around tarpc (~1800 lines, three hand-kept method lists) | `chibio-cq` (~2500) plus the macro (~300) and hand-written adapters, one method list | larger; more of it is real logic |
-| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the gateway and web only; `rmp-serde` | fewer moving parts on the control path |
+| Third-party RPC | tarpc (pinned pre-1.0), tokio-serde, tokio in every process | tarpc and tokio in the RPC service and web only; `rmp-serde` | fewer moving parts on the control path |
 | Threads in the HAL per request | 1 (blocking or safety) + 2 tokio hops | 0 for hot calls; 1 for `Worker`/`Thread` calls | simpler |
 | Ways a request can be in flight | tokio task, blocking-pool thread, safety thread, executor queue | executor queue, worker, own thread | about the same, but explicit per method |
-| Processes | supervisor, HAL, N reactors, web | + datastore, + gateway | more |
+| Processes | supervisor, HAL, N reactors, web | + datastore, + RPC service | more |
 | Data paths | reactor ⇄ SQLite, reactor → web via polling | reactor → datastore → SQLite → web, datastore → web | different, not simpler: the collector proposal's trade-off |
-| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + gateway down, + hello mismatch, + seq gaps, + fragments, + `ENOBUFS` | more |
+| Failure cases to test | today's | + `EAGAIN` closes, + datastore down, + RPC service down, + hello mismatch, + seq gaps, + fragments, + `ENOBUFS` | more |
 
 **Overall:**
 * **Code:** a little larger.
@@ -962,11 +974,11 @@ What it avoids from today:
 
 **Order.** The review's advice (section 13) is taken:
 * **Phase A** adds the command queue, the datastore and the web's
-  subscription. The reactors still serve tarpc, and there is no gateway.
+  subscription. The reactors still serve tarpc, and there is no RPC service.
   This removes the polling, the measured cost, and exercises the new
   transport off the safety path.
 * **Phase B** then moves the HAL, the reactors and the supervisor to the
-  command queue and adds the gateway.
+  command queue and adds the RPC service.
 
 One large change at a time, each measured.
 
@@ -1153,7 +1165,7 @@ Done when:
 * CPU at idle is lower (the polling is gone);
 * the flash writes are not higher.
 
-### Phase B: the stack on the command queue, and the gateway
+### Phase B: the stack on the command queue, and the RPC service
 
 **WP3 HAL on cq.** Opus.
 * `HalCore`:
@@ -1182,25 +1194,25 @@ HAL until WP3 lands.
     replacing the `api-hal` threads and the `off_runtime` helper;
   - signals without tokio.
 * Supervisor: its server and clients over cq; spawning and adopting the
-  gateway.
+  RPC service.
 * Done when: `chibio-control/tests/rpc.rs` and the supervisor unit tests
   pass.
 
-**WP7 gateway.** Opus. After WP2.
-* `chibio-gateway`:
+**WP7 RPC service.** Opus. After WP2.
+* `chibio-rpc`:
   - the generated tarpc servers over `CqMux` clients;
   - `reactors.json.sock` with the device argument;
   - `locate`;
   - the in-flight limits and the urgent lane;
   - the absolute deadline from the tarpc request;
   - adoption by the supervisor.
-* The web and `chibioctl` point at the gateway's sockets; their commands
+* The web and `chibioctl` point at the RPC service's sockets; their commands
   and routes are unchanged. `chibioctl --direct` (Q2).
 * Tests:
-  - `chibio-web/tests` against fakes served over cq through the gateway;
-  - the gateway stopped (`SIGSTOP`) with a `manual_set` buffered: it
+  - `chibio-web/tests` against fakes served over cq through the RPC service;
+  - the RPC service stopped (`SIGSTOP`) with a `manual_set` buffered: it
     expires;
-  - the gateway killed while the web streams.
+  - the RPC service killed while the web streams.
 
 **WP9b stack tests for phase B.**
 * All T2 suites again.
@@ -1210,7 +1222,7 @@ HAL until WP3 lands.
     connection, reconnect without a storm);
   - a reactor with a long `measure` in both workers while a stop arrives.
 
-**WP11b deploy.** The gateway in the deploy and campaign scripts, as
+**WP11b deploy.** The RPC service in the deploy and campaign scripts, as
 WP11a.
 
 **WP10 docs.** Sonnet, checked by the coordinating session. Through both
@@ -1262,16 +1274,16 @@ WP10 alongside both phases
     way to cut power to every reactor.
   - **Proposed:** keep the watchdog in the HAL, unchanged; no new link
     and no new gate condition (section 4).
-* **Q2 Gateway.**
+* **Q2 RPC service.**
   - **A process of its own (proposed),** as the draft asks: it keeps
     outside load away from the supervisor and survives a supervisor
     restart. Running it inside the supervisor would save a process and a
     hop.
-  - **Or no gateway:** the web and `chibioctl` could speak cq directly to
+  - **Or no RPC service:** the web and `chibioctl` could speak cq directly to
     the `.ext.sock` listeners. They are Rust. That drops a process and a
     hop, but outside clients would then use the stack's protocol, against
     the draft.
-  - **`chibioctl --direct`** for diagnosis when the gateway is down:
+  - **`chibioctl --direct`** for diagnosis when the RPC service is down:
     proposed yes.
 * **Q3 Supervisor health on the board.** Should the supervisor publish
   its health and the reactor list to the datastore? The web would then
@@ -1283,7 +1295,7 @@ WP10 alongside both phases
   on the device.
 * **Q5 Order of work.** Phase A (transport, datastore, subscription) first,
   measured on the device-sim before phase B (HAL, reactors, supervisor,
-  gateway): proposed. Or the draft's order, the HAL path first?
+  RPC service): proposed. Or the draft's order, the HAL path first?
 * **Q6 Stale-on fix.** Add the per-lease sequence number of the open issue
   to the HAL now that the header is ours? It would add a rejection case to
   the HAL ("stale request"), which is why it isn't part of this proposal.
@@ -1308,7 +1320,7 @@ deadlines), but it wasn't ready for sign-off.
 | B4 | 512 KiB datagrams need large contiguous kernel memory | 64 KiB messages with fragments up to 4 MiB; `ENOBUFS` means not delivered (5.1) |
 | B5 | `Inline` handlers weren't lock-free: reactor `status` waits for `host.inner` across compiles | strict rules; `status`, `script_state` and `validate_config` are `Worker`; WP0 lists every `Inline` handler's locks (5.4) |
 | I1 | The stale-on fix was claimed too broadly | narrowed; the per-lease sequence number is Q6 (5.4) |
-| I2 | The tarpc leg rebuilds fresh deadlines in the gateway | the absolute deadline is carried over tarpc too (5.2, 5.6) |
+| I2 | The tarpc leg rebuilds fresh deadlines in the RPC service | the absolute deadline is carried over tarpc too (5.2, 5.6) |
 | I3 | `thread_local::ThreadLocal` neither closes connections at thread exit nor protects a reused thread id | `std::thread_local!`, stale replies discarded, `SOCK_CLOEXEC` (5.1, 5.3) |
 | I4 | `EAGAIN` on a call connection practically can't happen; the "not delivered" benefit was oversold | corrected; buffers sized per link (5.1, 5.3) |
 | I5 | Responder and fd lifetime | `Arc<Conn>` with `OwnedFd`, removed from `epoll` at shutdown (5.4) |
@@ -1316,8 +1328,8 @@ deadlines), but it wasn't ready for sign-off.
 | I7 | Pushing the backlog at subscription start can livelock; no `committed` item; no history without a live thread | catch-up pulled with `recent`, only live items pushed; new items; committer rule (6.1) |
 | I8 | Dispatcher priority not addressed | two listeners and dispatchers; priorities stated (section 4, 5.4) |
 | I9 | The 37× factor doesn't carry over; phase A's success test was wrong | measurement caveats; the V0 device spike; success criteria per phase (section 3, 11) |
-| I10 | Plan gaps: the gateway isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
-| minor | The protocol hash is redundant; per-reactor gateway sockets need the reactor list; `locate.script_dirs` duplicates `library`; NaN in JSON; `MSG_NOSIGNAL` and errno handling | each taken (5.1, 5.2, 5.6, 7.1) |
+| I10 | Plan gaps: the RPC service isn't mechanical, sizing too low, deploy and budget missing, coordination with the priorities work, missing tests | Opus for WP7; the macro generates the wire layer only; new estimates; WP11 deploy; WP0 coordination; the missing tests in WP1, WP3, WP7, WP9 |
+| minor | The protocol hash is redundant; per-reactor RPC service sockets need the reactor list; `locate.script_dirs` duplicates `library`; NaN in JSON; `MSG_NOSIGNAL` and errno handling | each taken (5.1, 5.2, 5.6, 7.1) |
 
 ### Suggestions taken over unchanged
 
