@@ -13,7 +13,7 @@ use chibio_api::hal::*;
 use chibio_api::ids::*;
 use chibio_api::safety::HeaterLockReason;
 use chibio_api::vars::{VarType, Value};
-use chibio_rpc::client::{ClientOptions, HalClient, ReactorClient, SupervisorClient};
+use chibio_rpc::client::{AsyncReactorClient, AsyncSupervisorClient, ClientOptions, HalClient};
 use chibio_rpc::deadlines;
 use common::*;
 
@@ -64,8 +64,8 @@ fn domain_errors_are_preserved_exactly() {
     let _s2 = h.start_reactor(&rc);
     let _s3 = h.start_supervisor(&sup);
     let hc = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    let rcl = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    let sc = SupervisorClient::with_runtime(h.control_path(), h.rt.handle());
+    let rcl = AsyncReactorClient::new(h.reactor_path());
+    let sc = AsyncSupervisorClient::new(h.control_path());
 
     for e in all_hal_errors() {
         hal.beh.set_error(Some(e.clone()));
@@ -76,10 +76,10 @@ fn domain_errors_are_preserved_exactly() {
     for e in all_control_errors() {
         rc.beh.set_error(Some(e.clone()));
         sup.beh.set_error(Some(e.clone()));
-        assert_eq!(rcl.ping().unwrap_err(), e);
-        assert_eq!(rcl.deactivate_all().unwrap_err(), e);
-        assert_eq!(sc.time_status().unwrap_err(), e);
-        assert_eq!(sc.end_experiment().unwrap_err(), e);
+        assert_eq!(h.rt.handle().block_on(rcl.ping()).unwrap_err(), e);
+        assert_eq!(h.rt.handle().block_on(rcl.deactivate_all()).unwrap_err(), e);
+        assert_eq!(h.rt.handle().block_on(sc.time_status()).unwrap_err(), e);
+        assert_eq!(h.rt.handle().block_on(sc.end_experiment()).unwrap_err(), e);
     }
     // the connection is still healthy afterwards
     hal.beh.set_error(None);
@@ -150,12 +150,12 @@ fn nothing_listening_is_unavailable() {
     let hc = HalClient::with_runtime(h.hal_path(), h.rt.handle());
     let e = hc.health(None).unwrap_err();
     assert!(matches!(e, HalError::Unavailable { .. }), "{e:?}");
-    let rcl = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    assert!(matches!(rcl.ping().unwrap_err(), ControlError::Unavailable { .. }));
+    let rcl = AsyncReactorClient::new(h.reactor_path());
+    assert!(matches!(h.rt.handle().block_on(rcl.ping()).unwrap_err(), ControlError::Unavailable { .. }));
     // a stale socket file (nobody accepting) as well
     let stale = sock_stale(&h.control_path());
-    let sc = SupervisorClient::with_runtime(stale, h.rt.handle());
-    assert!(matches!(sc.time_status().unwrap_err(), ControlError::Unavailable { .. }));
+    let sc = AsyncSupervisorClient::new(stale);
+    assert!(matches!(h.rt.handle().block_on(sc.time_status()).unwrap_err(), ControlError::Unavailable { .. }));
     assert!(t.elapsed() < Duration::from_secs(5));
 }
 
@@ -231,27 +231,37 @@ fn reactor_and_supervisor_clients_reconnect_too() {
     let h = Harness::new();
     let rc = FakeReactorControl::new();
     let srv = h.start_reactor(&rc);
-    let client = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    assert!(client.ping().is_ok());
+    let client = AsyncReactorClient::new(h.reactor_path());
+    assert!(h.rt.handle().block_on(client.ping()).is_ok());
     srv.shutdown();
-    assert!(matches!(client.ping().unwrap_err(), ControlError::Unavailable { .. }));
+    assert!(matches!(h.rt.handle().block_on(client.ping()).unwrap_err(), ControlError::Unavailable { .. }));
     let _srv = h.start_reactor(&FakeReactorControl::new());
-    assert!(client.ping().is_ok());
+    assert!(h.rt.handle().block_on(client.ping()).is_ok());
+
+    let sup = FakeSupervisor::new();
+    let srv = h.start_supervisor(&sup);
+    let client = AsyncSupervisorClient::new(h.control_path());
+    assert!(h.rt.handle().block_on(client.time_status()).is_ok());
+    srv.shutdown();
+    assert!(matches!(h.rt.handle().block_on(client.time_status()).unwrap_err(), ControlError::Unavailable { .. }));
+    let _srv = h.start_supervisor(&FakeSupervisor::new());
+    assert!(h.rt.handle().block_on(client.time_status()).is_ok());
 }
 
 #[test]
-fn handler_panic_is_internal_and_server_survives() {
+fn handler_panic_is_reported_and_server_survives() {
     let h = Harness::new();
     let rc = FakeReactorControl::new();
     let _srv = h.start_reactor(&rc);
-    let client = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    assert!(client.ping().is_ok());
+    let client = AsyncReactorClient::new(h.reactor_path());
+    assert!(h.rt.handle().block_on(client.ping()).is_ok());
     rc.beh.panic.store(true, Ordering::SeqCst);
-    match client.status().unwrap_err() {
-        ControlError::Internal { message } => assert!(message.contains("fake handler panic"), "{message}"),
+    // The command queue answers a panicked handler with `refused: dropped`.
+    match h.rt.handle().block_on(client.status()).unwrap_err() {
+        ControlError::Unavailable { message } => assert!(message.contains("Dropped"), "{message}"),
         e => panic!("{e:?}"),
     }
-    assert!(client.ping().is_ok());
+    assert!(h.rt.handle().block_on(client.ping()).is_ok());
 
     let hal = FakeHal::new();
     let _s = h.start_hal(&hal);
@@ -259,6 +269,26 @@ fn handler_panic_is_internal_and_server_survives() {
     hal.beh.panic.store(true, Ordering::SeqCst);
     assert!(matches!(hc.scan().unwrap_err(), HalError::Internal { .. }));
     assert!(hc.scan().is_ok());
+}
+
+/// Many calls in flight on one multiplexed connection, from concurrent
+/// tasks: each gets its own answer.
+#[test]
+fn many_calls_in_flight_on_one_reactor_connection() {
+    let h = Harness::new();
+    let rc = FakeReactorControl::new();
+    let _srv = h.start_reactor(&rc);
+    let client = AsyncReactorClient::new(h.reactor_path());
+    h.rt.handle().block_on(async {
+        let mut tasks = Vec::new();
+        for i in 0..50i64 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move { c.set_variable(vn("a.b"), Value::Int(i)).await }));
+        }
+        for (i, t) in tasks.into_iter().enumerate() {
+            assert_eq!(t.await.unwrap().unwrap(), Value::Int(i as i64));
+        }
+    });
 }
 
 #[test]
@@ -374,35 +404,15 @@ fn blocking_facade_works_inside_tokio_contexts() {
     assert!(client.health(None).is_ok());
 }
 
-/// A server handler (on the blocking pool) that calls another server through
-/// a blocking facade sharing the same runtime: the reactor process pattern
-/// (ReactorControl handler → HalClient).
-#[test]
-fn blocking_facade_inside_a_handler() {
-    let h = Harness::new();
-    let hal = FakeHal::new();
-    let _hal_srv = h.start_hal(&hal);
-    let rc = FakeReactorControl::new();
-    let hal_client = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    *rc.on_ping.lock().unwrap() = Some(Box::new(move || {
-        hal_client.health(None).map(|_| ()).map_err(ControlError::from)
-    }));
-    let _rc_srv = h.start_reactor(&rc);
-    let client = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    for _ in 0..5 {
-        client.ping().unwrap();
-    }
-}
-
 #[test]
 fn value_variants_keep_their_type() {
     // Value is serialised untagged: make sure 3.0 stays a float and 3 an int
     let h = Harness::new();
     let rc = FakeReactorControl::new();
     let _srv = h.start_reactor(&rc);
-    let client = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
-    assert_eq!(client.set_variable(&vn("a.b"), Value::Float(3.0)).unwrap(), Value::Float(3.0));
-    assert_eq!(client.set_variable(&vn("a.b"), Value::Int(3)).unwrap(), Value::Int(3));
+    let client = AsyncReactorClient::new(h.reactor_path());
+    assert_eq!(h.rt.handle().block_on(client.set_variable(vn("a.b"), Value::Float(3.0))).unwrap(), Value::Float(3.0));
+    assert_eq!(h.rt.handle().block_on(client.set_variable(vn("a.b"), Value::Int(3))).unwrap(), Value::Int(3));
 }
 
 // ---------------------------------------------------------------------------

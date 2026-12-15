@@ -246,11 +246,11 @@ dependencies = [
  "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
- "chibio-rpc",
  "chibio-sim",
  "chibio-store-read",
  "clap",
  "hex",
+ "libc",
  "rhai",
  "rusqlite",
  "serde",
@@ -258,7 +258,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "tokio",
  "tracing",
 ]
 
@@ -334,6 +333,7 @@ name = "chibio-rpc"
 version = "0.1.0"
 dependencies = [
  "chibio-api",
+ "chibio-cq",
  "futures",
  "libc",
  "serde",
@@ -379,14 +379,12 @@ dependencies = [
  "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
- "chibio-rpc",
  "chibio-store-read",
  "clap",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
  "tracing",
 ]
 
@@ -400,7 +398,6 @@ dependencies = [
  "chibio-cq",
  "chibio-datalogger",
  "chibio-hal-core",
- "chibio-rpc",
  "chibio-sim",
  "chibio-store-read",
  "clap",

@@ -26,7 +26,8 @@ use chibio_api::hal::{Controller, HalAdmin, Reactor};
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
 use chibio_api::vars::{Value, VarName};
 use chibio_cq::services::hal::HalClient;
-use chibio_rpc::client::{ReactorClient, SupervisorClient};
+use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
+use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -470,7 +471,7 @@ struct Ctx {
 
 impl Ctx {
     fn sup(&self) -> SupervisorClient {
-        SupervisorClient::new(chibio_rpc::control_socket(&self.socket_dir))
+        SupervisorClient::new(supervisor_wire::ext_socket_path(&self.socket_dir), "chibioctl")
     }
     fn hal(&self) -> HalClient {
         HalClient::new(chibio_cq::services::hal::ext_socket_path(&self.socket_dir), "chibioctl")
@@ -510,10 +511,7 @@ impl Ctx {
 
     fn reactor(&self, s: &str) -> Result<ReactorClient> {
         let id = self.device(s)?;
-        Ok(ReactorClient::new(chibio_rpc::reactor_socket(
-            &self.socket_dir,
-            &id,
-        )))
+        Ok(ReactorClient::new(reactor_wire::ext_socket_path(&self.socket_dir, &id), "chibioctl"))
     }
 
     fn print<T: serde::Serialize>(&self, v: &T, human: impl FnOnce()) -> Result<()> {

@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::hal::{Controller, HalAdmin};
 use chibio_api::ids::LeaseId;
-use chibio_rpc::client::{HalClient, ReactorClient};
-use chibio_api::control::ReactorControl;
+use chibio_rpc::client::HalClient;
 use common::*;
 
 fn bench(name: &str, n: usize, mut f: impl FnMut()) -> Duration {
@@ -45,11 +44,8 @@ fn bench(name: &str, n: usize, mut f: impl FnMut()) -> Duration {
 fn call_latency() {
     let h = Harness::new();
     let hal = FakeHal::new();
-    let rc = FakeReactorControl::new();
     let _s1 = h.start_hal(&hal);
-    let _s2 = h.start_reactor(&rc);
     let hc = HalClient::with_runtime(h.hal_path(), h.rt.handle());
-    let rcl = ReactorClient::with_runtime(h.reactor_path(), h.rt.handle());
     let r = hc.reactor(&m0());
     let n = if cfg!(debug_assertions) { 300 } else { 2000 };
 
@@ -68,16 +64,6 @@ fn call_latency() {
         hc.health(None).unwrap();
     });
     bench("HAL all_off()", n, || hc.all_off(&m0()).unwrap());
-    bench("Reactor ping()", n, || {
-        rcl.ping().unwrap();
-    });
-    bench("Reactor variables() (4 vars)", n, || {
-        rcl.variables().unwrap();
-    });
-    bench("Reactor status()", n, || {
-        rcl.status().unwrap();
-    });
-
     // throughput with 4 concurrent callers on one connection
     let threads = 4;
     let per = n / 2;

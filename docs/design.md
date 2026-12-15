@@ -125,7 +125,7 @@ one arrow for it.
 |---|---|---|---|
 | `chibio-clock` | lib | `Clock` trait, `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, record and checkpoint types, `ClockTrust`. No implementations | clock |
-| `chibio-rpc` | lib | tarpc service definitions, socket paths and binding, servers, reconnecting clients, blocking facades, deadlines, error mapping, pid lock | api |
+| `chibio-rpc` | lib | the HAL over tarpc (service definition, server, reconnecting clients, blocking facades), async command-queue clients of the reactors and the supervisor, deadlines, error mapping | api, cq |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
@@ -207,6 +207,14 @@ the traits in `crates/chibio-api/src/control.rs`; sections 5 and 6 below
 explain what they do.
 
 ### 3.2 Transport
+
+> **Redesign in progress** (docs/proposal-rpc-redesign.md). The HAL, the
+> reactors and the supervisor are served over the command queue
+> (`chibio-cq`, SOCK_SEQPACKET; tables in docs/rpc-methods.md); the reactor
+> and the supervisor link no tokio. The outside clients (web, `chibioctl`)
+> reach the reactors and the supervisor on their `.ext.sock` sockets
+> (`chibio-rpc`'s `CqMux` clients). The tarpc description below still holds
+> for the HAL's tarpc front in `chibio-rpc` until WP7.
 
 * [tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
   sockets, length-delimited frames, **JSON** codec. Messages are the serde
@@ -1138,7 +1146,7 @@ applies the clock corrections of section 8.4; `epoch` is as in the CSV export.
 * **Ownership is by rows.** A reactor process writes only rows of its own
   device; the supervisor writes the `experiment` row and `devices.name`.
   That there is one process per device is ensured by the reactor's lock
-  file (`chibio_rpc::reactor_lock`), not by the database.
+  file (`chibio_cq::services::reactor::lock_path`), not by the database.
 * **The join list is the `devices` table.** A device has joined when its
   row has a `joined_at`, written by the reactor's first commit. The
   supervisor may insert a row earlier to name a device.

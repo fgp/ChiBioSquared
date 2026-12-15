@@ -50,7 +50,7 @@ impl Config {
     /// The stack's sockets in `socket_dir`, default timings.
     pub fn in_dir(socket_dir: &Path) -> Config {
         Config {
-            supervisor_socket: chibio_rpc::control_socket(socket_dir),
+            supervisor_socket: chibio_cq::services::supervisor::ext_socket_path(socket_dir),
             datalogger_socket: chibio_cq::services::datalogger::socket_path(socket_dir),
             web_root: None,
             linger: live::LINGER,

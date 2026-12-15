@@ -13,7 +13,6 @@ chibio-control = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-datalogger = { workspace = true }
 chibio-hal-core = { workspace = true }
-chibio-rpc = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
 chibio-sim = { workspace = true }

@@ -1,15 +1,18 @@
 //! # chibio-rpc — tarpc wiring (docs/design.md, "Communication")
 //!
-//! Carries the `chibio-api` service traits (`Controller`, `Reactor`,
-//! `HalAdmin`, `ReactorControl`, `ControlService`) over tarpc on Unix sockets
-//! with the JSON codec.
+//! Carries the HAL's `chibio-api` service traits (`Controller`, `Reactor`,
+//! `HalAdmin`) over tarpc on Unix sockets with the JSON codec, and gives the
+//! outside clients (web, `chibioctl`) async clients of the reactors and the
+//! supervisor over the command queue (`client::AsyncReactorClient`,
+//! `client::AsyncSupervisorClient`, multiplexed `CqMux` connections to their
+//! `.ext.sock` sockets). WP7 turns this crate into the manager.
 //!
 //! | Module | Contents |
 //! |---|---|
-//! | [`service`] | the tarpc service definitions (`HalService`, `ReactorService`, `SupervisorService`) |
+//! | [`service`] | the tarpc service definition (`HalService`) |
 //! | [`sock`] | binding sockets (directory, stale socket removal, permissions) |
 //! | [`server`] | serving `Arc<dyn Trait>` implementations (blocking code runs on `spawn_blocking`) |
-//! | [`client`] | reconnecting async clients and blocking facades that implement the sync traits |
+//! | [`client`] | reconnecting async clients (tarpc HAL; reactors and supervisor over cq) and the HAL's blocking facades |
 //! | [`runtime`] | the per-process RPC tokio runtime |
 //! | [`error`] | transport error to `HalError` / `ControlError` mapping |
 //!
@@ -28,11 +31,8 @@ pub mod sock;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chibio_api::ids::DeviceId;
 
-pub use service::{
-    HalService, HalServiceClient, ReactorService, ReactorServiceClient, SupervisorService, SupervisorServiceClient,
-};
+pub use service::{HalService, HalServiceClient};
 
 /// Resolves the socket directory: `explicit` (a `--socket-dir` argument) if
 /// given, else `$CHIBIO_SOCKET_DIR`, else [`DEV_SOCKET_DIR`].
@@ -65,24 +65,6 @@ pub const SOCKET_DIR_ENV: &str = "CHIBIO_SOCKET_DIR";
 /// `<dir>/hal.sock` — served by `chibio-hal`.
 pub fn hal_socket(dir: &Path) -> PathBuf {
     dir.join("hal.sock")
-}
-
-/// `<dir>/control.sock` — served by `chibio-supervisor`.
-pub fn control_socket(dir: &Path) -> PathBuf {
-    dir.join("control.sock")
-}
-
-/// `<dir>/reactor-<device-id>.sock` — served by `chibio-reactor --device <id>`.
-pub fn reactor_socket(dir: &Path, device: &DeviceId) -> PathBuf {
-    dir.join(format!("reactor-{device}.sock"))
-}
-
-/// The lock file a `chibio-reactor` holds for its whole life (with its pid
-/// inside): at most one process per device touches its files, and the
-/// supervisor adopts the holder instead of spawning a second process
-/// ([`pidlock`]).
-pub fn reactor_lock(dir: &Path, device: &DeviceId) -> PathBuf {
-    dir.join(format!("reactor-{device}.lock"))
 }
 
 // ---------------------------------------------------------------------------
@@ -124,8 +106,6 @@ mod tests {
     #[test]
     fn socket_paths() {
         let d = Path::new(DEV_SOCKET_DIR);
-        let id = DeviceId::new("49163623021729157794").unwrap();
-        assert_eq!(reactor_socket(d, &id), Path::new("/tmp/chibio/reactor-49163623021729157794.sock"));
         assert_eq!(hal_socket(d), Path::new("/tmp/chibio/hal.sock"));
     }
 }

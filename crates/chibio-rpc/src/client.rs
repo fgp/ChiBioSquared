@@ -1,13 +1,14 @@
 //! Clients (docs/design.md, "Communication").
 //!
-//! Two layers:
-//! * **async clients** ([`AsyncHalClient`], [`AsyncReactorClient`],
-//!   [`AsyncSupervisorClient`]): one method per service method, owned
+//! The reactors and the supervisor are reached over the command queue
+//! ([`AsyncReactorClient`], [`AsyncSupervisorClient`], below, on their
+//! `.ext.sock` sockets); the HAL's tarpc clients remain:
+//! * **async clients** ([`AsyncHalClient`]): one method per service method, owned
 //!   arguments, returning the domain `Result`. They connect lazily, reconnect
 //!   after a transport failure, apply per-method deadlines and never retry a
 //!   call. Cheap to clone; clones share the connection.
-//! * **blocking facades** ([`HalClient`], [`HalClientReactor`],
-//!   [`ReactorClient`], [`SupervisorClient`]) that implement the sync traits
+//! * **blocking facades** ([`HalClient`], [`HalClientReactor`]) that
+//!   implement the sync traits
 //!   of `chibio-api` and are used from plain threads. They run the async
 //!   client on an RPC runtime and wait for the result. They are safe to call
 //!   from any thread, including RPC handlers on tokio's blocking pool: inside
@@ -37,11 +38,13 @@ use chibio_api::vars::{VarName, VarSnapshot, Value};
 use futures::future::BoxFuture;
 use tarpc::client::RpcError;
 use tarpc::tokio_serde::formats::Json;
+use chibio_cq::service::{CallOptions, CqCallError, TransportError};
+use chibio_cq::{CqError, CqMux, MonoNs};
 use tokio::runtime::Handle;
 
 use crate::deadlines::*;
 use crate::error::RpcErrorKind;
-use crate::service::{HalServiceClient, ReactorServiceClient, SupervisorServiceClient};
+use crate::service::HalServiceClient;
 
 /// Extra time the outer safety timeout allows beyond the call's deadline
 /// (tarpc normally reports the expiry itself).
@@ -105,8 +108,6 @@ macro_rules! impl_connect {
     };
 }
 impl_connect!(HalServiceClient);
-impl_connect!(ReactorServiceClient);
-impl_connect!(SupervisorServiceClient);
 
 struct State<C> {
     generation: u64,
@@ -313,50 +314,6 @@ impl AsyncHalClient {
             .call_total("wait_events", total, move |c, ctx| async move { c.wait_events(ctx, device, after_seq, max_wait).await })
             .await
     }
-}
-
-async_client! {
-    /// Async client of a reactor process (`reactor-<id>.sock`).
-    AsyncReactorClient, ReactorServiceClient, ControlError;
-    ping() -> PingInfo = DEFAULT;
-    status() -> ReactorStatus = DEFAULT;
-    variables() -> VarSnapshot = DEFAULT;
-    set_variable(name: VarName, value: Value) -> Value = DEFAULT;
-    manual_set(session: ManualSession, name: VarName, value: Value) -> Value = DEFAULT;
-    release_manual(session: ManualSession, resource: String) -> () = DEFAULT;
-    manual_keepalive(session: ManualSession) -> Vec<String> = DEFAULT;
-    script_state(script: String) -> serde_json::Map<String, serde_json::Value> = DEFAULT;
-    join(config: RunConfig) -> () = DEFAULT;
-    activate_script(name: String) -> () = DEFAULT;
-    deactivate_script(name: String) -> () = STOP;
-    deactivate_all() -> () = STOP;
-    validate_config(config: RunConfig) -> ConfigCheck = DEFAULT;
-    measure(request: MeasureRequest) -> MeasureResult = MEASURE;
-    join_experiment(experiment: ExperimentRef) -> () = STOP;
-    leave_experiment() -> () = STOP;
-}
-
-async_client! {
-    /// Async client of the supervisor (`control.sock`).
-    AsyncSupervisorClient, SupervisorServiceClient, ControlError;
-    rescan() -> Vec<DeviceSummary> = SCAN;
-    presence_ping() -> () = DEFAULT;
-    restart_reactor(device: DeviceId) -> () = DEFAULT;
-    time_status() -> TimeStatus = DEFAULT;
-    confirm_time(now: EpochMs) -> TimeStatus = DEFAULT;
-    set_reactor_name(device: DeviceId, name: Option<String>) -> () = DEFAULT;
-    create_experiment(request: CreateExperiment) -> ExperimentInfo = DEFAULT;
-    current_experiment() -> Option<ExperimentInfo> = DEFAULT;
-    list_experiments() -> Vec<ExperimentInfo> = DEFAULT;
-    end_experiment() -> ExperimentInfo = LONG;
-    set_experiment_notes(experiment: Option<String>, notes: String) -> ExperimentInfo = DEFAULT;
-    delete_experiment(experiment: String) -> () = DEFAULT;
-    experiment_state(experiment: Option<String>) -> ExperimentState = DEFAULT;
-    export_csv(request: ExportRequest) -> ExportResult = LONG;
-    library() -> Vec<LibraryEntry> = DEFAULT;
-    script_info(path: String) -> ScriptInfo = DEFAULT;
-    reset_fault(device: DeviceId) -> () = SCAN;
-    reset_heater_lock(device: DeviceId) -> () = DEFAULT;
 }
 
 // ---------------------------------------------------------------------------
@@ -591,163 +548,188 @@ impl Reactor for HalClientReactor {
     }
 }
 
-/// Blocking client of a reactor process: implements [`ReactorControl`].
+// ---------------------------------------------------------------------------
+// Command-queue clients (reactors, supervisor)
+// ---------------------------------------------------------------------------
+
+/// A lazily connected, reconnecting multiplexed command-queue connection
+/// ([`CqMux`]): many calls in flight on one socket. A connection that ended
+/// is replaced at the next call; a call is never repeated.
 #[derive(Clone)]
-pub struct ReactorClient {
-    inner: AsyncReactorClient,
-    rt: Handle,
+struct CqLink {
+    path: Arc<PathBuf>,
+    hello: Arc<chibio_cq::ClientOptions>,
+    conn: Arc<tokio::sync::Mutex<Option<Arc<CqMux>>>>,
+    options: Arc<CallOptions>,
 }
-facade_common!(ReactorClient, AsyncReactorClient);
 
-impl ReactorClient {
+impl CqLink {
+    fn new(path: PathBuf, service: &str, client_name: &str) -> Self {
+        let mut hello = chibio_cq::ClientOptions::new(service, client_name, chibio_cq::service::BUILD_VERSION);
+        hello.send_buffer = chibio_cq::sock::STREAM_BUFFER;
+        CqLink {
+            path: Arc::new(path),
+            hello: Arc::new(hello),
+            conn: Arc::default(),
+            options: Arc::default(),
+        }
+    }
 
-    fn run<T, Fut>(&self, f: impl FnOnce(AsyncReactorClient) -> Fut) -> ControlResult<T>
+    fn with_options(&self, options: CallOptions) -> Self {
+        CqLink { options: Arc::new(options), ..self.clone() }
+    }
+
+    /// The connection, (re)established if there is none or it ended. Waiting
+    /// for it counts against the call's deadline.
+    async fn mux<E: TransportError>(&self, method: &'static str, deadline: MonoNs) -> Result<Arc<CqMux>, E> {
+        let until = tokio::time::Instant::now() + deadline.remaining();
+        let timeout = || E::timeout(format!("{method}: connecting to {} timed out", self.path.display()));
+        let mut conn = tokio::time::timeout_at(until, self.conn.lock()).await.map_err(|_| timeout())?;
+        if let Some(m) = conn.as_ref().filter(|m| !m.is_closed()) {
+            return Ok(m.clone());
+        }
+        *conn = None;
+        let m = tokio::time::timeout_at(until, CqMux::connect(&self.path, &self.hello))
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|error| CqCallError::<E>::Transport { method, error }.into_domain())?;
+        let m = Arc::new(m);
+        *conn = Some(m.clone());
+        Ok(m)
+    }
+
+    /// One call with the absolute deadline `now + total`.
+    async fn call<Req, T, E>(&self, method: &'static str, command: u16, req: &Req, total: Duration) -> Result<T, E>
     where
-        T: Send + 'static,
-        Fut: Future<Output = ControlResult<T>> + Send + 'static,
+        Req: serde::Serialize,
+        T: serde::de::DeserializeOwned,
+        E: TransportError + serde::de::DeserializeOwned,
     {
-        block(&self.rt, f(self.inner.clone()))
+        let body =
+            chibio_cq::encode(req).map_err(|e| CqCallError::<E>::Codec { method, detail: e.to_string() }.into_domain())?;
+        let deadline = MonoNs::after(total);
+        let mux = self.mux::<E>(method, deadline).await?;
+        match mux.call(command, &body, deadline).await {
+            Ok(b) => chibio_cq::decode(&b)
+                .map_err(|e| CqCallError::<E>::Codec { method, detail: format!("reply: {e}") }.into_domain()),
+            Err(CqError::Domain(b)) => Err(chibio_cq::decode::<E>(&b).unwrap_or_else(|e| {
+                CqCallError::<E>::Codec { method, detail: format!("domain error: {e}") }.into_domain()
+            })),
+            Err(error) => Err(CqCallError::<E>::Transport { method, error }.into_domain()),
+        }
+    }
+
+    /// One one-way message.
+    async fn oneway<Req: serde::Serialize, E: TransportError>(
+        &self,
+        method: &'static str,
+        command: u16,
+        req: &Req,
+        total: Duration,
+    ) -> Result<(), E> {
+        let body =
+            chibio_cq::encode(req).map_err(|e| CqCallError::<E>::Codec { method, detail: e.to_string() }.into_domain())?;
+        let mux = self.mux::<E>(method, MonoNs::after(total)).await?;
+        mux.send_oneway(command, &body).map_err(|error| CqCallError::<E>::Transport { method, error }.into_domain())
     }
 }
 
-impl ReactorControl for ReactorClient {
-    fn ping(&self) -> ControlResult<PingInfo> {
-        self.run(|c| async move { c.ping().await })
-    }
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        self.run(|c| async move { c.status().await })
-    }
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        self.run(|c| async move { c.variables().await })
-    }
-    fn set_variable(&self, name: &VarName, value: Value) -> ControlResult<Value> {
-        let name = name.clone();
-        self.run(|c| async move { c.set_variable(name, value).await })
-    }
-    fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
-        let (session, name) = (session.clone(), name.clone());
-        self.run(|c| async move { c.manual_set(session, name, value).await })
-    }
-    fn release_manual(&self, session: &ManualSession, resource: &str) -> ControlResult<()> {
-        let (session, resource) = (session.clone(), resource.to_string());
-        self.run(|c| async move { c.release_manual(session, resource).await })
-    }
-    fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>> {
-        let session = session.clone();
-        self.run(|c| async move { c.manual_keepalive(session).await })
-    }
-    fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
-        let script = script.to_string();
-        self.run(|c| async move { c.script_state(script).await })
-    }
-    fn join(&self, config: RunConfig) -> ControlResult<()> {
-        self.run(|c| async move { c.join(config).await })
-    }
-    fn activate_script(&self, name: &str) -> ControlResult<()> {
-        let name = name.to_string();
-        self.run(|c| async move { c.activate_script(name).await })
-    }
-    fn deactivate_script(&self, name: &str) -> ControlResult<()> {
-        let name = name.to_string();
-        self.run(|c| async move { c.deactivate_script(name).await })
-    }
-    fn deactivate_all(&self) -> ControlResult<()> {
-        self.run(|c| async move { c.deactivate_all().await })
-    }
-    fn validate_config(&self, config: RunConfig) -> ControlResult<ConfigCheck> {
-        self.run(|c| async move { c.validate_config(config).await })
-    }
-    fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
-        self.run(|c| async move { c.measure(request).await })
-    }
-    fn join_experiment(&self, experiment: ExperimentRef) -> ControlResult<()> {
-        self.run(|c| async move { c.join_experiment(experiment).await })
-    }
-    fn leave_experiment(&self) -> ControlResult<()> {
-        self.run(|c| async move { c.leave_experiment().await })
-    }
+/// Generates an async command-queue client from a service table (the
+/// callback of `chibio_cq::reactor_methods!` and its siblings): one `async`
+/// method per row, with the row's arguments, returning the table's domain
+/// error. One-way rows send and return; `Listen` rows are left out. Rows
+/// with a per-lease sequence number send `seq` 0 (proposal 4.8: never
+/// refused, nothing checked).
+macro_rules! cq_async_client {
+    (
+        $(#[$cmeta:meta])* $client:ident, $wire:ident;
+        service $svc:ident { name: $sname:literal, error: $err:ty, types: [$($types:tt)*] $(,)? }
+        $(
+            $(#[$meta:meta])*
+            $id:literal $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $out:ty
+            [ $class:ident $(( $($cnote:tt)* ))? , $kind:ident $(( $($kspec:tt)* ))? , $dl:ident $(+ $dl2:ident)? $(, seq($seqarg:ident))? ]
+            ;
+        )*
+    ) => {
+        $(#[$cmeta])*
+        #[derive(Clone)]
+        pub struct $client {
+            link: CqLink,
+        }
+
+        impl $client {
+            /// A client of the server at `socket` (its `.ext.sock`).
+            /// Connects at the first call.
+            pub fn new(socket: impl Into<PathBuf>) -> Self {
+                $client { link: CqLink::new(socket.into(), $wire::SERVICE, "chibio-rpc") }
+            }
+
+            /// A client sharing this connection, with other deadline
+            /// overrides.
+            pub fn with_options(&self, options: CallOptions) -> Self {
+                $client { link: self.link.with_options(options) }
+            }
+
+            /// A client sharing this connection whose every call has the
+            /// deadline `deadline` (a per-method override still wins).
+            pub fn with_deadline(&self, deadline: Duration) -> Self {
+                let mut o = (*self.link.options).clone();
+                o.deadline = Some(deadline);
+                self.with_options(o)
+            }
+
+            /// The socket path.
+            pub fn socket(&self) -> &Path {
+                &self.link.path
+            }
+
+            $( cq_async_client!(@row $class [$($seqarg)?] [$wire] $err; $(#[$meta])* $name ( $($arg : $ty),* ) -> $out); )*
+        }
+    };
+    (@row Listen [$($s:ident)?] [$wire:ident] $err:ty; $(#[$meta:meta])* $name:ident ( $($arg:ident : $ty:ty),* ) -> $out:ty) => {};
+    (@row OneWay [$($s:ident)?] [$wire:ident] $err:ty; $(#[$meta:meta])* $name:ident ( $($arg:ident : $ty:ty),* ) -> $out:ty) => {
+        $(#[$meta])*
+        pub async fn $name(&self, $($arg: $ty),*) -> Result<(), $err> {
+            use $wire as w;
+            let req = cq_async_client!(@req [$($s)?] $name; $($arg),*);
+            let total = w::$name::deadline(&req, self.link.options.resolve(w::$name::NAME, None));
+            self.link.oneway(w::$name::NAME, w::$name::ID, &req, total).await
+        }
+    };
+    (@row $class:ident [$($s:ident)?] [$wire:ident] $err:ty; $(#[$meta:meta])* $name:ident ( $($arg:ident : $ty:ty),* ) -> $out:ty) => {
+        $(#[$meta])*
+        #[allow(clippy::too_many_arguments)]
+        pub async fn $name(&self, $($arg: $ty),*) -> Result<$out, $err> {
+            use $wire as w;
+            let req = cq_async_client!(@req [$($s)?] $name; $($arg),*);
+            let total = w::$name::deadline(&req, self.link.options.resolve(w::$name::NAME, None));
+            self.link.call(w::$name::NAME, w::$name::ID, &req, total).await
+        }
+    };
+    (@req [] $name:ident; $($arg:ident),*) => { w::$name::Request { $($arg),* } };
+    (@req [$s:ident] $name:ident; $($arg:ident),*) => { w::$name::Request { $($arg,)* seq: 0 } };
 }
 
-/// Blocking client of the supervisor: implements [`ControlService`].
-#[derive(Clone)]
-pub struct SupervisorClient {
-    inner: AsyncSupervisorClient,
-    rt: Handle,
-}
-facade_common!(SupervisorClient, AsyncSupervisorClient);
+mod cq_clients {
+    #![allow(unused_imports)]
+    use super::*;
+    use chibio_cq::services::prelude::*;
+    use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
 
-impl SupervisorClient {
+    chibio_cq::reactor_methods!(cq_async_client,
+        /// Async client of a reactor process over the command queue
+        /// (`reactor-<id>.ext.sock`), many calls in flight on one
+        /// connection. Methods and deadlines as in the reactor's table.
+        AsyncReactorClient, reactor_wire;);
 
-    fn run<T, Fut>(&self, f: impl FnOnce(AsyncSupervisorClient) -> Fut) -> ControlResult<T>
-    where
-        T: Send + 'static,
-        Fut: Future<Output = ControlResult<T>> + Send + 'static,
-    {
-        block(&self.rt, f(self.inner.clone()))
-    }
+    chibio_cq::supervisor_methods!(cq_async_client,
+        /// Async client of the supervisor over the command queue
+        /// (`control.ext.sock`). Methods and deadlines as in the
+        /// supervisor's table.
+        AsyncSupervisorClient, supervisor_wire;);
 }
 
-impl ControlService for SupervisorClient {
-    fn rescan(&self) -> ControlResult<Vec<DeviceSummary>> {
-        self.run(|c| async move { c.rescan().await })
-    }
-    fn presence_ping(&self) -> ControlResult<()> {
-        self.run(|c| async move { c.presence_ping().await })
-    }
-    fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
-        let device = device.clone();
-        self.run(|c| async move { c.restart_reactor(device).await })
-    }
-    fn time_status(&self) -> ControlResult<TimeStatus> {
-        self.run(|c| async move { c.time_status().await })
-    }
-    fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus> {
-        self.run(|c| async move { c.confirm_time(now).await })
-    }
-    fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()> {
-        let device = device.clone();
-        self.run(|c| async move { c.set_reactor_name(device, name).await })
-    }
-    fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        self.run(|c| async move { c.create_experiment(request).await })
-    }
-    fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
-        self.run(|c| async move { c.current_experiment().await })
-    }
-    fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
-        self.run(|c| async move { c.list_experiments().await })
-    }
-    fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
-        self.run(|c| async move { c.end_experiment().await })
-    }
-    fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
-        self.run(|c| async move { c.set_experiment_notes(experiment, notes).await })
-    }
-    fn delete_experiment(&self, experiment: String) -> ControlResult<()> {
-        self.run(|c| async move { c.delete_experiment(experiment).await })
-    }
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
-        self.run(|c| async move { c.experiment_state(experiment).await })
-    }
-    fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        self.run(|c| async move { c.export_csv(request).await })
-    }
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        self.run(|c| async move { c.library().await })
-    }
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        let path = path.to_string();
-        self.run(|c| async move { c.script_info(path).await })
-    }
-    fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
-        let device = device.clone();
-        self.run(|c| async move { c.reset_fault(device).await })
-    }
-    fn reset_heater_lock(&self, device: &DeviceId) -> ControlResult<()> {
-        let device = device.clone();
-        self.run(|c| async move { c.reset_heater_lock(device).await })
-    }
-}
+pub use cq_clients::{AsyncReactorClient, AsyncSupervisorClient};
 
 #[cfg(test)]
 mod tests {

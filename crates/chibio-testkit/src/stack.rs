@@ -52,7 +52,8 @@ use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{VarName, VarSnapshot};
 use chibio_clock::EpochMs;
 use chibio_cq::services::hal::HalClient;
-use chibio_rpc::client::{ReactorClient, SupervisorClient};
+use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
+use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 
 use crate::fault::Fault;
 use crate::inproc::std_scripts;
@@ -418,9 +419,9 @@ impl StackRig {
         let obs = opts.rpc_deadline;
         // The external socket, like `chibioctl hal`.
         let hal_path = chibio_cq::services::hal::ext_socket_path(sock.path());
-        let sup_path = chibio_rpc::control_socket(sock.path());
+        let sup_path = supervisor_wire::ext_socket_path(sock.path());
         let mut rig = StackRig {
-            sup_ctl: SupervisorClient::new(&sup_path).with_deadline(ctl),
+            sup_ctl: SupervisorClient::new(&sup_path, "stack-rig").with_deadline(ctl),
             hal: HalClient::new(&hal_path, "stack-rig/obs").with_deadline(obs),
             hal_ctl: HalClient::new(&hal_path, "stack-rig").with_deadline(ctl),
             opts,
@@ -469,7 +470,7 @@ impl StackRig {
             let mut l = rig.hal_ctl.devices().ok()?;
             l.sort_by_key(|d| d.slot);
             let up = l.iter().all(|d| {
-                ReactorClient::new(chibio_rpc::reactor_socket(rig.sock.path(), &d.device_id))
+                ReactorClient::new(reactor_wire::ext_socket_path(rig.sock.path(), &d.device_id), "stack-rig/obs")
                     .with_deadline(obs)
                     .status()
                     .is_ok()
@@ -478,9 +479,9 @@ impl StackRig {
         })?;
         rig.devices = list.iter().map(|d| d.device_id.clone()).collect();
         for d in &rig.devices {
-            let p = chibio_rpc::reactor_socket(rig.sock.path(), d);
-            rig.reactors_obs.push(ReactorClient::new(&p).with_deadline(obs));
-            rig.reactors_ctl.push(ReactorClient::new(&p).with_deadline(ctl));
+            let p = reactor_wire::ext_socket_path(rig.sock.path(), d);
+            rig.reactors_obs.push(ReactorClient::new(&p, "stack-rig/obs").with_deadline(obs));
+            rig.reactors_ctl.push(ReactorClient::new(&p, "stack-rig").with_deadline(ctl));
         }
         rig.safety = rig.hal_ctl.hal_info().map_err(|e| err("hal_info", e))?.safety;
         rig.sup_ctl
@@ -905,7 +906,7 @@ impl StackRig {
         // The reactors hold their lock files, the HAL serves its socket
         // (the supervisor has no `health` and `list_reactors` any more).
         for (i, d) in self.devices.iter().enumerate() {
-            if let Some(pid) = chibio_rpc::pidlock::holder(&chibio_rpc::reactor_lock(self.sock.path(), d)) {
+            if let Some(pid) = chibio_cq::pidlock::holder(&reactor_wire::lock_path(self.sock.path(), d)) {
                 self.pids.insert(format!("reactor{i}"), pid);
             }
         }

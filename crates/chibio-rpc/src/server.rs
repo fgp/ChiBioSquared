@@ -13,10 +13,8 @@
 //! * `Mutate` (actuators, leases, scans: operations a client would repeat
 //!   after a `Timeout`): the same, so a request the client has given up on
 //!   cannot act later;
-//! * `Always` (the control/supervisor lifecycle operations): never
-//!   abandoned; once started they complete;
-//! * `Safety` (HAL all-off, pump stops, release, force-release): like
-//!   `Always`, and run on a thread of their own instead of the blocking pool,
+//! * `Safety` (HAL all-off, pump stops, release, force-release): never
+//!   abandoned (once started they complete), and run on a thread of their own instead of the blocking pool,
 //!   so threads parked behind a stuck executor cannot keep an all-off from
 //!   starting.
 
@@ -27,13 +25,9 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chibio_api::clock::EpochMs;
-use chibio_api::control::*;
 use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
 use chibio_api::hal::*;
 use chibio_api::ids::*;
-use chibio_api::time::TimeStatus;
-use chibio_api::vars::{VarName, VarSnapshot, Value};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use tarpc::context::Context;
@@ -44,7 +38,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::error::RpcErrorKind;
-use crate::service::{HalService, ReactorService, SupervisorService};
+use crate::service::HalService;
 
 /// Maximum requests in flight per connection (docs/design.md, "Transport").
 pub const MAX_IN_FLIGHT_PER_CHANNEL: usize = 32;
@@ -67,8 +61,6 @@ enum Run {
     /// Mutating, but a client may repeat it after `Timeout`: skipped once the
     /// deadline has passed, and the deadline is passed down.
     Mutate,
-    /// Never abandoned (lifecycle).
-    Always,
     /// Never abandoned, and not dependent on the shared blocking pool.
     Safety,
 }
@@ -118,7 +110,7 @@ where
         SAFETY_THREADS.fetch_sub(1, Ordering::SeqCst);
     }
     let task = tokio::task::spawn_blocking(move || {
-        if matches!(run, Run::Always | Run::Safety) {
+        if run == Run::Safety {
             return f();
         }
         if Instant::now() >= deadline {
@@ -288,154 +280,6 @@ impl HalService for HalServer {
     }
 }
 
-/// Serves a [`ReactorControl`] as `ReactorService`.
-#[derive(Clone)]
-pub struct ReactorServer {
-    inner: Arc<dyn ReactorControl>,
-}
-
-impl ReactorServer {
-    pub fn new(inner: Arc<dyn ReactorControl>) -> Self {
-        ReactorServer { inner }
-    }
-}
-
-impl ReactorService for ReactorServer {
-    async fn ping(self, ctx: Context) -> ControlResult<PingInfo> {
-        blocking(&ctx, Run::Read, move || self.inner.ping()).await
-    }
-    async fn status(self, ctx: Context) -> ControlResult<ReactorStatus> {
-        blocking(&ctx, Run::Read, move || self.inner.status()).await
-    }
-    async fn variables(self, ctx: Context) -> ControlResult<VarSnapshot> {
-        blocking(&ctx, Run::Read, move || self.inner.variables()).await
-    }
-    async fn set_variable(self, ctx: Context, name: VarName, value: Value) -> ControlResult<Value> {
-        blocking(&ctx, Run::Always, move || self.inner.set_variable(&name, value)).await
-    }
-    async fn manual_set(
-        self,
-        ctx: Context,
-        session: ManualSession,
-        name: VarName,
-        value: Value,
-    ) -> ControlResult<Value> {
-        // Switches something on: not started once the deadline has passed.
-        blocking(&ctx, Run::Mutate, move || self.inner.manual_set(&session, &name, value)).await
-    }
-    async fn release_manual(self, ctx: Context, session: ManualSession, resource: String) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.release_manual(&session, &resource)).await
-    }
-    async fn manual_keepalive(self, ctx: Context, session: ManualSession) -> ControlResult<Vec<String>> {
-        blocking(&ctx, Run::Always, move || self.inner.manual_keepalive(&session)).await
-    }
-    async fn script_state(
-        self,
-        ctx: Context,
-        script: String,
-    ) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
-        blocking(&ctx, Run::Read, move || self.inner.script_state(&script)).await
-    }
-    async fn join(self, ctx: Context, config: RunConfig) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.join(config)).await
-    }
-    async fn activate_script(self, ctx: Context, name: String) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.activate_script(&name)).await
-    }
-    async fn deactivate_script(self, ctx: Context, name: String) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.deactivate_script(&name)).await
-    }
-    async fn deactivate_all(self, ctx: Context) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.deactivate_all()).await
-    }
-    async fn validate_config(self, ctx: Context, config: RunConfig) -> ControlResult<ConfigCheck> {
-        blocking(&ctx, Run::Read, move || self.inner.validate_config(config)).await
-    }
-    async fn measure(self, ctx: Context, request: MeasureRequest) -> ControlResult<MeasureResult> {
-        blocking(&ctx, Run::Always, move || self.inner.measure(request)).await
-    }
-    async fn join_experiment(self, ctx: Context, experiment: ExperimentRef) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.join_experiment(experiment)).await
-    }
-    async fn leave_experiment(self, ctx: Context) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.leave_experiment()).await
-    }
-}
-
-/// Serves a [`ControlService`] as `SupervisorService`.
-#[derive(Clone)]
-pub struct SupervisorServer {
-    inner: Arc<dyn ControlService>,
-}
-
-impl SupervisorServer {
-    pub fn new(inner: Arc<dyn ControlService>) -> Self {
-        SupervisorServer { inner }
-    }
-}
-
-impl SupervisorService for SupervisorServer {
-    async fn rescan(self, ctx: Context) -> ControlResult<Vec<DeviceSummary>> {
-        blocking(&ctx, Run::Always, move || self.inner.rescan()).await
-    }
-    async fn presence_ping(self, ctx: Context) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.presence_ping()).await
-    }
-    async fn restart_reactor(self, ctx: Context, device: DeviceId) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.restart_reactor(&device)).await
-    }
-    async fn time_status(self, ctx: Context) -> ControlResult<TimeStatus> {
-        blocking(&ctx, Run::Read, move || self.inner.time_status()).await
-    }
-    async fn confirm_time(self, ctx: Context, now: EpochMs) -> ControlResult<TimeStatus> {
-        blocking(&ctx, Run::Always, move || self.inner.confirm_time(now)).await
-    }
-    async fn set_reactor_name(self, ctx: Context, device: DeviceId, name: Option<String>) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.set_reactor_name(&device, name)).await
-    }
-    async fn create_experiment(self, ctx: Context, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        blocking(&ctx, Run::Always, move || self.inner.create_experiment(request)).await
-    }
-    async fn current_experiment(self, ctx: Context) -> ControlResult<Option<ExperimentInfo>> {
-        blocking(&ctx, Run::Read, move || self.inner.current_experiment()).await
-    }
-    async fn list_experiments(self, ctx: Context) -> ControlResult<Vec<ExperimentInfo>> {
-        blocking(&ctx, Run::Read, move || self.inner.list_experiments()).await
-    }
-    async fn end_experiment(self, ctx: Context) -> ControlResult<ExperimentInfo> {
-        blocking(&ctx, Run::Always, move || self.inner.end_experiment()).await
-    }
-    async fn set_experiment_notes(
-        self,
-        ctx: Context,
-        experiment: Option<String>,
-        notes: String,
-    ) -> ControlResult<ExperimentInfo> {
-        blocking(&ctx, Run::Always, move || self.inner.set_experiment_notes(experiment, notes)).await
-    }
-    async fn delete_experiment(self, ctx: Context, experiment: String) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.delete_experiment(experiment)).await
-    }
-    async fn experiment_state(self, ctx: Context, experiment: Option<String>) -> ControlResult<ExperimentState> {
-        blocking(&ctx, Run::Read, move || self.inner.experiment_state(experiment)).await
-    }
-    async fn export_csv(self, ctx: Context, request: ExportRequest) -> ControlResult<ExportResult> {
-        blocking(&ctx, Run::Always, move || self.inner.export_csv(request)).await
-    }
-    async fn library(self, ctx: Context) -> ControlResult<Vec<LibraryEntry>> {
-        blocking(&ctx, Run::Read, move || self.inner.library()).await
-    }
-    async fn script_info(self, ctx: Context, path: String) -> ControlResult<ScriptInfo> {
-        blocking(&ctx, Run::Read, move || self.inner.script_info(&path)).await
-    }
-    async fn reset_fault(self, ctx: Context, device: DeviceId) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.reset_fault(&device)).await
-    }
-    async fn reset_heater_lock(self, ctx: Context, device: DeviceId) -> ControlResult<()> {
-        blocking(&ctx, Run::Always, move || self.inner.reset_heater_lock(&device)).await
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Accept loop
 // ---------------------------------------------------------------------------
@@ -467,26 +311,6 @@ pub fn serve_hal(
 ) -> std::io::Result<ServerHandle> {
     let server = HalServer::new(controller, admin);
     serve_with(rt, listener, move |stream| hal_connection(stream, server.clone()))
-}
-
-/// Serves a reactor process's [`ReactorControl`] on `listener`.
-pub fn serve_reactor(
-    rt: &Handle,
-    listener: StdUnixListener,
-    control: Arc<dyn ReactorControl>,
-) -> std::io::Result<ServerHandle> {
-    let server = ReactorServer::new(control);
-    serve_with(rt, listener, move |stream| reactor_connection(stream, server.clone()))
-}
-
-/// Serves the supervisor's [`ControlService`] on `listener`.
-pub fn serve_supervisor(
-    rt: &Handle,
-    listener: StdUnixListener,
-    control: Arc<dyn ControlService>,
-) -> std::io::Result<ServerHandle> {
-    let server = SupervisorServer::new(control);
-    serve_with(rt, listener, move |stream| supervisor_connection(stream, server.clone()))
 }
 
 /// Accept loop: `connection` turns an accepted stream into the future that
@@ -562,5 +386,3 @@ macro_rules! connection_fn {
 }
 
 connection_fn!(hal_connection, HalServer);
-connection_fn!(reactor_connection, ReactorServer);
-connection_fn!(supervisor_connection, SupervisorServer);

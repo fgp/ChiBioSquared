@@ -18,7 +18,8 @@ use chibio_api::safety::{HeaterLock, HeaterLockReason, SafetyConfig};
 use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
 use chibio_api::vars::*;
 use chibio_rpc::runtime::RpcRuntime;
-use chibio_rpc::server::{ServerHandle, serve_hal, serve_reactor, serve_supervisor};
+use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_rpc::server::{ServerHandle, serve_hal};
 use chibio_rpc::sock;
 
 pub fn dev(s: impl Into<String>) -> DeviceId {
@@ -924,24 +925,30 @@ impl Harness {
     pub fn hal_path(&self) -> PathBuf {
         chibio_rpc::hal_socket(self.dir.path())
     }
+    /// The reactor's external socket (served over the command queue).
     pub fn reactor_path(&self) -> PathBuf {
-        chibio_rpc::reactor_socket(self.dir.path(), &m0())
+        reactor_wire::ext_socket_path(self.dir.path(), &m0())
     }
+    /// The supervisor's external socket (served over the command queue).
     pub fn control_path(&self) -> PathBuf {
-        chibio_rpc::control_socket(self.dir.path())
+        supervisor_wire::ext_socket_path(self.dir.path())
     }
 
     pub fn start_hal(&self, hal: &FakeHal) -> ServerHandle {
         let l = sock::bind(&self.hal_path()).unwrap();
         serve_hal(&self.rt.handle(), l, Arc::new(hal.clone()), Arc::new(hal.clone())).unwrap()
     }
-    pub fn start_reactor(&self, rc: &FakeReactorControl) -> ServerHandle {
-        let l = sock::bind(&self.reactor_path()).unwrap();
-        serve_reactor(&self.rt.handle(), l, Arc::new(rc.clone())).unwrap()
+    /// The fake served over the command queue, as the reactor process
+    /// serves its table (on the external socket only).
+    pub fn start_reactor(&self, rc: &FakeReactorControl) -> chibio_cq::Server {
+        let b = reactor_wire::server_builder().ext_listener(self.reactor_path());
+        reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(Arc::new(rc.clone())))).unwrap()
     }
-    pub fn start_supervisor(&self, s: &FakeSupervisor) -> ServerHandle {
-        let l = sock::bind(&self.control_path()).unwrap();
-        serve_supervisor(&self.rt.handle(), l, Arc::new(s.clone())).unwrap()
+    /// The fake served over the command queue, as the supervisor serves
+    /// its table (on the external socket only).
+    pub fn start_supervisor(&self, s: &FakeSupervisor) -> chibio_cq::Server {
+        let b = supervisor_wire::server_builder().ext_listener(self.control_path());
+        supervisor_wire::serve(b, Arc::new(supervisor_wire::SyncSupervisor::new(Arc::new(s.clone())))).unwrap()
     }
 }
 

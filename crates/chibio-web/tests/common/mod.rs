@@ -25,9 +25,7 @@ use chibio_cq::services::datalogger::{ReactorDatalogger, SendFailure, Supervisor
 use chibio_datalogger::db::SupervisorDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish, SystemPublish};
-use chibio_rpc::runtime::global_handle;
-use chibio_rpc::server::{serve_reactor, serve_supervisor};
-use chibio_rpc::sock;
+use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
 
@@ -1033,16 +1031,14 @@ impl Stack {
         let ds = Datalogger::new(SystemClock::shared(), ds_cfg.clone());
         ds.open_experiment(BOOT).unwrap();
         let ds: DsSlot = Arc::new(Mutex::new(ds));
-        let h = global_handle();
         let a = FakeReactor::new(A, Slot::M0);
         let b = FakeReactor::new(B, Slot::M2);
         let mut entries = vec![];
         for r in [&a, &b] {
-            let sock_path = dir.path().join(format!("reactor-{}.sock", r.id));
-            let l = sock::bind(&sock_path).unwrap();
+            let sock_path = dir.path().join(format!("reactor-{}.ext.sock", r.id));
             let ctl: Arc<dyn ReactorControl> = r.clone();
-            let handle = serve_reactor(&h, l, ctl).unwrap();
-            std::mem::forget(handle);
+            let b = reactor_wire::server_builder().ext_listener(&sock_path);
+            std::mem::forget(reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(ctl))).unwrap());
             entries.push(entry_for(r, &sock_path));
         }
         let sup = Arc::new(FakeSupervisor {
@@ -1060,10 +1056,10 @@ impl Stack {
             reactors: vec![a.clone(), b.clone()],
             ds: ds.clone(),
         });
-        let sup_sock = dir.path().join("control.sock");
-        let l = sock::bind(&sup_sock).unwrap();
+        let sup_sock = supervisor_wire::ext_socket_path(dir.path());
         let ctl: Arc<dyn ControlService> = sup.clone();
-        std::mem::forget(serve_supervisor(&h, l, ctl).unwrap());
+        let b = supervisor_wire::server_builder().ext_listener(&sup_sock);
+        std::mem::forget(supervisor_wire::serve(b, Arc::new(supervisor_wire::SyncSupervisor::new(ctl))).unwrap());
         let cfg = chibio_web::Config { linger: LINGER, backoff: BACKOFF, ..chibio_web::Config::in_dir(dir.path()) };
         let ds_sock = cfg.datalogger_socket.clone();
         let state = chibio_web::AppState::with_library(cfg, Arc::new(TestLibrary(a.clone())));
