@@ -122,7 +122,7 @@ stage_deploy() {
     run ssh "$CHIBIO_HOST" "mkdir -p '$DEST/bin' '$DEST/run' '$DEST/logs' '$DEST/report' '$DEST/data'"
     # The stack binaries (the common deploy script), then the campaign tools.
     run "$FC_SCRIPT_DIR/deploy.sh" --no-build --dest "$DEST/bin"
-    local out="$CHIBIO_ROOT/target/$CHIBIO_TARGET/release" f files=()
+    local out="${CARGO_TARGET_DIR:-$CHIBIO_ROOT/target}/$CHIBIO_TARGET/release" f files=()
     for f in chibio-fault-campaign chibio-ioctl-probe; do
         if [ "$DRY" = 1 ] || [ -f "$out/$f" ]; then files+=("$out/$f"); else say "missing $out/$f (build first)"; exit 1; fi
     done

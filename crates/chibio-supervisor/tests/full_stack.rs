@@ -78,7 +78,16 @@ on(every(1.0), "run");
 fn run(info) { while spin.go { } }
 "#;
 
+/// On the device (no cargo, no build tree) `CHIBIO_BIN_DIR` (as in the testkit) names the
+/// directory of the deployed binaries and `CHIBIO_SCRIPT_DIR` the
+/// repository's `scripts`; nothing is built then.
+const ENV_BIN_DIR: &str = "CHIBIO_BIN_DIR";
+const ENV_SCRIPT_DIR: &str = "CHIBIO_SCRIPT_DIR";
+
 fn bin_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os(ENV_BIN_DIR) {
+        return PathBuf::from(d);
+    }
     PathBuf::from(env!("CARGO_BIN_EXE_chibio-supervisor"))
         .parent()
         .unwrap()
@@ -90,6 +99,9 @@ fn bin_dir() -> PathBuf {
 fn build_children() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        if std::env::var_os(ENV_BIN_DIR).is_some() {
+            return;
+        }
         let release = bin_dir().ends_with("release");
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args([
@@ -114,6 +126,9 @@ fn build_children() {
 }
 
 fn repo_scripts() -> PathBuf {
+    if let Some(d) = std::env::var_os(ENV_SCRIPT_DIR) {
+        return PathBuf::from(d);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts")
 }
 
@@ -232,7 +247,7 @@ impl Stack {
         let log =
             std::fs::File::create(self.log_dir.join(format!("supervisor-{}.log", self.starts)))
                 .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_chibio-supervisor"))
+        let child = Command::new(bin_dir().join("chibio-supervisor"))
             .args([
                 "--backend",
                 "sim",
