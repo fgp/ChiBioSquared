@@ -678,24 +678,31 @@ impl ScriptHost {
     /// activated again, clearing the failure. Idempotent for an active one.
     pub fn activate(&self, name: &str) -> ControlResult<()> {
         let _op = lock(&self.op);
-        let g = lock(&self.inner);
-        if !g.running {
-            return Err(ControlError::InvalidState {
-                message: "the scripts are not started (the reactor has not joined)".into(),
-            });
-        }
-        let slot = g
-            .slots
-            .iter()
-            .find(|s| s.info.name == name)
-            .cloned()
-            .ok_or_else(|| ControlError::NotFound {
-                what: format!("script '{name}'"),
-            })?;
-        if slot.is_active() {
-            return Ok(());
-        }
+        let slot = {
+            let g = lock(&self.inner);
+            if !g.running {
+                return Err(ControlError::InvalidState {
+                    message: "the scripts are not started (the reactor has not joined)".into(),
+                });
+            }
+            let slot = g
+                .slots
+                .iter()
+                .find(|s| s.info.name == name)
+                .cloned()
+                .ok_or_else(|| ControlError::NotFound {
+                    what: format!("script '{name}'"),
+                })?;
+            if slot.is_active() {
+                return Ok(());
+            }
+            slot
+        };
+        // Without `inner`: the old thread may need it to end its last run
+        // (that run's send reads the keyed view, `script_keys`). `op` keeps
+        // the slots and `running` as they are.
         self.reap(&slot)?;
+        let g = lock(&self.inner);
         // The stop of the last deactivation must not reach the check below
         // (it would die at its first `check_stop`) or the new handlers.
         slot.ctx.reset_for_activation();
