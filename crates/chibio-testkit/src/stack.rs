@@ -894,6 +894,7 @@ impl StackRig {
             Process::Web => self.web.child.as_ref().map(|c| c.id()),
             // The lock's holder right now (none between a death and the respawn).
             Process::Datalogger => chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")),
+            Process::Manager => chibio_cq::pidlock::holder(&chibio_manager::lock_path(self.sock.path())),
             _ => {
                 self.refresh_pids(false);
                 self.pids.get(&name).copied()
@@ -953,6 +954,10 @@ impl StackRig {
         // change once the new one holds the lock).
         if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")) {
             self.pids.insert("datalogger".into(), pid);
+        }
+        // The manager likewise.
+        if let Some(pid) = chibio_cq::pidlock::holder(&chibio_manager::lock_path(self.sock.path())) {
+            self.pids.insert("manager".into(), pid);
         }
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
@@ -1150,13 +1155,28 @@ impl WebStream {
         self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// `(t, last_seq, reset)` of the `updates` events of `device`.
+    /// `(t, seq, full)` of the manager's items about `device` in the
+    /// stream's `items` events (`state`: the checkpoint's `seq` and whether
+    /// it is the whole state; `records`: the highest record `seq`).
     pub fn updates(&self, device: &DeviceId) -> Vec<(f64, u64, bool)> {
-        self.events()
-            .into_iter()
-            .filter(|e| e.event == "updates" && e.data["device"].as_str() == Some(device.as_str()))
-            .map(|e| (e.t, e.data["last_seq"].as_u64().unwrap_or(0), e.data["reset"].as_bool().unwrap_or(false)))
-            .collect()
+        let mut out = Vec::new();
+        for e in self.events().into_iter().filter(|e| e.event == "items") {
+            for it in e.data["items"].as_array().into_iter().flatten() {
+                if it["device"].as_str() != Some(device.as_str()) {
+                    continue;
+                }
+                match it["kind"].as_str() {
+                    Some("state") => out.push((e.t, it["seq"].as_u64().unwrap_or(0), it["full"].as_bool().unwrap_or(false))),
+                    Some("records") => {
+                        if let Some(seq) = it["records"].as_array().into_iter().flatten().filter_map(|r| r["seq"].as_u64()).max() {
+                            out.push((e.t, seq, false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1334,6 +1354,7 @@ impl Rig for StackRig {
 
         // The HAL.
         let hal_up = !self.stopped.contains("hal");
+        let manager_up = !self.stopped.contains("manager");
         let health: Option<HalHealth> = if hal_up { self.hal.health(None).ok() } else { None };
         let hal_reachable = health.is_some();
         let (kicks, healthy) = match (&health, self.hal_gap) {
@@ -1376,14 +1397,16 @@ impl Rig for StackRig {
                     let dev = &self.devices[i];
                     for _ in 0..4 {
                         fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);
-                        match self.manager_obs.state(Some(dev.clone()), String::new()) {
-                            Ok(entries) => {
+                        // (Not while the manager is stopped: the call would wait for its deadline.)
+                        let state = if manager_up { self.manager_obs.state(Some(dev.clone()), String::new()).ok() } else { None };
+                        match state {
+                            Some(entries) => {
                                 c.status = status_from_keys(dev, &entries, Some(l.phase));
                                 c.vars = vars_from_keys(&entries);
                             }
                             // (The manager or the datalogger is down: the
                             // last state, the phase now.)
-                            Err(_) => {
+                            None => {
                                 let paused = matches!(c.status.run_state, RunState::Paused { .. });
                                 c.status.run_state = match l.phase {
                                     LifecyclePhase::Running if paused => c.status.run_state.clone(),

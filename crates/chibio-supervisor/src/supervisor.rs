@@ -18,7 +18,8 @@
 //!   datalogger, reactors, manager), watches it like the datalogger (its
 //!   exit, or no answer to `ping` on `manager.sock` for
 //!   `nonrt_liveness_timeout`), respawns it with back-off.
-//! * **sup-r-`<id>`** (one per device) — once the datalogger was started,
+//! * **sup-r`<n>`-`<id>`** (one per device; `n` counts the devices
+//!   seen, so two ids with the same tail get distinct names) — once the datalogger was started,
 //!   spawns the reactor process, force-releases the device's leases before
 //!   every (re)spawn, `ping`s it every `ping_interval`, stops an
 //!   unresponsive one (SIGTERM, then SIGKILL), respawns it with back-off;
@@ -341,6 +342,8 @@ pub struct Supervisor {
     rescan_requested: AtomicBool,
     hal_devices: Mutex<BTreeMap<DeviceId, DeviceSummary>>,
     reactors: Mutex<BTreeMap<DeviceId, Arc<ReactorChild>>>,
+    /// Counts the `sup-r` threads started (their names, [`reactor_thread_name`]).
+    reactor_threads: AtomicU64,
     stopping: AtomicBool,
     ds_child: Mutex<Child>,
     ds_op: Mutex<()>,
@@ -409,6 +412,7 @@ impl Supervisor {
             rescan_requested: AtomicBool::new(false),
             hal_devices: Mutex::new(BTreeMap::new()),
             reactors: Mutex::new(BTreeMap::new()),
+            reactor_threads: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             hal_started: AtomicBool::new(false),
             ds_started: AtomicBool::new(false),
@@ -813,7 +817,7 @@ impl Supervisor {
             let child = Arc::new(ReactorChild::new(&d.device_id, &self.cfg.socket_dir, self.cfg.max_backoff));
             reactors.insert(d.device_id.clone(), child.clone());
             let s = self.clone();
-            spawn_thread(&format!("sup-r-{}", short(&d.device_id)), move || s.reactor_loop(child));
+            spawn_thread(&reactor_thread_name(self.reactor_threads.fetch_add(1, Ordering::Relaxed), &d.device_id), move || s.reactor_loop(child));
         }
         if self.ds_started.load(Ordering::SeqCst) {
             self.reactors_started.store(true, Ordering::SeqCst);
@@ -1261,9 +1265,15 @@ fn hal_peer_pid(path: &Path) -> Option<u32> {
     chibio_cq::sock::peer_pid(fd.as_fd()).filter(|&p| p > 0)
 }
 
-fn short(d: &DeviceId) -> String {
+/// The name of a device's `sup-r` thread: `sup-r<n>-` and as much of the
+/// end of the device id as fits Linux's 15 bytes. `n` (a counter of the
+/// devices seen) keeps the names unique when two ids end alike.
+fn reactor_thread_name(n: u64, d: &DeviceId) -> String {
+    let head = format!("sup-r{n}-");
     let s = d.as_str();
-    s[s.len().saturating_sub(6)..].to_string()
+    // Device ids are ASCII (`DeviceId::new`).
+    let start = s.len().saturating_sub(15usize.saturating_sub(head.len()));
+    format!("{head}{}", &s[start..])
 }
 
 /// Sleeps one [`TICK`], the wait of every supervisor loop.
@@ -1844,5 +1854,24 @@ mod tests {
         }
         assert!(alive_in_grace, "no SIGKILL within the grace period");
         assert!(dead, "SIGKILL after the grace period");
+    }
+}
+
+#[cfg(test)]
+mod thread_name_tests {
+    use super::*;
+
+    #[test]
+    fn reactor_thread_names_are_unique_and_fit() {
+        let a = DeviceId::new("M0-0123456789abcdef").unwrap();
+        let b = DeviceId::new("M1-ff23456789abcdef").unwrap();
+        let na = reactor_thread_name(0, &a);
+        let nb = reactor_thread_name(1, &b);
+        assert_ne!(na, nb);
+        assert_eq!(na, "sup-r0-89abcdef");
+        for n in [0, 9, 10, 999, 123_456] {
+            assert!(reactor_thread_name(n, &a).len() <= 15);
+        }
+        assert_eq!(reactor_thread_name(3, &DeviceId::new("x").unwrap()), "sup-r3-x");
     }
 }

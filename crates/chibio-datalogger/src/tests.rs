@@ -431,7 +431,11 @@ fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
     let mut rig = Rig::new();
     {
         let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
-        c.join(1, &rig.folder, 1).event("a").event("b").checkpoint();
+        let mut tb = BTreeMap::new();
+        tb.insert("exp".to_string(), PlainValue::Float(100.0));
+        tb.insert("mono_ns".to_string(), PlainValue::Int(rig.ds.stamp().t_mono));
+        tb.insert("boot_id".to_string(), PlainValue::String("boot-a".into()));
+        c.join(1, &rig.folder, 1).plain(3, keys::RUN_TIME_BASE, PlainValue::Map(tb)).event("a").event("b").checkpoint();
         rig.ds.commit_now().unwrap();
     }
     // Killed: no clean-stop mark.
@@ -439,6 +443,17 @@ fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
     rig.ds.commit_now().unwrap();
     let ev = rig.events(DEV);
     assert_eq!(ev, vec![(1, "a".into()), (2, "b".into()), (3, RECORDS_LOST.into())]);
+    // The marker carries the experiment time of the newest record before it.
+    let t: Vec<Option<f64>> = rig
+        .reader()
+        .connection()
+        .prepare("SELECT r.t_exp FROM records r JOIN devices d ON d.dev = r.dev WHERE d.device_id = ?1 ORDER BY r.seq")
+        .unwrap()
+        .query_map([DEV], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(t[1].is_some() && t[2] == t[1], "{t:?}");
     {
         let c = connect(&rig.ds, 10, DEV, "coordinator", 2);
         c.join(1, &rig.folder, 1).event("c").checkpoint();

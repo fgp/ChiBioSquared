@@ -47,6 +47,8 @@ pub enum Process {
     Web,
     /// `chibio-datalogger` (a child of the supervisor, found by its lock).
     Datalogger,
+    /// `chibio-manager` (a child of the supervisor, found by its lock).
+    Manager,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

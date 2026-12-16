@@ -1427,7 +1427,7 @@ impl DeviceRig for StackDeviceRig {
             // While the campaign holds a process stopped, nothing is called: an RPC that
             // waits for its deadline would stretch the stop (the pin sampler runs alone).
             let stopped = self.stack.as_ref().is_some_and(|st| {
-                [Process::Hal, Process::Supervisor, Process::Web, Process::Datalogger].into_iter().chain((0..st.reactors()).map(Process::Reactor)).any(|p| st.is_stopped(p))
+                [Process::Hal, Process::Supervisor, Process::Web, Process::Datalogger, Process::Manager].into_iter().chain((0..st.reactors()).map(Process::Reactor)).any(|p| st.is_stopped(p))
             });
             if stopped {
                 std::thread::sleep(left.min(Duration::from_millis(50)));
