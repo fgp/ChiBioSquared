@@ -1,8 +1,8 @@
 # Open issues
 
 Suspected problems or bugs in the current code that are not fixed. Each
-entry was checked against the code on 2026-12-10 unless it says "not
-re-verified"; most were found by reading and are not reproduced. Future
+entry was checked against the code on 2026-12-10 (the later ones on the
+date they carry) unless it says "not re-verified"; most were found by reading and are not reproduced. Future
 enhancements and simplifications are in [todos.md](todos.md); background
 that is neither is in [looseends.md](looseends.md).
 
@@ -41,16 +41,16 @@ would switch the heater off while pumping; our thermostat has no such term
 
 ### Exports of a switched-off script keep their last value
 Only exports declared `persist: false` are reset at deactivation
-(`crates/chibio-control/src/runtime/host.rs:1095-1104`); `persist`
-defaults to true (`runtime/engine.rs:716`). So e.g. `od.value` keeps its last value after the script was
+(`crates/chibio-control/src/runtime/host.rs`, `reset_memory`); `persist`
+defaults to true (`crates/chibio-script/src/stdvars.rs`, `crates/chibio-script/src/engine.rs`). So e.g. `od.value` keeps its last value after the script was
 switched off. Such exports are often `record: true`, so every later sample row repeats the stale
 value. (UI backend spec review, minor 4, 2026-12-09.)
 
 ### Script warnings do not reach the UI
 `log_warn` / `log_error` write a `script_log` record only
-(`crates/chibio-control/src/runtime/engine.rs:425-438`); alerts are raised
+(`crates/chibio-script/src/engine.rs`); alerts are raised
 only for `script_error`
-(`crates/chibio-control/src/coordinator/sink.rs:578-593`), and the UI has
+(`crates/chibio-control/src/runtime/host.rs`), and the UI has
 no log view. The thermostat's "flying blind" and the OD script's failed
 measurements therefore show nowhere in the UI. (Documentation clean-up, 2026-12-10.)
 
@@ -139,68 +139,29 @@ were queued with (`crates/chibio-hal-core/src/state.rs:440-447`,
 device faulted is reported as `completed`, not `fault`.
 (Events review, minor 15, 2026-12-09; re-checked 2026-12-10.)
 
-### `status()` of the reactor waits while scripts are loaded or activated
-`Coordinator::status()` no longer holds the status lock across other locks,
-but it calls `host.status()` first (`crates/chibio-control/src/coordinator/
-control.rs:46`), which takes `ScriptHost.inner`
-(`runtime/host.rs:887-888`). `start` holds that lock across the Rhai
-compilation and `activate` across the activation check
-(`host.rs:362-375, 674-703`), so `status()` (and the UI) stalls for that
-long. Liveness is decided by `ping`, so nothing is killed.
-(Concurrency fix review, C1 row, 2026-12-09.)
-
 ### Reactor shutdown: the hurried exit can outlast the supervisor's grace
 `SHUTDOWN_BOUND` (25 s) plus `RELEASE_BOUND` (5 s)
-(`crates/chibio-control/src/main.rs:35-37, 199-222`) equals the
+(`crates/chibio-control/src/main.rs`) equals the
 supervisor's `stop_grace` of 30 s (`crates/chibio-supervisor/src/
-main.rs:181`). When the clean shutdown runs into the 25 s bound, the lease
+main.rs`), which `restart_reactor` uses. When the clean shutdown runs into the 25 s bound, the lease
 release that follows can be cut off by SIGKILL; the outputs then go off by
 lease expiry (<= 30 s) instead of at once.
 (Concurrency fix review M3, re-checked, 2026-12-09.)
 
-### Join time of a long run is unknown, and the socket is bound after it
-`open_existing` reads every record of the run page by page to rebuild the
-1000-record tail (`crates/chibio-control/src/coordinator/mod.rs:1066-1086`;
-the simplification is in docs/todos.md), and the reactor process binds its
-RPC socket only after `join_current()` returned
-(`crates/chibio-control/src/main.rs:152-160`). The supervisor tolerates
-this (it allows `reactor_ready_timeout` = 600 s),
-but a join that takes longer gets the process killed, in a loop, and after
-a reboot up to eight reactors do this at once on one core. The join time
-for a multi-week run was never measured.
-(Independent review B7, 2026-12-09; not re-measured.)
-
 ## Storage
 
-### Unflushed records are unbounded; the memory tail is not
-`push_locked` (`crates/chibio-control/src/coordinator/sink.rs:258-263`)
-caps the in-memory tail at 1000 records but not `pending`. With more than
-1000 unflushed records (a burst within the 60 s flush interval, or commits
-that keep failing) `history` and `records` silently miss the older
-unflushed ones; only `variable_updates` reports it (`truncated`). While
-commits fail, `pending` grows until the process runs out of memory. There
-is also no limit on `record()` calls in one handler run
-(`crates/chibio-control/src/runtime/engine.rs:1315-1335`), so a looping script
-can queue a very large batch before its deadline. (UI backend review,
-minor 2, 2026-12-10; independent review B15, 2026-12-09.)
-
-### CSV export holds a whole run in memory, inside the supervisor
+### CSV export holds a whole run in memory, inside the manager
 `export_csv` reads every record of a device into a `Vec`, renders the CSV
 into one `String` and then writes it
-(`crates/chibio-control/src/storage/export.rs:78-81`, `render`). It runs in
-the supervisor (`crates/chibio-supervisor/src/supervisor.rs:1434-1448`),
-and every download re-runs it
-(`crates/chibio-web/src/api.rs`, `export_csv_download`, `export_file`). A
-multi-week run has of the order of a million sample rows per reactor
-(estimate, see "Sample rows" in docs/todos.md); on a 483 MB board this can
-exhaust memory in the process that supervises everything. Not measured.
+(`crates/chibio-control/src/storage/export.rs`, `export_csv` and `render`).
+It runs in the manager (`crates/chibio-manager/src/lifecycle.rs`,
+`export`), and every download re-runs it. A multi-week run has of the
+order of a million history rows per reactor (estimate, see "Sample rows"
+in docs/todos.md); on a 483 MB board this can exhaust memory in the
+manager, on which the experiments and the outside clients depend. Not
+measured.
 Fix: stream page by page to the file, and serve an existing export file
 when the data has not changed. (Independent review B13, 2026-12-09.)
-
-### A failed `quick_check` at supervisor start is only logged
-`crates/chibio-supervisor/src/supervisor.rs:288-292`: the reactors still
-open and write a database that failed the check. (SQLite storage plan,
-"Open", 2026-12-09.)
 
 ## HAL
 
@@ -233,16 +194,20 @@ deadline; the remaining shots are taken dark, without an error (the same
 class as a TTL expiry during a measurement). Not re-verified against the
 current code. (Events review, minor 18, 2026-12-09.)
 
-### A stale "on" can still overtake a newer "off" inside the HAL RPC server
-Mutating HAL requests are no longer started after their deadline, but there
-is no per-lease sequence number on `set_outputs` / `run_pump` / `pulse`.
-If the HAL process stalls for a few seconds, buffered requests are read in
-a burst, each with a fresh relative deadline, and each goes to its own
-thread (`crates/chibio-rpc/src/server.rs:91-139`); a stale
-`set_outputs(on)` can then be enqueued after a newer off. Rare; the adapter
-re-sends its desired state at the next renewal, and TTL and lease bound the
-effect. Fix: a per-lease sequence number, stale requests rejected.
-(Concurrency review C4, interleaving B, 2026-12-09.)
+### A stale "on" is refused only where the HAL can number it
+A switch-on that is delayed (a stopped HAL, a full socket buffer, a caller
+that gave up) is refused by the per-lease sequence number
+(docs/hal.md 2.10). What is left: requests with `seq` 0 are never checked.
+These are the ones the manager forwards for outside clients (its ordinary
+and urgent connections are not ordered against each other), so a
+`chibioctl` or web manual command can in principle still overtake a newer
+off on the same lease if the HAL stalls between them. In-process callers
+(tests, `chibio-hal-diag`) send 0 as well. The effect is bounded as
+before: the next request of the lease's holder supersedes it, and the
+lease and the TTL bound it in time. Closing the gap needs one counter for
+all of the manager's connections.
+(Concurrency review C4, interleaving B, 2026-12-09; narrowed by the
+per-lease number, proposal 4.8.)
 
 ### Scan results can overwrite a slot that jammed during the confirmation delay
 `do_scan` writes the routing table from probe results that are up to
@@ -281,21 +246,11 @@ error naming the quarantine instead.
 `health` reports a toggling watchdog while the pin is not driven (and the
 reactors lose power). (Documentation clean-up, 2026-12-10.)
 
-### The watchdog thread is not isolated from CPU load
-The HAL's watchdog thread runs at normal priority (no `sched_setscheduler`
-or similar anywhere in `crates/`), on a single-core CPU. Under web load
-(load average ≈ 2.8) the pulse was 31–66 ms high and 139–171 ms low instead
-of 50/150 ms (docs/measurements/validation-2026-12-09.md, "Web load"). Far
-from tripping in that test: the watchdog chip needs at least 1.12 s without
-an edge (datasheet, docs/hal.md 1.2). A real-time priority needs the
-user's permission on the device. (Refactoring plan §11 and on-device
-validation, 2026-12-09.)
-
 ### HAL: a panicking job aborts the process although the executor catches it
 The executor wraps jobs in `catch_unwind` and its comments say it carries
 on (`crates/chibio-hal-core/src/executor.rs`), but the panic hook of the
 `chibio-hal` binary aborts on any panic in a thread named `hal-*`
-(`crates/chibio-hal/src/main.rs:94-107`), which includes the executors. A
+(`crates/chibio-hal/src/main.rs`, `install_panic_hook`), which includes the executors. A
 HAL exit power-cycles every reactor. Decide which behaviour is intended.
 (Documentation clean-up, 2026-12-10.)
 
@@ -313,24 +268,23 @@ change against legacy).
 
 ## Supervisor
 
-### Supervisor: escalation state is not reset by `restart_reactor`, and is reset by any good poll
-`restart_reactor` sets `failures`, `spawned_at` etc. for the new process
-but not `term_sent` (`crates/chibio-supervisor/src/supervisor.rs:1240-1247`;
-`reactor_tick` does, line 699): a replacement that never answers can get
-SIGKILL without a SIGTERM first if the old process was being escalated.
-Conversely a successful poll clears `term_sent` (lines 477, 743), so a child
-that answers again but hangs in its shutdown restarts the whole failure
-count. Both minor: the children stop serving first when they shut down.
-(Timing fix review N2/N3, 2026-12-09.)
+### Supervisor: escalation state is reset by any good poll
+A successful poll clears `term_sent`
+(`crates/chibio-supervisor/src/supervisor.rs`, the loops of the HAL, the
+datalogger, the manager and the reactors), so a child that answers again
+but hangs in its shutdown restarts the whole failure count. Minor: the
+children stop serving first when they shut down.
+(Timing fix review N3, 2026-12-09; reduced to this point, not re-verified
+in detail after the rewrite.)
 
 ### Supervisor: respawn back-off never grows for a child that never answers
 `Backoff::next_delay` resets when the child "ran" for 60 s
-(`crates/chibio-supervisor/src/children.rs:192-198`). A child that never
+(`crates/chibio-supervisor/src/children.rs`). A child that never
 becomes ready is killed only after `hal_ready_timeout` (120 s) or
 `reactor_ready_timeout` (600 s), so it always counts as stable and is
 respawned after 1 s. Also, `restart_reactor` tests `stopping` before it
 takes the reactor's `op` lock
-(`crates/chibio-supervisor/src/supervisor.rs:1210-1215`); a restart racing
+(`crates/chibio-supervisor/src/supervisor.rs`, `restart_reactor`); a restart racing
 a shutdown can spawn a process nobody stops if the old one has already
 released its pid lock (a very narrow window).
 (Independent review B16, 2026-12-09; re-checked 2026-12-10.)
@@ -338,27 +292,25 @@ released its pid lock (a very narrow window).
 ### Supervisor: `timedatectl` runs without a timeout
 `NtpProbe::synchronized` runs `timedatectl show -p NTPSynchronized` with
 `Command::output()` and no bound, while holding `NtpProbe.cache`
-(`crates/chibio-supervisor/src/trust.rs:68-77`). A hung `timedatectl`
+(`crates/chibio-supervisor/src/trust.rs`, `NtpProbe::synchronized`). A hung `timedatectl`
 blocks the `sup-time` thread for good (clock trust is no longer updated);
 nothing else waits for that lock. Only when the flag file is absent.
 (Concurrency review C17 / timing review T33, 2026-12-09.)
 
-### Supervisor: the cached reactor status goes stale without a mark
-When `status()` fails but `ping` succeeds, the failure is only logged at
-debug level and `last_status` keeps the old value
-(`crates/chibio-supervisor/src/supervisor.rs:772-783`); `list_reactors`
-reports its `run_state` as if it were current (line 1090). The web UI
-cannot tell a fresh state from one that is minutes old.
-(Timing fix review N6, 2026-12-09.)
+### Supervisor: reactor thread names can collide
+The monitoring thread of a reactor is named `sup-r-<last 6 digits of the
+device ID>` (`crates/chibio-supervisor/src/supervisor.rs`). Two reactors
+whose IDs end in the same six digits get the same name: only logs and
+`top` are affected.
+(Hardware rerun after the real-time change, 2026-12-16.)
 
-### Supervisor: `reconcile` holds the experiment lock across slow calls
-`reconcile` calls `join_experiment` / `leave_experiment` with the 120 s
-deadline while holding the `exp_op` read lock
-(`crates/chibio-supervisor/src/supervisor.rs`, about lines 789-815): a hung
-reactor blocks `create_experiment` / `end_experiment` for up to two
-minutes. `set_experiment_notes` / `set_reactor_name` hold the `current`
-mutex across the database write. Found by reading. (Documentation clean-up,
-2026-12-10.)
+### Supervisor: the newest commit time comes from file times
+The clock trust compares the wall clock with the newest commit of all
+experiments, which the supervisor reads from the database files'
+modification times (`newest_commit_wall` in
+`crates/chibio-supervisor/src/supervisor.rs`), not from the data. A copied
+or touched file, or a file system that rounds its times, shifts it.
+(Review of the manager and datalogger split, 2026-12-16.)
 
 ## Web service and UI
 
@@ -394,41 +346,54 @@ the user gets an error toast. (Documentation clean-up, 2026-12-10.)
 and leaves the result empty, so "Add" stays disabled until the selection
 changes. (Documentation clean-up, 2026-12-10.)
 
-### chibio-web: a new experiment during a failed status poll is missed
-The poller restarts the updates when the experiment folder in a reactor's
-status changes (`crates/chibio-web/src/stream.rs`, `poll_reactor`). If the
-status call failed on the tick before, there is no folder to compare with,
-and the old experiment's updates stay until the new `seq` passes the old
-one. Needs the stream id in `VariableUpdates` (docs/todos.md).
-(Post-merge review, 2026-12-10.)
+## Command queue and process stack
 
-### Live updates after a reactor crash: reused `seq` numbers are not noticed
-Records lost in a crash have their `seq` numbers reused after the resume,
-but `variable_updates` answers `last_seq.max(after_seq)`
-(`crates/chibio-control/src/coordinator/control.rs:171-175`), so a client
-that is ahead of the restarted stream is never told; the web poller's test
-`u.last_seq < p.last_seq` (`crates/chibio-web/src/stream.rs`) cannot fire.
-Charts keep the lost points and skip the new records with reused numbers
-until the page is reloaded. Same root as "chibio-web: a new experiment
-during a failed status poll is missed"; fixed by the stream id
-(docs/todos.md). (Documentation clean-up, 2026-12-10.)
+### `chibioctl` has no `cq-decode`
+Captures of the command queue are binary (a header and MessagePack).
+docs/proposal-rpc-redesign.md 4.3 and 9.2 promise `chibioctl cq-decode` to
+turn a capture into JSON; it does not exist (`crates/chibioctl`). A capture
+has to be decoded by hand with the types of `chibio-cq`.
+(Documentation review, 2026-12-16.)
 
-## chibioctl
+### The lifecycle lane of a reactor stays `SCHED_OTHER` after a join
+A join compiles the scripts, which takes more than the 20 ms budget, so the
+`lifecycle` lane is demoted at every join. It is promoted again only at a
+wait after about a minute, that is at its next request (for example a
+`stop` half an hour later), so a `stop` or `resume` normally runs at normal
+priority, on a loaded CPU too. Open: accept it, or compile on a thread that
+is not real time.
+(Hardware rerun after the real-time change, 2026-12-16; waits for the
+user's decision.)
 
-### chibioctl: `--json reactor <dev> vars --prefix` ignores the prefix
-`crates/chibioctl/src/main.rs:989-1010`: the JSON output prints the whole
-snapshot (`ctx.print(&snap, ..)`); `--prefix` and `--all` are applied only
-in the text branch.
-(Existing entry; re-checked 2026-12-10.)
+### A killed reactor loses its one-shot timers
+Pending one-shots and queued events are memory only. After a crash of the
+reactor process they are gone; the standard scripts recover at their next
+tick, `legacy_control` restarts its chain after `LOST_S` = 120 s of silence
+(`scripts/std/legacy_control.rhai`). That is documented script behaviour,
+but a pump step or a measurement that was due in that time is skipped.
+(Hardware rerun after the real-time change, 2026-12-16.)
 
-### chibioctl: `reactors` lags after `experiment end`
-`list_reactors` reports the run state from the status the supervisor
-cached at its last poll (`crates/chibio-supervisor/src/supervisor.rs:1080-1092`,
-`last_status`; polled every `ping_interval` = 5 s), so for up to about 5 s
-after `experiment end` the reactors still show as "joined" while
-`reactor status` already says idle. The cached status is also kept when the
-process has died. (Existing entry and independent review B16c, 2026-12-09;
-re-checked 2026-12-10.)
+### A whole-process stop makes the wedged-script monitor fire
+After a `SIGSTOP` of a reactor for 30 s or more, the script monitor sees
+every script as wedged at the `SIGCONT` and ends the process (exit 70,
+restart). The restart is harmless (the manager joins and resumes the
+reactor) but needless; it happens only when a process is stopped from
+outside, for example in a debugger.
+(Device-sim soak, 2026-12-16.)
+
+### "Handler took longer than 5 ms" warnings
+In the device-sim soak the dispatchers logged about 6000 such warnings per
+30 minutes (the datalogger's checkpoint handler 16 ms on average, up to
+198 ms; the HAL's `read_temperatures` up to 124 ms), with all threads at
+normal priority. Not measured again with the real-time priorities. The
+warning may need a rate limit or a higher threshold.
+(Device-sim soak, 2026-12-16.)
+
+### Datalogger memory grows during a long run
+The datalogger's RSS grew from 10 to 22 MB in 29 minutes with eight
+simulated reactors and a burst, and was flattening. A longer run (the
+sim-experiment test) must show that it stops.
+(Device-sim soak, 2026-12-16; to watch.)
 
 ## Simulator and tests
 
@@ -453,12 +418,9 @@ its bus stays `Degraded` for 5 s where the real backend uses 60 s
 ### Small things
 * `chibio-web` handles only SIGINT (`crates/chibio-web/src/main.rs:44-46`);
   systemd's SIGTERM ends it without the graceful shutdown.
-* `after + 1` overflows for `after_seq = u64::MAX`
-  (`crates/chibio-control/src/coordinator/sink.rs:496`,
-  `coordinator/control.rs:170`): a panic in debug builds, a wrap in release.
 * `emit` checks only the number of emits against the limit of 100,
   `pump_run` / `pulse` check emits + actions, `measure` all three
-  (`crates/chibio-control/src/runtime/engine.rs:1050, 1161, 1303`).
+  (`crates/chibio-script/src/engine.rs`).
 (Independent review, nits, and events review, minor 7, 2026-12-09;
 re-checked 2026-12-10.)
 
@@ -482,3 +444,33 @@ action switches the turbidostat off and leaves the chemostat on; no failure
 does. The user manual says to set the rates to 0.
 (Script review, reproduced on the simulator; accepted by the user,
 2026-12-11.)
+
+### A supervisor death power-cycles every reactor
+The children die with the supervisor (through a pipe); the HAL then stops
+the watchdog, so the reactors lose power. systemd restarts the supervisor,
+which starts everything afresh, and the experiments resume. Accepted so
+that no process outlives its supervisor.
+
+### The manager is on the path to resuming experiments
+Joins and resumes are made by the manager. While it is down or badly broken
+nothing resumes, and a reactor that restarts meanwhile stays `idle` until
+the manager is back. Running reactors are not affected.
+
+### A stalled process costs connections, not a queue
+A full socket buffer closes the connection of a slow subscriber or of a
+data-stream sender, and a request that finds the buffer full fails with
+`Unavailable`. The outcome of calls pending on a closed connection is
+unknown: callers read the state again and decide. The data stream re-sends
+its full state at the next send.
+
+### A database that cannot be written loses data
+If the datalogger cannot commit (disk full, I/O error, a long transaction of
+`chibioctl db query` or an export), it keeps retrying within its byte
+bound, then stops reading the senders; events beyond the senders' caps are
+dropped and counted (`records_lost`). A crash of the datalogger loses up
+to one commit interval (60 s by default) of data.
+
+### One dispatcher per listener
+A handler that blocks stalls its listener. The rules (no blocking in
+`Inline` handlers), a debug assertion and the supervisor's liveness polls
+are the guard; the cost is accepted for having no thread per request.
