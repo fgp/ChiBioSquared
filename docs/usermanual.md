@@ -24,7 +24,9 @@ the web interface:
 |---|---|
 | HAL (`chibio-hal`) | The only program that touches the hardware. It enforces the safety limits (temperature, pump run times, stirrer start-up). |
 | Reactor process (`chibio-reactor`) | One per reactor. Runs the controllers (scripts) of that reactor and records its data. |
-| Supervisor (`chibio-supervisor`) | Starts and watches the others, owns experiments and the clock state. |
+| Supervisor (`chibio-supervisor`) | Starts and watches the others and keeps the clock state. |
+| Datalogger (`chibio-datalogger`) | Writes the data of all reactors to the experiment's database, once a minute (section 5.1). |
+| Manager (`chibio-manager`) | Owns the experiments (create, end, add a reactor, names, notes) and is the only program the web interface and `chibioctl` talk to. |
 | Web service (`chibio-web`) | Serves the web interface (port 5000 unless configured otherwise, section 8.4). |
 | `chibioctl` | The command-line tool (section 3). |
 
@@ -164,7 +166,7 @@ The bar at the top is on every page:
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
-| System badge | "System OK", "HAL unhealthy", "HAL down", "N process(es) down" or "Supervisor unreachable". Click for the System page. |
+| System badge | "System OK", "HAL unhealthy", "HAL down", "N process(es) down", "Manager unreachable" or "Datalogger unreachable". Click for the System page. |
 | "Connecting..." / "Connection lost" | State of the live connection. |
 
 The Reactors page lists the reactors on the left (by name, or "Reactor M0"
@@ -367,6 +369,14 @@ experiments can still be edited.
 **Delete** deletes a past experiment with all its data, for good; to confirm,
 type "yes, delete the experiment". Download the data first.
 
+An experiment that was cut off while it was being created or ended (a
+crash or power cut at the wrong moment) is never repaired by itself.
+`chibioctl experiment list` shows each experiment's *condition*:
+`complete`, `current`, `half_created` or `half_ended`. A *half-created*
+experiment (it never became current) can be deleted with **Delete**. A
+*half-ended* one is still current: **End experiment** again finishes the
+end. Data already written is kept in both cases.
+
 Click a past experiment's name, or **Details** on the current one, to see
 each reactor's scripts: when they were on, their settings, all their other
 variables and their source. The values are the last saved ones: the final ones of an ended
@@ -378,7 +388,9 @@ Click **End experiment** (top bar or Experiments page). The dialog lists the
 reactors that are part of it and warns about reactors with controllers on:
 they are switched off and their outputs go safe. To confirm, type
 "yes, end experiment". Ending cannot be undone;
-data stays available for export. Afterwards all reactors are idle (not in an
+data stays available for export. If the end is cut off (for example the
+device loses power meanwhile), the experiment stays current and shows as
+half-ended; click **End experiment** again to finish it. Afterwards all reactors are idle (not in an
 experiment) and you may start a new experiment.
 
 There is no pause button. A reactor pauses by itself when its device is
@@ -413,9 +425,8 @@ The System page is for the health of the device itself.
 | HAL | Backend (real hardware or simulator), version, heater cut-off, maximum heater duty and stirring, bus state and error counters, *Watchdog* (kicking or not) and uptime. |
 | Clock | Device time, NTP state, last confirmation and a **Confirm time** button. |
 | Slots | For each slot: empty, a device ID (with the reactor's name), "duplicate ID" or "unidentified". A "stuck" badge means a hardware operation does not return. |
-| Processes | HAL and reactor processes with their state (`running`, `starting`, `restarting (attempt n, in x s)`, `stopped`) and a **Restart** button per reactor. A restart stops that reactor's running scripts and restores them afterwards. |
+| Processes | The HAL, datalogger, manager and reactor processes with their state (`running`, `starting`, `restarting (attempt n, in x s)`, `stopped`) and a **Restart** button per reactor. A restart stops that reactor's running scripts and restores them afterwards. |
 | Actions | **Rescan slots** (up to 35 s, finds newly plugged-in reactors; the device is also rescanned every minute by itself), **Reset fault** for each faulted reactor and **Reset heater lock** for each locked reactor (section 7). |
-| Versions | Supervisor and HAL versions and uptime. |
 
 Banners at the top say when the HAL is down.
 
@@ -489,7 +500,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |
 | `measure temps` / `measure od [N]` | One measurement (N laser readings, 1 to 16) | `chibioctl reactor M0 measure od` |
 | `history --names VAR ...` | Like `experiment history`, for the live run | `chibioctl reactor M0 history --names od.value --from 3600` |
-| `records [--tail] [--follow] [--limit N] [--kind K] [--event E] [--source S]` | The reactor's data stream: samples and events (`--follow` keeps polling) | `chibioctl reactor M0 records --tail --follow` |
+| `records [--tail] [--newest] [--before SEQ] [--follow] [--limit N] [--kind K] [--event E] [--source S]` | The reactor's records: events and history rows (`--newest` lists the newest first, `--follow` keeps printing new ones) | `chibioctl reactor M0 records --tail --follow` |
 | `restart` | Restart the reactor's process (through the supervisor) | `chibioctl reactor M0 restart` |
 
 Manual control from the shell: `reactor <DEV> set hw.stir.level 0.5` writes a
@@ -509,7 +520,7 @@ by hand (`--session ID` on `set` lets several commands share a session).
 | Command | Does | Example |
 |---|---|---|
 | `export [--experiment FOLDER] [--device DEV ...]` | Write the CSV files (section 5). Default: the current experiment, else the newest. With `--offline`: without the running system | `chibioctl export` |
-| `db query SQL [--param JSON ...] [--experiment FOLDER]` | Run SQL on an experiment's database as given (read-write, no safeguards: for experts) | `chibioctl db query "select count(*) from records"` |
+| `db query SQL [--param JSON ...] [--experiment FOLDER]` | Run SQL on an experiment's database as given (read-write, no safeguards: for experts; a long query delays the datalogger's commits) | `chibioctl db query "select count(*) from records"` |
 
 **Hardware diagnostics** (`hal ...`, talk to the HAL directly)
 
@@ -564,7 +575,7 @@ chibioctl export
 * Joining with a script of your own (`join --script NAME=PATH`, the file
   put into the script directory before the experiment was created) and a
   run configuration file (`--config`).
-* Reading and following the raw data stream (`records`, `updates`).
+* Reading and following the raw data stream (`records`, `watch`).
 * Setting variables that the web interface does not expose, such as
   `hw.led_v.scale`.
 
@@ -730,7 +741,10 @@ the notes; `scripts/` holds the scripts the reactors run (their hashes are
 in the database). A reactor whose copied script is missing or was changed
 refuses to join or, after a restart, to resume (the error shows in its
 status). Data is
-committed about once a minute per reactor.
+committed about once a minute (all reactors together, by the datalogger):
+the data of the last minute can be lost in a power cut or when the
+datalogger crashes. When a reactor's own process crashes, only about the
+last second is lost.
 
 ### 5.2 CSV export
 
@@ -745,8 +759,10 @@ section 2.10) and the experiment's scripts under `scripts/`. A script whose
 copy was changed after the creation is exported with a warning comment on
 its first line; a missing one as a file holding only a comment that says so. It is safe while the experiment runs.
 
-Each row is one *sample*: the values recorded together at one moment, for
-example after a measurement. The columns, in order:
+Each row is one moment at which at least one recorded value changed
+(at most about one per second). Values that did not change are repeated
+from the earlier rows, so every row is complete; a value that has not been
+recorded yet is empty. The columns, in order:
 
 | Column | Meaning |
 |---|---|
@@ -759,7 +775,7 @@ example after a measurement. The columns, in order:
 | `epoch` | `0` for every row whose time is known: all these times are right relative to each other. Rows whose time is uncertain are in epochs `1`, `2`, ... (see below) |
 | `slot` | Slot at the time of recording |
 | `source` | Who recorded the row: a script name, or the runtime |
-| then one column per recorded value | Sorted by name; empty where a row has no value |
+| then one column per recorded value | Sorted by name; empty only before the value's first recording |
 
 The value columns are variable names such as `hw.temp.ir`, `hw.temp.internal`,
 `hw.temp.external`, `hw.heater.duty`, `hw.stir.level`,
@@ -807,7 +823,8 @@ sqlite3 -readonly experiment.sqlite \
 
 `samples` is a view with one row per recorded value; like the CSV export it
 applies the clock corrections and has the column `epoch`. Never write to
-the file: the reactors rely on its contents. The saved controller state is
+the file: the datalogger and the manager rely on its contents (`chibioctl
+db query` can write, without any safeguard: for experts only). The saved controller state is
 compressed inside the database; `chibioctl experiment state` prints it readable.
 
 ## 6. Clock and time
@@ -900,8 +917,13 @@ delays writes, section 8), and there is a gap in the data for the time the
 device was down. The clock is unconfirmed after a boot unless NTP is
 available (section 6). If a single process crashes, the supervisor restarts
 it with a growing delay (System page: "restarting (attempt n, in x s)") and
-it resumes the same way, in the same segment. If the supervisor itself crashes, systemd restarts
-it and it takes over the still-running HAL and reactor processes.
+it resumes the same way, in the same segment. If the supervisor itself crashes, all the programs it started stop (the
+reactors lose power, as in a power cut), systemd restarts it, and it starts
+everything afresh; the experiment resumes as after a power cut. If the manager
+crashes, the supervisor restarts it; reactors that are running go on, but no
+experiment can be created, ended or resumed until it is back. If the
+datalogger crashes, the data of the last minute is lost and the supervisor
+restarts it.
 
 **Unplugging and replugging a reactor.** A reactor that disappears is shown
 as `absent`; its run state is `paused` and the Overview shows a banner. Its
@@ -936,7 +958,7 @@ expiry to match:
 not `fsync` on commit, but the kernel writes dirty pages to the eMMC anyway:
 ext4 commits its journal every 5 s (in `data=ordered` mode together with the
 data of newly allocated blocks), and the page cache writes out pages older
-than 30 s. Every reactor commits once a minute, so each commit currently
+than 30 s. The datalogger commits once a minute, so each commit currently
 reaches the flash within seconds. With 2 minutes, consecutive commits that
 change the same database pages are merged in RAM before they are written,
 which reduces the write volume and the wear of the eMMC (see
@@ -945,8 +967,8 @@ which reduces the write volume and the wear of the eMMC (see
 *Cost.* Both settings apply to the whole system: a power cut or kernel crash
 loses up to about 2 minutes of everything written on the device (the
 experiment database, logs, system files) instead of about 5 to 30 s. A crash
-of a Chi.Bio process loses nothing extra, since the data is already in the
-page cache. The experiment database is not corrupted by this; at worst its
+of a Chi.Bio process loses nothing extra beyond what it had not yet
+committed, since committed data is already in the page cache. The experiment database is not corrupted by this; at worst its
 last commits are lost.
 
 *Not applied by default.* These are system settings outside `/root/chibio`;
@@ -1014,7 +1036,7 @@ it leaves out, the defaults in the unit files apply:
 | `CHIBIO_LISTEN` | `0.0.0.0:5000` | the web service: address and port of the web interface |
 | `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
 | `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
-| `CHIBIO_COMMIT_INTERVAL` | `60` | the control stack: seconds between commits of the experiment database (what arrived since the last commit is lost in a power cut) |
+| `CHIBIO_COMMIT_INTERVAL` | `60` | the datalogger: seconds between commits of the experiment database (what arrived since the last commit is lost in a power cut or a crash of the datalogger) |
 
 For example, to serve the web interface on port 80:
 
@@ -1038,7 +1060,8 @@ does not read this file; its commands that read the data directory directly
 | Symptom | Cause and remedy |
 |---|---|
 | Page does not load | The web service is down or the address is wrong: `systemctl status chibiosq-web`; the port is 5000 unless `/etc/default/chibiosq` sets another (section 8.4). |
-| "Supervisor unreachable" | The control stack is down or restarting: `systemctl status chibiosq`; wait a minute. Running experiments resume by themselves. |
+| "Manager unreachable" | The control stack is down or restarting, or the manager alone is: `systemctl status chibiosq`; wait a minute. Reactors that are running go on meanwhile; experiments resume by themselves. |
+| "Datalogger unreachable" | The datalogger is down or restarting: no new data is stored and the live values are missing until it is back (at most a minute of data is lost). Wait a minute, then `systemctl status chibiosq`. |
 | "HAL down" / "HAL unhealthy" | See the HAL card on the System page (bus state, watchdog). A HAL that does not come back needs `systemctl restart chibiosq`. |
 | "No reactors found" | Plug a reactor in and press **Rescan slots** (System page, up to 35 s). Check the slot table: "unidentified" means the board's ID cannot be read. |
 | Reactor `faulted` | Fix the cause (moisture, connector). It comes back by itself within a minute (after repeated jams up to five); **Reset fault** tries at once. |

@@ -20,26 +20,34 @@ crates/
   chibio-api/           contracts: shared types, HAL and backend traits, SafetyConfig,
                         ReactorControl / ControlService, data formats      (lib)
   chibio-clock/         Clock trait, SystemClock, VirtualClock             (lib)
-  chibio-manager/       the manager: tarpc services for outside clients    (lib + bin)
+  chibio-cq/            the command queue: SOCK_SEQPACKET transport, MessagePack
+                        codec, servers and clients, real-time priorities
+                        (`rt`), mimalloc as global allocator, the services'
+                        method tables (docs/rpc-methods.md)                (lib)
+  chibio-manager/       the manager: the experiment lifecycle, joins and
+                        resumes, live state and `watch_next`, history and
+                        queries; tarpc/JSON services for the outside
+                        clients (web, chibioctl); bin `chibio-manager`,
+                        also its `--offline` mode                          (lib + bin)
   chibio-hal-core/      backend-independent HAL logic: leases, interlock,
                         envelope, fault model, watchdog policy             (lib)
   chibio-hal/           real backend and drivers; bins `chibio-hal`,
                         `chibio-hal-client`, `chibio-hal-diag`             (lib + bins)
   chibio-sim/           simulator backend with fault injection             (lib)
   chibio-store-read/    read-only access to experiment databases (records,
-                        samples, history, checkpoints); the datalogger's
-                        protocol types                                     (lib)
-  chibio-datalogger/     the write side of experiment databases (`db`);
-                        the datalogger's core (board, committer,
-                        subscriptions); bin `chibio-datalogger` (a stub
-                        until it is wired to the command queue)            (lib + bin)
+                        history, stored state)                             (lib)
+  chibio-datalogger/    the data stream: board, committer, subscriptions,
+                        the write side of experiment databases (`db`);
+                        bin `chibio-datalogger`                            (lib + bin)
   chibio-script/        the Rhai engine and the loader of a script's top
                         level: declarations, configuration checks, the
                         script library                                     (lib)
   chibio-control/       the reactor process: variable store, adapters,
-                        Rhai runtime, storage; bin `chibio-reactor`        (lib + bin)
-  chibio-supervisor/    bin `chibio-supervisor`: the main process          (bin)
-  chibio-web/           bin `chibio-web`: web service, serves `web/`       (lib + bin)
+                        Rhai runtime, coordinator; bin `chibio-reactor`    (lib + bin)
+  chibio-supervisor/    bin `chibio-supervisor`: starts and watches the
+                        processes, clock trust, system state               (bin)
+  chibio-web/           bin `chibio-web`: web service, serves `web/`; talks
+                        to the manager only                                (lib + bin)
   chibioctl/            bin `chibioctl`: command line (manager only)       (bin)
   chibio-testkit/       tests only: scenarios, fault injection, invariant
                         checks, device fault campaign, `chibio-script-test` (lib + bins)
@@ -65,6 +73,12 @@ docs/                   design, hal, controlscripts, usermanual, openissues,
 * Cross-compiling: `rustup target add armv7-unknown-linux-musleabihf`,
   `cargo install cargo-zigbuild`, and zig (installed as a snap).
 * `~/.cargo/bin` may not be on `PATH`; the deploy scripts add it.
+* Every binary of the stack links `chibio-cq`, which makes mimalloc the
+  global allocator (feature `mimalloc`, on by default;
+  `--no-default-features` builds with the system allocator, as the device
+  test `chibio-cq/tests/alloc_livelock.rs` needs). Real-time priorities
+  are off unless the process has the permission; `CHIBIO_RT=off` turns them
+  off explicitly (host runs of the stack as a normal user).
 * **zig's snap lib directory is read-only.** cargo-zigbuild needs
   `ZIG_LIB_DIR` pointing to a writable copy. The scripts use (and create if
   missing) the shared copy `~/.cache/chibio/zig-lib`
@@ -96,7 +110,8 @@ Output: `$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release/<bin>`
 web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB, the
 sizes are in docs/proposal-rpc-redesign.md, section 12).
 `chibio-script-test` is not deployed: `chibioctl script test` is for the
-development machine. Release
+development machine. `chibioctl --offline` runs `chibio-manager` next to
+`chibioctl`, so both are deployed. Release
 profile: `opt-level = "s"`, thin LTO, `panic = "unwind"` (native script
 functions' panics must be catchable).
 
@@ -213,10 +228,13 @@ in-process server on the simulator.
 ## Running the full stack (`chibio-supervisor`, `chibioctl`)
 
 The supervisor is the main process ([design.md](design.md),
-"Supervisor"): it spawns
-`chibio-hal`, `chibio-datalogger` and one `chibio-reactor --device <id>` per present device, from
-`--bin-dir` (default: its own directory), and serves `ControlService` on
-`<socket-dir>/control.sock`.
+"Supervisor"): it spawns, in this order, `chibio-hal`, `chibio-datalogger`,
+one `chibio-reactor --device <id>` per present device and `chibio-manager`,
+from `--bin-dir` (default: its own directory), and serves its method table
+on the command queue (`<socket-dir>/control.sock`, `control.ext.sock` for
+the manager). The outside clients (`chibio-web`, `chibioctl`) talk only to
+the manager, on `control.json.sock`, `hal.json.sock` and
+`reactors.json.sock`.
 
 ```sh
 # Anywhere (simulator; no hardware, no lock). Sockets must be short paths.
@@ -236,19 +254,26 @@ with it; default none), `--ntp-flag` (default
 `/run/systemd/timesync/synchronized`), `--no-timedatectl`,
 `--no-set-system-clock` (tests without `CAP_SYS_TIME`), `--rescan-interval`
 (60 s), `--ping-interval` (5 s),
-`--max-poll-failures` (6), `--hal-ready-timeout` (120 s),
+`--max-poll-failures` (6; the real-time children, the HAL and the
+reactors), `--nonrt-liveness-timeout` (60 s; the datalogger and the
+manager), `--leftover-wait` (45 s), `--hal-ready-timeout` (120 s),
 `--reactor-ready-timeout` (600 s), `--max-backoff` (60 s), and the sim options of
 `chibio-hal` (`--sim-reactors`, `--sim-seed`, `--sim-initial-temp`,
-`--sim-initial-od`, `--sim-nominal-latency`, `--sim-watchdog-powers-reactors`).
+`--sim-initial-od`, `--sim-doubling-time`, `--sim-nominal-latency`,
+`--sim-watchdog-powers-reactors`).
+
+The datalogger and the manager take the same `--socket-dir` and data root
+(`--data-root`, env `CHIBIO_DATA_DIR`); the supervisor passes both. The
+datalogger commits every `--commit-interval` seconds (env
+`CHIBIO_COMMIT_INTERVAL`, default 60). On the device the units read these
+from `/etc/default/chibiosq`.
 
 On a machine where systemd does not report the clock as NTP-synchronised
 (macOS, containers) the clock stays `Unconfirmed` and `experiment create` is
 refused. Pass `--ntp-flag <an existing file>` to treat the clock as
 synchronised (as `scripts/ci/sim-smoke.sh` does). `time confirm` and
 `experiment create --confirm-time` set the system clock, which needs root
-unless the supervisor runs with `--no-set-system-clock`; the reactors see a
-confirmation only at their next poll (2 s), so a `join` right after it can
-still be refused.
+unless the supervisor runs with `--no-set-system-clock`.
 
 **Simulated vials start blank** (OD 0, medium only; logistic growth from 0
 stays 0), as a real vial does when the zero is calibrated. The workflow on
@@ -271,7 +296,9 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   supervisor, which stops them in order) with inherited stdout/stderr.
   Exited children are respawned with back-off (1, 2, 4 … 60 s; reset after
   60 s of uptime); a reactor's leases are force-released first. A child that
-  fails `max-poll-failures` polls in a row is killed and respawned. A HAL
+  fails `max-poll-failures` polls in a row is killed and respawned (the
+  non-real-time datalogger and manager: when they exit, or answer no `ping`
+  for `nonrt-liveness-timeout`). A HAL
   restart leaves the reactor processes running (they pause and re-apply their
   outputs).
 * **Children die with the supervisor:** each child gets the read end of the
@@ -282,16 +309,18 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   systemd unit (`deploy/chibiosq.service`) uses `KillMode=mixed` (SIGTERM
   to the supervisor, which stops its children itself in the reverse start
   order; SIGKILL to what is left after the stop timeout).
-* **SIGTERM/SIGINT:** reactors get SIGTERM (final checkpoint, runs resume
-  later; 45 s, then SIGKILL), then the datalogger (writes what still
-  arrives, clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
+* **SIGTERM/SIGINT:** the manager gets SIGTERM first (10 s), then the
+  reactors (final values and a commit checkpoint, runs resume later; 45 s,
+  then SIGKILL), then the datalogger (writes what still arrives,
+  clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
   then the control socket is removed; exit 0.
-* **Experiments** are the manager's (proposal 6.2, WP13b3): `create_experiment`
-  (with its members), `add_device`, `end_experiment`, `cleanup`,
-  `experiments`, … on its control service; the manager joins, resumes and
-  stops the reactors (6.4). The supervisor keeps the clock trust and the
-  processes; the datalogger runs its own periodic WAL checkpoint.
-* **Clock trust** (`time_status`, polled by the reactors every 2 s):
+* **Experiments** are the manager's: `create_experiment` (with its
+  members), `add_device`, `end_experiment`, `cleanup`, `experiments`, … on
+  its control service; the manager joins, resumes and stops the reactors.
+  The supervisor keeps the clock trust and the processes; the datalogger
+  writes the data and runs the periodic WAL checkpoint (every 15 min).
+* **Clock trust** (`time_status`, asked by the manager at an experiment's
+  creation and at a resume after a reboot):
   `Synced` from the NTP flag file or `timedatectl show -p NTPSynchronized`,
   unless the wall clock is before the newest checkpoint; `confirm_time` sets
   the system clock (`clock_settime`) only while `Unconfirmed` and is kept in
@@ -313,7 +342,7 @@ chibioctl reactor <dev> join [--std] [--script NAME=lib:std/x.rhai|NAME=file.rha
 chibioctl reactor <dev> activate <script> | deactivate <script> | all-off
 chibioctl reactor <dev> records [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]... | history
 chibioctl reactor <dev> measure temps|od [N] | restart
-chibioctl state [<dev>] [--prefix P] | watch [<dev>...] [--prefix P] [--once]
+chibioctl state [<dev>] [--prefix P] | watch [<dev>...] [--prefix P] [--once]   # watch = a loop of watch_next
 chibioctl export [--experiment F] [--device D]... | db query <sql> [--param JSON]... [--experiment F] | exp state
 chibioctl --offline [--data-dir ROOT] export | db query | exp list | exp state | exp history | reactor <id> records|history
 chibioctl hal devices | health | scan | info <dev> | temps <dev> | reprobe <slot> | all-off <dev>
@@ -328,8 +357,16 @@ chibioctl script test <file.rhai> --sim 30m [--with-std] [--lib std/fluorescence
 `<dev>` is a slot (`M0`), a device ID or a readable name. `script test` runs
 `chibio-script-test` (chibio-testkit, next to `chibioctl`): the whole reactor
 runtime on an in-process simulator and virtual clock (hours in seconds); it
-exits 1 if a run failed. `--offline` runs `chibio-manager --offline` (next
-to `chibioctl`) on the data root; refused while the stack runs. See [controlscripts.md](controlscripts.md),
+exits 1 if a run failed. `--offline` runs `chibio-manager --offline <command> <JSON args>` (next
+to `chibioctl`) on the data root (`--data-dir`, env `CHIBIO_DATA_DIR`);
+refused while the stack runs.
+
+`watch` and the web's live stream are loops over the manager's long poll
+`watch_next(cursor, filters, max_wait)`: it returns the items after the
+cursor (state changes, records, history rows, the system state; at most 1000
+and at most 10 s of waiting), or an answer that starts the client over (a
+`Reset`) when the manager's window has moved on. A fresh cursor continues
+after the last `history` page the client has. See [controlscripts.md](controlscripts.md),
 "Testing a script".
 
 A complete example run (standard scripts, calibration, export) is in
@@ -337,11 +374,15 @@ A complete example run (standard scripts, calibration, export) is in
 
 Tests: `cargo test -p chibio-supervisor --test full_stack` runs the real
 binaries on the simulator (kill -9 of a reactor, the HAL and the supervisor;
-clean restart; end and CSV export; clock trust and pointer repair).
+clean restart; end and CSV export; clock trust and pointer repair). The
+command queue's own tests are in `crates/chibio-cq/tests`; the stack tests
+with fault injection in `crates/chibio-testkit/tests` (the long ones are
+`#[ignore]`).
 
 ## Running the web service (`chibio-web`)
 
-The supervisor does not start it. With a stack running (see above):
+The supervisor does not start it; it talks only to the manager. With a
+stack running (see above):
 
 ```sh
 target/debug/chibio-web --socket-dir /tmp/chibio     # then open http://localhost:5000
@@ -357,14 +398,16 @@ build time); log filter in `RUST_LOG`.
 Each experiment is one SQLite database,
 `<data-dir>/experiments/<folder>/experiment.sqlite` (layout and tables:
 [design.md](design.md), "Experiments and data"; the schema is in
-`crates/chibio-control/src/storage/db/schema.rs`). It can
+`crates/chibio-datalogger/src/db/schema.rs`). It can
 be read while the experiment runs, with any SQLite tool of **version 3.37
 or newer** (the tables are `STRICT`; older versions refuse the schema as
 malformed; Debian 10's Python has 3.27). Two rules:
 * **Open it read-only** (`sqlite3 -readonly`, `?mode=ro` in a URI, or
   `sqlite3.connect("file:…?mode=ro", uri=True)` in Python). Only the
-  supervisor and the reactor processes write; a manual write can break the
-  invariants the reactors rely on (contiguous `seq`, one run configuration).
+  datalogger and the manager write; a manual write can break the
+  invariants they rely on (contiguous `seq`, the consistent stored state).
+  `chibioctl db query` is the read-write expert interface, without
+  safeguards.
 * **Keep transactions short** and close the connection when done. An open
   read transaction (an unfinished query, a notebook holding a cursor, a
   `BEGIN` without `COMMIT`) keeps the WAL from being reset, so
