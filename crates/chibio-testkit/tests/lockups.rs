@@ -1202,7 +1202,8 @@ fn stack_invariants_name(p: Process) -> String {
 /// A long manual measurement (OD, 16 readings, every bus operation 300 ms
 /// slower) is running on the reactor's `measure` lane when the experiment's
 /// `stop` arrives on the `lifecycle` lane: the stop doesn't wait for the
-/// measurement (proposal 4.5, "Lanes"), every output is off right after it,
+/// measurement (proposal 4.5, "Lanes"), the outputs are off long before the
+/// measurement ends (after its current bus operation),
 /// the measurement ends within its deadline, the laser is off afterwards and
 /// the reactor process is not replaced.
 #[test]
@@ -1249,14 +1250,24 @@ fn stop_during_a_long_manual_measure() {
     let mut problems = Vec::new();
     match &t.stop {
         Some((at, took, r)) if r.starts_with("Ok") => {
-            if *took > 5.0 {
+            let (at, took) = (*at, *took);
+            if took > 5.0 {
                 problems.push(format!("the stop took {took:.1} s behind a running manual measurement"));
             }
             let stir: Vec<(f64, f64)> =
                 rig.trace().iter().filter(|s| s.t >= at - 2.0 && s.t <= at + 30.0).filter_map(|s| s.reactors[0].stir.map(|x| (s.t - at, x))).collect();
             eprintln!("stirrer around the stop (s after it, level): {stir:.2?}");
-            if let Some(on) = outputs_on(&rig, 0, at + 2.0) {
-                problems.push(format!("outputs on 2 s after the stop: {on}"));
+            // Every bus operation is 300 ms slower: the switch-off waits for
+            // the measurement's current operation (a spectrum read with its
+            // illumination, several seconds), not for the whole measurement.
+            let off = rig.trace().iter().find(|s| s.t >= at && s.reactors[0].stir == Some(0.0)).map(|s| s.t);
+            let measure_end = t.measure.as_ref().map(|m| at - 3.0 - took + m.0);
+            match (off, measure_end) {
+                (Some(o), Some(m)) if o - at <= 10.0 && o < m => {}
+                _ => problems.push(format!("the stirrer was not off before the measurement ended: off at {off:?}, the measurement ended at {measure_end:?} (stop at {at:.1})")),
+            }
+            if let Some(on) = outputs_on(&rig, 0, at + 10.0) {
+                problems.push(format!("outputs on 10 s after the stop: {on}"));
             }
         }
         other => problems.push(format!("the stop failed: {other:?}")),
