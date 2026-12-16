@@ -943,3 +943,420 @@ fn datalogger_kill_during_commit() {
     run.finish();
 }
 
+
+// ---------------------------------------------------------------------------
+// WP9b (docs/proposal-rpc-redesign.md 12, 13): full buffers, connection
+// counts, a stop behind a long manual measurement, the non-RT children
+// under load
+// ---------------------------------------------------------------------------
+
+/// A stack with `c`'s lock-up and `hooks` added before the run (no web).
+fn go_hooked(c: Case, hooks: impl FnOnce(&mut StackRig)) -> Run {
+    eprintln!("=== {} ===", c.name);
+    let sc = c.scenario();
+    let _quiet = quiet_host();
+    let mut rig = StackRig::start(StackOptions::for_scenario(&sc)).expect("stack");
+    hooks(&mut rig);
+    let result = sc.run(&mut rig);
+    let t0 = rig.activated_at("chemostat").expect("chemostat activated");
+    Run { result, rig, t0, c, problems: Vec::new() }
+}
+
+/// The socket inodes of process `pid` (its connections and listeners).
+fn socket_inodes(pid: u32) -> std::collections::BTreeSet<u64> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return out };
+    for e in dir.flatten() {
+        if let Ok(l) = std::fs::read_link(e.path()) {
+            let l = l.to_string_lossy();
+            if let Some(n) = l.strip_prefix("socket:[").and_then(|s| s.strip_suffix(']')) {
+                if let Ok(n) = n.parse() {
+                    out.insert(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Samples the sockets of some processes every 200 ms: for each, the time
+/// (rig seconds) each socket was first seen. A reconnect is a new socket on
+/// both ends.
+#[derive(Clone, Default)]
+struct SocketLog(std::sync::Arc<std::sync::Mutex<FirstSeen>>);
+
+/// Per process: (rig time, socket inode) of each socket when first seen.
+type FirstSeen = std::collections::BTreeMap<String, Vec<(f64, u64)>>;
+
+impl SocketLog {
+    /// Starts sampling `procs` (name, pid) from rig time `t` on, for `secs`.
+    fn start(procs: Vec<(String, u32)>, t: f64, secs: f64) -> SocketLog {
+        let log = SocketLog::default();
+        let l = log.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let mut seen: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> = Default::default();
+            while t0.elapsed().as_secs_f64() < secs {
+                let now = t + t0.elapsed().as_secs_f64();
+                for (name, pid) in &procs {
+                    let s = seen.entry(name.clone()).or_default();
+                    for i in socket_inodes(*pid) {
+                        if s.insert(i) {
+                            l.0.lock().unwrap().entry(name.clone()).or_default().push((now, i));
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        log
+    }
+    /// Sockets of `name` first seen in `[a, b)`.
+    fn new_between(&self, name: &str, a: f64, b: f64) -> usize {
+        self.0.lock().unwrap().get(name).map_or(0, |v| v.iter().filter(|(t, _)| *t >= a && *t < b).count())
+    }
+}
+
+/// Rig time now, from inside a hook (the hook runs at `due`).
+fn hook_clock(rig: &StackRig) -> f64 {
+    rig.trace().last().map(|s| s.t).unwrap_or(0.0)
+}
+
+/// What a flooding connection saw.
+#[derive(Debug, Default)]
+struct Flood {
+    /// Requests queued before the send buffer was full.
+    queued: usize,
+    /// The send buffer was full (`EAGAIN`) while the HAL was stopped.
+    full: bool,
+    /// The HAL closed the connection (seconds after the flood's start).
+    closed_after: Option<f64>,
+}
+
+/// One connection to the HAL that sends `health` requests (deadline
+/// `deadline` from the send) without reading a reply, until its send buffer
+/// is full; then it waits, sending one more request each second, for the
+/// HAL to close it (its replies find our receive buffer full), for at most
+/// `watch`.
+fn flood_hal(path: std::path::PathBuf, deadline: std::time::Duration, watch: std::time::Duration) -> Flood {
+    use chibio_cq::services::hal as w;
+    use chibio_cq::sock::{self, SendError};
+    use chibio_cq::wire::{MsgKind, RequestHeader, encode_request};
+    use std::os::fd::AsFd;
+    let mut f = Flood::default();
+    let opts = chibio_cq::ClientOptions::new(w::SERVICE, "lockups/flood", chibio_cq::service::BUILD_VERSION);
+    let Ok(fd) = sock::connect(&path, std::time::Duration::from_secs(1), opts.send_buffer) else { return f };
+    if sock::send(fd.as_fd(), &opts.hello_message()).is_err() {
+        return f;
+    }
+    let body = chibio_cq::encode(&w::health::Request { from: None }).expect("encodes");
+    let t0 = std::time::Instant::now();
+    let mut id = 0u64;
+    let mut next_probe = t0;
+    while t0.elapsed() < watch {
+        if f.full && std::time::Instant::now() < next_probe {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        id += 1;
+        let h = RequestHeader {
+            kind: MsgKind::Request,
+            flags: 0,
+            command: w::health::ID,
+            sender: std::process::id(),
+            request_id: id,
+            deadline: chibio_cq::MonoNs::after(deadline).as_nanos(),
+        };
+        match sock::send(fd.as_fd(), &encode_request(&h, &body)) {
+            Ok(()) if !f.full => f.queued += 1,
+            Ok(()) => {}
+            Err(SendError::Busy) => f.full = true,
+            Err(SendError::PeerGone) => {
+                f.closed_after = Some(t0.elapsed().as_secs_f64());
+                break;
+            }
+            Err(_) => break,
+        }
+        if f.full {
+            next_probe = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        }
+    }
+    f
+}
+
+/// The HAL stopped for 5 s while foreign connections fill its request
+/// buffers (they send without reading). After SIGCONT the HAL works through
+/// the backlog: expired requests are dropped, a reply that finds a full
+/// buffer closes that connection (proposal 4.5); the HAL is not restarted
+/// (V11 strict), answers again at once and the reactor recovers as after
+/// any 5 s stop.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn hal_stop_5s_with_full_buffers() {
+    let floods: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Flood)>>> = Default::default();
+    let answered: std::sync::Arc<std::sync::Mutex<Option<f64>>> = Default::default();
+    let (fl, an) = (floods.clone(), answered.clone());
+    let mut run = go_hooked(Case::new("hal-stop-5s-full-buffers", Process::Hal, 100.0, Some(5.0)), move |rig| {
+        rig.at_activation("chemostat", secs(100.3), "flood the stopped HAL", move |rig| {
+            let path = chibio_cq::services::hal::socket_path(rig.socket_dir());
+            let hal = chibio_cq::services::hal::HalClient::new(&path, "lockups/after").with_deadline(std::time::Duration::from_secs(1));
+            let mut threads = Vec::new();
+            // Expired by the SIGCONT (dropped), and still due (answered into a full buffer).
+            for (kind, d) in [("expired", 2.0), ("expired", 2.0), ("due", 60.0), ("due", 60.0)] {
+                let (fl, path) = (fl.clone(), path.clone());
+                threads.push(std::thread::spawn(move || {
+                    let f = flood_hal(path, std::time::Duration::from_secs_f64(d), std::time::Duration::from_secs(40));
+                    fl.lock().unwrap().push((kind, f));
+                }));
+            }
+            std::thread::spawn(move || {
+                // The SIGCONT is about 4.7 s after this hook.
+                let t0 = std::time::Instant::now();
+                std::thread::sleep(std::time::Duration::from_secs_f64(4.8));
+                while t0.elapsed() < std::time::Duration::from_secs(60) {
+                    if chibio_api::hal::Controller::health(&hal, None).is_ok() {
+                        *an.lock().unwrap() = Some(t0.elapsed().as_secs_f64() - 4.7);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+        });
+    });
+    hal_checks(&mut run, 5.0);
+    let floods = floods.lock().unwrap();
+    eprintln!("floods: {floods:?}; a new connection answered {:?} s after SIGCONT", answered.lock().unwrap());
+    if floods.len() != 4 || floods.iter().any(|(_, f)| !f.full) {
+        run.problem(format!("the flooders did not fill their buffers while the HAL was stopped: {floods:?}"));
+    }
+    for (kind, f) in floods.iter() {
+        if *kind == "due" && f.closed_after.is_none() {
+            run.problem(format!("the HAL did not close a connection whose replies found a full buffer: {f:?}"));
+        }
+    }
+    match *answered.lock().unwrap() {
+        Some(a) if a <= 5.0 => {}
+        other => run.problem(format!("the HAL answered a fresh connection {other:?} s after SIGCONT (expected <= 5 s)")),
+    }
+    run.finish();
+}
+
+/// The reactor stopped for 20 s in its measurement handler: the HAL's
+/// replies to its calls wait in its connections, its leases run out. On
+/// SIGCONT the late replies are discarded, the connections stay: no storm
+/// of reconnects. A call connection holds one call, so the HAL's replies to
+/// a stopped reactor never fill a buffer (`EAGAIN` on a reply is in
+/// `hal_stop_5s_with_full_buffers`). Counted: the sockets the HAL and the
+/// reactor open in the minute after SIGCONT against the minute before the
+/// stop.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn reactor_stop_20s_while_the_hal_replies_no_reconnect_storm() {
+    let log: std::sync::Arc<std::sync::Mutex<Option<SocketLog>>> = Default::default();
+    let l2 = log.clone();
+    let mut run = go_hooked(Case::new("reactor-stop-20s-hal-replies", Process::Reactor(0), 65.3, Some(20.0)).allow_script_error("wedged"), move |rig| {
+        rig.at_activation("chemostat", secs(0.0), "count sockets", move |rig| {
+            let procs = [Process::Hal, Process::Reactor(0)].into_iter().filter_map(|p| rig.pid(p).map(|pid| (stack_invariants_name(p), pid))).collect();
+            *l2.lock().unwrap() = Some(SocketLog::start(procs, hook_clock(rig), 250.0));
+        });
+    });
+    let (stop, cont) = (run.stop_t(), run.cont_t());
+    let log = log.lock().unwrap().clone().expect("socket log started");
+    for name in ["hal", "reactor0"] {
+        let before = log.new_between(name, stop - 60.0, stop);
+        let after = log.new_between(name, cont, cont + 60.0);
+        eprintln!("{name}: {before} new sockets in the minute before the stop, {after} in the minute after SIGCONT");
+        // A reactor has about 10 HAL connections; all of them once again is
+        // not a storm, dozens are.
+        if after > before + 12 {
+            run.problem(format!("{name}: {after} new sockets in the minute after SIGCONT ({before} before the stop): a reconnect storm"));
+        }
+    }
+    if pid_changed(&run.rig, "reactor0") {
+        run.problem("the reactor process was replaced during a 20 s stop".into());
+    }
+    run.finish();
+}
+
+fn stack_invariants_name(p: Process) -> String {
+    chibio_testkit::stack_invariants::process_name(p)
+}
+
+/// A long manual measurement (OD, 16 readings, every bus operation 300 ms
+/// slower) is running on the reactor's `measure` lane when the experiment's
+/// `stop` arrives on the `lifecycle` lane: the stop doesn't wait for the
+/// measurement (proposal 4.5, "Lanes"), every output is off right after it,
+/// the measurement ends within its deadline, the laser is off afterwards and
+/// the reactor process is not replaced.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn stop_during_a_long_manual_measure() {
+    use chibio_api::control::{MeasureRequest, ReactorControl};
+    #[derive(Debug, Default)]
+    struct Times {
+        measure: Option<(f64, String)>,
+        stop: Option<(f64, f64, String)>,
+    }
+    let times: std::sync::Arc<std::sync::Mutex<Times>> = Default::default();
+    let tm = times.clone();
+    let sc = base("stop-during-long-manual-measure")
+        .at(secs(99.0), inject(Fault::Slow { delay: std::time::Duration::from_millis(300) }, for_(secs(60.0))))
+        .allow(log_errors("cancelled"))
+        .run_for(secs(180.0));
+    let _quiet = quiet_host();
+    let mut rig = StackRig::start(StackOptions::for_scenario(&sc)).expect("stack");
+    rig.at_activation("chemostat", secs(100.0), "long manual measure, then stop", move |rig| {
+        let path = chibio_cq::services::reactor::ext_socket_path(rig.socket_dir(), rig.device(0));
+        let mc = chibio_cq::services::reactor::ReactorClient::new(&path, "lockups/measure").with_deadline(std::time::Duration::from_secs(60));
+        let sc_ = chibio_cq::services::reactor::ReactorClient::new(&path, "lockups/stop").with_deadline(std::time::Duration::from_secs(20));
+        let t = hook_clock(rig);
+        let tm2 = tm.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let r = mc.measure(MeasureRequest::Od { n: 16 });
+            tm2.lock().unwrap().measure = Some((t0.elapsed().as_secs_f64(), format!("{r:?}")));
+        });
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let t0 = std::time::Instant::now();
+            let r = sc_.lifecycle_state().and_then(|l| match (l.experiment, l.generation) {
+                (Some(e), Some(g)) => sc_.stop(&e, g),
+                _ => Err(chibio_api::control::ControlError::InvalidState { message: "not joined".into() }),
+            });
+            tm.lock().unwrap().stop = Some((t + 3.0 + t0.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64(), format!("{r:?}")));
+        });
+    });
+    let result = sc.run(&mut rig);
+    let t = times.lock().unwrap();
+    eprintln!("{t:?}");
+    let mut problems = Vec::new();
+    match &t.stop {
+        Some((at, took, r)) if r.starts_with("Ok") => {
+            if *took > 5.0 {
+                problems.push(format!("the stop took {took:.1} s behind a running manual measurement"));
+            }
+            if let Some(on) = outputs_on(&rig, 0, at + 2.0) {
+                problems.push(format!("outputs on 2 s after the stop: {on}"));
+            }
+        }
+        other => problems.push(format!("the stop failed: {other:?}")),
+    }
+    match &t.measure {
+        Some((took, _)) if *took <= 61.0 => {}
+        other => problems.push(format!("the manual measurement did not end within its deadline: {other:?}")),
+    }
+    match rig.snapshot(0) {
+        Ok(s) if s.output(chibio_api::ids::Output::Laser650).is_none_or(|o| o.level == 0.0) => {}
+        other => problems.push(format!("the laser is not off at the end: {other:?}")),
+    }
+    if pid_changed(&rig, "reactor0") {
+        problems.push("the reactor process was replaced".into());
+    }
+    verdict(&result, &problems);
+}
+
+/// Busy loops at a lower priority, twice as many as cores, while `f`
+/// runs (the host has no RT without root: what is tested is that a starved
+/// non-RT child is not killed in a loop).
+fn with_busy_loops<T>(f: impl FnOnce() -> T) -> T {
+    let _alone = HOST_LOAD.write().unwrap_or_else(|e| e.into_inner());
+    let n = 2 * std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut spinners = Vec::new();
+    for _ in 0..n {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "while :; do :; done"]);
+        // SAFETY: setpriority(2) between fork and exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                let own = libc::getpriority(libc::PRIO_PROCESS, 0);
+                libc::setpriority(libc::PRIO_PROCESS, 0, (own + 5).min(19));
+                Ok(())
+            });
+        }
+        spinners.push(cmd.spawn().expect("spawning a busy loop"));
+    }
+    let r = f();
+    for mut s in spinners {
+        let _ = s.kill();
+        let _ = s.wait();
+    }
+    r
+}
+
+/// The distinct pids `name` had in the trace.
+fn pids_of(rig: &StackRig, name: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    for s in rig.trace() {
+        if let Some((_, p)) = s.pids.iter().find(|(n, _)| n == name) {
+            if v.last() != Some(p) {
+                v.push(*p);
+            }
+        }
+    }
+    v
+}
+
+/// A non-RT child starved under load: three stops of 20 s with 2 s of CPU
+/// between them, below the liveness timeout (60 s) each: it answers in the
+/// gaps and is never killed; control goes on.
+fn starved_not_killed(name: &'static str, p: Process) {
+    let mut sc = base(name).reactors(2);
+    let mut t = 100.0;
+    for _ in 0..3 {
+        sc = sc.at(secs(t), signal(p, Sig::Stop)).at(secs(t + 20.0), signal(p, Sig::Cont));
+        t += 22.0;
+    }
+    let sc = sc.run_for(secs(t + 120.0));
+    let (result, rig) = with_busy_loops(|| sc.run_on_stack());
+    let mut problems = Vec::new();
+    let pn = stack_invariants_name(p);
+    let pids = pids_of(&rig, &pn);
+    eprintln!("{name}: {pn} pids {pids:?}");
+    if pids.len() != 1 {
+        problems.push(format!("{pn} was replaced while starved below the liveness timeout: pids {pids:?}"));
+    }
+    let t0 = rig.activated_at("chemostat").unwrap();
+    for r in 0..2 {
+        if let Err(e) = period_ok(&rig, r, t0 + 5.0, t0 + t + 120.0, 3.0, 4) {
+            problems.push(e);
+        }
+    }
+    verdict(&result, &problems);
+}
+
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn manager_starved_under_load_is_not_killed() {
+    starved_not_killed("manager-starved", Process::Manager);
+}
+
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn datalogger_starved_under_load_is_not_killed() {
+    starved_not_killed("datalogger-starved", Process::Datalogger);
+}
+
+/// The manager stopped for 90 s under load: the supervisor replaces it once
+/// (liveness timeout 60 s), and the new one stays (not killed in a loop
+/// while the host is busy); the reactors run on and are joined afterwards.
+#[test]
+#[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
+fn manager_stop_90s_under_load_replaced_once() {
+    let c = Case::new("manager-stop-90s-load", Process::Manager, 100.0, Some(90.0)).reactors(2).waive(&[Inv::V11]);
+    let mut run = with_busy_loops(|| {
+        eprintln!("=== {} ===", c.name);
+        let sc = c.scenario();
+        let mut rig = StackRig::start(StackOptions::for_scenario(&sc)).expect("stack");
+        let result = sc.run(&mut rig);
+        let t0 = rig.activated_at("chemostat").expect("chemostat activated");
+        Run { result, rig, t0, c, problems: Vec::new() }
+    });
+    let pids = pids_of(&run.rig, "manager");
+    eprintln!("manager pids {pids:?}");
+    if pids.len() != 2 {
+        run.problem(format!("the manager stopped for 90 s was not replaced exactly once: pids {pids:?}"));
+    }
+    let (from, end) = (run.t0 + 5.0, run.rig.trace().last().map(|s| s.t).unwrap_or(0.0));
+    control_unaffected(&mut run, from, end);
+    run.finish();
+}
