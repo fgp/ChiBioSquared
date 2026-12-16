@@ -791,8 +791,14 @@ fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, u64, String)> {
             } else if x.seq != covered + 1 && covered > 0 {
                 run.problem(format!("reactor {r}: seq {} follows {covered} without a records_lost marker", x.seq));
             }
+            // The datalogger's own marker after an unclean stop counts no
+            // records (`RecordsLostData`: a time span); a sender's names its seqs.
             if let Some(g) = chibio_api::data::RecordsLost::of(x) {
                 markers.push((r, g.from, g.to, format!("{:?}", g.reason)));
+            } else if let chibio_api::data::RecordBody::Event { event, data } = &x.body {
+                if event == chibio_api::data::events::RECORDS_LOST {
+                    markers.push((r, x.seq, x.seq, data.to_string()));
+                }
             }
             covered = chibio_api::data::RecordsLost::covered_by(x);
         }
@@ -1315,10 +1321,18 @@ fn starved_not_killed(name: &'static str, p: Process) {
     if pids.len() != 1 {
         problems.push(format!("{pn} was replaced while starved below the liveness timeout: pids {pids:?}"));
     }
+    // Control went on: the settling phases (ground truth; the records'
+    // times are the datalogger's, late while it is stopped) keep the grid.
     let t0 = rig.activated_at("chemostat").unwrap();
     for r in 0..2 {
-        if let Err(e) = period_ok(&rig, r, t0 + 5.0, t0 + t + 120.0, 3.0, 4) {
-            problems.push(e);
+        let ts: Vec<f64> = settle_starts(&rig, r).into_iter().filter(|x| *x >= t0 + 5.0).collect();
+        if ts.len() < 4 {
+            problems.push(format!("reactor {r}: only {} settling phases: {ts:.1?}", ts.len()));
+        }
+        for w in ts.windows(2) {
+            if (w[1] - w[0] - PERIOD).abs() > 3.0 {
+                problems.push(format!("reactor {r}: settling phases {:.1} s apart at t={:.0}", w[1] - w[0], w[1]));
+            }
         }
     }
     verdict(&result, &problems);

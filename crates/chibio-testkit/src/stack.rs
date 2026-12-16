@@ -1155,13 +1155,28 @@ impl WebStream {
         self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// `(t, last_seq, reset)` of the `updates` events of `device`.
+    /// `(t, seq, full)` of the manager's items about `device` in the
+    /// stream's `items` events (`state`: the checkpoint's `seq` and whether
+    /// it is the whole state; `records`: the highest record `seq`).
     pub fn updates(&self, device: &DeviceId) -> Vec<(f64, u64, bool)> {
-        self.events()
-            .into_iter()
-            .filter(|e| e.event == "updates" && e.data["device"].as_str() == Some(device.as_str()))
-            .map(|e| (e.t, e.data["last_seq"].as_u64().unwrap_or(0), e.data["reset"].as_bool().unwrap_or(false)))
-            .collect()
+        let mut out = Vec::new();
+        for e in self.events().into_iter().filter(|e| e.event == "items") {
+            for it in e.data["items"].as_array().into_iter().flatten() {
+                if it["device"].as_str() != Some(device.as_str()) {
+                    continue;
+                }
+                match it["kind"].as_str() {
+                    Some("state") => out.push((e.t, it["seq"].as_u64().unwrap_or(0), it["full"].as_bool().unwrap_or(false))),
+                    Some("records") => {
+                        if let Some(seq) = it["records"].as_array().into_iter().flatten().filter_map(|r| r["seq"].as_u64()).max() {
+                            out.push((e.t, seq, false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 }
 
