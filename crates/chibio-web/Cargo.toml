@@ -33,8 +33,6 @@ zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The std-vars test loads the real scripts through the real script host.
-chibio-control = { workspace = true }
 chibio-clock = { workspace = true }
 # A real datalogger served on the command queue; the fakes on the command
 # queue, the reactors' data streams.
