@@ -1117,9 +1117,9 @@ is then wedged, and a thread cannot be killed: the reactor process
 saves (a commit checkpoint with the scripts' last committed state, without
 waiting for the wedged thread, with bounded waits), releases its leases and
 exits with code 70; the supervisor respawns it, and the manager joins it and
-resumes the run from the stored state. A script thread that spins at real-time priority
-is demoted at the process's `RLIMIT_RTTIME` budget (section 10); the
-script's status shows the demotions. Other
+resumes the run from the stored state. A script thread that runs 50 ms
+at real-time priority without a pause is paused for 1 s at its next Rhai
+operation (section 11.6); the script's status counts the pauses. Other
 scripts are not affected by a failure. A script error never takes the
 process down: Rhai returns errors as values, and panics in native functions
 and in the runtime's handling of a run are caught.
@@ -2165,7 +2165,7 @@ it knows about the experiment.
 | 3 | HAL: interlock and envelope | `chibio-hal` | Heater off and locked when the vial is too hot; hard caps on duty, levels and the length of pump runs and pulses; the legacy sequences (stirrer spin-up, PWM frequencies) |
 | 4 | HAL: leases and TTLs | `chibio-hal` | Every output belongs to a lease that must be renewed (30 s); heater and UV additionally carry a TTL (at most 120 s); pump runs and pulses are timed by the HAL. An output whose client disappears switches off by itself |
 | 5 | HAL: fault isolation | `chibio-hal` | A reactor that misbehaves on the bus becomes `Faulted` and is switched off; the others continue |
-| 6 | Supervisor and the real-time budget | `chibio-supervisor` | Restarts dead and hung processes; force-releases the leases of a dead reactor process. Every real-time process (HAL, supervisor, reactor) demotes a thread that spins (section 11.6) |
+| 6 | Supervisor and the real-time limit | `chibio-supervisor` | Restarts dead and hung processes; force-releases the leases of a dead reactor process. Every real-time process (HAL, supervisor, reactor) is killed when a real-time thread runs 1 s without blocking; a reactor throttles a spinning script first (section 11.6) |
 | 7 | Reactor process: store and adapters | `chibio-reactor` | Set-point cap; exclusive ownership; type and range checks on every write; outputs renewed only for healthy owners; dead-man switch for manual control |
 | 8 | Reactor process: script runtime | `chibio-reactor` | Limits, deadlines and the monitor per script; a handler's effects apply only if it succeeds |
 | 9 | Scripts | `scripts/` | The control algorithms, with the legacy program's own guards (for example the thermostat's handling of implausible readings) |
@@ -2250,7 +2250,7 @@ confirms.
 | Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL; `Conflicts=chibio-legacy.service` in the systemd units |
 | Two processes control one reactor | lock file per device; the supervisor never spawns while the old process may live |
 | Wrong timestamps after a boot without network | clock trust (see "Time") |
-| A thread spins at real-time priority (script stuck in a loop, bug, spinning lock) and starves the HAL's safety threads and the watchdog | `RLIMIT_RTTIME` budget in every real-time process: demotion at 20 ms, kill at the hard limit (11.6); one priority per process, the HAL's highest; mimalloc instead of the spinning libc allocator |
+| A thread spins at real-time priority (script stuck in a loop, bug, spinning lock) and starves the HAL's safety threads and the watchdog | `RLIMIT_RTTIME` in every real-time process: a script thread paused at 50 ms, the process killed at 1 s (11.6); one priority per process, the HAL's highest; mimalloc instead of the spinning libc allocator |
 | Data lost or corrupted by a crash | transactions and the datalogger's commits and WAL checkpoints (see "Experiments and data") |
 
 ---
@@ -2432,7 +2432,7 @@ configuration are the defaults unless noted.
 | `--rescan-interval` | 60 s | `main.rs` | periodic scan |
 | clock trust loop / commit-time scan | 2 s / 60 s | `supervisor.rs` `time_loop` | |
 | `SYSTEM_PUBLISH_INTERVAL` | 1 s | `supervisor.rs` | the supervisor looks for changes of the system state |
-| real-time budget: soft / hard / re-promotion | 20 ms / 1 s / 60 s | `chibio-cq/src/rt.rs` | 11.6 |
+| real-time limit: script throttle / pause / kill | 50 ms / 1 s / 1 s | `chibio-cq/src/rt.rs` | 11.6 |
 | `TimeoutStopSec` / `RestartSec` | 150 s / 2 s | `deploy/chibiosq.service` | systemd |
 | `KEEPALIVE_INTERVAL` | 3 s | `chibio-web/src/manual.rs` | manual session renewal |
 | `RETRY` | 1 s | `chibio-web/src/live.rs` | a stream's `watch_next` loop after a failure |
@@ -2477,14 +2477,14 @@ How they fit together:
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
 | The database cannot be written (full, I/O error, busy for long) | none | the datalogger retries the commit and raises `datalogger/alert/commit`; its queue grows up to `MAX_HELD_BYTES`, then it stops reading, the senders' live sends close at `EAGAIN` and events beyond their cap are dropped and counted; the stack keeps running and that time's data are lost | reading resumes once a commit makes room |
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, giving each the experiment time to continue from (a downtime of 0 while the clock is untrusted), with timestamps marked tentative until the clock is confirmed (see "Time") |
-| A thread spins at real-time priority | it is demoted at 20 ms of CPU time without a wait, so the HAL's safety threads and the watchdog keep running; if the demotion fails the kernel kills the process at 1 s | the demoted thread runs as an ordinary thread and gets its priority back at a wait after about a minute; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
+| A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
 No path was found on which a timeout or a crash leaves an output *on*:
 every failure ends in the safe direction for the hardware. The cost of a
 failure is paid by the experiment (a pause, a gap), which is why the
 timeouts above are chosen not to fire on components that are merely slow.
 
-### 11.6 Real-time priorities and the budget
+### 11.6 Real-time priorities and the limit
 
 The HAL, the supervisor and the reactors run real time (`SCHED_FIFO`),
 the datalogger, the manager, the web and `chibioctl` do not. The board has
@@ -2496,34 +2496,52 @@ guards the hardware.
   threads (50). Every real-time thread of a process runs at its
   process's priority, so the HAL's intake, `hal-safety` and the watchdog
   cannot be starved by a reactor, nor the supervisor's monitoring by a
-  reactor. Within a process the threads share the priority; the budget
+  reactor. Within a process the threads share the priority; the limit
   below bounds how long one can keep the CPU. The HAL's `cq-dispatch`,
   `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint` and main
   thread (its shutdown: all-off), the supervisor's `cq-dispatch` and
   monitoring threads (`sup-hal`, `sup-datalogger`, `sup-manager`,
   `sup-scan`, `sup-presence`, `sup-r-*`) and all of a reactor's
-  threads (dispatcher, lanes, `adapters`, `coordinator`, script,
-  measurement and monitor threads) are real time. Every
-  `cq-dispatch-ext`, the supervisor's `api` lane, `sup-publish`,
-  `sup-time`, the log writer, the pipe watcher and `rt-budget` are
+  threads (dispatcher, lanes but `lifecycle`, `adapters`, `coordinator`,
+  script, measurement and monitor threads) are real time. Every
+  `cq-dispatch-ext`, the supervisor's `api` lane, a reactor's
+  `lifecycle` lane, `sup-publish`, `sup-time`, the log writer and the
+  pipe watcher are
   `SCHED_OTHER`, nice 0; the datalogger and the manager are
   `SCHED_OTHER` in sessions (autogroups) of their own. Real-time threads
   use `SCHED_RESET_ON_FORK`, so nothing inherits a real-time priority.
-* **A budget in every real-time process** (`rt::init_realtime`, early in
-  `main`): before any thread goes real time the process sets
-  `RLIMIT_RTTIME` (soft 20 ms, hard 1 s) and installs a `SIGXCPU`
-  handler. At the soft limit the handler demotes the calling thread to
-  `SCHED_OTHER`, resets the soft limit and sets a flag; the `rt-budget`
-  thread logs the demotion (for a script it also counts in the script's
-  status). The thread is promoted again only at its next wait (the end
-  of a handler run, a dispatcher's `epoll_wait`, a loop's sleep), and
-  not before about a minute after the demotion, because the kernel
-  resets the counter only when a thread wakes as a real-time thread.
-  Threads without a wait loop (`measure:*`, `shutdown`, `release`, the
-  HAL's main thread) stay demoted, logged. At the hard limit the kernel
-  kills the process: a reactor is restarted, joined and resumed; a
-  killed HAL stops the watchdog and is restarted like any HAL crash; a
-  killed supervisor takes the stack down.
+* **User code runs in two places only:** a script thread (real time,
+  throttled) or a reactor's `lifecycle` lane (normal priority: `join` and
+  `load` compile the scripts and run their top levels, `activate_script`
+  runs the activation check; also `resume`, `run`, `stop` and the
+  deactivations). The lane is the one exception to one priority per
+  process: nothing in it is time-critical, safety rests on the HAL's
+  leases and TTLs, and legacy ran everything at normal priority. Every
+  other real-time thread runs our own code.
+* **A real-time limit in every real-time process** (`rt::init_realtime`,
+  early in `main`, before any thread goes real time): `RLIMIT_RTTIME`,
+  the CPU time a thread may use at real-time priority without blocking
+  (the kernel resets the counter when the thread wakes as a real-time
+  thread).
+  - The HAL and the supervisor: soft = hard = 1 s and no `SIGXCPU`
+    handler, so a real-time thread that runs 1 s without blocking kills
+    the process. A spin in our code is a bug, and the crash is the tested
+    recovery: a killed HAL stops the watchdog and is restarted like any
+    HAL crash; a killed supervisor takes the stack down.
+  - A reactor: hard 1 s (the same kill, for its non-script threads; the
+    supervisor restarts it, the manager joins and resumes it), soft
+    50 ms with a `SIGXCPU` handler. The handler sets the soft limit back
+    (the kernel raised it by 1 s) and, on a script thread, sets the
+    thread's "over budget" flag (raw syscalls, atomics and a const
+    thread-local only). The script's Rhai progress callback, between two
+    operations and so outside every lock, sees the flag, sleeps 1 s,
+    counts it in the script's status (`rt_throttles`) and logs it. The
+    thread stays `SCHED_FIFO` and wakes with a fresh counter: a script
+    stuck in a loop gets about 5 % of the CPU until its run's deadline
+    (10 s) ends it. A script spinning inside a native call never reaches
+    the callback and is killed at 1 s like our own code.
+  - The supervisor's "… exited (…)" line names the real-time limit as a
+    possible cause when a child dies by `SIGKILL` or `SIGXCPU`.
 * **The allocator is mimalloc** in every binary that links `chibio-cq`
   (feature `mimalloc`, on by default). The libc of the device build
   (Zig's) allocates through a per-CPU slot lock that is a flag retried
@@ -2538,15 +2556,14 @@ guards the hardware.
 * **No allocation in the steady state** of `hal-safety`, `hal-watchdog`
   and the supervisor's monitoring loops where that is straightforward
   (they allocate nothing while nothing is due); the reactors allocate
-  freely. This is defence in depth: with mimalloc and the budget an
+  freely. This is defence in depth: with mimalloc and the limit an
   allocation cannot livelock.
 * **No priority inversion on the control path.** Real-time processes
   wait only on real-time processes there; they log through the
   non-blocking `tracing` writer, which drops lines when its buffer is
   full; and everything a reactor sends to the datalogger is one-way and
   non-blocking, each thread on its own connection.
-* `CHIBIO_RT=off` turns all of it off (`CHIBIO_RT_DEMOTION=0` only the
-  demotion, for the hard-limit test); without the permission (an
+* `CHIBIO_RT=off` turns all of it off; without the permission (an
   unprivileged process) the refusal is logged once and the process runs
   at normal priority. The kernel's real-time throttle
   (`sched_rt_runtime_us`) stays, so sshd and the way out stay alive.
@@ -2644,7 +2661,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | CSV only as an export | The stored form keeps types, events and time corrections; CSV is derived on demand |
 | After a restart with an untrusted clock: resume at once, assume a zero gap, mark timestamps tentative, correct them later | A culture must not wait for a network time server. Control uses monotonic time; only the timestamps need the wall clock, and they can be corrected when it is known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
-| One real-time priority per process (HAL above supervisor above reactors), an `RLIMIT_RTTIME` budget with demotion in every real-time process, mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
+| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, activation checks) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |
 | A thermal interlock and an actuator envelope in the HAL | Protection of the hardware and the cultures must not depend on any script being right. |
 | Control loops and device handling stay close to the legacy program, including its quirks | The quirks very often fix a real hardware issue. Suspected improvements are collected ([todos.md](todos.md)) rather than applied silently |

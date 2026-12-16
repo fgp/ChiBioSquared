@@ -15,7 +15,6 @@ use crate::state::{SlotKind, State};
 impl<B: Backend> Inner<B> {
     /// Sleeps until `t` or the stop signal; `false` if stopping.
     fn sleep_until(&self, t: MonoTime) -> bool {
-        self.opts.before_wait.call();
         self.clock.wait_until(Some(t), Some(&self.stop)) == WaitOutcome::DeadlineReached
     }
 
@@ -40,8 +39,7 @@ impl<B: Backend> Inner<B> {
                 let target = self.next_timer().map_or(next, |t| t.min(next));
                 if target > self.now()
                     && {
-                        self.opts.before_wait.call();
-                        self.clock.wait_until(Some(target), Some(&self.wake)) == WaitOutcome::Signalled
+                                        self.clock.wait_until(Some(target), Some(&self.wake)) == WaitOutcome::Signalled
                     }
                 {
                     if self.stop.is_raised() {
@@ -224,8 +222,7 @@ impl<B: Backend> Inner<B> {
             }
             self.run_maint_queue();
             if self.now() < next_tick {
-                self.opts.before_wait.call();
-                self.clock.wait_until(Some(next_tick), Some(&self.maint_wake));
+                        self.clock.wait_until(Some(next_tick), Some(&self.maint_wake));
                 continue;
             }
             next_tick = self.now() + self.cfg.safety_tick;

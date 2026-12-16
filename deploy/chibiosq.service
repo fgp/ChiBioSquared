@@ -11,7 +11,7 @@
 #   TimeoutStopSec gets SIGKILL.
 # * Real-time priorities (docs/proposal-rpc-redesign.md, section 10): the
 #   supervisor, the HAL and the reactors set SCHED_FIFO and their
-#   RLIMIT_RTTIME budget themselves; as root they need no LimitRTPRIO= or
+#   RLIMIT_RTTIME limit themselves; as root they need no LimitRTPRIO= or
 #   LimitRTTIME=. CHIBIO_RT=off in /etc/default/chibiosq turns it off.
 # * If the supervisor dies, every child sees the end of its parent pipe and
 #   shuts down as on SIGTERM (the HAL switches off first: the reactors lose

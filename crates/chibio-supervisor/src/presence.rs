@@ -86,7 +86,6 @@ impl Presence {
                         let s = p.state[d];
                         break (d.clone(), s);
                     }
-                    chibio_cq::rt::before_block();
                     p = self.cv.wait(p).unwrap_or_else(|e| e.into_inner());
                 }
             };
@@ -114,7 +113,6 @@ impl Presence {
                     if self.stopping.load(Ordering::SeqCst) {
                         return;
                     }
-                    chibio_cq::rt::before_block();
                     let _ = self.cv.wait_timeout(p, RETRY);
                     // (a notify wakes it early; the next attempt is then
                     // at most one message later: harmless)

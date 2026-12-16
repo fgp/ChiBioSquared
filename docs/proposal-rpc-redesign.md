@@ -1826,39 +1826,56 @@ priorities report (§6, §8), coordinated with its owner. Rules:
   priority. So the HAL (its intake, `hal-safety`, the watchdog) can't be
   starved by a reactor, nor the supervisor's monitoring by a reactor.
   Within a process the threads share the priority: under `SCHED_FIFO` a
-  thread that runs keeps the CPU until it blocks, and the budget below
-  bounds that to its soft limit (20 ms), well inside every deadline of
-  the process (the watchdog's drop-out 1.5 s, `ping` and lease times of
-  seconds). A split inside a process would need a scenario where a
-  delay of one budget causes a real failure; none is known (WP14b
-  checked the HAL's watchdog and safety threads and the reactor's
-  dispatcher against its scripts);
-* **every RT process runs under a budget** (priorities report §6.7,
-  device test §6.8; all RT processes since WP14b, after the allocator
-  livelock below). Before any thread goes RT the process sets
-  `RLIMIT_RTTIME` (soft: the budget, 20 ms; hard: a backstop, 1 s) and
-  installs a `SIGXCPU` handler. It costs nothing while threads block
-  regularly, and turns any RT spin (a script stuck in a loop, a bug, a
-  spinning lock) from a dead system into a demoted thread.
-  - At the soft limit the handler demotes the calling thread to
-    `SCHED_OTHER`, resets the soft limit (the kernel raises it by 1 s per
-    `SIGXCPU`, up to the hard limit) and sets a flag; another thread logs
-    the demotion (and for a script counts it in the script's status). A
-    spinning thread then runs as an ordinary thread and can't starve the
-    non-RT processes or the lower RT processes.
-  - **Re-promotion:** not before about a minute after the demotion, and
-    only at the thread's next wait (the end of a handler run, a
-    dispatcher's `epoll_wait`, a loop's sleep), just before it blocks.
-    The kernel resets the RT time counter only when the thread wakes as
-    an RT thread, not on `sched_setscheduler`, so a promotion while it
-    runs would fire `SIGXCPU` again at the next tick.
-  - **At the hard limit** the kernel kills the process. The board
-    has one CPU: if a demotion failed, a thread spinning at RT priority
-    would livelock the system. The supervisor restarts a reactor (with
-    its back-off) and the manager joins and resumes it from its stored
-    state; a killed HAL stops the watchdog (the reactors lose power) and
-    is restarted like any HAL crash; a killed supervisor takes the stack
-    down (7).
+  thread that runs keeps the CPU until it blocks. Our threads block
+  after short pieces of work, a script thread after at most 50 ms (the
+  throttle below), well inside every deadline of the process (the
+  watchdog's drop-out 1.5 s, `ping` and lease times of seconds). A split
+  inside a process would need a scenario where such a delay causes a
+  real failure; none is known (WP14b checked the HAL's watchdog and
+  safety threads and the reactor's dispatcher against its scripts). The
+  one exception is a reactor's `lifecycle` lane, at normal priority
+  (next rule);
+* **user code runs in two places only:** a script thread (real time,
+  throttled outside locks) or a reactor's `lifecycle` lane at normal
+  priority (`join`/`load` compile the scripts and run their top levels,
+  `activate_script` the activation check; also `resume`, `run`, `stop`
+  and the deactivations). Nothing in the lane is time-critical, safety
+  rests on the HAL's leases and TTLs, and legacy ran everything at
+  normal priority; at normal priority the kernel doesn't count the work
+  against the limit, so a big script can't run into it. Every other RT
+  thread runs our own code;
+* **every RT process runs under a real-time limit**: before any thread
+  goes RT the process sets `RLIMIT_RTTIME`, the CPU time a thread may
+  use at RT priority without blocking. The kernel resets a thread's
+  counter only when it wakes and is queued as an RT thread; it doesn't
+  grow while the thread is `SCHED_OTHER`. At the soft limit the kernel
+  sends `SIGXCPU` and raises the soft limit by 1 s; at the hard limit it
+  sends `SIGKILL`.
+  - **The HAL and the supervisor:** soft = hard = 1 s, no `SIGXCPU`
+    handler: an RT thread that runs 1 s without blocking kills the
+    process. A spin in our code is a bug, and a crash is the tested
+    recovery: a killed HAL stops the watchdog (the reactors lose power)
+    and is restarted like any HAL crash; a killed supervisor takes the
+    stack down (7).
+  - **A reactor:** the same 1 s hard limit for every RT thread (the
+    supervisor restarts the reactor with its back-off, the manager joins
+    and resumes it from its stored state), and a soft limit of 50 ms for
+    the scripts. Its `SIGXCPU` handler (async-signal-safe: raw syscalls,
+    atomics, a const thread-local) sets the soft limit back and, on a
+    script thread, sets the thread's "over budget" flag; on any other
+    thread it does nothing more, so that thread runs on into the hard
+    limit. The script's Rhai progress callback, which runs between two
+    operations when no host lock is held, clears the flag, sleeps 1 s,
+    counts the pause in the script's status (`rt_throttles`) and logs it
+    (a warning with the script's name and the count). The thread stays
+    `SCHED_FIFO` and wakes with a fresh counter, so a script stuck in a
+    loop gets about 5 % of the CPU, until its run's deadline (10 s) ends
+    it; the operation limit and the 30 s wedge monitor are unchanged. A
+    script spinning inside a native call never reaches the callback and
+    is killed at 1 s, like our own code.
+  - The supervisor's "… exited (…)" line names the real-time limit (1 s
+    without blocking) as a possible cause when a child dies by
+    `SIGKILL` or `SIGXCPU`.
 * **the allocator is mimalloc** in every binary (since WP14b). The libc
   of the device build (Zig 0.17's) allocates through
   `std.heap.SmpAllocator`, whose per-CPU slot lock is a flag retried in a
@@ -1882,7 +1899,7 @@ priorities report (§6, §8), coordinated with its owner. Rules:
   per tick. Work allocates (a safety pass queued, a long poll answered,
   a liveness call made), and so do errors; the reactors allocate freely
   (scripts). This is defence in depth, not a guarantee: with mimalloc
-  and the budget an allocation can't livelock;
+  and the limit an allocation can't livelock;
 * the supervisor judges the non-RT children by their exit or a much
   longer liveness timeout (4.5);
 * **no priority inversion on the control path:** RT processes wait only
@@ -1908,25 +1925,22 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 |---|---|---|
 | HAL | 40 | `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint`, `cq-dispatch`, main (shutdown: all-off) |
 | supervisor | 35 | `cq-dispatch`, `sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`, `sup-r-*` |
-| reactor | 30 | `cq-dispatch`, `adapters`, `coordinator`, lanes `lifecycle`, `api`, `measure`, `measure:*`, `script-completions`, `script-monitor`, `script:*`, `shutdown`, `release` |
+| reactor | 30 | `cq-dispatch`, `adapters`, `coordinator`, lanes `api`, `measure`, `measure:*`, `script-completions`, `script-monitor`, `script:*`, `shutdown`, `release` |
 
-All below the kernel's interrupt threads (50). The budget (soft 20 ms,
-hard 1 s, re-promotion after 60 s) in all three
-(`rt::init_realtime`, early in `main`). Every `cq-dispatch-ext`, the
-supervisor's `api` lane, `sup-publish`, `sup-time`, the log writer, the
-pipe watcher and `rt-budget` run `SCHED_OTHER` nice 0; the datalogger
+All below the kernel's interrupt threads (50). The limit in all three
+(`rt::init_realtime`, early in `main`): `rt::Budget::KILL` (soft = hard
+= 1 s, no handler) in the HAL and the supervisor, `rt::Budget::THROTTLE`
+(soft 50 ms with the throttle handler, hard 1 s) in a reactor. Every
+`cq-dispatch-ext`, the supervisor's `api` lane, a reactor's `lifecycle`
+lane, `sup-publish`, `sup-time`, the log writer and the pipe watcher
+run `SCHED_OTHER` nice 0; the datalogger
 and the manager are `SCHED_OTHER` nice 0 in sessions (autogroups) of
 their own. Real-time threads use `SCHED_RESET_ON_FORK`, so nothing
-inherits a real-time priority. `CHIBIO_RT=off` turns it all off
-(`CHIBIO_RT_DEMOTION=0`, for the hard-limit test, only the demotion);
+inherits a real-time priority. `CHIBIO_RT=off` turns it all off;
 without the permission (an unprivileged process) the refusal is logged
-once and the process runs on at normal priority. Every RT thread has a
-budget record and gets its priority back at its waits: the dispatchers
-and lanes, `adapters`, `coordinator`, `script-completions`,
-`script-monitor` and the scripts in the reactor; the HAL core's threads
-through its `before_wait` hook; the supervisor's loops at their tick.
-The threads without a wait loop (`measure:*`, `shutdown`, `release`,
-the HAL's main thread) stay demoted, logged. mimalloc is the global
+once and the process runs on at normal priority. A script thread
+attaches its throttle record (`rt::attach`); the progress callback calls
+`rt::throttle_point` (through `ScriptEnv::throttle`). mimalloc is the global
 allocator of every binary that links `chibio-cq` (all of the stack's,
 their tests and tools), from that crate (feature `mimalloc`, on by
 default; `--no-default-features` for the system allocator). Device
@@ -1939,7 +1953,8 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 |---|---|---|
 | a reactor process dies | its leases are force-released (outputs off) | the supervisor restarts it and sends a presence notice; the manager flushes, joins and resumes it from its stored state; the datalogger's numbers continue for the device. The ends of its connections commit its last consistent state; lost: only each thread's updates after its last checkpoint. The restarted process's hello starts the device's state over |
 | a reactor's dispatcher hangs | `ping` times out | the supervisor restarts it (design.md §5.2), then as above |
-| a script (or any RT thread) spins at RT priority | demoted at the soft `RLIMIT_RTTIME` limit; if that fails, the process is killed at the hard limit | promoted again after about a minute; after a kill, the process is restarted (a reactor: restart, join, resume) |
+| a script spins at RT priority | paused for 1 s after each 50 ms without a wait (soft `RLIMIT_RTTIME`), at its next Rhai operation; counted in its status | its run's deadline ends the loop; a spin inside a native call is killed like the next row |
+| any other RT thread spins (our code: a bug) | the kernel kills the process at 1 s without blocking (hard `RLIMIT_RTTIME`) | the process is restarted (a reactor: restart, join, resume) |
 | a reactor dies while `loaded` or mid-resume | — | restarted `idle`; joined and resumed afresh |
 | the HAL dies or hangs | outputs off through the watchdog and lease expiry | the supervisor restarts it; the reactors recover as for any HAL restart |
 | the supervisor dies | every child shuts down through the pipe; the HAL switches off and the reactors lose power (accepted, 7) | the whole stack restarts; the manager's ping brings the presence; every member reactor resumes from its stored state |
@@ -2504,12 +2519,12 @@ for `chibioctl`. After WP13b3.
 
 **WP14 real-time priorities.** Opus. After WP3, WP6 and WP13c. The rules
 of section 10.
-* Tests: a script stuck in a loop is demoted after its budget, shows the
-  demotion in its status, and is promoted again only after about a
-  minute, at the end of a handler run; with the demotion disabled, a
-  spinning script is killed at the hard limit and the reactor comes back
-  through restart, join and resume; the non-RT processes keep running
-  meanwhile.
+* Tests: a script stuck in a loop is paused at its soft limit, at its
+  next Rhai operation, and counts it in its status (host: `SIGXCPU` sent
+  by the test; device: by the kernel, about 5 % of the CPU); a spinning
+  non-script RT thread kills its process at about 1 s, under the
+  reactor's and under the HAL's setting; a join of the largest library
+  script runs in the `lifecycle` lane at normal priority.
 
 **WP9b stack tests.** All T2 suites again. New lock-up cases: `SIGSTOP`
 of the HAL with full buffers; `SIGSTOP` of a reactor while the HAL
@@ -2597,8 +2612,8 @@ WP10 alongside both phases
   `manager/join/<device>`. WP13b3, WP13c.
 * The exact keys of `run/…` and `status/…` (how the status splits into
   parts, timer ids); WP13b2.
-* The `RLIMIT_RTTIME` budget and hard limit (20 ms and 1 s since WP14;
-  to be measured on the device), and the non-RT children's liveness
+* The `RLIMIT_RTTIME` limits (script throttle 50 ms, pause 1 s, kill
+  1 s; to be measured on the device), and the non-RT children's liveness
   timeout (60 s, unchanged by WP14; to be checked under RT load, WP9b).
 * The `history` page size (5000 points until V3 measures it).
 * One multi-call binary for the stack, if flash or RSS is tight (WP11b
@@ -2615,8 +2630,8 @@ Decided by the user, December 2026.
 * The web stays its own systemd unit.
 * The watchdog stays in the HAL with its gate unchanged; no separate watchdog process.
 * Accepted: a supervisor death power-cycles the reactors; children die with the supervisor through a pipe, and the new supervisor starts everything afresh.
-* Script threads may run RT under `RLIMIT_RTTIME`, demoted at the soft limit, with a hard limit as backstop on the single CPU.
-* Every RT process (HAL, supervisor, reactors) runs under the `RLIMIT_RTTIME` budget with the demotion, for all its RT threads (WP14b).
+* Script threads run RT under `RLIMIT_RTTIME`, paused for 1 s at a 50 ms soft limit, outside locks; user code outside script threads runs in a reactor's `lifecycle` lane at normal priority.
+* Every RT process (HAL, supervisor, reactors) is killed when one of its other RT threads runs 1 s without blocking: a spin in our code is a bug, a crash the tested recovery; no demotion.
 * One RT priority per process (HAL above supervisor above reactors), not per thread, unless a concrete failure argues for a split (WP14b).
 * mimalloc is the global allocator of every binary; the Zig libc's spinning allocator livelocked the device; a priority-inheriting lock around it was rejected; bounded allocation time is not needed (WP14b).
 * No allocation in the steady state of the HAL's and the supervisor's loops where reasonably straightforward; not required in the reactors (WP14b).

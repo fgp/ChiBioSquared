@@ -1266,11 +1266,8 @@ fn short(d: &DeviceId) -> String {
     s[s.len().saturating_sub(6)..].to_string()
 }
 
-/// Sleeps one [`TICK`], the wait of every supervisor loop; a thread demoted
-/// for exceeding its real-time budget gets its priority back here (proposal
-/// 10).
+/// Sleeps one [`TICK`], the wait of every supervisor loop.
 fn sleep_tick() {
-    chibio_cq::rt::before_block();
     std::thread::sleep(TICK);
 }
 
@@ -1287,7 +1284,7 @@ fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            let _rt = chibio_cq::rt::enter(&n, sched);
+            chibio_cq::rt::set_current(&n, sched);
             f()
         })
         .expect("spawning a supervisor thread");

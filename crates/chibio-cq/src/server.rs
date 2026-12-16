@@ -553,7 +553,6 @@ impl Lane {
                     if let Some(item) = q.items.pop_front() {
                         break item;
                     }
-                    crate::rt::before_block();
                     q = self.cv.wait(q).unwrap();
                 }
             };
@@ -684,7 +683,6 @@ impl Dispatcher {
             let paused = self.shared.service.paused();
             let mut skipped = false;
             self.log_slow(false);
-            crate::rt::before_block();
             // SAFETY: epoll_wait into a live buffer of `events.len()` entries.
             let n = unsafe { libc::epoll_wait(self.epfd.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
             if n < 0 {
@@ -1202,7 +1200,7 @@ impl ServerBuilder {
             let sh = shared.clone();
             let sched = shared.lane_sched.get(name).copied().unwrap_or(crate::rt::NORMAL);
             let t = std::thread::Builder::new().name(format!("cq-lane-{name}")).spawn(move || {
-                let _rt = crate::rt::enter(&format!("cq-lane-{name}"), sched);
+                crate::rt::set_current(&format!("cq-lane-{name}"), sched);
                 lane.run(name, &*sh.service)
             })?;
             server.lane_threads.push(t);
@@ -1212,7 +1210,7 @@ impl ServerBuilder {
             let waker = d.waker.clone();
             let sched = if label == "cq-dispatch" { self.dispatch_sched } else { crate::rt::NORMAL };
             let t = std::thread::Builder::new().name(label.to_owned()).spawn(move || {
-                let _rt = crate::rt::enter(label, sched);
+                crate::rt::set_current(label, sched);
                 d.run()
             })?;
             server.dispatchers.push((t, waker));

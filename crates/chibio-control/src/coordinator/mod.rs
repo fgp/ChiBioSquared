@@ -464,7 +464,7 @@ fn subscribe_ownership(store: &Arc<Store>, sink: &Arc<DataSink>) {
 // ---------------------------------------------------------------------------
 
 fn maintenance(inner: Arc<Inner>, registered: std::sync::mpsc::Sender<()>) {
-    let _rt = chibio_cq::rt::enter("coordinator", chibio_cq::rt::prio::REACTOR);
+    chibio_cq::rt::set_current("coordinator", chibio_cq::rt::prio::REACTOR);
     let _p = inner.clock.participant("coordinator");
     let _ = registered.send(());
     let mut next_poll = inner.clock.now();
@@ -500,7 +500,6 @@ fn maintenance(inner: Arc<Inner>, registered: std::sync::mpsc::Sender<()>) {
         if inner.stop.load(Ordering::SeqCst) {
             break;
         }
-        chibio_cq::rt::before_block();
         inner
             .clock
             .wait_until(Some(deadline.max(inner.clock.now())), Some(&inner.wake));

@@ -417,6 +417,9 @@ impl ScriptCtx {
     }
 
     fn progress(&self, ops: u64) -> Option<Dynamic> {
+        if let Some(throttle) = self.env.throttle {
+            throttle(&self.name);
+        }
         if self.stopped() {
             return Some("script stopped".into());
         }

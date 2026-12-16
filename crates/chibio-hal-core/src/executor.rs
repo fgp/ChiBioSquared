@@ -255,7 +255,7 @@ impl<S: SlotBackend> Exec<S> {
     }
 
     /// The executor thread's main loop.
-    pub(crate) fn run(self: Arc<Self>, backend: S, clock: Arc<dyn Clock>, before_wait: crate::WaitHook) {
+    pub(crate) fn run(self: Arc<Self>, backend: S, clock: Arc<dyn Clock>) {
         let mut backend = Beat {
             inner: backend,
             heart: self.heart.clone(),
@@ -286,7 +286,6 @@ impl<S: SlotBackend> Exec<S> {
                 }
                 self.state.lock().unwrap_or_else(|e| e.into_inner()).current = None;
             }
-            before_wait.call();
             clock.wait_until(None, Some(&self.signal));
         }
     }
@@ -347,7 +346,7 @@ mod tests {
         let clock = SystemClock::shared();
         let ex = Exec::<Slow>::new(Slot::M0);
         let (e2, c2) = (ex.clone(), clock.clone());
-        let th = std::thread::spawn(move || e2.run(Slow { jam }, c2, crate::WaitHook::default()));
+        let th = std::thread::spawn(move || e2.run(Slow { jam }, c2));
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
         ex.push(

@@ -116,9 +116,9 @@ pub(super) struct Slot {
     compiled: Mutex<Option<Compiled>>,
     /// The running thread; it hands the script back to `compiled` when it ends (`op`).
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// The script thread's real-time budget (proposal 10): its demotions,
+    /// The script thread's throttle record (proposal 10): its pauses,
     /// shown in the status.
-    rt: Arc<chibio_cq::rt::ThreadBudget>,
+    rt: Arc<chibio_cq::rt::Throttle>,
 }
 
 /// The script thread's phase, with the monotonic time it began.
@@ -428,7 +428,7 @@ impl ScriptHost {
                 *e = e.max(l);
             }
             slots.push(Arc::new(Slot {
-                rt: chibio_cq::rt::ThreadBudget::new(format!("script:{}", info.name)),
+                rt: chibio_cq::rt::Throttle::new(format!("script:{}", info.name)),
                 info,
                 ctx: c.ctx.clone(),
                 timers: Mutex::new(timers),
@@ -886,8 +886,7 @@ impl ScriptHost {
                     timers: Vec::new(),
                     last_run: None,
                     last_error: None,
-                    rt_demotions: 0,
-                    rt_demoted: false,
+                    rt_throttles: 0,
                 })
                 .collect();
         }
@@ -905,8 +904,7 @@ impl ScriptHost {
                     timers,
                     last_run: st.last_run.clone(),
                     last_error: st.last_error.clone(),
-                    rt_demotions: s.rt.demotions(),
-                    rt_demoted: s.rt.is_demoted(),
+                    rt_throttles: s.rt.throttles(),
                 }
             })
             .collect()
@@ -1320,10 +1318,6 @@ fn script_thread(
             Next::Check => conditions::check(&env, &all),
             Next::Wait(at) => {
                 slot.set_phase(Phase::Waiting(at), &monitor);
-                // The end of a handler run, just before the thread blocks:
-                // a demoted thread gets its priority back here, once the
-                // delay has passed (proposal 10).
-                chibio_cq::rt::before_block();
                 env.clock.wait_until(at, Some(&slot.ctx.wake));
             }
         }
@@ -1540,13 +1534,12 @@ fn completion_thread(
     sig: Signal,
     registered: std::sync::mpsc::Sender<()>,
 ) {
-    let _rt = chibio_cq::rt::enter("script-completions", chibio_cq::rt::prio::REACTOR);
+    chibio_cq::rt::set_current("script-completions", chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant("script-completions");
     let _ = registered.send(());
     let Some(hw) = env.hardware.clone() else { return };
     while !stop.load(Ordering::SeqCst) {
         let after = lock(&hw.actions).last_seq;
-        chibio_cq::rt::before_block();
         let r = match hw.reactor.wait_events(after, POLL_WAIT) {
             Ok(r) => r,
             Err(e) => {
@@ -1795,7 +1788,7 @@ fn monitor_thread(
     m: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
-    let _rt = chibio_cq::rt::enter("script-monitor", chibio_cq::rt::prio::REACTOR);
+    chibio_cq::rt::set_current("script-monitor", chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant("script-monitor");
     let _ = registered.send(());
     let stall = env.limits.stall;
@@ -1839,7 +1832,6 @@ fn monitor_thread(
                 _ => {}
             }
         }
-        chibio_cq::rt::before_block();
         env.clock.wait_until(earliest, Some(&m.sig));
     }
 }

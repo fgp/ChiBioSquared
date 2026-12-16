@@ -27,6 +27,10 @@ use sys::proc_stat;
 fn describe(status: ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(c), _) => format!("exit code {c}"),
+        // The kernel's real-time limit (proposal 10) kills with these.
+        (None, Some(s @ (libc::SIGKILL | libc::SIGXCPU))) => {
+            format!("killed by signal {s}; may be the real-time limit: 1 s without blocking")
+        }
         (None, Some(s)) => format!("killed by signal {s}"),
         _ => format!("{status}"),
     }

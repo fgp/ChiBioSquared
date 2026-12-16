@@ -38,13 +38,18 @@ pub struct Served(pub Arc<Coordinator>);
 /// Serves `coordinator` on `reactor-<device>.sock` (the supervisor) and
 /// `reactor-<device>.ext.sock` (the outside clients) in `socket_dir`, with
 /// the table's lanes.
-/// The dispatcher and the lanes run real time (proposal 10, [`prio`]).
+/// The dispatcher and the lanes `api` and `measure` run real time
+/// (proposal 10, [`prio`]). The `lifecycle` lane runs at normal priority:
+/// it runs user code outside a script thread (`join`/`load` compile the
+/// scripts and run their top levels, `activate_script` the activation
+/// check), nothing in it is time-critical, and a script's size must not
+/// run into the 1 s real-time limit.
 pub fn serve(socket_dir: &Path, device: &DeviceId, coordinator: Arc<Coordinator>) -> std::io::Result<chibio_cq::Server> {
     let builder = wire::server_builder()
         .listener(wire::socket_path(socket_dir, device))
         .ext_listener(wire::ext_socket_path(socket_dir, device))
         .dispatcher_sched(prio::REACTOR)
-        .lane_sched("lifecycle", prio::REACTOR)
+        .lane_sched("lifecycle", chibio_cq::rt::NORMAL)
         .lane_sched("api", prio::REACTOR)
         .lane_sched("measure", prio::REACTOR);
     wire::serve(builder, Arc::new(Served(coordinator)))

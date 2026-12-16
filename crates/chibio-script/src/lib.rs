@@ -116,6 +116,11 @@ pub struct ScriptEnv {
     /// Registers further native functions on every engine (the reactor's
     /// tests: `test_block`).
     pub extend: Option<fn(&mut rhai::Engine, &Arc<engine::ScriptCtx>)>,
+    /// Called with the script's name at every Rhai operation (the progress
+    /// callback, between two operations, with no lock held): the reactor
+    /// pauses a script thread there that used up its real-time budget
+    /// (docs/proposal-rpc-redesign.md, section 10). It must be cheap.
+    pub throttle: Option<fn(&str)>,
 }
 
 impl ScriptEnv {
@@ -128,6 +133,7 @@ impl ScriptEnv {
             hardware: false,
             events: Arc::new(|_, _, _| {}),
             extend: None,
+            throttle: None,
         }
     }
 }

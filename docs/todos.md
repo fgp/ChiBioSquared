@@ -207,6 +207,24 @@ fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 
 ## Control API and backend
 
+### Process deaths in the experiment's records
+
+When a stack process dies (a crash, a kill by the 1 s real-time limit, a
+wedge restart), the supervisor logs the cause only to the journal
+(`chibiosq.service`). The experiment DB shows a restarted reactor only
+indirectly, by its next `joined` event and maybe `records_lost`, without the
+cause. The supervisor could also send a system event to the datalogger
+("reactor M3 killed: exceeded the real-time limit", "HAL exited: signal 9,
+respawning"), for every death of a stack process, so the experiment's own
+record explains the gap.
+
+### A join compiles every script twice
+The reactor's join loads the scripts twice: `load` validates them
+(`ScriptHost::validate`, compiling and running every top level), then
+`start` compiles them all again (`ScriptHost::compile_all`). Keep the
+compiled scripts from `load` and start from them. (RT rework,
+2026-12-16.)
+
 ### Reboot the device when nothing else helps
 The supervisor could reboot the device (a) when the bus has been unusable for
 longer than X s (`BusHealth::unusable_for`), or (b) when the HAL still does
@@ -359,8 +377,9 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
 * mimalloc (v3) has a rare busy wait (`mi_bfield_atomic_clear_once_set`:
   a free into an abandoned page while another thread maps it; its yield is
   `sleep(0)`). On one CPU an RT thread can spin there behind a lower
-  thread for up to the budget (20 ms) before the demotion lets the other
-  run. Accepted; watch for "exceeded its real-time budget" in the logs.
+  thread: a script thread until its throttle (50 ms), any other thread
+  until the real-time limit kills the process (1 s). Accepted; watch for
+  "paused for" and "may be the real-time limit" in the logs.
 * `hal-maint` calls `Backend::bus_health` every tick, which clones the
   last bus error string: one allocation per tick after a bus error. Not
   removed: the trait is a `chibio-api` contract.

@@ -3,8 +3,8 @@
 //! The supervisor, the HAL and the reactors run their control-path threads
 //! `SCHED_FIFO`, one priority per process ([`prio`]); the datalogger, the
 //! manager and every other thread run `SCHED_OTHER`. Each process sets its
-//! own threads: a thread calls [`enter`] (or [`attach`], or
-//! [`enter_thread`]) with its [`Sched`] when it starts.
+//! own threads: a thread calls [`set_current`] (a script thread [`attach`])
+//! with its [`Sched`] when it starts.
 //!
 //! * **The switch.** Nothing changes unless the process called [`init`]
 //!   with [`Mode::On`] (the real-time binaries do, through
@@ -16,28 +16,34 @@
 //! * **No implicit inheritance.** Real-time threads are set with
 //!   `SCHED_RESET_ON_FORK`: threads and processes they create start at
 //!   `SCHED_OTHER`, nice 0, and set their own priority if they need one.
-//! * **The budget** (every real-time process, [`install_budget`], through
-//!   [`init_realtime`]): `RLIMIT_RTTIME`
-//!   with a soft limit (the budget, 20 ms) and a hard limit (the backstop,
-//!   1 s). At the soft limit the kernel sends `SIGXCPU` to the thread that
-//!   ran too long; the handler demotes it to `SCHED_OTHER`, sets the soft
-//!   limit back (the kernel raised it by 1 s), counts the demotion in the
-//!   thread's [`ThreadBudget`] and wakes the `rt-budget` thread, which logs
-//!   it. At the hard limit the kernel kills the process.
-//! * **Re-promotion**: a demoted thread gets its priority back in
-//!   [`before_block`], which a thread calls just before it blocks for its
-//!   next piece of work (a script thread at the end of a handler run, a
-//!   dispatcher before `epoll_wait`, a HAL or supervisor loop before its
-//!   sleep), and
-//!   only once [`BudgetConfig::repromote_after`] (about a minute) has
-//!   passed since the demotion. The kernel resets a thread's real-time
-//!   counter only when it wakes as a real-time thread, so a promotion while
-//!   the thread runs would be undone at the next tick.
+//! * **The limit** (every real-time process, [`install_budget`], through
+//!   [`init_realtime`]): `RLIMIT_RTTIME`, the CPU time a thread may use at
+//!   real-time priority without blocking. The kernel resets a thread's
+//!   counter when it wakes as a real-time thread.
+//!   - The HAL and the supervisor ([`Budget::KILL`]): soft = hard = 1 s
+//!     and no `SIGXCPU` handler, so a real-time thread that runs 1 s
+//!     without blocking kills the process. A spin in our own code is a
+//!     bug; the crash is the tested recovery (the supervisor restarts the
+//!     process).
+//!   - A reactor ([`Budget::THROTTLE`]): hard 1 s (the same kill), soft
+//!     50 ms with a `SIGXCPU` handler for the scripts. The handler sets
+//!     the soft limit back (the kernel raised it by 1 s) and, on a script
+//!     thread ([`attach`]), sets the thread's "over budget" flag. The
+//!     script's progress callback, between two Rhai operations and so
+//!     outside every lock, calls [`throttle_point`]: it clears the flag and
+//!     sleeps [`THROTTLE_PAUSE`]. The thread stays `SCHED_FIFO` and wakes
+//!     with a fresh counter, so a script stuck in a loop gets about 5 % of
+//!     the CPU. A non-script thread runs on into the hard limit.
+//! * **User code** runs either in a script thread (real time, throttled)
+//!   or in a reactor's `lifecycle` lane, which runs at normal priority
+//!   (compiling and loading scripts, activation checks): the one exception
+//!   to one priority per process. Every other real-time thread runs our
+//!   own code.
 
 use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// A thread's scheduling.
@@ -62,12 +68,13 @@ pub const NORMAL: Sched = Sched::Other { nice: 0 };
 /// the HAL above the supervisor above the reactors, so a reactor can't
 /// starve the HAL or the supervisor's monitoring. Within a process the
 /// threads share one priority: `SCHED_FIFO` lets a thread that runs keep
-/// the CPU until it blocks, and the budget ([`install_budget`]) bounds that
-/// to its soft limit; no thread of a process needs to preempt another of
-/// the same process within that bound. Not listed: normal priority
+/// the CPU until it blocks, which our threads do after short pieces of
+/// work, and a script thread after at most its soft limit (50 ms,
+/// [`Budget::THROTTLE`]); no thread of a process needs to preempt another
+/// of the same process within that. Not listed: normal priority
 /// (`SCHED_OTHER`, nice 0) — every `cq-dispatch-ext`, the log writer, the
-/// parent-pipe watcher, `rt-budget`, the supervisor's `sup-publish` and
-/// `sup-time`, and the whole datalogger and manager.
+/// parent-pipe watcher, the supervisor's `sup-publish` and `sup-time`, and
+/// the whole datalogger and manager.
 pub mod prio {
     use super::Sched;
     /// The HAL: `hal-safety`, `hal-watchdog`, `hal-exec-<slot>`,
@@ -99,12 +106,6 @@ pub enum Mode {
 /// [`Mode::On`].
 pub const ENV_RT: &str = "CHIBIO_RT";
 
-/// The environment variable [`BudgetConfig::from_env`] reads: `0` turns the
-/// demotion off (`SIGXCPU` ignored), so that a spinning real-time thread
-/// runs into the hard limit and the kernel kills the process. For the
-/// hard-limit test only.
-pub const ENV_DEMOTION: &str = "CHIBIO_RT_DEMOTION";
-
 static MODE: AtomicU8 = AtomicU8::new(0);
 static DENIED_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -131,16 +132,17 @@ pub fn mode() -> Mode {
 
 /// The start of a real-time process (the HAL, the supervisor, a reactor),
 /// early in `main`, before any thread goes real time: the mode from
-/// `CHIBIO_RT` ([`mode_from_env`]) and, if it is on, the budget
-/// ([`install_budget`], [`BudgetConfig::from_env`]). If the budget can't be
-/// installed the process runs without real-time priorities (logged): a
-/// thread spinning at real-time priority would hold the only core. Returns
-/// the mode in force.
-pub fn init_realtime() -> Mode {
+/// `CHIBIO_RT` ([`mode_from_env`]) and, if it is on, the limit
+/// ([`install_budget`]: [`Budget::KILL`] for the HAL and the supervisor,
+/// [`Budget::THROTTLE`] for a reactor). If it can't be installed the
+/// process runs without real-time priorities (logged): a thread spinning
+/// at real-time priority would hold the only core. Returns the mode in
+/// force.
+pub fn init_realtime(budget: Budget) -> Mode {
     let mode = mode_from_env();
     init(mode);
     if mode == Mode::On {
-        if let Err(e) = install_budget(BudgetConfig::from_env()) {
+        if let Err(e) = install_budget(budget) {
             tracing::error!("cannot install the real-time budget ({e}): running without real-time priorities");
             init(Mode::Off);
             return Mode::Off;
@@ -163,7 +165,6 @@ struct Rlimit64 {
 }
 
 /// `sched_setscheduler(0, policy, prio)` for the calling thread.
-/// Async-signal-safe.
 fn sys_setscheduler(policy: libc::c_int, prio: libc::c_int) -> Result<(), i32> {
     let param = prio;
     // SAFETY: the kernel reads a `struct sched_param`, one int.
@@ -206,14 +207,6 @@ fn errno() -> i32 {
 pub fn gettid() -> i32 {
     // SAFETY: gettid has no arguments and cannot fail.
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
-}
-
-/// `CLOCK_MONOTONIC` in ns. Async-signal-safe.
-fn mono_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime into a live timespec.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
 }
 
 /// The scheduling of thread `tid` (0: the calling one) as the kernel sees
@@ -263,91 +256,67 @@ pub fn set_current(who: &str, s: Sched) -> bool {
 }
 
 // ---------------------------------------------------------------------
-// The budget
+// The limit
 
-/// The real-time budget of a real-time process (section 10).
+/// The `RLIMIT_RTTIME` setting of a real-time process (section 10).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct BudgetConfig {
-    /// The soft `RLIMIT_RTTIME`: CPU time a real-time thread may use
-    /// without blocking before it is demoted.
+pub struct Budget {
+    /// The soft limit: `SIGXCPU`.
     pub soft: Duration,
-    /// The hard `RLIMIT_RTTIME`: the kernel kills the process.
+    /// The hard limit: the kernel kills the process (`SIGKILL`).
     pub hard: Duration,
-    /// How long a demoted thread stays demoted at least.
-    pub repromote_after: Duration,
-    /// `false`: `SIGXCPU` is ignored (the hard-limit test).
-    pub demote: bool,
+    /// `true`: the throttle handler for `SIGXCPU` (a reactor); `false`:
+    /// the default action, which kills the process.
+    pub throttle: bool,
 }
 
-impl Default for BudgetConfig {
-    fn default() -> Self {
-        BudgetConfig {
-            soft: Duration::from_millis(20),
-            hard: Duration::from_secs(1),
-            repromote_after: Duration::from_secs(60),
-            demote: true,
-        }
-    }
+impl Budget {
+    /// The HAL and the supervisor: a real-time thread that runs 1 s
+    /// without blocking kills the process.
+    pub const KILL: Budget = Budget { soft: Duration::from_secs(1), hard: Duration::from_secs(1), throttle: false };
+    /// A reactor: a script thread that runs 50 ms without blocking is
+    /// paused ([`throttle_point`]); any real-time thread that runs 1 s
+    /// without blocking kills the process.
+    pub const THROTTLE: Budget =
+        Budget { soft: Duration::from_millis(50), hard: Duration::from_secs(1), throttle: true };
 }
 
-impl BudgetConfig {
-    /// The defaults, with the demotion off if `CHIBIO_RT_DEMOTION=0`
-    /// ([`ENV_DEMOTION`]).
-    pub fn from_env() -> Self {
-        let demote = !matches!(std::env::var(ENV_DEMOTION).as_deref(), Ok("0" | "off"));
-        BudgetConfig { demote, ..BudgetConfig::default() }
-    }
-}
+/// How long a script thread over its budget sleeps ([`throttle_point`]).
+pub const THROTTLE_PAUSE: Duration = Duration::from_secs(1);
 
-/// One thread's (or one script's, across its threads) budget accounting.
-/// Counted by the `SIGXCPU` handler, read by anyone.
+static BUDGET: OnceLock<Budget> = OnceLock::new();
+static SOFT_US: AtomicU64 = AtomicU64::new(0);
+static HARD_US: AtomicU64 = AtomicU64::new(0);
+
+/// A script's throttle record, across its threads (one at a time): the
+/// flag the `SIGXCPU` handler sets and the count of pauses.
 #[derive(Debug)]
-pub struct ThreadBudget {
+pub struct Throttle {
     name: String,
-    /// The real-time priority to return to (0: none).
-    prio: AtomicI32,
     tid: AtomicI32,
-    demotions: AtomicU64,
-    promotions: AtomicU64,
-    demoted: AtomicBool,
-    demoted_at_ns: AtomicU64,
-    /// Demotions the `rt-budget` thread has logged.
-    logged: AtomicU64,
+    over: AtomicBool,
+    throttles: AtomicU64,
 }
 
-impl ThreadBudget {
-    /// A budget named `name` (for the log).
-    pub fn new(name: impl Into<String>) -> Arc<ThreadBudget> {
-        Arc::new(ThreadBudget {
+impl Throttle {
+    /// A record named `name` (for the log).
+    pub fn new(name: impl Into<String>) -> Arc<Throttle> {
+        Arc::new(Throttle {
             name: name.into(),
-            prio: AtomicI32::new(0),
             tid: AtomicI32::new(0),
-            demotions: AtomicU64::new(0),
-            promotions: AtomicU64::new(0),
-            demoted: AtomicBool::new(false),
-            demoted_at_ns: AtomicU64::new(0),
-            logged: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+            throttles: AtomicU64::new(0),
         })
     }
 
-    /// The name given at [`ThreadBudget::new`].
+    /// The name given at [`Throttle::new`].
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// How often a thread was demoted for exceeding the budget.
-    pub fn demotions(&self) -> u64 {
-        self.demotions.load(Ordering::SeqCst)
-    }
-
-    /// How often a demoted thread got its priority back.
-    pub fn promotions(&self) -> u64 {
-        self.promotions.load(Ordering::SeqCst)
-    }
-
-    /// Demoted now (not yet promoted again).
-    pub fn is_demoted(&self) -> bool {
-        self.demoted.load(Ordering::SeqCst)
+    /// How often a thread was paused for exceeding the soft limit.
+    pub fn throttles(&self) -> u64 {
+        self.throttles.load(Ordering::SeqCst)
     }
 
     /// The thread id of the thread attached last (0: none yet).
@@ -356,46 +325,22 @@ impl ThreadBudget {
     }
 }
 
-struct BudgetState {
-    cfg: BudgetConfig,
-}
-
-static BUDGET: OnceLock<BudgetState> = OnceLock::new();
-static SOFT_US: AtomicU64 = AtomicU64::new(0);
-static HARD_US: AtomicU64 = AtomicU64::new(0);
-static EFD: AtomicI32 = AtomicI32::new(-1);
-/// Demotions of threads without a [`ThreadBudget`].
-static UNATTRIBUTED: AtomicU64 = AtomicU64::new(0);
-static REGISTRY: Mutex<Vec<Weak<ThreadBudget>>> = Mutex::new(Vec::new());
-
 thread_local! {
-    /// The calling thread's budget while an [`Attached`] lives. Read by the
-    /// signal handler: a `const` initialiser and no destructor, so reading
-    /// it never allocates or registers anything.
-    static CURRENT: Cell<*const ThreadBudget> = const { Cell::new(std::ptr::null()) };
+    /// The calling thread's throttle record while an [`Attached`] lives.
+    /// Read by the signal handler: a `const` initialiser and no destructor,
+    /// so reading it never allocates or registers anything.
+    static CURRENT: Cell<*const Throttle> = const { Cell::new(std::ptr::null()) };
 }
 
 extern "C" fn on_sigxcpu(_: libc::c_int) {
     // Async-signal-safe only: raw syscalls, atomics, a const TLS cell.
     let saved = io::Error::last_os_error().raw_os_error();
-    let _ = sys_setscheduler(libc::SCHED_OTHER, 0);
     let _ = sys_set_rttime(SOFT_US.load(Ordering::Relaxed), HARD_US.load(Ordering::Relaxed));
     let p = CURRENT.with(Cell::get);
-    if p.is_null() {
-        UNATTRIBUTED.fetch_add(1, Ordering::SeqCst);
-    } else {
+    if !p.is_null() {
         // SAFETY: the pointer is set only while the `Attached` that holds
         // the `Arc` lives on this thread, and cleared before it is dropped.
-        let b = unsafe { &*p };
-        b.demoted_at_ns.store(mono_ns(), Ordering::SeqCst);
-        b.demoted.store(true, Ordering::SeqCst);
-        b.demotions.fetch_add(1, Ordering::SeqCst);
-    }
-    let efd = EFD.load(Ordering::Relaxed);
-    if efd >= 0 {
-        let one: u64 = 1;
-        // SAFETY: write 8 bytes from a live u64 to the eventfd.
-        unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
+        unsafe { &*p }.over.store(true, Ordering::SeqCst);
     }
     if let Some(e) = saved {
         set_errno(e);
@@ -407,201 +352,87 @@ fn set_errno(e: i32) {
     unsafe { *libc::__errno_location() = e };
 }
 
-/// Installs the budget for this process: the `SIGXCPU` handler (or
-/// ignores the signal: no demotion), then `RLIMIT_RTTIME`, and starts the
-/// `rt-budget` thread that logs the demotions. Before any thread goes
-/// real time (the default action of `SIGXCPU` kills the process). Once per
-/// process; later calls return `Ok` and change nothing.
-pub fn install_budget(cfg: BudgetConfig) -> io::Result<()> {
-    if BUDGET.set(BudgetState { cfg }).is_err() {
+/// Installs the limit for this process: the `SIGXCPU` disposition (the
+/// throttle handler, or the default action, which kills), then
+/// `RLIMIT_RTTIME`. Before any thread goes real time. Once per process;
+/// later calls return `Ok` and change nothing.
+pub fn install_budget(b: Budget) -> io::Result<()> {
+    if BUDGET.set(b).is_err() {
         return Ok(());
-    }
-    // SAFETY: plain eventfd(2); the fd lives as long as the process.
-    let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-    if efd < 0 {
-        return Err(io::Error::last_os_error());
     }
     // An unprivileged process can't raise its hard limit: stay within it
     // (a desktop session may set one, e.g. 200 ms).
     let cur_hard = sys_get_rttime().map_or(u64::MAX, |l| l.max);
-    let hard = (cfg.hard.as_micros() as u64).min(cur_hard);
-    let soft = (cfg.soft.as_micros() as u64).min(hard);
-    if hard < cfg.hard.as_micros() as u64 {
+    let hard = (b.hard.as_micros() as u64).min(cur_hard);
+    let soft = (b.soft.as_micros() as u64).min(hard);
+    if hard < b.hard.as_micros() as u64 {
         tracing::info!("RLIMIT_RTTIME: the hard limit is {hard} µs already; kept");
     }
     SOFT_US.store(soft, Ordering::SeqCst);
     HARD_US.store(hard, Ordering::SeqCst);
-    EFD.store(efd, Ordering::SeqCst);
     // SAFETY: a zeroed sigaction with a handler that is async-signal-safe
-    // (or SIG_IGN); SA_RESTART so that a demoted thread's interrupted
-    // system calls go on.
+    // (or SIG_DFL); SA_RESTART so that interrupted system calls go on.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction =
-            if cfg.demote { on_sigxcpu as extern "C" fn(libc::c_int) as libc::sighandler_t } else { libc::SIG_IGN };
+            if b.throttle { on_sigxcpu as extern "C" fn(libc::c_int) as libc::sighandler_t } else { libc::SIG_DFL };
         sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa.sa_mask);
         if libc::sigaction(libc::SIGXCPU, &sa, std::ptr::null_mut()) < 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    sys_set_rttime(SOFT_US.load(Ordering::SeqCst), HARD_US.load(Ordering::SeqCst))
-        .map_err(io::Error::from_raw_os_error)?;
-    std::thread::Builder::new().name("rt-budget".into()).spawn(move || log_loop(efd))?;
-    tracing::info!(
-        soft = ?cfg.soft, hard = ?cfg.hard, repromote_after = ?cfg.repromote_after, demote = cfg.demote,
-        "real-time budget (RLIMIT_RTTIME) installed"
-    );
+    sys_set_rttime(soft, hard).map_err(io::Error::from_raw_os_error)?;
+    tracing::info!(soft = ?b.soft, hard = ?b.hard, throttle = b.throttle, "real-time limit (RLIMIT_RTTIME) installed");
     Ok(())
 }
 
-/// The budget installed, if any.
-pub fn budget() -> Option<BudgetConfig> {
-    BUDGET.get().map(|b| b.cfg)
+/// The limit installed, if any.
+pub fn budget() -> Option<Budget> {
+    BUDGET.get().copied()
 }
 
-/// The `rt-budget` thread: logs each demotion (never from the handler).
-fn log_loop(efd: i32) {
-    let mut unattributed = 0;
-    loop {
-        let mut v: u64 = 0;
-        // SAFETY: read 8 bytes into a live u64 (blocks until a demotion).
-        let n = unsafe { libc::read(efd, (&mut v as *mut u64).cast(), 8) };
-        if n < 0 && errno() != libc::EINTR {
-            tracing::error!("rt-budget: reading the eventfd: {}", io::Error::last_os_error());
-            return;
-        }
-        let after = budget().map(|c| c.repromote_after).unwrap_or_default();
-        for b in threads() {
-            let d = b.demotions();
-            let before = b.logged.swap(d, Ordering::SeqCst);
-            if d > before {
-                tracing::warn!(
-                    thread = b.name(),
-                    tid = b.tid(),
-                    "exceeded its real-time budget: demoted to normal priority ({d} time(s) so far; \
-                     back at real-time priority at its first wait {after:?} or more after the demotion)"
-                );
-            }
-        }
-        let u = UNATTRIBUTED.load(Ordering::SeqCst);
-        if u > unattributed {
-            tracing::warn!(
-                "a real-time thread without a budget record exceeded its budget: demoted to normal priority for good ({u} so far)"
-            );
-            unattributed = u;
-        }
-    }
-}
-
-/// The live budgets, registered by [`attach`] while a budget is installed.
-pub fn threads() -> Vec<Arc<ThreadBudget>> {
-    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    reg.retain(|w| w.strong_count() > 0);
-    reg.iter().filter_map(Weak::upgrade).collect()
-}
-
-/// Keeps a thread's budget attached; drop it when the thread ends (it
-/// detaches the budget from the thread).
+/// Keeps a script thread's throttle record attached; drop it when the
+/// thread ends (it detaches the record from the thread).
 #[derive(Debug)]
 pub struct Attached {
-    budget: Option<Arc<ThreadBudget>>,
-}
-
-impl Attached {
-    /// The thread's budget, if a budget is installed.
-    pub fn budget(&self) -> Option<&Arc<ThreadBudget>> {
-        self.budget.as_ref()
-    }
+    _throttle: Arc<Throttle>,
 }
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        if self.budget.is_some() {
-            CURRENT.with(|c| c.set(std::ptr::null()));
-        }
+        CURRENT.with(|c| c.set(std::ptr::null()));
     }
 }
 
-/// Sets the calling thread's scheduling ([`set_current`]) and, if a budget
-/// is installed, attaches a new [`ThreadBudget`] named `name` to it.
-pub fn enter(name: &str, s: Sched) -> Attached {
-    attach(&ThreadBudget::new(name), s)
+/// A script thread: sets the calling thread's scheduling ([`set_current`])
+/// and attaches `throttle` to it, so that the `SIGXCPU` handler flags it
+/// and [`throttle_point`] pauses it.
+pub fn attach(throttle: &Arc<Throttle>, s: Sched) -> Attached {
+    set_current(throttle.name(), s);
+    throttle.tid.store(gettid(), Ordering::SeqCst);
+    throttle.over.store(false, Ordering::SeqCst);
+    CURRENT.with(|c| c.set(Arc::as_ptr(throttle)));
+    Attached { _throttle: throttle.clone() }
 }
 
-thread_local! {
-    /// The [`Attached`] of [`enter_thread`], dropped when the thread ends.
-    static HELD: std::cell::RefCell<Option<Attached>> = const { std::cell::RefCell::new(None) };
-}
-
-/// [`enter`] for the rest of the calling thread's life, for a thread whose
-/// start is a hook without a scope to hold the [`Attached`] in (the HAL
-/// core's threads). A second call replaces the first.
-pub fn enter_thread(name: &str, s: Sched) {
-    let a = enter(name, s);
-    HELD.with(|h| {
-        // The old one (if any) detaches its record before the new one is
-        // in place: attach the new one again afterwards.
-        let old = h.borrow_mut().replace(a);
-        drop(old);
-        if let Some(b) = h.borrow().as_ref().and_then(Attached::budget) {
-            CURRENT.with(|c| c.set(Arc::as_ptr(b)));
-        }
-    });
-}
-
-/// Like [`enter`] with a given budget record (one that outlives the
-/// thread, e.g. a script's across its activations). The record counts as
-/// not demoted again: the new thread starts at its priority.
-pub fn attach(budget: &Arc<ThreadBudget>, s: Sched) -> Attached {
-    set_current(budget.name(), s);
-    if BUDGET.get().is_none() {
-        return Attached { budget: None };
-    }
-    budget.prio.store(if let Sched::Fifo(p) = s { i32::from(p) } else { 0 }, Ordering::SeqCst);
-    budget.tid.store(gettid(), Ordering::SeqCst);
-    budget.demoted.store(false, Ordering::SeqCst);
-    {
-        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        reg.retain(|w| w.strong_count() > 0);
-        if !reg.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(budget))) {
-            reg.push(Arc::downgrade(budget));
-        }
-    }
-    CURRENT.with(|c| c.set(Arc::as_ptr(budget)));
-    Attached { budget: Some(budget.clone()) }
-}
-
-/// Call just before the thread blocks for its next piece of work. If the
-/// thread was demoted at least [`BudgetConfig::repromote_after`] ago, its
-/// real-time priority is set again (the wait that follows starts its
-/// counter afresh). Cheap otherwise: one thread-local read.
-pub fn before_block() {
+/// Call where the calling thread holds no lock (a script's progress
+/// callback, between two Rhai operations). If its thread was flagged over
+/// budget, clears the flag, sleeps [`THROTTLE_PAUSE`] and counts it;
+/// returns the count so far. Cheap otherwise: a thread-local read and an
+/// atomic load.
+pub fn throttle_point() -> Option<u64> {
     let p = CURRENT.with(Cell::get);
     if p.is_null() {
-        return;
+        return None;
     }
     // SAFETY: see `on_sigxcpu`.
-    let b = unsafe { &*p };
-    if !b.demoted.load(Ordering::SeqCst) {
-        return;
+    let t = unsafe { &*p };
+    if !t.over.load(Ordering::Relaxed) || !t.over.swap(false, Ordering::SeqCst) {
+        return None;
     }
-    let Some(cfg) = budget() else { return };
-    let since = Duration::from_nanos(mono_ns().saturating_sub(b.demoted_at_ns.load(Ordering::SeqCst)));
-    if since < cfg.repromote_after {
-        return;
-    }
-    let prio = b.prio.load(Ordering::SeqCst);
-    // Without permission (or with the mode off) the thread never ran real
-    // time: only the record changes.
-    let back = prio > 0 && mode() == Mode::On && apply(Sched::Fifo(prio as u8), b.name());
-    b.demoted.store(false, Ordering::SeqCst);
-    b.promotions.fetch_add(1, Ordering::SeqCst);
-    if back {
-        tracing::info!(thread = b.name(), "back at real-time priority {prio} ({since:?} after its demotion)");
-    } else {
-        tracing::info!(thread = b.name(), "demotion over ({since:?} after it); no real-time priority to return to");
-    }
+    std::thread::sleep(THROTTLE_PAUSE);
+    Some(t.throttles.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
 /// Sends `SIGXCPU` to thread `tid` of this process, as the kernel does at
@@ -615,87 +446,150 @@ pub fn signal_soft_limit(tid: i32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use super::*;
 
-    /// One budget per process: every test of this binary uses this one.
+    /// One limit per process: every host test of this binary uses this one.
     fn install() {
-        install_budget(BudgetConfig { repromote_after: Duration::from_millis(300), ..BudgetConfig::default() }).unwrap();
+        install_budget(Budget::THROTTLE).unwrap();
     }
 
-    /// The soft-limit path without privileges: the handler demotes and
-    /// counts; `before_block` promotes only after the delay.
+    /// The soft-limit path without privileges: the handler flags the
+    /// attached thread and sets the soft limit back; `throttle_point`
+    /// pauses it once and counts. A thread without a record is left alone.
     #[test]
-    fn soft_limit_demotes_and_before_block_promotes_after_the_delay() {
+    fn soft_limit_flags_a_script_thread_and_throttle_point_pauses_it() {
         install();
-        let b = ThreadBudget::new("t-soft");
-        let b2 = b.clone();
+        let t = Throttle::new("t-soft");
+        let t2 = t.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        let h = std::thread::spawn(move || {
+            let _a = attach(&t2, Sched::Fifo(10));
+            tx.send(gettid()).unwrap();
+            // Spin until flagged, as a looping script would.
+            while !t2.over.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            let t0 = Instant::now();
+            let n = throttle_point();
+            let slept = t0.elapsed();
+            (n, slept, throttle_point())
+        });
+        let tid = rx.recv().unwrap();
+        assert_eq!(t.tid(), tid);
+        signal_soft_limit(tid).unwrap();
+        let (n, slept, again) = h.join().unwrap();
+        assert_eq!(n, Some(1));
+        assert!(slept >= THROTTLE_PAUSE, "slept {slept:?}");
+        assert_eq!(again, None, "the flag is cleared");
+        assert_eq!(t.throttles(), 1);
+        assert_eq!(sys_get_rttime().unwrap().cur, SOFT_US.load(Ordering::SeqCst));
+
+        // Not attached: the handler only sets the limit back.
         let (tx, rx) = std::sync::mpsc::channel::<i32>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let h = std::thread::spawn(move || {
-            let _a = attach(&b2, Sched::Fifo(10));
             tx.send(gettid()).unwrap();
-            // Spin until signalled, as a looping script would.
-            while !b2.is_demoted() {
-                std::hint::spin_loop();
-            }
             go_rx.recv().unwrap();
-            before_block();
-            let early = b2.is_demoted();
-            std::thread::sleep(Duration::from_millis(350));
-            before_block();
-            (early, b2.is_demoted(), current_policy(0).unwrap().0)
+            throttle_point()
         });
-        let tid = rx.recv().unwrap();
-        assert!(threads().iter().any(|t| t.name() == "t-soft" && t.tid() == tid));
-        signal_soft_limit(tid).unwrap();
-        let t0 = Instant::now();
-        while b.demotions() == 0 {
-            assert!(t0.elapsed() < Duration::from_secs(5), "no demotion");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        signal_soft_limit(rx.recv().unwrap()).unwrap();
         go_tx.send(()).unwrap();
-        let (early, late, policy) = h.join().unwrap();
-        assert!(early, "promoted before the delay");
-        assert!(!late, "not promoted after the delay");
-        assert_eq!((b.demotions(), b.promotions()), (1, 1));
-        assert_eq!(policy, libc::SCHED_OTHER);
-        assert_eq!(budget().unwrap().soft, Duration::from_millis(20));
+        assert_eq!(h.join().unwrap(), None);
+        assert_eq!(budget(), Some(Budget::THROTTLE));
     }
 
-    /// The real thing (needs real-time priority: root on the device): a
-    /// `SCHED_FIFO` thread that spins is demoted by the kernel's `SIGXCPU`
-    /// after its budget, and promoted again after the delay at its next
-    /// wait. Run with
-    /// `chibio-cq-<hash> --ignored --test-threads=1 rt::tests::kernel`.
-    #[test]
-    #[ignore = "needs real-time priority (root): run on the device"]
-    fn kernel_demotes_a_spinning_fifo_thread() {
+    // -----------------------------------------------------------------
+    // On the device (root). Run with
+    // `chibio-cq-<hash> --ignored --test-threads=1 --nocapture rt::tests::kernel`.
+
+    const CHILD: &str = "CHIBIO_RT_TEST_CHILD";
+
+    fn mono() -> Duration {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime into a live timespec.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
+    /// The child's part: the limit `b`, then a thread at `SCHED_FIFO` 30
+    /// (no throttle record: not a script thread) that spins for ever.
+    /// Prints when it starts spinning.
+    fn spin_child(b: Budget) -> ! {
         init(Mode::On);
-        install();
-        let b = ThreadBudget::new("t-kernel");
-        let b2 = b.clone();
-        let h = std::thread::spawn(move || {
-            let _a = attach(&b2, Sched::Fifo(10));
-            let rt = current_policy(0).unwrap();
-            let t0 = Instant::now();
-            // 200 ms of CPU: far beyond the 20 ms budget, far below the
-            // 1 s hard limit.
-            while t0.elapsed() < Duration::from_millis(200) {
+        install_budget(b).unwrap();
+        let h = std::thread::spawn(|| {
+            set_current("spin", prio::REACTOR);
+            let (pol, p) = current_policy(0).unwrap();
+            println!("spinning {} {pol} {p}", mono().as_nanos());
+            if pol != libc::SCHED_FIFO {
+                std::process::exit(1); // no permission: nothing to kill
+            }
+            loop {
                 std::hint::spin_loop();
             }
-            let after = current_policy(0).unwrap();
-            std::thread::sleep(Duration::from_millis(350));
-            before_block();
-            let back = current_policy(0).unwrap();
-            (rt, after, back)
         });
-        let (rt, after, back) = h.join().unwrap();
-        assert_eq!(rt, (libc::SCHED_FIFO, 10));
-        assert_eq!(after.0, libc::SCHED_OTHER);
-        assert_eq!(b.demotions(), 1);
-        assert_eq!(back, (libc::SCHED_FIFO, 10));
-        init(Mode::Off);
+        let _ = h.join();
+        std::process::exit(0)
+    }
+
+    /// The parent's part: re-runs test `name` of this binary as a child
+    /// with `CHIBIO_RT_TEST_CHILD=1`; returns how long the child's thread
+    /// spun until the child died, and its exit status.
+    fn run_spin_child(name: &str) -> (Duration, std::process::ExitStatus) {
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(c.stdout.take().unwrap());
+        let mut start = None;
+        for line in out.lines() {
+            let line = line.unwrap();
+            // (After the harness's "test … ... " on the same line.)
+            if let Some(rest) = line.split_once("spinning ").map(|(_, r)| r) {
+                let f: Vec<u64> = rest.split(' ').map(|x| x.parse().unwrap()).collect();
+                assert_eq!((f[1] as i32, f[2] as i32), (libc::SCHED_FIFO, 30), "needs real-time priority (root)");
+                start = Some(Duration::from_nanos(f[0]));
+            }
+        }
+        let st = c.wait().unwrap();
+        let spun = mono() - start.expect("the child never spun");
+        (spun, st)
+    }
+
+    /// The HAL's and the supervisor's limit: a spinning `SCHED_FIFO`
+    /// thread kills its process after about 1 s.
+    #[test]
+    #[ignore = "needs real-time priority (root): run on the device"]
+    fn kernel_kills_a_spinning_fifo_thread_under_the_kill_budget() {
+        if std::env::var_os(CHILD).is_some() {
+            spin_child(Budget::KILL);
+        }
+        let (spun, st) = run_spin_child("rt::tests::kernel_kills_a_spinning_fifo_thread_under_the_kill_budget");
+        eprintln!("KILL budget: the child died after {spun:?} of spinning, {st:?}");
+        assert!(matches!(st.signal(), Some(libc::SIGKILL | libc::SIGXCPU)), "{st:?}");
+        assert!(spun >= Duration::from_millis(900) && spun < Duration::from_secs(3), "{spun:?}");
+    }
+
+    /// A reactor's limit: a spinning `SCHED_FIFO` thread that is not a
+    /// script thread isn't throttled; the hard limit kills its process
+    /// after about 1 s.
+    #[test]
+    #[ignore = "needs real-time priority (root): run on the device"]
+    fn kernel_kills_a_spinning_non_script_fifo_thread_under_the_throttle_budget() {
+        if std::env::var_os(CHILD).is_some() {
+            spin_child(Budget::THROTTLE);
+        }
+        let (spun, st) =
+            run_spin_child("rt::tests::kernel_kills_a_spinning_non_script_fifo_thread_under_the_throttle_budget");
+        eprintln!("THROTTLE budget, non-script thread: the child died after {spun:?} of spinning, {st:?}");
+        assert_eq!(st.signal(), Some(libc::SIGKILL), "{st:?}");
+        assert!(spun >= Duration::from_millis(900) && spun < Duration::from_secs(3), "{spun:?}");
     }
 }

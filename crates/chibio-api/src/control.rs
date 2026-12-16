@@ -264,15 +264,11 @@ pub struct ScriptStatus {
     /// terminated at its deadline, or a wedged script that was restarted);
     /// cleared by the next successful run. The script stays active.
     pub last_error: Option<ScriptErrorInfo>,
-    /// How often the script's thread exceeded its real-time budget and was
-    /// demoted to normal priority (docs/proposal-rpc-redesign.md, section
-    /// 10), since the reactor process started the run.
+    /// How often the script's thread ran 50 ms without a pause and was
+    /// paused for 1 s (docs/proposal-rpc-redesign.md, section 10), since
+    /// the reactor process started the run.
     #[serde(default)]
-    pub rt_demotions: u64,
-    /// The script's thread runs demoted now (back at real-time priority at
-    /// the end of a handler run, about a minute after the demotion).
-    #[serde(default)]
-    pub rt_demoted: bool,
+    pub rt_throttles: u64,
 }
 
 /// One script to attach.
