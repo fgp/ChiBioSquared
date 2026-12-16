@@ -1760,7 +1760,7 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
   early;
 * C⁰ is the change of the settled reference between cycles, W⁰ the scatter
   of one settled OD reading (`od.spread`), both learned from the settled
-  readings (also while stuck);
+  readings;
 * μ, W¹, C¹ are learned from the first 4 readings of each stirring phase
   (forgetting over 50 cycles), less the more the bar is believed stuck, and
   not from a cycle that looks more still than stirred; the first 20 cycles
@@ -1778,9 +1778,9 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 | Variable | Kind | Meaning |
 |---|---|---|
 | `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
-| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: pulse trains at 1.0, each pulse time (on, then off) drawn log-uniformly. Uncertain (belief 5·10⁻⁴ to 0.9 after a cycle that looked still; a turning bar keeps it near 10⁻⁷), and in the warm-up after a cycle without a visible vortex: a **wiggle** at the start of the next stirring phase, 1 s at a belief of 5·10⁻⁴ up to 9 s at 0.9 (linear in the log-odds: about 1.6 and 5.5 s after 1 and 2 still cycles; the third starts stuck mode) (up to 3 trains of at most 3 s, pulse times 0.05–0.1 s, whole pulses only), then the readings 4 s later. Surely stuck (above 0.9): **stuck mode**, the stirring phase (rounds start for up to 40 s; the hold covers the last one) is spent in rounds of a **sweep** and a check, until a check shows the vortex (−4 nats, the same test as above, from the first reading on). A round: 30 trains of 1 s at 1.0, on = off, the half-period rising log-uniformly from 0.02 to 0.1 s in 180 steps (0.9 % apart) and starting over (3 min of pulses per pass; the sweep goes on across rounds and stirring phases where it stopped); then 4 s at the stirring level and up to 4 readings, which stop at once on a vortex (−4 nats), and on clearly still (+4 nats) only once there is a reading of each kind (one OD reading alone can miss the vortex); then the belief starts again at 5·10⁻⁴. Nothing is learned in stuck mode. A warning `the stir bar is stuck: freeing it` goes to the records |
+| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: a **wiggle** at the start of the stirring phase, then the readings 4 s later. A wiggle is up to 3 trains of at most 3 s, each at 1.0 with on = off, one pulse time per train drawn log-uniformly from 0.05–0.1 s, whole pulses only. It follows a cycle that looked still with a belief from 5·10⁻⁴ (a turning bar keeps it near 10⁻⁷), and a warm-up cycle without a visible vortex. Its length grows from 1 s at 5·10⁻⁴ to 9 s at 0.9, linear in the log-odds (about 1.6 and 5.5 s after 1 and 2 still cycles). Above 0.9 (believed stuck) every stirring phase starts with a 9 s wiggle until the bar turns again; on entering that state a warning `the stir bar is stuck: wiggling it every cycle` goes to the records. One record per wiggle: `wiggle_s` (its length) and `wiggle_on` (each train's pulse time) |
 | `armed` | output, recorded | the chance that a bar stuck from now on is believed stuck within 3 cycles, the least possible (each stuck cycle must give nearly the full 4.7 nats), 0 to 1; 0 while learning or where the vortex misses the optics |
-| `detectable` | output, recorded | what a stuck phase of 8 readings tells on average, in nats (shown up to 99); below about 0.3 the monitor is nearly blind |
+| `detectable` | output, advanced, not recorded | what a stuck phase of 8 readings tells on average, in nats (shown up to 99); below about 0.3 the monitor is nearly blind |
 | `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |
 | `relearn` | event | forget the model |
 

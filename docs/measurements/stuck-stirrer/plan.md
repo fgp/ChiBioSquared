@@ -5,19 +5,13 @@ plan for what is left, and the ways to free a stuck bar with their risks.
 
 ## Before merging into master (user, 2026-12-15)
 
-- **Remove the extra logging.** The version on master must not inflate the
-  recorded data: drop the analysis-only `record(..)`s of
-  `std/stirring_monitor.rhai` (every single reading: `kind`, `d`, `raw`,
-  `t_read`; per phase: `reads`, `first_o`, `first_c`, `sum`, `n_o`, `n_c`,
-  `lam_o`, `lam_c`, the model parameters `mu_*`, `w*`, `c*`). Keep at most
-  what a user needs: the exports `stirring_stuck`, `armed` and `status`, and
-  one record per wiggle or stuck-mode round. `detectable` (expected evidence
-  of a stuck phase, nats) is a diagnostic that `armed` already turns into the
-  user-facing number: don't record it; drop the export, or keep it only
-  unrecorded and advanced (the status still uses it internally). Also check how
-  often the exports are written: on the device the monitor recorded
-  `stirring_stuck`/`armed`/`detectable` several times a second during
-  pulses; write them only when they change, or once per phase.
+- **Remove the extra logging** (done, 2026-12-16). The monitor records only
+  `stirring_stuck` and `armed` (once per scored phase) and one record per
+  wiggle (`wiggle_s`, `wiggle_on`); `detectable` is advanced and not
+  recorded. Left: the runtime samples all recorded variables of a reactor
+  after every handler run, so pulse handlers still write samples several
+  times a second during a wiggle; the RPC redesign is expected to fix that
+  (user).
 - **Fix and re-enable CI.** CI is off for this branch (`branches-ignore:
   [stirring-monitor]` in `.github/workflows/ci.yml`, commit db483d4): revert
   that, fix what fails (at least the clippy warning in the monitor tests,
@@ -41,10 +35,11 @@ In short:
   differ from settled ones (mean and scatter). A two-state filter, capped
   at 4.7 nats per phase, gives `stirring_stuck`; `armed` is the chance to
   notice a stuck bar within 3 cycles.
-- Response in two tiers: a **wiggle** while uncertain (1–9 s of pulses at
-  1.0, on-times 0.05–0.1 s, at the next stirring start), **stuck mode**
-  above 0.9 (a sweep of half-periods 0.02–0.1 s, 30 trains of 1 s per
-  round, a check after each round, until a vortex shows).
+- Response: a **wiggle** at the next stirring start after a still-looking
+  phase (1–9 s of pulses at 1.0, on-times 0.05–0.1 s, longer the higher
+  the belief); above 0.9 a 9 s wiggle every cycle until the bar turns.
+  Stuck mode (pulse sweeps with checks) was dropped (user, 2026-12-16): it
+  ran 7.8 h on M4 in run 23 without freeing it.
 - Tests in `crates/chibio-control/src/coordinator/tests/nextgen.rs`
   (`stirring_monitor_*`); the simulator can stick a bar.
 - Device test scripts in `monitor/`: `chemostat_test.rhai` (can fake a
@@ -70,12 +65,13 @@ In short:
 
 ## Plan
 
-1. **Long device runs** (running): collect wiggle effort, stuck-mode
-   episodes and how long the sweep takes per episode.
-2. **If stuck mode does not free a bar:** the protocols in
+1. **Long device runs:** collect wiggle effort and how often bars stick.
+   Next (run 24, proposed): random wiggle lengths, to see which lengths
+   free a bar.
+2. **If wiggles do not free a bar:** the protocols in
    `monitor/protocols.rhai`, then the PWM-frequency sweep (last resort;
    everything but the stirrer off, prescale restored). Neither is in the
-   monitor yet; stuck mode has no end and no alert of its own (open).
+   monitor; wiggling has no end and no alert of its own (open).
 3. **Idle instead of stopping** (done: `chemostat.stir_idle`; run 23).
    Idling at 0.17 prevented still-looking starts on M0, M4 and M7 (0 of
    about 2900 after idles, 34 after full stops). M3 began to stick after

@@ -681,7 +681,7 @@ fn stirring_monitor_detects_a_stuck_bar() {
     let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
     assert!(first < 10, "believed stuck only after {} cycles", first + 1);
     assert!(stuck[first..].iter().all(|p| *p > 0.9), "let go while stuck: {stuck:?}");
-    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
 
     r.rig.sim.set_stir_stuck(Slot::M0, false);
     let freed = r.stuck_per_minute(10);
@@ -736,20 +736,20 @@ fn now_exp(c: &Coordinator) -> f64 {
     all_records(c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
 }
 
-/// The monitor's pulse records ("wiggle" or "free", seconds, the pulse time of
-/// each train) after `t0`, in order.
-fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, Vec<f64>)> {
+/// The monitor's wiggle records (seconds, the pulse time of each train) after
+/// `t0`, in order.
+fn wiggle_records(recs: &[Record], t0: f64) -> Vec<(f64, f64, Vec<f64>)> {
     samples(recs, "stirring_monitor")
         .into_iter()
         .filter(|r| r.t_exp > t0)
         .filter_map(|r| match &r.body {
-            RecordBody::Sample { values } => match values.get("stirring_monitor.pulses") {
-                Some(Value::String(why)) => {
-                    let trains = match values.get("stirring_monitor.pulses_on") {
-                        Some(Value::String(s)) => s.split_whitespace().map(|x| x.parse().unwrap()).collect(),
+            RecordBody::Sample { values } => match values.get("stirring_monitor.wiggle_s") {
+                Some(Value::Float(s)) => {
+                    let trains = match values.get("stirring_monitor.wiggle_on") {
+                        Some(Value::String(t)) => t.split_whitespace().map(|x| x.parse().unwrap()).collect(),
                         _ => vec![],
                     };
-                    Some((r.t_exp, why.clone(), f(r, "stirring_monitor.pulses_s"), trains))
+                    Some((r.t_exp, *s, trains))
                 }
                 _ => None,
             },
@@ -759,61 +759,52 @@ fn pulse_records(recs: &[Record], t0: f64) -> Vec<(f64, String, f64, Vec<f64>)> 
 }
 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
-/// the first still cycle, at most 9 s in at most 3 trains of 3 s) while the
-/// belief is uncertain, then stuck mode: rounds of a sweep (30 trains of 1 s,
-/// 180 half-periods per pass from 0.02 s to 0.1 s, on across rounds); once the
-/// bar is free, the first round that shows the vortex ends
-/// stuck mode, and no pulses follow. The override is back at -1 afterwards.
+/// the first still cycle, at most 9 s in at most 3 trains of 3 s, pulse times
+/// 0.05-0.1 s); once it is believed stuck, a 9 s wiggle every cycle. Once the
+/// bar is free, the belief falls and no wiggles follow. The override is back
+/// at -1 afterwards.
 #[test]
-fn stirring_monitor_wiggles_then_frees() {
+fn stirring_monitor_wiggles_until_freed() {
     let r = Run::new(MONITORED, 0.3, 4.0);
     let turning = r.stuck_per_minute(40);
     assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
     let t_stuck = now_exp(&r.c);
-    let early = pulse_records(&all_records(&r.c), 1200.0); // after the warm-up (20 cycles)
-    assert!(early.is_empty(), "pulses while the bar turned: {early:?}");
+    let early = wiggle_records(&all_records(&r.c), 1200.0); // after the warm-up (20 cycles)
+    assert!(early.is_empty(), "wiggles while the bar turned: {early:?}");
 
     r.rig.sim.set_stir_stuck(Slot::M0, true);
     let stuck = r.stuck_per_minute(8);
     eprintln!("stuck: {stuck:.4?}");
-    assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck: {stuck:?}");
-    let pulses = pulse_records(&all_records(&r.c), t_stuck);
-    eprintln!("pulses: {pulses:?}");
+    let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
+    let wiggles = wiggle_records(&all_records(&r.c), t_stuck);
+    eprintln!("wiggles: {wiggles:?}");
 
-    // Wiggles: growing, the first about 1 s, at most 9 s and 3 trains.
-    let wiggles: Vec<_> = pulses.iter().take_while(|p| p.1 == "wiggle").collect();
-    assert!(wiggles.len() >= 2, "no escalation: {pulses:?}");
-    assert!(wiggles[0].2 >= 1.0 && wiggles[0].2 < 2.0, "first wiggle {}", wiggles[0].2);
-    assert!(wiggles.windows(2).all(|w| w[1].2 > w[0].2), "effort does not grow: {wiggles:?}");
-    assert!(wiggles.iter().all(|w| w.2 <= 9.0 && !w.3.is_empty() && w.3.len() <= 3), "{wiggles:?}");
-    assert!(wiggles.iter().flat_map(|w| w.3.iter()).all(|d| (0.0495..=0.1005).contains(d)), "on-times: {wiggles:?}");
+    // Growing, the first about 1 s, at most 9 s and 3 trains, short pulses.
+    assert!(wiggles.len() >= 4, "too few wiggles: {wiggles:?}");
+    assert!(wiggles[0].1 >= 1.0 && wiggles[0].1 < 2.0, "first wiggle {}", wiggles[0].1);
+    assert!(wiggles[1].1 > wiggles[0].1, "effort does not grow: {wiggles:?}");
+    assert!(wiggles.iter().all(|w| w.1 <= 9.0 && !w.2.is_empty() && w.2.len() <= 3), "{wiggles:?}");
+    assert!(wiggles.iter().flat_map(|w| w.2.iter()).all(|d| (0.0495..=0.1005).contains(d)), "on-times: {wiggles:?}");
+    // Believed stuck: 9 s every cycle from then on.
+    let sure: Vec<_> = wiggles.iter().filter(|w| w.0 > t_stuck + 60.0 * (first as f64 + 1.0) + 1.0).collect();
+    assert!(sure.len() >= 3 && sure.iter().all(|w| w.1 == 9.0), "not 9 s every cycle: {wiggles:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
 
-    // Stuck mode: a sweep from 0.02 s, 30 trains of 1 s per round, going on
-    // where the last round stopped.
-    let frees: Vec<_> = pulses.iter().skip(wiggles.len()).collect();
-    assert!(frees.len() >= 3 && frees.iter().all(|p| p.1 == "free" && p.2 == 30.0 && p.3.len() == 30), "{frees:?}");
-    // (the first pass: 0.02 s up to 0.1 s in 180 steps, then it starts over)
-    let hs: Vec<f64> = frees.iter().flat_map(|p| p.3.iter().copied()).take(180).collect();
-    assert!((hs[0] - 0.02).abs() < 1e-3, "the sweep starts at {}", hs[0]);
-    // (recorded to the ms)
-    let expect = 0.02 * 5f64.powf((hs.len() - 1) as f64 / 179.0);
-    assert!(hs.windows(2).all(|w| w[1] >= w[0]) && (hs[hs.len() - 1] / expect - 1.0).abs() < 0.03, "not the sweep: {hs:?}");
-    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
-
-    // Freed: stuck mode ends with the first round that sees the vortex.
+    // Freed: the belief falls, the wiggles stop.
     r.rig.sim.set_stir_stuck(Slot::M0, false);
     let t_free = now_exp(&r.c);
-    let freed = r.stuck_per_minute(3);
-    assert!(freed.iter().all(|p| *p < 0.01), "still believed stuck: {freed:?}");
-    let after = pulse_records(&all_records(&r.c), t_free + 15.0);
-    assert!(after.is_empty(), "pulses after the bar came free: {after:?}");
+    let freed = r.stuck_per_minute(4);
+    eprintln!("freed: {freed:.4?}");
+    assert!(*freed.last().unwrap() < 0.01, "still believed stuck: {freed:?}");
+    let after = wiggle_records(&all_records(&r.c), t_free + 75.0);
+    assert!(after.is_empty(), "wiggles after the bar came free: {after:?}");
     assert_eq!(r.var("chemostat.stir_override"), -1.0);
     r.finish_expecting(&["the stir bar is stuck"]);
 }
 
 /// Without anybody holding `stirring`, the override is ignored: a value left
 /// behind (say by a script whose run failed in the middle of a pulse train)
-/// cannot move the stirrer. While held, it applies (stirring_monitor_wiggles_then_frees).
+/// cannot move the stirrer. While held, it applies (stirring_monitor_wiggles_until_freed).
 #[test]
 fn chemostat_ignores_the_stir_override_without_a_hold() {
     let r = Run::new(MONITORED, 0.3, 4.0);
@@ -830,16 +821,16 @@ fn chemostat_ignores_the_stir_override_without_a_hold() {
     r.finish();
 }
 
-/// Deactivating the monitor in the middle of freeing leaves no stirrer
+/// Deactivating the monitor in the middle of a wiggle leaves no stirrer
 /// pulsing: the runtime sets the override back to -1.
 #[test]
-fn stirring_monitor_deactivated_while_freeing_releases_the_override() {
+fn stirring_monitor_deactivated_while_wiggling_releases_the_override() {
     let r = Run::new(MONITORED, 0.3, 4.0);
     r.stuck_per_minute(40);
     r.rig.sim.set_stir_stuck(Slot::M0, true);
     r.stuck_per_minute(6);
-    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: freeing it");
-    // Into a stirring phase, where the rounds pulse.
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
+    // Into a stirring phase, where the wiggle pulses.
     for _ in 0..60 {
         r.rig.run_for(1.0);
         if r.var("chemostat.stir_override") >= 0.0 { break; }
