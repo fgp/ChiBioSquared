@@ -1,23 +1,21 @@
 //! # chibio-web — the stateless web service (docs/design.md, "Web service and UI")
 //!
 //! * [`api`]: `/api/v2`, the JSON interface, a thin layer over the
-//!   manager's services (async `chibio-manager` clients, see [`backend`])
-//!   for commands, and the
-//!   experiment databases (read-only, `chibio-store-read`) plus the datalogger
-//!   for history.
+//!   manager's services (async `chibio-manager` clients, see [`backend`]):
+//!   commands, the experiments, the history (the manager's paged
+//!   `history`).
 //! * [`assets`]: the frontend (`web/`), embedded or from `--web-root`.
-//! * [`stream`]: the live stream (`/api/v2/stream`, SSE) and state snapshot
-//!   (`/api/v2/state`), fed by one subscription to the datalogger
-//!   ([`live`]).
+//! * [`stream`]: the live stream (`/api/v2/stream`, SSE) and the state at
+//!   once (`/api/v2/state`): the manager's `watch_next` ([`live`]).
 //! * [`library`]: the script library (the manager's `scripts`).
 //!
-//! The service keeps no experiment data.
+//! The service keeps no experiment data and talks to nothing but the
+//! manager (proposal 9.1).
 
 pub mod api;
 mod archive;
 pub mod assets;
 pub mod backend;
-pub mod datalogger;
 pub mod error;
 pub mod library;
 pub mod live;
@@ -26,37 +24,27 @@ pub mod stream;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 
-/// Where the web service finds the stack, and its timings.
+/// Where the web service finds the manager.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The manager's `control.json.sock`.
     pub control_socket: PathBuf,
     /// The manager's `reactors.json.sock`.
     pub reactors_socket: PathBuf,
-    /// The datalogger's socket (`datalogger.sock`).
-    pub datalogger_socket: PathBuf,
     /// Serve the frontend from this directory instead of the embedded copy.
     pub web_root: Option<PathBuf>,
-    /// The live thread outlives its last client this long.
-    pub linger: Duration,
-    /// Wait before the live thread listens again.
-    pub backoff: Duration,
 }
 
 impl Config {
-    /// The stack's sockets in `socket_dir`, default timings.
+    /// The manager's sockets in `socket_dir`.
     pub fn in_dir(socket_dir: &Path) -> Config {
         Config {
             control_socket: chibio_manager::control_socket(socket_dir),
             reactors_socket: chibio_manager::reactors_socket(socket_dir),
-            datalogger_socket: chibio_cq::services::datalogger::socket_path(socket_dir),
             web_root: None,
-            linger: live::LINGER,
-            backoff: live::BACKOFF,
         }
     }
 }
@@ -64,7 +52,9 @@ impl Config {
 /// Shared state of all handlers.
 pub struct AppState {
     pub backend: backend::Backend,
-    pub live: Arc<live::Live>,
+    /// The manager's `control.json.sock` (each stream opens its own
+    /// connection to it).
+    pub control_socket: PathBuf,
     /// Manual-control sessions of the open stream connections.
     pub sessions: manual::Sessions,
     /// Serve the frontend from this directory instead of the embedded copy.
@@ -76,7 +66,7 @@ impl AppState {
     pub fn new(cfg: Config) -> Arc<Self> {
         Arc::new(AppState {
             backend: backend::Backend::new(&cfg.control_socket, &cfg.reactors_socket),
-            live: live::Live::new(&cfg.datalogger_socket, cfg.linger, cfg.backoff),
+            control_socket: cfg.control_socket,
             sessions: manual::Sessions::default(),
             web_root: cfg.web_root,
         })

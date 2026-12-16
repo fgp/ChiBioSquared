@@ -5,39 +5,34 @@
 //!
 //! | Method and path | Calls |
 //! |---|---|
-//! | `GET  /health` | manager `health` (interim) |
 //! | `POST /rescan` | supervisor `rescan` |
-//! | `GET  /reactors` | manager `reactors` (interim) + every reactor's `status` |
 //! | `GET  /stream` | live stream, SSE ([`crate::stream`]) |
-//! | `GET  /state` | the stream's snapshot without streaming |
-//! | `GET  /reactors/{id}` | aggregate: entry, `status`, `variables` (one request for a reactor page) |
-//! | `GET  /reactors/{id}/variables` | `variables` (metadata, owners, values) |
-//! | `PUT  /reactors/{id}/variables/{name}` `{"value": v}` | `set_variable` |
+//! | `GET  /state` | the whole live state at once (the stream's first items) |
+//! | `GET  /reactors/{id}/state?prefix=` | manager `state`: the reactor's keys under `prefix` (`status/`, `var/`, …) |
+//! | `PUT  /reactors/{id}/variables/{name}` `{"value": v}` | `set_value` of `var/<name>` |
 //! | `PUT  /reactors/{id}/manual/{name}` `{"session", "value"}` | `manual_set` (raw variables; the session of an open stream connection) |
 //! | `POST /reactors/{id}/release/{resource}` `{"session"}` | `release_manual` |
 //! | `GET  /reactors/{id}/library` | manager `scripts` (the script library with declarations; the same for every reactor, [`crate::library`]) |
 //! | `POST /reactors/{id}/validate` (`RunConfig`; empty body: the standard set) | manager `validate_config`: against the current experiment's copy, else the library |
-//! | `GET  /reactors/{id}/scripts` | `status().scripts` |
-//! | `GET  /reactors/{id}/scripts/{name}/state` | `script_state` |
-//! | `POST /reactors/{id}/join` (`RunConfig`; empty body: the standard set) | `join`: add the reactor to the current experiment, all scripts inactive |
+//! | `POST /reactors/{id}/join` (`RunConfig`; empty body: the standard set) | manager `add_device`: add the reactor to the current experiment, all scripts inactive |
 //! | `POST /reactors/{id}/scripts/{name}/activate`, `/deactivate` | `activate_script`, `deactivate_script` |
 //! | `POST /reactors/{id}/all_off` | `deactivate_all` (urgent lane) |
-//! | `PUT  /reactors/{id}/name` `{"name": s or null}` | supervisor `set_reactor_name` |
+//! | `PUT  /reactors/{id}/name` `{"name": s or null}` | manager `set_name` |
 //! | `POST /reactors/{id}/measure` (`MeasureRequest`) | `measure` |
 //! | `POST /reactors/{id}/restart`, `/reset_fault`, `/reset_heater_lock` | supervisor |
 //! | `GET  /time`, `POST /time/confirm` `{"now": epoch_ms}` | `time_status`, `confirm_time` |
-//! | `GET  /experiments`, `GET /experiments/current` | `list_experiments`, `current_experiment` |
+//! | `GET  /experiments`, `GET /experiments/current` | manager `experiments` (each with its `condition`), `current_experiment` |
 //! | `POST /experiments` (`CreateExperiment`) | `create_experiment` |
 //! | `POST /experiments/current/end` | `end_experiment` |
-//! | `POST /experiments/export` (`ExportRequest`) | `export_csv` |
+//! | `POST /experiments/export` (`ExportRequest`) | `export` |
 //! | `DELETE /experiments/{folder}` | `delete_experiment` (past experiments only) |
-//! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | `set_experiment_notes` (also after the end; ≤ 64 KiB) |
-//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | the experiment database (read-only), and for the current experiment the records the datalogger holds ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `updates` |
+//! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | manager `set_notes` (also after the end; ≤ 64 KiB) |
+//! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | manager `history`, every page ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `history` items |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
-//! | `GET  /experiments/{folder}/data.zip` | `export_csv`, `experiment_state` and the experiment's scripts (its folder and database, read-only), as one archive |
-//! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library, as text (a warning line on top if it differs from the recorded hash) |
-//! | `GET  /experiments/{folder}/export.csv?device=` | `export_csv`, then streams the file |
-//! | `GET  /experiments/{folder}/export/{file}` | `export_csv`, then streams that file (only paths the supervisor names) |
+//! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
+//! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
+//! | `GET  /experiments/{folder}/export.csv?device=` | `export`, then streams the file |
+//! | `GET  /experiments/{folder}/export/{file}` | `export`, then streams that file (only paths the manager names) |
 //!
 //! `{folder}` may be `current`. Errors: see [`crate::error`].
 
@@ -54,9 +49,8 @@ use chibio_api::EpochMs;
 use chibio_api::control::*;
 use chibio_api::ids::{DeviceId, ManualSession};
 use chibio_api::time::TimeStatus;
-use chibio_api::vars::{VarName, VarSnapshot, Value};
-use futures::future::join_all;
-use serde::{Deserialize, Serialize};
+use chibio_api::vars::{VarName, Value};
+use serde::Deserialize;
 use serde_json::{Value as Json_, json};
 use tower::ServiceExt;
 
@@ -69,18 +63,13 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/stream", get(crate::stream::get_stream))
         .route("/state", get(crate::stream::get_state))
-        .route("/health", get(health))
         .route("/rescan", post(rescan))
-        .route("/reactors", get(list_reactors))
-        .route("/reactors/{id}", get(get_reactor))
-        .route("/reactors/{id}/variables", get(variables))
+        .route("/reactors/{id}/state", get(reactor_state))
         .route("/reactors/{id}/variables/{name}", put(set_variable))
         .route("/reactors/{id}/manual/{name}", put(manual_set))
         .route("/reactors/{id}/release/{resource}", post(release_manual))
         .route("/reactors/{id}/library", get(library))
         .route("/reactors/{id}/validate", post(validate))
-        .route("/reactors/{id}/scripts", get(scripts))
-        .route("/reactors/{id}/scripts/{name}/state", get(script_state))
         .route("/reactors/{id}/join", post(join))
         .route("/reactors/{id}/scripts/{name}/activate", post(activate))
         .route("/reactors/{id}/scripts/{name}/deactivate", post(deactivate))
@@ -118,64 +107,24 @@ fn ok() -> Json<Json_> {
 
 // --- supervisor -----------------------------------------------------------
 
-async fn health(State(s): S) -> ApiResult<Json<SystemHealth>> {
-    let h = s.backend.sup().await?.health().await?;
-    s.backend.remember_entries(&h.reactors);
-    Ok(Json(h))
-}
-
 async fn rescan(State(s): S) -> ApiResult<Json<Vec<chibio_api::hal::DeviceSummary>>> {
-    let r = s.backend.sup().await?.rescan().await?;
-    s.backend.forget_entries();
-    Ok(Json(r))
+    Ok(Json(s.backend.sup().await?.rescan().await?))
 }
 
-#[derive(Serialize)]
-struct ReactorView {
-    #[serde(flatten)]
-    entry: ReactorEntry,
-    status: Option<ReactorStatus>,
-    status_error: Option<ControlError>,
+#[derive(Deserialize)]
+struct PrefixQuery {
+    #[serde(default)]
+    prefix: String,
 }
 
-async fn view(s: &AppState, entry: ReactorEntry) -> ReactorView {
-    let res = match s.backend.reactor_conn(&entry.device_id, crate::backend::Lane::Normal).await {
-        Ok(r) => r.status(entry.device_id.clone()).await,
-        Err(e) => Err(e),
-    };
-    let (status, status_error) = match res {
-        Ok(st) => (Some(st), None),
-        Err(e) => (None, Some(e)),
-    };
-    ReactorView { entry, status, status_error }
-}
-
-async fn list_reactors(State(s): S) -> ApiResult<Json<Vec<ReactorView>>> {
-    let entries = s.backend.sup().await?.reactors().await?;
-    s.backend.remember_entries(&entries);
-    // One call per reactor, each on its own connection.
-    let views = join_all(entries.into_iter().map(|e| view(&s, e))).await;
-    Ok(Json(views))
-}
-
-/// A reactor page in one request. Parts that fail are `null` (with
-/// `status_error` saying why); the entry is always there.
-#[derive(Serialize)]
-struct ReactorAggregate {
-    #[serde(flatten)]
-    view: ReactorView,
-    variables: Option<VarSnapshot>,
-}
-
-async fn get_reactor(State(s): S, Path(id): Path<String>) -> ApiResult<Json<ReactorAggregate>> {
+/// A reactor's keys under `prefix`, as the manager's live state has them.
+async fn reactor_state(
+    State(s): S,
+    Path(id): Path<String>,
+    Query(q): Query<PrefixQuery>,
+) -> ApiResult<Json<Vec<chibio_api::stream::Entry>>> {
     let device = device_id(&id)?;
-    let entry = s.backend.entry(&device).await?;
-    let view = view(&s, entry).await;
-    if view.status.is_none() {
-        return Ok(Json(ReactorAggregate { view, variables: None }));
-    }
-    let r = s.backend.reactor_conn(&device, crate::backend::Lane::Normal).await?;
-    Ok(Json(ReactorAggregate { view, variables: r.variables(device).await.ok() }))
+    Ok(Json(s.backend.sup().await?.state(Some(device), q.prefix).await?))
 }
 
 async fn time_status(State(s): S) -> ApiResult<Json<TimeStatus>> {
@@ -192,8 +141,18 @@ async fn confirm_time(State(s): S, Json(b): Json<ConfirmTime>) -> ApiResult<Json
     Ok(Json(s.backend.sup().await?.confirm_time(b.now).await?))
 }
 
-async fn list_experiments(State(s): S) -> ApiResult<Json<Vec<ExperimentInfo>>> {
-    Ok(Json(s.backend.sup().await?.list_experiments().await?))
+/// Every experiment (its `ExperimentInfo`) with its `condition`.
+async fn list_experiments(State(s): S) -> ApiResult<Json<Vec<Json_>>> {
+    let all = s.backend.sup().await?.experiments().await?;
+    Ok(Json(
+        all.into_iter()
+            .map(|e| {
+                let mut j = json!(e.info);
+                j["condition"] = json!(e.condition);
+                j
+            })
+            .collect(),
+    ))
 }
 
 async fn current_experiment(State(s): S) -> ApiResult<Json<Option<ExperimentInfo>>> {
@@ -215,7 +174,7 @@ async fn delete_experiment(State(s): S, Path(folder): Path<String>) -> ApiResult
 }
 
 async fn export(State(s): S, Json(b): Json<ExportRequest>) -> ApiResult<Json<ExportResult>> {
-    Ok(Json(s.backend.sup().await?.export_csv(b).await?))
+    Ok(Json(s.backend.sup().await?.export(b).await?))
 }
 
 #[derive(Deserialize)]
@@ -229,11 +188,7 @@ async fn experiment_info(s: &AppState, folder: &str) -> ApiResult<ExperimentInfo
     if folder == "current" {
         return sup.current_experiment().await?.ok_or(ControlError::NoExperiment.into());
     }
-    sup.list_experiments()
-        .await?
-        .into_iter()
-        .find(|e| e.file.folder == folder)
-        .ok_or_else(|| ApiError::not_found(format!("experiment {folder}")))
+    Ok(sup.experiment(folder.to_string()).await?)
 }
 
 /// Streams `path` as a download.
@@ -266,7 +221,7 @@ async fn export_csv_download(
         None => None,
     };
     let req = ExportRequest { experiment: Some(info.file.folder.clone()), devices };
-    let res = s.backend.sup().await?.export_csv(req).await?;
+    let res = s.backend.sup().await?.export(req).await?;
     match res.files.as_slice() {
         [one] => send_file(std::path::Path::new(one)).await,
         [] => Err(ApiError::not_found("the export produced no files")),
@@ -288,10 +243,10 @@ async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response
     let state = sup.experiment_state(Some(folder.clone())).await?;
     let settings = serde_json::to_vec_pretty(&state)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-    let csv = sup.export_csv(ExportRequest { experiment: Some(folder.clone()), devices: None }).await?;
+    let csv = sup.export(ExportRequest { experiment: Some(folder.clone()), devices: None }).await?;
     let files = csv.files.into_iter().map(std::path::PathBuf::from).collect();
     let mut extra = vec![("settings.json".to_string(), settings)];
-    extra.extend(experiment_scripts(info).await?.into_iter().map(|t| (format!("scripts/{}", t.path), t.text.into_bytes())));
+    extra.extend(experiment_scripts(&s, &folder).await?.into_iter().map(|(p, t)| (format!("scripts/{p}"), t.into_bytes())));
     let mut resp = Response::new(crate::archive::stream(&folder, files, extra));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{folder}.zip\"")) {
@@ -300,41 +255,29 @@ async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response
     Ok(resp)
 }
 
-/// The scripts of an experiment's copy of the library, read from its folder
-/// and checked against the hashes in its database (read-only,
-/// `chibio-store-read`, which also words the warnings): a file that
-/// differs comes with a warning line on top, a missing one as a
-/// placeholder. Never an error because of a file: only a join refuses one.
-async fn experiment_scripts(info: ExperimentInfo) -> ApiResult<Vec<chibio_store_read::ScriptText>> {
-    let texts = tokio::task::spawn_blocking(move || -> ControlResult<Vec<chibio_store_read::ScriptText>> {
-        let r = chibio_store_read::DbReader::open(std::path::Path::new(&info.db_path)).map_err(db_error)?;
-        chibio_store_read::experiment_script_texts(std::path::Path::new(&info.path), r.connection()).map_err(db_error)
-    })
-    .await
-    .map_err(|e| ControlError::Internal { message: format!("scripts: {e}") })??;
-    for t in &texts {
-        if let Some(p) = &t.problem {
-            tracing::warn!(script = %t.path, "experiment script: {p}");
-        }
-    }
-    Ok(texts)
+/// The scripts of an experiment's copy of the library with their text
+/// (the manager's `experiment_scripts`, which words the warnings): a file
+/// that differs from its recorded hash comes with a warning line on top.
+async fn experiment_scripts(s: &AppState, folder: &str) -> ApiResult<Vec<(String, String)>> {
+    let files = s.backend.sup().await?.experiment_scripts(Some(folder.to_string()), true).await?;
+    Ok(files.into_iter().map(|f| (f.path, f.source.unwrap_or_default())).collect())
 }
 
 /// One script of an experiment as text (`path` under its `scripts/`), as
 /// the export has it (see [`experiment_scripts`]).
 async fn experiment_script(State(s): S, Path((folder, path)): Path<(String, String)>) -> ApiResult<Response> {
     let info = experiment_info(&s, &folder).await?;
-    let t = experiment_scripts(info)
+    let (_, text) = experiment_scripts(&s, &info.file.folder)
         .await?
         .into_iter()
-        .find(|t| t.path == path)
+        .find(|(p, _)| *p == path)
         .ok_or_else(|| ApiError::not_found(format!("script {path}")))?;
-    let mut resp = Response::new(Body::from(t.text));
+    let mut resp = Response::new(Body::from(text));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     Ok(resp)
 }
 
-/// Serves one file of an export. The file is (re)exported by the supervisor
+/// Serves one file of an export. The file is (re)exported by the manager
 /// and only a path it names is served: the web service never builds export
 /// paths or reads the experiment folders itself.
 async fn export_file(
@@ -347,7 +290,7 @@ async fn export_file(
     }
     let info = experiment_info(&s, &folder).await?;
     let req = ExportRequest { experiment: Some(info.file.folder.clone()), devices: None };
-    let res = s.backend.sup().await?.export_csv(req).await?;
+    let res = s.backend.sup().await?.export(req).await?;
     let path = res
         .files
         .iter()
@@ -363,7 +306,7 @@ struct SetNotes {
 
 async fn set_notes(State(s): S, Path(folder): Path<String>, Json(b): Json<SetNotes>) -> ApiResult<Json<ExperimentInfo>> {
     let which = (folder != "current").then_some(folder);
-    Ok(Json(s.backend.sup().await?.set_experiment_notes(which, b.notes).await?))
+    Ok(Json(s.backend.sup().await?.set_notes(which, b.notes).await?))
 }
 
 #[derive(Deserialize)]
@@ -385,15 +328,8 @@ async fn experiment_state(State(s): S, Path(folder): Path<String>) -> ApiResult<
 }
 
 /// History of a reactor's variables in an experiment: everything up to now,
-/// committed or not. `last_seq` is where the stream's `updates` continue.
-///
-/// The committed samples come from the experiment database (read-only,
-/// `chibio-store-read`, its reader rules); for the current experiment the
-/// records the datalogger holds above the database's highest `seq` are merged
-/// into the same buckets (`history_with`, a library function: the web adds
-/// no data logic of its own). They are read with a short `listen` *before*
-/// the database (see `history_with`): a commit in between neither loses nor
-/// doubles a value.
+/// committed or not (the manager's `history`, every page merged into one
+/// range). `last_seq` is where the stream's `history` items continue.
 async fn history_range(
     State(s): S,
     Path(folder): Path<String>,
@@ -408,53 +344,20 @@ async fn history_range(
         return Err(ApiError::bad_request("experiment: a folder name"));
     }
     let query = HistoryQuery { names, from_t_exp: q.from, to_t_exp: q.to, max_points: q.points.unwrap_or(500) };
-    let info = experiment_info(&s, &folder).await?;
-    let socket = s.live.socket().to_path_buf();
-    let r = tokio::task::spawn_blocking(move || -> ControlResult<HistoryRange> {
-        let db = std::path::PathBuf::from(&info.db_path);
-        let recent = if info.current { recent_records(&socket, &db, &device) } else { Vec::new() };
-        chibio_store_read::history_with(&db, &device, &query, &recent).map_err(db_error)
-    })
-    .await
-    .map_err(|e| ControlError::Internal { message: format!("history: {e}") })?;
-    Ok(Json(r?))
-}
-
-/// The records of the current experiment that the datalogger holds above
-/// what the database had a moment ago. Asking above that, not from 0, keeps
-/// the read short; records committed in between are in both and split by
-/// `seq` (`history_with`). Without the datalogger, the database alone (its
-/// newest records are then missing until it is back; the live updates of an
-/// open page have them).
-fn recent_records(socket: &std::path::Path, db: &std::path::Path, device: &DeviceId) -> Vec<chibio_api::data::Record> {
-    let after = chibio_store_read::DbReader::open(db).and_then(|r| r.last_seq(device)).unwrap_or(0);
-    match crate::datalogger::held_records(socket, device, after) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("history of {device}: the datalogger's records are missing: {e}");
-            Vec::new()
+    let which = (folder != "current").then_some(folder);
+    let sup = s.backend.sup().await?;
+    let mut page = sup.history(device.clone(), which.clone(), query.clone(), None).await?;
+    let mut range = page.range;
+    while let Some(next) = page.next {
+        page = sup.history(device.clone(), which.clone(), query.clone(), Some(next)).await?;
+        for (all, part) in range.series.iter_mut().zip(page.range.series) {
+            all.points.extend(part.points);
         }
     }
-}
-
-/// The HTTP meaning of a database error.
-fn db_error(e: chibio_store_read::DbError) -> ControlError {
-    use chibio_store_read::DbError;
-    match e {
-        DbError::Invalid(message) => ControlError::InvalidArgument { message },
-        DbError::NotFound(p) => ControlError::NotFound { what: p.display().to_string() },
-        DbError::Timeout(d) => ControlError::Timeout { message: format!("history query timed out after {d:?}") },
-        e => ControlError::Io { message: e.to_string() },
-    }
+    Ok(Json(range))
 }
 
 // --- reactors -------------------------------------------------------------
-
-async fn variables(State(s): S, Path(id): Path<String>) -> ApiResult<Json<VarSnapshot>> {
-    let device = device_id(&id)?;
-    let r = s.backend.reactor(&device).await?;
-    Ok(Json(r.variables(device).await?))
-}
 
 #[derive(Deserialize)]
 struct SetValue {
@@ -469,7 +372,8 @@ async fn set_variable(
     let name = VarName::new(name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let device = device_id(&id)?;
     let r = s.backend.reactor(&device).await?;
-    let stored = r.set_variable(device, name.clone(), b.value).await?;
+    let key = chibio_api::stream::keys::var(&name);
+    let stored = r.set_value(device, key, chibio_api::stream::PlainValue::from(b.value)).await?;
     Ok(Json(json!({"name": name, "value": stored})))
 }
 
@@ -539,21 +443,6 @@ async fn validate(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) 
     Ok(Json(sup.validate_config(current, config).await?))
 }
 
-async fn scripts(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<ScriptStatus>>> {
-    let device = device_id(&id)?;
-    let r = s.backend.reactor(&device).await?;
-    Ok(Json(r.status(device).await?.scripts))
-}
-
-async fn script_state(
-    State(s): S,
-    Path((id, name)): Path<(String, String)>,
-) -> ApiResult<Json<serde_json::Map<String, Json_>>> {
-    let device = device_id(&id)?;
-    let r = s.backend.reactor(&device).await?;
-    Ok(Json(r.script_state(device, name).await?))
-}
-
 /// A run configuration from a request body; empty: the standard set.
 fn run_config(body: &[u8]) -> ApiResult<RunConfig> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -566,8 +455,8 @@ fn run_config(body: &[u8]) -> ApiResult<RunConfig> {
 async fn join(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Json_>> {
     let config = run_config(&body)?;
     let device = device_id(&id)?;
-    let r = s.backend.reactor(&device).await?;
-    r.join(device, config).await?;
+    let member = MemberSpec { device, scripts: config.scripts, activate: Vec::new() };
+    s.backend.sup().await?.add_device(member).await?;
     Ok(ok())
 }
 
@@ -599,8 +488,7 @@ struct SetName {
 }
 
 async fn set_name(State(s): S, Path(id): Path<String>, Json(b): Json<SetName>) -> ApiResult<Json<Json_>> {
-    s.backend.sup().await?.set_reactor_name(device_id(&id)?, b.name).await?;
-    s.backend.forget_entries();
+    s.backend.sup().await?.set_name(device_id(&id)?, b.name).await?;
     Ok(ok())
 }
 
@@ -616,7 +504,6 @@ async fn measure(State(s): S, Path(id): Path<String>, Json(m): Json<MeasureReque
 
 async fn restart(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Json_>> {
     s.backend.sup().await?.restart_reactor(device_id(&id)?).await?;
-    s.backend.forget_entries();
     Ok(ok())
 }
 

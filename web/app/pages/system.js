@@ -1,4 +1,5 @@
-// System page: HAL health, slots, processes, clock, actions, versions.
+// System page: HAL health, slots, processes, clock, actions (the system
+// state's `hal/…` and `system/…` keys).
 import { html, useState } from '../lib.js';
 import { health, healthError, reactorList, deviceNow } from '../store.js';
 import { Action, Badge, Banner, Card, KV, useTicker } from '../ui.js';
@@ -22,14 +23,12 @@ function Hal({ h }) {
     return html`<${Card} title="HAL"><${Banner} tone="bad">The HAL does not answer.<//>
       <${KV} rows=${[['Process', procBadge(h.hal_process)]]} /><//>`;
   }
-  const x = h.hal, s = x.safety || {}, bus = x.bus || {}, wd = x.watchdog || {};
+  // (Only what the system state exports: `hal/healthy`, `hal/bus`,
+  // `hal/watchdog`, `hal/slot/…`, `hal/counters`.)
+  const x = h.hal, bus = x.bus || {}, wd = x.watchdog || {};
   const busTone = bus.state === 'ok' ? 'ok' : bus.state ? 'bad' : 'off';
   return html`<${Card} title="HAL" actions=${html`<${Badge} tone=${x.healthy ? 'ok' : 'bad'}>${x.healthy ? 'healthy' : 'unhealthy'}<//>`}>
     <${KV} rows=${[
-      ['Backend', x.backend],
-      ['Version', x.version],
-      ['Heater cut-off', `${num(s.heater_cutoff_c, 1)} °C`],
-      ['Max heater duty / stir', `${num(s.max_heater_duty)} / ${num(s.max_stir)}`],
       ['Bus', html`<${Badge} tone=${busTone}>${bus.state || '–'}<//>`],
       ['Bus counters', `mux resets ${bus.mux_resets ?? '–'}, transient errors ${bus.transient_errors ?? '–'}, failed bursts ${bus.failed_bursts ?? '–'}`],
       bus.unusable_for != null && ['Bus unusable for', duration(bus.unusable_for)],
@@ -38,7 +37,6 @@ function Hal({ h }) {
         ? html`<${Badge} tone=${wd.kicking ? 'ok' : 'bad'}>${wd.kicking ? 'kicking' : 'not kicking'}<//> ${wd.kicks ?? 0} kicks`
         : html`<${Badge} tone="off">disabled<//>`],
       wd.stopped_reason && ['Watchdog stopped', String(wd.stopped_reason)],
-      ['HAL uptime', duration(x.uptime)],
     ]} /><//>`;
 }
 
@@ -54,13 +52,12 @@ function Slots({ h }) {
       default: return html`<${Badge} tone="warn">${words(c?.content) || 'unknown'}<//>`;
     }
   };
-  const exec = Object.fromEntries((h.hal?.executors || []).map((e) => [e.slot, e]));
   return html`<${Card} title="Slots"><div class="sys-scroll"><table class="table">
     <thead><tr><th>Slot</th><th>Content</th><th>Reactor</th><th></th></tr></thead>
     <tbody>${(h.hal?.slots || []).map((s) => html`<tr>
       <td><b>${s.slot}</b></td><td>${what(s.content)}</td>
       <td>${names[s.content?.device_id] || ''}</td>
-      <td>${exec[s.slot]?.stuck ? html`<${Badge} tone="bad">stuck<//>` : exec[s.slot]?.queue_len ? html`<span class="muted">queue ${exec[s.slot].queue_len}</span>` : ''}</td>
+      <td></td>
     </tr>`)}</tbody></table></div>
     ${!h.hal && html`<p class="muted">No slot information while the HAL is down.</p>`}<//>`;
 }
@@ -70,7 +67,7 @@ function Processes({ h }) {
   return html`<${Card} title="Processes"><div class="sys-scroll"><table class="table">
     <thead><tr><th>Process</th><th>State</th><th></th></tr></thead>
     <tbody>
-      <tr><td>HAL</td><td>${procBadge(h.hal_process)}</td><td></td></tr>
+      ${Object.entries(h.processes || {}).map(([n, p]) => html`<tr key=${n}><td>${words(n)}</td><td>${procBadge(p)}</td><td></td></tr>`)}
       ${(h.reactors || []).map((e) => {
         const r = byId[e.device_id];
         const name = r ? reactorName(r) : (e.name || (e.slot ? `Reactor ${e.slot}` : e.device_id));
@@ -127,11 +124,11 @@ export function System() {
   const err = healthError.value;
   if (!h) {
     return html`<div class="stack"><h1>System</h1>
-      ${err ? html`<${Banner} tone="bad">Supervisor unreachable: ${err.message || String(err)}<//>` : html`<p class="muted">Loading…</p>`}</div>`;
+      ${err ? html`<${Banner} tone="bad">${err.message || String(err)}<//>` : html`<p class="muted">Loading…</p>`}</div>`;
   }
   return html`<div class="stack sys-page">
     <h1>System</h1>
-    ${err && html`<${Banner} tone="bad">Supervisor unreachable: ${err.message || String(err)}<//>`}
+    ${err && html`<${Banner} tone="bad">${err.message || String(err)}<//>`}
     ${!h.hal && html`<${Banner} tone="bad">The HAL is down: no hardware access, no slot information.<//>`}
     <div class="grid sys-grid">
       <${Hal} h=${h} />
@@ -139,11 +136,6 @@ export function System() {
       <${Slots} h=${h} />
       <${Processes} h=${h} />
       <${Actions} h=${h} />
-      <${Card} title="Versions"><${KV} rows=${[
-        ['Supervisor', h.version || '–'],
-        ['HAL', h.hal?.version || '–'],
-        ['Supervisor uptime', duration(h.supervisor_uptime_s)],
-      ]} /><//>
     </div>
   </div>`;
 }

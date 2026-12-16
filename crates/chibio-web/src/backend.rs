@@ -2,10 +2,11 @@
 //! `control.json.sock` (the supervisor's calls and the manager's own) and
 //! its `reactors.json.sock` (every reactor, the device as first argument).
 //!
-//! The web service is stateless: it asks the manager which reactors exist
-//! (`reactors`, `health`) and keeps one reconnecting async client per
+//! The web service is stateless: it keeps one reconnecting async client per
 //! device, each on its own connection to `reactors.json.sock`
-//! (docs/design.md, "Reconnect and retries").
+//! (docs/design.md, "Reconnect and retries"); a device the manager does not
+//! know fails there. The live stream's long polls have connections of
+//! their own ([`crate::live`]).
 //!
 //! **In-flight limit.** The manager rejects the 33rd concurrent request on a
 //! connection. Every HTTP handler therefore takes a *guard* ([`Sup`],
@@ -24,9 +25,9 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chibio_api::control::{ControlError, ControlResult, ReactorEntry};
+use chibio_api::control::{ControlError, ControlResult};
 use chibio_api::ids::DeviceId;
 use chibio_manager::api::{AsyncControlClient, AsyncReactorsClient};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
@@ -48,9 +49,6 @@ pub enum Lane {
     /// Stop, release outputs: at most one call under the guard.
     Urgent,
 }
-
-/// How long a `reactors` result is reused.
-const ENTRY_TTL: Duration = Duration::from_secs(1);
 
 /// A client plus the right to use the connection.
 pub struct Guarded<C> {
@@ -119,7 +117,6 @@ pub struct Backend {
     reactors_socket: PathBuf,
     acquire_timeout: Duration,
     reactors: Mutex<HashMap<DeviceId, Arc<Conn<AsyncReactorsClient>>>>,
-    entries: Mutex<Option<(Instant, Vec<ReactorEntry>)>>,
 }
 
 impl Backend {
@@ -130,7 +127,6 @@ impl Backend {
             reactors_socket: reactors_socket.into(),
             acquire_timeout: ACQUIRE_TIMEOUT,
             reactors: Mutex::new(HashMap::new()),
-            entries: Mutex::new(None),
         }
     }
 
@@ -162,54 +158,13 @@ impl Backend {
         conn.guard(lane, self.acquire_timeout, "reactor").await
     }
 
-    /// Remembers a fresh reactor list (e.g. from `health`).
-    pub fn remember_entries(&self, entries: &[ReactorEntry]) {
-        *self.entries.lock().unwrap() = Some((Instant::now(), entries.to_vec()));
-    }
-
-    /// Forgets the cached reactor list.
-    pub fn forget_entries(&self) {
-        *self.entries.lock().unwrap() = None;
-    }
-
-    /// The reactors known to the manager (cached for a second).
-    pub async fn entries(&self) -> ControlResult<Vec<ReactorEntry>> {
-        self.entries_in(Lane::Normal).await
-    }
-
-    pub async fn entries_in(&self, lane: Lane) -> ControlResult<Vec<ReactorEntry>> {
-        if let Some((at, v)) = &*self.entries.lock().unwrap()
-            && at.elapsed() < ENTRY_TTL
-        {
-            return Ok(v.clone());
-        }
-        let v = self.sup_in(lane).await?.reactors().await?;
-        self.remember_entries(&v);
-        Ok(v)
-    }
-
-    /// The entry of `device`; `NotFound` if the manager does not know it.
-    pub async fn entry(&self, device: &DeviceId) -> ControlResult<ReactorEntry> {
-        self.entry_in(device, Lane::Normal).await
-    }
-
-    async fn entry_in(&self, device: &DeviceId, lane: Lane) -> ControlResult<ReactorEntry> {
-        let entries = self.entries_in(lane).await?;
-        entries
-            .into_iter()
-            .find(|e| &e.device_id == device)
-            .ok_or_else(|| ControlError::NotFound { what: format!("reactor {device}") })
-    }
-
-    /// The (guarded) reactor connection of a known `device`.
+    /// The (guarded) reactor connection of `device`.
     pub async fn reactor(&self, device: &DeviceId) -> ControlResult<Reactor> {
-        self.entry(device).await?;
         self.reactor_conn(device, Lane::Normal).await
     }
 
     /// As [`reactor`](Self::reactor) on the urgent lane (stop, release).
     pub async fn reactor_urgent(&self, device: &DeviceId) -> ControlResult<Reactor> {
-        self.entry_in(device, Lane::Urgent).await?;
         self.reactor_conn(device, Lane::Urgent).await
     }
 }

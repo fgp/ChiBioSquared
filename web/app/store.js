@@ -1,12 +1,17 @@
-// The live state, fed by /api/v2/stream (crates/chibio-web/src/stream.rs).
+// The live state, fed by /api/v2/stream (crates/chibio-web/src/stream.rs):
+// the manager's watch items (docs/proposal-rpc-redesign.md 6.6). The store
+// keeps the keyed state as it comes (per device and for the system) and
+// shows it in the shapes the pages read; it derives nothing beyond that.
 //
 // `reactors.value` maps device ID → reactor:
 //   { id, entry, status, status_error, vars: {name: {meta, value, updated}},
 //     updates: [{seq, t_exp, t_tentative, name, value}], updatesEpoch, t_exp }
-// `updates` are the recorded values after a history's `last_seq`;
-// `updatesEpoch` changes when they start again (then reload the history).
-// Each change replaces the reactor object (and the map), so components that
-// read a signal re-render.
+// `entry` is the supervisor's `system/reactor/<id>` (with the manager's
+// `manager/name/<id>`); `status` the reactor's `status/…` keys; `vars` its
+// `var/…` keys. `updates` are the history rows after a history's
+// `last_seq`; `updatesEpoch` changes when they start again (then reload the
+// history). Each change replaces the reactor object (and the map), so
+// components that read a signal re-render.
 
 import { signal, computed, batch } from './lib.js';
 import { BASE } from './api.js';
@@ -35,32 +40,172 @@ export const reactorList = computed(() =>
   Object.values(reactors.value).sort((a, b) =>
     (a.entry.slot || 'Z').localeCompare(b.entry.slot || 'Z') || a.id.localeCompare(b.id)));
 
-function varsMap(snapshot) {
-  const m = {};
-  for (const v of snapshot?.vars || []) m[v.meta.name] = v;
-  return m;
-}
+// --- the keyed state ----------------------------------------------------------
 
+/** The system state: key → {value, meta}. */
+let system = {};
+/** Per device: { keys: {key → {value, meta}}, t_exp, updates, updatesEpoch }. */
+let devices = {};
+let datalogger = true;
 let epochs = 0;
 
-function fromSnap(id, r) {
+function apply(keys, entries, full) {
+  const out = full ? {} : { ...keys };
+  for (const e of entries) {
+    if (e.value === null || e.value === undefined) delete out[e.key];
+    else out[e.key] = { value: e.value, meta: e.meta ?? keys[e.key]?.meta ?? null };
+  }
+  return out;
+}
+
+function under(keys, prefix) {
+  const out = {};
+  for (const [k, v] of Object.entries(keys)) if (k.startsWith(prefix)) out[k.slice(prefix.length)] = v.value;
+  return out;
+}
+
+function device(id) {
+  return devices[id] || (devices[id] = { keys: {}, t_exp: null, updates: [], updatesEpoch: ++epochs });
+}
+
+/** A variable's metadata as the pages read it (the `var/` key's metadata). */
+function varMeta(name, m) {
+  m = m || {};
   return {
-    id,
-    entry: r.entry,
-    status: r.status,
-    status_error: r.status_error,
-    vars: varsMap(r.vars),
-    updates: r.updates || [],
-    // A snapshot (or resync) may follow a gap: a new epoch, reload histories.
-    updatesEpoch: ++epochs,
-    t_exp: r.status?.t_exp ?? null,
+    name,
+    kind: m.direction ?? 'info',
+    type: m.type,
+    unit: m.unit,
+    min: m.min,
+    max: m.max,
+    step: m.step,
+    precision: m.precision,
+    choices: m.choices || [],
+    owner: m.owner ?? 'runtime',
+    controlled_by: m.controlled_by,
+    role: m.role,
+    record: !!m.record,
+    description: m.description,
+    label: m.label,
+    group: m.group,
+    plot: m.plot,
+    advanced: !!m.advanced,
+    overview: !!m.overview,
+    // The scripts' inputs are what the UI writes (`set_value`).
+    writable: m.direction === 'input' || m.direction === 'bidirectional',
   };
 }
 
-function update(id, f) {
-  const cur = reactors.value[id];
-  if (!cur) return;
-  reactors.value = { ...reactors.value, [id]: f(cur) };
+function reactorOf(id) {
+  const d = devices[id] || { keys: {}, t_exp: null, updates: [], updatesEpoch: 0 };
+  const entry = { device_id: id, ...(system[`system/reactor/${id}`]?.value || {}) };
+  const name = system[`manager/name/${id}`]?.value;
+  if (name) entry.name = name;
+  const st = under(d.keys, 'status/');
+  const known = Object.keys(d.keys).length > 0;
+  let status = null;
+  if (known) {
+    const scripts = Object.entries(st).filter(([k]) => k.startsWith('script/')).map(([, v]) => v);
+    const joined = d.keys['run/experiment'] !== undefined;
+    const run_state = st.paused ? { state: 'paused', reason: st.paused }
+      : entry.run_state ?? { state: joined ? 'running' : 'idle' };
+    status = {
+      device_id: id, slot: st.slot ?? entry.slot, hal_state: st.hal_state, led_version: st.led_version,
+      boot_epoch: st.boot_epoch, heater_lock: st.heater_lock ?? null, alerts: st.alerts || [],
+      join_error: st.join_error ?? null, scripts, run_state, joined, t_exp: d.t_exp,
+    };
+  }
+  const vars = {};
+  for (const [k, v] of Object.entries(d.keys)) {
+    if (!k.startsWith('var/')) continue;
+    const n = k.slice(4);
+    vars[n] = { meta: varMeta(n, v.meta), value: v.value, updated: null };
+  }
+  return {
+    id, entry, status,
+    status_error: known ? null : { message: datalogger ? 'no state from this reactor yet' : 'the datalogger can\'t be reached' },
+    vars, updates: d.updates, updatesEpoch: d.updatesEpoch, t_exp: d.t_exp,
+  };
+}
+
+function systemView() {
+  const s = under(system, '');
+  const slots = Object.entries(s).filter(([k]) => k.startsWith('hal/slot/')).map(([, v]) => v);
+  const counters = s['hal/counters'] || {};
+  const halUp = s['hal/healthy'] !== undefined && (s['hal/bus'] || s['hal/watchdog'] || slots.length > 0);
+  const hal = halUp ? {
+    healthy: !!s['hal/healthy'],
+    bus: { ...(s['hal/bus'] || {}), mux_resets: counters.mux_resets, transient_errors: counters.transient_errors, failed_bursts: counters.failed_bursts },
+    watchdog: { ...(s['hal/watchdog'] || {}), kicks: counters.watchdog_kicks },
+    slots,
+  } : null;
+  const reactorsList = Object.entries(s).filter(([k]) => k.startsWith('system/reactor/')).map(([, v]) => v);
+  return {
+    hal,
+    hal_process: s['system/process/hal'] ?? null,
+    processes: Object.fromEntries(Object.entries(s).filter(([k]) => k.startsWith('system/process/')).map(([k, v]) => [k.slice(15), v])),
+    reactors: reactorsList,
+    time: s['system/time'] ?? null,
+    experiment: s['manager/experiment'] ?? null,
+    datalogger,
+  };
+}
+
+/** Shows the keyed state (after a batch of items). */
+function publish(changedDevices) {
+  const rs = { ...reactors.value };
+  const ids = new Set([...Object.keys(devices),
+    ...Object.keys(system).filter((k) => k.startsWith('system/reactor/')).map((k) => k.slice(15))]);
+  for (const id of Object.keys(rs)) if (!ids.has(id)) delete rs[id];
+  for (const id of ids) if (changedDevices === null || changedDevices.has(id) || !rs[id]) rs[id] = reactorOf(id);
+  reactors.value = rs;
+  health.value = systemView();
+}
+
+function historyRows(d, rows) {
+  // (Plots show numbers: other values are skipped where they are drawn.)
+  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_tentative: h.t_tentative, name: h.var, value: h.value }));
+  d.updates = d.updates.concat(ups).slice(-KEEP_UPDATES);
+}
+
+function onItems(items) {
+  const changed = new Set();
+  let sys = false;
+  for (const it of items) {
+    switch (it.kind) {
+      case 'state': {
+        const d = device(it.device);
+        d.keys = apply(d.keys, it.entries, it.full);
+        d.t_exp = it.t_exp ?? d.t_exp;
+        changed.add(it.device);
+        break;
+      }
+      case 'system':
+        system = apply(system, it.entries, it.full);
+        sys = true;
+        break;
+      case 'history':
+        historyRows(device(it.device), it.rows);
+        changed.add(it.device);
+        break;
+      case 'presence':
+        if (it.presence === 'gone') {
+          delete devices[it.device];
+          changed.add(it.device);
+        }
+        break;
+      case 'datalogger':
+        datalogger = it.up;
+        healthError.value = it.up ? null : { message: 'The datalogger can\'t be reached: the live data is stale.' };
+        sys = true;
+        break;
+      default:
+        // records, committed, connection: not shown live.
+        break;
+    }
+  }
+  // The system state names the reactors: every one may change.
+  publish(sys ? null : changed);
 }
 
 const handlers = {
@@ -73,66 +218,25 @@ const handlers = {
   manual(d) {
     manualHeld.value = { ...manualHeld.value, [d.device]: { held: d.held || [], error: d.error || null } };
   },
-  snapshot(d) {
-    const rs = {};
-    for (const [id, r] of Object.entries(d.reactors || {})) rs[id] = fromSnap(id, r);
+  reset() {
+    system = {};
+    // Histories reload (a new epoch per device).
+    devices = {};
+    batch(() => publish(null));
+  },
+  items(d) {
     batch(() => {
-      health.value = d.health;
-      healthError.value = d.health_error;
-      reactors.value = rs;
-      if (d.health?.time?.now) clock.value = { now: d.health.time.now, at: performance.now() };
+      if (d.now) clock.value = { now: d.now, at: performance.now() };
+      onItems(d.items || []);
+      if (healthError.value?.manager) healthError.value = null;
       conn.value = 'live';
     });
   },
-  system(d) {
-    batch(() => {
-      health.value = d.health;
-      healthError.value = d.error;
-    });
-  },
-  reactor(d) {
-    const cur = reactors.value[d.device];
-    const base = cur || fromSnap(d.device, { entry: d.entry });
-    reactors.value = {
-      ...reactors.value,
-      [d.device]: { ...base, entry: d.entry, status: d.status, status_error: d.status_error },
-    };
-  },
-  vars(d) {
-    update(d.device, (r) => ({ ...r, vars: varsMap(d.vars) }));
-  },
-  values(d) {
-    update(d.device, (r) => {
-      const vars = { ...r.vars };
-      for (const [name, v] of Object.entries(d.values)) {
-        if (vars[name]) vars[name] = { ...vars[name], value: v.value, updated: v.updated };
-      }
-      return { ...r, vars };
-    });
-  },
-  updates(d) {
-    update(d.device, (r) => {
-      const old = d.reset ? [] : r.updates;
-      const updates = old.concat(d.updates).slice(-KEEP_UPDATES);
-      return { ...r, updates, updatesEpoch: d.reset ? ++epochs : r.updatesEpoch };
-    });
-  },
-  gone(d) {
-    const { [d.device]: _, ...rest } = reactors.value;
-    reactors.value = rest;
-  },
-  clock(d) {
+  down(d) {
     batch(() => {
       if (d.now) clock.value = { now: d.now, at: performance.now() };
-      let changed = false;
-      const rs = { ...reactors.value };
-      for (const [id, t] of Object.entries(d.t_exp || {})) {
-        if (rs[id] && rs[id].t_exp !== t) {
-          rs[id] = { ...rs[id], t_exp: t };
-          changed = true;
-        }
-      }
-      if (changed) reactors.value = rs;
+      healthError.value = { manager: true, message: `The manager can't be reached: ${d.error?.message || ''}` };
+      conn.value = 'live';
     });
   },
 };
@@ -158,15 +262,14 @@ export function connect() {
   };
 }
 
-/** Device time now (ms), extrapolated from the last clock event. */
+/** Device time now (ms), extrapolated from the last stream message. */
 export function deviceNow() {
   const c = clock.peek();
   return c.now == null ? Date.now() : c.now + (performance.now() - c.at);
 }
 
-/** A reactor's experiment time (s) as the backend last reported it (the
- *  `clock` event, every tick). Not extrapolated: when experiment time runs
- *  is the backend's business. */
+/** A reactor's experiment time (s) at its last checkpoint. Not
+ *  extrapolated: when experiment time runs is the backend's business. */
 export function tExpNow(r) {
   return r.t_exp ?? null;
 }

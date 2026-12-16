@@ -444,7 +444,6 @@ dependencies = [
  "chibio-cq",
  "chibio-datalogger",
  "chibio-manager",
- "chibio-store-read",
  "clap",
  "flate2",
  "futures",

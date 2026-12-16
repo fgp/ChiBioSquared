@@ -67,7 +67,7 @@ export function confirmTimeDialog() {
 
 function SystemState() {
   const h = health.value;
-  if (healthError.value) return html`<${Badge} tone="bad" title=${healthError.value.message}>Supervisor unreachable<//>`;
+  if (healthError.value) return html`<${Badge} tone="bad" title=${healthError.value.message}>${healthError.value.manager ? 'Manager unreachable' : 'Datalogger unreachable'}<//>`;
   if (!h) return null;
   const halOk = h.hal?.healthy;
   const procsDown = h.reactors.filter((r) => r.process.state !== 'running').length;
