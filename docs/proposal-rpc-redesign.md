@@ -1870,7 +1870,10 @@ priorities report (§6, §8), coordinated with its owner. Rules:
   (arenas, abandoned pages) are `pthread` mutexes, i.e. futexes: a
   waiter sleeps and the holder runs. A priority-inheriting lock around
   the old allocator was rejected. Bounded allocation time is not needed
-  (no hard real time). C code (SQLite in the datalogger and manager)
+  (no hard real time). Built without transparent huge pages (`no_thp`):
+  with them a host with THP on `madvise` showed several MB more RSS per
+  process; without, about 1–2 MB more than glibc's malloc on the host
+  (WP14b). C code (SQLite in the datalogger and manager)
   still calls the libc allocator; those processes are not RT;
 * **no allocation in the steady state of the HAL's and the supervisor's
   loops** where that is straightforward (since WP14b): `hal-safety`

@@ -70,8 +70,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 # --- system ---
 libc = "0.2.191"
 # The global allocator of every binary (docs/proposal-rpc-redesign.md 10,
-# "Allocator"), set in `chibio-cq`.
-mimalloc = { version = "0.1", default-features = false }
+# "Allocator"), set in `chibio-cq`. Without transparent huge pages: with
+# them (a host with THP on `madvise`) every process's RSS grows by MBs.
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 clap = { version = "4.6", features = ["derive"] }
 sha2 = "0.10"
 hex = "0.4"
