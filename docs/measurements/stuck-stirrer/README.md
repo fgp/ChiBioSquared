@@ -607,3 +607,18 @@ stack). M3's data at 0.2 starts at 12:29.
 **15:35, run 23 ended** (device needed for the RPC hardware tests).
 - All reactors were switched off and the experiment deleted (408 MB).
 - Only the last 1000 records of M3 (about 13 min, idle 0.2) were saved first. They show no still-looking start, after either kind of stop. That is too short to say how M3 does at 0.2.
+
+## Run 24: random wiggle lengths, off half 0 or idle (2026-12-17)
+
+Experiment `2026-12-16T15-03-07_stirring-monitor-0.9-run-24-random-wiggles-0.3-9-s-off-half-0-or`,
+from 00:03 JST, on M0, M3 and M7 (water; M4 stays off). The setup is that of run 23 (stirring 0.9, `stir_s` 10,
+test chemostat with `stir_idle` on every second stop: 0.17, M3 0.2), with
+the std monitor after stuck mode was dropped (01621a3), as the test copy
+`monitor/stirring_monitor_test.rhai`:
+- every wiggle below a belief of 0.9 lasts a random time, log-uniform 0.3–9 s;
+- its off half is 0 or `stir_idle`, 50/50 (recorded as `wiggle_floor`);
+- a bar believed stuck gets 9 s every cycle.
+
+Questions: which wiggle lengths free a bar (a freed bar shows as a
+turning phase right after the wiggle), and does the gentler off half work as
+well as 0?
