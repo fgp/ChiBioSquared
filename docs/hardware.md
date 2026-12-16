@@ -303,8 +303,24 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     number 1604KL):
     <https://static.datasheets.com/doc/23100243-nmb-minebea-1604kl-04w-b39-b50-ds.pdf>
 * **The fan has its own commutation IC** **[files]**. The datasheet lists
-  "Motor Protection: Auto Restart/Polarity Protection". NMB states that the
-  motor survives 72 h locked at rated voltage. The IC is not named.
+  "Motor Protection: Auto Restart/Polarity Protection". The IC is not named.
+  NMB's fan catalog (MinebeaMitsumi "Fan Motor Catalog", 2024-07,
+  <https://cdn.nmbtc.com/uploads/2025/04/202407-fan-motor-catalog-pdf.pdf>,
+  general specifications and PWM notes) adds:
+  * burnout protection: no burnout when "restricted for 72 hours at the
+    rated voltage", by a "current cut-off automatic restoration function";
+  * reverse connection at rated voltage does no damage;
+  * **NMB advises against PWM on the supply:** switching the supply on and
+    off frequently "may cause to generate excessive voltage inside the
+    fan, and to destroy its electronic circuit" (contact NMB first). Legacy
+    and the rewrite do exactly that (1526 Hz low-side PWM, and the
+    stuck-mode pulse trains); the flyback diode `D1-1` and `C4-2` clamp
+    the fan's terminals, not its inside.
+  * The datasheet's footnote "Locked Rotor/Tach Available": the series
+    exists with a lock-alarm or tach wire (3 wires; open collector/drain,
+    ≤ 5 mA). Such a variant would show a stall directly, if a free input
+    read it. No timing for lock detection or restart, no start voltage
+    or start current is given.
 * **Supply: the 6 V rail**, about 6.0 V, so the fan runs about 9 % above
   its maximum rated voltage. The paper says the fan is on the 6 V rail
   **[paper]**, and the regulator gives 6.03 V **[files]**.
@@ -344,11 +360,14 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     the time.
   * Pulses shorter than the lock-detection time, with gaps long enough to
     reset the IC, always get a full start.
-* **Stuck bar.** At 4500 rpm the field turns about 75 times a second. A
-  bar at rest or off centre can lock on only to a slowly turning field.
-  This is the classic "decoupled stir bar": the usual remedy is stopping
-  and restarting slowly. Bursts at 1.0 let the fan run up past that speed;
-  very short pulses keep it slow. The freeing attempts and their results
+* **Stuck bar.** The bar does not decouple: the magnets couple bar and
+  fan so strongly that a stuck bar holds the fan still too (user,
+  2026-12-16). A pinned bar (static friction, pulled hard against the vial
+  bottom) is more than the fan's starting torque can tear loose; a turning
+  one needs only sliding friction, so bars stick only when they stop.
+  Idling instead of stopping avoids it (stuck-stirrer run 23). Weaker
+  coupling (a larger gap) might let the fan slip and spin up instead;
+  untested. The freeing attempts and their results
   are in [measurements/stuck-stirrer](measurements/stuck-stirrer/plan.md).
 * The legacy spin-up (1.0 for 1.5 s,
   [hal.md 4.3](hal.md#43-stirrer-spin-up)) brings the field to full speed
