@@ -303,10 +303,8 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     number 1604KL):
     <https://static.datasheets.com/doc/23100243-nmb-minebea-1604kl-04w-b39-b50-ds.pdf>
 * **The fan has its own commutation IC** **[files]**. The datasheet lists
-  "Motor Protection: Auto Restart/Polarity Protection". The IC is not named.
-  NMB's fan catalog: survives 72 h locked at rated voltage; advises
-  against PWM on the supply (may destroy the fan's circuit), which legacy
-  does. Variants with a lock or tach wire exist.
+  "Motor Protection: Auto Restart/Polarity Protection". NMB states that the
+  motor survives 72 h locked at rated voltage. The IC is not named.
 * **Supply: the 6 V rail**, about 6.0 V, so the fan runs about 9 % above
   its maximum rated voltage. The paper says the fan is on the 6 V rail
   **[paper]**, and the regulator gives 6.03 V **[files]**.
@@ -346,8 +344,12 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     the time.
   * Pulses shorter than the lock-detection time, with gaps long enough to
     reset the IC, always get a full start.
-* **Stuck bar.** The bar never decouples: a stuck bar holds the fan still
-  (user). Details in [measurements/stuck-stirrer](measurements/stuck-stirrer/plan.md).
+* **Stuck bar.** At 4500 rpm the field turns about 75 times a second. A
+  bar at rest or off centre can lock on only to a slowly turning field.
+  This is the classic "decoupled stir bar": the usual remedy is stopping
+  and restarting slowly. Bursts at 1.0 let the fan run up past that speed;
+  very short pulses keep it slow. The freeing attempts and their results
+  are in [measurements/stuck-stirrer](measurements/stuck-stirrer/plan.md).
 * The legacy spin-up (1.0 for 1.5 s,
   [hal.md 4.3](hal.md#43-stirrer-spin-up)) brings the field to full speed
   at once. Whether that itself decouples bars is open **[inferred]**.
