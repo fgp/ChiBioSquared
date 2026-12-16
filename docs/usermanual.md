@@ -959,15 +959,17 @@ The control stack and the web service are the systemd units
 `chibiosq.service` and `chibiosq-web.service` (installed in
 `/etc/systemd/system/`). The control unit stops the legacy service
 `chibio-legacy.service` when it starts, and the other way round. Stopping the
-control unit stops its children in order (reactors write a final checkpoint,
-then the HAL switches everything off); allow up to two minutes. Software is
+control unit stops its children in order (the manager, then the reactors
+write a final checkpoint, the datalogger writes what still arrives, then
+the HAL switches everything off); allow up to two minutes. Software is
 updated only between experiments. Their settings (web port, data directory,
 system script directory) are in section 8.4.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
 The services log to journald: `journalctl -u chibiosq` (the whole
-control stack: supervisor, HAL and reactors), `journalctl -u chibiosq-web`.
+control stack: supervisor, HAL, datalogger, reactors and manager),
+`journalctl -u chibiosq-web`.
 Each unit has a log rate limit (`LogRateLimitIntervalSec`,
 `LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
 drops lines and logs how many it dropped. This needs no setup.
@@ -1012,6 +1014,7 @@ it leaves out, the defaults in the unit files apply:
 | `CHIBIO_LISTEN` | `0.0.0.0:5000` | the web service: address and port of the web interface |
 | `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
 | `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
+| `CHIBIO_COMMIT_INTERVAL` | `60` | the control stack: seconds between commits of the experiment database (what arrived since the last commit is lost in a power cut) |
 
 For example, to serve the web interface on port 80:
 

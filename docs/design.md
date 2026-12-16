@@ -2189,7 +2189,7 @@ configuration are the defaults unless noted.
 | respawn back-off | 1 s doubling to `--max-backoff` 60 s; reset after 60 s uptime | `children.rs` `Backoff` | |
 | `--rescan-interval` | 60 s | `main.rs` | periodic scan |
 | clock trust loop / commit-time scan | 2 s / 60 s | `supervisor.rs` `time_loop` | |
-| `TimeoutStopSec` / `RestartSec` | 120 s / 2 s | `deploy/chibiosq.service` | systemd |
+| `TimeoutStopSec` / `RestartSec` | 150 s / 2 s | `deploy/chibiosq.service` | systemd |
 | `POLL_INTERVAL` / `REFRESH` | 1 s / 10 s | `chibio-web/src/stream.rs` | poller; forced re-send |
 | `KEEPALIVE_INTERVAL` | 3 s | `chibio-web/src/manual.rs` | manual session renewal |
 | `GUARDS` / `MAX_FAN_OUT` / `URGENT_GUARDS` / `ACQUIRE_TIMEOUT` | 10 / 3 / 1 / 5 s | `chibio-web/src/backend.rs` | in-flight limit per connection |

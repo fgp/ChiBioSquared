@@ -5,7 +5,8 @@
 # reads the setting:
 #
 #   systemctl restart chibiosq-web     # CHIBIO_LISTEN
-#   systemctl restart chibiosq         # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR
+#   systemctl restart chibiosq         # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR,
+#                                      # CHIBIO_COMMIT_INTERVAL, CHIBIO_RT
 #                                      # (only between experiments)
 #
 # Format: systemd EnvironmentFile, one NAME=value per line, no spaces around
@@ -15,7 +16,7 @@
 # network interfaces, 127.0.0.1 only on the device itself.
 #CHIBIO_LISTEN=0.0.0.0:5000
 
-# Data directory (the supervisor, the datalogger and the reactor processes): the current
+# Data directory (the supervisor, the datalogger and the manager): the current
 # experiment (state/), the experiment databases (experiments/) and the
 # user's script library (scripts/). Change it only when no experiment is
 # current. chibioctl, run by hand, does not read this file: for its commands
@@ -28,3 +29,13 @@
 # in <data directory>/scripts; a user file with the same path is not used.
 # Both are copied into each new experiment when it is created.
 #CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
+
+# Seconds between the datalogger's commits of the experiment database (all
+# reactors at once). What arrived since the last commit is lost in a power
+# cut; a shorter interval means more flash writes.
+#CHIBIO_COMMIT_INTERVAL=60
+
+# Real-time priorities of the supervisor, the HAL and the reactors
+# (docs/proposal-rpc-redesign.md, section 10). "off" runs them at normal
+# priority; for diagnosis only.
+#CHIBIO_RT=on

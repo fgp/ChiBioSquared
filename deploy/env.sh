@@ -15,6 +15,15 @@ if [ ! -d "$ZIG_LIB_DIR" ]; then
     mv "$ZIG_LIB_DIR.partial" "$ZIG_LIB_DIR"
 fi
 
+# The binaries deployed to the device: the stack (the supervisor starts the
+# HAL, the datalogger, the reactors and the manager from its own directory),
+# the web, chibioctl (its --offline mode runs chibio-manager next to it) and
+# the HAL's diagnosis tools. Not chibio-script-test (`chibioctl script
+# test`): a development tool, too big for the device's disk.
+# shellcheck disable=SC2034  # used by the scripts that source this file
+CHIBIO_STACK_BINS=(chibio-supervisor chibio-hal chibio-datalogger chibio-reactor chibio-manager
+    chibio-web chibioctl chibio-hal-client chibio-hal-diag)
+
 # Repository root (the directory containing this script's parent).
 CHIBIO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export CHIBIO_ROOT

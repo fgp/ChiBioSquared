@@ -312,8 +312,8 @@ if stop supervisor TERM; then
     for i in $(seq 1 70); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     if kill -0 "$pid" 2>/dev/null; then echo "supervisor did not stop in 70 s: SIGKILL (reactors, HAL: the watchdog cuts power)"; fi
 fi
-# Whatever is still running of our stacks goes now, in the order of the stack.
-for n in chibio-supervisor chibio-web chibio-datalogger chibio-reactor chibio-hal; do pkill -KILL -f "^$D/bin/$n " 2>/dev/null || true; done
+# Whatever is still running of our stacks goes now, in the stack's stop order.
+for n in chibio-supervisor chibio-web chibio-manager chibio-reactor chibio-datalogger chibio-hal; do pkill -KILL -f "^$D/bin/$n " 2>/dev/null || true; done
 sleep 1
 pkill -TERM -x strace 2>/dev/null || true
 left=$(pgrep -af "^$D/bin/chibio-|strace" || true)

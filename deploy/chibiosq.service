@@ -1,12 +1,18 @@
-# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger
-# and one chibio-reactor per device). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
+# Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger,
+# one chibio-reactor per device, chibio-manager; all from the supervisor's
+# directory). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
 # The web (chibiosq-web.service) is a unit of its own.
 #
 # * KillMode=mixed: SIGTERM goes to the supervisor only; it starts its
-#   children in the order HAL, datalogger, reactors and stops them in the
-#   reverse order (reactors: final records and commit; the datalogger: writes
-#   what still arrives; the HAL: all-off, watchdog stop). Whatever is left
-#   in the control group after TimeoutStopSec gets SIGKILL.
+#   children in the order HAL, datalogger, reactors, manager and stops them
+#   in the reverse order (the manager; the reactors: final values and a
+#   commit checkpoint; the datalogger: writes what still arrives; the HAL:
+#   all-off, watchdog stop). Whatever is left in the control group after
+#   TimeoutStopSec gets SIGKILL.
+# * Real-time priorities (docs/proposal-rpc-redesign.md, section 10): the
+#   supervisor, the HAL and the reactors set SCHED_FIFO and their
+#   RLIMIT_RTTIME budget themselves; as root they need no LimitRTPRIO= or
+#   LimitRTTIME=. CHIBIO_RT=off in /etc/default/chibiosq turns it off.
 # * If the supervisor dies, every child sees the end of its parent pipe and
 #   shuts down as on SIGTERM (the HAL switches off first: the reactors lose
 #   power); systemd restarts the whole stack afresh
@@ -18,7 +24,7 @@
 #   deploy/chibiosq.default) overrides the defaults set with Environment=
 #   below. Both units read it.
 [Unit]
-Description=Chi.Bio control stack (supervisor, HAL, reactors)
+Description=Chi.Bio control stack (supervisor, HAL, datalogger, reactors, manager)
 Conflicts=chibio-legacy.service
 After=network.target chibio-legacy.service
 
@@ -38,8 +44,9 @@ ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/ch
 RuntimeDirectory=chibio
 KillMode=mixed
 KillSignal=SIGTERM
-# Reactors get 45 s for their final checkpoint, the datalogger 40 s (it waits
-# up to 30 s for the reactors' last messages), the HAL 30 s for all-off.
+# One after the other: the manager gets 10 s, the reactors 45 s for their
+# final checkpoint, the datalogger 40 s (it waits up to 30 s for the
+# reactors' last messages), the HAL 30 s for all-off: 125 s at most.
 TimeoutStopSec=150
 # Log rate limit (journald drops the excess and logs how many it dropped):
 # a bug that logs in a loop cannot push the older logs out of the journal's

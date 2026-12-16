@@ -1,6 +1,7 @@
 # Chi.Bio OS: web service (the web UI and /api/v2, by default on port 5000).
-# Talks only to the sockets of the supervisor and the reactor processes in
-# /run/chibio; it can be restarted independently of the control stack.
+# Talks only to the manager (chibio-manager, a child of chibiosq.service)
+# through its socket in /run/chibio; not real-time. It can be restarted
+# independently of the control stack, and shows when the manager is down.
 # Install to /etc/systemd/system/. Configuration: /etc/default/chibiosq
 # (optional; example in deploy/chibiosq.default) overrides the defaults
 # set with Environment= below.

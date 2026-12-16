@@ -1991,9 +1991,32 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
   thread.
 * **Lanes queue.** A method on the wrong lane is a new way for a stop to
   be delayed, so the classification is part of the contract.
-* **More processes:** the datalogger and the manager, about 3–5 MB RSS
-  each on a 483 MB board, two more binaries in the small flash (about
-  1 GB free), two more crash scenarios.
+* **More processes:** the datalogger and the manager, about 6 and 10 MB
+  RSS on a 483 MB board, two more binaries (3.5 and 9.8 MB) in the small
+  flash (about 500 MB free), two more crash scenarios. Measured in WP11b:
+
+  | Binary | armv7 stripped | RSS device | RSS host |
+  |---|---|---|---|
+  | `chibio-supervisor` | 2.95 MB | 4.5 MB | 7.0 MB |
+  | `chibio-hal` | 3.45 MB | 4.6 MB | 7.3 MB |
+  | `chibio-datalogger` | 3.48 MB | about 6 MB | 6.1 MB |
+  | `chibio-reactor` (each) | 6.33 MB | 8.7 MB (running) | 7.8–8.0 MB (idle) |
+  | `chibio-manager` | 9.84 MB | 10.1 MB | 9.9 MB |
+  | `chibio-web` | 4.32 MB | | 6.5 MB (no browser) |
+  | `chibioctl` | 4.07 MB | | |
+  | `chibio-hal-client` | 1.76 MB | | |
+  | `chibio-hal-diag` | 1.55 MB | | |
+  | **deployed, total** | **37.7 MB** | | |
+  | `chibio-script-test` (not deployed) | 7.95 MB | | |
+
+  Sizes: `deploy/build.sh` (release, `opt-level = "s"`, thin LTO, static
+  musl; the linker leaves no symbol table). Device RSS: the hardware run
+  with the real HAL. Host RSS: the release build for x86-64 (glibc) with
+  `CHIBIO_RT=off`, `--backend sim` with 4 reactors and no experiment, 60 s
+  after the start, `VmRSS`. With 4 reactors the stack takes about 60 MB
+  on the device without the web (host: 62 MB, 68 MB with the web). `chibio-script-test` (`chibioctl script
+  test`) is a development tool and stays off the device; `chibioctl
+  script test` fails there.
 * **An extra hop** for the web's commands (web → manager → reactor),
   estimated +0.5–1 ms on the device; invisible next to HTTP.
 * **Messages above 4 KiB fail**, and a message can fail for lack of
@@ -2579,7 +2602,8 @@ WP10 alongside both phases
   timeout (60 s, unchanged by WP14; to be checked under RT load, WP9b).
 * The `history` page size (5000 points until V3 measures it).
 * One multi-call binary for the stack, if flash or RSS is tight (WP11b
-  measures; the user decides).
+  measured, section 12: 37.7 MB of binaries, about 60 MB RSS with 4
+  reactors; the user decides).
 
 ## 15. Decisions
 

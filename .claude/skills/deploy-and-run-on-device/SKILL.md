@@ -203,8 +203,9 @@ device is on the flash too; only `/run` and `/dev/shm` are RAM.
 
 ## 7. Running the stack on the device
 **Ad hoc (development):** stop the legacy service, then run the supervisor;
-it spawns `chibio-hal` (which takes the lock and toggles the watchdog) and one
-`chibio-reactor` per device.
+it spawns `chibio-hal` (which takes the lock and toggles the watchdog),
+`chibio-datalogger`, one `chibio-reactor` per device and `chibio-manager`,
+all from its own directory.
 ```bash
 ssh chibio 'systemctl stop chibio-legacy; D=/root/chibio/dev/<branch>; \
   $D/bin/chibio-supervisor --backend real --socket-dir /tmp/chibio \

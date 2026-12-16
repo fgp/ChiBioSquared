@@ -90,7 +90,13 @@ Every crate has `[lints] workspace = true`.
 deploy/build.sh                 # all binaries, release, armv7 static musl
 deploy/build.sh -p chibioctl    # one package
 ```
-Output: `target/armv7-unknown-linux-musleabihf/release/<bin>`. Release
+Output: `$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release/<bin>`
+(default `target/`); the script prints the sizes of the binaries
+`deploy.sh` copies (`CHIBIO_STACK_BINS` in `deploy/env.sh`: the stack, the
+web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB, the
+sizes are in docs/proposal-rpc-redesign.md, section 12).
+`chibio-script-test` is not deployed: `chibioctl script test` is for the
+development machine. Release
 profile: `opt-level = "s"`, thin LTO, `panic = "unwind"` (native script
 functions' panics must be catchable).
 
@@ -103,7 +109,8 @@ deploy/deploy.sh --dest /root/chibio/bin   # the location the systemd units use
 ```
 Environment overrides: `CHIBIO_HOST` (default `chibio`), `CHIBIO_DEVICE_DIR`
 (default `/root/chibio/dev/<current branch>`). The script refuses
-destinations outside `/root/chibio`.
+destinations outside `/root/chibio`, and binaries that are not stripped
+armv7 release builds.
 
 ## Running tests on the device
 
