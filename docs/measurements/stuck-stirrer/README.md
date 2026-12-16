@@ -581,3 +581,13 @@ M7 18/1115 – 0/1108. M3's first still-looking start after idling came at
 freed by the first wiggle. Until 06:31 M3 had 6, all after full stops.
 Guess: M3's bar no longer turns at 0.17 (0.14 was measured on one bar), so
 its idle has become a stop; not checked.
+
+**11:37 JST:** M3's `stir_idle` raised to 0.2 (user).
+**Database size at 11:44 JST (16 h):** 385 MB, 306 MB of it sample values
+(12 per record). M4's stuck mode wrote 891 k records (about 40 MB/h while
+stuck: every edge of the pulse sweep, up to 25 a second, records a full
+sample), the other reactors about 73 k each (about 1.5 MB/h). With 572 MB
+free on the device, a long stuck episode fills the disk in about 12 h.
+Recording a full sample on every pulse edge needs a fix before stuck mode
+goes into use (e.g. no samples from `stir_override` changes, or the sweep
+not recorded per edge).
