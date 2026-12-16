@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chibio_api::backend::{Backend, BackendError};
 use chibio_api::hal::{BusState, CompletionReason};
-use chibio_api::{DeviceId, Output, PumpId, Resource, Slot};
+use chibio_api::{Output, PumpId, Resource, Slot};
 use chibio_clock::{MonoTime, WaitOutcome};
 
 use crate::{Inner, LAST_OFF_LEAD, POWER_DROP_AFTER};
@@ -15,6 +15,7 @@ use crate::state::{SlotKind, State};
 impl<B: Backend> Inner<B> {
     /// Sleeps until `t` or the stop signal; `false` if stopping.
     fn sleep_until(&self, t: MonoTime) -> bool {
+        self.opts.before_wait.call();
         self.clock.wait_until(Some(t), Some(&self.stop)) == WaitOutcome::DeadlineReached
     }
 
@@ -38,8 +39,10 @@ impl<B: Backend> Inner<B> {
                 self.wake.take();
                 let target = self.next_timer().map_or(next, |t| t.min(next));
                 if target > self.now()
-                    && self.clock.wait_until(Some(target), Some(&self.wake))
-                        == WaitOutcome::Signalled
+                    && {
+                        self.opts.before_wait.call();
+                        self.clock.wait_until(Some(target), Some(&self.wake)) == WaitOutcome::Signalled
+                    }
                 {
                     if self.stop.is_raised() {
                         return;
@@ -89,16 +92,14 @@ impl<B: Backend> Inner<B> {
 
     /// Fires the pump / spin-up deadlines that are due and queues the safety
     /// passes that write them (at the front of the slot's executor).
+    /// Allocates nothing unless something is due (proposal 10).
     pub(crate) fn timer_tick(self: &Arc<Self>) {
         let now = self.now();
         // Long polls whose `max_wait` ran out are answered empty.
         self.hub.expire(now);
         let mut st = self.lock();
-        let ids: Vec<DeviceId> = st.devices.keys().cloned().collect();
-        for id in ids {
-            let Some(d) = st.devices.get_mut(&id) else {
-                continue;
-            };
+        let paused = st.paused;
+        for d in st.devices.values_mut() {
             fire_timers(d, now);
             if !d.is_ready() {
                 d.dirty.clear();
@@ -106,23 +107,22 @@ impl<B: Backend> Inner<B> {
                 continue;
             }
             if !d.dirty.is_empty() {
-                self.request_pass(&mut st, &id);
+                self.request_pass_for(paused, d);
             }
         }
     }
 
     /// One safety tick: lease expiry, TTLs, pump stops, spin-up steps, the
     /// over-temperature reads; queues safety passes for devices that need one.
+    /// Allocates nothing unless something is due (proposal 10; the
+    /// collects below are empty then).
     pub(crate) fn safety_tick(self: &Arc<Self>) {
         let now = self.now();
         let cfg = &self.cfg.safety;
         self.hub.expire(now);
         let mut st = self.lock();
-        let ids: Vec<DeviceId> = st.devices.keys().cloned().collect();
-        for id in ids {
-            let Some(d) = st.devices.get_mut(&id) else {
-                continue;
-            };
+        let paused = st.paused;
+        for d in st.devices.values_mut() {
             let expired: Vec<_> = d
                 .leases
                 .iter()
@@ -130,7 +130,7 @@ impl<B: Backend> Inner<B> {
                 .map(|(k, _)| *k)
                 .collect();
             for l in expired {
-                tracing::info!(device = %id, lease = %l, "lease expired: resources safed");
+                tracing::info!(device = %d.id, lease = %l, "lease expired: resources safed");
                 d.drop_lease(l);
             }
             let ttl_out: Vec<Output> = d
@@ -140,7 +140,7 @@ impl<B: Backend> Inner<B> {
                 .map(|(o, _)| *o)
                 .collect();
             for o in ttl_out {
-                tracing::debug!(device = %id, output = %o, "TTL expired");
+                tracing::debug!(device = %d.id, output = %o, "TTL expired");
                 d.safe_resource(Resource::Output(o), CompletionReason::Completed);
             }
             fire_timers(d, now);
@@ -151,7 +151,7 @@ impl<B: Backend> Inner<B> {
             }
             let due = d.interlock.read_due(cfg, &self.tuning, now, d.heating());
             if due || !d.dirty.is_empty() {
-                self.request_pass(&mut st, &id);
+                self.request_pass_for(paused, d);
             }
         }
         self.last_offs(&mut st, now);
@@ -224,6 +224,7 @@ impl<B: Backend> Inner<B> {
             }
             self.run_maint_queue();
             if self.now() < next_tick {
+                self.opts.before_wait.call();
                 self.clock.wait_until(Some(next_tick), Some(&self.maint_wake));
                 continue;
             }

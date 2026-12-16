@@ -519,7 +519,7 @@ impl Supervisor {
     fn hal_loop(self: Arc<Self>) {
         while !self.stopping() {
             self.hal_tick();
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
     }
 
@@ -593,11 +593,11 @@ impl Supervisor {
     fn ds_loop(self: Arc<Self>) {
         // Start order: the HAL first.
         while !self.stopping() && !self.hal_started.load(Ordering::SeqCst) {
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
         while !self.stopping() {
             self.ds_tick();
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
     }
 
@@ -682,18 +682,18 @@ impl Supervisor {
         // then the manager; without a scan (no HAL) it starts anyway after
         // `hal_ready_timeout`, so the clients see what is wrong.
         while !self.stopping() && !self.ds_started.load(Ordering::SeqCst) {
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
         let t0 = Instant::now();
         while !self.stopping()
             && !self.reactors_started.load(Ordering::SeqCst)
             && t0.elapsed() < self.cfg.hal_ready_timeout
         {
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
         while !self.stopping() {
             self.mgr_tick();
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
     }
 
@@ -749,7 +749,7 @@ impl Supervisor {
         while !self.stopping() {
             let t0 = Instant::now();
             while t0.elapsed() < SYSTEM_PUBLISH_INTERVAL && !self.stopping() {
-                std::thread::sleep(TICK);
+                sleep_tick();
             }
             if self.stopping() {
                 return;
@@ -784,7 +784,7 @@ impl Supervisor {
                     }
                 }
             }
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
     }
 
@@ -864,7 +864,7 @@ impl Supervisor {
     fn reactor_loop(self: Arc<Self>, r: Arc<ReactorChild>) {
         while !self.stopping() {
             self.reactor_tick(&r);
-            std::thread::sleep(TICK);
+            sleep_tick();
         }
     }
 
@@ -1001,7 +1001,7 @@ impl Supervisor {
                 if self.stopping() {
                     break;
                 }
-                std::thread::sleep(TICK);
+                sleep_tick();
             }
         }
     }
@@ -1264,6 +1264,14 @@ fn hal_peer_pid(path: &Path) -> Option<u32> {
 fn short(d: &DeviceId) -> String {
     let s = d.as_str();
     s[s.len().saturating_sub(6)..].to_string()
+}
+
+/// Sleeps one [`TICK`], the wait of every supervisor loop; a thread demoted
+/// for exceeding its real-time budget gets its priority back here (proposal
+/// 10).
+fn sleep_tick() {
+    chibio_cq::rt::before_block();
+    std::thread::sleep(TICK);
 }
 
 /// Spawns a supervisor thread. The monitoring threads run real time

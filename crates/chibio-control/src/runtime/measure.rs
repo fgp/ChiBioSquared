@@ -121,7 +121,7 @@ pub(super) fn start(env: &Arc<Env>, slot: &Arc<Slot>, req: Request) {
     let spawned = std::thread::Builder::new()
         .name(format!("measure:{}", slot.info.name))
         .spawn(move || {
-            let _rt = chibio_cq::rt::enter(&format!("measure:{}", slot2.info.name), chibio_cq::rt::prio::REACTOR_LANES);
+            let _rt = chibio_cq::rt::enter(&format!("measure:{}", slot2.info.name), chibio_cq::rt::prio::REACTOR);
             let _p = env2.clock.participant(&format!("measure:{}", slot2.info.name));
             let _ = tx.send(());
             let m = catch_unwind(AssertUnwindSafe(|| run(&req2, &hw, &cancel2)))

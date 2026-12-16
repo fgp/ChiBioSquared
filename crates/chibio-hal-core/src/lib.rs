@@ -269,6 +269,30 @@ pub struct HalCoreOptions {
     /// binary sets the thread's real-time priority there (proposal 10).
     /// Default: nothing.
     pub thread_start: ThreadHook,
+    /// Run by those threads just before they block for their next piece of
+    /// work (the waits of their loops): the HAL binary gives a thread that
+    /// was demoted for exceeding its real-time budget its priority back
+    /// there (proposal 10). Default: nothing.
+    pub before_wait: WaitHook,
+}
+
+/// See [`HalCoreOptions::before_wait`].
+#[derive(Clone, Default)]
+pub struct WaitHook(pub Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl WaitHook {
+    /// Runs the hook, if set.
+    pub fn call(&self) {
+        if let Some(f) = &self.0 {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for WaitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "WaitHook(set)" } else { "WaitHook(none)" })
+    }
 }
 
 /// See [`HalCoreOptions::thread_start`].
@@ -300,6 +324,7 @@ impl Default for HalCoreOptions {
             scan_confirm_delay: Duration::from_millis(300),
             version: env!("CARGO_PKG_VERSION").to_string(),
             thread_start: ThreadHook::default(),
+            before_wait: WaitHook::default(),
         }
     }
 }
@@ -820,18 +845,21 @@ impl<B: Backend> Inner<B> {
     /// Queues a safety pass for `id` at the front of its executor (deduped
     /// by `pass_pending`). Must be called with the state lock held.
     pub fn request_pass(self: &Arc<Self>, st: &mut State, id: &DeviceId) {
-        if st.paused {
-            return;
+        let paused = st.paused;
+        if let Some(d) = st.devices.get_mut(id) {
+            self.request_pass_for(paused, d);
         }
-        let Some(d) = st.devices.get_mut(id) else {
-            return;
-        };
-        if !d.is_ready() || d.pass_pending {
+    }
+
+    /// [`request_pass`](Self::request_pass) for the device `d` of the
+    /// locked state, whose `paused` is given.
+    pub(crate) fn request_pass_for(self: &Arc<Self>, paused: bool, d: &mut state::Device) {
+        if paused || !d.is_ready() || d.pass_pending {
             return;
         }
         let Some(slot) = d.slot else { return };
         d.pass_pending = true;
-        let id2 = id.clone();
+        let id2 = d.id.clone();
         drop(
             self.submit_slot(slot, "safety_pass", true, move |inner, sb| {
                 let _ = inner.safety_pass(sb, slot, &id2);
@@ -1020,8 +1048,9 @@ impl<B: Backend> HalCore<B> {
         for (s, sb) in backends {
             let ex = inner.execs[&s].clone();
             let c = inner.clock.clone();
+            let w = inner.opts.before_wait.clone();
             core.push_thread(
-                spawn(&inner.clock, &inner.opts.thread_start, format!("hal-exec-{s}"), move || ex.run(sb, c))?,
+                spawn(&inner.clock, &inner.opts.thread_start, format!("hal-exec-{s}"), move || ex.run(sb, c, w))?,
                 true,
             );
         }

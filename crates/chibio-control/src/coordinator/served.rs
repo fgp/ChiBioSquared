@@ -43,10 +43,10 @@ pub fn serve(socket_dir: &Path, device: &DeviceId, coordinator: Arc<Coordinator>
     let builder = wire::server_builder()
         .listener(wire::socket_path(socket_dir, device))
         .ext_listener(wire::ext_socket_path(socket_dir, device))
-        .dispatcher_sched(prio::REACTOR_DISPATCH)
-        .lane_sched("lifecycle", prio::REACTOR_LIFECYCLE)
-        .lane_sched("api", prio::REACTOR_LANES)
-        .lane_sched("measure", prio::REACTOR_LANES);
+        .dispatcher_sched(prio::REACTOR)
+        .lane_sched("lifecycle", prio::REACTOR)
+        .lane_sched("api", prio::REACTOR)
+        .lane_sched("measure", prio::REACTOR);
     wire::serve(builder, Arc::new(Served(coordinator)))
 }
 

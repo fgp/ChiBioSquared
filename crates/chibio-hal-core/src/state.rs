@@ -121,12 +121,7 @@ impl EventHub {
     /// `device` has new completions: answers each of its waiters whose
     /// `after` they come after, with `events(after)`.
     pub fn notify(&self, device: &DeviceId, last_seq: u64, events: impl Fn(u64) -> (Vec<ActionCompletion>, bool)) {
-        let ready: Vec<Waiter> = {
-            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            let (ready, rest) = std::mem::take(&mut *w).into_iter().partition(|x| &x.device == device && x.after < last_seq);
-            *w = rest;
-            ready
-        };
+        let ready = self.take(|x| &x.device == device && x.after < last_seq);
         for x in ready {
             let (ev, truncated) = events(x.after);
             (x.done)(Ok(self.answer(ev, truncated)));
@@ -138,14 +133,26 @@ impl EventHub {
         self.waiters.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| x.deadline).min()
     }
 
+    /// The waiters `f` selects, taken out. Allocates nothing when it
+    /// selects none (every `hal-safety` tick expires: proposal 10, no
+    /// allocation in the HAL's loops); the waiters keep their buffer.
+    fn take(&self, f: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        let mut i = 0;
+        while i < w.len() {
+            if f(&w[i]) {
+                taken.push(w.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+
     /// Answers every waiter whose deadline has passed: no completions.
     pub fn expire(&self, now: MonoTime) {
-        let due: Vec<Waiter> = {
-            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            let (due, rest) = std::mem::take(&mut *w).into_iter().partition(|x| x.deadline <= now);
-            *w = rest;
-            due
-        };
+        let due = self.take(|x| x.deadline <= now);
         for x in due {
             (x.done)(Ok(self.answer(Vec::new(), false)));
         }

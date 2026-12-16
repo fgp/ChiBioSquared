@@ -1105,7 +1105,11 @@ fn a_script_spinning_at_real_time_without_demotion_is_killed_at_the_hard_limit_a
     st.start();
     let (up, r0) = spin_experiment(&st);
     let tid = wait_for("the script thread", Duration::from_secs(10), || thread_of(up.pid, "script:spin"));
-    assert_eq!(chibio_cq::rt::current_policy(tid).unwrap(), (libc::SCHED_FIFO, 20), "the script runs real time");
+    assert_eq!(
+        chibio_cq::rt::Sched::Fifo(chibio_cq::rt::current_policy(tid).unwrap().1 as u8),
+        chibio_cq::rt::prio::REACTOR,
+        "the script runs real time, at the reactor's priority"
+    );
     let (dl, mgr) = (st.datalogger_pid().unwrap(), st.manager_pid().unwrap());
     set(&r0, "spin.go", Value::Bool(true));
     wait_for("the reactor killed", Duration::from_secs(10), || (!alive(up.pid)).then_some(()));

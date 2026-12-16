@@ -200,17 +200,12 @@ fn start_core<B: Backend>(
     tracing::info!(safety = ?cfg.safety, watchdog = ?cfg.watchdog, "active configuration");
     let opts = HalCoreOptions {
         version: version.to_string(),
+        // Every core thread at the HAL's one priority, under the budget,
+        // promoted again at its next wait after a demotion (proposal 10).
         thread_start: chibio_hal_core::ThreadHook(Some(Arc::new(|name: &str| {
-            use chibio_cq::rt::{self, prio};
-            let s = match name {
-                "hal-safety" => prio::HAL_SAFETY,
-                "hal-watchdog" => prio::HAL_WATCHDOG,
-                "hal-maint" => prio::HAL_MAINT,
-                n if n.starts_with("hal-exec-") => prio::HAL_EXEC,
-                _ => return,
-            };
-            rt::set_current(name, s);
+            chibio_cq::rt::enter_thread(name, chibio_cq::rt::prio::HAL);
         }))),
+        before_wait: chibio_hal_core::WaitHook(Some(Arc::new(chibio_cq::rt::before_block))),
         ..HalCoreOptions::default()
     };
     let core = Arc::new(
@@ -223,7 +218,7 @@ fn start_core<B: Backend>(
     let builder = wire::server_builder()
         .listener(&socket)
         .ext_listener(&ext_socket)
-        .dispatcher_sched(chibio_cq::rt::prio::HAL_DISPATCH);
+        .dispatcher_sched(chibio_cq::rt::prio::HAL);
     running.server = Some(
         wire::serve(builder, Arc::new(HalServer::new(core)))
             .with_context(|| format!("cannot serve the HAL on {} and {}", socket.display(), ext_socket.display()))?,

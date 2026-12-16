@@ -1146,7 +1146,7 @@ impl RawAdapters {
         let handle = std::thread::Builder::new()
             .name("adapters".into())
             .spawn(move || {
-                let _rt = chibio_cq::rt::enter("adapters", chibio_cq::rt::prio::REACTOR_ADAPTERS);
+                let _rt = chibio_cq::rt::enter("adapters", chibio_cq::rt::prio::REACTOR);
                 let _p = this.clock.participant("adapters");
                 let _ = reg_tx.send(());
                 while !this.stopped.load(Ordering::SeqCst) {

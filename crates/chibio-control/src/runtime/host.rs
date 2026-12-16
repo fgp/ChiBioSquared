@@ -1250,7 +1250,7 @@ fn script_thread(
     monitor: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
-    let _rt = chibio_cq::rt::attach(&slot.rt, chibio_cq::rt::prio::SCRIPT);
+    let _rt = chibio_cq::rt::attach(&slot.rt, chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant(&format!("script:{}", slot.info.name));
     let _end = EndGuard(&slot, &monitor);
     let _ = registered.send(());
@@ -1540,7 +1540,7 @@ fn completion_thread(
     sig: Signal,
     registered: std::sync::mpsc::Sender<()>,
 ) {
-    let _rt = chibio_cq::rt::enter("script-completions", chibio_cq::rt::prio::REACTOR_SCRIPT_SERVICE);
+    let _rt = chibio_cq::rt::enter("script-completions", chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant("script-completions");
     let _ = registered.send(());
     let Some(hw) = env.hardware.clone() else { return };
@@ -1795,7 +1795,7 @@ fn monitor_thread(
     m: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
-    let _rt = chibio_cq::rt::enter("script-monitor", chibio_cq::rt::prio::REACTOR_SCRIPT_SERVICE);
+    let _rt = chibio_cq::rt::enter("script-monitor", chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant("script-monitor");
     let _ = registered.send(());
     let stall = env.limits.stall;
@@ -1839,6 +1839,7 @@ fn monitor_thread(
                 _ => {}
             }
         }
+        chibio_cq::rt::before_block();
         env.clock.wait_until(earliest, Some(&m.sig));
     }
 }

@@ -1,21 +1,23 @@
 //! Real-time priorities (docs/proposal-rpc-redesign.md, section 10).
 //!
 //! The supervisor, the HAL and the reactors run their control-path threads
-//! `SCHED_FIFO`; the datalogger, the manager and every other thread run
-//! `SCHED_OTHER`. Each process sets its own threads: a thread calls
-//! [`enter`] (or [`attach`]) with its [`Sched`] when it starts.
+//! `SCHED_FIFO`, one priority per process ([`prio`]); the datalogger, the
+//! manager and every other thread run `SCHED_OTHER`. Each process sets its
+//! own threads: a thread calls [`enter`] (or [`attach`], or
+//! [`enter_thread`]) with its [`Sched`] when it starts.
 //!
 //! * **The switch.** Nothing changes unless the process called [`init`]
-//!   with [`Mode::On`] (the binaries do, from `CHIBIO_RT`, see
-//!   [`mode_from_env`]); a library used in a test process leaves every
-//!   thread as it is.
+//!   with [`Mode::On`] (the real-time binaries do, through
+//!   [`init_realtime`], from `CHIBIO_RT`, see [`mode_from_env`]); a library
+//!   used in a test process leaves every thread as it is.
 //! * **Without permission** (an unprivileged process: `RLIMIT_RTPRIO` 0, no
 //!   `CAP_SYS_NICE`) the first refusal is logged once and every thread runs
 //!   on at normal priority; nothing fails.
 //! * **No implicit inheritance.** Real-time threads are set with
 //!   `SCHED_RESET_ON_FORK`: threads and processes they create start at
 //!   `SCHED_OTHER`, nice 0, and set their own priority if they need one.
-//! * **The budget** (reactors only, [`install_budget`]): `RLIMIT_RTTIME`
+//! * **The budget** (every real-time process, [`install_budget`], through
+//!   [`init_realtime`]): `RLIMIT_RTTIME`
 //!   with a soft limit (the budget, 20 ms) and a hard limit (the backstop,
 //!   1 s). At the soft limit the kernel sends `SIGXCPU` to the thread that
 //!   ran too long; the handler demotes it to `SCHED_OTHER`, sets the soft
@@ -24,7 +26,9 @@
 //!   it. At the hard limit the kernel kills the process.
 //! * **Re-promotion**: a demoted thread gets its priority back in
 //!   [`before_block`], which a thread calls just before it blocks for its
-//!   next piece of work (a script thread at the end of a handler run), and
+//!   next piece of work (a script thread at the end of a handler run, a
+//!   dispatcher before `epoll_wait`, a HAL or supervisor loop before its
+//!   sleep), and
 //!   only once [`BudgetConfig::repromote_after`] (about a minute) has
 //!   passed since the demotion. The kernel resets a thread's real-time
 //!   counter only when it wakes as a real-time thread, so a promotion while
@@ -52,45 +56,32 @@ pub enum Sched {
 /// `SCHED_OTHER`, nice 0.
 pub const NORMAL: Sched = Sched::Other { nice: 0 };
 
-/// The stack's priorities (proposal 10), in one place. All below the
-/// kernel's interrupt threads (50, the I2C controller's among them); along
-/// a pipeline the stage that does the work sits above the stage that feeds
-/// it. Not listed: normal priority (`SCHED_OTHER`, nice 0) — every
-/// `cq-dispatch-ext`, the log writer, the parent-pipe watcher, `rt-budget`,
-/// and the whole datalogger and manager.
+/// The stack's priorities (proposal 10), one per process: every
+/// real-time thread of a process runs at its process's priority. All below
+/// the kernel's interrupt threads (50, the I2C controller's among them);
+/// the HAL above the supervisor above the reactors, so a reactor can't
+/// starve the HAL or the supervisor's monitoring. Within a process the
+/// threads share one priority: `SCHED_FIFO` lets a thread that runs keep
+/// the CPU until it blocks, and the budget ([`install_budget`]) bounds that
+/// to its soft limit; no thread of a process needs to preempt another of
+/// the same process within that bound. Not listed: normal priority
+/// (`SCHED_OTHER`, nice 0) — every `cq-dispatch-ext`, the log writer, the
+/// parent-pipe watcher, `rt-budget`, the supervisor's `sup-publish` and
+/// `sup-time`, and the whole datalogger and manager.
 pub mod prio {
     use super::Sched;
-    /// HAL `hal-safety`: TTL expiry, pump and pulse ends (at or above the
-    /// watchdog and the executors).
-    pub const HAL_SAFETY: Sched = Sched::Fifo(49);
-    /// HAL `hal-watchdog`: the toggling.
-    pub const HAL_WATCHDOG: Sched = Sched::Fifo(48);
-    /// HAL `hal-exec-<slot>`: the I2C transfers.
-    pub const HAL_EXEC: Sched = Sched::Fifo(45);
-    /// HAL `hal-maint`: scans, bus recovery (the executors wait for it).
-    pub const HAL_MAINT: Sched = Sched::Fifo(44);
-    /// HAL `cq-dispatch` (above every reactor thread, so a reactor can't
-    /// starve the HAL's intake), and the HAL's main thread (its shutdown:
+    /// The HAL: `hal-safety`, `hal-watchdog`, `hal-exec-<slot>`,
+    /// `hal-maint`, `cq-dispatch` and the main thread (its shutdown:
     /// all-off).
-    pub const HAL_DISPATCH: Sched = Sched::Fifo(40);
-    /// Supervisor: `cq-dispatch` and the monitoring threads (`sup-hal`,
+    pub const HAL: Sched = Sched::Fifo(40);
+    /// The supervisor: `cq-dispatch` and the monitoring threads (`sup-hal`,
     /// `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`,
     /// `sup-r-<device>`).
     pub const SUPERVISOR: Sched = Sched::Fifo(35);
-    /// Reactor `cq-dispatch` (`ping`, `variables`, keepalives).
-    pub const REACTOR_DISPATCH: Sched = Sched::Fifo(30);
-    /// Reactor `adapters` (the outputs: scripts feed it) and `coordinator`.
-    pub const REACTOR_ADAPTERS: Sched = Sched::Fifo(28);
-    /// Reactor `script-completions` and `script-monitor`.
-    pub const REACTOR_SCRIPT_SERVICE: Sched = Sched::Fifo(26);
-    /// Reactor lane `lifecycle` (stops among its methods) and the
-    /// `shutdown` thread.
-    pub const REACTOR_LIFECYCLE: Sched = Sched::Fifo(22);
-    /// Reactor lanes `api`, `measure` and the scripts' `measure:<script>`
-    /// threads.
-    pub const REACTOR_LANES: Sched = Sched::Fifo(21);
-    /// Reactor `script:<name>`: user code, under the budget.
-    pub const SCRIPT: Sched = Sched::Fifo(20);
+    /// A reactor: `cq-dispatch`, `adapters`, `coordinator`, the lanes,
+    /// `script-completions`, `script-monitor`, `measure:<script>`,
+    /// `shutdown`, `release` and the scripts' `script:<name>` threads.
+    pub const REACTOR: Sched = Sched::Fifo(30);
 }
 
 /// Whether the process changes priorities.
@@ -136,6 +127,26 @@ pub fn mode_from_env() -> Mode {
 /// The process's mode.
 pub fn mode() -> Mode {
     if MODE.load(Ordering::SeqCst) == 1 { Mode::On } else { Mode::Off }
+}
+
+/// The start of a real-time process (the HAL, the supervisor, a reactor),
+/// early in `main`, before any thread goes real time: the mode from
+/// `CHIBIO_RT` ([`mode_from_env`]) and, if it is on, the budget
+/// ([`install_budget`], [`BudgetConfig::from_env`]). If the budget can't be
+/// installed the process runs without real-time priorities (logged): a
+/// thread spinning at real-time priority would hold the only core. Returns
+/// the mode in force.
+pub fn init_realtime() -> Mode {
+    let mode = mode_from_env();
+    init(mode);
+    if mode == Mode::On {
+        if let Err(e) = install_budget(BudgetConfig::from_env()) {
+            tracing::error!("cannot install the real-time budget ({e}): running without real-time priorities");
+            init(Mode::Off);
+            return Mode::Off;
+        }
+    }
+    mode
 }
 
 // ---------------------------------------------------------------------
@@ -254,7 +265,7 @@ pub fn set_current(who: &str, s: Sched) -> bool {
 // ---------------------------------------------------------------------
 // The budget
 
-/// The real-time budget of a reactor process (section 10).
+/// The real-time budget of a real-time process (section 10).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BudgetConfig {
     /// The soft `RLIMIT_RTTIME`: CPU time a real-time thread may use
@@ -516,6 +527,27 @@ impl Drop for Attached {
 /// is installed, attaches a new [`ThreadBudget`] named `name` to it.
 pub fn enter(name: &str, s: Sched) -> Attached {
     attach(&ThreadBudget::new(name), s)
+}
+
+thread_local! {
+    /// The [`Attached`] of [`enter_thread`], dropped when the thread ends.
+    static HELD: std::cell::RefCell<Option<Attached>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`enter`] for the rest of the calling thread's life, for a thread whose
+/// start is a hook without a scope to hold the [`Attached`] in (the HAL
+/// core's threads). A second call replaces the first.
+pub fn enter_thread(name: &str, s: Sched) {
+    let a = enter(name, s);
+    HELD.with(|h| {
+        // The old one (if any) detaches its record before the new one is
+        // in place: attach the new one again afterwards.
+        let old = h.borrow_mut().replace(a);
+        drop(old);
+        if let Some(b) = h.borrow().as_ref().and_then(Attached::budget) {
+            CURRENT.with(|c| c.set(Arc::as_ptr(b)));
+        }
+    });
 }
 
 /// Like [`enter`] with a given budget record (one that outlives the
