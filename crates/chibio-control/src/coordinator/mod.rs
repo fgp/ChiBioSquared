@@ -212,9 +212,6 @@ pub(crate) struct Inner {
     /// lifecycle operation acts, so none can run after the final checkpoint.
     shutting_down: AtomicBool,
     started: MonoTime,
-    /// How the process leaves after the final write for a wedged script
-    /// ([`Inner::restart_for_wedged`]); replaceable by tests.
-    wedge_exit: Mutex<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// One reactor's coordinator. See the module docs.
@@ -329,7 +326,6 @@ impl Coordinator {
             stop: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             started: clock.now(),
-            wedge_exit: Mutex::new(Arc::new(|| std::process::exit(crate::runtime::EXIT_WEDGED))),
             cfg,
         });
         let _ = wedge_cell.set(Arc::downgrade(&inner));
@@ -374,12 +370,6 @@ impl Coordinator {
     pub fn shutdown(&self) {
         self.inner.shutdown_run(SHUTDOWN_LIFE_WAIT);
         self.stop_threads();
-    }
-
-    /// Replaces the process exit after the final write for a wedged script
-    /// (tests).
-    pub fn set_wedge_exit(&self, f: Arc<dyn Fn() + Send + Sync>) {
-        *lock(&self.inner.wedge_exit) = f;
     }
 
     /// Releases every lease now, without waiting for anything but the
@@ -1038,8 +1028,7 @@ impl Inner {
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(Duration::from_secs(5));
-        let exit = lock(&self.wedge_exit).clone();
-        exit();
+        std::process::exit(crate::runtime::EXIT_WEDGED);
     }
 
     fn shutdown_run(&self, wait: Duration) {

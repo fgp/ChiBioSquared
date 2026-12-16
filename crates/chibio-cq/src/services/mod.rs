@@ -66,9 +66,6 @@ pub mod prelude {
 
     pub use crate::service::deadlines::*;
 
-    /// A script's committed `state` map.
-    pub type JsonMap = serde_json::Map<String, serde_json::Value>;
-
     /// `switch` predicate of HAL `set_outputs`: a request whose levels are
     /// all 0 only switches off (`safety`), as today (an empty list too).
     pub fn levels_all_zero(levels: &[OutputLevel]) -> bool {

@@ -34,14 +34,13 @@ pub mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use chibio_api::ids::DeviceId;
 use chibio_api::stream::{
     CheckpointArgs, DataloggerLiveness, EventBatch, FlushReport, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
 };
@@ -51,8 +50,7 @@ pub use board::{Board, ConnId, DevKey, Input, Stamp, system_device};
 use db::{DbError, ExperimentDb, TickReport};
 pub use items::{Delivery, Item, Subscriber};
 
-/// Default data root: the supervisor's (`chibio_control::storage::
-/// DEFAULT_DATA_DIR`, not linked here). Both take `CHIBIO_DATA_DIR`.
+/// Default data root (also taken from `CHIBIO_DATA_DIR`).
 pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
 
 /// Default commit interval (proposal-data-collector 3.5).
@@ -302,15 +300,6 @@ impl Datalogger {
     /// gets the report when everything read before is committed.
     pub fn flush(&self, done: Box<dyn FnOnce(Result<FlushReport>) + Send>) {
         self.with_board(|b| b.flush(Box::new(move |r| done(r.map_err(DataloggerError::Commit)))));
-    }
-
-    /// [`flush`](Self::flush), waiting for its answer (in-process callers).
-    pub fn flush_wait(&self, timeout: Duration) -> Result<FlushReport> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.flush(Box::new(move |r| {
-            let _ = tx.send(r);
-        }));
-        rx.recv_timeout(timeout).map_err(|_| DataloggerError::Commit("flush timed out".into()))?
     }
 
     // ---- subscriptions -------------------------------------------------------------
@@ -624,18 +613,6 @@ impl Datalogger {
         self.commit_now()?;
         self.checkpoint_wal()?;
         Ok(())
-    }
-
-    /// The open experiment.
-    pub fn open_folder(&self) -> Option<String> {
-        lock(&self.writer).as_ref().map(|w| w.folder.clone())
-    }
-
-    /// For tests: the stored state of `device` in the open experiment.
-    pub fn stored_state(&self, device: &DeviceId) -> BTreeMap<String, chibio_api::stream::PlainValue> {
-        let Some(folder) = self.open_folder() else { return BTreeMap::new() };
-        let Ok(r) = db::DbReader::open(&self.config.db_path(&folder)) else { return BTreeMap::new() };
-        r.state(device).unwrap_or_default().into_iter().map(|e| (e.key, e.value)).collect()
     }
 }
 
