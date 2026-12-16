@@ -102,6 +102,11 @@ function reactorOf(id) {
   const name = system[`manager/name/${id}`]?.value;
   if (name) entry.name = name;
   const st = under(d.keys, 'status/');
+  // The supervisor's entry has the bare device state (`"ready"`); the
+  // reactor's own `status/hal_state` the detail (`{state, reason}`).
+  if (typeof entry.hal_state === 'string') {
+    entry.hal_state = st.hal_state?.state === entry.hal_state ? st.hal_state : { state: entry.hal_state };
+  }
   const known = Object.keys(d.keys).length > 0;
   let status = null;
   if (known) {

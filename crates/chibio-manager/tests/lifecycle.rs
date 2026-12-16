@@ -453,7 +453,9 @@ fn a_resume_after_a_reboot_continues_the_experiment_time() {
         let j = r0.st().joins[0].clone();
         let _sys = rig.system_time(committed_trusted);
         rig.reactor_sent(&m0(), &e.file.folder, j.generation, config_entries(&j));
-        let commit = chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().state_commit(&m0()).unwrap().unwrap();
+        let read = || chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().state_commit(&m0()).unwrap();
+        wait_for("the state's commit", || read().is_some());
+        let commit = read().unwrap();
         let t_exp = commit.t_exp.expect("t_exp of the commit");
         assert_eq!(commit.t_tentative, !committed_trusted);
         std::thread::sleep(Duration::from_millis(300));

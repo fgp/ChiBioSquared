@@ -1397,7 +1397,6 @@ pub fn absolute(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chibio_api::control::ReactorStatus;
     use std::sync::atomic::AtomicUsize;
 
     fn test_config(dir: &Path) -> Config {
@@ -1683,12 +1682,6 @@ mod tests {
                 uptime_s: 1.0,
             })
         }
-        fn status(&self) -> ControlResult<ReactorStatus> {
-            Err(stub_err())
-        }
-        fn variables(&self) -> ControlResult<chibio_api::vars::VarSnapshot> {
-            Err(stub_err())
-        }
         fn set_value(
             &self,
             _: &str,
@@ -1708,12 +1701,6 @@ mod tests {
             Err(stub_err())
         }
         fn manual_keepalive(&self, _: &chibio_api::ids::ManualSession) -> ControlResult<Vec<String>> {
-            Err(stub_err())
-        }
-        fn script_state(
-            &self,
-            _: &str,
-        ) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
             Err(stub_err())
         }
         fn lifecycle_state(&self) -> ControlResult<chibio_api::control::LifecycleState> {

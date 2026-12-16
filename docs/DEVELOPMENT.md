@@ -40,9 +40,9 @@ crates/
                         Rhai runtime, storage; bin `chibio-reactor`        (lib + bin)
   chibio-supervisor/    bin `chibio-supervisor`: the main process          (bin)
   chibio-web/           bin `chibio-web`: web service, serves `web/`       (lib + bin)
-  chibioctl/            bin `chibioctl`: command line, `script test`       (bin)
+  chibioctl/            bin `chibioctl`: command line (manager only)       (bin)
   chibio-testkit/       tests only: scenarios, fault injection, invariant
-                        checks, device fault campaign                      (lib + bins)
+                        checks, device fault campaign, `chibio-script-test` (lib + bins)
 scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
                         turbidostat, zigzag, fluorescence,
                         legacy_control)
@@ -304,10 +304,11 @@ chibioctl experiment name <dev> <name> | name <dev> --clear
 chibioctl reactor <dev> status | vars [--all] [--prefix P] | set <var> <value> [--hold] [--session ID] | release <session> <res>
 chibioctl reactor <dev> join [--std] [--script NAME=lib:std/x.rhai|NAME=file.rhai]... [--config run.json]
 chibioctl reactor <dev> activate <script> | deactivate <script> | all-off
-chibioctl reactor <dev> records [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]... | history | updates
-chibioctl reactor <dev> script-state <script> | measure temps|od [N] | restart
-chibioctl checkpoint <dev> [--experiment F] [--data-dir ROOT]
-chibioctl export [--experiment F] [--device D]... [--data-dir ROOT (offline)]
+chibioctl reactor <dev> records [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]... | history
+chibioctl reactor <dev> measure temps|od [N] | restart
+chibioctl state [<dev>] [--prefix P] | watch [<dev>...] [--prefix P] [--once]
+chibioctl export [--experiment F] [--device D]... | db query <sql> [--param JSON]... [--experiment F] | exp state
+chibioctl --offline [--data-dir ROOT] export | db query | exp list | exp state | exp history | reactor <id> records|history
 chibioctl hal devices | health | scan | info <dev> | temps <dev> | reprobe <slot> | all-off <dev>
 chibioctl hal reset-fault <dev> | reset-heater-lock <dev>
 chibioctl sim inoculate <dev> <od> | sim snapshot <dev>                  # simulator HAL only
@@ -317,9 +318,11 @@ chibioctl script test <file.rhai> --sim 30m [--with-std] [--lib std/fluorescence
 ```
 `experiment` can be abbreviated `exp`. The complete command reference is in
 [usermanual.md](usermanual.md), "chibioctl".
-`<dev>` is a slot (`M0`), a device ID or a readable name. `script test` runs the whole reactor
-runtime on an in-process simulator and virtual clock (hours in seconds) and
-exits 1 if a run failed. See [controlscripts.md](controlscripts.md),
+`<dev>` is a slot (`M0`), a device ID or a readable name. `script test` runs
+`chibio-script-test` (chibio-testkit, next to `chibioctl`): the whole reactor
+runtime on an in-process simulator and virtual clock (hours in seconds); it
+exits 1 if a run failed. `--offline` runs `chibio-manager --offline` (next
+to `chibioctl`) on the data root; refused while the stack runs. See [controlscripts.md](controlscripts.md),
 "Testing a script".
 
 A complete example run (standard scripts, calibration, export) is in

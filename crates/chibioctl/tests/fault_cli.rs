@@ -33,11 +33,7 @@ fn inject_list_snapshot_clear() {
     let d = dir.path();
     let _manager = chibio_manager::server::Manager::start(chibio_manager::server::ManagerConfig {
         socket_dir: d.to_path_buf(),
-        local: chibio_manager::local::LocalConfig {
-            data_root: d.join("data"),
-            script_dir: d.join("scripts"),
-            system_script_dir: None,
-        },
+        local: chibio_manager::local::LocalConfig::new(d.join("data"), d.join("scripts"), None),
         workers: 1,
     })
     .unwrap();

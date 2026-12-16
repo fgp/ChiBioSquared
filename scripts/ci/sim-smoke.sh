@@ -42,11 +42,13 @@ setsid "$BIN/chibio-supervisor" --backend sim --sim-reactors M0 --sim-initial-te
 SUP_PID=$!
 touch "$WORK/ntp"    # pretend the clock is NTP-synchronised
 wait_for 60 "supervisor control socket" test -S "$SOCK/control.sock"
-wait_for 60 "reactor M0 to appear" bash -c "'$BIN/chibioctl' --socket-dir '$SOCK' reactors | grep -q M0"
+wait_for 60 "reactor M0 to appear" bash -c "'$BIN/chibioctl' --socket-dir '$SOCK' status | grep -q 'M0 .*running'"
 
 step "experiment + join with the standard scripts"
 ctl experiment create "ci smoke" || fail "create experiment"
 ctl reactor M0 join --std || fail "join --std"
+# The manager joins it in the background.
+wait_for 60 "M0 to run" bash -c "'$BIN/chibioctl' --socket-dir '$SOCK' reactor M0 status | grep -q 'running in'"
 
 step "thermostat to 30 C"
 ctl reactor M0 set thermostat.target 30 || fail "set target"
@@ -76,7 +78,8 @@ grep -q 'script_activated' <<<"$recs" || fail "no script_activated event"
 step "end experiment and export"
 ctl reactor M0 deactivate thermostat || fail "deactivate"
 ctl experiment end || fail "end experiment"
-ctl export --data-dir "$DATA" || fail "export"
+ctl export || fail "export"
+ctl --offline --data-dir "$DATA" export >/dev/null 2>&1 && fail "offline export while the stack runs"
 find "$DATA/experiments" -name '*.csv' | grep -q . || fail "no CSV exported"
 
 step "stop supervisor"
@@ -85,4 +88,8 @@ for _ in $(seq 1 100); do kill -0 "$SUP_PID" 2>/dev/null || break; sleep 0.2; do
 ! kill -0 "$SUP_PID" 2>/dev/null || fail "supervisor did not exit on SIGTERM"
 wait "$SUP_PID" || fail "supervisor exit status $?"
 SUP_PID=
+
+step "offline reads"
+ctl --offline --data-dir "$DATA" experiment list | grep -q 'ci smoke' || fail "offline experiment list"
+ctl --offline --data-dir "$DATA" export || fail "offline export"
 echo "SMOKE OK"

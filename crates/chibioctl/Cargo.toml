@@ -1,6 +1,6 @@
 [package]
 name = "chibioctl"
-description = "Command-line tool for the HAL, reactors, supervisor and `script test`"
+description = "Command-line tool of the stack: everything through the manager"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,28 +14,17 @@ path = "src/main.rs"
 chibio-api = { workspace = true }
 chibio-manager = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-control = { workspace = true }
-chibio-script = { workspace = true }
-chibio-hal-core = { workspace = true }
-chibio-sim = { workspace = true }
-# `history`, `records`, `updates`, `watch`: the datalogger's subscription and
-# the experiment databases (read-only).
-chibio-cq = { workspace = true, features = ["datalogger"] }
-chibio-store-read = { workspace = true }
-# `script test` runs a datalogger in its own process; the data commands' tests
-# run it on cq.
-chibio-datalogger = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# `script test` keeps its experiment in a temporary directory.
-tempfile = { workspace = true }
 
 [dev-dependencies]
 # End-to-end tests of `fault` / `sim snapshot` against an in-process sim HAL.
 chibio-hal = { path = "../chibio-hal" }
+chibio-cq = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -64,7 +64,8 @@ fn history_records(rows: &[HistoryItem]) -> Vec<Record> {
         let r = by_seq.entry(h.seq).or_insert_with(|| Record {
             seq: h.seq,
             body: RecordBody::Sample { values: BTreeMap::new() },
-            source: "history".into(),
+            // (The samples' source, as in the database.)
+            source: "reactor".into(),
             slot: h.slot,
             t_wall: h.t_wall,
             t_exp: h.t_exp.unwrap_or(0.0),
@@ -98,7 +99,9 @@ pub fn records(
     let limit = query.limit as usize;
     let (mut out, db_last) = if db.exists() {
         let r = chibio_store_read::DbReader::open(db).map_err(db_error)?;
-        let recs = r.query_records(device, query.after_seq, query.before_seq, &query.filter, limit).map_err(db_error)?;
+        // (`Some(0)`: from the newest.)
+        let before = query.before_seq.map(|b| if b == 0 { i64::MAX as u64 } else { b });
+        let recs = r.query_records(device, query.after_seq, before, &query.filter, limit).map_err(db_error)?;
         (recs, r.last_seq(device).map_err(db_error)?)
     } else {
         (Vec::new(), 0)

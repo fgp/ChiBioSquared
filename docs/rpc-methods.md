@@ -347,20 +347,10 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   Clients read health and the reactor list with `state(None, prefix)`
   and `watch_next`, like any state.
 
-> **Interim (WP7, until WP13c).** `reactors.json.sock` still forwards
-> every row of today's reactor table but `join`, `resume`, `run`, `stop`
-> and `lifecycle_state`. Since WP13b3 the lifecycle and the experiment
-> calls below are the manager's own (the supervisor's experiment rows
-> are gone); `control.json.sock` forwards the supervisor's remaining rows
-> and serves two interim calls that replace the supervisor's former
-> `list_reactors` and `health`: `reactors()` (the HAL's devices and the
-> presence notices; a present reactor's process is `Running` if it
-> answers `ping`) and `health()` (the HAL's `hal_info` and every page of
-> its `health`, the supervisor's `time_status`, the current experiment,
-> the reactors). `export` still writes CSV files per device (the zip is
-> WP13c's); the join status is in memory only (`Lifecycle::join_status`;
-> its keys are WP13c's). A request whose encoding exceeds the command
-> queue's body limit is refused with `InvalidArgument`.
+A request whose encoding exceeds the command queue's body limit is
+refused with `InvalidArgument`. No client path needs a reply over the
+limit: a reactor's status and variables are read from the manager's
+`state`, never from the reactor.
 
 **Lifecycle** (`control.json.sock`):
 
@@ -390,7 +380,7 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
 | `state(device: Option<DeviceId>, prefix: String) -> Vec<Entry>` | DEFAULT | a consistent snapshot of the device's keys under `prefix` (`var/`, `script/<script>/`, `""` for all), metadata included; with `None` the system state, health included (`hal/`, `system/`, `datalogger/`); from the manager's live state (6.6); `Unavailable` while the datalogger is down |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and in the manager's window, at most 1000 |
-| `export(request: ExportRequest) -> ExportResult` | LONG | the export (zip) with the whole `scripts/` folder |
+| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the `scripts/` folder) |
 | `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
 | `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
@@ -414,10 +404,15 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   device's committed `seq`. Long polls count against the in-flight
   limits. While its subscription is broken the manager puts
   `Datalogger {up: false}` into the window.
-* **Offline mode** (`chibio-manager --offline <command> --data-dir …`,
-  9.2): `export`, `query`, `experiments`, `experiment_state`, `history`
-  and `records`, with the same code, all read-only besides `query`;
-  refused while the manager's lock file is held.
+* **Offline mode** (`chibio-manager --data-root DIR --offline <command>
+  [JSON_ARGS]`, 9.2): `export`, `query`, `experiments`,
+  `experiment_state`, `history` and `records`, with the same code, all
+  read-only besides `query`. The arguments are one JSON object with the
+  method's parameter names (`{"device": …, "query": …}`); the answer is
+  printed as JSON, an error goes to stderr with exit code 1. Without the
+  live window, `history` and `records` read the database only. Refused
+  while the manager's lock file is held (the stack runs). `chibioctl
+  --offline` runs it (found next to `chibioctl`).
 
 ### Experiment database, phase B additions
 

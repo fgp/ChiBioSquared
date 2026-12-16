@@ -1,64 +1,15 @@
 //! Human-readable output and argument parsing helpers.
 
-use chibio_api::control::{ProcessState, RunState, ScriptState};
 use chibio_api::data::{Record, RecordBody};
-use chibio_api::hal::{DeviceState, ReactorState};
+use chibio_api::hal::DeviceState;
 use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
-
-pub fn process(p: &ProcessState) -> String {
-    match p {
-        ProcessState::Starting => "starting".into(),
-        ProcessState::Running { pid } => format!("running (pid {pid})"),
-        ProcessState::Restarting {
-            attempt,
-            next_in_s,
-            last_exit,
-        } => {
-            format!("restarting #{attempt} in {next_in_s:.0} s ({last_exit})")
-        }
-        ProcessState::Stopped => "stopped".into(),
-    }
-}
-
-pub fn run_state(r: &RunState) -> String {
-    match r {
-        RunState::WaitingForReactor {
-            resume_pending: true,
-        } => "waiting (resume pending)".into(),
-        RunState::WaitingForReactor { .. } => "waiting".into(),
-        RunState::Idle { error: Some(e) } => format!("idle (error: {e})"),
-        RunState::Idle { error: None } => "idle".into(),
-        RunState::Joined => "joined".into(),
-        RunState::Paused { reason } => format!("paused ({reason})"),
-    }
-}
-
-pub fn hal_state(s: &ReactorState) -> String {
-    match s {
-        ReactorState::Ready => "ready".into(),
-        ReactorState::Absent => "absent".into(),
-        ReactorState::Faulted { reason } => format!(
-            "faulted ({})",
-            serde_json::to_string(reason).unwrap_or_default()
-        ),
-    }
-}
 
 pub fn device_state(s: &DeviceState) -> String {
     match s {
         DeviceState::Ready => "ready".into(),
         DeviceState::Absent => "absent".into(),
         DeviceState::Faulted => "faulted".into(),
-    }
-}
-
-pub fn script_state(s: &ScriptState) -> String {
-    match s {
-        ScriptState::Loaded => "loaded".into(),
-        ScriptState::Inactive => "inactive".into(),
-        ScriptState::Idle => "active".into(),
-        ScriptState::InHandler { handler, .. } => format!("in {handler}"),
     }
 }
 

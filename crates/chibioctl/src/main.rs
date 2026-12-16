@@ -1,34 +1,42 @@
-//! `chibioctl` — the command-line tool of the Chi.Bio stack, for
-//! users and agents. It talks to the manager's sockets
-//! (`control.json.sock`: the supervisor's calls and the manager's own;
-//! `reactors.json.sock`: the reactor processes; `hal.json.sock`: the HAL,
-//! for diagnostics), and
-//! runs scripts on an in-process simulator (`script test`). Records,
-//! history and updates come from the experiment database plus the
-//! datalogger, `watch` prints the datalogger's stream ([`data`]).
+//! `chibioctl` — the command-line tool of the Chi.Bio stack, for users and
+//! agents. It talks to the manager only (docs/proposal-rpc-redesign.md
+//! 9.2): `control.json.sock` (the supervisor's calls and the manager's own:
+//! experiments, the live state, `history`, `records`, `query`),
+//! `reactors.json.sock` (the reactor processes) and `hal.json.sock` (the
+//! HAL, for diagnostics).
+//!
+//! **Offline** (`--offline`): without the stack, `export`, `db query`,
+//! `experiment list|state|history` and `reactor … records|history` run
+//! `chibio-manager --offline` (found next to `chibioctl`) on the data root
+//! (`--data-dir`); refused while the stack runs.
+//!
+//! `script test` runs `chibio-script-test` (next to `chibioctl`, from
+//! `chibio-testkit`) with its arguments.
 //!
 //! A device (`<DEV>`) is a slot name (`M0`), a device ID, or a readable name
 //! from the current experiment. `--json` prints machine-readable output.
 
-mod data;
 mod fault;
 mod fmt;
 mod manual;
-mod scripttest;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chibio_api::control::{
-    CreateExperiment, ExportRequest, HistoryQuery, MeasureRequest, ReactorControl, RecordFilter, RunConfig,
-    ScriptSpec,
+    CreateExperiment, ExportRequest, HistoryPage, HistoryQuery, HistoryRange, MeasureRequest, MemberSpec,
+    QueryResult, ReactorControl, RecordFilter, RecordPage, RecordQuery, RunConfig, ScriptSpec,
 };
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
-use chibio_api::vars::{Value, VarName};
+use chibio_api::stream::{Entry, PlainValue};
+use chibio_api::vars::{VarKind, VarName};
+use chibio_api::watch::{WatchCursor, WatchFilter, WatchItem, WatchReply};
 use chibio_manager::api::{ControlClient, HalClient, ReactorsClient};
 use chibio_manager::facade::DeviceReactor;
 use clap::{Parser, Subcommand};
+use serde_json::{Value as Json, json};
 
 #[derive(Parser)]
 #[command(name = "chibioctl", version, about = "Chi.Bio command-line tool")]
@@ -39,18 +47,30 @@ struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+    /// Without the stack: read the data root directly (`chibio-manager
+    /// --offline`); refused while the stack runs.
+    #[arg(long, global = true)]
+    offline: bool,
+    /// The data root of `--offline` (default: $CHIBIO_DATA_DIR or
+    /// /var/lib/chibiosq).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Overview: HAL, clock, experiment, reactors.
+    /// Overview: the system state (HAL, processes, clock, experiment) and
+    /// the reactors.
     Status,
-    /// The reactors known to the supervisor.
-    Reactors,
-    /// Full system health (JSON).
-    Health,
+    /// The live state: a device's keys (default: the system's) under
+    /// `--prefix`.
+    State {
+        device: Option<String>,
+        #[arg(long, default_value = "")]
+        prefix: String,
+    },
     /// Rescan the slots now (new devices get a process).
     Rescan,
     /// Clock trust.
@@ -76,37 +96,26 @@ enum Cmd {
         /// Experiment folder (default: the current one, else the newest).
         #[arg(long)]
         experiment: Option<String>,
-        /// Export offline from this data root (no supervisor; devices by ID).
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
         /// Only these devices (repeatable; slot, ID or name).
         #[arg(long)]
         device: Vec<String>,
     },
-    /// Print a device's stored controller checkpoint as JSON (the database
-    /// holds it compressed, so it is not readable with sqlite3). Reads the
-    /// database directly (read-only); no supervisor needed.
-    Checkpoint {
-        /// Device ID (or slot, readable name when the supervisor is up).
-        device: String,
-        /// Experiment folder (default: the current one, else the newest).
-        #[arg(long)]
-        experiment: Option<String>,
-        /// Data root (default: $CHIBIO_DATA_DIR or /var/lib/chibiosq).
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
+    /// The experiment database.
+    Db {
+        #[command(subcommand)]
+        cmd: DbCmd,
     },
     /// HAL-level diagnostics (direct to the HAL).
     Hal {
         #[command(subcommand)]
         cmd: HalCmd,
     },
-    /// Simulator control (direct to the HAL; fails against real hardware).
     /// Fault injection into the simulated hardware (simulator HAL only).
     Fault {
         #[command(subcommand)]
         cmd: FaultCmd,
     },
+    /// Simulator control (direct to the HAL; fails against real hardware).
     Sim {
         #[command(subcommand)]
         cmd: SimCmd,
@@ -116,32 +125,34 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ScriptCmd,
     },
-    /// Print the datalogger's live stream: records, state, the supervisor's
-    /// health and reactor list, commits, connections (until Ctrl-C).
+    /// Print the manager's live items (the state as it changes, records,
+    /// history rows, the system state) until Ctrl-C.
     Watch {
         /// Only these devices (slot, ID or name; default: all).
         device: Vec<String>,
-        /// Also the state (variables, status, script states) and the
-        /// supervisor's health.
-        #[arg(long)]
-        state: bool,
-        /// Print what the datalogger holds (its backlog), then exit.
+        /// Only keys under this prefix.
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Print the current state, then exit.
         #[arg(long)]
         once: bool,
     },
 }
 
-/// Where a data command reads (default: the current experiment, found
-/// through the supervisor).
-#[derive(clap::Args, Clone, Default)]
-struct DataArgs {
-    /// Experiment folder (default: the current one).
-    #[arg(long)]
-    experiment: Option<String>,
-    /// Read this data root directly (no supervisor needed; default without
-    /// a supervisor: $CHIBIO_DATA_DIR or /root/chibio).
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
+#[derive(Subcommand)]
+enum DbCmd {
+    /// Run SQL on the experiment database as given (read-write: the expert
+    /// interface, no safeguards); prints the rows.
+    Query {
+        sql: String,
+        /// A parameter (`?1`, `?2`, …) as JSON (`3`, `"text"`, `null`);
+        /// repeatable.
+        #[arg(long)]
+        param: Vec<String>,
+        /// Experiment folder (default: the current one).
+        #[arg(long)]
+        experiment: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +222,11 @@ enum ExpCmd {
     List,
     /// End the current experiment (stops every run).
     End,
+    /// The members' scripts and stored state (default: the current one).
+    State {
+        #[arg(long)]
+        experiment: Option<String>,
+    },
     /// Show or set the notes of an experiment (default: the current one).
     /// Give TEXT, or --file PATH (`-` = stdin), or --clear to set them.
     Notes {
@@ -227,12 +243,11 @@ enum ExpCmd {
         experiment: Option<String>,
     },
     /// Variable history of a device in an experiment (default: the current
-    /// one): the database, and for the current experiment the records the
-    /// datalogger holds.
+    /// one), committed or not.
     History {
         device: String,
-        #[command(flatten)]
-        data: DataArgs,
+        #[arg(long)]
+        experiment: Option<String>,
         #[command(flatten)]
         query: HistoryArgs,
     },
@@ -247,9 +262,9 @@ enum ExpCmd {
 
 #[derive(Subcommand)]
 enum ReactorCmd {
-    /// Run state, scripts, alerts.
+    /// The reactor's `status/` and `run/` keys and its join status.
     Status,
-    /// Variables (with --all also info/config ones).
+    /// Variables (the `var/` keys; with --all also info/config ones).
     Vars {
         #[arg(long)]
         all: bool,
@@ -274,7 +289,7 @@ enum ReactorCmd {
     /// Give a raw resource back from a manual session.
     Release { session: String, resource: String },
     /// Add the reactor to the current experiment with its scripts (all
-    /// inactive afterwards).
+    /// inactive afterwards; the manager joins it).
     Join {
         /// The standard scripts (thermostat, chemostat, od, turbidostat).
         #[arg(long)]
@@ -294,10 +309,10 @@ enum ReactorCmd {
     Deactivate { script: String },
     /// Switch every script off (the reactor stays in the experiment).
     AllOff,
-    /// Records of the data stream (the database plus the datalogger).
+    /// Records (committed and not yet committed).
     Records {
-        #[command(flatten)]
-        data: DataArgs,
+        #[arg(long)]
+        experiment: Option<String>,
         #[arg(long, default_value_t = 0)]
         after: u64,
         #[arg(long, default_value_t = 50)]
@@ -305,8 +320,7 @@ enum ReactorCmd {
         /// Show the last LIMIT records.
         #[arg(long)]
         tail: bool,
-        /// Then print new records as they arrive (the datalogger's stream;
-        /// current experiment only).
+        /// Then print new records as they arrive (current experiment only).
         #[arg(long)]
         follow: bool,
         /// Newest first: the LIMIT newest records (older than --before).
@@ -330,25 +344,11 @@ enum ReactorCmd {
     /// Variable history: min/max/mean per bucket, committed and not yet
     /// committed values.
     History {
-        #[command(flatten)]
-        data: DataArgs,
+        #[arg(long)]
+        experiment: Option<String>,
         #[command(flatten)]
         query: HistoryArgs,
     },
-    /// The recorded values (samples) after a `seq`.
-    Updates {
-        #[command(flatten)]
-        data: DataArgs,
-        #[arg(long, default_value_t = 0)]
-        after: u64,
-        /// Only these variables (default: all); repeatable.
-        #[arg(long)]
-        names: Vec<String>,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
-    /// The committed state of a script.
-    ScriptState { script: String },
     /// A manual measurement: temps | od [N].
     Measure { what: String, n: Option<u32> },
     /// Restart the process (through the supervisor).
@@ -358,7 +358,7 @@ enum ReactorCmd {
 #[derive(Subcommand)]
 enum HalCmd {
     Devices,
-    /// The HAL's health, every page.
+    /// The HAL's health as the supervisor publishes it (`hal/` keys).
     Health,
     /// Backend, version, start time and safety limits of the HAL.
     HalInfo,
@@ -432,70 +432,80 @@ enum FaultCmd {
 
 #[derive(Subcommand)]
 enum ScriptCmd {
-    /// Run a script on the in-process simulator (virtual time) and print its
-    /// records and failures. Exit code 1 if a run failed.
+    /// Run a script on the in-process simulator (virtual time):
+    /// `chibio-script-test` with these arguments (`--help` there).
     Test {
-        file: PathBuf,
-        /// Simulated duration (e.g. 90s, 30m, 6h).
-        #[arg(long)]
-        sim: String,
-        /// Script name (default: from the file name).
-        #[arg(long)]
-        name: Option<String>,
-        /// Attach the standard scripts too.
-        #[arg(long)]
-        with_std: bool,
-        /// Further library scripts (e.g. std/fluorescence.rhai); repeatable.
-        #[arg(long)]
-        lib: Vec<String>,
-        /// Script library (default: $CHIBIO_SCRIPT_DIR or ./scripts).
-        #[arg(long)]
-        script_dir: Option<PathBuf>,
-        #[arg(long)]
-        init: Vec<String>,
-        /// Initial culture temperature, °C.
-        #[arg(long, default_value_t = 25.0)]
-        temp: f64,
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Show only the last N records (0 = all).
-        #[arg(long, default_value_t = 40)]
-        records: usize,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
 struct Ctx {
     socket_dir: PathBuf,
     json: bool,
+    offline: Option<PathBuf>,
 }
 
 impl Ctx {
     /// The manager's `control.json.sock`.
-    fn sup(&self) -> ControlClient {
-        ControlClient::new(chibio_manager::control_socket(&self.socket_dir))
+    fn sup(&self) -> Result<ControlClient> {
+        if self.offline.is_some() {
+            bail!("this command needs the stack (not --offline)");
+        }
+        Ok(ControlClient::new(chibio_manager::control_socket(&self.socket_dir)))
     }
     /// The manager's `hal.json.sock`.
     fn hal(&self) -> HalClient {
         HalClient::new(chibio_manager::hal_socket(&self.socket_dir))
     }
-    fn datalogger_socket(&self) -> PathBuf {
-        chibio_cq::services::datalogger::socket_path(&self.socket_dir)
+
+    /// One call of the manager's offline mode: `chibio-manager --offline
+    /// <command> <args>` next to this binary.
+    fn offline<T: serde::de::DeserializeOwned>(&self, command: &str, args: Json) -> Result<T> {
+        let root = self.offline.as_ref().expect("offline");
+        let exe = std::env::current_exe()?.with_file_name("chibio-manager");
+        let out = Command::new(&exe)
+            .arg("--data-root")
+            .arg(root)
+            .arg("--socket-dir")
+            .arg(&self.socket_dir)
+            .arg("--offline")
+            .arg(command)
+            .arg(args.to_string())
+            .output()
+            .with_context(|| exe.display().to_string())?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        serde_json::from_slice(&out.stdout).context("the offline answer")
     }
 
-    /// Resolves a device argument through the manager's reactor list
-    /// (slot, ID, name), falling back to the HAL, then to taking it as a
-    /// device ID.
+    /// Resolves a device argument: offline as is (a device ID); else a
+    /// readable name (the manager's `manager/name/…`) or a slot
+    /// (`system/reactor/…`) from the system state, else a device ID, else
+    /// a slot from the HAL.
     fn device(&self, s: &str) -> Result<DeviceId> {
-        if let Ok(list) = self.sup().reactors() {
-            let slot: Option<Slot> = s.parse().ok();
-            for r in &list {
-                if r.device_id.as_str() == s
-                    || r.name.as_deref() == Some(s)
-                    || (slot.is_some() && r.slot == slot)
-                {
-                    return Ok(r.device_id.clone());
-                }
+        if self.offline.is_some() {
+            return DeviceId::new(s).map_err(|e| anyhow!("{s:?}: {e} (--offline: a device ID)"));
+        }
+        let sys = self.sup()?.state(None, String::new()).unwrap_or_default();
+        let slot: Option<Slot> = s.parse().ok();
+        for e in &sys {
+            if let Some(d) = e.key.strip_prefix("manager/name/")
+                && e.value == Some(PlainValue::String(s.to_string()))
+            {
+                return DeviceId::new(d).map_err(|e| anyhow!("{e}"));
             }
+            if let (Some(d), Some(slot), Some(PlainValue::Map(m))) = (e.key.strip_prefix("system/reactor/"), slot, &e.value)
+                && m.get("slot") == Some(&PlainValue::String(slot.to_string()))
+            {
+                return DeviceId::new(d).map_err(|e| anyhow!("{e}"));
+            }
+        }
+        if let Ok(id) = DeviceId::new(s)
+            && s.parse::<Slot>().is_err()
+        {
+            return Ok(id);
         }
         self.hal_device(s)
     }
@@ -525,16 +535,40 @@ impl Ctx {
         }
         Ok(())
     }
-}
 
-fn parse_assign(s: &str) -> Result<(VarName, Value)> {
-    let (k, v) = s
-        .split_once('=')
-        .ok_or_else(|| anyhow!("{s:?}: expected VAR=VALUE"))?;
-    Ok((
-        VarName::new(k.trim()).map_err(|e| anyhow!("{k:?}: {e}"))?,
-        fmt::parse_value(v.trim()),
-    ))
+    // --- the reads, online or offline -------------------------------------
+
+    fn history(&self, device: DeviceId, experiment: Option<String>, query: HistoryQuery) -> Result<HistoryRange> {
+        let mut page: HistoryPage = self.history_page(&device, &experiment, &query, None)?;
+        let mut range = page.range;
+        while let Some(next) = page.next {
+            page = self.history_page(&device, &experiment, &query, Some(next))?;
+            for (all, part) in range.series.iter_mut().zip(page.range.series) {
+                all.points.extend(part.points);
+            }
+        }
+        Ok(range)
+    }
+
+    fn history_page(
+        &self,
+        device: &DeviceId,
+        experiment: &Option<String>,
+        query: &HistoryQuery,
+        page: Option<chibio_api::control::HistoryCursor>,
+    ) -> Result<HistoryPage> {
+        if self.offline.is_some() {
+            return self.offline("history", json!({"device": device, "experiment": experiment, "query": query, "page": page}));
+        }
+        Ok(self.sup()?.history(device.clone(), experiment.clone(), query.clone(), page)?)
+    }
+
+    fn records(&self, device: &DeviceId, experiment: &Option<String>, query: RecordQuery) -> Result<RecordPage> {
+        if self.offline.is_some() {
+            return self.offline("records", json!({"device": device, "experiment": experiment, "query": query}));
+        }
+        Ok(self.sup()?.records(device.clone(), experiment.clone(), query)?)
+    }
 }
 
 fn main() {
@@ -553,16 +587,22 @@ fn run(cli: Cli) -> Result<bool> {
     let ctx = Ctx {
         socket_dir: chibio_manager::socket_dir_or(cli.socket_dir.as_deref(), chibio_manager::SERVICE_SOCKET_DIR),
         json: cli.json,
+        offline: cli.offline.then(|| {
+            cli.data_dir
+                .clone()
+                .or_else(|| std::env::var_os("CHIBIO_DATA_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/var/lib/chibiosq"))
+        }),
     };
     match cli.cmd {
         Cmd::Status => status(&ctx)?,
-        Cmd::Reactors => {
-            let list = ctx.sup().reactors()?;
-            ctx.print(&list, || reactor_table(&list))?;
+        Cmd::State { device, prefix } => {
+            let d = device.map(|d| ctx.device(&d)).transpose()?;
+            let v = ctx.sup()?.state(d, prefix)?;
+            ctx.print(&v, || print_entries(&v))?;
         }
-        Cmd::Health => println!("{}", serde_json::to_string_pretty(&ctx.sup().health()?)?),
         Cmd::Rescan => {
-            let r = ctx.sup().rescan()?;
+            let r = ctx.sup()?.rescan()?;
             ctx.print(&r, || {
                 for d in &r {
                     println!(
@@ -576,8 +616,8 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Time { cmd } => {
             let s = match cmd {
-                TimeCmd::Status => ctx.sup().time_status()?,
-                TimeCmd::Confirm { time } => ctx.sup().confirm_time(fmt::parse_time(&time)?)?,
+                TimeCmd::Status => ctx.sup()?.time_status()?,
+                TimeCmd::Confirm { time } => ctx.sup()?.confirm_time(fmt::parse_time(&time)?)?,
             };
             ctx.print(&s, || {
                 println!(
@@ -598,68 +638,27 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Experiment { cmd } => experiment(&ctx, cmd)?,
         Cmd::Reactor { device, cmd } => return reactor(&ctx, &device, cmd),
-        Cmd::Export {
-            experiment,
-            device,
-            data_dir,
-        } => {
+        Cmd::Export { experiment, device } => {
             let devices = if device.is_empty() {
                 None
-            } else if data_dir.is_some() {
-                Some(
-                    device
-                        .iter()
-                        .map(|d| DeviceId::new(d.as_str()).map_err(|e| anyhow!("{d:?}: {e}")))
-                        .collect::<Result<Vec<_>>>()?,
-                )
             } else {
-                Some(
-                    device
-                        .iter()
-                        .map(|d| ctx.device(d))
-                        .collect::<Result<Vec<_>>>()?,
-                )
+                Some(device.iter().map(|d| ctx.device(d)).collect::<Result<Vec<_>>>()?)
             };
-            let r = match data_dir {
-                // Offline: read the data root directly (no supervisor needed).
-                Some(root) => {
-                    let store = chibio_control::storage::ExperimentStore::new(
-                        chibio_control::storage::Layout::new(&root),
-                        chibio_control::storage::Io::new(),
-                        chibio_clock::SystemClock::shared(),
-                    );
-                    let experiment = match experiment {
-                        Some(e) => e,
-                        None => store
-                            .list_experiments()
-                            .pop()
-                            .map(|e| e.folder)
-                            .ok_or_else(|| anyhow!("no experiment under {}", root.display()))?,
-                    };
-                    chibio_control::storage::export_csv(
-                        &store,
-                        &ExportRequest {
-                            experiment: Some(experiment),
-                            devices,
-                        },
-                    )?
-                }
-                None => {
-                    // Default: the current experiment, else the newest one.
-                    let sup = ctx.sup();
-                    let experiment = match experiment {
-                        Some(e) => Some(e),
-                        None if sup.current_experiment()?.is_none() => sup
-                            .list_experiments()?
-                            .first()
-                            .map(|e| e.file.folder.clone()),
-                        None => None,
-                    };
-                    sup.export_csv(ExportRequest {
-                        experiment,
-                        devices,
-                    })?
-                }
+            let r: chibio_api::control::ExportResult = if ctx.offline.is_some() {
+                let experiment = match experiment {
+                    Some(e) => Some(e),
+                    None => newest_offline(&ctx)?,
+                };
+                ctx.offline("export", json!({"request": ExportRequest { experiment, devices }}))?
+            } else {
+                // Default: the current experiment, else the newest one.
+                let sup = ctx.sup()?;
+                let experiment = match experiment {
+                    Some(e) => Some(e),
+                    None if sup.current_experiment()?.is_none() => sup.experiments()?.first().map(|e| e.info.file.folder.clone()),
+                    None => None,
+                };
+                sup.export(ExportRequest { experiment, devices })?
             };
             ctx.print(&r, || {
                 for f in &r.files {
@@ -668,11 +667,25 @@ fn run(cli: Cli) -> Result<bool> {
                 println!("{} rows", r.rows);
             })?;
         }
-        Cmd::Checkpoint {
-            device,
-            experiment,
-            data_dir,
-        } => checkpoint(&ctx, &device, experiment, data_dir)?,
+        Cmd::Db { cmd: DbCmd::Query { sql, param, experiment } } => {
+            let params = param
+                .iter()
+                .map(|p| serde_json::from_str::<Json>(p).map_err(|e| anyhow!("--param {p:?}: {e}")))
+                .collect::<Result<Vec<_>>>()?;
+            let r: QueryResult = if ctx.offline.is_some() {
+                ctx.offline("query", json!({"experiment": experiment, "sql": sql, "params": params}))?
+            } else {
+                ctx.sup()?.query(experiment, sql, params)?
+            };
+            ctx.print(&r, || {
+                println!("{}", r.columns.join("\t"));
+                for row in &r.rows {
+                    let cells: Vec<String> =
+                        row.iter().map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string())).collect();
+                    println!("{}", cells.join("\t"));
+                }
+            })?;
+        }
         Cmd::Hal { cmd } => hal(&ctx, cmd)?,
         Cmd::Sim { cmd: SimCmd::Inoculate { device, od } } => {
             ctx.hal().sim_set_od(ctx.hal_device(&device)?, od)?;
@@ -703,154 +716,72 @@ fn run(cli: Cli) -> Result<bool> {
                 ctx.print(&l, || fault::print_faults(&l))?;
             }
         },
-        Cmd::Watch { device, state, once } => watch(&ctx, device, state, once)?,
-        Cmd::Script {
-            cmd:
-                ScriptCmd::Test {
-                    file,
-                    sim,
-                    name,
-                    with_std,
-                    lib,
-                    script_dir,
-                    init,
-                    temp,
-                    seed,
-                    records,
-                },
-        } => {
-            let script_dir = script_dir
-                .or_else(|| std::env::var_os("CHIBIO_SCRIPT_DIR").map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("scripts"));
-            let init = init
-                .iter()
-                .map(|s| parse_assign(s))
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            return scripttest::run(scripttest::Options {
-                file,
-                name,
-                duration: fmt::parse_duration(&sim)?,
-                with_std,
-                libs: lib,
-                script_dir,
-                init,
-                temp_c: temp,
-                seed,
-                max_records: records,
-                json: ctx.json,
-            });
+        Cmd::Watch { device, prefix, once } => watch(&ctx, device, prefix, once)?,
+        Cmd::Script { cmd: ScriptCmd::Test { args } } => {
+            let exe = std::env::current_exe()?.with_file_name("chibio-script-test");
+            let st = Command::new(&exe).args(&args).status().with_context(|| exe.display().to_string())?;
+            return Ok(st.success());
         }
     }
     Ok(true)
 }
 
-fn opt_slot(s: Option<Slot>) -> String {
-    s.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
+/// The newest experiment of the offline data root.
+fn newest_offline(ctx: &Ctx) -> Result<Option<String>> {
+    let all: Vec<Json> = ctx.offline("experiments", json!({}))?;
+    Ok(all.first().and_then(|e| e["info"]["folder"].as_str().map(str::to_string)))
 }
 
-fn reactor_table(list: &[chibio_api::control::ReactorEntry]) {
-    println!(
-        "{:<22} {:<4} {:<10} {:<8} {:<26} RUN",
-        "DEVICE", "SLOT", "NAME", "HAL", "PROCESS"
-    );
-    for r in list {
-        println!(
-            "{:<22} {:<4} {:<10} {:<8} {:<26} {}",
-            r.device_id,
-            opt_slot(r.slot),
-            r.name.as_deref().unwrap_or("-"),
-            fmt::device_state(&r.hal_state),
-            fmt::process(&r.process),
-            r.run_state
-                .as_ref()
-                .map(fmt::run_state)
-                .unwrap_or_else(|| "-".into())
-        );
+fn plain(v: &Option<PlainValue>) -> String {
+    match v {
+        None => "(removed)".into(),
+        Some(PlainValue::String(s)) => s.clone(),
+        Some(v) => v.to_json().to_string(),
+    }
+}
+
+fn print_entries(v: &[Entry]) {
+    for e in v {
+        println!("{} = {}", e.key, plain(&e.value));
     }
 }
 
 fn status(ctx: &Ctx) -> Result<()> {
-    let h = ctx.sup().health()?;
-    ctx.print(&h, || {
-        println!("manager {} up {:.0} s", h.version, h.supervisor_uptime_s);
-        match &h.hal {
-            Some(hh) => println!(
-                "HAL: {} ({:?}, healthy: {}, bus {:?})",
-                fmt::process(&h.hal_process),
-                h.hal_info.as_ref().map(|i| i.backend),
-                hh.healthy,
-                hh.bus.as_ref().map(|b| b.state)
-            ),
-            None => println!("HAL: {} (unreachable)", fmt::process(&h.hal_process)),
+    let sup = ctx.sup()?;
+    let sys = sup.state(None, String::new())?;
+    ctx.print(&sys, || {
+        for e in &sys {
+            // (The reactors' lines below.)
+            if !e.key.starts_with("system/reactor/") && !e.key.starts_with("hal/slot/") {
+                println!("{} = {}", e.key, plain(&e.value));
+            }
         }
-        println!(
-            "clock: {:?} (NTP synchronised: {}), now {}",
-            h.time.trust,
-            h.time.ntp_synchronized,
-            fmt::iso(h.time.now)
-        );
-        match &h.experiment {
-            Some(e) => println!(
-                "experiment: {} ({:?}), {} device(s) joined",
-                e.file.folder,
-                e.file.name,
-                e.file.devices.len()
-            ),
-            None => println!("experiment: none"),
+        println!("{:<22} {:<4} {:<12} {:<10} {:<22} RUN", "DEVICE", "SLOT", "NAME", "HAL", "PROCESS");
+        for e in sys.iter().filter(|e| e.key.starts_with("system/reactor/")) {
+            let d = &e.key["system/reactor/".len()..];
+            let Some(PlainValue::Map(m)) = &e.value else { continue };
+            // A tagged value (`{"state": "running", "pid": 7}`) by its tag.
+            let s = |k: &str| match m.get(k).map(PlainValue::to_json) {
+                None | Some(Json::Null) => "-".to_string(),
+                Some(Json::Object(o)) => match (o.get("state").and_then(Json::as_str), o.get("pid")) {
+                    (Some(st), Some(pid)) => format!("{st} (pid {pid})"),
+                    (Some(st), None) => st.to_string(),
+                    _ => Json::Object(o).to_string(),
+                },
+                Some(Json::String(x)) => x,
+                Some(j) => j.to_string(),
+            };
+            let name = sys
+                .iter()
+                .find(|x| x.key == format!("manager/name/{d}"))
+                .map(|x| plain(&x.value))
+                .unwrap_or_else(|| "-".into());
+            println!("{d:<22} {:<4} {name:<12} {:<10} {:<22} {}", s("slot"), s("hal_state"), s("process"), s("run_state"));
         }
-        reactor_table(&h.reactors);
     })
 }
 
-/// `chibioctl checkpoint`: the decoded checkpoint of one device, as JSON.
-fn checkpoint(
-    ctx: &Ctx,
-    device: &str,
-    experiment: Option<String>,
-    data_dir: Option<PathBuf>,
-) -> Result<()> {
-    use chibio_control::storage::db::DbReader;
-    let root = data_dir
-        .or_else(|| std::env::var_os("CHIBIO_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(chibio_control::storage::DEFAULT_DATA_DIR));
-    let store = chibio_control::storage::ExperimentStore::new(
-        chibio_control::storage::Layout::new(&root),
-        chibio_control::storage::Io::new(),
-        chibio_clock::SystemClock::shared(),
-    );
-    let folder = match experiment {
-        Some(e) => e,
-        None => match store.peek_current_experiment() {
-            Ok(Some(c)) => c.folder,
-            _ => store
-                .list_experiments()
-                .pop()
-                .map(|e| e.folder)
-                .ok_or_else(|| anyhow!("no experiment under {}", root.display()))?,
-        },
-    };
-    // An ID needs no supervisor; a slot or name does.
-    let id = match DeviceId::new(device) {
-        Ok(id) if device.parse::<Slot>().is_err() => id,
-        _ => ctx.device(device)?,
-    };
-    let reader = DbReader::open(&store.db_path(&folder))?;
-    let ck = reader
-        .checkpoint(&id)?
-        .ok_or_else(|| anyhow!("{id} has no checkpoint in {folder}"))?;
-    let out = serde_json::json!({
-        "experiment": folder,
-        "device_id": id.as_str(),
-        "written_at": ck.written_at.0,
-        "last_record_seq": ck.last_record_seq,
-        "data": ck.data,
-    });
-    println!("{}", serde_json::to_string_pretty(&out)?);
-    Ok(())
-}
-
 fn experiment(ctx: &Ctx, cmd: ExpCmd) -> Result<()> {
-    let sup = ctx.sup();
     let show = |e: &chibio_api::control::ExperimentInfo| {
         println!(
             "{}{}  {:?}  created {}{}  devices: {}",
@@ -858,50 +789,50 @@ fn experiment(ctx: &Ctx, cmd: ExpCmd) -> Result<()> {
             if e.current { " (current)" } else { "" },
             e.file.name,
             fmt::iso(e.file.created),
-            e.file
-                .ended
-                .map(|t| format!(", ended {}", fmt::iso(t)))
-                .unwrap_or_default(),
-            e.file
-                .devices
-                .iter()
-                .map(|d| d.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            e.file.ended.map(|t| format!(", ended {}", fmt::iso(t))).unwrap_or_default(),
+            e.file.devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")
         );
-        if !e.file.reactor_names.is_empty() {
-            for (d, n) in &e.file.reactor_names {
-                println!("    {d} = {n:?}");
-            }
+        for (d, n) in &e.file.reactor_names {
+            println!("    {d} = {n:?}");
         }
     };
     match cmd {
         ExpCmd::Create { name, confirm_time } => {
             let confirm_time = confirm_time.map(|t| fmt::parse_time(&t)).transpose()?;
-            let e = sup.create_experiment(CreateExperiment { name, confirm_time, default_config: None })?;
+            let e = ctx.sup()?.create_experiment(CreateExperiment { name, confirm_time, default_config: None, members: Vec::new() })?;
             ctx.print(&e, || show(&e))?;
         }
         ExpCmd::Current => {
-            let e = sup.current_experiment()?;
+            let e = ctx.sup()?.current_experiment()?;
             ctx.print(&e, || match &e {
                 Some(e) => show(e),
                 None => println!("no current experiment"),
             })?;
         }
         ExpCmd::List => {
-            let v = sup.list_experiments()?;
-            ctx.print(&v, || v.iter().for_each(show))?;
+            let v: Vec<chibio_api::control::ExperimentEntry> =
+                if ctx.offline.is_some() { ctx.offline("experiments", json!({}))? } else { ctx.sup()?.experiments()? };
+            ctx.print(&v, || {
+                for e in &v {
+                    show(&e.info);
+                    println!("    condition: {:?}", e.condition);
+                }
+            })?;
         }
         ExpCmd::End => {
-            let e = sup.end_experiment()?;
+            let e = ctx.sup()?.end_experiment()?;
             ctx.print(&e, || show(&e))?;
         }
-        ExpCmd::Notes {
-            text,
-            file,
-            clear,
-            experiment,
-        } => {
+        ExpCmd::State { experiment } => {
+            let s: chibio_api::control::ExperimentState = if ctx.offline.is_some() {
+                ctx.offline("experiment_state", json!({"experiment": experiment}))?
+            } else {
+                ctx.sup()?.experiment_state(experiment)?
+            };
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        ExpCmd::Notes { text, file, clear, experiment } => {
+            let sup = ctx.sup()?;
             let new = match (text, file, clear) {
                 (Some(t), _, _) => Some(t),
                 (None, Some(f), _) if f.as_os_str() == "-" => {
@@ -916,162 +847,94 @@ fn experiment(ctx: &Ctx, cmd: ExpCmd) -> Result<()> {
                 (None, None, false) => None,
             };
             let e = match new {
-                Some(n) => sup.set_experiment_notes(experiment, n)?,
+                Some(n) => sup.set_notes(experiment, n)?,
                 None => match experiment {
-                    Some(f) => sup
-                        .list_experiments()?
-                        .into_iter()
-                        .find(|e| e.file.folder == f)
-                        .ok_or_else(|| anyhow!("no experiment {f:?}"))?,
-                    None => sup
-                        .current_experiment()?
-                        .ok_or_else(|| anyhow!("no current experiment (use --experiment FOLDER)"))?,
+                    Some(f) => sup.experiment(f)?,
+                    None => sup.current_experiment()?.ok_or_else(|| anyhow!("no current experiment (use --experiment FOLDER)"))?,
                 },
             };
             ctx.print(&e, || print!("{}", e.file.notes))?;
         }
-        ExpCmd::History { device, data, query } => history(ctx, &device, data, query)?,
-        ExpCmd::Name {
-            device,
-            name,
-            clear,
-        } => {
+        ExpCmd::History { device, experiment, query } => {
+            let h = ctx.history(ctx.device(&device)?, experiment, query.query())?;
+            print_history(ctx, &h)?;
+        }
+        ExpCmd::Name { device, name, clear } => {
             if name.is_none() && !clear {
                 bail!("give a name or --clear");
             }
             let id = ctx.device(&device)?;
-            sup.set_reactor_name(id, if clear { None } else { name })?;
+            ctx.sup()?.set_name(id, if clear { None } else { name })?;
         }
     }
     Ok(())
 }
 
+/// A device's keys under `prefix` from the manager's live state.
+fn keys(ctx: &Ctx, device: &DeviceId, prefix: &str) -> Result<Vec<Entry>> {
+    Ok(ctx.sup()?.state(Some(device.clone()), prefix.to_string())?)
+}
+
 fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
-    let cmd = match cmd {
-        ReactorCmd::Restart => {
-            let id = ctx.device(device)?;
-            ctx.sup().restart_reactor(id)?;
-            return Ok(true);
+    let id = ctx.device(device)?;
+    match cmd {
+        ReactorCmd::Restart => ctx.sup()?.restart_reactor(id)?,
+        ReactorCmd::History { experiment, query } => {
+            let h = ctx.history(id, experiment, query.query())?;
+            print_history(ctx, &h)?;
         }
-        // From the database and the datalogger: no reactor call.
-        ReactorCmd::History { data, query } => {
-            history(ctx, device, data, query)?;
-            return Ok(true);
-        }
-        ReactorCmd::Records { data, after, limit, tail, follow, newest, before, kind, event, source } => {
+        ReactorCmd::Records { experiment, after, limit, tail, follow, newest, before, kind, event, source } => {
             let filter = RecordFilter { kinds: kind, events: event, sources: source };
             let opts = RecordOpts { after, limit, tail, follow, newest, before };
-            records(ctx, device, data, opts, filter)?;
-            return Ok(true);
+            records(ctx, &id, experiment, opts, filter)?;
         }
-        ReactorCmd::Updates { data, after, names, limit } => {
-            let id = ctx.device(device)?;
-            let exp = data::locate(ctx, data.experiment, data.data_dir)?;
-            let u = data::Records::open(ctx, &exp, &id)?.updates(after, &names, limit.clamp(1, 1000) as usize)?;
-            ctx.print(&u, || {
-                for x in &u.updates {
-                    println!("seq={} t={:.1}s {}={}", x.seq, x.t_exp, x.name, fmt::value(&x.value));
-                }
-                println!("last_seq={}", u.last_seq);
-            })?;
-            return Ok(true);
-        }
-        cmd => cmd,
-    };
-    let rc = ctx.reactor(device)?;
-    match cmd {
         ReactorCmd::Status => {
-            let s = rc.status()?;
-            ctx.print(&s, || {
-                println!(
-                    "device {} slot {} name {}",
-                    s.device_id,
-                    opt_slot(s.slot),
-                    s.name.as_deref().unwrap_or("-")
-                );
-                println!(
-                    "run: {}  joined: {}  experiment: {}",
-                    fmt::run_state(&s.run_state),
-                    s.joined,
-                    s.experiment
-                        .as_ref()
-                        .map(|e| e.folder.as_str())
-                        .unwrap_or("-")
-                );
-                println!(
-                    "HAL: {}  boot_epoch {}  t_exp {}  segment {}{}",
-                    s.hal_state
-                        .as_ref()
-                        .map(fmt::hal_state)
-                        .unwrap_or_else(|| "?".into()),
-                    s.boot_epoch,
-                    s.t_exp
-                        .map(|t| format!("{t:.1} s"))
-                        .unwrap_or_else(|| "-".into()),
-                    s.segment
-                        .map(|x| x.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    if s.t_tentative { " (tentative)" } else { "" }
-                );
-                if let Some(l) = &s.heater_lock {
-                    println!("HEATER LOCK: {l:?}");
+            // Its `status/` and `run/` keys, and the manager's join status.
+            let mut st = keys(ctx, &id, "status/")?;
+            st.extend(keys(ctx, &id, "run/")?);
+            st.extend(ctx.sup()?.state(None, chibio_manager::live::join_key(&id))?);
+            ctx.print(&st, || {
+                let run = st.iter().find(|e| e.key == "run/experiment").map(|e| plain(&e.value));
+                let paused = st.iter().find(|e| e.key == "status/paused").map(|e| plain(&e.value));
+                match (run, paused) {
+                    (Some(e), None) => println!("{id}: running in {e}"),
+                    (Some(e), Some(r)) => println!("{id}: paused in {e} ({r})"),
+                    (None, _) => println!("{id}: not in an experiment"),
                 }
-                for sc in &s.scripts {
-                    println!(
-                        "  script {:<12} {:<12}{}",
-                        sc.name,
-                        fmt::script_state(&sc.state),
-                        sc.last_error
-                            .as_ref()
-                            .map(|e| format!("  LAST RUN FAILED: {}", e.message))
-                            .unwrap_or_default()
-                    );
-                }
-                for a in &s.alerts {
-                    println!("  alert: {a}");
-                }
+                print_entries(&st);
             })?;
         }
         ReactorCmd::Vars { all, prefix } => {
-            let snap = rc.variables()?;
-            ctx.print(&snap, || {
-                for v in &snap.vars {
-                    use chibio_api::vars::VarKind::*;
-                    if !all && matches!(v.meta.kind, Info | RawConfig) {
-                        continue;
-                    }
-                    if prefix
-                        .as_ref()
-                        .is_some_and(|p| !v.meta.name.as_str().starts_with(p.as_str()))
-                    {
+            let vars = keys(ctx, &id, &format!("var/{}", prefix.unwrap_or_default()))?;
+            ctx.print(&vars, || {
+                for v in &vars {
+                    let m = v.meta.as_ref();
+                    let kind = m.and_then(|m| m.direction);
+                    if !all && matches!(kind, Some(VarKind::Info | VarKind::RawConfig)) {
                         continue;
                     }
                     println!(
                         "{:<28} {:>12} {:<6} {:<10} {}",
-                        v.meta.name.as_str(),
-                        fmt::value(&v.value),
-                        v.meta.unit.as_deref().unwrap_or(""),
-                        format!("{:?}", v.meta.kind).to_lowercase(),
-                        v.meta.owner
+                        &v.key[4..],
+                        plain(&v.value),
+                        m.and_then(|m| m.unit.as_deref()).unwrap_or(""),
+                        kind.map(|k| format!("{k:?}").to_lowercase()).unwrap_or_default(),
+                        m.and_then(|m| m.owner.as_ref()).map(|o| o.to_string()).unwrap_or_default()
                     );
                 }
             })?;
         }
-        ReactorCmd::Set {
-            name,
-            value,
-            hold,
-            session,
-        } => {
+        ReactorCmd::Set { name, value, hold, session } => {
+            let rc = ctx.reactor(device)?;
             let name = VarName::new(&name).map_err(|e| anyhow!("{name:?}: {e}"))?;
             let value = fmt::parse_value(&value);
-            let snap = rc.variables()?;
-            let entry = snap
-                .vars
-                .iter()
-                .find(|v| v.meta.name == name)
-                .ok_or_else(|| anyhow!("unknown variable {name}"))?;
-            if manual::is_manual(entry.meta.kind) {
+            let key = chibio_api::stream::keys::var(&name);
+            let meta = keys(ctx, &id, &key)?
+                .into_iter()
+                .find(|e| e.key == key)
+                .ok_or_else(|| anyhow!("unknown variable {name}"))?
+                .meta;
+            if meta.and_then(|m| m.direction).is_some_and(manual::is_manual) {
                 let session = match session {
                     Some(s) => ManualSession::new(&s).map_err(|e| anyhow!("--session: {e}"))?,
                     None => manual::new_session(),
@@ -1096,20 +959,15 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
                 if hold || session.is_some() {
                     bail!("--hold and --session only apply to raw (manual) variables");
                 }
-                let stored = rc.set_variable(&name, value)?;
-                ctx.print(&stored, || println!("{name} = {}", fmt::value(&stored)))?;
+                let stored = rc.set_value(&key, PlainValue::from(value))?;
+                ctx.print(&stored, || println!("{name} = {}", plain(&Some(stored.clone()))))?;
             }
         }
         ReactorCmd::Release { session, resource } => {
             let session = ManualSession::new(&session).map_err(|e| anyhow!("session: {e}"))?;
-            rc.release_manual(&session, &resource)?
+            ctx.reactor(device)?.release_manual(&session, &resource)?
         }
-        ReactorCmd::Join {
-            std,
-            script,
-            config,
-        } => {
-            let status = rc.status()?;
+        ReactorCmd::Join { std, script, config } => {
             let mut cfg: Option<RunConfig> = match config {
                 Some(p) => Some(
                     serde_json::from_slice(&std::fs::read(&p)?)
@@ -1130,31 +988,23 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
                 }
             }
             let cfg = cfg.unwrap_or_else(RunConfig::standard);
-            if status.joined {
-                bail!("the reactor has already joined the experiment");
-            }
-            rc.join(cfg)?;
-            println!("joined");
+            ctx.sup()?.add_device(MemberSpec { device: id, scripts: cfg.scripts, activate: Vec::new() })?;
+            println!("added; the manager joins it");
         }
         ReactorCmd::Activate { script } => {
-            rc.activate_script(&script)?;
+            ctx.reactor(device)?.activate_script(&script)?;
             println!("activated {script}");
         }
         ReactorCmd::Deactivate { script } => {
-            rc.deactivate_script(&script)?;
+            ctx.reactor(device)?.deactivate_script(&script)?;
             println!("deactivated {script}");
         }
         ReactorCmd::AllOff => {
-            rc.deactivate_all()?;
+            ctx.reactor(device)?.deactivate_all()?;
             println!("all scripts off");
         }
-        ReactorCmd::ScriptState { script } => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rc.script_state(&script)?)?
-            );
-        }
         ReactorCmd::Measure { what, n } => {
+            let rc = ctx.reactor(device)?;
             let req = match what.as_str() {
                 "temps" | "temperatures" => MeasureRequest::Temperatures,
                 "od" => MeasureRequest::Od {
@@ -1165,11 +1015,7 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             let r = rc.measure(req)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        ReactorCmd::Restart | ReactorCmd::History { .. } | ReactorCmd::Records { .. } | ReactorCmd::Updates { .. } => {
-            unreachable!("handled above")
-        }
     }
-    // A finished `start`/`stop` reports the state it reached.
     Ok(true)
 }
 
@@ -1191,10 +1037,10 @@ fn hal(ctx: &Ctx, cmd: HalCmd) -> Result<()> {
             })?;
         }
         HalCmd::Health => {
-            // The HAL's health is the supervisor's call: through the
-            // manager's summary, all pages in one.
-            let h = ctx.sup().health()?.hal.ok_or_else(|| anyhow!("the HAL is not reachable"))?;
-            println!("{}", serde_json::to_string_pretty(&h)?);
+            // The HAL's health is the supervisor's: as it publishes it (the
+            // system state's `hal/` keys).
+            let v = ctx.sup()?.state(None, "hal/".into())?;
+            ctx.print(&v, || print_entries(&v))?;
         }
         HalCmd::HalInfo => println!("{}", serde_json::to_string_pretty(&hal.hal_info()?)?),
         HalCmd::Scan => println!("{}", serde_json::to_string_pretty(&hal.scan()?)?),
@@ -1226,23 +1072,6 @@ fn hal(ctx: &Ctx, cmd: HalCmd) -> Result<()> {
     Ok(())
 }
 
-/// A device argument for a data command: a device ID as is (works without
-/// the supervisor), else resolved (slot, name).
-fn data_device(ctx: &Ctx, s: &str) -> Result<DeviceId> {
-    match DeviceId::new(s) {
-        Ok(id) if s.parse::<Slot>().is_err() => Ok(id),
-        _ => ctx.device(s),
-    }
-}
-
-/// `experiment history`, `reactor history`.
-fn history(ctx: &Ctx, device: &str, data: DataArgs, query: HistoryArgs) -> Result<()> {
-    let id = data_device(ctx, device)?;
-    let exp = data::locate(ctx, data.experiment, data.data_dir)?;
-    let h = data::Records::open(ctx, &exp, &id)?.history(&query.query())?;
-    print_history(ctx, &h)
-}
-
 /// The paging options of `reactor records`.
 struct RecordOpts {
     after: u64,
@@ -1253,17 +1082,11 @@ struct RecordOpts {
     before: Option<u64>,
 }
 
-/// `reactor records`: the database plus the datalogger; `--follow` then
-/// prints the datalogger's stream.
-fn records(ctx: &Ctx, device: &str, data: DataArgs, o: RecordOpts, filter: RecordFilter) -> Result<()> {
+/// `reactor records`: the manager's `records`; `--follow` then the new
+/// ones.
+fn records(ctx: &Ctx, id: &DeviceId, experiment: Option<String>, o: RecordOpts, filter: RecordFilter) -> Result<()> {
     filter.validate().map_err(|e| anyhow!("{e}"))?;
-    let id = data_device(ctx, device)?;
-    let exp = data::locate(ctx, data.experiment, data.data_dir)?;
-    if o.follow && !exp.current {
-        bail!("--follow: {} is not the current experiment", exp.folder);
-    }
-    let src = data::Records::open(ctx, &exp, &id)?;
-    let limit = o.limit.clamp(1, 1000) as usize;
+    let limit = o.limit.clamp(1, 1000);
     let show = |r: &chibio_api::data::Record| -> Result<()> {
         if ctx.json {
             println!("{}", serde_json::to_string(r)?);
@@ -1272,91 +1095,103 @@ fn records(ctx: &Ctx, device: &str, data: DataArgs, o: RecordOpts, filter: Recor
         }
         Ok(())
     };
+    let q = |after: u64, before: Option<u64>| RecordQuery { after_seq: after, before_seq: before, limit, filter: filter.clone() };
     if o.newest || o.before.is_some() {
-        return src.before(o.before.unwrap_or(0), limit, &filter)?.iter().try_for_each(show);
+        return ctx.records(id, &experiment, q(0, Some(o.before.unwrap_or(0))))?.records.iter().try_for_each(show);
     }
     let mut after = o.after;
-    if o.tail && filter.is_empty() {
-        after = src.last_seq().saturating_sub(limit as u64);
-    } else if o.tail {
-        // With a filter "the last LIMIT" means the newest matches.
-        after = src.before(0, limit, &filter)?.last().map_or(0, |r| r.seq - 1);
+    if o.tail {
+        // The newest LIMIT (matches), oldest first.
+        let newest = ctx.records(id, &experiment, q(0, Some(0)))?;
+        after = newest.records.last().map_or(newest.last_seq, |r| r.seq - 1);
     }
     loop {
-        let page = src.after(after, limit, &filter)?;
-        page.iter().try_for_each(show)?;
-        match page.last() {
-            Some(r) if o.follow => after = r.seq,
-            _ => break,
+        let page = ctx.records(id, &experiment, q(after, None))?;
+        page.records.iter().try_for_each(show)?;
+        match page.records.last() {
+            Some(r) => after = r.seq,
+            None => break,
         }
     }
     if !o.follow {
         return Ok(());
     }
-    let after = BTreeMap::from([(id.clone(), after.max(src.last_seq()))]);
-    data::watch(&ctx.datalogger_socket(), Some(vec![id]), false, false, after, |item| {
-        if let chibio_store_read::StreamItem::Records { records, .. } = item {
-            records.iter().filter(|r| filter.matches(r)).try_for_each(show)?;
+    // New records (the manager's `records` holds the uncommitted ones
+    // too): asked again every second.
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let page = ctx.records(id, &experiment, q(after, None))?;
+        page.records.iter().try_for_each(show)?;
+        if let Some(r) = page.records.last() {
+            after = r.seq;
         }
-        Ok(())
-    })
+    }
 }
 
 /// `watch`.
-fn watch(ctx: &Ctx, device: Vec<String>, state: bool, once: bool) -> Result<()> {
-    use chibio_store_read::StreamItem;
-    let devices = if device.is_empty() {
-        None
-    } else {
-        Some(device.iter().map(|d| data_device(ctx, d)).collect::<Result<Vec<_>>>()?)
-    };
-    data::watch(&ctx.datalogger_socket(), devices, state, once, BTreeMap::new(), |item| {
-        if ctx.json {
-            println!("{}", serde_json::to_string(item)?);
-            return Ok(());
-        }
-        match item {
-            StreamItem::Start { incarnation, devices } => {
-                println!("start: incarnation {incarnation}");
-                for d in devices {
-                    println!(
-                        "  {} seq {}..={} committed {}{}{}",
-                        d.device,
-                        d.first_seq_held,
-                        d.last_seq,
-                        d.committed_seq,
-                        if d.connected { "" } else { " (not connected)" },
-                        if d.covered { "" } else { " (not covered: read the database first)" }
-                    );
+fn watch(ctx: &Ctx, device: Vec<String>, prefix: String, once: bool) -> Result<()> {
+    let devices = device.iter().map(|d| ctx.device(d)).collect::<Result<Vec<_>>>()?;
+    let filter: Vec<WatchFilter> = devices.iter().map(|d| WatchFilter { device: d.clone(), prefix: prefix.clone() }).collect();
+    let c = ctx.sup()?;
+    let mut cursor = WatchCursor::default();
+    loop {
+        match c.watch_next(cursor.clone(), filter.clone(), Duration::from_secs(10))? {
+            WatchReply::Items { items, cursor: next } => {
+                cursor = next;
+                for it in &items {
+                    print_item(ctx, it, &prefix)?;
+                }
+                if once {
+                    return Ok(());
                 }
             }
-            StreamItem::Records { device, records } => {
-                for r in records {
-                    println!("{device} {}", fmt::record_line(r));
+            WatchReply::Reload { .. } => {
+                println!("(reload: the stack restarted or this watch fell behind)");
+                cursor = WatchCursor::default();
+            }
+        }
+    }
+}
+
+fn print_item(ctx: &Ctx, it: &WatchItem, prefix: &str) -> Result<()> {
+    if ctx.json {
+        println!("{}", serde_json::to_string(it)?);
+        return Ok(());
+    }
+    match it {
+        WatchItem::State(s) => {
+            println!("{} seq {}{}{}", s.device, s.seq, s.t_exp.map(|t| format!(" t={t:.1}s")).unwrap_or_default(), if s.full { " (full)" } else { "" });
+            for e in &s.entries {
+                println!("  {} = {}", e.key, plain(&e.value));
+            }
+        }
+        WatchItem::System { full, entries } => {
+            let shown: Vec<&Entry> = entries.iter().filter(|e| e.key.starts_with(prefix)).collect();
+            if !shown.is_empty() {
+                println!("system{}", if *full { " (full)" } else { "" });
+                for e in shown {
+                    println!("  {} = {}", e.key, plain(&e.value));
                 }
             }
-            StreamItem::State(s) => {
-                let vars: Vec<String> = s.variables.iter().map(|v| format!("{}={}", v.meta.name, fmt::value(&v.value))).collect();
-                println!(
-                    "{} state v{}{}{}: {}",
-                    s.device,
-                    s.version,
-                    if s.full { " (full)" } else { "" },
-                    s.status.as_ref().map(|st| format!(" run {}", fmt::run_state(&st.run_state))).unwrap_or_default(),
-                    vars.join(" ")
-                );
-            }
-            StreamItem::System(s) => {
-                println!("system: supervisor {} up {:.0} s, {} reactor(s)", s.health.version, s.health.supervisor_uptime_s, s.reactors.len());
-            }
-            StreamItem::Committed { device, committed_seq } => println!("{device} committed up to {committed_seq}"),
-            StreamItem::Connection { device, connected } => {
-                println!("{device} {}", if *connected { "connected" } else { "not connected (state stale)" })
-            }
-            StreamItem::Gone { device } => println!("{device} gone"),
         }
-        Ok(())
-    })
+        WatchItem::Records { device, records } => {
+            for r in records {
+                println!("{} #{} {} {}", device.as_ref().map(|d| d.as_str()).unwrap_or("system"), r.seq, r.event, r.data);
+            }
+        }
+        WatchItem::History { device, rows } => {
+            for h in rows {
+                println!("{device} #{} {} = {}", h.seq, h.var, h.value.as_ref().map(fmt::value).unwrap_or_else(|| "(removed)".into()));
+            }
+        }
+        WatchItem::Committed { device, committed_seq } => println!("{device} committed up to {committed_seq}"),
+        WatchItem::Connection { device, connected } => {
+            println!("{device} {}", if *connected { "connected" } else { "not connected (state stale)" })
+        }
+        WatchItem::Presence { device, presence } => println!("{device} {presence:?}"),
+        WatchItem::Datalogger { up } => println!("datalogger {}", if *up { "up" } else { "DOWN (state stale)" }),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1375,3 +1210,4 @@ mod cli_tests {
         assert_eq!(query.query().names, ["hw.temp.ir", "hw.heater.duty", "od.value"]);
     }
 }
+

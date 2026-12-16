@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{
     CleanupAction, ControlError, ControlService, CreateExperiment, ExperimentCondition, ExportRequest, LifecyclePhase,
-    MemberSpec, ReactorControl, RunConfig, RunState, ScriptSpec,
+    MemberSpec, ReactorControl, RunConfig, ScriptSpec,
 };
 use chibio_api::stream::PlainValue;
 use chibio_api::hal::Controller;
@@ -375,7 +375,7 @@ impl Stack {
                 .iter()
                 .filter_map(|d| {
                     let pid = chibio_cq::pidlock::holder(&reactor_wire::lock_path(self.sock.path(), &d.device_id))?;
-                    self.reactor(&d.device_id).status().ok()?;
+                    self.reactor(&d.device_id).ping().ok()?;
                     Some(Up { device_id: d.device_id.clone(), pid })
                 })
                 .collect();
@@ -561,7 +561,16 @@ fn probe_n(r: &Rx) -> i64 {
 }
 
 fn running(r: &Rx) -> bool {
-    r.status().is_ok_and(|s| s.run_state == RunState::Running)
+    r.lifecycle_state().is_ok_and(|s| s.phase == LifecyclePhase::Running)
+}
+
+/// A script's `status/script/<name>` key from the reactor's live keys.
+fn script_status(r: &Rx, name: &str) -> Option<chibio_api::control::ScriptStatus> {
+    let mut j = live(r)?.get(&format!("status/script/{name}"))?.to_json();
+    let m = j.as_object_mut()?;
+    m.entry("timers").or_insert(serde_json::Value::Array(Vec::new()));
+    m.entry("last_run").or_insert(serde_json::Value::Null);
+    serde_json::from_value(j).ok()
 }
 
 /// Waits until the probe of `r` has advanced by `by` from now.
@@ -626,9 +635,7 @@ fn kill_tests() {
     // knows none: what is not active (or not calibrated) is brought back by
     // the user, as here.
     let inactive = |n: &str| {
-        r0.status().unwrap().scripts.iter().any(|x| {
-            x.name == n && matches!(x.state, chibio_api::control::ScriptState::Inactive)
-        })
+        script_status(&r0, n).is_some_and(|x| matches!(x.state, chibio_api::control::ScriptState::Inactive))
     };
     for n in ["thermostat", "probe", "chemostat", "od"] {
         if inactive(n) {
@@ -778,12 +785,6 @@ fn kill_tests() {
     );
     assert!(ctl.current_experiment().unwrap().is_none());
     for r in [&r0, &r2] {
-        let s = r.status().unwrap();
-        assert!(
-            matches!(s.run_state, RunState::Idle),
-            "{:?}",
-            s.run_state
-        );
         assert_eq!(r.lifecycle_state().unwrap().phase, LifecyclePhase::Idle);
     }
     assert!(!st.data.join("state/current_experiment.json").exists());
@@ -968,12 +969,16 @@ fn clock_trust_and_a_lost_pointer() {
 /// The reactors' processes as the manager sees them: device → pid of a
 /// running process.
 fn manager_view(st: &Stack) -> Option<std::collections::BTreeMap<DeviceId, u32>> {
-    let list = st.control().reactors().ok()?;
+    let sys = st.control().state(None, "system/reactor/".into()).ok()?;
     Some(
-        list.into_iter()
-            .filter_map(|e| match e.process {
-                chibio_api::control::ProcessState::Running { pid } => Some((e.device_id, pid)),
-                _ => None,
+        sys.into_iter()
+            .filter_map(|e| {
+                let d = DeviceId::new(e.key.strip_prefix("system/reactor/")?).ok()?;
+                let p = e.value?.to_json().get("process")?.clone();
+                match serde_json::from_value(p).ok()? {
+                    chibio_api::control::ProcessState::Running { pid } => Some((d, pid)),
+                    _ => None,
+                }
             })
             .collect(),
     )
@@ -1039,7 +1044,7 @@ fn thread_of(pid: u32, name: &str) -> Option<i32> {
 }
 
 fn spin_status(r: &Rx) -> Option<chibio_api::control::ScriptStatus> {
-    r.status().ok()?.scripts.into_iter().find(|s| s.name == "spin")
+    script_status(r, "spin")
 }
 
 /// An experiment with the spinning script on M0, switched on, not spinning.

@@ -12,8 +12,8 @@ struct Args {
     /// Address to listen on.
     #[arg(long, env = "CHIBIO_LISTEN", default_value = "0.0.0.0:5000")]
     listen: SocketAddr,
-    /// Socket directory: the manager's and the datalogger's sockets
-    /// (default: $CHIBIO_SOCKET_DIR, else /tmp/chibio).
+    /// Socket directory: the manager's sockets (default:
+    /// $CHIBIO_SOCKET_DIR, else /tmp/chibio).
     #[arg(long)]
     socket_dir: Option<PathBuf>,
     /// Serve the frontend from this directory instead of the copy embedded

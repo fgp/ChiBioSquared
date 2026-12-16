@@ -128,9 +128,7 @@ fn pass(item: &WatchItem, filter: &[WatchFilter]) -> Option<WatchItem> {
         WatchItem::System { .. } | WatchItem::Presence { .. } | WatchItem::Datalogger { .. } => Some(item.clone()),
         WatchItem::Records { device: None, .. } => Some(item.clone()),
         WatchItem::State(s) => {
-            if of(filter, &s.device).next().is_none() {
-                return None;
-            }
+            of(filter, &s.device).next()?;
             let entries: Vec<Entry> =
                 s.entries.iter().filter(|e| of(filter, &s.device).any(|p| e.key.starts_with(p))).cloned().collect();
             if entries.is_empty() && !s.full {

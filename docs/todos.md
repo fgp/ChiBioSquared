@@ -170,10 +170,11 @@ browser across its tabs (BroadcastChannel; note that a manual session is
 tied to a stream connection). Needs a decision. (Web session, 2026-12-10.)
 
 ### chibio-web: unused routes
-`/reactors`, `/reactors/{id}`, `GET /variables`, `/scripts`,
-`/scripts/{name}/state`, `/time`, `/experiments/current`,
-`/experiments/export`, `/export/{file}` and `/health` in
-`crates/chibio-web/src/api.rs` are used by neither the UI nor `chibioctl`;
+`/time`, `/experiments/current`, `/experiments/export`,
+`/reactors/{id}/state` and `/export/{file}` in
+`crates/chibio-web/src/api.rs` are not used by the UI (`chibioctl` uses
+the manager directly; WP13c removed `/health`, `/reactors`, `GET
+/variables` and the script routes);
 `Guarded::serialise` and the `serial` mutexes in `backend.rs` are unused.
 Remove them or document them as the HTTP API. (Post-merge review,
 2026-12-10.)
@@ -210,15 +211,6 @@ inactive nor loaded"; any new state would count as on. Add `active: bool` to
 `ScriptStatus` (`crates/chibio-api/src/control.rs:189`). (Post-merge
 review, 2026-12-10.)
 
-### A stream id (or newest-N mode) for `variable_updates`
-`crates/chibio-web/src/stream.rs:185` calls `records(after_seq =
-u64::MAX-1)` only to learn `last_seq` (the last `records` call in
-chibio-web), and detects a new experiment by comparing folders (`:203-205`),
-because `VariableUpdates.last_seq` is never below `after_seq`
-(`crates/chibio-control/src/coordinator/control.rs:163-176`). Give
-`VariableUpdates` the stream's identity (experiment folder) and a "newest N"
-mode. (Post-merge review, 2026-12-10.)
-
 ### Release all manual outputs in one call
 `web/app/reactor/manual.js:123-139` loops one release per namespace and
 builds the list from variable owners. Add `release_manual_all(session)` to
@@ -244,8 +236,25 @@ RPC redesign (WP8), which rewrites the web's backend connection.
 ### Overall health from the backend
 `web/app/main.js:67-76` ("System OK / n processes down"),
 `web/app/pages/overview.js:68-79` and `web/app/pages/system.js:109-110`
-each interpret HAL, run and script states. A `problems` list in
-`SystemHealth` would replace all three. (Post-merge review, 2026-12-10.)
+each interpret HAL, run and script states. A `system/problems` key
+exported by the supervisor would replace all three. (Post-merge review,
+2026-12-10; `SystemHealth` went in WP13c.)
+
+### System page: versions, uptimes and HAL info as system keys
+Since WP13c the web UI and `chibioctl status` read the system state only
+from the keys (`hal/`, `system/`, `datalogger/`). The supervisor exports
+neither the HAL's `hal_info` (backend, version, safety limits) nor the
+processes' versions and uptimes, so the System page lost its Versions
+card and the HAL card shows less than before. Export them as
+`system/…` keys (small, set at start). (WP13c, 2026-12-16.)
+
+### Testkit: script timers and experiment time not in the keys
+`crates/chibio-testkit/src/observe.rs::status_from_keys` rebuilds a
+`ReactorStatus` from the manager's `state`: script timers, last runs,
+`t_exp` and `segment` are not exported as `status/` keys, so the stack
+tier's observations have them empty (the in-process tier still reads them
+from the coordinator). Export them if an invariant needs them. (WP13c,
+2026-12-16.)
 
 ### Readable owner in `ResourceBusy` for manual sessions
 The message reads "pump2 is controlled by manual:web-14eeb8-…"
@@ -530,7 +539,7 @@ prose.
 ### `chibioctl script test`: hardware latencies and long runs
 `script test` runs the simulator with zero operation latency; the HAL has
 `--sim-nominal-latency` (`crates/chibio-hal/src/main.rs:59`), `script
-test` has no such flag (`crates/chibioctl/src/scripttest.rs`). Add
+test` has no such flag (`crates/chibio-testkit/src/bin/chibio-script-test.rs`). Add
 `--latency`, and host tests over 48 h of simulated time for turbidostat and
 chemostat, FP on and off, that check: no script failure, the stirrer never
 on while pump 2 runs, no measurement during a pump-out, and the data

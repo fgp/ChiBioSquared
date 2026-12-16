@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use chibio_api::control::*;
-use chibio_api::vars::{Value, VarName, VarSnapshot};
+use chibio_api::vars::{Value, VarName};
 
 use super::*;
 
@@ -28,19 +28,17 @@ impl ReactorControl for Fake {
         Ok(())
     }
     fn ping(&self) -> ControlResult<PingInfo> { unimplemented!() }
-    fn status(&self) -> ControlResult<ReactorStatus> { unimplemented!() }
-    fn variables(&self) -> ControlResult<VarSnapshot> { unimplemented!() }
-    fn set_variable(&self, _: &VarName, _: Value) -> ControlResult<Value> { unimplemented!() }
+    fn set_value(&self, _: &str, _: chibio_api::stream::PlainValue) -> ControlResult<chibio_api::stream::PlainValue> { unimplemented!() }
     fn manual_set(&self, _: &ManualSession, _: &VarName, _: Value) -> ControlResult<Value> { unimplemented!() }
-    fn script_state(&self, _: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> { unimplemented!() }
-    fn join(&self, _: RunConfig) -> ControlResult<()> { unimplemented!() }
+    fn lifecycle_state(&self) -> ControlResult<LifecycleState> { unimplemented!() }
+    fn join(&self, _: JoinRequest) -> ControlResult<()> { unimplemented!() }
+    fn resume(&self, _: ResumeChunk) -> ControlResult<()> { unimplemented!() }
+    fn run(&self, _: RunRequest) -> ControlResult<()> { unimplemented!() }
+    fn stop(&self, _: &str, _: u64) -> ControlResult<()> { unimplemented!() }
     fn activate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }
     fn deactivate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }
     fn deactivate_all(&self) -> ControlResult<()> { unimplemented!() }
     fn measure(&self, _: MeasureRequest) -> ControlResult<MeasureResult> { unimplemented!() }
-    fn validate_config(&self, _: RunConfig) -> ControlResult<ConfigCheck> { unimplemented!() }
-    fn join_experiment(&self, _: ExperimentRef) -> ControlResult<()> { unimplemented!() }
-    fn leave_experiment(&self) -> ControlResult<()> { unimplemented!() }
 }
 
 fn run_hold(fake: &Fake, ticks: usize) -> (Vec<String>, Vec<String>) {

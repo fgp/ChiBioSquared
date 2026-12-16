@@ -651,6 +651,74 @@ pub fn history_page(
     range.from_t_exp = grid.from_t_exp;
     range.to_t_exp = grid.to_t_exp;
     range.bucket_s = bucket_s;
-    let next = (b1 < n).then(|| HistoryCursor { bucket: b1, ..grid });
+    let next = (b1 < n).then_some(HistoryCursor { bucket: b1, ..grid });
     Ok(HistoryPage { range, next })
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use chibio_api::clock::EpochMs;
+    use chibio_api::vars::VarName;
+
+    fn row(seq: u64, t: f64, var: &str, v: Option<f64>) -> HistoryItem {
+        HistoryItem {
+            device: DeviceId::new("M0-test").unwrap(),
+            seq,
+            t_wall: EpochMs(0),
+            t_exp: Some(t),
+            t_tentative: false,
+            segment: Some(0),
+            slot: None,
+            var: VarName::new(var).unwrap(),
+            value: v.map(Value::Float),
+        }
+    }
+
+    fn all_pages(recent: &[HistoryItem], q: &HistoryQuery, page_points: u32) -> (Vec<Vec<(f64, f64)>>, usize) {
+        let dev = DeviceId::new("M0-test").unwrap();
+        let none = Path::new("/nonexistent/chibio.db");
+        let mut page = history_page(none, &dev, q, None, recent, page_points).unwrap();
+        let mut pages = 1;
+        let mut out: Vec<Vec<(f64, f64)>> =
+            page.range.series.iter().map(|s| s.points.iter().map(|p| (p.t_exp, p.mean)).collect()).collect();
+        while let Some(c) = page.next.clone() {
+            // A row arriving between pages (newer than the grid's last_seq)
+            // is left out of every later page.
+            let mut more = recent.to_vec();
+            more.push(row(1000, 5.0, "p.a", Some(1e6)));
+            page = history_page(none, &dev, q, Some(&c), &more, page_points).unwrap();
+            pages += 1;
+            for (o, s) in out.iter_mut().zip(&page.range.series) {
+                o.extend(s.points.iter().map(|p| (p.t_exp, p.mean)));
+            }
+        }
+        (out, pages)
+    }
+
+    /// Paging (many small pages) gives the points of one big page, fills
+    /// forward across page boundaries, and keeps the first page's last_seq.
+    #[test]
+    fn pages_join_up_to_the_single_page() {
+        let mut recent = Vec::new();
+        for i in 0..20u64 {
+            recent.push(row(i + 1, i as f64 * 5.0, "p.a", Some(i as f64)));
+        }
+        // `b` set once, early: filled forward to the newest row.
+        recent.push(row(100, 1.0, "p.b", Some(7.0)));
+        let q = HistoryQuery { names: vec!["p.a".into(), "p.b".into()], from_t_exp: Some(0.0), to_t_exp: None, max_points: 50 };
+        let (one, n1) = all_pages(&recent, &q, 5000);
+        let (paged, n2) = all_pages(&recent, &q, 6);
+        assert_eq!(n1, 1);
+        assert!(n2 > 5, "{n2} pages");
+        // (The same points; fill-forward times differ in rounding only.)
+        assert_eq!(one.iter().map(Vec::len).collect::<Vec<_>>(), paged.iter().map(Vec::len).collect::<Vec<_>>());
+        for (x, y) in one.iter().flatten().zip(paged.iter().flatten()) {
+            assert!((x.0 - y.0).abs() < 1e-9 && x.1 == y.1, "{x:?} != {y:?}");
+        }
+        assert!(one[0].iter().all(|(_, m)| *m < 1e6), "a row past last_seq leaked in");
+        let b = &paged[1];
+        assert!(b.len() > 40, "b filled forward: {} points", b.len());
+        assert!(b.iter().all(|(_, m)| *m == 7.0));
+    }
 }

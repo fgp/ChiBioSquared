@@ -17,6 +17,7 @@ chibio-hal-core = { workspace = true }
 # The experiment calls (`ControlClient`).
 chibio-manager = { workspace = true }
 clap = { workspace = true }
+anyhow = { workspace = true }
 libc = { workspace = true }
 chibio-sim = { workspace = true }
 chibio-store-read = { workspace = true }

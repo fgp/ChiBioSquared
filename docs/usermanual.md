@@ -422,9 +422,10 @@ Banners at the top say when the HAL is down.
 ## 3. chibioctl
 
 `chibioctl` is the command-line tool for the same tasks, run in a shell on
-the device. It talks to the running programs through their sockets. Use it
-for scripting, for work over ssh without a browser, and for the few things
-only it can do (section 3.4).
+the device. It talks to the manager through its sockets (it reads what the
+web interface shows, from the same place). Use it for scripting, for work
+over ssh without a browser, and for the few things only it can do (section
+3.4).
 
 ### 3.1 Basics
 
@@ -436,6 +437,11 @@ chibioctl status
   where the programs' sockets are. The default is
   `/run/chibio`, which the systemd units use.
 * `--json`: machine-readable output for any command that prints a result.
+* `--offline` (with `--data-dir DIR`, or `CHIBIO_DATA_DIR`): without the
+  running system, read the data directory directly: `export`, `db query`,
+  `experiment list`, `experiment state`, `experiment history` and
+  `reactor DEV records|history` (a device ID as `DEV`). Refused while the
+  system runs.
 * `--help` after any command lists its options.
 
 A `<DEV>` argument names a reactor by slot (`M0`), device ID, or by its
@@ -452,8 +458,8 @@ Values are parsed as `true`/`false`, integer, number or text.
 | Command | Does | Example |
 |---|---|---|
 | `status` | HAL, clock, experiment and reactors in one view | `chibioctl status` |
-| `reactors` | Table of reactors: device ID, slot, name, device state, process, run state | `chibioctl reactors` |
-| `health` | Full system health as JSON | `chibioctl health` |
+| `state [DEV] [--prefix P]` | The live values as the system holds them: a reactor's (`status/`, `var/`, `script/…`) or, without `DEV`, the system's (`hal/`, `system/`, `datalogger/`) | `chibioctl state M0 --prefix var/od` |
+| `watch [DEV ...] [--prefix P] [--once]` | Print the live values as they change | `chibioctl watch M0 --prefix var/od` |
 | `rescan` | Rescan the slots now (new devices get a process) | `chibioctl rescan` |
 | `time status` | Clock trust, NTP state, last confirmation | `chibioctl time status` |
 | `time confirm TIME` | Confirm the clock (section 6) | `chibioctl time confirm $(date +%s%3N)` |
@@ -464,7 +470,8 @@ Values are parsed as `true`/`false`, integer, number or text.
 |---|---|---|
 | `experiment create NAME [--confirm-time TIME]` | Start an experiment (needs a trusted clock, or `--confirm-time`) | `chibioctl exp create "Growth curve"` |
 | `experiment current` | Show the current experiment | `chibioctl exp current` |
-| `experiment list` | All experiments, newest first | `chibioctl exp list` |
+| `experiment list` | All experiments, newest first, with their condition | `chibioctl exp list` |
+| `experiment state [--experiment FOLDER]` | The members, their scripts and stored state (JSON) | `chibioctl exp state` |
 | `experiment end` | End the current experiment (switches every controller off) | `chibioctl exp end` |
 | `experiment notes [TEXT] [--file PATH] [--clear] [--experiment FOLDER]` | Show or set notes (`--file -` reads stdin) | `chibioctl exp notes "LB, 37 C"` |
 | `experiment name DEV NAME` / `--clear` | Name a reactor in the current experiment | `chibioctl exp name M0 "Strain A"` |
@@ -474,17 +481,15 @@ Values are parsed as `true`/`false`, integer, number or text.
 
 | Command | Does | Example |
 |---|---|---|
-| `status` | Run state, whether joined, experiment time, last checkpoint, heater lock, scripts with state and last error, alerts | `chibioctl reactor M0 status` |
+| `status` | Lifecycle phase and the reactor's `status/` values: HAL state, heater lock, scripts with state and last error, alerts | `chibioctl reactor M0 status` |
 | `vars [--all] [--prefix P]` | Variables with value, unit, kind and owner | `chibioctl reactor M0 vars --prefix od` |
-| `join [--std] [--script NAME=PATH] [--config FILE]` | Add the reactor to the experiment. Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `PATH` names a script of the experiment's copy of the script directory (`std/od.rhai`, section 4.1) | `chibioctl reactor M0 join --std` |
+| `join [--std] [--script NAME=PATH] [--config FILE]` | Add the reactor to the current experiment (the system then starts it). Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `PATH` names a script of the experiment's copy of the script directory (`std/od.rhai`, section 4.1) | `chibioctl reactor M0 join --std` |
 | `set NAME VALUE` | Change one of a controller's options; the value `true` presses one of its buttons (`set od.calibrate true`) | `chibioctl reactor M0 set turbidostat.target 0.6` |
 | `activate SCRIPT` / `deactivate SCRIPT` | Switch a controller on or off | `chibioctl reactor M0 activate thermostat` |
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |
 | `measure temps` / `measure od [N]` | One measurement (N laser readings, 1 to 16) | `chibioctl reactor M0 measure od` |
 | `history --names VAR ...` | Like `experiment history`, for the live run | `chibioctl reactor M0 history --names od.value --from 3600` |
 | `records [--tail] [--follow] [--limit N] [--kind K] [--event E] [--source S]` | The reactor's data stream: samples and events (`--follow` keeps polling) | `chibioctl reactor M0 records --tail --follow` |
-| `updates [--after SEQ] [--names VAR]` | Live variable updates after a sequence number | `chibioctl reactor M0 updates --names od.value` |
-| `script-state SCRIPT` | A script's saved state as JSON | `chibioctl reactor M0 script-state thermostat` |
 | `restart` | Restart the reactor's process (through the supervisor) | `chibioctl reactor M0 restart` |
 
 Manual control from the shell: `reactor <DEV> set hw.stir.level 0.5` writes a
@@ -503,13 +508,14 @@ by hand (`--session ID` on `set` lets several commands share a session).
 
 | Command | Does | Example |
 |---|---|---|
-| `export [--experiment FOLDER] [--device DEV ...] [--data-dir DIR]` | Write the CSV files (section 5). Default: the current experiment, else the newest. | `chibioctl export` |
+| `export [--experiment FOLDER] [--device DEV ...]` | Write the CSV files (section 5). Default: the current experiment, else the newest. With `--offline`: without the running system | `chibioctl export` |
+| `db query SQL [--param JSON ...] [--experiment FOLDER]` | Run SQL on an experiment's database as given (read-write, no safeguards: for experts) | `chibioctl db query "select count(*) from records"` |
 
 **Hardware diagnostics** (`hal ...`, talk to the HAL directly)
 
 | Command | Does |
 |---|---|
-| `hal devices` / `hal health` / `hal scan` | Devices with state, leases and outputs; HAL health (JSON); a scan |
+| `hal devices` / `hal health` / `hal scan` | Devices with state, leases and outputs; HAL health as the supervisor publishes it; a scan |
 | `hal info DEV` / `hal temps DEV` | A device's information; its three temperatures |
 | `hal reprobe SLOT` | Probe one slot again |
 | `hal all-off DEV` | Switch every output of a device off |
@@ -541,13 +547,13 @@ chibioctl export
   failures. Exit code 1 if it failed. Options: `--name`, `--with-std`
   (attach the standard scripts), `--lib std/fluorescence.rhai` (more library
   scripts), `--script-dir`, `--init VAR=VALUE`, `--temp C`, `--seed N`,
-  `--records N`. See [controlscripts.md](controlscripts.md), "Testing a
+  `--records N`. It runs `chibio-script-test`, installed next to
+  `chibioctl`. See [controlscripts.md](controlscripts.md), "Testing a
   script".
-* **`checkpoint DEV [--experiment F] [--data-dir D]`**: print a reactor's
-  saved controller state as JSON (read directly from the database; no
-  supervisor needed).
-* **`export --data-dir DIR`**: export an experiment from a copy of the data
-  directory on another machine, without the device running.
+* **`--offline`** reads (`export`, `db query`, `experiment state` …) with
+  `--data-dir DIR`: work on a copy of the data directory on another
+  machine, or on the device while the system is stopped. `experiment
+  state` prints the saved controller state as JSON.
 * **`sim inoculate DEV OD`**: set the OD of a *simulated* vial (works only
   against the simulator).
 * **`sim snapshot DEV`**, **`fault inject TARGET KIND... | --json-spec J`**,
@@ -802,7 +808,7 @@ sqlite3 -readonly experiment.sqlite \
 `samples` is a view with one row per recorded value; like the CSV export it
 applies the clock corrections and has the column `epoch`. Never write to
 the file: the reactors rely on its contents. The saved controller state is
-compressed inside the database; `chibioctl checkpoint` prints it readable.
+compressed inside the database; `chibioctl experiment state` prints it readable.
 
 ## 6. Clock and time
 
