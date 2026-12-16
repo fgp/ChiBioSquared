@@ -944,6 +944,9 @@ sync.
   connection's end, without a commit of its own). So whatever the
   device's threads sent before the commit checkpoint, such as the last
   values of the script threads that `stop` shut down first, is in.
+  A commit checkpoint carries the sender's whole keyed view (removals
+  included), so a value another thread has read but not yet sent is in
+  too; the versions make the overlap harmless.
 * It commits the device's consistent state, the combination of its
   connections' last checkpoints, with the records received up to then,
   at once, not at its next interval.

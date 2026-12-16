@@ -153,8 +153,8 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
   Both end with a commit checkpoint (with `sync` at a first start).
   `run` neither waits for nor depends on the datalogger; the manager
   doesn't `flush` after it (6.4).
-* **`stop`**, from any phase, in this order: every script thread shut
-  down, manual sessions ended, leases released (outputs off); its last
+* **`stop`**, from any phase, in this order: every script deactivated
+  (`experiment_end`) and its thread shut down, manual sessions ended, leases released (outputs off); its last
   values and events sent, then a checkpoint with `commit` and `sync`
   (not waited for; the manager `flush`es after the `stop`s of an end);
   only then the run state removed (`run/experiment`,
@@ -231,7 +231,7 @@ the data stream are in 5.1–5.3.
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
 | 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device; none so far) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
-| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`; until WP13b2 at phase A's join and leave instead of `run` and `stop`) |
+| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
 | 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
