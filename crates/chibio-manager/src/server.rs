@@ -61,13 +61,17 @@ pub struct ManagerConfig {
 /// `manager.sock`: the supervisor's presence notices and `ping`.
 pub struct CqOps {
     local: Arc<Local>,
+    /// The runtime the joins run on.
+    rt: tokio::runtime::Handle,
 }
 
 impl manager_wire::Ops for CqOps {
     fn reactor_presence(&self, call: Call<manager_wire::reactor_presence::Request>) {
         let n = call.args.notice;
         tracing::info!(device = %n.device, presence = ?n.presence, "reactor presence");
-        self.local.presence().note(n.device, n.presence);
+        self.local.presence().note(n.device.clone(), n.presence);
+        let _g = self.rt.enter();
+        self.local.lifecycle().kick(&n.device);
     }
 
     fn ping(&self, _call: Call<manager_wire::ping::Request>, reply: Reply<PingInfo, ControlError>) {
@@ -108,7 +112,11 @@ impl Manager {
             spawn_listener(hal, rx.clone(), served.clone(), hal_connection)?;
             spawn_listener(reactors, rx, served, reactors_connection)?;
         }
-        let ops = Arc::new(CqOps { local: local.clone() });
+        let ops = Arc::new(CqOps { local: local.clone(), rt: rt.handle().clone() });
+        {
+            let _g = rt.enter();
+            local.lifecycle().start();
+        }
         let cq = manager_wire::serve(
             manager_wire::server_builder().listener(manager_wire::socket_path(&dir)),
             ops,
@@ -122,6 +130,11 @@ impl Manager {
     /// The presence record (tests).
     pub fn presence(&self) -> &Arc<PresenceRecord> {
         self.local.presence()
+    }
+
+    /// The experiment lifecycle (tests: the join status).
+    pub fn lifecycle(&self) -> &Arc<crate::lifecycle::Lifecycle> {
+        self.local.lifecycle()
     }
 
     /// The forwarder (tests: in-flight counts).

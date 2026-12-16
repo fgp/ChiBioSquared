@@ -4,7 +4,9 @@
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
-//! * `kill_tests`: an experiment with M0, M2 joining later (a stub thermostat at
+//! The experiment calls go to the manager (proposal 6.2), as from the web.
+//!
+//! * `kill_tests`: an experiment with M0, M2 added later (a stub thermostat at
 //!   30 °C + the std chemostat and od + a 1 s probe script); kill -9 of a
 //!   reactor (others unaffected, respawned, resumes), of the HAL (reactors
 //!   keep their processes and state, HAL respawned, outputs re-applied), of
@@ -17,10 +19,14 @@
 //!   learns the reactors from the presence notices, again after it was
 //!   killed (`presence_ping` at its start) and after a reactor restart; a
 //!   hung manager (`SIGSTOP`) is found by its `ping` and replaced.
-//! * `clock_trust_and_pointer_repair`: `Unconfirmed` without NTP,
+//! * `a_reactor_killed_after_a_checkpoint_resumes_its_state`: with the
+//!   periodic commit long ago, a reactor killed right after a checkpoint
+//!   with a change resumes the changed state (soak finding, WP13b3).
+//! * `clock_trust_and_a_lost_pointer`: `Unconfirmed` without NTP,
 //!   `create_experiment` refused without / accepted with a confirmation, the
-//!   confirmation survives a supervisor restart, NTP takes over, a deleted
-//!   `current_experiment.json` is rebuilt at start-up.
+//!   confirmation survives a supervisor restart, NTP takes over; a deleted
+//!   `current_experiment.json` leaves the experiment half-created, which
+//!   `cleanup(finish)` makes current again.
 //!
 //! The binaries of other packages are built on demand (`cargo build`).
 //! Records are read from the experiment database, as the web does; the
@@ -33,8 +39,8 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlService, CreateExperiment, ExportRequest, LifecyclePhase, ReactorControl, RunConfig,
-    RunState, ScriptSpec,
+    CleanupAction, ControlError, ControlService, CreateExperiment, ExperimentCondition, ExportRequest, LifecyclePhase,
+    MemberSpec, ReactorControl, RunConfig, RunState, ScriptSpec,
 };
 use chibio_api::stream::PlainValue;
 use chibio_api::hal::Controller;
@@ -169,6 +175,8 @@ struct Stack {
     starts: u32,
     /// Further supervisor arguments.
     extra: Vec<String>,
+    /// The datalogger's commit interval (s).
+    commit_interval: u32,
 }
 
 impl Stack {
@@ -195,6 +203,7 @@ impl Stack {
             sup: None,
             starts: 0,
             extra: Vec::new(),
+            commit_interval: 1,
         }
     }
 
@@ -242,7 +251,7 @@ impl Stack {
             ])
             .args(&self.extra)
             .env("RUST_LOG", "info")
-            .env("CHIBIO_COMMIT_INTERVAL", "1")
+            .env("CHIBIO_COMMIT_INTERVAL", self.commit_interval.to_string())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -252,14 +261,19 @@ impl Stack {
         wait_for("the control socket", Duration::from_secs(20), || {
             self.client().time_status().ok()
         });
+        wait_for("the manager", Duration::from_secs(30), || self.control().current_experiment().ok());
     }
 
     fn client(&self) -> SupervisorClient {
         SupervisorClient::new(supervisor_wire::ext_socket_path(self.sock.path()), "full-stack")
     }
 
-    fn reactor(&self, d: &DeviceId) -> ReactorClient {
-        ReactorClient::new(reactor_wire::ext_socket_path(self.sock.path(), d), "full-stack")
+    fn reactor(&self, d: &DeviceId) -> Rx {
+        Rx {
+            client: ReactorClient::new(reactor_wire::ext_socket_path(self.sock.path(), d), "full-stack"),
+            sock: self.sock.path().to_path_buf(),
+            device: d.clone(),
+        }
     }
 
     fn sup_pid(&self) -> u32 {
@@ -314,6 +328,12 @@ impl Stack {
     fn control(&self) -> chibio_manager::api::ControlClient {
         chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
             .with_deadline(Duration::from_secs(5))
+    }
+
+    /// The manager's control service with a deadline for the long calls
+    /// (create, end: the stops, the flush, the datalogger's close).
+    fn control_long(&self) -> chibio_manager::api::ControlClient {
+        self.control().with_deadline(Duration::from_secs(120))
     }
 
     /// Both reactors with a running process that answers; returns them by
@@ -408,22 +428,59 @@ fn run_config() -> RunConfig {
     }
 }
 
-fn var(r: &ReactorClient, name: &str) -> Option<Value> {
-    r.variables()
-        .ok()?
-        .vars
-        .into_iter()
-        .find(|v| v.meta.name.as_str() == name)
-        .map(|v| v.value)
+/// A reactor's client, and where its live values are: the datalogger's
+/// stream (the reactor's `variables` reply is phase A's and above
+/// `MAX_MESSAGE` with these scripts).
+struct Rx {
+    client: ReactorClient,
+    sock: PathBuf,
+    device: DeviceId,
 }
 
-fn set(r: &ReactorClient, name: &str, v: Value) {
+impl std::ops::Deref for Rx {
+    type Target = ReactorClient;
+    fn deref(&self) -> &ReactorClient {
+        &self.client
+    }
+}
+
+/// The reactor's live keys from the datalogger's stream: the snapshot of
+/// a new subscription (read until 300 ms pass without an item).
+fn live(r: &Rx) -> Option<std::collections::BTreeMap<String, PlainValue>> {
+    use chibio_api::stream::{ListenRequest, StreamItem};
+    use chibio_cq::services::datalogger as dl;
+    let req = ListenRequest { devices: Some(vec![r.device.clone()]), ..ListenRequest::default() };
+    let mut l = dl::DataloggerListen::connect(dl::ext_socket_path(&r.sock), "full-stack", req).ok()?;
+    let mut m = std::collections::BTreeMap::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        match l.next(Duration::from_millis(300)).ok()? {
+            Some(StreamItem::Values { device: Some(d), entries }) if d == r.device => {
+                for e in entries {
+                    match e.value {
+                        Some(v) => m.insert(e.key, v),
+                        None => m.remove(&e.key),
+                    };
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    Some(m)
+}
+
+fn var(r: &Rx, name: &str) -> Option<PlainValue> {
+    live(r)?.remove(&format!("var/{name}"))
+}
+
+fn set(r: &Rx, name: &str, v: Value) {
     r.set_value(&format!("var/{name}"), PlainValue::from(v)).unwrap();
 }
 
 /// Activates the chemostat and `od`, which calibrates first: fast, 3 readings a minute apart
 /// (the stub thermostat is always thermalized).
-fn calibrate(r: &ReactorClient) {
+fn calibrate(r: &Rx) {
     set(r, "od.window", Value::Int(3));
     set(r, "od.max_error", Value::Float(0.2));
     set(r, "od.max_drift", Value::Float(0.1));
@@ -433,16 +490,20 @@ fn calibrate(r: &ReactorClient) {
     wait_calibrated(r);
 }
 
-fn wait_calibrated(r: &ReactorClient) {
+fn wait_calibrated(r: &Rx) {
     wait_for("the OD calibration settled", Duration::from_secs(300), || {
-        (var(r, "od.calibrated") == Some(Value::Bool(true))).then_some(())
+        (var(r, "od.calibrated") == Some(PlainValue::Bool(true))).then_some(())
     });
 }
 
-/// Sets the options of the test's scripts (the supervisor joined the
-/// reactor with them, the experiment's default configuration) while they
-/// are inactive, and switches them on.
-fn join_and_activate(r: &ReactorClient) {
+/// The test's member: its scripts at the first start, nothing active.
+fn member(d: &DeviceId) -> MemberSpec {
+    MemberSpec { device: d.clone(), scripts: run_config().scripts, activate: vec![] }
+}
+
+/// Sets the options of the test's scripts (the manager joined the reactor
+/// with them) while they are inactive, and switches them on.
+fn join_and_activate(r: &Rx) {
     wait_for("the reactor runs", Duration::from_secs(20), || running(r).then_some(()));
     set(r, "thermostat.target", Value::Float(30.0));
     for n in ["thermostat", "probe"] {
@@ -453,8 +514,8 @@ fn join_and_activate(r: &ReactorClient) {
 
 /// The committed records of `device` in the current experiment (at most a
 /// commit interval, 1 s, behind).
-fn all_records(sup: &SupervisorClient, device: &DeviceId) -> Vec<Record> {
-    let db = sup.current_experiment().unwrap().expect("a current experiment").db_path;
+fn all_records(st: &Stack, device: &DeviceId) -> Vec<Record> {
+    let db = st.control().current_experiment().unwrap().expect("a current experiment").db_path;
     chibio_store_read::DbReader::open(Path::new(&db)).unwrap().records(device, 0, None).unwrap()
 }
 
@@ -464,27 +525,19 @@ fn events(recs: &[Record], name: &str) -> usize {
         .count()
 }
 
-fn probe_n(r: &ReactorClient) -> i64 {
-    r.variables()
-        .ok()
-        .and_then(|s| {
-            s.vars
-                .into_iter()
-                .find(|v| v.meta.name.as_str() == "probe.n")
-        })
-        .and_then(|v| match v.value {
-            Value::Int(i) => Some(i),
-            _ => None,
-        })
-        .unwrap_or(-1)
+fn probe_n(r: &Rx) -> i64 {
+    match var(r, "probe.n") {
+        Some(PlainValue::Int(i)) => i,
+        _ => -1,
+    }
 }
 
-fn running(r: &ReactorClient) -> bool {
+fn running(r: &Rx) -> bool {
     r.status().is_ok_and(|s| s.run_state == RunState::Running)
 }
 
 /// Waits until the probe of `r` has advanced by `by` from now.
-fn probe_advances(r: &ReactorClient, by: i64, what: &str) {
+fn probe_advances(r: &Rx, by: i64, what: &str) {
     let n0 = probe_n(r);
     wait_for(what, Duration::from_secs(30), || {
         (probe_n(r) >= n0 + by && n0 >= 0).then_some(())
@@ -496,48 +549,34 @@ fn kill_tests() {
     let mut st = Stack::new();
     st.set_ntp(true);
     st.start();
-    let sup = st.client();
     let l = st.reactors_up();
     let (m0, m2) = (l[0].device_id.clone(), l[1].device_id.clone());
     let (r0, r2) = (st.reactor(&m0), st.reactor(&m2));
 
-    // An experiment: M0's scripts start first, M2's later.
-    let exp = sup
+    // An experiment: M0 a member from the start, M2 added later.
+    let exp = st
+        .control_long()
         .create_experiment(CreateExperiment {
             name: "full stack".into(),
             confirm_time: None,
             default_config: Some(run_config()),
+            members: vec![member(&m0)],
         })
         .unwrap();
     assert!(exp.current);
-    wait_for(
-        "both reactors joined the experiment",
-        Duration::from_secs(20),
-        || {
-            [&r0, &r2]
-                .iter()
-                .all(|r| r.lifecycle_state().is_ok_and(|s| s.experiment.is_some()))
-                .then_some(())
-        },
-    );
+    assert_eq!(exp.file.devices, vec![m0.clone()]);
     join_and_activate(&r0);
     probe_advances(&r0, 3, "M0's probe");
-    let e = sup.current_experiment().unwrap().unwrap();
-    wait_for("M0 in the join list", Duration::from_secs(10), || {
-        sup.current_experiment()
-            .unwrap()
-            .unwrap()
-            .file
-            .devices
-            .contains(&m0)
-            .then_some(())
-    });
-    // (Until WP13b3 the supervisor starts a run in every reactor at the
-    // creation: M2 is in the list too.)
-    let _ = e;
+    assert_eq!(r2.lifecycle_state().unwrap().phase, LifecyclePhase::Idle, "M2 is no member yet");
+    // A member can't be added again; M2 joins as a first start.
+    assert!(matches!(
+        st.control().add_device(member(&m0)),
+        Err(ControlError::InvalidState { .. })
+    ));
+    st.control().add_device(member(&m2)).unwrap();
     join_and_activate(&r2);
     probe_advances(&r2, 3, "M2's probe");
-    sup.set_reactor_name(&m0, Some("R-zero".into())).unwrap();
+    st.control().set_name(m0.clone(), Some("R-zero".into())).unwrap();
 
     // --- kill -9 a reactor process ---
     let l = st.reactors_up();
@@ -571,13 +610,13 @@ fn kill_tests() {
     wait_calibrated(&r0);
     probe_advances(&r0, 3, "M0's probe after the respawn");
     assert!(
-        events(&all_records(&st.client(), &m0), "resume") >= 1,
+        events(&all_records(&st, &m0), "resume") >= 1,
         "a resume event after the respawn"
     );
 
     // --- kill -9 the HAL ---
     let hal_pid = st.hal_pid().expect("the HAL serves");
-    let reapplied_before = events(&all_records(&st.client(), &m0), "outputs_reapplied");
+    let reapplied_before = events(&all_records(&st, &m0), "outputs_reapplied");
     sigkill(hal_pid);
     let new_hal = wait_for("the HAL respawned", Duration::from_secs(60), || {
         let pid = st.hal_pid().filter(|&p| p != hal_pid)?;
@@ -590,7 +629,7 @@ fn kill_tests() {
     probe_advances(&r0, 2, "M0's probe after the HAL restart");
     probe_advances(&r2, 2, "M2's probe after the HAL restart");
     wait_for("outputs re-applied", Duration::from_secs(30), || {
-        (events(&all_records(&st.client(), &m0), "outputs_reapplied") > reapplied_before).then_some(())
+        (events(&all_records(&st, &m0), "outputs_reapplied") > reapplied_before).then_some(())
     });
     let hal = chibio_cq::services::hal::HalClient::new(chibio_cq::services::hal::ext_socket_path(st.sock.path()), "test");
     wait_for("outputs on in the new HAL", Duration::from_secs(30), || {
@@ -641,14 +680,13 @@ fn kill_tests() {
         "children stopped with the supervisor"
     );
     st.start();
-    let sup = st.client();
     st.reactors_up();
     wait_for(
         "runs resumed after the restart",
         Duration::from_secs(60),
         || (running(&r0) && running(&r2)).then_some(()),
     );
-    let recs = all_records(&st.client(), &m0);
+    let recs = all_records(&st, &m0);
     assert!(
         events(&recs, "resume") >= 2,
         "resume events"
@@ -658,28 +696,28 @@ fn kill_tests() {
 
     // --- history: read from the database, as the web does ---
     let hq = chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 50, ..Default::default() };
-    let db = PathBuf::from(sup.current_experiment().unwrap().unwrap().db_path);
+    let ctl = st.control();
+    let db = PathBuf::from(ctl.current_experiment().unwrap().unwrap().db_path);
     let live = chibio_store_read::history_with(&db, &m0, &hq, &[]).unwrap();
     let live_n: u32 = live.series[0].points.iter().map(|p| p.n).sum();
     assert!(live_n > 0, "{live:?}");
 
     // The running experiment cannot be deleted.
-    let running_folder = sup.current_experiment().unwrap().unwrap().file.folder;
+    let running_folder = ctl.current_experiment().unwrap().unwrap().file.folder;
     assert!(matches!(
-        sup.delete_experiment(running_folder),
+        ctl.delete_experiment(running_folder),
         Err(chibio_api::control::ControlError::InvalidState { .. })
     ));
 
     // --- end the experiment ---
-    let ended = sup.end_experiment().unwrap();
+    let ended = st.control_long().end_experiment().unwrap();
     // The end committed everything the reactors sent.
     let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq, &[]).unwrap();
     let hist_n: u32 = hist.series[0].points.iter().map(|p| p.n).sum();
     assert!(hist_n >= live_n, "{hist_n} < {live_n}");
     assert!(hist.last_seq >= live.last_seq);
-    let state = sup.experiment_state(Some(ended.file.folder.clone())).unwrap();
+    let state = ctl.experiment_state(Some(ended.file.folder.clone())).unwrap();
     assert_eq!(state.experiment.file.folder, ended.file.folder);
-    // (Both reactors joined at the creation: the order is the race's.)
     let mut devices = state.reactors.iter().map(|r| r.device.clone()).collect::<Vec<_>>();
     devices.sort();
     let mut want = [m0.clone(), m2.clone()];
@@ -699,7 +737,7 @@ fn kill_tests() {
     assert!(th.variables.iter().any(|v| v.meta.as_ref().is_some_and(|m| !m.persist)), "{:?}", th.variables);
     assert!(r.variables.keys().all(|n| n.namespace() == "hw") && !r.variables.is_empty());
     assert!(matches!(
-        sup.experiment_state(Some("no-such-experiment".into())),
+        ctl.experiment_state(Some("no-such-experiment".into())),
         Err(chibio_api::control::ControlError::NotFound { .. })
     ));
     assert!(ended.file.ended.is_some());
@@ -710,7 +748,7 @@ fn kill_tests() {
         ended.file.reactor_names.get(&m0).map(String::as_str),
         Some("R-zero")
     );
-    assert!(sup.current_experiment().unwrap().is_none());
+    assert!(ctl.current_experiment().unwrap().is_none());
     for r in [&r0, &r2] {
         let s = r.status().unwrap();
         assert!(
@@ -730,7 +768,7 @@ fn kill_tests() {
         0,
         "WAL truncated"
     );
-    let r = chibio_control::storage::db::DbReader::open(&db).unwrap();
+    let r = chibio_store_read::DbReader::open(&db).unwrap();
     for d in [&m0, &m2] {
         let rc = r.run_config(d).unwrap().expect("run configuration");
         let mut names: Vec<&str> = rc.scripts.iter().map(|s| s.name.as_str()).collect();
@@ -740,8 +778,9 @@ fn kill_tests() {
         assert!(r.last_seq(d).unwrap() >= 1);
     }
     drop(r);
-    let x = sup
-        .export_csv(ExportRequest {
+    let x = st
+        .control_long()
+        .export(ExportRequest {
             experiment: Some(ended.file.folder.clone()),
             devices: None,
         })
@@ -756,9 +795,9 @@ fn kill_tests() {
     assert!(csv.contains("probe.n") && csv.contains("thermostat.target"));
 
     // --- delete it ---
-    sup.delete_experiment(ended.file.folder.clone()).unwrap();
+    ctl.delete_experiment(ended.file.folder.clone()).unwrap();
     assert!(!dir.exists());
-    assert!(sup.list_experiments().unwrap().iter().all(|e| e.file.folder != ended.file.folder));
+    assert!(ctl.experiments().unwrap().iter().all(|e| e.info.file.folder != ended.file.folder));
 
     // --- clean stop leaves nothing running ---
     let l = st.reactors_up();
@@ -769,117 +808,130 @@ fn kill_tests() {
     assert!(!supervisor_wire::ext_socket_path(st.sock.path()).exists());
 }
 
+/// Soak finding (WP13b3): the periodic commit long ago (10 min here), a
+/// reactor killed right after a checkpoint with a change: the end of its
+/// connection commits that state at once, and the manager's resume (after
+/// its `flush`) brings it back.
 #[test]
-fn clock_trust_and_pointer_repair() {
+fn a_reactor_killed_after_a_checkpoint_resumes_its_state() {
+    let mut st = Stack::new();
+    st.commit_interval = 600;
+    st.set_ntp(true);
+    st.start();
+    let l = st.reactors_up();
+    let m0 = l[0].device_id.clone();
+    let r0 = st.reactor(&m0);
+    st.control_long()
+        .create_experiment(CreateExperiment {
+            name: "checkpoint".into(),
+            confirm_time: None,
+            default_config: None,
+            members: vec![MemberSpec {
+                device: m0.clone(),
+                scripts: vec![ScriptSpec { name: "thermostat".into(), path: "test/thermostat.rhai".into() }],
+                activate: vec![],
+            }],
+        })
+        .unwrap();
+    wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
+    set(&r0, "thermostat.target", Value::Float(31.5));
+    // The change's checkpoint (at most CHECKPOINT_DELAY, 1 s, later).
+    std::thread::sleep(Duration::from_secs(3));
+    let p0 = l[0].pid;
+    sigkill(p0);
+    let l = wait_for("M0 respawned", Duration::from_secs(30), || {
+        let l = st.reactors_up();
+        (l[0].pid != p0).then_some(l)
+    });
+    assert_ne!(l[0].pid, p0);
+    wait_for("M0 resumed", Duration::from_secs(30), || running(&r0).then_some(()));
+    assert_eq!(var(&r0, "thermostat.target"), Some(PlainValue::Float(31.5)), "the state after the checkpoint");
+    st.stop();
+}
+
+#[test]
+fn clock_trust_and_a_lost_pointer() {
     let mut st = Stack::new();
     st.set_ntp(false);
     st.start();
     let sup = st.client();
+    let ctl = st.control();
     assert_eq!(sup.time_status().unwrap().trust, ClockTrust::Unconfirmed);
     assert!(sup.time_status().unwrap().unconfirmed_since.is_some());
-    assert_eq!(
-        sup.create_experiment(CreateExperiment {
-            name: "x".into(),
-            confirm_time: None,
-            default_config: None,
-        })
-        .unwrap_err(),
-        ControlError::ClockUnconfirmed
-    );
+    let create = |name: &str, confirm_time| CreateExperiment {
+        name: name.into(),
+        confirm_time,
+        default_config: Some(chibio_api::control::RunConfig::standard()),
+        members: vec![],
+    };
+    assert_eq!(ctl.create_experiment(create("x", None)).unwrap_err(), ControlError::ClockUnconfirmed);
     assert!(matches!(
         sup.confirm_time(chibio_clock::EpochMs(1000)).unwrap_err(),
         ControlError::InvalidArgument { .. }
     ));
     let now = SystemClock.wall();
-    let e = sup
-        .create_experiment(CreateExperiment {
-            name: "clock test".into(),
-            confirm_time: Some(now),
-            default_config: Some(chibio_api::control::RunConfig::standard()),
-        })
-        .unwrap();
+    let e = ctl.create_experiment(create("clock test", Some(now))).unwrap();
     assert_eq!(e.file.default_config, Some(chibio_api::control::RunConfig::standard()));
     assert_eq!(e.file.created_clock, ClockTrust::UserConfirmed);
     // The database path for readers (chibio-web's history).
     assert_eq!(e.db_path, format!("{}/experiment.sqlite", e.path));
     assert!(std::path::Path::new(&e.db_path).is_file());
-    assert_eq!(sup.list_experiments().unwrap()[0].db_path, e.db_path);
+    let list = ctl.experiments().unwrap();
+    assert_eq!(list[0].info.db_path, e.db_path);
+    assert_eq!(list[0].condition, ExperimentCondition::Current);
     let t = sup.time_status().unwrap();
     assert_eq!(t.trust, ClockTrust::UserConfirmed);
     assert_eq!(t.last_confirmation.map(|c| c.0), Some(now));
     assert!(matches!(
-        sup.create_experiment(CreateExperiment {
-            name: "y".into(),
-            confirm_time: None,
-            default_config: None,
-        })
-        .unwrap_err(),
+        ctl.create_experiment(create("y", None)).unwrap_err(),
         ControlError::ExperimentActive { .. }
     ));
 
     // Notes of the current experiment; they survive the restart below.
-    let n = sup.set_experiment_notes(None, "first notes".into()).unwrap();
+    let n = ctl.set_notes(None, "first notes".into()).unwrap();
     assert!(n.current);
     assert_eq!(n.file.notes, "first notes");
-    assert_eq!(sup.current_experiment().unwrap().unwrap().file.notes, "first notes");
-    // Notes over the limit (64 KiB) don't fit a command-queue message: the
-    // client refuses to send them.
+    assert_eq!(ctl.current_experiment().unwrap().unwrap().file.notes, "first notes");
+    // Notes over the limit (64 KiB) are refused.
+    assert!(ctl.set_notes(None, "x".repeat(64 * 1024 + 1)).is_err());
     assert!(matches!(
-        sup.set_experiment_notes(None, "x".repeat(64 * 1024 + 1)).unwrap_err(),
-        ControlError::Internal { message } if message.contains("larger than the maximum message")
-    ));
-    assert!(matches!(
-        sup.set_experiment_notes(Some("no-such-folder".into()), "x".into()).unwrap_err(),
+        ctl.set_notes(Some("no-such-folder".into()), "x".into()).unwrap_err(),
         ControlError::NotFound { .. }
     ));
 
-    // The confirmation survives a supervisor restart (same boot); a deleted
-    // pointer is rebuilt before the reactors start.
+    // The confirmation survives a supervisor restart (same boot). A deleted
+    // pointer isn't repaired: the experiment is half-created, and
+    // cleanup(finish) makes it current again.
     st.stop();
     std::fs::remove_file(st.data.join("state/current_experiment.json")).unwrap();
     st.start();
     let sup = st.client();
+    let ctl = st.control();
     assert_eq!(sup.time_status().unwrap().trust, ClockTrust::UserConfirmed);
-    let cur = sup
-        .current_experiment()
-        .unwrap()
-        .expect("pointer rebuilt by the scan");
-    assert_eq!(cur.file.folder, e.file.folder);
+    let ctl = wait_for("the manager", Duration::from_secs(20), || ctl.experiments().ok().map(|_| ctl.clone()));
+    assert!(ctl.current_experiment().unwrap().is_none());
+    assert_eq!(ctl.experiments().unwrap()[0].condition, ExperimentCondition::HalfCreated);
+    let cur = st.control_long().cleanup(e.file.folder.clone(), CleanupAction::Finish).unwrap();
+    assert!(cur.current);
     assert_eq!(cur.file.notes, "first notes");
     assert_eq!(cur.file.default_config, Some(chibio_api::control::RunConfig::standard()));
     assert!(st.data.join("state/current_experiment.json").is_file());
-    let l = st.reactors_up();
-    for r in &l {
-        let rc = st.reactor(&r.device_id);
-        wait_for("reactor joined", Duration::from_secs(20), || {
-            rc.lifecycle_state()
-                .ok()?
-                .experiment
-                .filter(|x| *x == e.file.folder)
-                .map(|_| ())
-        });
-    }
 
     // NTP takes over.
     st.set_ntp(true);
     wait_for("Synced", Duration::from_secs(10), || {
         (sup.time_status().ok()?.trust == ClockTrust::Synced).then_some(())
     });
-    let ended = sup.end_experiment().unwrap();
-    // (Until WP13b3 the supervisor starts a run in each reactor.)
+    let ended = st.control_long().end_experiment().unwrap();
     // Notes stay editable after the end.
-    let n = sup.set_experiment_notes(Some(ended.file.folder.clone()), "after the end".into()).unwrap();
+    let n = ctl.set_notes(Some(ended.file.folder.clone()), "after the end".into()).unwrap();
     assert!(!n.current);
     assert_eq!(n.file.notes, "after the end");
-    assert_eq!(sup.list_experiments().unwrap()[0].file.notes, "after the end");
-    assert_eq!(
-        sup.set_experiment_notes(None, "x".into()).unwrap_err(),
-        ControlError::NoExperiment
-    );
-    assert_eq!(
-        sup.end_experiment().unwrap_err(),
-        ControlError::NoExperiment
-    );
+    let list = ctl.experiments().unwrap();
+    assert_eq!(list[0].info.file.notes, "after the end");
+    assert_eq!(list[0].condition, ExperimentCondition::Complete);
+    assert_eq!(ctl.set_notes(None, "x".into()).unwrap_err(), ControlError::NoExperiment);
+    assert_eq!(st.control_long().end_experiment().unwrap_err(), ControlError::NoExperiment);
     let sup_pid = st.sup_pid();
     st.stop();
     assert!(!alive(sup_pid));

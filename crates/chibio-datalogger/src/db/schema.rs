@@ -16,13 +16,15 @@ pub const PAGE_SIZE: u32 = 4096;
 
 /// Creates the schema in an empty database (inside a transaction).
 pub const SCHEMA: &str = r#"
--- Experiment metadata; supervisor-owned.
+-- Experiment metadata; the manager's.
 CREATE TABLE experiment (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   folder TEXT NOT NULL,
   name TEXT NOT NULL,
   created INTEGER NOT NULL,
   created_clock TEXT NOT NULL,
+  -- The "ending" mark (proposal 6.2), written first by end_experiment.
+  ending INTEGER,
   ended INTEGER,
   -- Free text, at most MAX_NOTES_BYTES.
   notes TEXT NOT NULL DEFAULT '',
@@ -39,6 +41,17 @@ CREATE TABLE devices (
   device_id TEXT NOT NULL UNIQUE,
   name TEXT,
   joined_at INTEGER
+) STRICT;
+
+-- The members (proposal 6.2): per chosen device, the scripts of its first
+-- start (JSON [ScriptRow {name, path, sha256}]) and which to activate (JSON
+-- [name]); written by the manager. No leave: a member stays one until the
+-- end. In the order added (rowid).
+CREATE TABLE members (
+  device_id TEXT NOT NULL UNIQUE,
+  scripts TEXT NOT NULL,
+  activate TEXT NOT NULL,
+  added_at INTEGER NOT NULL
 ) STRICT;
 
 -- The experiment's copy of the script library (<experiment>/scripts/),

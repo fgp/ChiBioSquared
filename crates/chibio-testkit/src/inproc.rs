@@ -235,7 +235,7 @@ impl InProcRig {
                 std::fs::create_dir_all(&udir).expect("data dir");
                 let exps = ExperimentStore::new(Layout::new(&udir), Io::new(), c.clone());
                 let e = exps
-                    .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[&library], &chibio_script::library::undescribed)
+                    .create_experiment(&chibio_control::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[&library], &chibio_script::library::undescribed)
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
                 let ds = Datalogger::new(c.clone(), DataloggerConfig::new(&udir));
@@ -340,14 +340,14 @@ impl InProcRig {
     /// stack does it.
     fn resume(&self, i: usize, c: &Coordinator) {
         let u = &self.units[i];
-        let state = chibio_control::storage::db::DbReader::open(&u.db)
+        let state: BTreeMap<String, chibio_api::stream::PlainValue> = chibio_control::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.state(&u.id))
             .expect("reading the stored state")
             .into_iter()
+            .filter(|e| !e.key.starts_with("status/"))
             .map(|e| (e.key, e.value))
             .collect();
-        self.drive(|| chibio_control::coordinator::resume_stored(c, u.exp.clone(), state, usize::MAX))
-            .expect("resume the stored state");
+        self.drive(|| resume_stored(c, u.exp.clone(), state)).expect("resume the stored state");
     }
 
     /// The records of `reactor` after `after`, as the web reads them: what
@@ -726,4 +726,40 @@ fn init_test_log(clock: &Arc<VirtualClock>) {
         .with_timer(VTime)
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+/// The manager's resume sequence (proposal 6.4) against a coordinator in
+/// this process: `join` with the stored scripts, the state in `resume`
+/// chunks, `run`.
+fn resume_stored(
+    c: &Coordinator,
+    experiment: chibio_api::control::ExperimentRef,
+    state: BTreeMap<String, chibio_api::stream::PlainValue>,
+) -> chibio_api::control::ControlResult<()> {
+    use chibio_api::control::{ControlError, JoinRequest, ReactorControl, RunRequest, ScriptRow};
+    use chibio_api::stream::{Entry, PlainValue};
+    let scripts = state
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.strip_prefix("run/config/")?;
+            let PlainValue::Map(m) = v else { return None };
+            match (m.get("path"), m.get("sha256")) {
+                (Some(PlainValue::String(path)), Some(PlainValue::String(sha256))) => {
+                    Some(ScriptRow { name: name.to_string(), path: path.clone(), sha256: sha256.clone() })
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let folder = experiment.folder.clone();
+    let generation = chibio_control::coordinator::random_generation();
+    ReactorControl::join(c, JoinRequest { experiment, generation, scripts, activate: Vec::new() })?;
+    let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
+    let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, usize::MAX)
+        .map_err(|e| ControlError::Internal { message: e.to_string() })?;
+    let n = chunks.len() as u32;
+    for ch in chunks {
+        ReactorControl::resume(c, ch)?;
+    }
+    ReactorControl::run(c, RunRequest { experiment: folder, generation, chunks: n })
 }

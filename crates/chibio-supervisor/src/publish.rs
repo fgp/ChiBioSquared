@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use chibio_api::hal::HalHealth;
 use chibio_api::limits::{MAX_EVENT_TEXT, cut_text};
 use chibio_api::stream::{KeyKind, Meta, PlainValue};
-use chibio_control::coordinator::keyed::{Collected, KeyValue, Scope, Source, View, next_version};
+use chibio_cq::keyed::{Collected, KeyValue, Scope, Source, View, next_version};
 use chibio_cq::Poster;
 use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions};
 

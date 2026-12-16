@@ -1,0 +1,1076 @@
+//! The experiment lifecycle (proposal 6.2) and the reactors' joins (6.4):
+//! the manager's.
+//!
+//! * **Create** builds the experiment in a temporary folder (database,
+//!   copy of the library, members), renames it into place, sets the
+//!   pointer, opens it in the datalogger and answers; the joins run in the
+//!   background, per device.
+//! * **End**: the "ending" mark; `stop` to every reactor in the experiment
+//!   (a failing one is restarted by the supervisor and comes back idle);
+//!   `flush`, again each second while the datalogger is unavailable, up to
+//!   the caller's deadline; the end written; `close_experiment` (its own
+//!   deadline, `LONG`: a large database on slow flash); the pointer
+//!   cleared. A step that fails leaves the experiment half-ended;
+//!   `cleanup(finish)` runs the same steps again (each is idempotent).
+//! * **Nothing is repaired automatically.** [`Lifecycle::experiments`]
+//!   marks every experiment `complete`, `current`, `half_created` or
+//!   `half_ended`; the user decides with `cleanup`.
+//! * **Joins** ([`Lifecycle::kick`]): one task per device runs the
+//!   sequence of 6.4 at each presence notice, one sequence per device at a
+//!   time; a notice meanwhile asks again afterwards. A failure is retried
+//!   with back-off (1 s doubling to 60 s, reset by a success or a new
+//!   notice; unlimited); a script error waits for the next notice; a gone
+//!   reactor stops the work on its device. The join status is kept per
+//!   device ([`Lifecycle::join_status`]).
+//!
+//! Lifecycle operations are serialised (`op`) and each runs in a task of
+//! its own: a caller that gives up (its deadline, a closed connection)
+//! does not cut an operation in half.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chibio_api::control::{
+    CleanupAction, ConfigCheck, ConfigIssue, ControlError, ControlResult, CreateExperiment, ExperimentCondition,
+    ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest, ExportResult, JoinRequest,
+    LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow,
+};
+use chibio_api::data::ExperimentFile;
+use chibio_api::ids::DeviceId;
+use chibio_api::limits::MAX_SCRIPTS_PER_REACTOR;
+use chibio_api::stream::{Entry, FlushReport, PlainValue, keys};
+use chibio_api::time::{ClockTrust, TimeStatus};
+use chibio_clock::Clock;
+#[cfg(test)]
+use chibio_clock::EpochMs;
+use chibio_control::storage::{ExperimentStore, Io, Layout, Listed, NewExperiment, StorageError};
+use chibio_cq::MonoNs;
+use chibio_cq::services::{datalogger as dl_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_script::library::ScriptLibrary;
+use tokio::sync::Notify;
+
+use crate::forward::{Forwarder, Target};
+use crate::local::PresenceRecord;
+
+/// The intervals of the lifecycle; tests shorten them.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    /// A failed join sequence waits this long first, doubling up to
+    /// `backoff_max`.
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+    /// The end's `flush` is sent again after this while the datalogger is
+    /// unavailable.
+    pub flush_retry: Duration,
+    /// At the start, `open_experiment` of the current experiment is sent
+    /// again after this until it goes through.
+    pub open_retry: Duration,
+    /// Deadline of each call of a join sequence (but `run` and `stop`:
+    /// their rows' `STOP`).
+    pub call: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            backoff_initial: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            flush_retry: Duration::from_secs(1),
+            open_retry: Duration::from_secs(1),
+            call: chibio_cq::service::deadlines::DEFAULT,
+        }
+    }
+}
+
+/// The join status of a device (6.4): what its last sequence did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JoinStatus {
+    /// Sequences run.
+    pub runs: u64,
+    /// Failed sequences since the last success or notice.
+    pub failures: u32,
+    /// The wait before the next try, while retrying.
+    pub backoff: Option<Duration>,
+    /// The last failure (cleared by a success).
+    pub last_failure: Option<String>,
+    /// What the last successful sequence did.
+    pub last_action: Option<String>,
+    /// The generation of the last join.
+    pub generation: Option<u64>,
+}
+
+/// One device's join engine.
+#[derive(Default)]
+struct DeviceJoin {
+    notify: Notify,
+    /// Held while a sequence runs; the end takes it to wait for one.
+    seq: tokio::sync::Mutex<()>,
+    status: Mutex<JoinStatus>,
+}
+
+/// How a join sequence failed.
+enum Fail {
+    /// Retried with back-off.
+    Retry(String),
+    /// A script error: waits for the next notice.
+    Script(String),
+}
+
+impl From<ControlError> for Fail {
+    fn from(e: ControlError) -> Fail {
+        match e {
+            ControlError::Script { .. } => Fail::Script(e.to_string()),
+            e => Fail::Retry(e.to_string()),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn io_err(e: StorageError) -> ControlError {
+    match e {
+        StorageError::NotFound(p) => ControlError::NotFound { what: p.display().to_string() },
+        StorageError::Invalid(m) => ControlError::InvalidArgument { message: m },
+        e => ControlError::Io { message: e.to_string() },
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> ControlError {
+    ControlError::Internal { message: e.to_string() }
+}
+
+fn invalid_state(message: impl Into<String>) -> ControlError {
+    ControlError::InvalidState { message: message.into() }
+}
+
+fn validate_name(name: &str, max: usize, what: &str) -> ControlResult<()> {
+    let n = name.chars().count();
+    if n == 0 || n > max || name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(ControlError::InvalidArgument { message: format!("{what} must be 1-{max} printable characters") });
+    }
+    Ok(())
+}
+
+/// Runs blocking work (file and database I/O) off the runtime's workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResult<T> + Send + 'static) -> ControlResult<T> {
+    tokio::task::spawn_blocking(f).await.map_err(internal)?
+}
+
+/// The longest experiment name (`validate_name`).
+const MAX_EXPERIMENT_NAME: usize = 200;
+/// The longest reactor name.
+const MAX_REACTOR_NAME: usize = 40;
+
+/// The condition of an experiment (6.2), `current` naming the pointer's
+/// folder.
+pub fn condition(e: &ExperimentFile, current: Option<&str>) -> ExperimentCondition {
+    let is_current = current == Some(e.folder.as_str());
+    match (is_current, e.ending.is_some(), e.ended.is_some()) {
+        (true, false, false) => ExperimentCondition::Current,
+        (true, _, _) => ExperimentCondition::HalfEnded,
+        (false, _, true) => ExperimentCondition::Complete,
+        (false, true, false) => ExperimentCondition::HalfEnded,
+        (false, false, false) => ExperimentCondition::HalfCreated,
+    }
+}
+
+/// The checks of a set of scripts that are the manager's (6.3): at most
+/// [`MAX_SCRIPTS_PER_REACTOR`], and `join` with them encodes into one
+/// message (with `experiment` as the join's). Appended to `check.errors`.
+pub fn check_size(check: &mut ConfigCheck, config: &RunConfig, activate: &[String], experiment: &ExperimentRef) {
+    if config.scripts.len() > MAX_SCRIPTS_PER_REACTOR {
+        check.errors.push(ConfigIssue {
+            script: None,
+            message: format!(
+                "{} scripts; a reactor takes at most {MAX_SCRIPTS_PER_REACTOR}",
+                config.scripts.len()
+            ),
+        });
+    }
+    let req = JoinRequest {
+        experiment: experiment.clone(),
+        generation: u64::MAX,
+        scripts: config
+            .scripts
+            .iter()
+            // The hash as the copy records it: 64 hex digits.
+            .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: "0".repeat(64) })
+            .collect(),
+        activate: activate.to_vec(),
+    };
+    if !chibio_cq::batch::join_fits(&req) {
+        let n = chibio_cq::batch::join_size(&req).unwrap_or(usize::MAX);
+        check.errors.push(ConfigIssue {
+            script: None,
+            message: format!(
+                "the scripts' names and paths are too long together ({n} bytes encoded, at most {})",
+                chibio_cq::batch::REQUEST_BUDGET
+            ),
+        });
+    }
+}
+
+/// See the module docs.
+pub struct Lifecycle {
+    store: ExperimentStore,
+    library: Arc<ScriptLibrary>,
+    fwd: Arc<Forwarder>,
+    presence: Arc<PresenceRecord>,
+    clock: Arc<dyn Clock>,
+    /// This boot's ID (the stored commit of another boot needs
+    /// `run/continue_exp`).
+    boot_id: String,
+    timing: Timing,
+    /// Serialises create, end, `add_device`, cleanup and delete.
+    op: tokio::sync::Mutex<()>,
+    devices: Mutex<BTreeMap<DeviceId, Arc<DeviceJoin>>>,
+}
+
+impl Lifecycle {
+    pub fn new(
+        data_root: PathBuf,
+        library: Arc<ScriptLibrary>,
+        fwd: Arc<Forwarder>,
+        presence: Arc<PresenceRecord>,
+        boot_id: String,
+        timing: Timing,
+    ) -> Arc<Lifecycle> {
+        let clock = chibio_clock::SystemClock::shared();
+        Arc::new(Lifecycle {
+            store: ExperimentStore::new(Layout::new(data_root), Io::new(), clock.clone()),
+            library,
+            fwd,
+            presence,
+            clock,
+            boot_id,
+            timing,
+            op: tokio::sync::Mutex::new(()),
+            devices: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// The store (read-only uses: the script calls).
+    pub fn store(&self) -> &ExperimentStore {
+        &self.store
+    }
+
+    /// At the manager's start (on its runtime): opens the current
+    /// experiment in the datalogger, again every `open_retry` until it went
+    /// through (the datalogger opens the pointer's experiment at its own
+    /// start too; this covers one that was down). Repairs nothing.
+    pub fn start(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let cur = match me.current_file().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!("reading the current experiment: {e}");
+                        return;
+                    }
+                };
+                let Some(c) = cur.filter(|c| c.ending.is_none() && c.ended.is_none()) else { return };
+                match me.open_in_datalogger(&c.folder).await {
+                    Ok(()) => {
+                        tracing::info!(folder = %c.folder, "current experiment open in the datalogger");
+                        return;
+                    }
+                    Err(e) => tracing::debug!(folder = %c.folder, "open_experiment: {e}; retrying"),
+                }
+                tokio::time::sleep(me.timing.open_retry).await;
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------
+    // Calls to the stack
+
+    fn deadline(d: Duration) -> MonoNs {
+        MonoNs::now().saturating_add(d)
+    }
+
+    async fn reactor<Req: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        device: &DeviceId,
+        name: &'static str,
+        id: u16,
+        urgent: bool,
+        req: &Req,
+        d: Duration,
+    ) -> ControlResult<T> {
+        self.fwd.call(Target::Reactor(device.clone()), name, id, urgent, req, Self::deadline(d)).await
+    }
+
+    async fn lifecycle_state(&self, device: &DeviceId) -> ControlResult<LifecycleState> {
+        use reactor_wire::lifecycle_state as m;
+        self.reactor(device, m::NAME, m::ID, false, &m::Request {}, self.timing.call).await
+    }
+
+    async fn stop(&self, device: &DeviceId, experiment: &str, generation: u64) -> ControlResult<()> {
+        use reactor_wire::stop as m;
+        let req = m::Request { experiment: experiment.to_string(), generation };
+        self.reactor(device, m::NAME, m::ID, true, &req, m::DEADLINE).await
+    }
+
+    async fn supervisor<Req: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        name: &'static str,
+        id: u16,
+        req: &Req,
+        d: Duration,
+    ) -> ControlResult<T> {
+        self.fwd.call(Target::Supervisor, name, id, false, req, Self::deadline(d)).await
+    }
+
+    async fn time_status(&self) -> ControlResult<TimeStatus> {
+        use supervisor_wire::time_status as m;
+        self.supervisor(m::NAME, m::ID, &m::Request {}, m::DEADLINE).await
+    }
+
+    async fn open_in_datalogger(&self, folder: &str) -> ControlResult<()> {
+        use dl_wire::open_experiment as m;
+        let req = m::Request { folder: folder.to_string() };
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
+    }
+
+    async fn flush(&self, d: Duration) -> ControlResult<FlushReport> {
+        use dl_wire::flush as m;
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request {}, Self::deadline(d)).await
+    }
+
+    // -----------------------------------------------------------------
+    // Reading
+
+    /// The experiment the pointer names (whatever its condition).
+    async fn current_file(&self) -> ControlResult<Option<ExperimentFile>> {
+        let store = self.store.clone();
+        blocking(move || Ok(store.current_experiment().map_err(io_err)?.map(|c| c.experiment))).await
+    }
+
+    fn info(&self, file: ExperimentFile, current: bool) -> ExperimentInfo {
+        ExperimentInfo {
+            path: self.store.layout().experiment_dir(&file.folder).display().to_string(),
+            db_path: self.store.db_path(&file.folder).display().to_string(),
+            file,
+            current,
+        }
+    }
+
+    fn exp_ref(&self, e: &ExperimentFile) -> ExperimentRef {
+        ExperimentRef {
+            folder: e.folder.clone(),
+            path: self.store.layout().experiment_dir(&e.folder).display().to_string(),
+            name: e.name.clone(),
+        }
+    }
+
+    /// The experiment `folder` (`None`: the current one).
+    pub async fn experiment_info(&self, folder: Option<String>) -> ControlResult<ExperimentInfo> {
+        let cur = self.current_file().await?;
+        let cur_folder = cur.as_ref().map(|c| c.folder.clone());
+        match folder {
+            None => cur.map(|c| self.info(c, true)).ok_or(ControlError::NoExperiment),
+            Some(f) => {
+                let store = self.store.clone();
+                let ff = f.clone();
+                let file = blocking(move || store.read_experiment(&ff).map_err(io_err)).await?;
+                Ok(self.info(file, cur_folder.as_deref() == Some(f.as_str())))
+            }
+        }
+    }
+
+    /// `current_experiment`: from the pointer.
+    pub async fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
+        Ok(self.current_file().await?.map(|c| self.info(c, true)))
+    }
+
+    /// `experiments`: every experiment with its condition, newest first. A
+    /// temporary folder (an interrupted creation) is listed half-created,
+    /// by its folder name.
+    pub async fn experiments(&self) -> ControlResult<Vec<ExperimentEntry>> {
+        let store = self.store.clone();
+        let (all, cur) = blocking(move || {
+            let cur = store.current_folder().map_err(io_err)?;
+            Ok((store.list_all(), cur))
+        })
+        .await?;
+        let mut v: Vec<ExperimentEntry> = all
+            .into_iter()
+            .map(|l| match l {
+                Listed::Experiment(e) => {
+                    let condition = condition(&e, cur.as_deref());
+                    let current = cur.as_deref() == Some(e.folder.as_str());
+                    ExperimentEntry { info: self.info(e, current), condition }
+                }
+                Listed::Temporary { folder, modified } => ExperimentEntry {
+                    info: self.info(
+                        ExperimentFile {
+                            name: folder.clone(),
+                            folder,
+                            created: modified,
+                            created_clock: ClockTrust::Unconfirmed,
+                            devices: Vec::new(),
+                            reactor_names: BTreeMap::new(),
+                            ending: None,
+                            ended: None,
+                            notes: String::new(),
+                            default_config: None,
+                        },
+                        false,
+                    ),
+                    condition: ExperimentCondition::HalfCreated,
+                },
+            })
+            .collect();
+        v.reverse();
+        Ok(v)
+    }
+
+    /// `experiment_state`: the members' (and any other joined device's)
+    /// scripts and stored state.
+    pub async fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
+        let info = self.experiment_info(experiment).await?;
+        blocking(move || {
+            let db = PathBuf::from(&info.db_path);
+            let reactors = info
+                .file
+                .devices
+                .iter()
+                .map(|d| chibio_control::storage::state::from_db(&db, d))
+                .collect::<ControlResult<_>>()?;
+            Ok(ExperimentState { experiment: info, reactors })
+        })
+        .await
+    }
+
+    /// `export`: CSV files per device in the experiment's `export/` folder.
+    pub async fn export(&self, request: ExportRequest) -> ControlResult<ExportResult> {
+        let folder = match request.experiment.clone() {
+            Some(f) => f,
+            None => self.current_file().await?.ok_or(ControlError::NoExperiment)?.folder,
+        };
+        let store = self.store.clone();
+        blocking(move || {
+            let req = ExportRequest { experiment: Some(folder), ..request };
+            chibio_control::storage::export_csv(&store, &req).map_err(io_err)
+        })
+        .await
+    }
+
+    /// `validate_config`'s checks of the manager: count and encoded size,
+    /// with the join's experiment `experiment` (`None`: a nominal one, the
+    /// longest name).
+    pub async fn size_check(&self, check: &mut ConfigCheck, config: &RunConfig, experiment: Option<String>) {
+        let r = match experiment {
+            Some(f) => match self.experiment_info(Some(f)).await {
+                Ok(i) => self.exp_ref(&i.file),
+                Err(_) => return,
+            },
+            None => {
+                let name = "n".repeat(MAX_EXPERIMENT_NAME);
+                let folder = chibio_api::data::experiment_folder_name(self.clock.wall(), &name);
+                self.exp_ref(&ExperimentFile {
+                    name,
+                    folder,
+                    created: self.clock.wall(),
+                    created_clock: ClockTrust::Unconfirmed,
+                    devices: Vec::new(),
+                    reactor_names: BTreeMap::new(),
+                    ending: None,
+                    ended: None,
+                    notes: String::new(),
+                    default_config: None,
+                })
+            }
+        };
+        check_size(check, config, &[], &r);
+    }
+
+    // -----------------------------------------------------------------
+    // The lifecycle
+
+    /// Runs `f` as an operation of its own: serialised with the others, in
+    /// its own task.
+    async fn operation<T, F>(self: &Arc<Self>, f: impl FnOnce(Arc<Self>) -> F + Send + 'static) -> ControlResult<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = ControlResult<T>> + Send + 'static,
+    {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _op = me.op.lock().await;
+            f(me.clone()).await
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    /// Checks a member's scripts against the library and the manager's
+    /// bounds; `InvalidArgument` with every error.
+    async fn check_member(&self, m: &MemberSpec, experiment: &ExperimentRef) -> ControlResult<()> {
+        let config = RunConfig { scripts: m.scripts.clone() };
+        let lib = self.library.clone();
+        let c2 = config.clone();
+        let mut check = blocking(move || Ok(lib.check_config(&c2).check)).await?;
+        check_size(&mut check, &config, &m.activate, experiment);
+        if check.errors.is_empty() {
+            Ok(())
+        } else {
+            let list: Vec<String> = check.errors.into_iter().map(|e| e.message).collect();
+            Err(ControlError::InvalidArgument { message: format!("{}: {}", m.device, list.join("; ")) })
+        }
+    }
+
+    /// `create_experiment` (see the module docs).
+    pub async fn create(self: &Arc<Self>, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
+        validate_name(&request.name, MAX_EXPERIMENT_NAME, "an experiment name")?;
+        let mut seen = std::collections::BTreeSet::new();
+        for m in &request.members {
+            if !seen.insert(m.device.clone()) {
+                return Err(ControlError::InvalidArgument { message: format!("{} is listed twice", m.device) });
+            }
+        }
+        self.operation(move |me| async move {
+            if let Some(c) = me.current_file().await? {
+                return Err(ControlError::ExperimentActive { folder: c.folder });
+            }
+            if let Some(t) = request.confirm_time {
+                use supervisor_wire::confirm_time as m;
+                let _: TimeStatus = me.supervisor(m::NAME, m::ID, &m::Request { now: t }, m::DEADLINE).await?;
+            }
+            let trust = me.time_status().await?.trust;
+            if !trust.is_trusted() {
+                return Err(ControlError::ClockUnconfirmed);
+            }
+            let created = me.clock.wall();
+            let nominal = me.exp_ref(&ExperimentFile {
+                name: request.name.clone(),
+                folder: format!("{}-99", chibio_api::data::experiment_folder_name(created, &request.name)),
+                created,
+                created_clock: trust,
+                devices: Vec::new(),
+                reactor_names: BTreeMap::new(),
+                ending: None,
+                ended: None,
+                notes: String::new(),
+                default_config: None,
+            });
+            for m in &request.members {
+                me.check_member(m, &nominal).await?;
+            }
+            let new = NewExperiment {
+                name: request.name.clone(),
+                created,
+                created_clock: trust,
+                reactor_names: BTreeMap::new(),
+                default_config: request.default_config.clone(),
+                members: request.members.clone(),
+            };
+            let (store, lib) = (me.store.clone(), me.library.clone());
+            let exp = blocking(move || {
+                let e = store
+                    .create_experiment(&new, lib.roots(), &|root, path| lib.describe(root, path))
+                    .map_err(io_err)?;
+                store.set_current(&e.folder, created).map_err(io_err)?;
+                Ok(e)
+            })
+            .await?;
+            tracing::info!(folder = %exp.folder, name = %exp.name, members = exp.devices.len(), "experiment created");
+            if let Err(e) = me.open_in_datalogger(&exp.folder).await {
+                // The datalogger opens the pointer's experiment at its start.
+                tracing::warn!(folder = %exp.folder, "open_experiment: {e}");
+            }
+            for d in &exp.devices {
+                me.kick(d);
+            }
+            Ok(me.info(exp, true))
+        })
+        .await
+    }
+
+    /// `add_device`: a new member of the current experiment, then its join.
+    pub async fn add_device(self: &Arc<Self>, member: MemberSpec) -> ControlResult<()> {
+        self.operation(move |me| async move {
+            let c = me.current_file().await?.ok_or(ControlError::NoExperiment)?;
+            if c.ending.is_some() || c.ended.is_some() {
+                return Err(invalid_state(format!("experiment {} is ending", c.folder)));
+            }
+            let store = me.store.clone();
+            let folder = c.folder.clone();
+            let members = blocking(move || store.members(&folder).map_err(io_err)).await?;
+            if members.iter().any(|m| m.device == member.device) {
+                return Err(invalid_state(format!("{} is a member already", member.device)));
+            }
+            me.check_member(&member, &me.exp_ref(&c)).await?;
+            let store = me.store.clone();
+            let folder = c.folder.clone();
+            let at = me.clock.wall();
+            let m2 = member.clone();
+            blocking(move || store.add_member(&folder, &m2, at).map_err(io_err)).await?;
+            tracing::info!(device = %member.device, folder = %c.folder, "device added");
+            me.kick(&member.device);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `end_experiment` (see the module docs).
+    pub async fn end(self: &Arc<Self>, deadline: MonoNs) -> ControlResult<ExperimentInfo> {
+        self.operation(move |me| async move {
+            let c = me.current_file().await?.ok_or(ControlError::NoExperiment)?;
+            me.finish_end(&c.folder, deadline).await
+        })
+        .await
+    }
+
+    /// The steps of the end, each idempotent (the end and
+    /// `cleanup(finish)` of a half-ended experiment).
+    async fn finish_end(self: &Arc<Self>, folder: &str, deadline: MonoNs) -> ControlResult<ExperimentInfo> {
+        tracing::info!(%folder, "ending the experiment");
+        // 1. The ending mark: no join from now on.
+        let (store, f, at) = (self.store.clone(), folder.to_string(), self.clock.wall());
+        blocking(move || store.set_ending(&f, at).map_err(io_err)).await?;
+        // 2. Stop every reactor in the experiment.
+        let present: Vec<DeviceId> =
+            self.presence.snapshot().into_iter().filter(|(_, p)| *p == Presence::Present).map(|(d, _)| d).collect();
+        let stops = present.iter().map(|d| self.stop_for_end(d, folder));
+        let failed: Vec<String> = futures::future::join_all(stops)
+            .await
+            .into_iter()
+            .zip(&present)
+            .filter_map(|(r, d)| r.err().map(|e| format!("{d}: {e}")))
+            .collect();
+        if !failed.is_empty() {
+            return Err(ControlError::Unavailable {
+                message: format!("stopping the reactors failed ({}); the experiment is half-ended", failed.join("; ")),
+            });
+        }
+        // 3. Everything the reactors sent is committed.
+        loop {
+            let left = deadline.remaining();
+            match self.flush(left.min(dl_wire::flush::DEADLINE)).await {
+                Ok(_) => break,
+                Err(e @ (ControlError::Unavailable { .. } | ControlError::Timeout { .. }))
+                    if deadline.remaining() > self.timing.flush_retry =>
+                {
+                    tracing::info!(%folder, "flush at the end: {e}; again in {:?}", self.timing.flush_retry);
+                    tokio::time::sleep(self.timing.flush_retry).await;
+                }
+                Err(e) => {
+                    return Err(ControlError::Unavailable {
+                        message: format!("flush at the end: {e}; the experiment is half-ended"),
+                    });
+                }
+            }
+        }
+        // 4. The end, durable, before the close.
+        let (store, f, at) = (self.store.clone(), folder.to_string(), self.clock.wall());
+        let ended = blocking(move || store.end_experiment(&f, at).map_err(io_err)).await?;
+        // 5. The datalogger closes it (its own deadline: a truncating
+        // checkpoint of a large database on slow flash).
+        {
+            use dl_wire::close_experiment as m;
+            let req = m::Request { folder: folder.to_string() };
+            let r: ControlResult<()> =
+                self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await;
+            r.map_err(|e| ControlError::Unavailable {
+                message: format!("close_experiment: {e}; the experiment is half-ended"),
+            })?;
+        }
+        // 6. The pointer.
+        let store = self.store.clone();
+        let f = folder.to_string();
+        blocking(move || {
+            if store.current_folder().map_err(io_err)?.as_deref() == Some(f.as_str()) {
+                store.clear_current().map_err(io_err)?;
+            }
+            Ok(())
+        })
+        .await?;
+        tracing::info!(%folder, devices = ended.devices.len(), "experiment ended");
+        Ok(self.info(ended, false))
+    }
+
+    /// Stops `device`'s reactor if it runs in `folder` (after its join
+    /// sequence, if one runs); a failing `stop` gets `restart_reactor` (the
+    /// new process starts idle).
+    async fn stop_for_end(&self, device: &DeviceId, folder: &str) -> ControlResult<()> {
+        let dj = self.device(device);
+        let _seq = dj.seq.lock().await;
+        let r = match self.lifecycle_state(device).await {
+            Ok(st) => match (st.experiment, st.generation) {
+                (Some(e), Some(g)) if e == folder => self.stop(device, &e, g).await,
+                _ => return Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        let Err(e) = r else {
+            tracing::info!(%device, %folder, "reactor stopped");
+            return Ok(());
+        };
+        tracing::warn!(%device, "stop at the end failed ({e}): restarting the reactor");
+        use supervisor_wire::restart_reactor as m;
+        self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await
+    }
+
+    /// `cleanup` (6.2).
+    pub async fn cleanup(
+        self: &Arc<Self>,
+        experiment: String,
+        action: CleanupAction,
+        deadline: MonoNs,
+    ) -> ControlResult<ExperimentInfo> {
+        self.operation(move |me| async move {
+            let entry = me
+                .experiments()
+                .await?
+                .into_iter()
+                .find(|e| e.info.file.folder == experiment)
+                .ok_or_else(|| ControlError::NotFound { what: format!("experiment {experiment}") })?;
+            let temporary = experiment.ends_with(chibio_control::storage::experiment::TMP_SUFFIX);
+            match (entry.condition, action) {
+                (ExperimentCondition::HalfCreated, CleanupAction::Discard) => {
+                    let store = me.store.clone();
+                    let f = experiment.clone();
+                    blocking(move || store.delete_experiment(&f).map_err(io_err)).await?;
+                    tracing::info!(folder = %experiment, "half-created experiment discarded");
+                    Ok(entry.info)
+                }
+                (ExperimentCondition::HalfCreated, CleanupAction::Finish) if temporary => Err(invalid_state(
+                    "an interrupted creation of the folder can't be finished: discard it",
+                )),
+                (ExperimentCondition::HalfCreated, CleanupAction::Finish) => {
+                    if let Some(c) = me.current_file().await? {
+                        return Err(ControlError::ExperimentActive { folder: c.folder });
+                    }
+                    let (store, f, at) = (me.store.clone(), experiment.clone(), me.clock.wall());
+                    blocking(move || store.set_current(&f, at).map_err(io_err)).await?;
+                    if let Err(e) = me.open_in_datalogger(&experiment).await {
+                        tracing::warn!(folder = %experiment, "open_experiment: {e}");
+                    }
+                    for d in &entry.info.file.devices {
+                        me.kick(d);
+                    }
+                    tracing::info!(folder = %experiment, "half-created experiment finished: current");
+                    me.experiment_info(Some(experiment)).await
+                }
+                (ExperimentCondition::HalfEnded, CleanupAction::Finish) => me.finish_end(&experiment, deadline).await,
+                (ExperimentCondition::HalfEnded, CleanupAction::Discard) => {
+                    Err(invalid_state("a half-ended experiment can't be discarded: finish it"))
+                }
+                (c, _) => Err(invalid_state(format!("experiment {experiment} is {c:?}, not half-created or half-ended"))),
+            }
+        })
+        .await
+    }
+
+    /// `delete_experiment`: any experiment but the current one.
+    pub async fn delete(self: &Arc<Self>, experiment: String) -> ControlResult<()> {
+        self.operation(move |me| async move {
+            if me.current_file().await?.is_some_and(|c| c.folder == experiment) {
+                return Err(invalid_state("the current experiment cannot be deleted: end it first"));
+            }
+            let store = me.store.clone();
+            let f = experiment.clone();
+            blocking(move || store.delete_experiment(&f).map_err(io_err)).await?;
+            tracing::info!(folder = %experiment, "experiment deleted");
+            Ok(())
+        })
+        .await
+    }
+
+    /// `set_notes`.
+    pub async fn set_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
+        let cur = self.current_file().await?.map(|c| c.folder);
+        let folder = experiment.or(cur.clone()).ok_or(ControlError::NoExperiment)?;
+        let store = self.store.clone();
+        let f = folder.clone();
+        let file = blocking(move || store.set_notes(&f, &notes).map_err(io_err)).await?;
+        Ok(self.info(file, cur.as_deref() == Some(folder.as_str())))
+    }
+
+    /// `set_name`: a reactor's readable name in the current experiment.
+    pub async fn set_name(&self, device: DeviceId, name: Option<String>) -> ControlResult<()> {
+        if let Some(n) = &name {
+            validate_name(n, MAX_REACTOR_NAME, "a reactor name")?;
+        }
+        let c = self.current_file().await?.ok_or(ControlError::NoExperiment)?;
+        let store = self.store.clone();
+        blocking(move || store.set_reactor_name(&c.folder, &device, name.as_deref()).map(|_| ()).map_err(io_err)).await
+    }
+
+    // -----------------------------------------------------------------
+    // The joins (6.4)
+
+    fn device(&self, device: &DeviceId) -> Arc<DeviceJoin> {
+        lock(&self.devices).entry(device.clone()).or_default().clone()
+    }
+
+    /// The join status of every device seen.
+    pub fn join_status(&self) -> BTreeMap<DeviceId, JoinStatus> {
+        lock(&self.devices).iter().map(|(d, j)| (d.clone(), lock(&j.status).clone())).collect()
+    }
+
+    /// A presence notice (or a new member): `device`'s sequence runs (again).
+    pub fn kick(self: &Arc<Self>, device: &DeviceId) {
+        let (dj, new) = {
+            let mut m = lock(&self.devices);
+            match m.get(device) {
+                Some(d) => (d.clone(), false),
+                None => {
+                    let d = Arc::new(DeviceJoin::default());
+                    m.insert(device.clone(), d.clone());
+                    (d, true)
+                }
+            }
+        };
+        if new {
+            let me = self.clone();
+            let device = device.clone();
+            let dj = dj.clone();
+            tokio::spawn(async move { me.engine(device, dj).await });
+        }
+        dj.notify.notify_one();
+    }
+
+    fn present(&self, device: &DeviceId) -> bool {
+        self.presence.get(device) == Some(Presence::Present)
+    }
+
+    /// One device's join engine (see the module docs).
+    async fn engine(self: Arc<Self>, device: DeviceId, dj: Arc<DeviceJoin>) {
+        loop {
+            dj.notify.notified().await;
+            let mut backoff = self.timing.backoff_initial;
+            lock(&dj.status).failures = 0;
+            loop {
+                if !self.present(&device) {
+                    lock(&dj.status).backoff = None;
+                    break;
+                }
+                let r = {
+                    let _seq = dj.seq.lock().await;
+                    self.sequence(&device, &dj).await
+                };
+                let done = {
+                    let mut st = lock(&dj.status);
+                    st.runs += 1;
+                    match r {
+                        Ok(action) => {
+                            if action != "nothing" {
+                                tracing::info!(%device, "{action}");
+                            }
+                            st.last_action = Some(action);
+                            st.last_failure = None;
+                            st.failures = 0;
+                            st.backoff = None;
+                            true
+                        }
+                        Err(Fail::Script(e)) => {
+                            tracing::warn!(%device, "join failed: {e} (waiting for the next presence notice)");
+                            st.last_failure = Some(e);
+                            st.failures += 1;
+                            st.backoff = None;
+                            true
+                        }
+                        Err(Fail::Retry(e)) => {
+                            tracing::warn!(%device, "join sequence failed: {e} (again in {backoff:?})");
+                            st.last_failure = Some(e);
+                            st.failures += 1;
+                            st.backoff = Some(backoff);
+                            false
+                        }
+                    }
+                };
+                if done {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(self.timing.backoff_max);
+                    }
+                    _ = dj.notify.notified() => {
+                        backoff = self.timing.backoff_initial;
+                        lock(&dj.status).failures = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `folder` is half-ended (its reactors are the end's to stop).
+    async fn half_ended(&self, folder: &str, current: Option<&str>) -> bool {
+        let store = self.store.clone();
+        let f = folder.to_string();
+        match blocking(move || store.read_experiment(&f).map_err(io_err)).await {
+            Ok(e) => condition(&e, current) == ExperimentCondition::HalfEnded,
+            Err(_) => false,
+        }
+    }
+
+    /// The sequence of 6.4 for `device`; what it did.
+    async fn sequence(&self, device: &DeviceId, dj: &DeviceJoin) -> Result<String, Fail> {
+        let st = self.lifecycle_state(device).await?;
+        let cur = self.current_file().await?;
+        let cur_folder = cur.as_ref().map(|c| c.folder.clone());
+        match (st.phase, st.experiment, st.generation) {
+            (LifecyclePhase::Running, Some(e), Some(_)) if cur_folder.as_deref() == Some(e.as_str()) => {
+                return Ok("nothing".into());
+            }
+            (LifecyclePhase::Running, Some(e), Some(_)) if self.half_ended(&e, cur_folder.as_deref()).await => {
+                return Ok("nothing".into());
+            }
+            (LifecyclePhase::Running | LifecyclePhase::Loaded, Some(e), Some(g)) => {
+                tracing::info!(%device, experiment = %e, phase = ?st.phase, "stopping the reactor's run");
+                self.stop(device, &e, g).await?;
+            }
+            _ => {}
+        }
+        let Some(c) = cur.filter(|c| c.ending.is_none() && c.ended.is_none()) else {
+            return Ok("nothing".into());
+        };
+        let store = self.store.clone();
+        let folder = c.folder.clone();
+        let members = blocking(move || store.members(&folder).map_err(io_err)).await?;
+        let Some(member) = members.into_iter().find(|m| &m.device == device) else {
+            return Ok("nothing".into());
+        };
+        // The stored state, after everything received is committed.
+        self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
+        let store = self.store.clone();
+        let (folder, dev) = (c.folder.clone(), device.clone());
+        let (rows, commit) = blocking(move || {
+            let r = chibio_store_read::DbReader::open(&store.db_path(&folder)).map_err(internal)?;
+            Ok((r.state(&dev).map_err(internal)?, r.state_commit(&dev).map_err(internal)?))
+        })
+        .await?;
+        let state: BTreeMap<String, PlainValue> =
+            rows.into_iter().filter(|e| !e.key.starts_with("status/")).map(|e| (e.key, e.value)).collect();
+        let experiment = self.exp_ref(&c);
+        let generation = chibio_control::coordinator::random_generation();
+        lock(&dj.status).generation = Some(generation);
+        if state.is_empty() {
+            use reactor_wire::{join, run};
+            let req = JoinRequest { experiment, generation, scripts: member.scripts, activate: member.activate };
+            self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
+                .await?;
+            let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
+            self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE)
+                .await?;
+            return Ok(format!("first start in {}", c.folder));
+        }
+        let mut state = state;
+        if let Some(cm) = commit.filter(|cm| cm.boot_id != self.boot_id)
+            && let Some(t_exp) = cm.t_exp
+        {
+            let trusted = self.time_status().await?.trust.is_trusted();
+            let down = if trusted && !cm.t_tentative {
+                ((self.clock.wall().0 - cm.t_wall.0) as f64 / 1000.0).max(0.0)
+            } else {
+                0.0
+            };
+            tracing::info!(%device, t_exp, down, "resume after a reboot");
+            state.insert(keys::RUN_CONTINUE_EXP.to_string(), PlainValue::Float(t_exp + down));
+        }
+        let chunks = resume_sequence(device, &c.folder, generation, &state)?;
+        let scripts = stored_scripts(&state)?;
+        use reactor_wire::{join, resume, run};
+        let req = JoinRequest { experiment, generation, scripts, activate: Vec::new() };
+        self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
+            .await?;
+        let n = chunks.len() as u32;
+        for chunk in chunks {
+            self.reactor::<_, ()>(device, resume::NAME, resume::ID, false, &resume::Request { chunk }, self.timing.call)
+                .await?;
+        }
+        let req = RunRequest { experiment: c.folder.clone(), generation, chunks: n };
+        self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE).await?;
+        Ok(format!("resumed in {} ({n} chunks)", c.folder))
+    }
+}
+
+/// The scripts of a stored state: its `run/config/<script>` keys (path and
+/// hash).
+fn stored_scripts(state: &BTreeMap<String, PlainValue>) -> Result<Vec<ScriptRow>, Fail> {
+    state
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.strip_prefix("run/config/")?;
+            let s = |f: &str| match v {
+                PlainValue::Map(m) => match m.get(f) {
+                    Some(PlainValue::String(x)) => Some(x.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            Some(match (s("path"), s("sha256")) {
+                (Some(path), Some(sha256)) => Ok(ScriptRow { name: name.to_string(), path, sha256 }),
+                _ => Err(Fail::Retry(format!("{k}: not a script's path and hash"))),
+            })
+        })
+        .collect()
+}
+
+/// The `resume` chunks of a stored state.
+fn resume_sequence(
+    device: &DeviceId,
+    folder: &str,
+    generation: u64,
+    state: &BTreeMap<String, PlainValue>,
+) -> Result<Vec<ResumeChunk>, Fail> {
+    let entries: Vec<Entry> = state.iter().map(|(k, v)| Entry::set(k.clone(), v.clone())).collect();
+    chibio_cq::batch::resume_chunks(folder, generation, entries, usize::MAX)
+        .map_err(|e| Fail::Retry(format!("{device}: encoding the resume chunks: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(folder: &str, ending: bool, ended: bool) -> ExperimentFile {
+        ExperimentFile {
+            name: "x".into(),
+            folder: folder.into(),
+            created: EpochMs(0),
+            created_clock: ClockTrust::Synced,
+            devices: Vec::new(),
+            reactor_names: BTreeMap::new(),
+            ending: ending.then_some(EpochMs(1)),
+            ended: ended.then_some(EpochMs(2)),
+            notes: String::new(),
+            default_config: None,
+        }
+    }
+
+    #[test]
+    fn conditions() {
+        use ExperimentCondition::*;
+        assert_eq!(condition(&file("a", false, false), Some("a")), Current);
+        assert_eq!(condition(&file("a", true, false), Some("a")), HalfEnded);
+        assert_eq!(condition(&file("a", true, true), Some("a")), HalfEnded);
+        assert_eq!(condition(&file("a", false, false), Some("b")), HalfCreated);
+        assert_eq!(condition(&file("a", false, false), None), HalfCreated);
+        assert_eq!(condition(&file("a", true, false), None), HalfEnded);
+        assert_eq!(condition(&file("a", true, true), None), Complete);
+    }
+
+    #[test]
+    fn size_checks() {
+        let r = ExperimentRef { folder: "f".repeat(60), path: format!("/var/lib/chibiosq/experiments/{}", "f".repeat(60)), name: "n".repeat(200) };
+        let spec = |i: usize| chibio_api::control::ScriptSpec { name: format!("script_{i:02}"), path: format!("lab/script_{i:02}.rhai") };
+        let mut ok = ConfigCheck::default();
+        check_size(&mut ok, &RunConfig { scripts: (0..16).map(spec).collect() }, &[], &r);
+        assert!(ok.errors.is_empty(), "{ok:?}");
+        let mut many = ConfigCheck::default();
+        check_size(&mut many, &RunConfig { scripts: (0..17).map(spec).collect() }, &[], &r);
+        assert_eq!(many.errors.len(), 1, "{many:?}");
+        let long = |i: usize| chibio_api::control::ScriptSpec { name: format!("s{i}"), path: format!("{}/{i}.rhai", "d".repeat(300)) };
+        let mut big = ConfigCheck::default();
+        check_size(&mut big, &RunConfig { scripts: (0..16).map(long).collect() }, &[], &r);
+        assert!(big.errors.iter().any(|e| e.message.contains("too long")), "{big:?}");
+    }
+}

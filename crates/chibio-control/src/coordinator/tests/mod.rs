@@ -189,7 +189,7 @@ impl Rig {
         let dir = test_dir();
         let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c);
         let e = exps
-            .create_experiment("test run", T0, ClockTrust::Synced, BTreeMap::new(), &[library], &chibio_script::library::undescribed)
+            .create_experiment(&crate::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[library], &chibio_script::library::undescribed)
             .unwrap();
         exps.set_current(&e.folder, T0).unwrap();
         let exp = ExperimentRef {
@@ -283,7 +283,7 @@ impl Rig {
         let mut state = db_state(self);
         state.retain(|k, _| !k.starts_with("status/"));
         edit(&mut state);
-        let generation = crate::coordinator::resume_stored(c, self.exp.clone(), state, chunk_bytes).unwrap();
+        let generation = resume_stored(c, self.exp.clone(), state, chunk_bytes);
         self.settle();
         generation
     }
@@ -502,3 +502,38 @@ pub(super) fn running(c: &Coordinator) -> bool {
     c.status().unwrap().run_state == RunState::Running
 }
 
+
+/// The manager's resume of a restarted reactor (proposal 6.4), as the
+/// rigs need it: `join` with the scripts of the stored `run/config/` keys,
+/// the state in `resume` chunks, `run`. Returns the generation.
+pub(super) fn resume_stored(
+    ctl: &Coordinator,
+    experiment: chibio_api::control::ExperimentRef,
+    state: BTreeMap<String, PlainValue>,
+    max_chunk: usize,
+) -> u64 {
+    use chibio_api::control::{JoinRequest, ReactorControl, RunRequest, ScriptRow};
+    let scripts = state
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.strip_prefix("run/config/")?;
+            let PlainValue::Map(m) = v else { panic!("{k}: not a map") };
+            let s = |f: &str| match m.get(f) {
+                Some(PlainValue::String(x)) => x.clone(),
+                _ => panic!("{k}: no {f}"),
+            };
+            Some(ScriptRow { name: name.to_string(), path: s("path"), sha256: s("sha256") })
+        })
+        .collect();
+    let folder = experiment.folder.clone();
+    let generation = random_generation();
+    ReactorControl::join(ctl, JoinRequest { experiment, generation, scripts, activate: Vec::new() }).unwrap();
+    let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
+    let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, max_chunk).unwrap();
+    let n = chunks.len() as u32;
+    for c in chunks {
+        ReactorControl::resume(ctl, c).unwrap();
+    }
+    ReactorControl::run(ctl, RunRequest { experiment: folder, generation, chunks: n }).unwrap();
+    generation
+}

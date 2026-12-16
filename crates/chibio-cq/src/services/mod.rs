@@ -239,33 +239,10 @@ macro_rules! supervisor_methods {
             5 time_status() -> TimeStatus [Lane(api), read, DEFAULT];
             /// Sets and confirms the clock.
             6 confirm_time(now: EpochMs) -> TimeStatus [Lane(api), always, DEFAULT];
-            /// Names a reactor in the current experiment.
-            7 set_reactor_name(device: DeviceId, name: Option<String>) -> () [Lane(api), always, DEFAULT];
-            /// Creates an experiment.
-            10 create_experiment(request: CreateExperiment) -> ExperimentInfo [Lane(experiment), always, DEFAULT];
-            /// The current experiment.
-            11 current_experiment() -> Option<ExperimentInfo> [Lane(api), read, DEFAULT];
-            /// All experiments.
-            12 list_experiments() -> Vec<ExperimentInfo> [Lane(api), read, DEFAULT];
-            /// Ends the current experiment.
-            13 end_experiment() -> ExperimentInfo [Lane(experiment), always, LONG];
-            /// Replaces an experiment's notes.
-            14 set_experiment_notes(experiment: Option<String>, notes: String) -> ExperimentInfo [Lane(api), always, DEFAULT];
-            /// Deletes a past experiment.
-            15 delete_experiment(experiment: String) -> () [Lane(experiment), always, DEFAULT];
-            /// An experiment's saved state (phase B: moves to the RPC
-            /// service).
-            16 experiment_state(experiment: Option<String>) -> ExperimentState [Lane(api), read, DEFAULT];
-            /// Writes CSV exports.
-            17 export_csv(request: ExportRequest) -> ExportResult [Lane(experiment), always, LONG];
             /// Passes through `HalAdmin::reset_fault`.
             20 reset_fault(device: DeviceId) -> () [Lane(api), always, SCAN];
             /// Passes through `HalAdmin::reset_heater_lock`.
             21 reset_heater_lock(device: DeviceId) -> () [Lane(api), always, DEFAULT];
-            /// The script library, as paths.
-            30 library() -> Vec<LibraryEntry> [Lane(api), read, DEFAULT];
-            /// One library script's declarations.
-            31 script_info(path: String) -> ScriptInfo [Lane(api), read, DEFAULT];
             /// Manager: send every running reactor's presence once more.
             40 presence_ping() -> () [OneWay, always, DEFAULT];
         }

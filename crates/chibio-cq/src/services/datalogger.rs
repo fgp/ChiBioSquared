@@ -75,6 +75,10 @@ pub struct DataStreamOptions {
     /// [`DataStream::send`]); e.g. to have a dispatcher watch it for a
     /// hang-up.
     pub on_connect: Option<OnConnect>,
+    /// The instance id of the hellos (default
+    /// [`process_instance`](crate::client::process_instance)); a test sets
+    /// another one to stand for a restarted process.
+    pub instance_id: u64,
 }
 
 /// See [`DataStreamOptions::on_connect`].
@@ -90,6 +94,7 @@ impl DataStreamOptions {
             connect_interval: Duration::from_secs(1),
             max_unsent_event_bytes: MAX_UNSENT_EVENT_BYTES,
             on_connect: None,
+            instance_id: crate::client::process_instance(),
         }
     }
 }
@@ -307,6 +312,7 @@ impl DataStream {
         }
         let mut hello = crate::ClientOptions::new(SERVICE, format!("{}/{thread}", self.opts.base), crate::service::BUILD_VERSION);
         hello.connect_timeout = Duration::from_millis(100);
+        hello.instance_id = self.opts.instance_id;
         let fd = match crate::client::open(&self.opts.path, &hello, hello.connect_timeout) {
             Ok(fd) => fd,
             Err(e) => {

@@ -68,7 +68,7 @@ fn full_reply_buffer_fails_every_waiter_as_unavailable() {
         let tasks: Vec<_> = (0..20)
             .map(|_| {
                 let m = m.clone();
-                tokio::spawn(async move { m.call(cmd::BIG_REPLY, &ms(4096), soon()).await })
+                tokio::spawn(async move { m.call(cmd::BIG_REPLY, &ms(chibio_cq::wire::MAX_REPLY_BODY as u32), soon()).await })
             })
             .collect();
         // Let every task send; the server is held, so no reply comes yet.

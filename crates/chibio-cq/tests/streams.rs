@@ -36,7 +36,7 @@ fn slow_listener_is_disconnected() {
     let h = Harness::with(|b, _| b.stream_buffer(16 * 1024));
     let mut l = CqListen::connect(&h.path(), &opts("slow-web"), cmd::LISTEN, b"").unwrap();
     let sink = wait_sink(&h);
-    let item = vec![3u8; 8 * 1024];
+    let item = vec![3u8; chibio_cq::MAX_REPLY_BODY];
     let mut pushed = 0;
     let err = loop {
         match sink.push(&item) {

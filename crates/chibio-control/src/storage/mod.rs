@@ -5,7 +5,7 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | [`db`] | the experiment database `experiment.sqlite`: `SupervisorDb`, `ReactorDb` (records + checkpoint in one transaction), `DbReader` |
+//! | [`db`] | the experiment database `experiment.sqlite`: `ManagerDb`, `ReactorDb` (records + checkpoint in one transaction), `DbReader` |
 //! | [`experiment`] | `ExperimentStore`: experiment folders and metadata (in the database), the current-experiment pointer (JSON), the durability tick |
 //! | [`io`] | `Io`: atomic file writes (the pointer, CSV exports), with crash injection for tests |
 //! | [`layout`] | `Layout`: paths under the data root |
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 pub use chibio_store_read::corrections;
 pub use chibio_store_read::{ClockCorrections, CorrectedTime, TimeState};
 pub use db::DbError;
-pub use experiment::{CurrentExperiment, ExperimentStore};
+pub use experiment::{CurrentExperiment, ExperimentStore, Listed, NewExperiment};
 pub use export::export_csv;
 pub use io::Io;
 pub use layout::Layout;

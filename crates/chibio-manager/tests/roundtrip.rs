@@ -171,7 +171,6 @@ fn reactor_control_every_method() {
     assert_eq!(client.manual_keepalive(d(), sess.clone()).unwrap(), vec!["heater".to_string()]);
     client.release_manual(d(), sess, "heater".into()).unwrap();
     assert_eq!(client.script_state(d(), "thermostat".into()).unwrap(), script_state_map());
-    assert_eq!(client.lifecycle_state(d()).unwrap().generation, Some(7));
     client.activate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_all(d()).unwrap();
@@ -182,7 +181,6 @@ fn reactor_control_every_method() {
     let calls = rc.beh.calls();
     assert_eq!(calls[0], "ping");
     assert!(calls.contains(&"set_value var/thermostat.target String(\"sträng \\\"q\\\"\")".to_string()));
-    assert!(calls.contains(&"lifecycle_state".to_string()));
     assert!(calls.contains(&"activate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_script thermostat".to_string()));
     assert!(calls.contains(&"deactivate_all".to_string()));
@@ -198,44 +196,18 @@ fn supervisor_every_method() {
     let _m = h.start_manager();
     let client = h.control();
     let id = m0();
-    let ce = CreateExperiment { name: "test run".into(), confirm_time: Some(EpochMs(5)), default_config: Some(RunConfig::standard()) };
-    let er = ExportRequest { experiment: Some("exp".into()), devices: Some(vec![m0(), m2()]) };
-    let er2 = ExportRequest { experiment: None, devices: None };
     assert_eq!(client.rescan().unwrap(), device_summaries());
     client.restart_reactor(id.clone()).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
     assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).unwrap(), time_status());
-    client.set_reactor_name(id.clone(), Some("Reactor 1".into())).unwrap();
-    client.set_reactor_name(id.clone(), None).unwrap();
-    assert_eq!(client.create_experiment(ce.clone()).unwrap(), experiment_info(true));
-    assert_eq!(client.current_experiment().unwrap(), Some(experiment_info(true)));
-    assert_eq!(client.list_experiments().unwrap(), vec![experiment_info(true), experiment_info(false)]);
-    assert_eq!(client.end_experiment().unwrap(), experiment_info(false));
-    let n = client.set_experiment_notes(None, "a note".into()).unwrap();
-    assert_eq!(n.file.notes, "a note");
-    assert!(n.current);
-    let n = client.set_experiment_notes(Some("old".into()), "b".into()).unwrap();
-    assert!(!n.current);
-    let out = client.export_csv(er.clone()).unwrap();
-    assert_eq!(out, ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 });
-    client.export_csv(er2.clone()).unwrap();
-    assert_eq!(client.library().unwrap(), library_entries());
-    assert_eq!(client.script_info("std/thermostat.rhai".into()).unwrap(), script_info());
-    assert!(matches!(client.script_info("nope".into()), Err(ControlError::NotFound { .. })));
-    client.delete_experiment("old".into()).unwrap();
-    assert_eq!(client.experiment_state(Some("exp".into())).unwrap(), experiment_state());
     client.reset_fault(id.clone()).unwrap();
     client.reset_heater_lock(id.clone()).unwrap();
 
     let calls = sup.beh.calls();
     assert!(calls.contains(&format!("restart_reactor {id}")));
     assert!(calls.contains(&"confirm_time EpochMs(1796743800000)".to_string()));
-    assert!(calls.contains(&format!("set_reactor_name {id} Some(\"Reactor 1\")")));
-    assert!(calls.contains(&format!("create_experiment {ce:?}")));
-    assert!(calls.contains(&format!("export_csv {er:?}")));
-    assert!(calls.contains(&format!("export_csv {er2:?}")));
-    assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    assert_eq!(calls.len(), 21);
+    // (The manager's own presence_ping at its start may be among them.)
+    assert_eq!(calls.iter().filter(|c| *c != "presence_ping").count(), 6, "{calls:?}");
 }
 
 #[test]

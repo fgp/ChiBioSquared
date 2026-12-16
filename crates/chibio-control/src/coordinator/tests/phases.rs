@@ -84,7 +84,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
     let st = db_state(&rig);
     let entries: Vec<Entry> =
         st.into_iter().filter(|(k, _)| !k.starts_with("status/")).map(|(k, v)| Entry::set(k, v)).collect();
-    let chunks = |g: u64| crate::coordinator::resume_chunks(&rig.exp.folder, g, entries.clone(), 400).unwrap();
+    let chunks = |g: u64| chibio_cq::batch::resume_chunks(&rig.exp.folder, g, entries.clone(), 400).unwrap();
     let n = chunks(0).len() as u32;
     assert!(n >= 3, "{n} chunks");
     let c = rig.coordinator();

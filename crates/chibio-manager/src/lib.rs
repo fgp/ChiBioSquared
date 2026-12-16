@@ -8,10 +8,10 @@
 //!
 //! | Socket | Service | Behind it |
 //! |---|---|---|
-//! | `control.json.sock` | [`api::ControlApi`] | the supervisor's calls (forwarded) and the manager's own ([`local`]) |
+//! | `control.json.sock` | [`api::ControlApi`] | the supervisor's calls (forwarded) and the manager's own ([`local`], [`lifecycle`]) |
 //! | `hal.json.sock` | [`api::HalApi`] | the HAL, without `health` (the supervisor's only) |
 //! | `reactors.json.sock` | [`api::ReactorsApi`] | every reactor, the device as first argument |
-//! | `manager.sock` (cq) | [`server::CqOps`] | the supervisor's presence notices and `ping` |
+//! | `manager.sock` (cq) | [`server::CqOps`] | the supervisor's presence notices (each starts the device's join sequence) and `ping` |
 //!
 //! The same crate gives the clients their async tarpc clients
 //! ([`api::AsyncControlClient`], [`api::AsyncHalClient`],
@@ -22,7 +22,8 @@
 //! |---|---|
 //! | [`api`] | the tarpc services and clients, expanded from the command queue's tables |
 //! | [`forward`] | the cq side: one `CqMux` per target, the in-flight limit, the urgent lane |
-//! | [`local`] | the manager's own calls (`sysconfig`, `scripts`, …; interim `reactors`, `health`) |
+//! | [`lifecycle`] | the experiment lifecycle (create, end, cleanup, …) and the reactors' joins |
+//! | [`local`] | the manager's own calls (the lifecycle's rows, `sysconfig`, `scripts`, …; interim `reactors`, `health`) |
 //! | [`server`] | starting and stopping the manager: listeners, runtime, presence |
 //! | [`client`] | the reconnecting tarpc link of the clients |
 //! | [`facade`] | blocking facades implementing `ControlService`, `ReactorControl`, `Controller` … |
@@ -32,6 +33,7 @@ pub mod api;
 pub mod client;
 pub mod facade;
 pub mod forward;
+pub mod lifecycle;
 pub mod local;
 pub mod runtime;
 pub mod server;

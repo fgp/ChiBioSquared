@@ -16,7 +16,7 @@ use chibio_api::vars::Value;
 use chibio_clock::SystemClock;
 use chibio_cq::Server;
 use chibio_cq::services::datalogger::{ReactorDatalogger, socket_path};
-use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish};
 use serde_json::Value as Json;
@@ -54,7 +54,7 @@ fn create_db(cfg: &DataloggerConfig, folder: &str) {
         notes: String::new(),
         default_config: None,
     };
-    drop(SupervisorDb::create(&p, &meta, &[]).unwrap());
+    drop(ManagerDb::create(&p, &meta, &[], &[]).unwrap());
 }
 
 /// A data root with the current experiment `FOLDER` (and an older one),

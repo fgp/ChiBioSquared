@@ -401,34 +401,12 @@ fn supervisor_every_method() {
     client.restart_reactor(&id).unwrap();
     assert_eq!(client.time_status().unwrap(), time_status());
     assert_eq!(client.confirm_time(EpochMs(1_796_743_800_000)).unwrap(), time_status());
-    client.set_reactor_name(&id, Some("Reactor 1".into())).unwrap();
-    client.set_reactor_name(&id, None).unwrap();
-    let ce = CreateExperiment { name: "test run".into(), confirm_time: Some(EpochMs(5)), default_config: Some(RunConfig::standard()) };
-    assert_eq!(client.create_experiment(ce.clone()).unwrap(), experiment_info(true));
-    assert_eq!(client.current_experiment().unwrap(), Some(experiment_info(true)));
-    assert_eq!(client.list_experiments().unwrap(), vec![experiment_info(true), experiment_info(false)]);
-    assert_eq!(client.end_experiment().unwrap(), experiment_info(false));
-    let n = client.set_experiment_notes(None, "a note".into()).unwrap();
-    assert!(n.current && n.file.notes == "a note");
-    let er = ExportRequest { experiment: Some("exp".into()), devices: Some(vec![m0(), m2()]) };
-    assert_eq!(client.export_csv(er.clone()).unwrap(), ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 });
-    client.delete_experiment("old".into()).unwrap();
-    assert_eq!(client.experiment_state(Some("exp".into())).unwrap(), experiment_state());
     client.reset_fault(&id).unwrap();
     client.reset_heater_lock(&id).unwrap();
-    assert_eq!(client.library().unwrap(), library_entries());
-    assert_eq!(client.script_info("std/thermostat.rhai").unwrap(), script_info());
-    let e = client.script_info("nope").unwrap_err();
-    assert!(matches!(e, ControlError::NotFound { .. }), "{e:?}");
-
     let calls = fake.beh.calls();
     assert!(calls.contains(&format!("restart_reactor {id}")));
     assert!(calls.contains(&"presence_ping".to_string()), "{calls:?}");
-    assert!(calls.contains(&format!("create_experiment {ce:?}")));
-    assert!(calls.contains(&format!("export_csv {er:?}")));
-    assert!(calls.contains(&"set_experiment_notes None \"a note\"".to_string()));
-    assert!(calls.contains(&"script_info std/thermostat.rhai".to_string()));
-    assert_eq!(calls.len(), 20);
+    assert_eq!(calls.len(), 7);
 }
 
 // ---------------------------------------------------------------------
@@ -691,15 +669,15 @@ fn tables_expand_again_in_another_crate() {
     for row in [(4, "lifecycle_state"), (10, "set_value"), (20, "join"), (27, "resume"), (28, "run"), (29, "stop")] {
         assert!(reactor_names::NAMES.contains(&row), "{row:?}");
     }
-    assert_eq!(supervisor_names::NAMES.len(), 18);
-    assert!(supervisor_names::NAMES.contains(&(31, "script_info")));
+    assert_eq!(supervisor_names::NAMES.len(), 7);
+    assert!(supervisor_names::NAMES.contains(&(5, "time_status")));
     assert!(supervisor_names::NAMES.contains(&(40, "presence_ping")));
     assert_eq!(hal::lanes(), Vec::<&str>::new());
     assert_eq!(reactor::lanes(), vec!["api", "lifecycle", "measure"]);
-    assert_eq!(supervisor::lanes(), vec!["api", "experiment"]);
+    assert_eq!(supervisor::lanes(), vec!["api"]);
     assert_eq!(hal::scan::DEADLINE, Duration::from_secs(60));
     assert_eq!(reactor::deactivate_all::DEADLINE, Duration::from_secs(120));
-    assert_eq!(supervisor::export_csv::DEADLINE, Duration::from_secs(120));
+    assert_eq!(supervisor::rescan::DEADLINE, Duration::from_secs(60));
 }
 
 // ---------------------------------------------------------------------

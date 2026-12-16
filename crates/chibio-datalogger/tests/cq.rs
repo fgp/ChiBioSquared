@@ -20,7 +20,7 @@ use chibio_cq::services::datalogger::{
     socket_path,
 };
 use chibio_cq::{Server, sock};
-use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use chibio_store_read::{DbReader, ExperimentMeta};
 
@@ -38,6 +38,7 @@ fn meta() -> ExperimentMeta {
         name: "test".into(),
         created: EpochMs(1_796_800_000_000),
         created_clock: ClockTrust::UserConfirmed,
+        ending: None,
         ended: None,
         notes: String::new(),
         default_config: None,
@@ -56,7 +57,7 @@ fn data_root(dir: &Path) -> DataloggerConfig {
     let cfg = DataloggerConfig::new(dir.join("data"));
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(SupervisorDb::create(&p, &meta(), &[]).unwrap());
+    drop(ManagerDb::create(&p, &meta(), &[], &[]).unwrap());
     cfg
 }
 
@@ -69,8 +70,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with(|_| {})
+    }
+
+    /// A rig whose configuration `edit` changes.
+    fn with(edit: impl FnOnce(&mut DataloggerConfig)) -> Rig {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = data_root(tmp.path());
+        let mut cfg = data_root(tmp.path());
+        edit(&mut cfg);
         let ds = Datalogger::new(SystemClock::shared(), cfg.clone());
         let mut r = Rig { tmp, cfg, ds, server: None };
         r.start();
@@ -356,6 +363,31 @@ fn events_dropped_beyond_the_cap_are_reported_with_their_count() {
     drop(server);
 }
 
+/// Soak finding (WP13b3): a reactor killed right after a checkpoint with
+/// changes, while the last periodic commit is long ago. The end of its
+/// connections commits its last consistent state at once, without a
+/// `flush` and without waiting for the next periodic commit.
+#[test]
+fn the_end_of_a_crashed_senders_connection_commits_its_last_checkpoint_at_once() {
+    let rig = Rig::with(|c| c.commit_interval = Duration::from_secs(600));
+    let s = rig.stream(&format!("reactor-{DEV}"), true);
+    let full = run_keys(1);
+    // The first start's commit checkpoint is committed at once.
+    let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(10)], checkpoint: commit(), ..Batch::default() };
+    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Reconnected);
+    wait_until("the commit checkpoint committed", || rig.stored().get("var/s.x") == Some(&PlainValue::Int(1)));
+    // A change and a plain checkpoint: held until the next periodic commit.
+    let b = Batch { entries: vec![Entry::set("var/s.x", 2i64).at(11)], checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
+    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Live);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.stored()["var/s.x"], PlainValue::Int(1), "not committed before the connection ends");
+    // The process dies: its connection ends.
+    s.disconnect();
+    wait_until("the last checkpoint committed at the connection's end", || {
+        rig.stored().get("var/s.x") == Some(&PlainValue::Int(2))
+    });
+}
+
 #[test]
 fn flush_answers_with_a_sender_that_keeps_sending() {
     let rig = Rig::new();
@@ -499,7 +531,7 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     let marks: i64 = c.query_row("SELECT count(*) FROM clean_stop", [], |r| r.get(0)).unwrap();
     assert_eq!(marks, 1, "every stream ended: the clean-stop mark");
     // The experiment ends; a restarted datalogger doesn't reopen it.
-    SupervisorDb::open(&cfg.db_path(FOLDER)).unwrap().end(EpochMs(1_796_800_100_000)).unwrap();
+    ManagerDb::open(&cfg.db_path(FOLDER)).unwrap().end(EpochMs(1_796_800_100_000)).unwrap();
     let mut proc = spawn_binary(tmp.path(), &cfg);
     wait_until("the binary to serve", || client.health().is_ok());
     assert!(client.open_experiment(FOLDER).is_err());

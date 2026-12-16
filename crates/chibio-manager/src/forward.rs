@@ -2,7 +2,9 @@
 //! for every forwarded call, [`Forwarder::call`].
 //!
 //! * **Targets.** The HAL (`hal.ext.sock`), the supervisor
-//!   (`control.ext.sock`) and each reactor (`reactor-<id>.ext.sock`), each
+//!   (`control.ext.sock`), the datalogger (`datalogger.ext.sock`: the
+//!   manager's own `open_experiment`, `close_experiment`, `flush`) and each
+//!   reactor (`reactor-<id>.ext.sock`), each
 //!   reached over a multiplexed [`CqMux`] connection, made at the first
 //!   call and again after it ended.
 //! * **The in-flight limit.** At most [`MAX_IN_FLIGHT_PER_TARGET`] ordinary
@@ -25,7 +27,9 @@ use std::sync::{Arc, Mutex};
 
 use chibio_api::ids::DeviceId;
 use chibio_cq::service::{CqCallError, TransportError};
-use chibio_cq::services::{hal as hal_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+use chibio_cq::services::{
+    datalogger as datalogger_wire, hal as hal_wire, reactor as reactor_wire, supervisor as supervisor_wire,
+};
 use chibio_cq::{CqError, CqMux, MethodKind, MonoNs};
 use tokio::sync::Semaphore;
 
@@ -66,6 +70,7 @@ pub fn is_urgent(kind: MethodKind, method: &str, marked: &[&str]) -> bool {
 pub enum Target {
     Hal,
     Supervisor,
+    Datalogger,
     Reactor(DeviceId),
 }
 
@@ -74,6 +79,7 @@ impl fmt::Display for Target {
         match self {
             Target::Hal => f.write_str("the HAL"),
             Target::Supervisor => f.write_str("the supervisor"),
+            Target::Datalogger => f.write_str("the datalogger"),
             Target::Reactor(d) => write!(f, "the reactor of {d}"),
         }
     }
@@ -84,6 +90,7 @@ impl Target {
         match self {
             Target::Hal => hal_wire::ext_socket_path(dir),
             Target::Supervisor => supervisor_wire::ext_socket_path(dir),
+            Target::Datalogger => datalogger_wire::ext_socket_path(dir),
             Target::Reactor(d) => reactor_wire::ext_socket_path(dir, d),
         }
     }
@@ -92,6 +99,7 @@ impl Target {
         match self {
             Target::Hal => hal_wire::SERVICE,
             Target::Supervisor => supervisor_wire::SERVICE,
+            Target::Datalogger => datalogger_wire::SERVICE,
             Target::Reactor(_) => reactor_wire::SERVICE,
         }
     }

@@ -14,6 +14,8 @@ chibio-script = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
 chibio-datalogger = { workspace = true }
 chibio-hal-core = { workspace = true }
+# The experiment calls (`ControlClient`).
+chibio-manager = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
 chibio-sim = { workspace = true }

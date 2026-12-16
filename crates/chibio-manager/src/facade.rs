@@ -69,7 +69,7 @@ impl ReactorControl for DeviceReactor {
         self.client.script_state(self.d(), script.to_string())
     }
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
-        self.client.lifecycle_state(self.d())
+        Err(stack_only("lifecycle_state"))
     }
     fn join(&self, _request: JoinRequest) -> ControlResult<()> {
         Err(stack_only("join"))

@@ -10,7 +10,7 @@
 //! write of their own (a script's timers, last runs and active flag, the
 //! status) take theirs while the reader holds their structure's lock (the
 //! slot's timers lock; the status: when read, and an out-of-order read is
-//! corrected by the next one, within [`CHECKPOINT_DELAY`]).
+//! corrected by the next one, within the reactor's `CHECKPOINT_DELAY`).
 //!
 //! [`View`] remembers what was last seen per key: the value with the
 //! highest version so far (a stale read from a slower thread, with a
@@ -20,8 +20,6 @@
 //! comparison, is shared. Metadata goes with the first entry of a key and
 //! when it changes; a thread's full state after a (re)connect carries it
 //! for every key.
-//!
-//! [`CHECKPOINT_DELAY`]: super::sink::CHECKPOINT_DELAY
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,8 +30,11 @@ use chibio_api::vars::{VarMeta, VarName};
 /// A key's current value, metadata and version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyValue {
+    /// The value.
     pub value: PlainValue,
+    /// Its metadata.
     pub meta: Meta,
+    /// Its version ([`next_version`]).
     pub version: u64,
 }
 
@@ -53,6 +54,7 @@ pub enum Source {
 }
 
 impl Source {
+    /// The structure of `key`.
     pub fn of(key: &str) -> Source {
         if key.starts_with("var/") {
             Source::Store
@@ -73,6 +75,7 @@ impl Source {
 /// found missing is removed at. A structure not read removes nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Collected {
+    /// The keys read, with their values.
     pub keys: BTreeMap<String, KeyValue>,
     /// `(source, script)` → the version of the read.
     pub read_at: BTreeMap<(Source, Option<String>), u64>,
@@ -108,6 +111,7 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The whole view.
     pub fn all() -> Scope {
         Scope { all: true, ..Scope::default() }
     }
@@ -128,6 +132,7 @@ impl Scope {
         keys::var_name(key).is_some_and(|n| self.vars.iter().any(|v| v.as_str() == n))
     }
 
+    /// Covers no key.
     pub fn is_empty(&self) -> bool {
         !self.all && self.script.is_none() && self.vars.is_empty()
     }

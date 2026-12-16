@@ -73,7 +73,7 @@ fn script_calls_against_the_library_and_an_experiment() {
     };
     assert!(!c.validate_config(None, od_alone).unwrap().errors.is_empty(), "turbidostat needs od");
 
-    // An experiment, created as the supervisor creates one.
+    // An experiment in place, current (as the lifecycle makes one).
     let lib = chibio_script::library::ScriptLibrary::new(h.data.path().join("scripts"));
     let store = chibio_control::storage::ExperimentStore::new(
         chibio_control::storage::Layout::new(h.data.path()),
@@ -82,22 +82,17 @@ fn script_calls_against_the_library_and_an_experiment() {
     );
     let file = store
         .create_experiment(
-            "manager test",
-            chibio_api::EpochMs(1_796_743_800_000),
-            chibio_api::time::ClockTrust::Synced,
-            BTreeMap::new(),
+            &chibio_control::storage::NewExperiment::named(
+                "manager test",
+                chibio_api::EpochMs(1_796_743_800_000),
+                chibio_api::time::ClockTrust::Synced,
+            ),
             lib.roots(),
             &|root, path| lib.describe(root, path),
         )
         .unwrap();
+    store.set_current(&file.folder, chibio_api::EpochMs(1_796_743_800_000)).unwrap();
     let path = chibio_control::storage::Layout::new(h.data.path()).experiment_dir(&file.folder);
-    *sup.exp.lock().unwrap() = Some(ExperimentInfo {
-        db_path: store.db_path(&file.folder).display().to_string(),
-        path: path.display().to_string(),
-        current: true,
-        file: file.clone(),
-    });
-
     let cfg = c.experiment_config(None).unwrap();
     assert_eq!(cfg.folder, path.display().to_string());
     assert_eq!(cfg.scripts_dir, path.join("scripts").display().to_string());
@@ -159,7 +154,8 @@ fn interim_reactors_and_health() {
     assert_eq!(by.len(), 4, "{list:?}");
     let e = by[&m0()];
     assert_eq!(e.process, ProcessState::Running { pid: ping_info().pid });
-    assert_eq!((e.slot, e.hal_state, e.name.as_deref()), (Some(Slot::M0), DeviceState::Ready, Some("Reactor 1")));
+    // No experiment: no names.
+    assert_eq!((e.slot, e.hal_state, e.name.as_deref()), (Some(Slot::M0), DeviceState::Ready, None));
     assert_eq!(e.socket, chibio_cq::services::reactor::ext_socket_path(h.dir.path(), &m0()).display().to_string());
     assert_eq!(by[&m2()].process, ProcessState::Stopped);
     assert_eq!(by[&m2()].hal_state, DeviceState::Faulted);
@@ -172,7 +168,7 @@ fn interim_reactors_and_health() {
     assert_eq!((hh.bus, hh.slots.len()), (hal_health().bus, hal_health().slots.len() * (Slot::ALL.len() + 1)));
     assert_eq!(health.hal_process, ProcessState::Running { pid: 0 });
     assert_eq!(health.time, time_status());
-    assert_eq!(health.experiment, Some(experiment_info(true)));
+    assert_eq!(health.experiment, None);
     assert_eq!(health.reactors.len(), 4);
 
     // The HAL down: the summary says so, the rest still answers.

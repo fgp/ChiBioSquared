@@ -323,10 +323,14 @@ pub struct ExperimentFile {
     pub created: EpochMs,
     /// How the creation time was trusted.
     pub created_clock: ClockTrust,
-    /// Devices that have joined (started at least once), in join order.
+    /// The member devices (the `members` table), in the order they were
+    /// added; a device stays a member until the end (no leave).
     pub devices: Vec<DeviceId>,
     /// Optional readable names. UI and CSV only; never used in paths.
     pub reactor_names: BTreeMap<DeviceId, String>,
+    /// The "ending" mark (proposal 6.2): set first by `end_experiment`;
+    /// from then on no reactor joins the experiment.
+    pub ending: Option<EpochMs>,
     /// Set when the experiment was ended.
     pub ended: Option<EpochMs>,
     /// Free-text notes (at most 64 KiB). Empty if none.

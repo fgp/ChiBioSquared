@@ -13,13 +13,10 @@ use chibio_api::data::{Record, RecordBody, events};
 use chibio_api::ids::DeviceId;
 use chibio_api::stream::keys;
 use chibio_api::vars::{Value, VarKind, VarMeta, VarName};
-use serde::{Deserialize, Serialize};
 
 use super::ClockCorrections;
 use super::db::DbReader;
 use chibio_store_read::DbError;
-
-use crate::runtime::ScriptInfo;
 
 /// A database error as the API reports it.
 fn err(e: DbError) -> ControlError {
@@ -29,24 +26,6 @@ fn err(e: DbError) -> ControlError {
         DbError::Timeout(d) => ControlError::Timeout { message: format!("query timed out after {d:?}") },
         e => ControlError::Io { message: e.to_string() },
     }
-}
-
-/// What the `joined` event says about each script besides its hash.
-#[derive(Serialize, Deserialize)]
-struct Described {
-    title: Option<String>,
-    description: Option<String>,
-    vars: Vec<VarMeta>,
-}
-
-/// The `info` field of the `joined` event.
-pub fn describe(infos: &[ScriptInfo]) -> serde_json::Value {
-    let one = |i: &ScriptInfo| Described {
-        title: i.decl.title.clone(),
-        description: i.decl.description.clone(),
-        vars: i.decl.vars.iter().filter(|m| m.kind != VarKind::Event).cloned().collect(),
-    };
-    infos.iter().map(|i| (i.name.clone(), serde_json::json!(one(i)))).collect::<serde_json::Map<_, _>>().into()
 }
 
 /// The saved state of `device`; no scripts if it did not join. The scripts
@@ -75,20 +54,22 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
             states.entry(script.to_string()).or_default().insert(field.to_string(), e.value.to_json());
         }
     }
-    let mut described = serde_json::Map::new();
-    for r in &records {
-        if let Some((events::JOINED, data)) = event(r)
-            && let Some(info) = data["info"].as_object()
-        {
-            described = info.clone();
-        }
-    }
+    // The declarations as parsed at the copy, by path.
+    let described: BTreeMap<String, chibio_api::control::ScriptInfo> = db
+        .experiment_scripts()
+        .map_err(err)?
+        .into_iter()
+        .filter_map(|f| f.info.ok().map(|i| (f.path, i)))
+        .collect();
     let mut out: Vec<ExperimentScript> = scripts
         .into_iter()
         .map(|s| {
-            let d: Option<Described> = described.remove(&s.name).and_then(|v| serde_json::from_value(v).ok());
-            let (title, description, metas) = match d {
-                Some(d) => (d.title, d.description, d.vars),
+            let (title, description, metas) = match described.get(&s.path) {
+                Some(d) => (
+                    Some(d.title.clone()),
+                    Some(d.description.clone()),
+                    d.exports.iter().filter(|m| m.kind != VarKind::Event).cloned().collect(),
+                ),
                 None => (None, None, Vec::new()),
             };
             ExperimentScript {

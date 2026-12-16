@@ -25,6 +25,7 @@ pub(crate) fn meta() -> ExperimentMeta {
         name: "test".into(),
         created: EpochMs(1_796_800_000_000),
         created_clock: ClockTrust::UserConfirmed,
+        ending: None,
         ended: None,
         notes: String::new(),
         default_config: None,
@@ -57,11 +58,11 @@ pub(crate) fn script_files() -> Vec<ScriptFile> {
 }
 
 /// A database as the supervisor creates it, with [`script_files`].
-pub(crate) fn create_db(p: &Path) -> SupervisorDb {
-    SupervisorDb::create(p, &meta(), &script_files()).unwrap()
+pub(crate) fn create_db(p: &Path) -> ManagerDb {
+    ManagerDb::create(p, &meta(), &script_files(), &[]).unwrap()
 }
 
-pub(crate) fn new_db(dir: &Path) -> (PathBuf, SupervisorDb) {
+pub(crate) fn new_db(dir: &Path) -> (PathBuf, ManagerDb) {
     let p = db_path(dir);
     let s = create_db(&p);
     (p, s)
@@ -105,7 +106,7 @@ fn create_open_and_header() {
     let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     assert_eq!(ps, schema::PAGE_SIZE as i64);
     assert!(!tmp.path().join("experiment.sqlite.tmp").exists());
-    assert!(matches!(SupervisorDb::create(&p, &meta(), &[]), Err(DbError::AlreadyExists(_))));
+    assert!(matches!(ManagerDb::create(&p, &meta(), &[], &[]), Err(DbError::AlreadyExists(_))));
     // The copy of the library as recorded at the creation, declarations and
     // load errors included, by path.
     let r = DbReader::open(&p).unwrap();
@@ -116,7 +117,7 @@ fn create_open_and_header() {
     assert_eq!(hashes["std/cycle.rhai"], expected[1].sha256);
     assert_eq!(hashes.len(), 2);
     drop(s);
-    let s = SupervisorDb::open(&p).unwrap();
+    let s = ManagerDb::open(&p).unwrap();
     assert_eq!(s.experiment().unwrap().name, "test");
     assert!(matches!(ExperimentDb::open(&tmp.path().join("nope.sqlite")), Err(DbError::NotFound(_))));
 }
@@ -137,14 +138,14 @@ fn foreign_and_unknown_versions_are_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let other = tmp.path().join("other.sqlite");
     Connection::open(&other).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
-    assert!(matches!(SupervisorDb::open(&other), Err(DbError::NotExperimentDb { .. })));
+    assert!(matches!(ManagerDb::open(&other), Err(DbError::NotExperimentDb { .. })));
     assert!(matches!(ExperimentDb::open(&other), Err(DbError::NotExperimentDb { .. })));
     assert!(matches!(DbReader::open(&other), Err(DbError::NotExperimentDb { .. })));
 
     let (p, s) = new_db(tmp.path());
     s.connection().pragma_update(None, "user_version", schema::SCHEMA_VERSION + 1).unwrap();
     drop(s);
-    assert!(matches!(SupervisorDb::open(&p), Err(DbError::UnsupportedVersion { .. })));
+    assert!(matches!(ManagerDb::open(&p), Err(DbError::UnsupportedVersion { .. })));
     assert!(matches!(ExperimentDb::open(&p), Err(DbError::UnsupportedVersion { .. })));
 }
 

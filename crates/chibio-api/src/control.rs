@@ -902,6 +902,56 @@ pub struct CreateExperiment {
     pub confirm_time: Option<EpochMs>,
     /// See [`ExperimentFile::default_config`].
     pub default_config: Option<RunConfig>,
+    /// The chosen devices with the scripts of their first start
+    /// (proposal 6.2); the manager adds the hashes from the experiment's
+    /// copy of the library.
+    #[serde(default)]
+    pub members: Vec<MemberSpec>,
+}
+
+/// A member of an experiment (`create_experiment`, `add_device`): the
+/// device and the scripts of its first start, and which of them to
+/// activate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemberSpec {
+    pub device: DeviceId,
+    pub scripts: Vec<ScriptSpec>,
+    #[serde(default)]
+    pub activate: Vec<String>,
+}
+
+/// `cleanup(experiment, action)` of a half-created or half-ended
+/// experiment (proposal 6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupAction {
+    /// Completes the cut-off operation (create's steps 2–4, or the rest of
+    /// the end).
+    Finish,
+    /// Deletes a half-created experiment (refused for a half-ended one).
+    Discard,
+}
+
+/// How an experiment stands (`experiments()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperimentCondition {
+    /// Ended and not current.
+    Complete,
+    /// The current experiment.
+    Current,
+    /// A temporary folder, or an experiment without an end that isn't
+    /// current.
+    HalfCreated,
+    /// With the "ending" mark and no end, or ended but still current.
+    HalfEnded,
+}
+
+/// One experiment in `experiments()`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentEntry {
+    pub info: ExperimentInfo,
+    pub condition: ExperimentCondition,
 }
 
 /// Arguments of [`ControlService::export_csv`].
@@ -996,7 +1046,8 @@ pub struct ExportResult {
 // ControlService
 // ---------------------------------------------------------------------------
 
-/// The supervisor's API (docs/design.md, "Supervisor"), used by the web service and `chibioctl`.
+/// The supervisor's calls (docs/rpc-methods.md, "Supervisor", phase B):
+/// the manager forwards them; the experiment lifecycle is the manager's.
 pub trait ControlService: Send + Sync {
     /// HAL scan now; spawns processes for new devices. Deadline 60 s.
     fn rescan(&self) -> ControlResult<Vec<DeviceSummary>>;
@@ -1016,60 +1067,6 @@ pub trait ControlService: Send + Sync {
     /// `UserConfirmed`; reactor processes compute and record the gap
     /// correction. Rejects implausible times (`InvalidArgument`).
     fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus>;
-
-    /// Sets (or with `None` clears) a reactor's readable name in the current
-    /// experiment (`NoExperiment` otherwise). 1–40 printable characters.
-    fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()>;
-
-    /// Creates the experiment folder with a copy of the whole script library
-    /// (`<folder>/scripts/`, synced; the database records each file's path
-    /// and SHA-256) and its database, writes
-    /// `state/current_experiment.json` and tells every reactor process
-    /// (`join_experiment`). Fails with `ExperimentActive` if one is current,
-    /// `ClockUnconfirmed` if the time is unconfirmed and not given.
-    fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo>;
-
-    fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>>;
-
-    /// All experiments under `experiments/`, newest first.
-    fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>>;
-
-    /// Ends the current experiment: `leave_experiment` on every reactor
-    /// (stop, final checkpoint, flush), mark `ended`, remove
-    /// `current_experiment.json`. Deadline 120 s.
-    fn end_experiment(&self) -> ControlResult<ExperimentInfo>;
-
-    /// Replaces the free-text notes of an experiment (`None` = the current
-    /// one, `NoExperiment` if there is none; otherwise a folder name,
-    /// `NotFound` if unknown). At most 64 KiB of UTF-8 (`InvalidArgument`
-    /// beyond); an empty text clears them. Allowed while the experiment is
-    /// current and after it ended. Returns the updated experiment.
-    fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo>;
-
-    /// Deletes a past experiment with all its data, for good. The current
-    /// experiment is refused (`InvalidState`).
-    fn delete_experiment(&self, experiment: String) -> ControlResult<()>;
-
-    /// Writes CSV exports into `<experiment>/export/` and returns the paths
-    /// (the web service streams the file; nothing large crosses the RPC).
-    fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult>;
-
-    /// The script library as paths (docs/rpc-methods.md, supervisor
-    /// `library`): the standard scripts first (in the order of
-    /// [`RunConfig::standard`]), then by path. Only paths, names and
-    /// modification times, so the answer stays small; the declarations are
-    /// in [`script_info`](Self::script_info).
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>>;
-
-    /// One library script's declarations (`path` as [`library`](Self::library)
-    /// lists it). A script that does not load is not an error: its
-    /// [`ScriptInfo::error`] says why. `NotFound` for a path that is not a
-    /// script of the library, `InvalidArgument` for one that leaves it.
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo>;
-
-    /// The state of an experiment (`None` = the current one), from its
-    /// database: up to a flush interval behind running reactors.
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState>;
 
     /// Passes through `HalAdmin::reset_fault`.
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()>;

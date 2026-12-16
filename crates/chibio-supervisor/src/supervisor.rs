@@ -1,9 +1,7 @@
 //! The supervisor proper (proposal 7; docs/design.md, "Supervisor"): it
 //! starts, stops and watches the processes and keeps the clock trust. Its
 //! process management holds no experiment state: it starts a reactor
-//! process for every present device. Phase A's experiment lifecycle is
-//! kept apart, in [`crate::experiment`], as the interim caller of the
-//! reactors until WP13b3.
+//! process for every present device; the experiments are the manager's.
 //!
 //! # Threads
 //! * **sup-hal** — spawns `chibio-hal`, waits until it answers, watches
@@ -28,12 +26,10 @@
 //! * **sup-presence** — sends the presence notices to the manager
 //!   ([`crate::presence`]).
 //! * **sup-time** — the clock trust state every 2 s (NTP flag, wall-clock
-//!   steps).
+//!   steps); every minute the newest commit time ([`newest_commit_wall`]).
 //! * **sup-publish** — the system state (`hal/…`, `system/…` keys) on
 //!   the data stream when it changes, polled every
 //!   [`SYSTEM_PUBLISH_INTERVAL`] ([`crate::publish`]).
-//! * **sup-experiment** — the interim experiment code
-//!   ([`crate::experiment`]).
 //!
 //! Every child gets the read end of the supervisor's pipe on fd 3
 //! (`chibio_cq::parent_pipe`): when the supervisor dies, they all shut
@@ -54,12 +50,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlResult, ControlService, CreateExperiment, ExperimentInfo, ExperimentState, ExportRequest,
-    ExportResult, LibraryEntry, Presence as PresenceState, ProcessState, ReactorControl, ReactorEntry, ScriptInfo,
+    ControlError, ControlResult, ControlService, Presence as PresenceState, ProcessState, ReactorControl, ReactorEntry,
 };
 use chibio_api::hal::{Controller, DeviceState, DeviceSummary, HalAdmin, HalError, HalHealth};
 use chibio_api::ids::DeviceId;
-use chibio_api::time::{ClockTrust, TimeStatus};
+use chibio_api::time::TimeStatus;
 use chibio_clock::{Clock, EpochMs, MAX_PLAUSIBLE_WALL, MIN_PLAUSIBLE_WALL};
 use chibio_cq::parent_pipe::ParentPipe;
 use chibio_cq::services::datalogger::{DataloggerClient, socket_path as datalogger_socket};
@@ -68,7 +63,6 @@ use chibio_cq::service::deadlines::LIVENESS;
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 
 use crate::children::{Backoff, Proc, end_leftover, proc_cmdline};
-use crate::experiment::Experiments;
 use crate::presence::Presence;
 use crate::trust::{ConfirmationFile, NtpProbe, TrustEvent, TrustTracker, boot_id};
 
@@ -77,9 +71,8 @@ const TICK: Duration = Duration::from_millis(250);
 /// The system state is looked at this often; what changed goes to the
 /// datalogger.
 pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
-/// Deadline of the datalogger's `open_experiment` / `close_experiment`
-/// (`close_experiment` commits what is held first).
-const DATALOGGER_OP_DEADLINE: Duration = Duration::from_secs(20);
+/// The newest commit time is looked at this often (the clock trust).
+const COMMIT_SCAN: Duration = Duration::from_secs(60);
 /// How long a reactor process gets to stop at the supervisor's stop (its
 /// own bound is 25 s).
 const REACTOR_STOP: Duration = Duration::from_secs(45);
@@ -151,8 +144,6 @@ pub struct Config {
     /// without `CAP_SYS_TIME`.
     pub set_system_clock: bool,
     pub rescan_interval: Duration,
-    /// Interval of the durability tick (`wal_checkpoint(PASSIVE)`).
-    pub wal_checkpoint_interval: Duration,
     pub ping_interval: Duration,
     /// Consecutive failed polls after which a running real-time child (the
     /// HAL, a reactor) is stopped.
@@ -368,8 +359,6 @@ pub struct Supervisor {
     /// The children's parent pipe (fd 3 in each).
     pipe: ParentPipe,
     presence: Presence,
-    /// Phase A's experiment lifecycle (interim, see [`crate::experiment`]).
-    pub(crate) exp: Experiments,
 }
 
 fn hal_err(e: HalError) -> ControlError {
@@ -377,31 +366,21 @@ fn hal_err(e: HalError) -> ControlError {
 }
 
 impl Supervisor {
-    /// Start-up steps that need no child: the interim experiment state (the
-    /// pointer repaired before any reactor reads it), the clock trust, the
-    /// parent pipe.
+    /// Start-up steps that need no child: the clock trust, the parent pipe.
     pub fn new(mut cfg: Config, clock: Arc<dyn Clock>) -> anyhow::Result<Arc<Supervisor>> {
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
         cfg.socket_dir = std::path::absolute(&cfg.socket_dir)?;
-        let (exp, newest) = Experiments::new(&cfg, clock.clone())?;
         // Clock trust: newest commit over all experiments, a confirmation
         // from this boot.
-        let confirmed = load_confirmation(&exp.confirmation_path());
+        let newest = newest_commit_wall(&cfg.data_dir);
+        let confirmed = load_confirmation(&confirmation_path(&cfg.data_dir));
         let mut tracker = TrustTracker::new(newest, confirmed);
         let ntp = NtpProbe::new(&cfg.ntp_flag, cfg.timedatectl);
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
         let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
         let stream = crate::publish::SystemStream::new(datalogger_socket(&cfg.socket_dir));
-        let datalogger = DataloggerClient::new(datalogger_socket(&cfg.socket_dir), "supervisor").with_options(
-            chibio_cq::service::CallOptions {
-                method_deadlines: ["open_experiment", "close_experiment"]
-                    .into_iter()
-                    .map(|m| (m.to_string(), DATALOGGER_OP_DEADLINE))
-                    .collect(),
-                ..Default::default()
-            },
-        );
+        let datalogger = DataloggerClient::new(datalogger_socket(&cfg.socket_dir), "supervisor");
         let pipe = ParentPipe::new().map_err(|e| anyhow::anyhow!("creating the parent pipe: {e}"))?;
         let presence = Presence::new(chibio_cq::services::manager::socket_path(&cfg.socket_dir));
         let now = Instant::now();
@@ -435,7 +414,6 @@ impl Supervisor {
             ds_started: AtomicBool::new(false),
             pipe,
             presence,
-            exp,
         });
         sup.log_trust_events(&events);
         let t = lock(&sup.trust).status(sup.clock.wall());
@@ -449,10 +427,6 @@ impl Supervisor {
 
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn sleep_tick(&self) {
-        std::thread::sleep(TICK);
     }
 
     /// Ends the processes an earlier supervisor left (outside systemd;
@@ -474,8 +448,6 @@ impl Supervisor {
         spawn_thread("sup-publish", move || s.publish_loop());
         let s = self.clone();
         spawn_thread("sup-time", move || s.time_loop());
-        let s = self.clone();
-        spawn_thread("sup-experiment", move || s.exp.run(&s));
     }
 
     /// The holders of the stack's sockets and lock files in our socket
@@ -617,10 +589,6 @@ impl Supervisor {
         ]
     }
 
-    pub(crate) fn ds_ready(&self) -> bool {
-        lock(&self.ds_child).ready
-    }
-
     fn ds_loop(self: Arc<Self>) {
         // Start order: the HAL first.
         while !self.stopping() && !self.hal_started.load(Ordering::SeqCst) {
@@ -643,9 +611,7 @@ impl Supervisor {
         let now = Instant::now();
         let poll_due = {
             let mut d = lock(&self.ds_child);
-            if d.reap("chibio-datalogger", now) {
-                *lock(&self.exp.opened) = None;
-            }
+            d.reap("chibio-datalogger", now);
             if d.proc.is_none() && now >= d.next_spawn {
                 let res = self.spawn_child("chibio-datalogger", &self.ds_args());
                 d.spawned("chibio-datalogger", res, now);
@@ -1007,11 +973,6 @@ impl Supervisor {
             .collect()
     }
 
-    /// The reactor processes that exist (answering or not yet).
-    pub(crate) fn live_reactors(&self) -> Vec<Arc<ReactorChild>> {
-        lock(&self.reactors).values().filter(|r| lock(&r.inner).proc.is_some()).cloned().collect()
-    }
-
     /// `presence_ping`: every running reactor's presence once more.
     fn presence_ping(&self) {
         let running = self.running_reactors();
@@ -1026,7 +987,12 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn time_loop(self: Arc<Self>) {
+        let mut last_scan = Instant::now();
         while !self.stopping() {
+            if last_scan.elapsed() >= COMMIT_SCAN {
+                last_scan = Instant::now();
+                self.note_commit_wall(newest_commit_wall(&self.cfg.data_dir));
+            }
             let ntp = self.ntp.synchronized();
             let ev = lock(&self.trust).update(ntp, self.clock.wall(), self.mono_ms());
             self.log_trust_events(&ev);
@@ -1039,14 +1005,9 @@ impl Supervisor {
         }
     }
 
-    /// The newest commit time of the current experiment (from the interim
-    /// experiment code).
+    /// The newest commit time over all experiments ([`newest_commit_wall`]).
     pub(crate) fn note_commit_wall(&self, newest: Option<EpochMs>) {
         lock(&self.trust).note_commit_wall(newest);
-    }
-
-    pub(crate) fn trust_now(&self) -> ClockTrust {
-        lock(&self.trust).trust()
     }
 
     fn log_trust_events(&self, ev: &[TrustEvent]) {
@@ -1093,9 +1054,9 @@ impl Supervisor {
         t.confirm_user(now, self.mono_ms());
         tracing::info!(confirmed = now.0, previous = before.0, delta_s = now.seconds_since(before), "time confirmed by the user");
         if let Some(b) = boot_id() {
-            let path = self.exp.confirmation_path();
+            let path = confirmation_path(&self.cfg.data_dir);
             let f = ConfirmationFile { boot_id: b, confirmed_at: now };
-            if let Err(e) = self.exp.write_state_file(&path, &serde_json::to_vec_pretty(&f).unwrap_or_default()) {
+            if let Err(e) = write_atomic(&path, &serde_json::to_vec_pretty(&f).unwrap_or_default()) {
                 tracing::warn!("writing {}: {e}", path.display());
             }
         }
@@ -1171,7 +1132,6 @@ impl Supervisor {
         h.state = ProcessState::Stopped;
         h.ready = false;
         drop(h);
-        self.exp.close();
     }
 
     // -----------------------------------------------------------------
@@ -1184,14 +1144,13 @@ impl Supervisor {
     }
 
     fn list_reactors_now(&self) -> Vec<ReactorEntry> {
-        let names = self.exp.names();
         let reactors: Vec<Arc<ReactorChild>> = lock(&self.reactors).values().cloned().collect();
-        reactors.iter().map(|r| self.reactor_entry(r, &names)).collect()
+        reactors.iter().map(|r| self.reactor_entry(r)).collect()
     }
 
     /// The system state as keys (proposal 5.1): `system/process/<name>`,
     /// `system/reactor/<device>`, `system/time`, and the HAL's `hal/…`.
-    fn system_keys(&self) -> BTreeMap<String, chibio_control::coordinator::keyed::KeyValue> {
+    fn system_keys(&self) -> BTreeMap<String, chibio_cq::keyed::KeyValue> {
         use crate::publish::{kv, plain};
         use chibio_api::stream::PlainValue;
         let mut out = BTreeMap::new();
@@ -1223,19 +1182,54 @@ impl Supervisor {
         out
     }
 
-    fn reactor_entry(&self, r: &ReactorChild, names: &BTreeMap<DeviceId, String>) -> ReactorEntry {
+    /// A reactor's entry: no name and no run state (the experiment's and
+    /// the reactor's, not the supervisor's).
+    fn reactor_entry(&self, r: &ReactorChild) -> ReactorEntry {
         let info = lock(&self.hal_devices).get(&r.device).cloned();
         let process = lock(&r.inner).state.clone();
         ReactorEntry {
             device_id: r.device.clone(),
             slot: info.as_ref().map(|d| d.slot),
-            name: names.get(&r.device).cloned(),
+            name: None,
             hal_state: info.map_or(DeviceState::Absent, |d| d.state),
             process,
             socket: r.socket.display().to_string(),
-            run_state: self.exp.run_state(&r.device),
+            run_state: None,
         }
     }
+}
+
+/// `state/time_confirmation.json` under the data root.
+pub fn confirmation_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("state").join("time_confirmation.json")
+}
+
+/// Writes `bytes` to `path` atomically: `<path>.tmp`, fsync, rename,
+/// fsync of the directory (created if missing).
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The newest commit time over all experiments, for the clock trust: the
+/// newest modification time of an experiment database or its WAL
+/// (`experiments/*/experiment.sqlite[-wal]`; every commit writes the WAL).
+/// The supervisor has no SQLite: the file times stand for the stored
+/// commit times.
+pub fn newest_commit_wall(data_dir: &Path) -> Option<EpochMs> {
+    let rd = std::fs::read_dir(data_dir.join("experiments")).ok()?;
+    rd.filter_map(|e| e.ok())
+        .flat_map(|e| ["experiment.sqlite", "experiment.sqlite-wal"].map(|f| e.path().join(f)))
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .map(EpochMs::from_system_time)
+        .max()
 }
 
 fn load_confirmation(path: &Path) -> Option<EpochMs> {
@@ -1351,49 +1345,16 @@ impl ControlService for Served {
         self.0.apply_confirmation(now)
     }
 
-    fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()> {
-        self.0.exp.set_reactor_name(device, name)
-    }
 
-    fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        self.0.exp.create_experiment(&self.0, request)
-    }
 
-    fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
-        self.0.exp.current_experiment()
-    }
 
-    fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
-        self.0.exp.list_experiments()
-    }
 
-    fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
-        self.0.exp.end_experiment(&self.0)
-    }
 
-    fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
-        self.0.exp.set_experiment_notes(experiment, notes)
-    }
 
-    fn delete_experiment(&self, experiment: String) -> ControlResult<()> {
-        self.0.exp.delete_experiment(experiment)
-    }
 
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
-        self.0.exp.experiment_state(experiment)
-    }
 
-    fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        self.0.exp.export_csv(request)
-    }
 
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        self.0.exp.library()
-    }
 
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        self.0.exp.script_info(path)
-    }
 
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
         self.0.hal.reset_fault(device).map(|_| ()).map_err(hal_err)
@@ -1429,7 +1390,6 @@ mod tests {
             timedatectl: false,
             set_system_clock: false,
             rescan_interval: Duration::from_secs(3600),
-            wal_checkpoint_interval: Duration::from_secs(900),
             ping_interval: Duration::from_secs(3600),
             max_poll_failures: 3,
             nonrt_liveness_timeout: Duration::from_secs(60),
@@ -1487,37 +1447,6 @@ mod tests {
         // Errors are not cached.
         assert!(c.run::<&str>(|| Err("x")).is_err());
         assert!(c.run::<&str>(|| Ok(7)).is_ok_and(|v| v == 7));
-    }
-
-    #[test]
-    fn the_wal_alert_is_raised_once_and_cleared() {
-        use crate::experiment::{WalAlert, WalWatch};
-        let mut w = WalWatch::new(100);
-        assert_eq!(w.observe(100), WalAlert::None);
-        assert_eq!(w.observe(101), WalAlert::Raised(101));
-        assert_eq!(w.observe(5000), WalAlert::None, "no repeat while it stays over");
-        assert_eq!(w.observe(10), WalAlert::Cleared);
-        assert_eq!(w.observe(10), WalAlert::None);
-        assert_eq!(w.observe(200), WalAlert::Raised(200), "and again after a recovery");
-    }
-
-    #[test]
-    fn a_poisoned_exp_op_is_not_busy() {
-        let d = tempfile::tempdir().unwrap();
-        let s = test_supervisor(d.path());
-        assert!(s.exp.exp_read().is_some());
-        {
-            let _w = s.exp.exp_op.write().unwrap();
-            assert!(s.exp.exp_read().is_none(), "a running operation is busy");
-        }
-        let s2 = s.clone();
-        let _ = std::thread::spawn(move || {
-            let _w = s2.exp.exp_op.write().unwrap();
-            panic!("poison exp_op");
-        })
-        .join();
-        assert!(s.exp.exp_op.is_poisoned());
-        assert!(s.exp.exp_read().is_some(), "reconciliation must keep running");
     }
 
     /// A fake `chibio-reactor` takes the pid lock, records each start, and
@@ -1700,55 +1629,6 @@ mod tests {
         assert_eq!(holder(), None, "the leftover was ended");
         assert_eq!(n_starts(), 2);
         server.shutdown();
-    }
-
-    #[test]
-    fn experiments_are_opened_and_closed_in_the_datalogger() {
-        let d = tempfile::tempdir().unwrap();
-        let s = test_supervisor(d.path());
-        let (ds, server) = serve_datalogger(&s);
-        let served = Served(s.clone());
-        let create = |name: &str| {
-            served
-                .create_experiment(CreateExperiment {
-                    name: name.into(),
-                    confirm_time: Some(s.clock.wall()),
-                    default_config: None,
-                })
-                .unwrap()
-        };
-
-        let e = create("one");
-        assert_eq!(ds.open_folder().as_deref(), Some(e.file.folder.as_str()), "open before the reactors join");
-        let ended = served.end_experiment().unwrap();
-        assert_eq!(ds.open_folder(), None, "closed at the end");
-        let wal = PathBuf::from(format!("{}-wal", ended.db_path));
-        assert!(std::fs::metadata(&wal).map_or(true, |m| m.len() == 0), "the WAL is truncated");
-
-        // A datalogger that (re)starts without it gets the current one.
-        let e = create("two");
-        server.shutdown();
-        drop(ds);
-        let (ds, server) = serve_datalogger(&s);
-        assert_eq!(ds.open_folder(), None);
-        lock(&s.ds_child).ready = true;
-        s.datalogger.health().unwrap(); // learns the new instance
-        s.exp.open_current(&s);
-        assert_eq!(ds.open_folder().as_deref(), Some(e.file.folder.as_str()));
-        server.shutdown();
-    }
-
-    #[test]
-    fn the_library_is_listed_and_described_from_the_script_dir() {
-        let d = tempfile::tempdir().unwrap();
-        let scripts = d.path().join("scripts");
-        std::fs::create_dir_all(scripts.join("lab")).unwrap();
-        std::fs::write(scripts.join("lab/a.rhai"), "describe(#{ title: \"A\" });\n").unwrap();
-        let s = Served(test_supervisor_with(d.path(), |c| c.script_dir = Some(scripts.clone())));
-        let l = s.library().unwrap();
-        assert!(l.iter().any(|e| e.path == "lab/a.rhai"), "{l:?}");
-        assert_eq!(s.script_info("lab/a.rhai").unwrap().title, "A");
-        assert!(s.script_info("lab/missing.rhai").is_err());
     }
 
     // -----------------------------------------------------------------

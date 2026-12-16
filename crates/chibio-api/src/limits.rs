@@ -14,9 +14,8 @@ use std::time::Duration;
 
 /// The largest message on the command queue, header included (one page).
 ///
-/// Phase B's value. The transport still allows phase A's 64 KiB
-/// (`chibio_cq::wire::MAX_MESSAGE`) until WP13b3 switches it to this
-/// constant, once every message fits.
+/// The transport's limit (`chibio_cq::wire::MAX_MESSAGE` is this
+/// constant).
 pub const MAX_MESSAGE: usize = 4 * 1024;
 
 /// One encoded value (MessagePack, [`PlainValue::encoded_len`](crate::stream::PlainValue::encoded_len)):

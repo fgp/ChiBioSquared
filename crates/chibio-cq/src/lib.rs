@@ -67,6 +67,8 @@
 //!   stream buffer. All configurable on the [`ServerBuilder`].
 
 pub mod batch;
+#[cfg(feature = "datalogger")]
+pub mod keyed;
 pub mod client;
 pub mod codec;
 pub mod logging;

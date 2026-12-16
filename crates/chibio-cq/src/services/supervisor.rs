@@ -82,39 +82,6 @@ impl ControlService for SupervisorClient {
     fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus> {
         domain(self.client.confirm_time(now, None))
     }
-    fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()> {
-        domain(self.client.set_reactor_name(device.clone(), name, None))
-    }
-    fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        domain(self.client.create_experiment(request, None))
-    }
-    fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
-        domain(self.client.current_experiment(None))
-    }
-    fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
-        domain(self.client.list_experiments(None))
-    }
-    fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
-        domain(self.client.end_experiment(None))
-    }
-    fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
-        domain(self.client.set_experiment_notes(experiment, notes, None))
-    }
-    fn delete_experiment(&self, experiment: String) -> ControlResult<()> {
-        domain(self.client.delete_experiment(experiment, None))
-    }
-    fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        domain(self.client.export_csv(request, None))
-    }
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        domain(self.client.library(None))
-    }
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        domain(self.client.script_info(path.to_string(), None))
-    }
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
-        domain(self.client.experiment_state(experiment, None))
-    }
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
         domain(self.client.reset_fault(device.clone(), None))
     }
@@ -158,43 +125,10 @@ impl Ops for SyncSupervisor {
     fn confirm_time(&self, call: Call<confirm_time::Request>, reply: R<TimeStatus>) {
         answer_sync(call, reply, |a| self.inner.confirm_time(a.now))
     }
-    fn set_reactor_name(&self, call: Call<set_reactor_name::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.inner.set_reactor_name(&a.device, a.name))
-    }
-    fn create_experiment(&self, call: Call<create_experiment::Request>, reply: R<ExperimentInfo>) {
-        answer_sync(call, reply, |a| self.inner.create_experiment(a.request))
-    }
-    fn current_experiment(&self, call: Call<current_experiment::Request>, reply: R<Option<ExperimentInfo>>) {
-        answer_sync(call, reply, |_| self.inner.current_experiment())
-    }
-    fn list_experiments(&self, call: Call<list_experiments::Request>, reply: R<Vec<ExperimentInfo>>) {
-        answer_sync(call, reply, |_| self.inner.list_experiments())
-    }
-    fn end_experiment(&self, call: Call<end_experiment::Request>, reply: R<ExperimentInfo>) {
-        answer_sync(call, reply, |_| self.inner.end_experiment())
-    }
-    fn set_experiment_notes(&self, call: Call<set_experiment_notes::Request>, reply: R<ExperimentInfo>) {
-        answer_sync(call, reply, |a| self.inner.set_experiment_notes(a.experiment, a.notes))
-    }
-    fn delete_experiment(&self, call: Call<delete_experiment::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.inner.delete_experiment(a.experiment))
-    }
-    fn experiment_state(&self, call: Call<experiment_state::Request>, reply: R<ExperimentState>) {
-        answer_sync(call, reply, |a| self.inner.experiment_state(a.experiment))
-    }
-    fn export_csv(&self, call: Call<export_csv::Request>, reply: R<ExportResult>) {
-        answer_sync(call, reply, |a| self.inner.export_csv(a.request))
-    }
     fn reset_fault(&self, call: Call<reset_fault::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.reset_fault(&a.device))
     }
     fn reset_heater_lock(&self, call: Call<reset_heater_lock::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.reset_heater_lock(&a.device))
-    }
-    fn library(&self, call: Call<library::Request>, reply: R<Vec<LibraryEntry>>) {
-        answer_sync(call, reply, |_| self.inner.library())
-    }
-    fn script_info(&self, call: Call<script_info::Request>, reply: R<ScriptInfo>) {
-        answer_sync(call, reply, |a| self.inner.script_info(&a.path))
     }
 }

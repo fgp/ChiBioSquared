@@ -4,7 +4,7 @@
 //! The read code that the CSV export and the reactor's record queries use,
 //! in a crate of its own, so that it can be used without linking the control
 //! runtime (docs/design.md, "Readers"). The write side
-//! (`SupervisorDb`, `ReactorDb`, the schema) is in `chibio-datalogger`'s
+//! (`ManagerDb`, `ReactorDb`, the schema) is in `chibio-datalogger`'s
 //! `db` module. The datalogger's protocol types are in `chibio_api::stream`.
 //!
 //! | Item | Content |
@@ -47,8 +47,8 @@ pub use history::{
     history_with, last_sample_t_exp,
 };
 pub use read::{
-    DbReader, DeviceInfo, ExperimentMeta, RunConfig, ScriptFile, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,
-    query_records, read_devices, read_experiment, read_records, read_script, experiment_scripts, experiment_script_hashes, read_segments, scripts_dir,
+    DbReader, DeviceInfo, ExperimentMeta, Member, RunConfig, ScriptFile, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,
+    query_records, read_devices, read_experiment, read_members, read_records, read_script, experiment_scripts, experiment_script_hashes, read_segments, scripts_dir,
 };
 
 /// `PRAGMA application_id` of an experiment database: `'CHIB'`.
@@ -56,7 +56,7 @@ pub const APPLICATION_ID: i32 = 0x4348_4942;
 
 /// The schema version (`PRAGMA user_version`) this build writes and reads; any
 /// other version is refused.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// How long a connection waits for a lock before the call fails with a busy
 /// error (writers retry at the next flush, readers report it).

@@ -124,13 +124,13 @@ fn full_buffer_on_request_is_not_delivered_and_keeps_the_connection() {
 fn full_buffer_on_reply_closes_the_connection() {
     let h = Harness::with(|b, _| b.reply_buffer(4096));
     let mut raw = Raw::connect(&h.path(), sock::CALL_BUFFER);
-    // Replies of 4 KiB that nobody reads: the server's small send buffer
+    // Replies of MAX_MESSAGE (4 KiB) that nobody reads: the server's small send buffer
     // fills after a few, and it closes the connection. The server is held
     // until all requests are queued, and we read only after it closed:
     // reading earlier would make room.
     let stall = h.stall();
     for id in 1..=20 {
-        raw.send(MsgKind::Request, cmd::BIG_REPLY, id, 0, &ms(4096)).unwrap();
+        raw.send(MsgKind::Request, cmd::BIG_REPLY, id, 0, &ms(chibio_cq::MAX_REPLY_BODY as u32)).unwrap();
     }
     h.svc.release();
     stall.join().unwrap();

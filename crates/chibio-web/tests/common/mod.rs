@@ -24,7 +24,7 @@ use chibio_api::vars::*;
 use chibio_clock::SystemClock;
 use chibio_cq::Server;
 use chibio_cq::services::datalogger::{ReactorDatalogger, SendFailure, SupervisorDatalogger};
-use chibio_datalogger::db::SupervisorDb;
+use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_store_read::{AppendBatch, ExperimentMeta, StatePublish, SystemPublish};
 use chibio_cq::services::{hal as hal_wire, manager as manager_wire, reactor as reactor_wire, supervisor as supervisor_wire};
@@ -594,7 +594,7 @@ pub fn create_db(path: &Path, folder: &str, name: &str, created: i64) {
         notes: String::new(),
         default_config: None,
     };
-    drop(SupervisorDb::create(path, &meta, &scripts).unwrap());
+    drop(ManagerDb::create(path, &meta, &scripts, &[]).unwrap());
 }
 
 pub const NOW: i64 = 1_796_743_800_000; // 2026-12-08T15:30:00Z

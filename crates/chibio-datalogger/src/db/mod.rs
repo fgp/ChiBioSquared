@@ -7,7 +7,7 @@
 //!
 //! | Handle | Process | Writes |
 //! |---|---|---|
-//! | [`SupervisorDb`] | supervisor | creates the file; the `experiment` row, `devices.name`; the durability tick |
+//! | [`ManagerDb`] | the manager | creates the file; the `experiment` row, `members`, the ending mark, the end, `devices.name` |
 //! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows, segments |
 //! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!
@@ -15,11 +15,10 @@
 //! Every read-write connection uses `journal_mode=WAL`, `synchronous=NORMAL`
 //! and `wal_autocheckpoint=0`: a commit appends to the WAL without an fsync.
 //! It is atomic and survives the crash of any process, but not a power loss.
-//! [`SupervisorDb::tick`] (every `wal_checkpoint_interval`, 15 min) runs
-//! `PRAGMA wal_checkpoint(PASSIVE)`, which fsyncs the WAL, copies the
-//! committed pages into the database file and fsyncs it: the experiment's one
-//! durability sync. The datalogger runs its own WAL checkpoints (proposal
-//! 5.1). The WAL file's size is no signal
+//! `PRAGMA wal_checkpoint(PASSIVE)` fsyncs the WAL, copies the committed
+//! pages into the database file and fsyncs it: the WAL checkpoints are the
+//! datalogger's (proposal 5.1); the manager runs one after its own rare
+//! writes that must be durable (the ending mark, the end). The WAL file's size is no signal
 //! for that: it never shrinks after a reset (only TRUNCATE shrinks it).
 //!
 //! # Transactions
@@ -32,7 +31,7 @@
 pub mod schema;
 
 mod convert;
-mod supervisor;
+mod manager;
 #[cfg(test)]
 pub(crate) mod tests;
 mod writer;
@@ -43,19 +42,20 @@ use rusqlite::{Connection, OpenFlags};
 
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
-    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Result, RunConfig, ScriptFile, ScriptRow, SegmentInfo, VType,
+    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, SegmentInfo, VType,
     json_err,
 };
 pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};
-pub use supervisor::{SupervisorDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};
+pub use manager::{ManagerDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};
 use chibio_store_read::{check_header, wal_bytes};
 
 /// File name of the experiment database inside the experiment folder.
 pub const DB_FILE: &str = "experiment.sqlite";
 
-/// Live WAL size ([`TickReport::wal_live_bytes`]) above which the supervisor's
-/// durability tick raises an alert: something (a reader that never ended its
-/// transaction) keeps the WAL from being reset.
+/// Live WAL size ([`TickReport::wal_live_bytes`]) above which the
+/// datalogger's periodic WAL checkpoint raises an alert (logged): something
+/// (a reader that never ended its transaction) keeps the WAL from being
+/// reset, and it grows until the disk is full.
 pub const WAL_ALERT_BYTES: u64 = 64 << 20;
 
 /// WAL size above which the crash test checkpoints the WAL itself (the

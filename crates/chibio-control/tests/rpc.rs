@@ -92,10 +92,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     let exps = ExperimentStore::new(Layout::new(&data_dir), Io::new(), clock.clone());
     let e = exps
         .create_experiment(
-            "rpc",
-            clock.wall(),
-            ClockTrust::Synced,
-            BTreeMap::new(),
+            &chibio_control::storage::NewExperiment::named("rpc", clock.wall(), ClockTrust::Synced),
             &[&library],
             &chibio_script::library::undescribed,
         )

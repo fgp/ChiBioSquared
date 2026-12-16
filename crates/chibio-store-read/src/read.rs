@@ -24,6 +24,8 @@ pub struct ExperimentMeta {
     pub name: String,
     pub created: EpochMs,
     pub created_clock: ClockTrust,
+    /// The "ending" mark (proposal 6.2).
+    pub ending: Option<EpochMs>,
     pub ended: Option<EpochMs>,
     /// Free-text notes.
     pub notes: String,
@@ -296,6 +298,11 @@ impl DbReader {
         read_devices(&self.conn)
     }
 
+    /// The members, in the order added.
+    pub fn members(&self) -> Result<Vec<Member>> {
+        read_members(&self.conn)
+    }
+
     /// Records of `device` with `seq > after`, at most `limit`. Empty for an
     /// unknown device.
     pub fn records(&self, device: &DeviceId, after: u64, limit: Option<usize>) -> Result<Vec<Record>> {
@@ -396,7 +403,7 @@ impl DbReader {
 pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     let row = conn
         .query_row(
-            "SELECT folder, name, created, created_clock, ended, notes, default_config FROM experiment WHERE id = 1",
+            "SELECT folder, name, created, created_clock, ended, notes, default_config, ending FROM experiment WHERE id = 1",
             [],
             |r| {
                 Ok((
@@ -407,6 +414,7 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
                     r.get::<_, Option<i64>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
@@ -420,10 +428,38 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
         name: row.1,
         created: EpochMs(row.2),
         created_clock,
+        ending: row.7.map(EpochMs),
         ended: row.4.map(EpochMs),
         notes: row.5,
         default_config,
     })
+}
+
+/// A `members` row (proposal 6.2): a device chosen for the experiment
+/// with the scripts of its first start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub device: DeviceId,
+    pub scripts: Vec<chibio_api::control::ScriptRow>,
+    pub activate: Vec<String>,
+    pub added_at: EpochMs,
+}
+
+/// The `members` rows, in the order added.
+pub fn read_members(conn: &Connection) -> Result<Vec<Member>> {
+    let mut st = conn.prepare_cached("SELECT device_id, scripts, activate, added_at FROM members ORDER BY rowid")?;
+    let rows: Vec<(String, String, String, i64)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(d, scripts, activate, at)| {
+            Ok(Member {
+                device: DeviceId::new(d).map_err(|e| DbError::Invalid(format!("members.device_id: {e}")))?,
+                scripts: serde_json::from_str(&scripts).map_err(json_err("members.scripts"))?,
+                activate: serde_json::from_str(&activate).map_err(json_err("members.activate"))?,
+                added_at: EpochMs(at),
+            })
+        })
+        .collect()
 }
 
 pub fn read_devices(conn: &Connection) -> Result<Vec<DeviceInfo>> {

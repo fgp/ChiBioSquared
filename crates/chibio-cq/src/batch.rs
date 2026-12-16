@@ -3,9 +3,8 @@
 //! message is filled item by item up to the limit, split between any two
 //! items, at least one item per message.
 //!
-//! The budgets use [`chibio_api::limits::MAX_MESSAGE`] (4 KiB), not the
-//! transport's live [`wire::MAX_MESSAGE`](crate::wire::MAX_MESSAGE), which
-//! stays at phase A's 64 KiB until WP13b1 switches it.
+//! The budgets use [`chibio_api::limits::MAX_MESSAGE`] (4 KiB), the
+//! transport's [`wire::MAX_MESSAGE`](crate::wire::MAX_MESSAGE).
 
 use chibio_api::ids::DeviceId;
 use chibio_api::limits::MAX_MESSAGE;
@@ -85,6 +84,40 @@ pub fn values_items(device: Option<DeviceId>, entries: Vec<Entry>) -> Result<Vec
 /// `seq` order.
 pub fn events_items(device: Option<DeviceId>, records: Vec<Record>) -> Result<Vec<StreamItem>, CodecError> {
     split_into(records, ITEM_BUDGET, |records| StreamItem::Events { device: device.clone(), records })
+}
+
+/// The `resume` chunks of `entries` (proposal 8), in order and numbered
+/// from 0, each a request below `MAX_MESSAGE` and at most `max` bytes
+/// encoded (at least one entry each).
+pub fn resume_chunks(
+    experiment: &str,
+    generation: u64,
+    entries: Vec<Entry>,
+    max: usize,
+) -> Result<Vec<chibio_api::control::ResumeChunk>, CodecError> {
+    use chibio_api::control::ResumeChunk;
+    // (The envelope is measured with index 0: up to 4 bytes more later.)
+    let budget = max.min(REQUEST_BUDGET - ONE_ARG_WRAPPER) - 4;
+    let make = |entries| ResumeChunk { experiment: experiment.to_string(), generation, index: 0, entries };
+    let mut chunks = split_into(entries, budget, make)?;
+    for (i, c) in chunks.iter_mut().enumerate() {
+        c.index = i as u32;
+    }
+    Ok(chunks)
+}
+
+/// The encoded size of `join` with `request` (its argument and the
+/// request's wrapper), and whether it fits in one message: the manager's
+/// check of a reactor's set of scripts (`validate_config`, create,
+/// `add_device`), together with
+/// [`MAX_SCRIPTS_PER_REACTOR`](chibio_api::limits::MAX_SCRIPTS_PER_REACTOR).
+pub fn join_size(request: &chibio_api::control::JoinRequest) -> Result<usize, CodecError> {
+    Ok(encode(request)?.len() + ONE_ARG_WRAPPER)
+}
+
+/// Whether [`join_size`] is within [`REQUEST_BUDGET`].
+pub fn join_fits(request: &chibio_api::control::JoinRequest) -> bool {
+    join_size(request).is_ok_and(|n| n <= REQUEST_BUDGET)
 }
 
 #[cfg(test)]

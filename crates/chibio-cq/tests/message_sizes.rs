@@ -668,3 +668,100 @@ fn largest_hal_messages_fit() {
     );
     println!("{}", sizes.join("\n"));
 }
+
+/// WP13b3: the lifecycle's messages (proposal 6.4, 8) and the manager's
+/// calls of the supervisor and the datalogger.
+#[test]
+fn largest_lifecycle_messages_fit() {
+    use chibio_api::control::*;
+    use chibio_api::limits::MAX_SCRIPTS_PER_REACTOR;
+    use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
+    use chibio_cq::services::{datalogger as dl, manager as mgr, reactor, supervisor as sup};
+    let mut sizes = Vec::new();
+    let mut check = |name: &str, n: usize| {
+        sizes.push(format!("{name}: {n} B"));
+        assert!(n <= MAX_MESSAGE, "{name}: {n} B");
+    };
+    let req = |body: Vec<u8>| REQUEST_HEADER + body.len();
+    // A folder name: timestamp and a sanitised name of 64 characters.
+    let folder = format!("2026-12-16T08-00-00_{}-99", "n".repeat(64));
+    let experiment = ExperimentRef {
+        folder: folder.clone(),
+        path: format!("/var/lib/chibiosq/experiments/{folder}"),
+        name: "n".repeat(200),
+    };
+
+    // join: a realistic set of 16 scripts (names 16 B, paths 40 B) fits;
+    // the manager's check refuses what doesn't (`batch::join_fits`).
+    let realistic = JoinRequest {
+        experiment: experiment.clone(),
+        generation: u64::MAX,
+        scripts: (0..MAX_SCRIPTS_PER_REACTOR)
+            .map(|i| ScriptRow {
+                name: format!("script_{i:0>9}"),
+                path: format!("std/{}{i:0>2}.rhai", "p".repeat(29)),
+                sha256: "f".repeat(64),
+            })
+            .collect(),
+        activate: (0..MAX_SCRIPTS_PER_REACTOR).map(|i| format!("script_{i:0>9}")).collect(),
+    };
+    assert!(batch::join_fits(&realistic));
+    check("join (16 scripts, all activated)", req(encode(&reactor::join::Request { request: realistic.clone() }).unwrap()));
+    let n = batch::join_size(&realistic).unwrap();
+    assert!(n <= REQUEST_BUDGET);
+    check("join as the manager measures it (one-argument wrapper)", REQUEST_HEADER + n);
+    let mut too_long = realistic.clone();
+    too_long.scripts[0].path = "p".repeat(2000);
+    assert!(!batch::join_fits(&too_long));
+
+    // resume chunks of the largest entries, and run with them.
+    let entries: Vec<Entry> = (0..10).map(|_| max_entry()).collect();
+    let chunks = batch::resume_chunks(&folder, u64::MAX, entries, usize::MAX).unwrap();
+    assert_eq!(chunks.len(), 10, "one maximal entry per chunk");
+    let largest = chunks
+        .iter()
+        .map(|c| req(encode(&reactor::resume::Request { chunk: c.clone() }).unwrap()))
+        .max()
+        .unwrap();
+    check("resume chunk (one maximal entry)", largest);
+    let run = RunRequest { experiment: folder.clone(), generation: u64::MAX, chunks: u32::MAX };
+    check("run", req(encode(&reactor::run::Request { request: run }).unwrap()));
+    check(
+        "stop",
+        req(encode(&reactor::stop::Request { experiment: folder.clone(), generation: u64::MAX }).unwrap()),
+    );
+    // The reactor's `joined` event: the scripts' names and hashes only
+    // (their declarations are in the experiment's `scripts` table).
+    let scripts: BTreeMap<String, String> =
+        (0..MAX_SCRIPTS_PER_REACTOR).map(|i| (format!("{i:x>32}"), "f".repeat(64))).collect();
+    let joined = EventBatch {
+        records: vec![EventRecord {
+            source: "runtime".into(),
+            event: "joined".into(),
+            data: serde_json::json!({ "scripts": scripts }),
+        }],
+    };
+    check("joined event (16 scripts)", request_size(&joined));
+    let st = LifecycleState { phase: LifecyclePhase::Running, experiment: Some(folder.clone()), generation: Some(u64::MAX) };
+    round_trip(&st);
+    check("lifecycle_state reply", reply_size(&st));
+
+    // The supervisor's and the manager's.
+    let notice = PresenceNotice { device: device(1), presence: Presence::Present };
+    check("reactor_presence (one-way)", req(encode(&mgr::reactor_presence::Request { notice }).unwrap()));
+    check("restart_reactor", req(encode(&sup::restart_reactor::Request { device: device(1) }).unwrap()));
+    let ts = TimeStatus {
+        trust: ClockTrust::UserConfirmed,
+        now: EpochMs(i64::MAX),
+        unconfirmed_since: Some(EpochMs(i64::MAX)),
+        newest_commit_wall: Some(EpochMs(i64::MAX)),
+        ntp_synchronized: true,
+        last_confirmation: Some((EpochMs(i64::MAX), TimeSource::User)),
+    };
+    check("time_status reply", reply_size(&ts));
+
+    // The datalogger's.
+    check("open_experiment", req(encode(&dl::open_experiment::Request { folder: folder.clone() }).unwrap()));
+    check("close_experiment", req(encode(&dl::close_experiment::Request { folder: folder.clone() }).unwrap()));
+    println!("{}", sizes.join("\n"));
+}

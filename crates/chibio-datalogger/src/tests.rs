@@ -12,7 +12,7 @@ use chibio_api::stream::{
 use chibio_clock::SystemClock;
 
 use super::*;
-use crate::db::SupervisorDb;
+use crate::db::ManagerDb;
 use crate::db::tests::{meta, script_files};
 
 pub(crate) const DEV: &str = "49163623021729157794";
@@ -36,7 +36,7 @@ impl Rig {
         let cfg = DataloggerConfig { boot_id: "boot-a".into(), ..DataloggerConfig::new(tmp.path()) };
         let p = cfg.db_path(&folder);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        drop(SupervisorDb::create(&p, &meta(), &script_files()).unwrap());
+        drop(ManagerDb::create(&p, &meta(), &script_files(), &[]).unwrap());
         let ds = Datalogger::new(SystemClock::shared(), cfg);
         ds.open_experiment(&folder).unwrap();
         Rig { _tmp: tmp, ds, folder }

@@ -1,6 +1,6 @@
 [package]
 name = "chibio-supervisor"
-description = "Main process of chibiosq.service: spawns/monitors HAL and reactor processes, ControlService, clock trust, experiments"
+description = "Main process of chibiosq.service: spawns/monitors the HAL, datalogger, manager and reactor processes, presence notices, system state, clock trust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,7 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-control = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
-chibio-script = { workspace = true }
-chibio-store-read = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 libc = { workspace = true }
@@ -27,6 +24,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 chibio-datalogger = { workspace = true }
 chibio-manager = { workspace = true }
+chibio-store-read = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

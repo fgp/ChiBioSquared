@@ -6,10 +6,11 @@
 //!   `health` (the supervisor's only).
 //! * [`ReactorsApi`] (`reactors.json.sock`): every row of the reactor's
 //!   table, the device as an extra first argument; not the calls that only
-//!   the stack makes (the lifecycle: `join`, `resume`, `run`, `stop`;
-//!   until WP13b3 the supervisor's, then the manager's own).
+//!   the stack makes (the lifecycle: `join`, `resume`, `run`, `stop`,
+//!   `lifecycle_state`: the manager's own, [`crate::lifecycle`]).
 //! * [`ControlApi`] (`control.json.sock`): the supervisor's table, and the
-//!   manager's own calls ([`crate::local`]).
+//!   manager's own calls ([`crate::local`]): the experiment lifecycle and
+//!   its queries, the script calls.
 //!
 //! One-way and subscription rows have no tarpc form. Every method takes the
 //! caller's absolute deadline (`CLOCK_MONOTONIC` ns) as its first argument;
@@ -29,8 +30,8 @@
 
 #[allow(unused_imports)]
 use chibio_api::control::{
-    ConfigCheck, ControlError, ExperimentConfig, ExperimentScriptFile, LibraryScript, ReactorEntry, RunConfig,
-    SysConfig, SystemHealth,
+    CleanupAction, ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
+    MemberSpec, ReactorEntry, RunConfig, SysConfig, SystemHealth,
 };
 #[allow(unused_imports)]
 use chibio_cq::services::prelude::*;
@@ -73,6 +74,9 @@ macro_rules! tarpc_rows {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
     (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal stop $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+        $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
+    };
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal lifecycle_state $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
     // A reactor's row: the device first.
@@ -257,6 +261,56 @@ chibio_cq::supervisor_methods!(
     [supervisor] { trait ControlApi, ControlApiClient; client AsyncControlClient; blocking ControlClient; error ControlError; }
     [
         local {
+            /// Creates an experiment (proposal 6.2) with its members; their
+            /// joins run in the background.
+            create_experiment(request: CreateExperiment) -> ExperimentInfo [Local, always, LONG]
+        }
+        local {
+            /// Ends the current experiment (6.2).
+            end_experiment() -> ExperimentInfo [Local, always, LONG]
+        }
+        local {
+            /// Adds a device to the current experiment, then joins it; a
+            /// member already is refused (`InvalidState`).
+            add_device(member: MemberSpec) -> () [Local, always, DEFAULT]
+        }
+        local {
+            /// Finishes or discards a half-created or half-ended experiment.
+            cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo [Local, always, LONG]
+        }
+        local {
+            /// Deletes an experiment's folder; not the current one.
+            delete_experiment(experiment: String) -> () [Local, always, DEFAULT]
+        }
+        local {
+            /// Replaces an experiment's notes (`None`: the current one).
+            set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo [Local, always, DEFAULT]
+        }
+        local {
+            /// Names a reactor in the current experiment.
+            set_name(device: DeviceId, name: Option<String>) -> () [Local, always, DEFAULT]
+        }
+        local {
+            /// Every experiment with its condition, newest first.
+            experiments() -> Vec<ExperimentEntry> [Local, read, DEFAULT]
+        }
+        local {
+            /// One experiment.
+            experiment(experiment: String) -> ExperimentInfo [Local, read, DEFAULT]
+        }
+        local {
+            /// The experiment the pointer names.
+            current_experiment() -> Option<ExperimentInfo> [Local, read, DEFAULT]
+        }
+        local {
+            /// The members' scripts and stored state.
+            experiment_state(experiment: Option<String>) -> ExperimentState [Local, read, DEFAULT]
+        }
+        local {
+            /// CSV files per device in the experiment's `export/` folder.
+            export(request: ExportRequest) -> ExportResult [Local, always, LONG]
+        }
+        local {
             /// The system-wide settings: data root, library roots, the
             /// library as paths.
             sysconfig() -> SysConfig [Local, read, DEFAULT]
@@ -289,7 +343,7 @@ chibio_cq::supervisor_methods!(
         }
         local {
             /// Interim (until keyed state, WP13c): a health summary from the
-            /// HAL, the supervisor's time and experiment, the reactors.
+            /// HAL, the supervisor's time, the experiment, the reactors.
             health() -> SystemHealth [Local, read, DEFAULT]
         }
     ]

@@ -112,11 +112,7 @@ fn run(args: &Args) -> Result<(), String> {
     })?;
     let cfg = ManagerConfig {
         socket_dir: dir.clone(),
-        local: LocalConfig {
-            data_root: args.data_root.clone(),
-            script_dir,
-            system_script_dir: args.system_script_dir.clone(),
-        },
+        local: LocalConfig::new(args.data_root.clone(), script_dir, args.system_script_dir.clone()),
         workers: args.workers,
     };
     let manager = Manager::start(cfg).map_err(|e| format!("serving in {}: {e}", dir.display()))?;

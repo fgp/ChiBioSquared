@@ -2,19 +2,16 @@
 //! (proposal 7; docs/design.md, "Supervisor"). It does no hardware work
 //! itself.
 //!
-//! Start-up: the interim experiment state (pointer repaired before any
-//! reactor reads it), clock trust, the parent pipe → serve its method
-//! table on the command queue (`<socket-dir>/control.sock` for the
-//! reactors, `control.ext.sock` for outside clients; lanes `api` and
-//! `experiment`) → end what an earlier
+//! Start-up: clock trust, the parent pipe → serve its method table on the
+//! command queue (`<socket-dir>/control.sock`, `control.ext.sock` for the
+//! manager; lane `api`) → end what an earlier
 //! supervisor left → start, in this order, `chibio-hal`,
 //! `chibio-datalogger`, and once the HAL answers and has scanned, one
 //! `chibio-reactor --device <id>` per present device. Each child gets the
 //! read end of the supervisor's pipe as fd 3 (`--parent-pipe 3`): if the
 //! supervisor dies, they all shut down. See `supervisor.rs` for monitoring
-//! and rescans, `presence.rs` for the presence notices, `experiment.rs`
-//! for the interim experiment lifecycle, and docs/DEVELOPMENT.md ("Running
-//! the full stack").
+//! and rescans, `presence.rs` for the presence notices, and
+//! docs/DEVELOPMENT.md ("Running the full stack").
 //!
 //! SIGTERM / SIGINT: stop the reactor processes (they send their final
 //! records and commit), then the datalogger (it writes what still
@@ -22,7 +19,6 @@
 //! Signals are counted by a plain handler; the process links no tokio.
 
 mod children;
-mod experiment;
 mod presence;
 mod publish;
 mod supervisor;
@@ -63,7 +59,7 @@ struct Args {
     #[arg(long)]
     socket_dir: Option<PathBuf>,
     /// Data root (`state/`, `experiments/`).
-    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = chibio_control::storage::DEFAULT_DATA_DIR)]
+    #[arg(long, env = "CHIBIO_DATA_DIR", default_value = "/var/lib/chibiosq")]
     data_dir: PathBuf,
     /// Directory of the `chibio-hal`, `chibio-reactor` and
     /// `chibio-datalogger` binaries (default: the directory of this
@@ -92,10 +88,6 @@ struct Args {
     /// Seconds between periodic rescans.
     #[arg(long, default_value_t = 60.0)]
     rescan_interval: f64,
-    /// Seconds between durability ticks (`wal_checkpoint(PASSIVE)` of the
-    /// experiment database: the one fsync that makes the commits durable).
-    #[arg(long, default_value_t = 900.0)]
-    wal_checkpoint_interval: f64,
     /// Seconds between liveness polls of each child.
     #[arg(long, default_value_t = 5.0)]
     ping_interval: f64,
@@ -213,7 +205,6 @@ fn main() -> anyhow::Result<()> {
         timedatectl: !args.no_timedatectl,
         set_system_clock: !args.no_set_system_clock,
         rescan_interval: secs(args.rescan_interval),
-        wal_checkpoint_interval: secs(args.wal_checkpoint_interval),
         ping_interval: secs(args.ping_interval),
         max_poll_failures: args.max_poll_failures.max(1),
         nonrt_liveness_timeout: secs(args.nonrt_liveness_timeout),

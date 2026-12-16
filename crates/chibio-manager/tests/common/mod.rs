@@ -482,6 +482,7 @@ pub fn experiment_info(current: bool) -> ExperimentInfo {
             created_clock: ClockTrust::Synced,
             devices: vec![m0(), m2()],
             reactor_names: names,
+            ending: None,
             ended: if current { None } else { Some(EpochMs(1_796_747_400_000)) },
             notes: "notes".into(),
             default_config: Some(RunConfig::standard()),
@@ -820,13 +821,16 @@ impl ReactorControl for FakeReactorControl {
 #[derive(Clone)]
 pub struct FakeSupervisor {
     pub beh: Arc<Beh<ControlError>>,
-    /// If set, the current experiment (and the only one listed).
-    pub exp: Arc<Mutex<Option<ExperimentInfo>>>,
+    /// Called by `restart_reactor` (a test restarts its fake reactor).
+    #[allow(clippy::type_complexity)]
+    pub on_restart: Arc<Mutex<Option<Box<dyn Fn(&DeviceId) + Send + Sync>>>>,
+    /// The trust `time_status` reports (default: the fixture's).
+    pub trust: Arc<Mutex<Option<chibio_api::time::ClockTrust>>>,
 }
 
 impl FakeSupervisor {
     pub fn new() -> Self {
-        FakeSupervisor { beh: Arc::new(Beh::new()), exp: Arc::new(Mutex::new(None)) }
+        FakeSupervisor { beh: Arc::new(Beh::new()), on_restart: Arc::new(Mutex::new(None)), trust: Arc::new(Mutex::new(None)) }
     }
 }
 
@@ -839,68 +843,23 @@ impl ControlService for FakeSupervisor {
         self.beh.enter("presence_ping".into())
     }
     fn restart_reactor(&self, device: &DeviceId) -> ControlResult<()> {
-        self.beh.enter(format!("restart_reactor {device}"))
+        self.beh.enter(format!("restart_reactor {device}"))?;
+        if let Some(f) = self.on_restart.lock().unwrap().as_ref() {
+            f(device);
+        }
+        Ok(())
     }
     fn time_status(&self) -> ControlResult<TimeStatus> {
         self.beh.enter("time_status".into())?;
-        Ok(time_status())
+        let mut t = time_status();
+        if let Some(tr) = *self.trust.lock().unwrap() {
+            t.trust = tr;
+        }
+        Ok(t)
     }
     fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus> {
         self.beh.enter(format!("confirm_time {now:?}"))?;
         Ok(time_status())
-    }
-    fn set_reactor_name(&self, device: &DeviceId, name: Option<String>) -> ControlResult<()> {
-        self.beh.enter(format!("set_reactor_name {device} {name:?}"))
-    }
-    fn create_experiment(&self, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        self.beh.enter(format!("create_experiment {request:?}"))?;
-        Ok(experiment_info(true))
-    }
-    fn current_experiment(&self) -> ControlResult<Option<ExperimentInfo>> {
-        self.beh.enter("current_experiment".into())?;
-        if let Some(e) = self.exp.lock().unwrap().clone() {
-            return Ok(Some(e));
-        }
-        Ok(Some(experiment_info(true)))
-    }
-    fn list_experiments(&self) -> ControlResult<Vec<ExperimentInfo>> {
-        self.beh.enter("list_experiments".into())?;
-        if let Some(e) = self.exp.lock().unwrap().clone() {
-            return Ok(vec![e]);
-        }
-        Ok(vec![experiment_info(true), experiment_info(false)])
-    }
-    fn end_experiment(&self) -> ControlResult<ExperimentInfo> {
-        self.beh.enter("end_experiment".into())?;
-        Ok(experiment_info(false))
-    }
-    fn set_experiment_notes(&self, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
-        self.beh.enter(format!("set_experiment_notes {experiment:?} {notes:?}"))?;
-        let mut e = experiment_info(experiment.is_none());
-        e.file.notes = notes;
-        Ok(e)
-    }
-    fn delete_experiment(&self, experiment: String) -> ControlResult<()> {
-        self.beh.enter(format!("delete_experiment {experiment}"))
-    }
-    fn experiment_state(&self, experiment: Option<String>) -> ControlResult<ExperimentState> {
-        self.beh.enter(format!("experiment_state {experiment:?}"))?;
-        Ok(experiment_state())
-    }
-    fn export_csv(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        self.beh.enter(format!("export_csv {request:?}"))?;
-        Ok(ExportResult { files: vec!["a.csv".into(), "b.csv".into()], rows: 1_000_000_000_000 })
-    }
-    fn library(&self) -> ControlResult<Vec<LibraryEntry>> {
-        self.beh.enter("library".into())?;
-        Ok(library_entries())
-    }
-    fn script_info(&self, path: &str) -> ControlResult<ScriptInfo> {
-        self.beh.enter(format!("script_info {path}"))?;
-        if path == "nope" {
-            return Err(ControlError::NotFound { what: path.into() });
-        }
-        Ok(script_info())
     }
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
         self.beh.enter(format!("reset_fault {device}"))
@@ -931,11 +890,7 @@ impl Harness {
     pub fn config(&self) -> ManagerConfig {
         ManagerConfig {
             socket_dir: self.dir.path().to_path_buf(),
-            local: LocalConfig {
-                data_root: self.data.path().to_path_buf(),
-                script_dir: self.data.path().join("scripts"),
-                system_script_dir: None,
-            },
+            local: LocalConfig::new(self.data.path().to_path_buf(), self.data.path().join("scripts"), None),
             workers: 2,
         }
     }

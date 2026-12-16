@@ -1,5 +1,6 @@
-//! The supervisor's handle: creation and integrity check,
-//! experiment metadata, readable names, and the durability tick.
+//! The manager's handle (proposal 6.2, 6.5): creation and integrity check,
+//! experiment metadata, members, the ending mark and the end, readable
+//! names.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use chibio_clock::EpochMs;
 use rusqlite::{Connection, params};
 
 use chibio_store_read::state::newest_commit_wall;
-use chibio_store_read::{read_devices, read_experiment};
+use chibio_store_read::{Member, read_devices, read_experiment, read_members};
 
 use super::{DbError, DeviceInfo, ExperimentMeta, Result, ScriptFile, json_err, open_rw, schema, wal_bytes, wal_checkpoint};
 
@@ -47,26 +48,41 @@ fn clock_str(c: ClockTrust) -> Result<String> {
     }
 }
 
+fn insert_member(conn: &Connection, m: &Member) -> Result<()> {
+    let scripts = serde_json::to_string(&m.scripts).map_err(json_err("members.scripts"))?;
+    let activate = serde_json::to_string(&m.activate).map_err(json_err("members.activate"))?;
+    match conn.execute(
+        "INSERT INTO members (device_id, scripts, activate, added_at) VALUES (?1, ?2, ?3, ?4)",
+        params![m.device.as_str(), scripts, activate, m.added_at.0],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+            Err(DbError::Invalid(format!("{} is a member already", m.device)))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn fsync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|source| DbError::Io { path: dir.to_path_buf(), source })
 }
 
-/// The supervisor's read-write connection.
-pub struct SupervisorDb {
+/// The manager's read-write connection (short single-row transactions).
+pub struct ManagerDb {
     conn: Connection,
     path: PathBuf,
 }
 
-impl SupervisorDb {
+impl ManagerDb {
     /// Creates the database with the current schema, the experiment row and
     /// the experiment's copy of the script library (`scripts`: the files the
     /// caller has already copied and synced into `<experiment>/scripts/`).
     /// Atomic: built as `<path>.tmp` (rollback journal, `synchronous=FULL`),
     /// renamed into place, then switched to WAL. Fails if `path` exists; the
     /// parent directory must exist.
-    pub fn create(path: &Path, meta: &ExperimentMeta, scripts: &[ScriptFile]) -> Result<SupervisorDb> {
+    pub fn create(path: &Path, meta: &ExperimentMeta, scripts: &[ScriptFile], members: &[Member]) -> Result<ManagerDb> {
         if path.exists() {
             return Err(DbError::AlreadyExists(path.to_path_buf()));
         }
@@ -98,6 +114,13 @@ impl SupervisorDb {
                     st.execute(params![s.path, s.sha256, info, error])?;
                 }
             }
+            for m in members {
+                insert_member(&tx, m)?;
+            }
+            if let Some(c) = &meta.default_config {
+                let json = serde_json::to_string(c).map_err(json_err("default_config"))?;
+                tx.execute("UPDATE experiment SET default_config = ?1 WHERE id = 1", [json])?;
+            }
             tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
             tx.commit()?;
@@ -107,12 +130,12 @@ impl SupervisorDb {
         if let Some(dir) = path.parent() {
             fsync_dir(dir)?;
         }
-        SupervisorDb::open(path)
+        ManagerDb::open(path)
     }
 
     /// Opens an existing database and runs `PRAGMA quick_check` (a failure
     /// means no reactor may resume from it; the file is left as it is).
-    pub fn open(path: &Path) -> Result<SupervisorDb> {
+    pub fn open(path: &Path) -> Result<ManagerDb> {
         let conn = open_rw(path)?;
         let problems: Vec<String> = {
             let mut st = conn.prepare("PRAGMA quick_check")?;
@@ -121,7 +144,7 @@ impl SupervisorDb {
         if problems != ["ok"] {
             return Err(DbError::Corrupt { path: path.to_path_buf(), detail: problems.join("; ") });
         }
-        Ok(SupervisorDb { conn, path: path.to_path_buf() })
+        Ok(ManagerDb { conn, path: path.to_path_buf() })
     }
 
     pub fn path(&self) -> &Path {
@@ -168,6 +191,25 @@ impl SupervisorDb {
             params![device.as_str(), name],
         )?;
         Ok(())
+    }
+
+    /// The members, in the order added.
+    pub fn members(&self) -> Result<Vec<Member>> {
+        read_members(&self.conn)
+    }
+
+    /// Adds a member; `AlreadyExists`-like `Invalid` if the device is one
+    /// already (no leave, no second row).
+    pub fn add_member(&self, m: &Member) -> Result<()> {
+        insert_member(&self.conn, m)
+    }
+
+    /// Writes the "ending" mark (idempotent: an earlier mark is kept) and
+    /// makes it durable at once.
+    pub fn set_ending(&self, at: EpochMs) -> Result<ExperimentMeta> {
+        self.conn.execute("UPDATE experiment SET ending = coalesce(ending, ?1) WHERE id = 1", [at.0])?;
+        self.tick()?;
+        self.experiment()
     }
 
     /// Marks the experiment ended (idempotent: an earlier end time is kept)

@@ -230,6 +230,8 @@ pub struct StackRig {
     hal: HalClient,
     hal_ctl: HalClient,
     sup_ctl: SupervisorClient,
+    /// The rig's experiment's database (created through the manager).
+    db: Option<PathBuf>,
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
     caches: Vec<Cache>,
@@ -422,6 +424,7 @@ impl StackRig {
         let sup_path = supervisor_wire::ext_socket_path(sock.path());
         let mut rig = StackRig {
             sup_ctl: SupervisorClient::new(&sup_path, "stack-rig").with_deadline(ctl),
+            db: None,
             hal: HalClient::new(&hal_path, "stack-rig/obs").with_deadline(obs),
             hal_ctl: HalClient::new(&hal_path, "stack-rig").with_deadline(ctl),
             opts,
@@ -484,20 +487,39 @@ impl StackRig {
             rig.reactors_ctl.push(ReactorClient::new(&p, "stack-rig").with_deadline(ctl));
         }
         rig.safety = rig.hal_ctl.hal_info().map_err(|e| err("hal_info", e))?.safety;
-        rig.sup_ctl
-            .create_experiment(CreateExperiment {
-                name: "stack rig".into(),
-                confirm_time: None,
-                default_config: rig.config.clone(),
-            })
-            .map_err(|e| err("create_experiment", e))?;
+        // Every device a member with the rig's scripts (none without).
+        let members: Vec<chibio_api::control::MemberSpec> = match &rig.config {
+            Some(c) => rig
+                .devices
+                .iter()
+                .map(|d| chibio_api::control::MemberSpec { device: d.clone(), scripts: c.scripts.clone(), activate: vec![] })
+                .collect(),
+            None => Vec::new(),
+        };
+        let manager = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(rig.sock.path()))
+            .with_deadline(Duration::from_secs(120));
+        let create = CreateExperiment {
+            name: "stack rig".into(),
+            confirm_time: None,
+            default_config: rig.config.clone(),
+            members: members.clone(),
+        };
+        // (The manager may still be starting.)
+        let e = wait_until("create_experiment", Duration::from_secs(30), || match manager.create_experiment(create.clone()) {
+            Ok(e) => Some(Ok(e)),
+            Err(chibio_api::control::ControlError::Unavailable { .. }) => None,
+            Err(e) => Some(Err(e)),
+        })?
+        .map_err(|e| err("create_experiment", e))?;
+        rig.db = Some(PathBuf::from(e.db_path));
         for i in 0..n {
             let r = rig.reactors_ctl[i].clone();
-            // (The supervisor joins it with the experiment's default
-            // configuration and starts the run.)
-            wait_until("the reactor runs in the experiment", Duration::from_secs(30), || {
-                (r.lifecycle_state().ok()?.phase == chibio_api::control::LifecyclePhase::Running).then_some(())
-            })?;
+            // (The manager joins the members and starts their runs.)
+            if !members.is_empty() {
+                wait_until("the reactor runs in the experiment", Duration::from_secs(30), || {
+                    (r.lifecycle_state().ok()?.phase == chibio_api::control::LifecyclePhase::Running).then_some(())
+                })?;
+            }
             let status = r.status().map_err(|e| err("status", e))?;
             let vars = r.variables().map_err(|e| err("variables", e))?;
             let last_seq = rig.db_path().ok().and_then(|db| newest_committed_seq(&db, &rig.devices[i])).unwrap_or(0);
@@ -593,6 +615,12 @@ impl StackRig {
     // -----------------------------------------------------------------------
     // Accessors for tests
     // -----------------------------------------------------------------------
+
+    /// The manager's control service (the experiment calls).
+    pub fn manager(&self) -> chibio_manager::api::ControlClient {
+        chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
+            .with_deadline(Duration::from_secs(20))
+    }
 
     pub fn opts(&self) -> &StackOptions {
         &self.opts
@@ -836,8 +864,7 @@ impl StackRig {
 
     /// Path of the current experiment's database.
     pub fn db_path(&self) -> Result<PathBuf, RigError> {
-        let e = self.sup_ctl.current_experiment().map_err(|e| err("current_experiment", e))?;
-        e.map(|e| PathBuf::from(e.db_path)).ok_or_else(|| RigError::Failed("no current experiment".into()))
+        self.db.clone().ok_or_else(|| RigError::Failed("no current experiment".into()))
     }
 
     // -----------------------------------------------------------------------

@@ -15,7 +15,7 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::SupervisorDb`], the schema |
+//! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::ManagerDb`], the schema |
 //! | [`items`] | stream items as subscribers get them: [`Item`], [`Subscriber`] |
 //! | [`serve`] | the datalogger on the command queue: [`serve::DataloggerService`], start-up helpers |
 //!
@@ -484,6 +484,9 @@ impl Datalogger {
         let mut next = self.clock.now() + interval;
         let mut next_wal = self.clock.now() + self.config.wal_checkpoint_interval;
         let mut retry_at = None;
+        // The WAL alert is up (it is logged once, and again after a
+        // recovery).
+        let mut wal_over = false;
         loop {
             let deadline = match retry_at {
                 Some(r) if r < next => r,
@@ -516,8 +519,23 @@ impl Datalogger {
                     retry_at = None;
                     if periodic && now >= next_wal {
                         if let Some(w) = wg.as_ref() {
-                            if let Err(e) = w.db.checkpoint_wal() {
-                                tracing::warn!("WAL checkpoint: {e}");
+                            match w.db.checkpoint_wal() {
+                                Err(e) => tracing::warn!("WAL checkpoint: {e}"),
+                                Ok(r) if r.busy => {}
+                                Ok(r) => {
+                                    let live = r.wal_live_bytes();
+                                    if !wal_over && live > db::WAL_ALERT_BYTES {
+                                        tracing::error!(
+                                            "the WAL is {} MB (limit {} MB) after the checkpoint: a reader holds it up \
+                                             (a hung query or an external tool?)",
+                                            live >> 20,
+                                            db::WAL_ALERT_BYTES >> 20
+                                        );
+                                    } else if wal_over && live <= db::WAL_ALERT_BYTES {
+                                        tracing::info!("the WAL is back to normal");
+                                    }
+                                    wal_over = live > db::WAL_ALERT_BYTES;
+                                }
                             }
                         }
                         next_wal = now + self.config.wal_checkpoint_interval;

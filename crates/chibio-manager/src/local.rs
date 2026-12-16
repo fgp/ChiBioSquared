@@ -5,9 +5,8 @@
 //! the supervisor's former `list_reactors` and `health` until the keyed
 //! state (WP13c): [`Local::reactors`], [`Local::health`].
 //!
-//! The experiments themselves are still the supervisor's (until WP13b3):
-//! an experiment is looked up with its `current_experiment` and
-//! `list_experiments`, by folder name.
+//! The experiment lifecycle and its queries are in [`crate::lifecycle`];
+//! the rows here hand them over.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chibio_api::control::{
-    ConfigCheck, ControlError, ControlResult, ExperimentConfig, ExperimentInfo, ExperimentScriptFile, LibraryScript,
+    CleanupAction, ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
+    ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, LibraryScript, MemberSpec,
     PingInfo, Presence, ProcessState, ReactorEntry, RunConfig, ScriptHash, ScriptInfo, SysConfig, SystemHealth,
 };
 use chibio_api::hal::{DeviceState, HalError, HalHealth, HalInfo};
@@ -23,6 +23,8 @@ use chibio_api::ids::DeviceId;
 use chibio_api::Slot;
 use chibio_cq::MonoNs;
 use chibio_cq::services::{hal as hal_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+
+use crate::lifecycle::{Lifecycle, Timing};
 use chibio_script::library::{ScriptLibrary, error_text};
 use chibio_script::{Inspector, check};
 
@@ -40,6 +42,19 @@ pub struct LocalConfig {
     pub script_dir: PathBuf,
     /// The system scripts (searched first), if any.
     pub system_script_dir: Option<PathBuf>,
+    /// The lifecycle's intervals.
+    pub timing: Timing,
+    /// The boot ID a stored commit is compared with (`None`: this boot's;
+    /// tests set another one).
+    pub boot_id: Option<String>,
+}
+
+impl LocalConfig {
+    /// The manager's files under `data_root`, the user's library in
+    /// `script_dir`; the default intervals.
+    pub fn new(data_root: PathBuf, script_dir: PathBuf, system_script_dir: Option<PathBuf>) -> LocalConfig {
+        LocalConfig { data_root, script_dir, system_script_dir, timing: Timing::default(), boot_id: None }
+    }
 }
 
 /// The presence of the reactor processes, as the supervisor's notices
@@ -56,6 +71,11 @@ impl PresenceRecord {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).insert(device, presence);
     }
 
+    /// The newest presence of `device`.
+    pub fn get(&self, device: &DeviceId) -> Option<Presence> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).get(device).copied()
+    }
+
     /// Every device with its newest presence.
     pub fn snapshot(&self) -> BTreeMap<DeviceId, Presence> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -70,6 +90,7 @@ pub struct Local {
     inspector: Arc<Inspector>,
     fwd: Arc<Forwarder>,
     presence: Arc<PresenceRecord>,
+    lifecycle: Arc<Lifecycle>,
     started: Instant,
 }
 
@@ -92,13 +113,21 @@ fn failed_info(title: &str, error: String) -> ScriptInfo {
 
 /// Runs blocking work (compiles, file and database reads) off the
 /// runtime's workers.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResult<T> + Send + 'static) -> ControlResult<T> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResult<T> + Send + 'static) -> ControlResult<T> {
     tokio::task::spawn_blocking(f).await.map_err(internal)?
 }
 
 impl Local {
     pub fn new(cfg: LocalConfig, socket_dir: PathBuf, fwd: Arc<Forwarder>, presence: Arc<PresenceRecord>) -> Local {
         let library = ScriptLibrary::with_system(cfg.system_script_dir.clone(), cfg.script_dir.clone());
+        let lifecycle = Lifecycle::new(
+            cfg.data_root.clone(),
+            library.clone(),
+            fwd.clone(),
+            presence.clone(),
+            cfg.boot_id.clone().unwrap_or_else(|| chibio_clock::boot_id().to_string()),
+            cfg.timing.clone(),
+        );
         Local {
             cfg,
             socket_dir,
@@ -106,8 +135,14 @@ impl Local {
             inspector: Arc::new(Inspector::new()),
             fwd,
             presence,
+            lifecycle,
             started: Instant::now(),
         }
+    }
+
+    /// The experiment lifecycle.
+    pub fn lifecycle(&self) -> &Arc<Lifecycle> {
+        &self.lifecycle
     }
 
     /// The presence record (`manager.sock` writes it).
@@ -136,20 +171,59 @@ impl Local {
     }
 
     /// The experiment `experiment` (a folder name), or the current one.
-    async fn experiment(&self, deadline: MonoNs, experiment: Option<String>) -> ControlResult<ExperimentInfo> {
-        use supervisor_wire::{current_experiment as cur, list_experiments as list};
-        match experiment {
-            None => self
-                .sup::<_, Option<ExperimentInfo>>(cur::NAME, cur::ID, cur::Request {}, deadline)
-                .await?
-                .ok_or(ControlError::NoExperiment),
-            Some(folder) => self
-                .sup::<_, Vec<ExperimentInfo>>(list::NAME, list::ID, list::Request {}, deadline)
-                .await?
-                .into_iter()
-                .find(|e| e.file.folder == folder)
-                .ok_or_else(|| ControlError::NotFound { what: format!("experiment {folder}") }),
-        }
+    async fn lookup(&self, _deadline: MonoNs, experiment: Option<String>) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.experiment_info(experiment).await
+    }
+
+    // -----------------------------------------------------------------
+    // The lifecycle (crate::lifecycle)
+
+    pub async fn create_experiment(&self, _d: MonoNs, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.create(request).await
+    }
+
+    pub async fn end_experiment(&self, d: MonoNs) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.end(d).await
+    }
+
+    pub async fn add_device(&self, _d: MonoNs, member: MemberSpec) -> ControlResult<()> {
+        self.lifecycle.add_device(member).await
+    }
+
+    pub async fn cleanup(&self, d: MonoNs, experiment: String, action: CleanupAction) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.cleanup(experiment, action, d).await
+    }
+
+    pub async fn delete_experiment(&self, _d: MonoNs, experiment: String) -> ControlResult<()> {
+        self.lifecycle.delete(experiment).await
+    }
+
+    pub async fn set_notes(&self, _d: MonoNs, experiment: Option<String>, notes: String) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.set_notes(experiment, notes).await
+    }
+
+    pub async fn set_name(&self, _d: MonoNs, device: DeviceId, name: Option<String>) -> ControlResult<()> {
+        self.lifecycle.set_name(device, name).await
+    }
+
+    pub async fn experiments(&self, _d: MonoNs) -> ControlResult<Vec<ExperimentEntry>> {
+        self.lifecycle.experiments().await
+    }
+
+    pub async fn experiment(&self, _d: MonoNs, experiment: String) -> ControlResult<ExperimentInfo> {
+        self.lifecycle.experiment_info(Some(experiment)).await
+    }
+
+    pub async fn current_experiment(&self, _d: MonoNs) -> ControlResult<Option<ExperimentInfo>> {
+        self.lifecycle.current_experiment().await
+    }
+
+    pub async fn experiment_state(&self, _d: MonoNs, experiment: Option<String>) -> ControlResult<ExperimentState> {
+        self.lifecycle.experiment_state(experiment).await
+    }
+
+    pub async fn export(&self, _d: MonoNs, request: ExportRequest) -> ControlResult<ExportResult> {
+        self.lifecycle.export(request).await
     }
 
     // -----------------------------------------------------------------
@@ -189,7 +263,7 @@ impl Local {
         deadline: MonoNs,
         experiment: Option<String>,
     ) -> ControlResult<ExperimentConfig> {
-        let exp = self.experiment(deadline, experiment).await?;
+        let exp = self.lookup(deadline, experiment).await?;
         blocking(move || {
             let hashes = read_hashes(Path::new(&exp.db_path))?;
             Ok(ExperimentConfig {
@@ -208,7 +282,7 @@ impl Local {
         experiment: Option<String>,
         include_sources: bool,
     ) -> ControlResult<Vec<ExperimentScriptFile>> {
-        let exp = self.experiment(deadline, experiment).await?;
+        let exp = self.lookup(deadline, experiment).await?;
         blocking(move || {
             let db = chibio_store_read::DbReader::open(Path::new(&exp.db_path)).map_err(internal)?;
             let files = db.experiment_scripts().map_err(internal)?;
@@ -233,11 +307,22 @@ impl Local {
         experiment: Option<String>,
         config: RunConfig,
     ) -> ControlResult<ConfigCheck> {
+        let mut check = self.check_scripts(deadline, experiment.clone(), config.clone()).await?;
+        self.lifecycle.size_check(&mut check, &config, experiment).await;
+        Ok(check)
+    }
+
+    async fn check_scripts(
+        &self,
+        deadline: MonoNs,
+        experiment: Option<String>,
+        config: RunConfig,
+    ) -> ControlResult<ConfigCheck> {
         let Some(experiment) = experiment else {
             let lib = self.library.clone();
             return blocking(move || Ok(lib.check_config(&config).check)).await;
         };
-        let exp = self.experiment(deadline, Some(experiment)).await?;
+        let exp = self.lookup(deadline, Some(experiment)).await?;
         let inspector = self.inspector.clone();
         blocking(move || {
             let hashes = read_hashes(Path::new(&exp.db_path))?;
@@ -282,13 +367,13 @@ impl Local {
     /// if it is gone or was never announced.
     pub async fn reactors(&self, deadline: MonoNs) -> ControlResult<Vec<ReactorEntry>> {
         use hal_wire::devices;
-        use supervisor_wire::current_experiment as cur;
         let devices = self
             .hal::<_, Vec<chibio_api::hal::DeviceSummary>>(devices::NAME, devices::ID, devices::Request {}, deadline)
             .await
             .unwrap_or_default();
         let names = self
-            .sup::<_, Option<ExperimentInfo>>(cur::NAME, cur::ID, cur::Request {}, deadline)
+            .lifecycle
+            .current_experiment()
             .await
             .ok()
             .flatten()
@@ -334,19 +419,19 @@ impl Local {
     }
 
     /// A health summary: the HAL's (`hal_info`, every page of `health`),
-    /// the supervisor's time and current experiment, the reactors. The
+    /// the supervisor's time, the current experiment, the reactors. The
     /// HAL's process state is `Running` (pid unknown here: 0) if it
     /// answered, `Stopped` if not; the uptime and version are the
     /// manager's.
     pub async fn health(&self, deadline: MonoNs) -> ControlResult<SystemHealth> {
-        use supervisor_wire::{current_experiment as cur, time_status as ts};
+        use supervisor_wire::time_status as ts;
         let hal_info: Option<HalInfo> = self
             .hal(hal_wire::hal_info::NAME, hal_wire::hal_info::ID, hal_wire::hal_info::Request {}, deadline)
             .await
             .ok();
         let hal = self.hal_health(deadline).await;
         let time = self.sup(ts::NAME, ts::ID, ts::Request {}, deadline).await?;
-        let experiment = self.sup::<_, Option<ExperimentInfo>>(cur::NAME, cur::ID, cur::Request {}, deadline).await?;
+        let experiment = self.lifecycle.current_experiment().await?;
         Ok(SystemHealth {
             hal_process: if hal_info.is_some() { ProcessState::Running { pid: 0 } } else { ProcessState::Stopped },
             hal,

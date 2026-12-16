@@ -69,7 +69,7 @@
 //! Tests use that to simulate crashes.
 
 mod control;
-pub mod keyed;
+pub use chibio_cq::keyed;
 mod library;
 mod manual;
 mod served;
@@ -88,7 +88,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::{
-    ControlError, ControlResult, ExperimentRef, JoinRequest, LifecyclePhase, LifecycleState, ReactorControl,
+    ControlError, ControlResult, ExperimentRef, JoinRequest, LifecyclePhase, LifecycleState,
     ResumeChunk, RunRequest, RunState, ScriptRow,
 };
 use chibio_api::data::{TimerState, events};
@@ -147,9 +147,6 @@ struct Joined {
     scripts: Vec<ScriptRow>,
     /// The scripts a first start activates.
     activate: Vec<String>,
-    /// What the `joined` event says about the scripts (title, description,
-    /// variables).
-    info: serde_json::Value,
     /// The resume chunks received, by index.
     chunks: BTreeMap<u32, Vec<Entry>>,
     /// A chunk index arrived twice: `run` is refused.
@@ -799,8 +796,8 @@ impl Inner {
                 sources.into_iter().map(|(row, src)| (row.name, src)).collect();
             self.host.load(&pairs)
         });
-        let infos = match res {
-            Ok(infos) => infos,
+        match res {
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(experiment = %req.experiment.folder, "join refused: {e}");
                 let mut msg = e.to_string();
@@ -817,7 +814,6 @@ impl Inner {
             generation: req.generation,
             scripts: req.scripts,
             activate: req.activate,
-            info: crate::storage::state::describe(&infos),
             chunks: BTreeMap::new(),
             repeated: None,
             running: false,
@@ -890,7 +886,9 @@ impl Inner {
             // then the run configuration and the first state committed and
             // synced (one-way: the reactor doesn't wait).
             self.sink.send(Scope::all(), None, true);
-            self.sink.event("runtime", events::JOINED, json!({"scripts": scripts, "info": j.info.clone()}));
+            // (Only names and hashes: the scripts' declarations are in the
+            // experiment's `scripts` table, and the event must fit a message.)
+            self.sink.event("runtime", events::JOINED, json!({"scripts": scripts}));
             self.sink.commit(true);
             for name in &activate {
                 if let Err(e) = self.host.activate(name) {
@@ -1278,64 +1276,6 @@ pub fn random_generation() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     h.finish()
-}
-
-/// The `resume` chunks of `entries`, in order, each a message below
-/// phase B's `MAX_MESSAGE` and at most `max` bytes encoded (at least one
-/// entry each).
-pub fn resume_chunks(experiment: &str, generation: u64, entries: Vec<Entry>, max: usize) -> ControlResult<Vec<ResumeChunk>> {
-    use chibio_cq::batch::{ONE_ARG_WRAPPER, REQUEST_BUDGET, split_into};
-    // (The envelope is measured with index 0: up to 4 bytes more later.)
-    let budget = max.min(REQUEST_BUDGET - ONE_ARG_WRAPPER) - 4;
-    let make = |entries| ResumeChunk { experiment: experiment.to_string(), generation, index: 0, entries };
-    let mut chunks = split_into(entries, budget, make)
-        .map_err(|e| ControlError::Internal { message: format!("encoding the resume chunks: {e}") })?;
-    for (i, c) in chunks.iter_mut().enumerate() {
-        c.index = i as u32;
-    }
-    Ok(chunks)
-}
-
-/// What the stack does after a restart of a reactor process (proposal 8;
-/// the manager's from WP13b3, until then the supervisor's and the test
-/// rigs'): `join` with the scripts of the stored `run/config/` keys, the
-/// stored state (`status/` keys left out) in `resume` chunks
-/// ([`resume_chunks`]), `run`. Returns the generation.
-pub fn resume_stored(
-    ctl: &(impl ReactorControl + ?Sized),
-    experiment: ExperimentRef,
-    mut state: BTreeMap<String, PlainValue>,
-    max_chunk: usize,
-) -> ControlResult<u64> {
-    state.retain(|k, _| !k.starts_with("status/"));
-    let scripts = state
-        .iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("run/config/")?;
-            let s = |f: &str| match v {
-                PlainValue::Map(m) => match m.get(f) {
-                    Some(PlainValue::String(x)) => Some(x.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            Some(match (s("path"), s("sha256")) {
-                (Some(path), Some(sha256)) => Ok(ScriptRow { name: name.to_string(), path, sha256 }),
-                _ => Err(ControlError::InvalidArgument { message: format!("{k}: not a script's path and hash") }),
-            })
-        })
-        .collect::<ControlResult<Vec<_>>>()?;
-    let folder = experiment.folder.clone();
-    let generation = random_generation();
-    ctl.join(JoinRequest { experiment, generation, scripts, activate: Vec::new() })?;
-    let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
-    let chunks = resume_chunks(&folder, generation, entries, max_chunk)?;
-    let n = chunks.len() as u32;
-    for c in chunks {
-        ctl.resume(c)?;
-    }
-    ctl.run(RunRequest { experiment: folder, generation, chunks: n })?;
-    Ok(generation)
 }
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {

@@ -28,7 +28,6 @@
 mod stack_common;
 
 
-use chibio_api::control::ControlService;
 use chibio_api::hal::ReactorState;
 use chibio_testkit::*;
 use stack_common::*;
@@ -921,7 +920,7 @@ fn datalogger_kill_during_commit() {
     if !run.rig.log_text().lines().any(|l| l.contains("chibio-datalogger exited")) {
         run.problem("the supervisor did not log the datalogger's exit".into());
     }
-    match run.rig.supervisor().current_experiment() {
+    match run.rig.manager().current_experiment() {
         Ok(Some(e)) if e.file.ended.is_none() => {}
         other => run.problem(format!("the experiment is not open after the datalogger's restart: {other:?}")),
     }

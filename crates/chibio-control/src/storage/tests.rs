@@ -133,14 +133,14 @@ fn experiment_folders_and_metadata() {
     let clock = vclock();
     let s = estore(t.path(), &clock);
     let names: BTreeMap<DeviceId, String> = [(dev("D1"), "R1".to_string())].into();
-    let a = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, names.clone(), &[library()], &chibio_script::library::undescribed).unwrap();
+    let a = s.create_experiment(&super::NewExperiment { reactor_names: names.clone(), ..super::NewExperiment::named("glucose pulse", T0, ClockTrust::Synced) }, &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(a.folder, "2026-12-08T15-30-00_glucose-pulse");
     assert_eq!(a.name, "glucose pulse");
-    let b = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
-    let c = s.create_experiment("glucose pulse", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+    let b = s.create_experiment(&super::NewExperiment::named("glucose pulse", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
+    let c = s.create_experiment(&super::NewExperiment::named("glucose pulse", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(b.folder, "2026-12-08T15-30-00_glucose-pulse-2");
     assert_eq!(c.folder, "2026-12-08T15-30-00_glucose-pulse-3");
-    let weird = s.create_experiment("../../etc/ä", T0, ClockTrust::Unconfirmed, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+    let weird = s.create_experiment(&super::NewExperiment::named("../../etc/ä", T0, ClockTrust::Unconfirmed), &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(weird.folder, "2026-12-08T15-30-00_etc");
     assert_eq!(s.read_experiment(&a.folder).unwrap(), a);
     assert!(s.read_experiment("../x").is_err());
@@ -161,38 +161,34 @@ fn experiment_folders_and_metadata() {
 }
 
 #[test]
-fn current_experiment_pointer_and_fallback() {
+fn current_experiment_pointer_is_read_as_it_is() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
     let s = estore(t.path(), &clock);
     assert_eq!(s.current_experiment().unwrap(), None);
-    let a = s.create_experiment("a", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
-    let b = s.create_experiment("b", EpochMs(T0.0 + 60_000), ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+    let a = s.create_experiment(&super::NewExperiment::named("a", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
+    let b = s.create_experiment(&super::NewExperiment::named("b", EpochMs(T0.0 + 60_000), ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
     let pointer = t.path().join("state/current_experiment.json");
-    // No pointer yet: newest non-ended wins and the pointer is rewritten.
-    let cur = s.current_experiment().unwrap().unwrap();
-    assert_eq!((cur.folder.as_str(), cur.recovered), (b.folder.as_str(), true));
-    assert!(pointer.exists());
-    s.set_current(&a.folder, T0).unwrap();
-    let cur = s.current_experiment().unwrap().unwrap();
-    assert_eq!((cur.folder.as_str(), cur.recovered), (a.folder.as_str(), false));
-    // Corrupt pointer: scan again.
-    fs::write(&pointer, b"{ broken").unwrap();
-    let cur = s.current_experiment().unwrap().unwrap();
-    assert_eq!((cur.folder.as_str(), cur.recovered), (b.folder.as_str(), true));
-    // Pointer names a missing folder: scan.
-    s.set_current("2020-01-01T00-00-00_gone", T0).unwrap();
-    assert_eq!(s.current_experiment().unwrap().unwrap().folder, b.folder);
-    // Experiment b ended and the pointer still names it (crash between the two steps):
-    // no current experiment; the pointer is cleaned up; a is not revived.
-    s.end_experiment(&b.folder, T0).unwrap();
+    // No pointer: no current experiment, nothing chosen or written.
     assert_eq!(s.current_experiment().unwrap(), None);
     assert!(!pointer.exists());
-    // Pointer gone and only a non-ended one left: it becomes current (the spec'd fallback).
+    s.set_current(&a.folder, T0).unwrap();
     assert_eq!(s.current_experiment().unwrap().unwrap().folder, a.folder);
-    s.end_experiment(&a.folder, T0).unwrap();
+    // Corrupt pointer: an error, not a scan.
+    fs::write(&pointer, b"{ broken").unwrap();
+    assert!(s.current_experiment().is_err());
+    // Pointer naming a missing folder: an error.
+    s.set_current("2020-01-01T00-00-00_gone", T0).unwrap();
+    assert!(matches!(s.current_experiment(), Err(StorageError::NotFound(_))));
+    // An ended experiment the pointer still names stays current (half-ended).
+    s.set_current(&b.folder, T0).unwrap();
+    s.set_ending(&b.folder, T0).unwrap();
+    s.end_experiment(&b.folder, T0).unwrap();
+    let cur = s.current_experiment().unwrap().unwrap();
+    assert_eq!((cur.folder.as_str(), cur.experiment.ending, cur.experiment.ended), (b.folder.as_str(), Some(T0), Some(T0)));
     s.clear_current().unwrap();
     assert_eq!(s.current_experiment().unwrap(), None);
+    assert!(!pointer.exists());
 }
 
 #[test]
@@ -206,16 +202,55 @@ fn pointer_write_is_atomic_at_every_step() {
     for k in 0..=total + 3 {
         let t = tempfile::tempdir().unwrap();
         let setup = estore(t.path(), &clock);
-        let a = setup.create_experiment("old", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
-        let b = setup.create_experiment("new", EpochMs(T0.0 + 1000), ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+        let a = setup.create_experiment(&super::NewExperiment::named("old", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
+        let b = setup.create_experiment(&super::NewExperiment::named("new", EpochMs(T0.0 + 1000), ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
         setup.set_current(&a.folder, T0).unwrap();
         let crashing = ExperimentStore::new(Layout::new(t.path()), Io::crash_after(k), clock.clone());
         let _ = crashing.set_current(&b.folder, T0);
         let cur = estore(t.path(), &clock).current_experiment().unwrap().unwrap();
         assert!(cur.folder == a.folder || cur.folder == b.folder, "k={k}");
-        estore(t.path(), &clock).cleanup_stale_tmp().unwrap();
-        assert!(list_names(&t.path().join("state")).iter().all(|n| !n.ends_with(".tmp")));
     }
+}
+
+#[test]
+fn members_ending_and_the_listing() {
+    use chibio_api::control::{MemberSpec, ScriptSpec};
+    let t = tempfile::tempdir().unwrap();
+    let clock = vclock();
+    let s = estore(t.path(), &clock);
+    let spec = |d: &str| MemberSpec {
+        device: dev(d),
+        scripts: vec![ScriptSpec { name: "cycle".into(), path: "std/cycle.rhai".into() }],
+        activate: vec!["cycle".into()],
+    };
+    let new = super::NewExperiment { members: vec![spec("D2")], ..super::NewExperiment::named("m", T0, ClockTrust::Synced) };
+    let e = s.create_experiment(&new, &[library()], &chibio_script::library::undescribed).unwrap();
+    assert_eq!(e.devices, [dev("D2")]);
+    let m = s.members(&e.folder).unwrap();
+    assert_eq!(m[0].scripts[0].sha256, sha256_hex(CYCLE.as_bytes()));
+    assert_eq!(m[0].activate, ["cycle"]);
+    // A member is not added twice; a script outside the copy is refused.
+    assert!(matches!(s.add_member(&e.folder, &spec("D2"), T0), Err(StorageError::Invalid(_))));
+    let mut bad = spec("D3");
+    bad.scripts[0].path = "std/none.rhai".into();
+    assert!(matches!(s.add_member(&e.folder, &bad, T0), Err(StorageError::Invalid(_))));
+    let e = s.add_member(&e.folder, &spec("D1"), EpochMs(T0.0 + 1)).unwrap();
+    assert_eq!(e.devices, [dev("D2"), dev("D1")]);
+    // A creation naming a script outside the copy leaves nothing behind.
+    let bad = super::NewExperiment { members: vec![bad], ..super::NewExperiment::named("bad", T0, ClockTrust::Synced) };
+    assert!(s.create_experiment(&bad, &[library()], &chibio_script::library::undescribed).is_err());
+    assert_eq!(s.list_all().len(), 1);
+    // The ending mark, kept by a second one.
+    assert_eq!(s.set_ending(&e.folder, EpochMs(T0.0 + 7)).unwrap().ending, Some(EpochMs(T0.0 + 7)));
+    assert_eq!(s.set_ending(&e.folder, EpochMs(T0.0 + 9)).unwrap().ending, Some(EpochMs(T0.0 + 7)));
+    // A temporary folder is listed, and deleted like an experiment.
+    fs::create_dir(t.path().join("experiments/2026-12-08T15-31-00_x.tmp")).unwrap();
+    let all = s.list_all();
+    assert_eq!(all.len(), 2);
+    assert!(matches!(&all[1], super::Listed::Temporary { folder, .. } if folder == "2026-12-08T15-31-00_x.tmp"));
+    assert_eq!(s.list_experiments().len(), 1);
+    s.delete_experiment("2026-12-08T15-31-00_x.tmp").unwrap();
+    assert_eq!(s.list_all().len(), 1);
 }
 
 #[test]
@@ -241,7 +276,7 @@ fn creation_copies_the_library_and_records_the_hashes() {
     // The supervisor's loader, which `script_info` uses.
     let loader = chibio_script::library::ScriptLibrary::new(&lib);
     let describe = |root: &Path, p: &str| loader.describe(root, p);
-    let e = s.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[&lib], &describe).unwrap();
+    let e = s.create_experiment(&super::NewExperiment::named("x", T0, ClockTrust::Synced), &[&lib], &describe).unwrap();
     let copied = s.layout().scripts_dir(&e.folder);
     let expected = ["lab/mine.rhai", "std/broken.rhai", "std/od.rhai", "std/thermostat.rhai"];
     let hashes = s.script_hashes(&e.folder).unwrap();
@@ -269,13 +304,25 @@ fn creation_copies_the_library_and_records_the_hashes() {
     assert_eq!(fs::read_to_string(copied.join("std/od.rhai")).unwrap(), "// od");
     assert_eq!(s.script_hashes(&e.folder).unwrap(), hashes);
 
-    // Interrupted at any step: no experiment (the folder has no database),
-    // never one with a partial copy.
+    // Interrupted at any step: no experiment in place, at most the
+    // temporary folder (half-created); never one with a partial copy.
     for k in 0..steps {
         let t = tempfile::tempdir().unwrap();
         let crashing = ExperimentStore::new(Layout::new(t.path()), Io::crash_after(k), clock.clone());
-        assert!(crashing.create_experiment("x", T0, ClockTrust::Synced, BTreeMap::new(), &[&lib], &chibio_script::library::undescribed).is_err(), "k={k}");
-        assert!(estore(t.path(), &clock).list_experiments().is_empty(), "k={k}");
+        let r = crashing.create_experiment(&super::NewExperiment::named("x", T0, ClockTrust::Synced), &[&lib], &chibio_script::library::undescribed);
+        assert!(r.is_err(), "k={k}");
+        let after = estore(t.path(), &clock);
+        for l in after.list_all() {
+            match l {
+                super::Listed::Temporary { .. } => {}
+                // Only the last step (the directory sync after the rename)
+                // leaves it in place: whole.
+                super::Listed::Experiment(e) => {
+                    assert_eq!(k, steps - 1);
+                    assert_eq!(after.script_hashes(&e.folder).unwrap(), hashes, "k={k}");
+                }
+            }
+        }
     }
 }
 
@@ -305,7 +352,7 @@ fn csv_export() {
     let s = estore(t.path(), &clock);
     let names: BTreeMap<DeviceId, String> =
         [(dev("D1"), "Reactor, \"A\"".to_string()), (dev("D2"), "Reactor/A".to_string())].into();
-    let e = s.create_experiment("exp", T0, ClockTrust::Synced, names, &[library()], &chibio_script::library::undescribed).unwrap();
+    let e = s.create_experiment(&super::NewExperiment { reactor_names: names, ..super::NewExperiment::named("exp", T0, ClockTrust::Synced) }, &[library()], &chibio_script::library::undescribed).unwrap();
     s.set_current(&e.folder, T0).unwrap();
     write_dev(
         &s,
@@ -385,7 +432,7 @@ fn an_experiment_is_deleted_with_its_data() {
     let s = estore(t.path(), &clock);
     let mut folders = Vec::new();
     for name in ["keep", "drop"] {
-        let e = s.create_experiment(name, T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+        let e = s.create_experiment(&super::NewExperiment::named(name, T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
         write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);
         export_csv(&s, &ExportRequest { experiment: Some(e.folder.clone()), devices: None }).unwrap();
         folders.push(e.folder);
@@ -409,7 +456,7 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
     let s = estore(t.path(), &clock);
-    let e = s.create_experiment("exp", T0, ClockTrust::Synced, BTreeMap::new(), &[library()], &chibio_script::library::undescribed).unwrap();
+    let e = s.create_experiment(&super::NewExperiment::named("exp", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(e.notes, "");
     s.set_current(&e.folder, T0).unwrap();
     write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);
