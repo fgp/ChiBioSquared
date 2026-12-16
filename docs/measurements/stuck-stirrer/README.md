@@ -593,3 +593,5 @@ writes a sample of all recorded variables, and each pulse edge runs two
 handlers (the monitor sets `chemostat.stir_override`, the chemostat sets
 `hw.stir.level`). The user expects the RPC redesign to fix this; check
 again with it before stuck mode goes into use.
+
+**12:23 JST:** M4 switched off (all scripts off, stirrer 0) after 7.8 h hard-stuck (user), to spare the stalled fan.
