@@ -228,7 +228,7 @@ into each new experiment; default `<data-dir>/scripts`), `--system-script-dir`
 with it; default none), `--ntp-flag` (default
 `/run/systemd/timesync/synchronized`), `--no-timedatectl`,
 `--no-set-system-clock` (tests without `CAP_SYS_TIME`), `--rescan-interval`
-(60 s), `--wal-checkpoint-interval` (900 s), `--ping-interval` (5 s),
+(60 s), `--ping-interval` (5 s),
 `--max-poll-failures` (6), `--hal-ready-timeout` (120 s),
 `--reactor-ready-timeout` (600 s), `--max-backoff` (60 s), and the sim options of
 `chibio-hal` (`--sim-reactors`, `--sim-seed`, `--sim-initial-temp`,
@@ -279,15 +279,11 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   later; 45 s, then SIGKILL), then the datalogger (writes what still
   arrives, clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
   then the control socket is removed; exit 0.
-* **Experiments:** `create_experiment` needs a trusted clock (or
-  `confirm_time` in the request) and tells every reactor (`join_experiment`);
-  `end_experiment` calls `leave_experiment` on every reactor, marks the
-  experiment ended in its database, truncates the WAL and removes the
-  pointer. Every `--wal-checkpoint-interval` (900 s) the supervisor runs
-  the durability tick (`wal_checkpoint(PASSIVE)`) on the current
-  experiment's database ([design.md](design.md), "Writes and durability").
-  A reactor process whose experiment differs from the current one is told
-  to join/leave by the supervisor's poll (reconciliation).
+* **Experiments** are the manager's (proposal 6.2, WP13b3): `create_experiment`
+  (with its members), `add_device`, `end_experiment`, `cleanup`,
+  `experiments`, … on its control service; the manager joins, resumes and
+  stops the reactors (6.4). The supervisor keeps the clock trust and the
+  processes; the datalogger runs its own periodic WAL checkpoint.
 * **Clock trust** (`time_status`, polled by the reactors every 2 s):
   `Synced` from the NTP flag file or `timedatectl show -p NTPSynchronized`,
   unless the wall clock is before the newest checkpoint; `confirm_time` sets

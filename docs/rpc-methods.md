@@ -347,21 +347,20 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   Clients read health and the reactor list with `state(None, prefix)`
   and `watch_next`, like any state.
 
-> **Interim (WP7, until WP13b3 / WP13c).** The tables are still phase
-> A's: `reactors.json.sock` forwards every row of today's reactor table
-> (`status`, `variables`, `set_variable`, `script_state`,
-> `join(config)`, `validate_config`, `measure`, …) except the
-> supervisor's `join_experiment` / `leave_experiment`;
-> `control.json.sock` forwards every non-one-way row of today's
-> supervisor table (its interim experiment lifecycle included) next to
-> the manager's queries below, and serves two interim calls that replace
-> the supervisor's former `list_reactors` and `health`: `reactors()`
-> (the HAL's devices and the presence notices; a present reactor's
-> process is `Running` if it answers `ping`) and `health()` (the HAL's
-> `hal_info` and every page of its `health`, the supervisor's
-> `time_status` and `current_experiment`, the reactors). A request whose
-> encoding exceeds the command queue's body limit is refused with
-> `InvalidArgument`.
+> **Interim (WP7, until WP13c).** `reactors.json.sock` still forwards
+> every row of today's reactor table but `join`, `resume`, `run`, `stop`
+> and `lifecycle_state`. Since WP13b3 the lifecycle and the experiment
+> calls below are the manager's own (the supervisor's experiment rows
+> are gone); `control.json.sock` forwards the supervisor's remaining rows
+> and serves two interim calls that replace the supervisor's former
+> `list_reactors` and `health`: `reactors()` (the HAL's devices and the
+> presence notices; a present reactor's process is `Running` if it
+> answers `ping`) and `health()` (the HAL's `hal_info` and every page of
+> its `health`, the supervisor's `time_status`, the current experiment,
+> the reactors). `export` still writes CSV files per device (the zip is
+> WP13c's); the join status is in memory only (`Lifecycle::join_status`;
+> its keys are WP13c's). A request whose encoding exceeds the command
+> queue's body limit is refused with `InvalidArgument`.
 
 **Lifecycle** (`control.json.sock`):
 

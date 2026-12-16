@@ -284,37 +284,39 @@ connection is closed.
   every message type against them. The values in this section are the
   proposed ones until that test has run (14).
 
-  **Size per message** (MessagePack with named fields; "estimate"
-  means computed from the types, not measured; the size test replaces
-  them with measured sizes):
+  **Size per message** (MessagePack with named fields, header
+  included; the largest encoding under the bounds as the size test,
+  `chibio-cq/tests/message_sizes.rs`, measured it in WP13b3; "estimate"
+  where no test measures it yet):
 
-  | Message | Estimate | Bounded by |
+  | Message | Size | Bounded by |
   |---|---|---|
-  | a control call or reply (`ping`/`PingInfo`, `lifecycle_state`, `run`, `stop`, `activate_script`, `release_manual`, `manual_keepalive`, `presence_ping`, a presence notice, `open_experiment`, `time_status`) | 50–300 B | fixed fields; ids and folder names as above; `manual_keepalive` at most 17 resources |
+  | a control call or reply (`ping`/`PingInfo`, `lifecycle_state`, `run`, `stop`, `activate_script`, `release_manual`, `manual_keepalive`, `presence_ping`, a presence notice, `open_experiment`, `time_status`) | 50–300 B; measured: `run` 174 B, `stop` 153 B, `lifecycle_state` reply 159 B, a presence notice 131 B, `restart_reactor` 106 B, `open_experiment` / `close_experiment` 129 B, `time_status` reply 165 B | fixed fields; ids and folder names as above; `manual_keepalive` at most 17 resources |
   | `set_value`, `manual_set` (request and reply) | at most about 2.3 KB | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` |
-  | one state entry (key, value, metadata) | at most about 3.1 KB | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` + metadata (`MAX_META_TEXT` and fixed fields, about 0.9 KB); the metadata holds no value of its own |
-  | a `value` message, a `resume` chunk, a `Values` stream item | below 4 KiB, at least one entry | filled entry by entry; the largest entry plus envelope (experiment, generation and index in a chunk, the device in a stream item) is about 3.3 KB. The datalogger fills its `Values` items afresh, entry by entry |
+  | one state entry (key, value, metadata) | at most 2962 B | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` + metadata (`MAX_META_TEXT` and fixed fields, about 0.9 KB); the metadata holds no value of its own |
+  | a `value` message, a `resume` chunk, a `Values` stream item | below 4 KiB, at least one entry; a chunk with one maximal entry 3138 B, a `Values` item 3077 B | filled entry by entry; the largest entry plus envelope (experiment, generation and index in a chunk, the device in a stream item) is about 3.3 KB. The datalogger fills its `Values` items afresh, entry by entry |
   | a `checkpoint` message (`commit` and `sync` flags) | about 6 B | fixed |
-  | a `Checkpoint` item | about 100 B | fixed fields: device, the datalogger's `seq`, wall and monotonic time, `commit`, `sync` |
-  | an `event` message, an `Events` item | below 4 KiB, at least one event | split between events; one event at most about 1.5 KB (small fixed fields, its texts together at most `MAX_EVENT_TEXT`); a sender's event carries no number, device or times. The datalogger adds them and fills its own items afresh, event by event, never one item per incoming message, so an item stays below 4 KiB |
-  | the `Reset` item | about 20 B | fixed |
-  | `join` | about 170 B per script (name, path, SHA-256 in hex, the name again in `activate`); 16 scripts about 2.8 KB, so a realistic set (15 or fewer) fits | `MAX_SCRIPTS_PER_REACTOR` and the manager's size check of the set |
-  | `manual_measure` request and reply (`MeasureResult`) | at most about 600 B | at most 11 bands, 13 illumination outputs; a spectrum reading about 25 B |
+  | a `Checkpoint` item | 169 B | fixed fields: device, the datalogger's `seq`, wall and monotonic time, `commit`, `sync` |
+  | an `event` message, an `Events` item | below 4 KiB, at least one event; one event at most 1057 B, an `Events` item with it 1312 B | split between events; one event at most about 1.5 KB (small fixed fields, its texts together at most `MAX_EVENT_TEXT`); a sender's event carries no number, device or times. The datalogger adds them and fills its own items afresh, event by event, never one item per incoming message, so an item stays below 4 KiB |
+  | the `Reset` item | 30 B | fixed |
+  | `join` | about 170 B per script (name, path, SHA-256 in hex, the name again in `activate`); 16 scripts with 16 B names and 40 B paths, all activated: 3084 B | `MAX_SCRIPTS_PER_REACTOR` and the manager's size check of the set |
+  | the reactor's `joined` event (the scripts' names and hashes; their declarations are in the experiment's `scripts` table) | 16 scripts with 32 B names: 1721 B | `MAX_SCRIPTS_PER_REACTOR` |
+| `manual_measure` request and reply (`MeasureResult`) | at most about 600 B | at most 11 bands, 13 illumination outputs; a spectrum reading about 25 B |
   | HAL `measure_spectrum`, `read_temperatures`, `sim_snapshot` | 0.1–1.3 KB | fixed: 11 bands, 13 outputs, 4 pumps |
-  | HAL `info` (`ReactorInfo`) | about 1 KB, at most about 3.6 KB | 13 outputs, 4 pumps; at most 17 leases (one resource each at least), holder names 64 B. A faulted device has no leases and no outputs, so its fault detail (`MAX_EVENT_TEXT`) never adds to them (at most about 1.5 KB) |
-  | HAL `hal_info` (`HalInfo`: backend, version, `started_at`, `SafetyConfig`) | about 500 B | fixed fields; static, read once (no `uptime`: derived from `started_at`) |
-  | HAL `health` (`HalHealth`, the supervisor's only) | about 0.6 KB (healthy 10 B, bus state 30 B, watchdog state 30 B, 8 slots about 50 B each); a page at most below 4 KiB | paged by slot: the first page holds the HAL-wide part (texts at most 2 × `MAX_EVENT_TEXT`), then slots until full (one slot at most about 1.2 KB); normally one page |
+  | HAL `info` (`ReactorInfo`) | about 1 KB, at most 4033 B (faulted 1417 B) | 13 outputs, 4 pumps; at most 17 leases (one resource each at least), holder names 64 B. A faulted device has no leases and no outputs, so its fault detail (`MAX_EVENT_TEXT`) never adds to them (at most about 1.5 KB) |
+  | HAL `hal_info` (`HalInfo`: backend, version, `started_at`, `SafetyConfig`) | 426 B | fixed fields; static, read once (no `uptime`: derived from `started_at`) |
+  | HAL `health` (`HalHealth`, the supervisor's only) | about 0.6 KB (healthy 10 B, bus state 30 B, watchdog state 30 B, 8 slots about 50 B each); a page at most 3538 B | paged by slot: the first page holds the HAL-wide part (texts at most 2 × `MAX_EVENT_TEXT`), then slots until full (one slot at most about 1.2 KB); normally one page |
   | a health key in the stream (`hal/…`, `system/…`, `datalogger/…`) | 30–150 B, with a text at most about 1.2 KB | one small value per key (5.1), texts `MAX_EVENT_TEXT`; travels as an entry of the supervisor's `value` messages or a `Values` item |
-  | HAL `wait_events` (`ActionEvents`) | at most about 2 KB | at most 16 completions per reply (about 120 B each); the rest come with the next call at once, as it continues after the last `seq` |
-  | HAL `fault_list` | at most about 3.2 KB | at most 16 active faults (`fault_inject` refuses more; sim and tests only) |
-  | HAL `devices`, `scan` (and the supervisor's `rescan`) | a `DeviceSummary` (device, slot, state, LED version; ~50 B) per slot, 8 slots: ~0.5 KB | the slot count; leases, outputs, pumps, pulses, heater lock and counters only in `info(device)` (≤ ~3.6 KB) |
+  | HAL `wait_events` (`ActionEvents`) | at most 2307 B | at most 16 completions per reply (about 120 B each); the rest come with the next call at once, as it continues after the last `seq` |
+  | HAL `fault_list` | at most 3963 B | at most 16 active faults (`fault_inject` refuses more; sim and tests only) |
+  | HAL `devices`, `scan` (and the supervisor's `rescan`) | a `DeviceSummary` (device, slot, state, LED version) per slot, 8 slots with 64 B ids: 937 B | the slot count; leases, outputs, pumps, pulses, heater lock and counters only in `info(device)` (≤ ~3.6 KB) |
   | datalogger `health` (liveness only: incarnation, healthy) | about 50 B | fixed fields; its health data are `datalogger/…` keys |
-  | datalogger `flush` (`FlushReport`) | about 50 B per device | at most 32 devices listed, the rest counted |
-  | `listen` request | about 80 B per device in `after` | the devices of one board; 32 fit |
-  | the `Start` item | about 120 B per device | split: `Start {incarnation}`, then one `DeviceStart` item per device |
-  | a `History` item | about 100 B, at most about 2.4 KB | one value (`MAX_VALUE_BYTES`) with its variable name (`MAX_KEY_BYTES`), the row's `seq` (the datalogger's), times, segment and slot |
-  | `Committed`, `Connection` items | about 100 B | fixed fields |
-  | an error reply | at most about 1.2 KB | one text, cut to `MAX_EVENT_TEXT` |
+  | datalogger `flush` (`FlushReport`) | about 50 B per device; 32 devices 2446 B | at most 32 devices listed, the rest counted |
+  | `listen` request | about 80 B per device in `after`; 32 devices 2484 B | the devices of one board; 32 fit |
+  | the `Start` item | `Start` 53 B, a `DeviceStart` 196 B | split: `Start {incarnation}`, then one `DeviceStart` item per device |
+  | a `History` item | about 100 B, at most 2313 B | one value (`MAX_VALUE_BYTES`) with its variable name (`MAX_KEY_BYTES`), the row's `seq` (the datalogger's), times, segment and slot |
+  | `Committed`, `Connection` items | 132 B, 121 B | fixed fields |
+  | an error reply | at most 1201 B | one text, cut to `MAX_EVENT_TEXT` |
 
   The manager's tarpc API to the outside clients has no such limit.
   Large payloads go through the database, not the queue:
