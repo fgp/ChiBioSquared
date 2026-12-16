@@ -197,6 +197,17 @@ fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 
 ## Control API and backend
 
+### Process deaths in the experiment's records
+
+When a stack process dies (a crash, a kill by the 1 s real-time limit, a
+wedge restart), the supervisor logs the cause only to the journal
+(`chibiosq.service`). The experiment DB shows a restarted reactor only
+indirectly, by its next `joined` event and maybe `records_lost`, without the
+cause. The supervisor could also send a system event to the datalogger
+("reactor M3 killed: exceeded the real-time limit", "HAL exited: signal 9,
+respawning"), for every death of a stack process, so the experiment's own
+record explains the gap.
+
 ### Reboot the device when nothing else helps
 The supervisor could reboot the device (a) when the bus has been unusable for
 longer than X s (`BusHealth::unusable_for`), or (b) when the HAL still does
