@@ -595,3 +595,11 @@ handlers (the monitor sets `chemostat.stir_override`, the chemostat sets
 again with it before stuck mode goes into use.
 
 **12:23 JST:** M4 switched off (all scripts off, stirrer 0) after 7.8 h hard-stuck (user), to spare the stalled fan.
+
+**M3 hung from 11:12 to 12:29 JST** (stirring at 0.9 throughout, no phases,
+no OD readings): the test chemostat's fast-cycle timer ran about 50 ms before
+its computed `due`, and `handle_fast` dropped it as early without a new
+timer. Restarted by deactivating and activating M3's chemostat (12:29).
+Fixed in `monitor/chemostat_test.rhai` for later runs (an early timer waits
+for the rest). The device was busy (load 4–5, another session's simulator
+stack). M3's data at 0.2 starts at 12:29.

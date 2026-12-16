@@ -69,7 +69,9 @@ on(event("chemostat.pumped_out"), "handle_pumped_out");
 state.due = 0.0;                         // when the fast cycle stops (1e12: not due)
 state.first = false;                     // the stirrer has just started (the fast stop is not set yet)
 fn handle_fast(info) {
-    if now() < state.due - 0.01 { return; }  // early or a duplicate
+    if state.due > 1e11 { return; }       // a duplicate
+    // Early (timers can run a little before `due`, run 23): wait for the rest.
+    if now() < state.due - 0.01 { on(after(state.due - now()), "handle_fast"); return; }
     state.due = 1e12;
     if is_held("stirring") { state.stop = true; } else { stop(); }
 }
