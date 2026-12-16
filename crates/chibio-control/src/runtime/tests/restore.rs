@@ -101,7 +101,6 @@ fn stop_and_start_continue_state_and_timers() {
         .start(StartOptions {
             t_exp: 170.0,
             restore: Some(snap),
-            ..Default::default()
         })
         .unwrap();
     h.settle();

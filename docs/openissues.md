@@ -14,6 +14,18 @@ Failure cases that we know and accept are in the last section.
 
 ## Control scripts
 
+### An owned variable's "go back" value is lost at a reactor crash
+docs/controlscripts.md 4.3 says a variable that another script owns goes
+back to its value from before the ownership when the owner is switched
+off, "also after a restart of the reactor process in between". Phase B's
+keyed state (proposal 8) has no key for that value (the store's `saved`),
+so a resume restores only the current value: after a crash the owner,
+switched off later, leaves the variable at its own last value. A clean
+stop is not affected (the stop switches the owners off before the final
+commit, the resume switches them on again). Needs a key (e.g. under
+`run/`) or a decision to drop the promise.
+(WP13b2, 2026-12-16.)
+
 ### External temperature reads about 40 °C
 The external temperature read 39.6–40.1 °C throughout the thermostat test
 (room ≈ 26 °C). It is one sensor for all reactors: the MCP9808 at 0x1b is on

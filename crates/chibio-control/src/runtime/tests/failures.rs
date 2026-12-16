@@ -103,7 +103,7 @@ fn failing_script_stays_active_and_recovers_with_its_next_good_run() {
     assert!(snap.active.contains(&"f".to_string()));
     h.host.stop();
     h.host
-        .start(StartOptions { t_exp: h.host.t_exp(), restore: Some(snap), ..Default::default() })
+        .start(StartOptions { t_exp: h.host.t_exp(), restore: Some(snap) })
         .unwrap();
     h.settle();
     assert!(h.active("f"));

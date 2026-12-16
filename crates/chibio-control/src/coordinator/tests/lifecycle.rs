@@ -191,8 +191,8 @@ fn bad_scripts_are_refused_without_side_effects() {
     assert!(matches!(c.join(rig.join_request(vec![missing], &[])), Err(ControlError::Script { .. })));
     assert_eq!(phase(&c), LifecyclePhase::Idle);
     // The refusal is published under `status/` (live: an idle reactor's
-    // state is not written).
-    c.send_view();
+    // state is not written), at the coordinator's next checkpoint.
+    rig.run_for(2.0);
     let st = live_state(&rig);
     assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("missing")), "{st:?}");
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);

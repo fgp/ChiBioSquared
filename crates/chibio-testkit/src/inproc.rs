@@ -101,7 +101,6 @@ struct Unit {
     slot: Slot,
     id: DeviceId,
     exp: ExperimentRef,
-    dir: std::path::PathBuf,
     /// The unit's own datalogger, in process, serving the data stream on
     /// `sock`.
     ds: Arc<Datalogger>,
@@ -261,7 +260,6 @@ impl InProcRig {
                     slot: d.slot,
                     id: d.device_id.clone(),
                     exp,
-                    dir: udir,
                     ds,
                     server: Some(server),
                     sock,

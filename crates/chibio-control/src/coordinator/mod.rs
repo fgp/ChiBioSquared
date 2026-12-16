@@ -878,12 +878,13 @@ impl Inner {
         if first {
             let scripts: BTreeMap<String, String> =
                 j.scripts.iter().map(|r| (r.name.clone(), r.sha256.clone())).collect();
-            // The run configuration, the run keys and the first state,
-            // committed and synced (one-way: the reactor doesn't wait);
-            // the event after them (the datalogger keeps a device's rows
-            // only while its state names the open experiment).
-            self.sink.commit(true);
+            // The run keys first (the datalogger keeps a device's rows
+            // only while its state names the open experiment), the event,
+            // then the run configuration and the first state committed and
+            // synced (one-way: the reactor doesn't wait).
+            self.sink.send(Scope::all(), None, true);
             self.sink.event("runtime", events::JOINED, json!({"scripts": scripts}));
+            self.sink.commit(true);
             for name in &activate {
                 if let Err(e) = self.host.activate(name) {
                     tracing::warn!(script = %name, "activation at the first start failed: {e}");
@@ -892,8 +893,9 @@ impl Inner {
             }
             self.sink.send(Scope::all(), None, false);
         } else {
-            self.sink.commit(false);
+            self.sink.send(Scope::all(), None, true);
             self.sink.event("runtime", events::RESUME, json!({"segment": segment}));
+            self.sink.commit(false);
         }
         tracing::info!(%experiment, first, segment, "running");
         self.publish_phase(&life, RunState::Running);

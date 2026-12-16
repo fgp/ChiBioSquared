@@ -130,7 +130,7 @@ fn pending_events_are_lost_at_a_restart() {
     let h = harness();
     h.load(&[("src", SRC), ("sub", SUB)]).unwrap();
     h.host
-        .start(StartOptions { t_exp: 30.0, restore: Some(snap), ..Default::default() })
+        .start(StartOptions { t_exp: 30.0, restore: Some(snap) })
         .unwrap();
     h.settle();
     h.adv(1.0);

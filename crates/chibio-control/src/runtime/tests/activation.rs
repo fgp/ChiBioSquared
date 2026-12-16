@@ -96,7 +96,7 @@ fn resume_does_not_run_the_activation_check() {
     let h = harness();
     h.load(&[("c", src)]).unwrap();
     h.host
-        .start(StartOptions { t_exp: 100.0, restore: Some(snap), ..Default::default() })
+        .start(StartOptions { t_exp: 100.0, restore: Some(snap) })
         .unwrap();
     h.settle();
     // Active again although the check would refuse now …
@@ -191,7 +191,7 @@ fn resume_restores_both_maps() {
     let h = harness();
     h.load(&[("m", MEMORY)]).unwrap();
     h.host
-        .start(StartOptions { t_exp: 25.0, restore: Some(snap), ..Default::default() })
+        .start(StartOptions { t_exp: 25.0, restore: Some(snap) })
         .unwrap();
     h.settle();
     // The exports are back before the next run, also the one with `persist: false`.
@@ -217,7 +217,7 @@ fn resume_leaves_the_outputs_of_an_inactive_script_at_their_defaults() {
     let h = harness();
     h.load(&[("m", MEMORY)]).unwrap();
     h.host
-        .start(StartOptions { t_exp: 25.0, restore: Some(snap), ..Default::default() })
+        .start(StartOptions { t_exp: 25.0, restore: Some(snap) })
         .unwrap();
     h.settle();
     assert!(!h.active("m"));
