@@ -165,6 +165,10 @@ fn values_events_and_a_commit_checkpoint_from_two_threads_land_in_the_database()
     let s = Arc::new(rig.stream(&format!("reactor-{DEV}"), true));
     let full = run_keys(1);
     assert_eq!(s.send("coordinator", Batch::default(), &mut || full.clone()), Sent::Reconnected);
+    // The device's state names the experiment before the script's event is
+    // read (events are kept only then, design 7.6; without the flush the
+    // script's connection may be read first: no order between connections).
+    rig.client().flush().unwrap();
     // A script thread's last values, then the coordinator's commit
     // checkpoint: the script's values are read first.
     let s2 = s.clone();
@@ -182,7 +186,14 @@ fn values_events_and_a_commit_checkpoint_from_two_threads_land_in_the_database()
     assert!(report.devices.contains_key(&dev(DEV)));
     let st = rig.stored();
     assert_eq!(st["var/s.x"], PlainValue::Int(2), "{st:?}");
-    assert_eq!(rig.events(DEV).iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), vec!["ran", "stop"]);
+    // Both events are in, in either order: between connections there is
+    // no order (proposal-rpc-redesign.md 5.1). "stop" precedes the
+    // coordinator's checkpoint on its connection, and the checkpoint's
+    // read of the other connections comes after it, so "ran" may be read
+    // after "stop".
+    let mut names: Vec<String> = rig.events(DEV).into_iter().map(|e| e.0).collect();
+    names.sort();
+    assert_eq!(names, vec!["ran", "stop"]);
 }
 
 #[test]
