@@ -190,6 +190,10 @@ pub fn query_records(
                 let mut m = BTreeMap::new();
                 let mut q = vst.query(params![dev, r.seq])?;
                 while let Some(x) = q.next()? {
+                    // NULL: the variable was removed there (as in `sample_values`).
+                    if x.get_ref(2)? == rusqlite::types::ValueRef::Null {
+                        continue;
+                    }
                     let t: String = x.get(1)?;
                     m.insert(x.get::<_, String>(0)?, value_from(VType::parse(&t)?, x.get_ref(2)?)?);
                 }
@@ -261,6 +265,23 @@ impl DbReader {
             Some(dev) => read_records(&self.conn, dev, after, limit),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// The variables each history row of `device` removed (a NULL value:
+    /// filling forward stops there), by the row's `seq`. [`Self::records`]
+    /// leaves them out of the rows' values.
+    pub fn removed_values(&self, device: &DeviceId) -> Result<BTreeMap<u64, Vec<String>>> {
+        let Some(dev) = dev_of(&self.conn, device)? else { return Ok(BTreeMap::new()) };
+        let mut st = self.conn.prepare_cached(
+            "SELECT sv.seq, v.name FROM sample_values sv JOIN variables v ON v.var = sv.var
+             WHERE sv.dev = ?1 AND sv.value IS NULL",
+        )?;
+        let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut rows = st.query([dev])?;
+        while let Some(r) = rows.next()? {
+            out.entry(r.get::<_, i64>(0)? as u64).or_default().push(r.get(1)?);
+        }
+        Ok(out)
     }
 
     /// Records of `device` that pass `filter` (see [`query_records`]):

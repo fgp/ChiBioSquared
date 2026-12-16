@@ -1,7 +1,8 @@
 //! CSV export (docs/design.md, "CSV export"; `ControlService::export_csv`).
 //!
 //! One file per device, `<experiment>/export/<label>.csv`, written atomically;
-//! rows are the `sample` records (history rows), filled forward. `epoch` is 0
+//! rows are the `sample` records (history rows), filled forward up to a
+//! variable's removal (a NULL history value). `epoch` is 0
 //! for rows whose time is known; the rows of each segment whose times are
 //! provisional are an epoch of their own. The exporter
 //! only reads (a read-only connection to the experiment database, one short
@@ -76,7 +77,8 @@ pub fn export_csv(store: &ExperimentStore, request: &ExportRequest) -> Result<Ex
             used_labels.insert(label.clone());
         }
         let records = reader.records(&device, 0, None)?;
-        let (csv, rows) = render(reactor_label, &device, &records);
+        let removed = reader.removed_values(&device)?;
+        let (csv, rows) = render(reactor_label, &device, &records, &removed);
         let path = export_dir.join(format!("{label}.csv"));
         store.io().write_atomic(&path, csv.as_bytes())?;
         total_rows += rows;
@@ -92,10 +94,12 @@ fn absolute(p: PathBuf) -> PathBuf {
 }
 
 /// Renders the CSV text of one device and returns it with the row count.
+/// `removed`: the variables each row (by `seq`) removed.
 pub fn render(
     reactor: &str,
     device: &DeviceId,
     records: &[chibio_api::data::Record],
+    removed: &BTreeMap<u64, Vec<String>>,
 ) -> (String, u64) {
     // The segments whose times are provisional, in order: epochs 1, 2, ...
     let floating: Vec<u32> = records
@@ -117,9 +121,12 @@ pub fn render(
     let header: Vec<&str> = FIXED_COLUMNS.iter().copied().chain(keys.iter().map(String::as_str)).collect();
     push_row(&mut out, header.into_iter().map(str::to_string));
     // History rows hold only the variables that changed at their
-    // checkpoint: the others are filled forward.
+    // checkpoint: the others are filled forward, until a row removes them.
     let mut last: BTreeMap<&String, &Value> = BTreeMap::new();
     for (r, values) in &rows {
+        for name in removed.get(&r.seq).into_iter().flatten() {
+            last.remove(name);
+        }
         last.extend(values.iter());
         let mut cells: Vec<String> = vec![
             reactor.to_string(),
