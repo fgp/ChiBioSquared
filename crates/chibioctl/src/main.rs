@@ -201,7 +201,7 @@ fn print_history(ctx: &Ctx, h: &chibio_api::control::HistoryRange) -> Result<()>
                     p.min,
                     p.max,
                     p.n,
-                    if p.unresolved { " unresolved" } else if p.tentative { " tentative" } else { "" }
+                    if p.tentative { " tentative" } else { "" }
                 );
             }
         }
@@ -329,8 +329,7 @@ enum ReactorCmd {
         /// Newest first, only records with seq < BEFORE (implies --newest).
         #[arg(long)]
         before: Option<u64>,
-        /// Only these record kinds (sample, event, clock_confirmed,
-        /// clock_unresolved); repeatable.
+        /// Only these record kinds (sample, event); repeatable.
         #[arg(long)]
         kind: Vec<String>,
         /// Only these events (script_error, ...); repeatable.

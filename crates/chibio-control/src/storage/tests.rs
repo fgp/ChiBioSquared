@@ -1,5 +1,5 @@
 //! Tests of the storage layer above the database (experiments, the
-//! current-experiment pointer with crash injection, corrections, CSV export).
+//! current-experiment pointer with crash injection, CSV export).
 //! The database itself is tested in `db::tests` and `db::crash_tests`.
 
 use std::collections::BTreeMap;
@@ -58,7 +58,6 @@ fn write_dev(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<
             let body = match r.body {
                 RecordBody::Event { event, data } => RowBody::Event { source: r.source.clone(), event, data },
                 RecordBody::Sample { values } => RowBody::History { values: values.into_iter().map(|(k, v)| (k, Some(v))).collect() },
-                other => RowBody::Event { source: r.source.clone(), event: format!("{other:?}"), data: serde_json::json!({}) },
             };
             Row {
                 seq: next + i as u64,
@@ -103,19 +102,6 @@ fn event(name: &str, t_exp: f64) -> Record {
         t_exp,
         t_tentative: false,
         segment: 0,
-    }
-}
-
-fn clock_unresolved(segment: u32, t_exp: f64) -> Record {
-    Record { body: RecordBody::ClockUnresolved {}, segment, t_tentative: true, t_exp, ..event("", 0.0) }
-}
-
-fn clock_confirmed(segment: u32, gap_s: f64, true_resume_wall: EpochMs, t_exp: f64) -> Record {
-    Record {
-        body: RecordBody::ClockConfirmed { gap_s, true_resume_wall },
-        segment,
-        t_exp,
-        ..event("", 0.0)
     }
 }
 
@@ -363,8 +349,6 @@ fn csv_export() {
             event("start", 0.0),
             sample_at(1, true, 7200.0, T0.0 + 1000, 0.6),
             sample_at(2, true, 9000.0, T0.0 + 2000, 0.7),
-            clock_unresolved(1, 9000.0),
-            clock_confirmed(2, 100.0, EpochMs(T0.0 + 50), 9100.0),
             Record {
                 seq: 0,
                 body: RecordBody::Sample {
@@ -406,10 +390,9 @@ fn csv_export() {
         lines[1],
         format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T15:30:00.000Z,{},3600,1,0,M2,reactor,0.5,37,,", T0.0)
     );
-    // seq 3 is in the unresolved segment 1: an epoch of its own, its time as stored.
+    // seq 3 is in the tentative segment 1: an epoch of its own.
     assert!(lines[2].contains(",D1,3,") && lines[2].contains(",7200,2,1,M2,"), "{}", lines[2]);
-    // seq 4 in segment 2: its time as stored (the phase B rows carry no
-    // clock corrections).
+    // seq 4 in the tentative segment 2: the next epoch.
     assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:30:02.000Z,{},9000,", T0.0 + 2_000)), "{}", lines[3]);
     assert!(lines[3].contains(",2,M2,reactor,0.7,37,,"));
     // History rows fill forward.

@@ -9,10 +9,9 @@
 //!
 //! | Item | Content |
 //! |---|---|
-//! | [`DbReader`] | a read-only connection: experiment row, devices, records (filtered, forward or backward), segments, run configuration |
-//! | [`corrections`] | [`ClockCorrections`]: applying `clock_confirmed` / `clock_unresolved` |
+//! | [`DbReader`] | a read-only connection: experiment row, devices, records (filtered, forward or backward), run configuration |
 //! | [`state`] | the stored state of the devices (`state`, `state_commits`): [`read_state`] |
-//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range, filled forward (history rows hold changes only); [`history_with`]: the same plus records held in memory |
+//! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range, filled forward (history rows hold changes only); [`history_page`]: one page of it plus the rows held in memory |
 //!
 //! # Reader rules (docs/design.md, "Readers")
 //! A reader must never hold up the writers or let the WAL grow: every query
@@ -23,7 +22,6 @@
 //! [`DbError::UnsupportedVersion`]). The `-shm` file of a WAL database
 //! must be writable: the reader needs write access to the experiment folder.
 
-pub mod corrections;
 mod convert;
 pub mod history;
 mod read;
@@ -36,19 +34,18 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 pub use convert::{
-    KIND_CLOCK_CONFIRMED, KIND_CLOCK_UNRESOLVED, KIND_EVENT, KIND_SAMPLE, RECORD_COLUMNS, RecordRow, VType, kind_of_name,
+    KIND_EVENT, KIND_SAMPLE, RECORD_COLUMNS, RecordRow, VType, kind_of_name,
     value_from,
 };
-pub use corrections::{ClockCorrections, CorrectedTime, TimeState};
 pub use state::{StoredCommit, StoredEntry, read_state, read_state_commit};
 pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};
 pub use history::{
-    Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
-    history_page, history_with, last_sample_t_exp,
+    Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_page, history_range, history_with,
+    last_sample_t_exp,
 };
 pub use read::{
-    DbReader, DeviceInfo, ExperimentMeta, Member, RunConfig, ScriptFile, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,
-    query_records, read_devices, read_experiment, read_members, read_records, read_script, experiment_scripts, experiment_script_hashes, read_segments, scripts_dir,
+    DbReader, DeviceInfo, ExperimentMeta, Member, RunConfig, ScriptFile, ScriptRow, dev_of, last_seq, load_run_config,
+    query_records, read_devices, read_experiment, read_members, read_records, read_script, experiment_scripts, experiment_script_hashes, scripts_dir,
 };
 
 /// `PRAGMA application_id` of an experiment database: `'CHIB'`.
@@ -56,7 +53,7 @@ pub const APPLICATION_ID: i32 = 0x4348_4942;
 
 /// The schema version (`PRAGMA user_version`) this build writes and reads; any
 /// other version is refused.
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// How long a connection waits for a lock before the call fails with a busy
 /// error (writers retry at the next flush, readers report it).

@@ -1,7 +1,7 @@
 //! CSV export (docs/design.md, "CSV export"; `ControlService::export_csv`).
 //!
 //! One file per device, `<experiment>/export/<label>.csv`, written atomically;
-//! rows are the `sample` records with clock corrections applied. `epoch` is 0
+//! rows are the `sample` records (history rows), filled forward. `epoch` is 0
 //! for rows whose time is known; the rows of each segment whose times are
 //! provisional are an epoch of their own. The exporter
 //! only reads (a read-only connection to the experiment database, one short
@@ -25,7 +25,6 @@ use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
 
-use super::corrections::ClockCorrections;
 use super::db::DbReader;
 use super::{ExperimentStore, Result, StorageError};
 
@@ -98,11 +97,10 @@ pub fn render(
     device: &DeviceId,
     records: &[chibio_api::data::Record],
 ) -> (String, u64) {
-    let corrections = ClockCorrections::from_records(records);
     // The segments whose times are provisional, in order: epochs 1, 2, ...
     let floating: Vec<u32> = records
         .iter()
-        .filter(|r| corrections.apply(r).state.is_tentative())
+        .filter(|r| r.t_tentative)
         .map(|r| r.segment)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -111,9 +109,8 @@ pub fn render(
     let mut keys = BTreeSet::new();
     for r in records {
         let RecordBody::Sample { values } = &r.body else { continue };
-        let t = corrections.apply(r);
         keys.extend(values.keys().cloned());
-        rows.push((r, t, values));
+        rows.push((r, values));
     }
     let keys: Vec<String> = keys.into_iter().collect();
     let mut out = String::new();
@@ -122,17 +119,17 @@ pub fn render(
     // History rows hold only the variables that changed at their
     // checkpoint: the others are filled forward.
     let mut last: BTreeMap<&String, &Value> = BTreeMap::new();
-    for (r, t, values) in &rows {
+    for (r, values) in &rows {
         last.extend(values.iter());
         let mut cells: Vec<String> = vec![
             reactor.to_string(),
             device.as_str().to_string(),
             r.seq.to_string(),
-            iso_utc(t.t_wall),
-            t.t_wall.0.to_string(),
-            t.t_exp.to_string(),
-            (t.t_exp / 3600.0).to_string(),
-            if t.state.is_tentative() {
+            iso_utc(r.t_wall),
+            r.t_wall.0.to_string(),
+            r.t_exp.to_string(),
+            (r.t_exp / 3600.0).to_string(),
+            if r.t_tentative {
                 floating.iter().position(|s| *s == r.segment).map_or(0, |i| i + 1)
             } else {
                 0

@@ -106,20 +106,6 @@ pub fn read_script(scripts_dir: &Path, path: &str, sha256: &str) -> std::result:
 }
 
 
-/// A segment of a device's stream with its clock correction state
-/// (docs/design.md, "Experiment time and segments").
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SegmentInfo {
-    pub segment: u32,
-    /// The segment's records were written with an unconfirmed clock.
-    pub tentative: bool,
-    /// Correction from its `clock_confirmed` record.
-    pub gap_s: Option<f64>,
-    pub true_resume_wall: Option<EpochMs>,
-    /// Marked `clock_unresolved`.
-    pub unresolved: bool,
-}
-
 /// `dev` of a device, if it has a row.
 pub fn dev_of(conn: &Connection, device: &DeviceId) -> Result<Option<i64>> {
     Ok(conn
@@ -127,28 +113,11 @@ pub fn dev_of(conn: &Connection, device: &DeviceId) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// The highest `seq` the database accounts for (0 = none): the newest
-/// record's `seq`, or, if that is a `records_lost` marker, the end of its gap
-/// (the marker's `seq` is the *first* missing one). The next record of the
-/// stream gets a higher `seq`.
+/// The highest `seq` of `dev`'s records (0 = none).
 pub fn last_seq(conn: &Connection, dev: i64) -> Result<u64> {
-    let row: Option<(i64, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT seq, event, data FROM records WHERE dev = ?1 ORDER BY seq DESC LIMIT 1",
-            [dev],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((seq, event, data)) = row else { return Ok(0) };
-    let seq = seq as u64;
-    if event.as_deref() != Some(chibio_api::data::events::RECORDS_LOST) {
-        return Ok(seq);
-    }
-    // A marker whose data does not parse covers only itself.
-    let to = data
-        .and_then(|d| serde_json::from_str::<chibio_api::data::RecordsLost>(&d).ok())
-        .map_or(seq, |g| g.to);
-    Ok(seq.max(to))
+    let seq: Option<i64> =
+        conn.query_row("SELECT seq FROM records WHERE dev = ?1 ORDER BY seq DESC LIMIT 1", [dev], |r| r.get(0)).optional()?;
+    Ok(seq.map_or(0, |s| s as u64))
 }
 
 /// Records of `dev` with `seq > after`, in `seq` order, at most `limit`.
@@ -255,24 +224,6 @@ fn sample_values(conn: &Connection, dev: i64, from: i64, to: i64) -> Result<BTre
     Ok(out)
 }
 
-pub fn read_segments(conn: &Connection, dev: i64) -> Result<Vec<SegmentInfo>> {
-    let mut st = conn.prepare_cached(
-        "SELECT segment, tentative, gap_s, true_resume_wall, unresolved FROM segments WHERE dev = ?1 ORDER BY segment",
-    )?;
-    let v = st
-        .query_map([dev], |r| {
-            Ok(SegmentInfo {
-                segment: r.get::<_, i64>(0)? as u32,
-                tentative: r.get(1)?,
-                gap_s: r.get(2)?,
-                true_resume_wall: r.get::<_, Option<i64>>(3)?.map(EpochMs),
-                unresolved: r.get(4)?,
-            })
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(v)
-}
-
 /// A read-only connection to an experiment database. Safe to use while
 /// writers run, from any process; each call sees a committed snapshot.
 pub struct DbReader {
@@ -344,13 +295,6 @@ impl DbReader {
         match dev_of(&self.conn, device)? {
             Some(dev) => last_seq(&self.conn, dev),
             None => Ok(0),
-        }
-    }
-
-    pub fn segments(&self, device: &DeviceId) -> Result<Vec<SegmentInfo>> {
-        match dev_of(&self.conn, device)? {
-            Some(dev) => read_segments(&self.conn, dev),
-            None => Ok(Vec::new()),
         }
     }
 

@@ -1,9 +1,9 @@
 //! Persisted data formats (docs/design.md, "Experiments and data"):
-//! data records, the controller checkpoint, experiment metadata and the
-//! current-experiment pointer.
+//! data records, timers, experiment metadata and the current-experiment
+//! pointer.
 //!
-//! The checkpoint parts and the pointer are UTF-8 JSON and carry `"schema"`;
-//! readers reject versions they do not know. Field order in the structs is
+//! The pointer is UTF-8 JSON and carries `"schema"`; readers reject
+//! versions they do not know. Field order in the structs is
 //! the serialised order.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::RunConfig;
 use crate::ids::{DeviceId, Slot};
 use crate::time::ClockTrust;
-use crate::vars::{VarName, Value, is_identifier};
+use crate::vars::{Value, is_identifier};
 
 /// Schema version of every file defined in this module.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -41,8 +41,7 @@ pub struct Record {
     /// The kind and its payload; serialised flattened, with `"kind"` as tag.
     #[serde(flatten)]
     pub body: RecordBody,
-    /// Producer: a script name, `"runtime"`, `"manual"`, `"hal"`, or, for
-    /// `clock_confirmed`, the [`TimeSource`] (`"ntp"` / `"user"`).
+    /// Producer: a script name, `"runtime"`, `"manual"`, `"hal"`.
     pub source: String,
     /// Slot the reactor was plugged into when the record was produced; `None`
     /// if it was absent. The only place the slot is persisted (docs/design.md, "Reactor identity").
@@ -53,8 +52,7 @@ pub struct Record {
     /// Elapsed experiment time in seconds (accumulated across resumes; see
     /// docs/design.md, "Experiment time and segments").
     pub t_exp: f64,
-    /// `true` while the clock was unconfirmed: add the `gap_s` of the
-    /// `clock_confirmed` record of the same `segment` to `t_wall` and `t_exp`.
+    /// `true` while the clock was unconfirmed.
     pub t_tentative: bool,
     /// Resume counter of this reactor run: 0 for the first start in the
     /// experiment, +1 for every later start or resume (each opens a new
@@ -76,30 +74,14 @@ pub enum RecordBody {
         #[serde(default)]
         data: serde_json::Value,
     },
-    /// The clock became trusted. `segment` (of the record) is the segment the
-    /// correction applies to; `source` is `"ntp"` or `"user"`.
-    ClockConfirmed {
-        /// Correction in seconds to add to `t_wall`/`t_exp` of every tentative
-        /// record of that segment. May be negative.
-        gap_s: f64,
-        /// The true wall time at the last resume in the segment.
-        true_resume_wall: EpochMs,
-    },
-    /// An earlier segment whose gap can never be computed (several reboots
-    /// before the clock was confirmed). Its timestamps stay tentative;
-    /// the export makes it an epoch of its own. `segment` is that segment.
-    ClockUnresolved {},
 }
 
 impl Record {
-    /// The record's kind name (`"sample"`, `"event"`, `"clock_confirmed"`,
-    /// `"clock_unresolved"`).
+    /// The record's kind name (`"sample"`, `"event"`).
     pub fn kind(&self) -> &'static str {
         match self.body {
             RecordBody::Sample { .. } => "sample",
             RecordBody::Event { .. } => "event",
-            RecordBody::ClockConfirmed { .. } => "clock_confirmed",
-            RecordBody::ClockUnresolved {} => "clock_unresolved",
         }
     }
 }
@@ -244,68 +226,6 @@ pub struct TimerState {
     pub args: Vec<serde_json::Value>,
 }
 
-/// A time since the controller's boot. Two of them with the same `id` can be
-/// compared, whichever process took them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootTime {
-    /// The kernel's boot ID (changes at every boot).
-    pub id: String,
-    pub uptime_ms: u64,
-}
-
-/// The `run` part of a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunCheckpoint {
-    pub schema: u32,
-    /// The active scripts, restored without running their activation check
-    /// (a checkpoint exists only for a joined reactor).
-    pub active: Vec<String>,
-    /// Accumulated experiment time at `last_commit_wall`, seconds.
-    pub elapsed_s: f64,
-    /// Wall time of the commit (used for the gap and the clock sanity check).
-    pub last_commit_wall: EpochMs,
-    /// The time since boot at `last_commit_wall`, if known: gives the exact
-    /// gap when the process restarts without a reboot.
-    pub boot: Option<BootTime>,
-    /// Current segment and whether its timestamps are tentative.
-    pub segment: u32,
-    pub segment_tentative: bool,
-    /// Earlier tentative segments that can no longer be resolved.
-    pub unresolved_segments: Vec<u32>,
-    /// Highest data `seq` committed when the checkpoint was taken.
-    pub last_flushed_seq: u64,
-    /// Per script: timers.
-    pub timers: BTreeMap<String, Vec<TimerState>>,
-    /// Per script and handler: experiment time of its last run (also of
-    /// inactive scripts, so `info.first` / `info.dt` survive a re-activation).
-    pub last_runs: BTreeMap<String, BTreeMap<String, f64>>,
-}
-
-/// The committed `state` map of one script, in a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScriptStateFile {
-    pub schema: u32,
-    pub script: String,
-    /// Plain data only (numbers, bools, strings, arrays and maps of those).
-    pub state: serde_json::Map<String, serde_json::Value>,
-}
-
-/// The `vars` part of a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VarsFile {
-    pub schema: u32,
-    /// What a resume restores: the `persist`-flagged variables, and the
-    /// scripts' outputs (those with `persist: false` only if the script was
-    /// active).
-    pub values: BTreeMap<VarName, Value>,
-    /// What the variables that a script owns go back to when it is switched off.
-    #[serde(default)]
-    pub saved: BTreeMap<VarName, Value>,
-    /// All others, for looking at the experiment later; never restored.
-    #[serde(default)]
-    pub other: BTreeMap<VarName, Value>,
-}
-
 // ---------------------------------------------------------------------------
 // Experiment metadata
 // ---------------------------------------------------------------------------
@@ -416,11 +336,6 @@ mod tests {
         assert_eq!(j["kind"], "event");
         assert_eq!(j["event"], "script_error");
         assert_eq!(serde_json::from_value::<Record>(j).unwrap(), e);
-
-        let c = Record { body: RecordBody::ClockConfirmed { gap_s: -3.5, true_resume_wall: EpochMs(5) }, ..r };
-        let j = serde_json::to_value(&c).unwrap();
-        assert_eq!(j["kind"], "clock_confirmed");
-        assert_eq!(serde_json::from_value::<Record>(j).unwrap(), c);
     }
 
     #[test]

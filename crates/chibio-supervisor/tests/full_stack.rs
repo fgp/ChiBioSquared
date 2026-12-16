@@ -734,7 +734,7 @@ fn kill_tests() {
     let hq = chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 50, ..Default::default() };
     let ctl = st.control();
     let db = PathBuf::from(ctl.current_experiment().unwrap().unwrap().db_path);
-    let live = chibio_store_read::history_with(&db, &m0, &hq, &[]).unwrap();
+    let live = chibio_store_read::history_with(&db, &m0, &hq).unwrap();
     let live_n: u32 = live.series[0].points.iter().map(|p| p.n).sum();
     assert!(live_n > 0, "{live:?}");
 
@@ -748,7 +748,7 @@ fn kill_tests() {
     // --- end the experiment ---
     let ended = st.control_long().end_experiment().unwrap();
     // The end committed everything the reactors sent.
-    let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq, &[]).unwrap();
+    let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq).unwrap();
     let hist_n: u32 = hist.series[0].points.iter().map(|p| p.n).sum();
     assert!(hist_n >= live_n, "{hist_n} < {live_n}");
     assert!(hist.last_seq >= live.last_seq);

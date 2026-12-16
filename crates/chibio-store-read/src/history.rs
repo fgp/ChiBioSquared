@@ -7,8 +7,7 @@
 //! statement (no cursor is held, so the WAL can always be reset), every
 //! statement has a time limit ([`ReadLimits::statement_timeout`], enforced by
 //! interrupting the statement), and the schema version is checked at open.
-//! The range is found with the index `records_t_exp (dev, t_exp)`;
-//! clock corrections (docs/design.md, "Provisional timestamps and clock corrections") are applied from the `segments` table.
+//! The range is found with the index `records_t_exp (dev, t_exp)`.
 //!
 //! **Filling forward.** History rows hold only the record variables a
 //! checkpoint changed (proposal-rpc-redesign 5.1), so a variable keeps its
@@ -17,11 +16,8 @@
 //! its own gets the carried one (`n = 0`). A NULL value (the key was
 //! removed) stops the carry.
 //!
-//! The database lags the reactor by up to one commit interval (60 s).
-//! [`history_with`] adds the records a caller holds in memory (the
-//! reactor's tail today, the datalogger's uncommitted records for the web
-//! later) to the same [`Buckets`] (docs/design.md, "Variable history and live
-//! updates"), so a caller never sees the lag.
+//! The database lags the datalogger by up to one commit interval (60 s):
+//! [`history_page`] adds the history rows the manager holds in memory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -30,15 +26,13 @@ use std::time::Duration;
 
 use chibio_api::control::{HistoryCursor, HistoryPage, HistoryQuery};
 use chibio_api::stream::HistoryItem;
-use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 pub use chibio_api::control::{HistoryRange, RangePoint, RangeSeries};
 
-use crate::corrections::{ClockCorrections, TimeState};
-use crate::{DbError, Result, dev_of, last_seq, open_ro, read_segments};
+use crate::{DbError, Result, dev_of, last_seq, open_ro};
 
 /// Most points per series a caller may ask for.
 pub const MAX_POINTS: usize = chibio_api::control::HISTORY_MAX_POINTS as usize;
@@ -92,14 +86,13 @@ pub struct Acc {
     sum_t: f64,
     n: u32,
     tentative: bool,
-    unresolved: bool,
     /// The value at the bucket's latest time (`None`: removed there).
     last: Option<f64>,
     last_t: f64,
 }
 
 impl Acc {
-    pub fn add(&mut self, v: f64, t: f64, state: TimeState) {
+    pub fn add(&mut self, v: f64, t: f64, tentative: bool) {
         if self.n == 0 {
             self.min = v;
             self.max = v;
@@ -110,8 +103,7 @@ impl Acc {
         self.sum += v;
         self.sum_t += t;
         self.n += 1;
-        self.tentative |= state.is_tentative();
-        self.unresolved |= state == TimeState::Unresolved;
+        self.tentative |= tentative;
         if self.n == 1 || t >= self.last_t {
             self.last = Some(v);
             self.last_t = t;
@@ -129,7 +121,7 @@ impl Acc {
 
 /// The accumulator of a history query: `max_points` equal buckets over
 /// `[from, to]` for each of `names`. Filled from the database
-/// ([`history_buckets`]) and, by the reactor, from its in-memory tail.
+/// ([`history_buckets`]) and from the history rows in memory.
 pub struct Buckets {
     names: Vec<String>,
     from: f64,
@@ -173,14 +165,14 @@ impl Buckets {
         self.names.iter().position(|n| n == name)
     }
 
-    /// Adds one sample (corrected time `t`) to series `series`; times outside
-    /// the range are ignored.
-    pub fn add(&mut self, series: usize, v: f64, t: f64, state: TimeState) {
+    /// Adds one sample (time `t`) to series `series`; times outside the range
+    /// are ignored.
+    pub fn add(&mut self, series: usize, v: f64, t: f64, tentative: bool) {
         if t < self.from || t > self.to {
             return;
         }
         let idx = (((t - self.from) / self.bucket_s).floor() as usize).min(self.max_points - 1);
-        self.acc[series].entry(idx).or_default().add(v, t, state);
+        self.acc[series].entry(idx).or_default().add(v, t, tentative);
     }
 
     /// The variable of `series` was removed at `t` (a NULL history value).
@@ -237,7 +229,6 @@ impl Buckets {
                                     mean: a.sum / a.n as f64,
                                     n: a.n,
                                     tentative: a.tentative,
-                                    unresolved: a.unresolved,
                                 });
                             }
                             carry = a.last;
@@ -251,7 +242,6 @@ impl Buckets {
                                     mean: v,
                                     n: 0,
                                     tentative: false,
-                                    unresolved: false,
                                 });
                             }
                         }
@@ -265,10 +255,10 @@ impl Buckets {
 }
 
 /// Downsampled history of `names` for `device` between `from_t_exp` and
-/// `to_t_exp` (corrected `t_exp`, seconds), at most `max_points` points per
+/// `to_t_exp` (`t_exp`, seconds), at most `max_points` points per
 /// variable: the range is cut into `max_points` equal buckets, and each
 /// non-empty one gives min, max and mean. Numeric values (float, int, bool as
-/// 0/1) only; unresolved segments are included and flagged. An unknown device
+/// 0/1) only. An unknown device
 /// or variable gives empty series. `last_seq` of the result is the highest
 /// `seq` in the database. [`ReadLimits::default`] applies.
 pub fn history_range(
@@ -279,21 +269,8 @@ pub fn history_range(
     to_t_exp: f64,
     max_points: usize,
 ) -> Result<HistoryRange> {
-    history_range_with(db_path, device, names, from_t_exp, to_t_exp, max_points, &ReadLimits::default())
-}
-
-/// [`history_range`] with explicit limits.
-pub fn history_range_with(
-    db_path: &Path,
-    device: &DeviceId,
-    names: &[String],
-    from_t_exp: f64,
-    to_t_exp: f64,
-    max_points: usize,
-    limits: &ReadLimits,
-) -> Result<HistoryRange> {
     let mut b = Buckets::new(names, from_t_exp, to_t_exp, max_points)?;
-    let (last, _) = history_buckets(db_path, device, &mut b, limits, &[])?;
+    let last = history_buckets(db_path, device, &mut b, &ReadLimits::default())?;
     Ok(b.finish(last))
 }
 
@@ -314,65 +291,34 @@ pub fn last_sample_t_exp(db_path: &Path, device: &DeviceId) -> Result<Option<f64
     })
 }
 
-/// Adds the committed samples of `device` to `buckets`. `extra` are records
-/// not yet in the database (the reactor's tail): their `clock_confirmed` /
-/// `clock_unresolved` records are added to the corrections. Returns the
-/// highest `seq` in the database (0 for an unknown device) and the clock
-/// corrections (for applying to the uncommitted records).
-pub fn history_buckets(
-    db_path: &Path,
-    device: &DeviceId,
-    buckets: &mut Buckets,
-    limits: &ReadLimits,
-    extra: &[chibio_api::data::Record],
-) -> Result<(u64, ClockCorrections)> {
-    history_buckets_with(db_path, device, buckets, limits, extra, || {})
+/// Adds the committed samples of `device` to `buckets`. Returns the highest
+/// `seq` in the database (0 for an unknown device).
+pub fn history_buckets(db_path: &Path, device: &DeviceId, buckets: &mut Buckets, limits: &ReadLimits) -> Result<u64> {
+    history_buckets_upto(db_path, device, buckets, limits, None)
 }
 
-/// [`history_buckets`] with a test seam: `after_last_seq` runs after the
-/// database's highest `seq` was read and before the chunk queries, where a
-/// flush by the reactor can land. Records above that `seq` are never counted
-/// here (the caller adds them from memory).
-#[doc(hidden)]
-pub fn history_buckets_with(
-    db_path: &Path,
-    device: &DeviceId,
-    buckets: &mut Buckets,
-    limits: &ReadLimits,
-    extra: &[chibio_api::data::Record],
-    after_last_seq: impl FnOnce(),
-) -> Result<(u64, ClockCorrections)> {
-    history_buckets_upto(db_path, device, buckets, limits, extra, None, after_last_seq)
-}
-
-/// [`history_buckets_with`] counting no row above `max_seq` (a paged
-/// query's first `last_seq`).
+/// [`history_buckets`] counting no row above `max_seq` (a paged query's
+/// first `last_seq`). Records above the database's highest `seq` at the
+/// start are never counted here (the caller adds them from memory).
 fn history_buckets_upto(
     db_path: &Path,
     device: &DeviceId,
     buckets: &mut Buckets,
     limits: &ReadLimits,
-    extra: &[chibio_api::data::Record],
     max_seq: Option<u64>,
-    after_last_seq: impl FnOnce(),
-) -> Result<(u64, ClockCorrections)> {
+) -> Result<u64> {
     let names = buckets.names.clone();
     let (from_t_exp, to_t_exp) = (buckets.from, buckets.to);
     let conn = open_ro(db_path)?;
     conn.busy_timeout(limits.busy_timeout)?;
     let lim = limits.statement_timeout;
     let Some(dev) = guarded(&conn, lim, || dev_of(&conn, device))? else {
-        let mut c = ClockCorrections::default();
-        extra.iter().for_each(|r| c.add(r));
-        return Ok((0, c));
+        return Ok(0);
     };
     let db_last_seq = guarded(&conn, lim, || last_seq(&conn, dev))?;
     let db_last_seq = max_seq.map_or(db_last_seq, |m| m.min(db_last_seq));
-    after_last_seq();
-    let mut corrections = ClockCorrections::from_segments(&guarded(&conn, lim, || read_segments(&conn, dev))?);
-    extra.iter().for_each(|r| corrections.add(r));
     if names.is_empty() {
-        return Ok((db_last_seq, corrections));
+        return Ok(db_last_seq);
     }
     let names = &names[..];
     // The variables: (var id) -> series index. Strings are not numeric.
@@ -391,13 +337,9 @@ fn history_buckets_upto(
     .filter_map(|(var, name, _)| names.iter().position(|n| *n == name).map(|i| (var, i)))
     .collect();
     if vars.is_empty() {
-        return Ok((db_last_seq, corrections));
+        return Ok(db_last_seq);
     }
-
-    // Corrected = raw + gap for tentative records of a confirmed segment, so
-    // the raw range to scan is wider by the largest gap.
-    let pad = corrections.max_abs_gap_s();
-    let (lo, hi) = (from_t_exp - pad, to_t_exp + pad);
+    let (lo, hi) = (from_t_exp, to_t_exp);
 
     // Filling forward: each variable's value before the range, and the
     // newest record's time in it.
@@ -441,23 +383,23 @@ fn history_buckets_upto(
     loop {
         // One chunk of sample records in raw `t_exp` order (keyset paging on
         // the index), materialised; the transaction ends with the statement.
-        let recs: Vec<(i64, f64, bool, i64)> = guarded(&conn, lim, || {
+        let recs: Vec<(i64, f64, bool)> = guarded(&conn, lim, || {
             let mut st = conn.prepare_cached(
-                "SELECT seq, t_exp, t_tentative, segment FROM records
+                "SELECT seq, t_exp, t_tentative FROM records
                  WHERE dev = ?1 AND kind = 0 AND (t_exp, seq) > (?2, ?3) AND t_exp <= ?4
                  AND seq <= ?6
                  ORDER BY t_exp, seq LIMIT ?5",
             )?;
             let rows = st
                 .query_map(params![dev, cur_t, cur_seq, hi, chunk, db_last_seq as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        let Some(&(last_seq_in_chunk, last_t, _, _)) = recs.last() else { break };
+        let Some(&(last_seq_in_chunk, last_t, _)) = recs.last() else { break };
         let (min_seq, max_seq) = recs.iter().fold((i64::MAX, i64::MIN), |(a, b), r| (a.min(r.0), b.max(r.0)));
-        let by_seq: HashMap<i64, (f64, bool, i64)> = recs.iter().map(|r| (r.0, (r.1, r.2, r.3))).collect();
+        let by_seq: HashMap<i64, (f64, bool)> = recs.iter().map(|r| (r.0, (r.1, r.2))).collect();
         // Their values, in a second short read.
         let values: Vec<(i64, i64, Option<f64>)> = guarded(&conn, lim, || {
             let mut st = conn.prepare(&values_sql)?;
@@ -475,12 +417,11 @@ fn history_buckets_upto(
             Ok(v)
         })?;
         for (seq, var, x) in values {
-            let (Some(&(t_raw, tentative, segment)), Some(&series)) = (by_seq.get(&seq), vars.get(&var)) else {
+            let (Some(&(t, tentative)), Some(&series)) = (by_seq.get(&seq), vars.get(&var)) else {
                 continue;
             };
-            let (t, state) = corrections.apply_t_exp(tentative, segment as u32, t_raw);
             match x {
-                Some(x) => buckets.add(series, x, t, state),
+                Some(x) => buckets.add(series, x, t, tentative),
                 None => buckets.add_null(series, t),
             }
         }
@@ -489,7 +430,7 @@ fn history_buckets_upto(
         }
         (cur_t, cur_seq) = (last_t, last_seq_in_chunk);
     }
-    Ok((db_last_seq, corrections))
+    Ok(db_last_seq)
 }
 
 /// The range and buckets of `query`; `newest` is the end of the recorded data
@@ -500,42 +441,14 @@ fn query_buckets(query: &HistoryQuery, newest: Option<f64>) -> Result<Buckets> {
     Buckets::new(&query.names, from, to, query.max_points as usize)
 }
 
-/// Variable history of `device` for `query`: the committed samples from the
-/// database, plus the samples of `recent` whose `seq` is above the
-/// database's highest, in the same buckets.
-///
-/// `recent` are the records the caller holds in memory that may not be
-/// committed yet (oldest first; committed ones among them are harmless).
-/// Take them *before* calling this: the database's highest `seq` is then at
-/// least that of the last commit they saw, and the split is by `seq`, so a
-/// commit in between neither loses nor doubles a value. Gaps in `seq` don't
-/// matter. Clock corrections (`clock_confirmed` / `clock_unresolved`) still
-/// in `recent` are applied to the committed samples too. With `recent`
-/// empty this is the database alone (an ended experiment).
-pub fn history_with(db_path: &Path, device: &DeviceId, query: &HistoryQuery, recent: &[Record]) -> Result<HistoryRange> {
+/// Variable history of `device` for `query` from the database alone.
+pub fn history_with(db_path: &Path, device: &DeviceId, query: &HistoryQuery) -> Result<HistoryRange> {
     let newest = match query.to_t_exp {
         Some(_) => None,
-        None => {
-            let db = last_sample_t_exp(db_path, device)?;
-            let mem = recent.iter().rev().find(|r| matches!(r.body, RecordBody::Sample { .. })).map(|r| r.t_exp);
-            match (db, mem) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            }
-        }
+        None => last_sample_t_exp(db_path, device)?,
     };
     let mut b = query_buckets(query, newest)?;
-    let (db_last, corr) = history_buckets(db_path, device, &mut b, &ReadLimits::default(), recent)?;
-    let mut last = db_last;
-    for r in recent.iter().filter(|r| r.seq > db_last) {
-        last = last.max(r.seq);
-        let RecordBody::Sample { values } = &r.body else { continue };
-        let (t, state) = corr.apply_t_exp(r.t_tentative, r.segment, r.t_exp);
-        for (name, v) in values {
-            let (Some(i), Some(x)) = (b.series_of(name), numeric(v)) else { continue };
-            b.add(i, x, t, state);
-        }
-    }
+    let last = history_buckets(db_path, device, &mut b, &ReadLimits::default())?;
     Ok(b.finish(last))
 }
 
@@ -612,17 +525,16 @@ pub fn history_page(
         }
     } else {
         let mut b = Buckets::new(&query.names, page_from, page_to, (b1 - b0) as usize)?;
-        let (db_last, corr) = if db_path.exists() {
-            history_buckets_upto(db_path, device, &mut b, &ReadLimits::default(), &[], Some(grid.last_seq), || {})?
+        let db_last = if db_path.exists() {
+            history_buckets_upto(db_path, device, &mut b, &ReadLimits::default(), Some(grid.last_seq))?
         } else {
-            (0, ClockCorrections::default())
+            0
         };
         // The newest value before the page among the rows in memory
         // carries into it (it is newer than the database's).
         let mut before: Vec<Option<(f64, Option<f64>)>> = vec![None; query.names.len()];
         for h in recent.iter().filter(|h| h.seq > db_last && h.seq <= grid.last_seq) {
-            let (Some(t_raw), Some(i)) = (h.t_exp, b.series_of(h.var.as_str())) else { continue };
-            let (t, state) = corr.apply_t_exp(h.t_tentative, h.segment.unwrap_or(0), t_raw);
+            let (Some(t), Some(i)) = (h.t_exp, b.series_of(h.var.as_str())) else { continue };
             if t < page_from {
                 if before[i].is_none_or(|(bt, _)| t >= bt) {
                     before[i] = Some((t, h.value.as_ref().and_then(numeric)));
@@ -632,7 +544,7 @@ pub fn history_page(
             match h.value.as_ref() {
                 Some(v) => {
                     if let Some(x) = numeric(v) {
-                        b.add(i, x, t, state);
+                        b.add(i, x, t, h.t_tentative);
                     }
                 }
                 None => b.add_null(i, t),

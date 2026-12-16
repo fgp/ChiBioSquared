@@ -42,7 +42,7 @@ use rusqlite::{Connection, OpenFlags};
 
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
-    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, SegmentInfo, VType,
+    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, VType,
     json_err,
 };
 pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};
@@ -57,10 +57,6 @@ pub const DB_FILE: &str = "experiment.sqlite";
 /// (a reader that never ended its transaction) keeps the WAL from being
 /// reset, and it grows until the disk is full.
 pub const WAL_ALERT_BYTES: u64 = 64 << 20;
-
-/// WAL size above which the crash test checkpoints the WAL itself (the
-/// coordinator uses a time interval instead).
-pub const WAL_LIMIT_BYTES: u64 = 4 << 20;
 
 /// `experiments/<folder>/experiment.sqlite`.
 pub fn db_path(experiment_dir: &Path) -> PathBuf {

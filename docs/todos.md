@@ -396,18 +396,10 @@ unless a crate is named. (Post-merge review, 2026-12-10.)
   (`DbReader::tail`, today used by one test only).
 * A join compiles every script three times (`coordinator/library.rs:201`,
   `coordinator/mod.rs:1420`, `runtime/host.rs:371`).
-* The checkpoint blob keeps the file-era structure: three `schema` fields,
-  `ScriptStateFile`, `VarsFile`, `check_schemas`,
-  `RunCheckpoint.last_flushed_seq` (`chibio-api/src/data.rs`,
-  `chibio-store-read/src/checkpoint.rs`). Contract change.
 * The current-experiment pointer file is a cache of "newest experiment
   without `ended`" with its own repair path
   (`storage/experiment.rs:270-339`); with it gone, the crash-injection `Io`
   layer (`storage/io.rs`, 249 lines) wraps almost nothing.
-* `history_range` / `history_range_with`
-  (`chibio-store-read/src/history.rs:186-210`) are used by
-  `storage/db/history_tests.rs` only; `storage/history.rs` `from_db` is
-  `with_tail` with an empty tail.
 * `guarded()` (`chibio-store-read/src/history.rs:56`) spawns a watchdog
   thread per statement.
 * `coordinator/served.rs` runs API calls on an extra thread for a case the

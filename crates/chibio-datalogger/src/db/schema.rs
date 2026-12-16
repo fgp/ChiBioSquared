@@ -74,22 +74,19 @@ CREATE TABLE segments (
   dev INTEGER NOT NULL REFERENCES devices,
   segment INTEGER NOT NULL,
   tentative INTEGER NOT NULL,
-  gap_s REAL,
-  true_resume_wall INTEGER,
-  unresolved INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (dev, segment)
 ) STRICT, WITHOUT ROWID;
 
 -- The data stream (proposal-rpc-redesign 5.1): numbered per device by the
 -- datalogger. kind: 0 a history row (its values in sample_values), 1 an
--- event (2 and 3, phase A's clock records, are no longer written). t_mono
+-- event. t_mono
 -- (CLOCK_MONOTONIC, ns) and boot_id when the datalogger read it: the
 -- tentative wall times of the current boot are corrected from them once the
 -- clock is trusted. t_exp and segment are NULL without a run context.
 CREATE TABLE records (
   dev INTEGER NOT NULL REFERENCES devices,
   seq INTEGER NOT NULL,
-  kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 3),
+  kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 1),
   t_wall INTEGER NOT NULL,
   t_mono INTEGER NOT NULL DEFAULT 0,
   boot_id TEXT NOT NULL DEFAULT '',
@@ -161,21 +158,18 @@ CREATE TABLE clean_stop (
   at INTEGER NOT NULL
 ) STRICT;
 
--- History values (changes only: fill forward) with the clock corrections
--- applied and the epoch, as in the CSV export: 0 if the time is known, else
--- the number (1, 2, ...) of the segment among those whose times are
--- provisional.
+-- History values (changes only: fill forward) with the epoch, as in the
+-- CSV export: 0 if the time is known, else the number (1, 2, ...) of the
+-- segment among those whose times are provisional.
 CREATE VIEW samples AS
 SELECT d.device_id AS device_id,
        coalesce(d.name, d.device_id) AS reactor,
        r.seq AS seq,
-       r.t_wall + CASE WHEN r.t_tentative AND s.gap_s IS NOT NULL
-                       THEN CAST(round(s.gap_s * 1000) AS INTEGER) ELSE 0 END AS t_wall,
-       r.t_exp + CASE WHEN r.t_tentative AND s.gap_s IS NOT NULL
-                      THEN s.gap_s ELSE 0 END AS t_exp,
-       CASE WHEN r.t_tentative AND s.gap_s IS NULL
+       r.t_wall AS t_wall,
+       r.t_exp AS t_exp,
+       CASE WHEN r.t_tentative
             THEN (SELECT count(*) FROM segments p
-                  WHERE p.dev = r.dev AND p.segment <= r.segment AND p.tentative AND p.gap_s IS NULL)
+                  WHERE p.dev = r.dev AND p.segment <= r.segment AND p.tentative)
             ELSE 0 END AS epoch,
        r.slot AS slot,
        r.source AS source,
@@ -184,7 +178,6 @@ SELECT d.device_id AS device_id,
 FROM sample_values sv
 JOIN records r ON r.dev = sv.dev AND r.seq = sv.seq
 JOIN devices d ON d.dev = r.dev
-JOIN variables v ON v.var = sv.var
-LEFT JOIN segments s ON s.dev = r.dev AND s.segment = r.segment;
+JOIN variables v ON v.var = sv.var;
 "#;
 
