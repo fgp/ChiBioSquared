@@ -887,10 +887,6 @@ impl Harness {
     pub fn hal_path(&self) -> PathBuf {
         hal_wire::ext_socket_path(self.dir.path())
     }
-    /// The reactor's external socket (served over the command queue).
-    pub fn reactor_path(&self) -> PathBuf {
-        reactor_wire::ext_socket_path(self.dir.path(), &m0())
-    }
     /// The supervisor's external socket (served over the command queue).
     pub fn control_path(&self) -> PathBuf {
         supervisor_wire::ext_socket_path(self.dir.path())

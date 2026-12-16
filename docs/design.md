@@ -1733,7 +1733,7 @@ The web service and the reactors do not open the database; they call the
 manager or send to the datalogger.
 
 `chibio-store-read` holds the read code (`DbReader`, the stored-state
-reader, `ClockCorrections`, the bucketed and paged history read) and does
+reader, the bucketed and paged history read) and does
 not depend on the control runtime.
 
 **`query(experiment, sql, params)`** is an expert interface (`chibioctl db
