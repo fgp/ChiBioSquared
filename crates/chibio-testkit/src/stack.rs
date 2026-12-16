@@ -894,6 +894,7 @@ impl StackRig {
             Process::Web => self.web.child.as_ref().map(|c| c.id()),
             // The lock's holder right now (none between a death and the respawn).
             Process::Datalogger => chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")),
+            Process::Manager => chibio_cq::pidlock::holder(&chibio_manager::lock_path(self.sock.path())),
             _ => {
                 self.refresh_pids(false);
                 self.pids.get(&name).copied()
@@ -953,6 +954,10 @@ impl StackRig {
         // change once the new one holds the lock).
         if let Some(pid) = chibio_cq::pidlock::holder(&self.sock.path().join("datalogger.lock")) {
             self.pids.insert("datalogger".into(), pid);
+        }
+        // The manager likewise.
+        if let Some(pid) = chibio_cq::pidlock::holder(&chibio_manager::lock_path(self.sock.path())) {
+            self.pids.insert("manager".into(), pid);
         }
         if self.stopped.contains("supervisor") || (self.sup.child.is_none() && !force) {
             return;
@@ -1334,6 +1339,7 @@ impl Rig for StackRig {
 
         // The HAL.
         let hal_up = !self.stopped.contains("hal");
+        let manager_up = !self.stopped.contains("manager");
         let health: Option<HalHealth> = if hal_up { self.hal.health(None).ok() } else { None };
         let hal_reachable = health.is_some();
         let (kicks, healthy) = match (&health, self.hal_gap) {
@@ -1376,14 +1382,16 @@ impl Rig for StackRig {
                     let dev = &self.devices[i];
                     for _ in 0..4 {
                         fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);
-                        match self.manager_obs.state(Some(dev.clone()), String::new()) {
-                            Ok(entries) => {
+                        // (Not while the manager is stopped: the call would wait for its deadline.)
+                        let state = if manager_up { self.manager_obs.state(Some(dev.clone()), String::new()).ok() } else { None };
+                        match state {
+                            Some(entries) => {
                                 c.status = status_from_keys(dev, &entries, Some(l.phase));
                                 c.vars = vars_from_keys(&entries);
                             }
                             // (The manager or the datalogger is down: the
                             // last state, the phase now.)
-                            Err(_) => {
+                            None => {
                                 let paused = matches!(c.status.run_state, RunState::Paused { .. });
                                 c.status.run_state = match l.phase {
                                     LifecyclePhase::Running if paused => c.status.run_state.clone(),
