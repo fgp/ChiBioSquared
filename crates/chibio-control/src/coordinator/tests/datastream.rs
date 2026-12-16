@@ -39,7 +39,15 @@ fn the_view_with_history_and_events_reaches_the_database() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
-    rig.run_for(185.0);
+    // The datalogger stamps a checkpoint when it reads it, in real time,
+    // while virtual time runs on: each run's checkpoint is read (`flush`)
+    // before the clock moves, so its history row has the run's time.
+    rig.flush();
+    for _ in 0..3 {
+        rig.run_for(60.0);
+        rig.flush();
+    }
+    rig.run_for(5.0);
     let recs = all_records(&rig, &c);
     let st = db_state(&rig);
     assert_eq!(st[keys::RUN_EXPERIMENT], PlainValue::String(rig.exp.folder.clone()));
