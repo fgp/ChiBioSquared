@@ -22,6 +22,8 @@ chibio-control = { workspace = true }
 chibio-clock = { workspace = true }
 chibio-script = { workspace = true }
 chibio-store-read = { workspace = true }
+# `query`: the expert interface runs SQL as given (proposal 6.5).
+rusqlite = { workspace = true }
 serde = { workspace = true }
 tarpc = { workspace = true }
 tokio = { workspace = true }

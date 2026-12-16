@@ -23,7 +23,9 @@
 //! | [`api`] | the tarpc services and clients, expanded from the command queue's tables |
 //! | [`forward`] | the cq side: one `CqMux` per target, the in-flight limit, the urgent lane |
 //! | [`lifecycle`] | the experiment lifecycle (create, end, cleanup, …) and the reactors' joins |
-//! | [`local`] | the manager's own calls (the lifecycle's rows, `sysconfig`, `scripts`, …; interim `reactors`, `health`) |
+//! | [`live`] | the datalogger subscription: live state, window, `watch_next` |
+//! | [`local`] | the manager's own calls (the lifecycle's rows, `sysconfig`, `scripts`, `state`, `history`, …) |
+//! | [`reads`] | `history` pages, `records`, `query` on an experiment database |
 //! | [`server`] | starting and stopping the manager: listeners, runtime, presence |
 //! | [`client`] | the reconnecting tarpc link of the clients |
 //! | [`facade`] | blocking facades implementing `ControlService`, `ReactorControl`, `Controller` … |
@@ -34,7 +36,9 @@ pub mod client;
 pub mod facade;
 pub mod forward;
 pub mod lifecycle;
+pub mod live;
 pub mod local;
+pub mod reads;
 pub mod runtime;
 pub mod server;
 pub mod sock;

@@ -28,7 +28,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use chibio_api::control::HistoryQuery;
+use chibio_api::control::{HistoryCursor, HistoryPage, HistoryQuery};
+use chibio_api::stream::HistoryItem;
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
@@ -341,6 +342,20 @@ pub fn history_buckets_with(
     extra: &[chibio_api::data::Record],
     after_last_seq: impl FnOnce(),
 ) -> Result<(u64, ClockCorrections)> {
+    history_buckets_upto(db_path, device, buckets, limits, extra, None, after_last_seq)
+}
+
+/// [`history_buckets_with`] counting no row above `max_seq` (a paged
+/// query's first `last_seq`).
+fn history_buckets_upto(
+    db_path: &Path,
+    device: &DeviceId,
+    buckets: &mut Buckets,
+    limits: &ReadLimits,
+    extra: &[chibio_api::data::Record],
+    max_seq: Option<u64>,
+    after_last_seq: impl FnOnce(),
+) -> Result<(u64, ClockCorrections)> {
     let names = buckets.names.clone();
     let (from_t_exp, to_t_exp) = (buckets.from, buckets.to);
     let conn = open_ro(db_path)?;
@@ -352,6 +367,7 @@ pub fn history_buckets_with(
         return Ok((0, c));
     };
     let db_last_seq = guarded(&conn, lim, || last_seq(&conn, dev))?;
+    let db_last_seq = max_seq.map_or(db_last_seq, |m| m.min(db_last_seq));
     after_last_seq();
     let mut corrections = ClockCorrections::from_segments(&guarded(&conn, lim, || read_segments(&conn, dev))?);
     extra.iter().for_each(|r| corrections.add(r));
@@ -530,4 +546,111 @@ pub fn numeric(v: &Value) -> Option<f64> {
         Value::Bool(b) => Some(f64::from(u8::from(*b))),
         v => v.as_f64(),
     }
+}
+
+/// One page of the manager's paged `history` (proposal 6.6): the buckets
+/// `[cursor.bucket, …)` of the query's grid, at most `page_points` points
+/// summed over the series, from the database (rows up to the grid's
+/// `last_seq`) and `recent`, the history rows held in memory that may not
+/// be committed yet (any order; those at or below the database's highest
+/// `seq` are skipped, so a commit in between neither loses nor doubles a
+/// value). The first page (`cursor` `None`) fixes the grid (the query's
+/// range, `to` defaulting to the newest row) and `last_seq` (the newest row,
+/// committed or not); every later page uses them. Filled forward.
+/// `db_path` `None`: no database (rows in memory only).
+pub fn history_page(
+    db_path: &Path,
+    device: &DeviceId,
+    query: &HistoryQuery,
+    cursor: Option<&HistoryCursor>,
+    recent: &[HistoryItem],
+    page_points: u32,
+) -> Result<HistoryPage> {
+    let newest_db = if db_path.exists() { last_sample_t_exp(db_path, device)? } else { None };
+    let newest_mem = recent.iter().filter_map(|h| h.t_exp).fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))));
+    let newest = match (newest_db, newest_mem) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let grid = match cursor {
+        Some(c) => c.clone(),
+        None => {
+            let b = query_buckets(query, newest)?;
+            let db_last = if db_path.exists() {
+                let conn = open_ro(db_path)?;
+                match dev_of(&conn, device)? {
+                    Some(dev) => last_seq(&conn, dev)?,
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            let mem_last = recent.iter().map(|h| h.seq).max().unwrap_or(0);
+            HistoryCursor {
+                from_t_exp: b.from,
+                to_t_exp: b.to,
+                max_points: b.max_points as u32,
+                last_seq: db_last.max(mem_last),
+                bucket: 0,
+            }
+        }
+    };
+    let n = grid.max_points.max(1);
+    let bucket_s = (grid.to_t_exp - grid.from_t_exp) / n as f64;
+    let per = (page_points / query.names.len().max(1) as u32).max(1);
+    let b0 = grid.bucket.min(n);
+    let b1 = (b0 + per).min(n);
+    let page_from = grid.from_t_exp + b0 as f64 * bucket_s;
+    let page_to = if b1 == n { grid.to_t_exp } else { grid.from_t_exp + b1 as f64 * bucket_s };
+    let mut range = if b0 >= n || query.names.is_empty() {
+        HistoryRange {
+            from_t_exp: grid.from_t_exp,
+            to_t_exp: grid.to_t_exp,
+            bucket_s,
+            series: query.names.iter().map(|name| RangeSeries { name: name.clone(), points: Vec::new() }).collect(),
+            last_seq: grid.last_seq,
+        }
+    } else {
+        let mut b = Buckets::new(&query.names, page_from, page_to, (b1 - b0) as usize)?;
+        let (db_last, corr) = if db_path.exists() {
+            history_buckets_upto(db_path, device, &mut b, &ReadLimits::default(), &[], Some(grid.last_seq), || {})?
+        } else {
+            (0, ClockCorrections::default())
+        };
+        // The newest value before the page among the rows in memory
+        // carries into it (it is newer than the database's).
+        let mut before: Vec<Option<(f64, Option<f64>)>> = vec![None; query.names.len()];
+        for h in recent.iter().filter(|h| h.seq > db_last && h.seq <= grid.last_seq) {
+            let (Some(t_raw), Some(i)) = (h.t_exp, b.series_of(h.var.as_str())) else { continue };
+            let (t, state) = corr.apply_t_exp(h.t_tentative, h.segment.unwrap_or(0), t_raw);
+            if t < page_from {
+                if before[i].is_none_or(|(bt, _)| t >= bt) {
+                    before[i] = Some((t, h.value.as_ref().and_then(numeric)));
+                }
+                continue;
+            }
+            match h.value.as_ref() {
+                Some(v) => {
+                    if let Some(x) = numeric(v) {
+                        b.add(i, x, t, state);
+                    }
+                }
+                None => b.add_null(i, t),
+            }
+        }
+        for (i, v) in before.into_iter().enumerate() {
+            if let Some((_, v)) = v {
+                b.set_start(i, v);
+            }
+        }
+        if let Some(t) = newest {
+            b.fill_until(t.min(page_to));
+        }
+        b.finish(grid.last_seq)
+    };
+    range.from_t_exp = grid.from_t_exp;
+    range.to_t_exp = grid.to_t_exp;
+    range.bucket_s = bucket_s;
+    let next = (b1 < n).then(|| HistoryCursor { bucket: b1, ..grid });
+    Ok(HistoryPage { range, next })
 }

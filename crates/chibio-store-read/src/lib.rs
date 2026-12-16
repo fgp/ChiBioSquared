@@ -44,7 +44,7 @@ pub use state::{StoredCommit, StoredEntry, read_state, read_state_commit};
 pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_buckets_with, history_range, history_range_with,
-    history_with, last_sample_t_exp,
+    history_page, history_with, last_sample_t_exp,
 };
 pub use read::{
     DbReader, DeviceInfo, ExperimentMeta, Member, RunConfig, ScriptFile, ScriptRow, SegmentInfo, dev_of, last_seq, load_run_config,

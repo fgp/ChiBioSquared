@@ -86,12 +86,6 @@ impl ReactorControl for LcReactor {
     fn ping(&self) -> ControlResult<PingInfo> {
         Ok(ping_info())
     }
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        no()
-    }
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        no()
-    }
     fn set_value(&self, _: &str, _: PlainValue) -> ControlResult<PlainValue> {
         no()
     }
@@ -102,9 +96,6 @@ impl ReactorControl for LcReactor {
         no()
     }
     fn manual_keepalive(&self, _: &ManualSession) -> ControlResult<Vec<String>> {
-        no()
-    }
-    fn script_state(&self, _: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
         no()
     }
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {

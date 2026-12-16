@@ -1,34 +1,37 @@
 //! The manager's own calls on `control.json.sock` (proposal 6.3): the
 //! script calls (`sysconfig`, `scripts`, `experiment_config`,
 //! `experiment_scripts`, `validate_config`), parsed with `chibio-script`
-//! and read with `chibio-store-read`, and two interim calls that replace
-//! the supervisor's former `list_reactors` and `health` until the keyed
-//! state (WP13c): [`Local::reactors`], [`Local::health`].
+//! and read with `chibio-store-read`; the live state and the reads
+//! (`state`, `watch_next`, `history`, `records`, `query`; 6.5, 6.6).
 //!
 //! The experiment lifecycle and its queries are in [`crate::lifecycle`];
 //! the rows here hand them over.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chibio_api::control::{
     CleanupAction, ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
-    ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, LibraryScript, MemberSpec,
-    PingInfo, Presence, ProcessState, ReactorEntry, RunConfig, ScriptHash, ScriptInfo, SysConfig, SystemHealth,
+    ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, HistoryCursor, HistoryPage,
+    HistoryQuery, LibraryScript, MemberSpec, PingInfo, Presence, QueryResult, RecordPage, RecordQuery, RunConfig,
+    ScriptHash, ScriptInfo, SysConfig,
 };
-use chibio_api::hal::{DeviceState, HalError, HalHealth, HalInfo};
 use chibio_api::ids::DeviceId;
-use chibio_api::Slot;
+use chibio_api::stream::Entry;
+use chibio_api::watch::{WatchCursor, WatchFilter, WatchReply};
 use chibio_cq::MonoNs;
-use chibio_cq::services::{hal as hal_wire, reactor as reactor_wire, supervisor as supervisor_wire};
+use std::time::Duration;
+
+use crate::live::Live;
+use crate::reads;
 
 use crate::lifecycle::{Lifecycle, Timing};
 use chibio_script::library::{ScriptLibrary, error_text};
 use chibio_script::{Inspector, check};
 
-use crate::forward::{Forwarder, Target};
+use crate::forward::Forwarder;
 
 /// The manager's version, as `ping` and `health` report it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -85,12 +88,11 @@ impl PresenceRecord {
 /// See the module docs.
 pub struct Local {
     cfg: LocalConfig,
-    socket_dir: PathBuf,
     library: Arc<ScriptLibrary>,
     inspector: Arc<Inspector>,
-    fwd: Arc<Forwarder>,
     presence: Arc<PresenceRecord>,
     lifecycle: Arc<Lifecycle>,
+    live: Arc<Live>,
     started: Instant,
 }
 
@@ -118,24 +120,29 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResul
 }
 
 impl Local {
-    pub fn new(cfg: LocalConfig, socket_dir: PathBuf, fwd: Arc<Forwarder>, presence: Arc<PresenceRecord>) -> Local {
+    pub fn new(
+        cfg: LocalConfig,
+        fwd: Arc<Forwarder>,
+        presence: Arc<PresenceRecord>,
+        live: Arc<Live>,
+    ) -> Local {
         let library = ScriptLibrary::with_system(cfg.system_script_dir.clone(), cfg.script_dir.clone());
         let lifecycle = Lifecycle::new(
             cfg.data_root.clone(),
             library.clone(),
-            fwd.clone(),
+            fwd,
             presence.clone(),
             cfg.boot_id.clone().unwrap_or_else(|| chibio_clock::boot_id().to_string()),
             cfg.timing.clone(),
+            live.clone(),
         );
         Local {
             cfg,
-            socket_dir,
             library,
             inspector: Arc::new(Inspector::new()),
-            fwd,
             presence,
             lifecycle,
+            live,
             started: Instant::now(),
         }
     }
@@ -143,6 +150,11 @@ impl Local {
     /// The experiment lifecycle.
     pub fn lifecycle(&self) -> &Arc<Lifecycle> {
         &self.lifecycle
+    }
+
+    /// The live state.
+    pub fn live(&self) -> &Arc<Live> {
+        &self.live
     }
 
     /// The presence record (`manager.sock` writes it).
@@ -158,16 +170,6 @@ impl Local {
             version: VERSION.to_string(),
             uptime_s: self.started.elapsed().as_secs_f64(),
         }
-    }
-
-    async fn sup<Req: serde::Serialize, T: serde::de::DeserializeOwned>(
-        &self,
-        name: &'static str,
-        id: u16,
-        req: Req,
-        deadline: MonoNs,
-    ) -> ControlResult<T> {
-        self.fwd.call(Target::Supervisor, name, id, false, &req, deadline).await
     }
 
     /// The experiment `experiment` (a folder name), or the current one.
@@ -349,113 +351,56 @@ impl Local {
     }
 
     // -----------------------------------------------------------------
-    // Interim (WP13c replaces them with the keyed state)
+    // Live data and reads (6.6)
 
-    async fn hal<Req: serde::Serialize, T: serde::de::DeserializeOwned>(
+    pub async fn state(&self, _d: MonoNs, device: Option<DeviceId>, prefix: String) -> ControlResult<Vec<Entry>> {
+        self.live.state(device.as_ref(), &prefix)
+    }
+
+    pub async fn watch_next(
         &self,
-        name: &'static str,
-        id: u16,
-        req: Req,
-        deadline: MonoNs,
-    ) -> Result<T, HalError> {
-        self.fwd.call(Target::Hal, name, id, false, &req, deadline).await
+        d: MonoNs,
+        cursor: WatchCursor,
+        filter: Vec<WatchFilter>,
+        max_wait: Duration,
+    ) -> ControlResult<WatchReply> {
+        Ok(self.live.watch_next(cursor, filter, max_wait, d).await)
     }
 
-    /// The reactors: the HAL's devices and the devices the presence notices
-    /// named, in slot order. A device's process is `Running` if its reactor answers a
-    /// ping, `Starting` if it is present but does not answer, `Stopped`
-    /// if it is gone or was never announced.
-    pub async fn reactors(&self, deadline: MonoNs) -> ControlResult<Vec<ReactorEntry>> {
-        use hal_wire::devices;
-        let devices = self
-            .hal::<_, Vec<chibio_api::hal::DeviceSummary>>(devices::NAME, devices::ID, devices::Request {}, deadline)
-            .await
-            .unwrap_or_default();
-        let names = self
-            .lifecycle
-            .current_experiment()
-            .await
-            .ok()
-            .flatten()
-            .map(|e| e.file.reactor_names)
-            .unwrap_or_default();
-        let presence = self.presence.snapshot();
-        let all: BTreeSet<DeviceId> = devices.iter().map(|d| d.device_id.clone()).chain(presence.keys().cloned()).collect();
-        let entries = all.into_iter().map(|device| {
-            let hal = devices.iter().find(|d| d.device_id == device);
-            let slot = hal.map(|d| d.slot);
-            let hal_state = hal.map_or(DeviceState::Absent, |d| d.state);
-            let name = names.get(&device).cloned();
-            let present = presence.get(&device) == Some(&Presence::Present);
-            async move {
-                let process = if present {
-                    use reactor_wire::ping;
-                    let r: ControlResult<PingInfo> = self
-                        .fwd
-                        .call(Target::Reactor(device.clone()), ping::NAME, ping::ID, false, &ping::Request {}, deadline)
-                        .await;
-                    match r {
-                        Ok(p) => ProcessState::Running { pid: p.pid },
-                        Err(_) => ProcessState::Starting,
-                    }
-                } else {
-                    ProcessState::Stopped
-                };
-                ReactorEntry {
-                    slot,
-                    name,
-                    hal_state,
-                    process,
-                    socket: reactor_wire::ext_socket_path(&self.socket_dir, &device).display().to_string(),
-                    run_state: None,
-                    device_id: device,
-                }
-            }
-        });
-        let mut list = futures::future::join_all(entries).await;
-        // In slot order, as the HAL lists them; devices without a slot last.
-        list.sort_by(|a, b| (a.slot.is_none(), a.slot, &a.device_id).cmp(&(b.slot.is_none(), b.slot, &b.device_id)));
-        Ok(list)
+    pub async fn history(
+        &self,
+        d: MonoNs,
+        device: DeviceId,
+        experiment: Option<String>,
+        query: HistoryQuery,
+        page: Option<HistoryCursor>,
+    ) -> ControlResult<HistoryPage> {
+        let exp = self.lookup(d, experiment).await?;
+        let recent = if exp.current { self.live.recent(&device).1 } else { Vec::new() };
+        blocking(move || reads::history(Path::new(&exp.db_path), &device, &query, page.as_ref(), &recent)).await
     }
 
-    /// A health summary: the HAL's (`hal_info`, every page of `health`),
-    /// the supervisor's time, the current experiment, the reactors. The
-    /// HAL's process state is `Running` (pid unknown here: 0) if it
-    /// answered, `Stopped` if not; the uptime and version are the
-    /// manager's.
-    pub async fn health(&self, deadline: MonoNs) -> ControlResult<SystemHealth> {
-        use supervisor_wire::time_status as ts;
-        let hal_info: Option<HalInfo> = self
-            .hal(hal_wire::hal_info::NAME, hal_wire::hal_info::ID, hal_wire::hal_info::Request {}, deadline)
-            .await
-            .ok();
-        let hal = self.hal_health(deadline).await;
-        let time = self.sup(ts::NAME, ts::ID, ts::Request {}, deadline).await?;
-        let experiment = self.lifecycle.current_experiment().await?;
-        Ok(SystemHealth {
-            hal_process: if hal_info.is_some() { ProcessState::Running { pid: 0 } } else { ProcessState::Stopped },
-            hal,
-            hal_info,
-            reactors: self.reactors(deadline).await?,
-            time,
-            experiment,
-            supervisor_uptime_s: self.started.elapsed().as_secs_f64(),
-            version: VERSION.to_string(),
-        })
+    pub async fn records(
+        &self,
+        d: MonoNs,
+        device: DeviceId,
+        experiment: Option<String>,
+        query: RecordQuery,
+    ) -> ControlResult<RecordPage> {
+        let exp = self.lookup(d, experiment).await?;
+        let (recs, rows) = if exp.current { self.live.recent(&device) } else { (Vec::new(), Vec::new()) };
+        blocking(move || reads::records(Path::new(&exp.db_path), &device, &query, &recs, &rows)).await
     }
 
-    /// Every page of the HAL's `health` in one; `None` if a page fails.
-    async fn hal_health(&self, deadline: MonoNs) -> Option<HalHealth> {
-        use hal_wire::health;
-        let mut h: HalHealth = self.hal(health::NAME, health::ID, health::Request { from: None }, deadline).await.ok()?;
-        for _ in 0..Slot::ALL.len() {
-            let Some(from) = h.next.take() else { break };
-            let page: HalHealth =
-                self.hal(health::NAME, health::ID, health::Request { from: Some(from) }, deadline).await.ok()?;
-            h.slots.extend(page.slots);
-            h.next = page.next;
-        }
-        Some(h)
+    pub async fn query(
+        &self,
+        d: MonoNs,
+        experiment: Option<String>,
+        sql: String,
+        params: Vec<serde_json::Value>,
+    ) -> ControlResult<QueryResult> {
+        let exp = self.lookup(d, experiment).await?;
+        blocking(move || reads::query(Path::new(&exp.db_path), &sql, &params)).await
     }
 }
 

@@ -343,6 +343,7 @@ dependencies = [
  "clap",
  "futures",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tarpc",

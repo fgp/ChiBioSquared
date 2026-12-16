@@ -1,0 +1,580 @@
+//! The live state and the window (proposal 6.6): the manager is the
+//! datalogger's one subscriber.
+//!
+//! * **The subscription.** One thread (`manager-live`) listens on
+//!   `datalogger.ext.sock` with each device's committed `seq` as `after`,
+//!   applies the items to [`Live`] and listens again 1 s after the
+//!   subscription ended. While it is broken the window gets
+//!   `Datalogger {up: false}` and [`Live::state`] answers `Unavailable`.
+//! * **The live state.** Per device the consistent state, built from the
+//!   subscription alone: the datalogger relays a device's `values` just
+//!   before its `checkpoint`, so they are held as pending and merged in at
+//!   the checkpoint. A `connection` item (connected) or a `reset` makes the
+//!   next checkpoint replace the device's state (the keys it no longer has
+//!   are reported removed). A `gone` presence notice drops it. The system
+//!   state (device-less `values`) applies as it arrives; the manager's own
+//!   keys (`manager/…`, [`Live::set_key`]) are part of it.
+//! * **The window**: the last [`WINDOW_ITEMS`] items, each with a counter;
+//!   a `reset` drops its uncommitted records and history rows and starts a
+//!   new epoch, so every client reloads. `watch_next` reads it
+//!   ([`Live::watch_next`]); nothing is held per client.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chibio_api::control::{ControlError, ControlResult, Presence};
+use chibio_api::ids::DeviceId;
+use chibio_api::stream::{CheckpointItem, Entry, HistoryItem, ListenRequest, PlainValue, Record, StreamItem, keys};
+use chibio_api::watch::{MAX_WATCH_ITEMS, MAX_WATCH_WAIT, StateItem, WatchCursor, WatchFilter, WatchItem, WatchReply};
+use chibio_cq::MonoNs;
+use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
+
+/// Items the window holds.
+pub const WINDOW_ITEMS: usize = 20_000;
+/// The wait before listening again.
+pub const RELISTEN: Duration = Duration::from_secs(1);
+/// The manager's own keys in the system state.
+pub const MANAGER: &str = "manager/";
+
+/// `manager/name/<device>`: a reactor's readable name in the current
+/// experiment.
+pub fn name_key(device: &DeviceId) -> String {
+    format!("{MANAGER}name/{device}")
+}
+
+/// `manager/join/<device>`: a device's join status (6.4).
+pub fn join_key(device: &DeviceId) -> String {
+    format!("{MANAGER}join/{device}")
+}
+
+/// `manager/experiment`: the current experiment (`ExperimentInfo` as plain
+/// data); absent without one.
+pub const EXPERIMENT_KEY: &str = "manager/experiment";
+
+#[derive(Default)]
+struct Dev {
+    /// The consistent state: entries with a value, their metadata kept.
+    state: BTreeMap<String, Entry>,
+    /// Relayed values waiting for their checkpoint.
+    pending: Vec<Entry>,
+    /// The next checkpoint replaces the state.
+    replace: bool,
+    checkpoint: Option<CheckpointItem>,
+    t_exp: Option<f64>,
+}
+
+struct Inner {
+    up: bool,
+    epoch: u64,
+    /// The last counter given.
+    counter: u64,
+    window: VecDeque<(u64, WatchItem)>,
+    devices: BTreeMap<DeviceId, Dev>,
+    /// The datalogger's system state.
+    system: BTreeMap<String, Entry>,
+    /// The manager's own keys.
+    own: BTreeMap<String, Entry>,
+    presence: BTreeMap<DeviceId, Presence>,
+    committed: BTreeMap<DeviceId, u64>,
+    /// Per device, the highest `seq` of a record or history row the window
+    /// dropped.
+    dropped: BTreeMap<DeviceId, u64>,
+}
+
+fn new_epoch() -> u64 {
+    loop {
+        let e = chibio_control::coordinator::random_generation();
+        if e != 0 {
+            return e;
+        }
+    }
+}
+
+/// The experiment time at `t_mono` from a `run/time_base`.
+fn t_exp_at(base: Option<&Entry>, t_mono: i64) -> Option<f64> {
+    let PlainValue::Map(m) = base?.value.as_ref()? else { return None };
+    let exp = match m.get("exp")? {
+        PlainValue::Float(x) => *x,
+        PlainValue::Int(x) => *x as f64,
+        _ => return None,
+    };
+    let PlainValue::Int(mono) = m.get("mono_ns")? else { return None };
+    Some(exp + (t_mono - mono) as f64 / 1e9)
+}
+
+/// The highest `seq` an item carries for its device.
+fn item_seq(item: &WatchItem) -> Option<u64> {
+    match item {
+        WatchItem::State(s) => Some(s.seq),
+        WatchItem::Records { records, .. } => records.iter().map(|r| r.seq).max(),
+        WatchItem::History { rows, .. } => rows.iter().map(|r| r.seq).max(),
+        _ => None,
+    }
+}
+
+/// `item` as `filter` lets it pass (a `State` cut to its prefixes), or
+/// `None`.
+fn pass(item: &WatchItem, filter: &[WatchFilter]) -> Option<WatchItem> {
+    if filter.is_empty() {
+        return Some(item.clone());
+    }
+    fn of<'a>(filter: &'a [WatchFilter], d: &'a DeviceId) -> impl Iterator<Item = &'a str> + 'a {
+        filter.iter().filter(move |f| &f.device == d).map(|f| f.prefix.as_str())
+    }
+    match item {
+        WatchItem::System { .. } | WatchItem::Presence { .. } | WatchItem::Datalogger { .. } => Some(item.clone()),
+        WatchItem::Records { device: None, .. } => Some(item.clone()),
+        WatchItem::State(s) => {
+            if of(filter, &s.device).next().is_none() {
+                return None;
+            }
+            let entries: Vec<Entry> =
+                s.entries.iter().filter(|e| of(filter, &s.device).any(|p| e.key.starts_with(p))).cloned().collect();
+            if entries.is_empty() && !s.full {
+                return None;
+            }
+            Some(WatchItem::State(StateItem { entries, ..s.clone() }))
+        }
+        other => {
+            let d = other.device()?;
+            of(filter, d).next().is_some().then(|| other.clone())
+        }
+    }
+}
+
+fn under<'a>(m: &'a BTreeMap<String, Entry>, prefix: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
+    m.range(prefix.to_string()..).take_while(move |(k, _)| k.starts_with(prefix)).map(|(_, e)| e)
+}
+
+impl Inner {
+    fn push(&mut self, item: WatchItem) {
+        self.counter += 1;
+        self.window.push_back((self.counter, item));
+        while self.window.len() > WINDOW_ITEMS {
+            let Some((_, old)) = self.window.pop_front() else { break };
+            if let (Some(d), Some(s)) = (old.device().cloned(), item_seq(&old))
+                && matches!(old, WatchItem::Records { .. } | WatchItem::History { .. })
+            {
+                let e = self.dropped.entry(d).or_default();
+                *e = (*e).max(s);
+            }
+        }
+    }
+
+    /// The counter of the oldest item held (`counter + 1` if none).
+    fn first(&self) -> u64 {
+        self.window.front().map_or(self.counter + 1, |(c, _)| *c)
+    }
+
+    fn set_down(&mut self) {
+        if self.up {
+            self.up = false;
+            self.push(WatchItem::Datalogger { up: false });
+        }
+    }
+
+    /// A new stream: the uncommitted window goes, a new epoch.
+    fn reset(&mut self) {
+        let committed = self.committed.clone();
+        self.window.retain(|(_, it)| match it {
+            WatchItem::Records { device: Some(d), .. } | WatchItem::History { device: d, .. } => {
+                item_seq(it).is_some_and(|s| s <= committed.get(d).copied().unwrap_or(0))
+            }
+            _ => false,
+        });
+        self.epoch = new_epoch();
+        self.system.clear();
+        for d in self.devices.values_mut() {
+            d.pending.clear();
+            d.replace = true;
+        }
+        self.up = true;
+        self.push(WatchItem::Datalogger { up: true });
+    }
+
+    fn apply(&mut self, item: StreamItem) {
+        match item {
+            StreamItem::Reset => self.reset(),
+            StreamItem::Start { .. } => {}
+            StreamItem::DeviceStart(ds) => {
+                self.committed.insert(ds.device, ds.committed_seq);
+            }
+            StreamItem::Values { device: Some(d), entries } => {
+                self.devices.entry(d).or_default().pending.extend(entries);
+            }
+            StreamItem::Values { device: None, entries } => {
+                for e in &entries {
+                    match &e.value {
+                        Some(_) => {
+                            let meta = e.meta.clone().or_else(|| self.system.get(&e.key).and_then(|o| o.meta.clone()));
+                            self.system.insert(e.key.clone(), Entry { meta, ..e.clone() });
+                        }
+                        None => {
+                            self.system.remove(&e.key);
+                        }
+                    }
+                }
+                self.push(WatchItem::System { full: false, entries });
+            }
+            StreamItem::Events { device, records } => self.push(WatchItem::Records { device, records }),
+            StreamItem::Checkpoint(ck) => self.checkpoint(ck),
+            StreamItem::History(h) => self.push(WatchItem::History { device: h.device.clone(), rows: vec![h] }),
+            StreamItem::Committed { device, committed_seq } => {
+                self.committed.insert(device.clone(), committed_seq);
+                self.push(WatchItem::Committed { device, committed_seq });
+            }
+            StreamItem::Connection { device, connected } => {
+                if connected {
+                    let d = self.devices.entry(device.clone()).or_default();
+                    d.replace = true;
+                    d.pending.clear();
+                }
+                self.push(WatchItem::Connection { device, connected });
+            }
+        }
+    }
+
+    fn checkpoint(&mut self, ck: CheckpointItem) {
+        let d = self.devices.entry(ck.device.clone()).or_default();
+        let pending = std::mem::take(&mut d.pending);
+        let full = std::mem::take(&mut d.replace);
+        let old = if full { std::mem::take(&mut d.state) } else { BTreeMap::new() };
+        // Newest last: one entry per key.
+        let mut changed: BTreeMap<String, Entry> = BTreeMap::new();
+        for e in pending {
+            changed.insert(e.key.clone(), e);
+        }
+        for (k, e) in &changed {
+            match &e.value {
+                Some(_) => {
+                    let meta = e.meta.clone().or_else(|| {
+                        d.state.get(k).or_else(|| old.get(k)).and_then(|o| o.meta.clone())
+                    });
+                    d.state.insert(k.clone(), Entry { meta, ..e.clone() });
+                }
+                None => {
+                    d.state.remove(k);
+                }
+            }
+        }
+        d.t_exp = t_exp_at(d.state.get(keys::RUN_TIME_BASE), ck.t_mono);
+        let entries: Vec<Entry> = if full {
+            let mut v: Vec<Entry> = d.state.values().cloned().collect();
+            v.extend(old.keys().filter(|k| !d.state.contains_key(*k)).map(|k| Entry::remove(k.clone())));
+            v
+        } else {
+            changed.into_values().collect()
+        };
+        let item = StateItem {
+            device: ck.device.clone(),
+            seq: ck.seq,
+            t_wall: ck.t_wall,
+            t_mono: ck.t_mono,
+            t_exp: d.t_exp,
+            full,
+            entries,
+        };
+        d.checkpoint = Some(ck);
+        self.push(WatchItem::State(item));
+    }
+
+    /// The first answer of a fresh cursor, or `Reload`.
+    fn fresh(&self, cursor: &WatchCursor, filter: &[WatchFilter]) -> WatchReply {
+        let mut items = vec![WatchItem::Datalogger { up: self.up }];
+        let mut seqs = cursor.seqs.clone();
+        if self.up {
+            let entries = self.system.values().chain(self.own.values()).cloned().collect();
+            items.push(WatchItem::System { full: true, entries });
+            for (dev, d) in &self.devices {
+                let Some(ck) = &d.checkpoint else { continue };
+                let item = WatchItem::State(StateItem {
+                    device: dev.clone(),
+                    seq: ck.seq,
+                    t_wall: ck.t_wall,
+                    t_mono: ck.t_mono,
+                    t_exp: d.t_exp,
+                    full: true,
+                    entries: d.state.values().cloned().collect(),
+                });
+                if let Some(it) = pass(&item, filter) {
+                    items.push(it);
+                }
+            }
+        }
+        for (dev, p) in &self.presence {
+            items.push(WatchItem::Presence { device: dev.clone(), presence: *p });
+        }
+        // The records and history rows after the client's `history`.
+        for (dev, after) in &cursor.seqs {
+            if self.dropped.get(dev).is_some_and(|d| d > after) {
+                return WatchReply::Reload { committed: self.committed.clone() };
+            }
+            for (_, it) in &self.window {
+                if it.device() == Some(dev)
+                    && matches!(it, WatchItem::Records { .. } | WatchItem::History { .. })
+                    && item_seq(it).is_some_and(|s| s > *after)
+                    && let Some(it) = pass(it, filter)
+                {
+                    if let Some(s) = item_seq(&it) {
+                        let e = seqs.entry(dev.clone()).or_default();
+                        *e = (*e).max(s);
+                    }
+                    items.push(it);
+                }
+            }
+        }
+        WatchReply::Items { items, cursor: WatchCursor { epoch: self.epoch, counter: self.counter, seqs } }
+    }
+
+    /// The items after `cursor` (none: `None`), or `Reload`.
+    fn after(&self, cursor: &WatchCursor, filter: &[WatchFilter]) -> Result<(Vec<WatchItem>, WatchCursor), WatchReply> {
+        if cursor.epoch != self.epoch || cursor.counter + 1 < self.first() || cursor.counter > self.counter {
+            return Err(WatchReply::Reload { committed: self.committed.clone() });
+        }
+        let mut next = cursor.clone();
+        let mut items = Vec::new();
+        let start = self.window.partition_point(|(c, _)| *c <= cursor.counter);
+        for (c, it) in self.window.iter().skip(start) {
+            if items.len() >= MAX_WATCH_ITEMS {
+                break;
+            }
+            next.counter = *c;
+            if let Some(it) = pass(it, filter) {
+                if let (Some(d), Some(s)) = (it.device(), item_seq(&it)) {
+                    let e = next.seqs.entry(d.clone()).or_default();
+                    *e = (*e).max(s);
+                }
+                items.push(it);
+            }
+        }
+        Ok((items, next))
+    }
+}
+
+/// See the module docs.
+pub struct Live {
+    inner: Mutex<Inner>,
+    /// The newest counter (and an epoch change): wakes the long polls.
+    tx: tokio::sync::watch::Sender<u64>,
+    socket: PathBuf,
+    stop: AtomicBool,
+}
+
+impl Live {
+    /// The live state of the datalogger in `socket_dir` (not listening
+    /// yet: [`Live::start`]).
+    pub fn new(socket_dir: &std::path::Path) -> Arc<Live> {
+        let (tx, _) = tokio::sync::watch::channel(0);
+        Arc::new(Live {
+            inner: Mutex::new(Inner {
+                up: false,
+                epoch: new_epoch(),
+                counter: 0,
+                window: VecDeque::new(),
+                devices: BTreeMap::new(),
+                system: BTreeMap::new(),
+                own: BTreeMap::new(),
+                presence: BTreeMap::new(),
+                committed: BTreeMap::new(),
+                dropped: BTreeMap::new(),
+            }),
+            tx,
+            socket: ext_socket_path(socket_dir),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self, i: &Inner) {
+        self.tx.send_replace(i.counter);
+    }
+
+    /// Starts the subscription thread.
+    pub fn start(self: &Arc<Self>) {
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("manager-live".into()).spawn(move || me.run());
+        if let Err(e) = spawned {
+            tracing::error!("cannot start the live thread: {e}");
+        }
+    }
+
+    /// Ends the subscription thread (within 200 ms).
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn run(self: Arc<Self>) {
+        while !self.stop.load(Ordering::SeqCst) {
+            let after = self.lock().committed.clone();
+            let request = ListenRequest { devices: None, after };
+            match DataloggerListen::connect(&self.socket, "manager/live", request) {
+                Ok(mut l) => {
+                    tracing::info!("listening to the datalogger");
+                    loop {
+                        if self.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match l.next(Duration::from_millis(200)) {
+                            Ok(Some(item)) => {
+                                let mut i = self.lock();
+                                i.apply(item);
+                                self.wake(&i);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::info!("the datalogger ended the subscription: {e}");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => tracing::debug!("listening to the datalogger: {e}"),
+            }
+            {
+                let mut i = self.lock();
+                i.set_down();
+                self.wake(&i);
+            }
+            let until = std::time::Instant::now() + RELISTEN;
+            while std::time::Instant::now() < until && !self.stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Applies one stream item (tests drive [`Live`] without a datalogger).
+    #[doc(hidden)]
+    pub fn apply(&self, item: StreamItem) {
+        let mut i = self.lock();
+        i.apply(item);
+        self.wake(&i);
+    }
+
+    /// A presence notice: `Gone` drops the device's live state.
+    pub fn presence(&self, device: &DeviceId, presence: Presence) {
+        let mut i = self.lock();
+        if i.presence.get(device) == Some(&presence) && presence == Presence::Present {
+            return;
+        }
+        i.presence.insert(device.clone(), presence);
+        if presence == Presence::Gone {
+            i.devices.remove(device);
+        }
+        i.push(WatchItem::Presence { device: device.clone(), presence });
+        self.wake(&i);
+    }
+
+    /// Sets (`Some`) or removes one of the manager's own keys
+    /// (`manager/…`) in the system state.
+    pub fn set_key(&self, key: String, value: Option<PlainValue>) {
+        debug_assert!(key.starts_with(MANAGER));
+        let mut i = self.lock();
+        if i.own.get(&key).and_then(|e| e.value.as_ref()) == value.as_ref() {
+            return;
+        }
+        let e = match value {
+            Some(v) => {
+                let e = Entry::set(key.clone(), v);
+                i.own.insert(key, e.clone());
+                e
+            }
+            None => {
+                if i.own.remove(&key).is_none() {
+                    return;
+                }
+                Entry::remove(key)
+            }
+        };
+        i.push(WatchItem::System { full: false, entries: vec![e] });
+        self.wake(&i);
+    }
+
+    /// Whether the subscription is up.
+    pub fn up(&self) -> bool {
+        self.lock().up
+    }
+
+    /// `state(device, prefix)`: a consistent snapshot of the device's keys
+    /// under `prefix` (`None`: the system state, the manager's keys
+    /// included). An unknown device has none. `Unavailable` while the
+    /// subscription is broken.
+    pub fn state(&self, device: Option<&DeviceId>, prefix: &str) -> ControlResult<Vec<Entry>> {
+        let i = self.lock();
+        if !i.up {
+            return Err(ControlError::Unavailable {
+                message: "the datalogger can't be reached: there is no live state".into(),
+            });
+        }
+        Ok(match device {
+            Some(d) => i.devices.get(d).map_or(Vec::new(), |d| under(&d.state, prefix).cloned().collect()),
+            None => {
+                let mut v: Vec<Entry> = under(&i.system, prefix).chain(under(&i.own, prefix)).cloned().collect();
+                v.sort_by(|a, b| a.key.cmp(&b.key));
+                v
+            }
+        })
+    }
+
+    /// The event records and history rows of `device` in the window, in
+    /// `seq` order (possibly not committed yet).
+    pub fn recent(&self, device: &DeviceId) -> (Vec<Record>, Vec<HistoryItem>) {
+        let i = self.lock();
+        let (mut recs, mut rows) = (Vec::new(), Vec::new());
+        for (_, it) in &i.window {
+            match it {
+                WatchItem::Records { device: Some(d), records } if d == device => recs.extend(records.iter().cloned()),
+                WatchItem::History { device: d, rows: r } if d == device => rows.extend(r.iter().cloned()),
+                _ => {}
+            }
+        }
+        (recs, rows)
+    }
+
+    /// `watch_next` (6.6): the items after `cursor` under `filter`,
+    /// waiting up to `max_wait` (at most [`MAX_WATCH_WAIT`]) and never past
+    /// `deadline` for one.
+    pub async fn watch_next(
+        &self,
+        cursor: WatchCursor,
+        filter: Vec<WatchFilter>,
+        max_wait: Duration,
+        deadline: MonoNs,
+    ) -> WatchReply {
+        // Answer a little before the deadline, so the answer arrives.
+        let wait = max_wait.min(MAX_WATCH_WAIT).min(deadline.remaining().saturating_sub(Duration::from_millis(500)));
+        let until = tokio::time::Instant::now() + wait;
+        let mut cursor = cursor;
+        loop {
+            let mut rx = {
+                let i = self.lock();
+                if cursor.is_fresh() {
+                    return i.fresh(&cursor, &filter);
+                }
+                match i.after(&cursor, &filter) {
+                    Err(reload) => return reload,
+                    Ok((items, next)) => {
+                        if !items.is_empty() || tokio::time::Instant::now() >= until {
+                            return WatchReply::Items { items, cursor: next };
+                        }
+                        cursor = next;
+                    }
+                }
+                self.tx.subscribe()
+            };
+            if tokio::time::timeout_at(until, rx.changed()).await.is_err() {
+                // The deadline: one more look, then the empty answer.
+                let i = self.lock();
+                return match i.after(&cursor, &filter) {
+                    Err(reload) => reload,
+                    Ok((items, next)) => WatchReply::Items { items, cursor: next },
+                };
+            }
+        }
+    }
+}

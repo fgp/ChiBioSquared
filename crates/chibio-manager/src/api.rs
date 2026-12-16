@@ -31,8 +31,12 @@
 #[allow(unused_imports)]
 use chibio_api::control::{
     CleanupAction, ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
-    MemberSpec, ReactorEntry, RunConfig, SysConfig, SystemHealth,
+    HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
 };
+#[allow(unused_imports)]
+use chibio_api::stream::Entry;
+#[allow(unused_imports)]
+use chibio_api::watch::{WatchCursor, WatchFilter, WatchReply};
 #[allow(unused_imports)]
 use chibio_cq::services::prelude::*;
 #[allow(unused_imports)]
@@ -337,14 +341,31 @@ chibio_cq::supervisor_methods!(
             validate_config(experiment: Option<String>, config: RunConfig) -> ConfigCheck [Local, read, DEFAULT]
         }
         local {
-            /// Interim (until keyed state, WP13c): the reactors, from the
-            /// presence notices and the HAL's devices.
-            reactors() -> Vec<ReactorEntry> [Local, read, DEFAULT]
+            /// A consistent snapshot of a device's live state under
+            /// `prefix` (`None`: the system state); proposal 6.6.
+            state(device: Option<DeviceId>, prefix: String) -> Vec<Entry> [Local, read, DEFAULT]
         }
         local {
-            /// Interim (until keyed state, WP13c): a health summary from the
-            /// HAL, the supervisor's time, the experiment, the reactors.
-            health() -> SystemHealth [Local, read, DEFAULT]
+            /// The items after `cursor` under `filter` (6.6), waiting up to
+            /// `max_wait` (at most 10 s) for one.
+            watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply
+                [Local, read, max_wait + EVENT_WAIT_MARGIN]
+        }
+        local {
+            /// One page of a device's downsampled history (`page` `None`:
+            /// the first; `experiment` `None`: the current one).
+            history(device: DeviceId, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>)
+                -> HistoryPage [Local, read, DEFAULT]
+        }
+        local {
+            /// A device's records (committed and in the window).
+            records(device: DeviceId, experiment: Option<String>, query: RecordQuery) -> RecordPage
+                [Local, read, DEFAULT]
+        }
+        local {
+            /// SQL on the experiment database as given (6.5).
+            query(experiment: Option<String>, sql: String, params: Vec<serde_json::Value>) -> QueryResult
+                [Local, always, LONG]
         }
     ]
 );

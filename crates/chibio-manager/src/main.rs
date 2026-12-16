@@ -11,6 +11,15 @@
 //!
 //! Exit codes: 0 after a stop; 1 if it could not start (lock held, socket
 //! in use).
+//!
+//! **Offline mode** (proposal 9.2): `chibio-manager --offline <command>
+//! [<json-args>] --data-root …` answers one read of the stack's data
+//! without the stack, as the served call would, and prints the reply as
+//! JSON: `experiments`, `experiment_state`, `export`, `history`, `records`,
+//! `query`; `<json-args>` is an object with the call's arguments (missing
+//! ones are `null`). Refused while a manager holds the lock (the stack
+//! runs); it holds the lock itself meanwhile. `chibioctl --offline` runs
+//! it. Exit code 1 with the error on stderr.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,6 +58,9 @@ struct Args {
     /// passes 3): at its end of file the manager stops as on SIGTERM.
     #[arg(long)]
     parent_pipe: Option<i32>,
+    /// Offline mode: one command and its arguments as a JSON object.
+    #[arg(long, num_args = 1..=2, value_names = ["COMMAND", "JSON_ARGS"])]
+    offline: Option<Vec<String>>,
 }
 
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +88,18 @@ fn main() -> ExitCode {
     // process in a session (and autogroup) of its own.
     chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
     chibio_cq::rt::set_current("main", chibio_cq::rt::NORMAL);
+    if let Some(cmd) = &args.offline {
+        return match offline(&args, cmd) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("chibio-manager --offline: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let log = chibio_cq::logging::init(&args.log_level);
     let code = match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -128,4 +152,74 @@ fn run(args: &Args) -> Result<(), String> {
     manager.shutdown();
     tracing::info!("chibio-manager stopped");
     Ok(())
+}
+
+/// Offline mode (see the module docs).
+fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
+    use chibio_cq::MonoNs;
+    use serde_json::Value as J;
+    let dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
+    let lock_path = chibio_manager::lock_path(&dir);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let _lock = PidLock::try_acquire(&lock_path).map_err(|_| {
+        let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
+        format!("the stack runs (chibio-manager, {holder}): use the online commands")
+    })?;
+    let a: serde_json::Map<String, J> = match cmd.get(1) {
+        Some(s) => serde_json::from_str(s).map_err(|e| format!("the arguments: {e}"))?,
+        None => serde_json::Map::new(),
+    };
+    fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Map<String, J>, k: &str) -> Result<T, String> {
+        serde_json::from_value(a.get(k).cloned().unwrap_or(J::Null)).map_err(|e| format!("argument {k}: {e}"))
+    }
+    let script_dir = args.script_dir.clone().unwrap_or_else(|| args.data_root.join("scripts"));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let local = chibio_manager::local::Local::new(
+        LocalConfig::new(args.data_root.clone(), script_dir, args.system_script_dir.clone()),
+        std::sync::Arc::new(chibio_manager::forward::Forwarder::new(&dir)),
+        std::sync::Arc::new(chibio_manager::local::PresenceRecord::default()),
+        chibio_manager::live::Live::new(&dir),
+    );
+    let d = MonoNs::after(chibio_cq::service::deadlines::LONG);
+    let out: Result<J, chibio_api::control::ControlError> = rt.block_on(async {
+        fn j<T: serde::Serialize>(r: Result<T, chibio_api::control::ControlError>) -> Result<J, chibio_api::control::ControlError> {
+            r.map(|v| serde_json::to_value(v).unwrap_or(J::Null))
+        }
+        Ok(match cmd[0].as_str() {
+            "experiments" => j(local.experiments(d).await)?,
+            "experiment_state" => j(local.experiment_state(d, arg(&a, "experiment").map_err(bad)?).await)?,
+            "export" => j(local.export(d, arg(&a, "request").map_err(bad)?).await)?,
+            "history" => j(local
+                .history(
+                    d,
+                    arg(&a, "device").map_err(bad)?,
+                    arg(&a, "experiment").map_err(bad)?,
+                    arg(&a, "query").map_err(bad)?,
+                    arg(&a, "page").map_err(bad)?,
+                )
+                .await)?,
+            "records" => j(local
+                .records(d, arg(&a, "device").map_err(bad)?, arg(&a, "experiment").map_err(bad)?, arg(&a, "query").map_err(bad)?)
+                .await)?,
+            "query" => {
+                let params: Option<Vec<J>> = arg(&a, "params").map_err(bad)?;
+                j(local
+                    .query(d, arg(&a, "experiment").map_err(bad)?, arg(&a, "sql").map_err(bad)?, params.unwrap_or_default())
+                    .await)?
+            }
+            other => {
+                return Err(bad(format!(
+                    "unknown command {other:?} (experiments, experiment_state, export, history, records, query)"
+                )));
+            }
+        })
+    });
+    let out = out.map_err(|e| e.to_string())?;
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+fn bad(message: String) -> chibio_api::control::ControlError {
+    chibio_api::control::ControlError::InvalidArgument { message }
 }

@@ -31,6 +31,7 @@ use tokio::sync::watch;
 
 use crate::api::{ControlApi, HalApi, ReactorsApi};
 use crate::forward::Forwarder;
+use crate::live::Live;
 use crate::local::{Local, LocalConfig, PresenceRecord};
 
 /// Maximum requests in flight per tarpc connection.
@@ -70,6 +71,7 @@ impl manager_wire::Ops for CqOps {
         let n = call.args.notice;
         tracing::info!(device = %n.device, presence = ?n.presence, "reactor presence");
         self.local.presence().note(n.device.clone(), n.presence);
+        self.local.live().presence(&n.device, n.presence);
         let _g = self.rt.enter();
         self.local.lifecycle().kick(&n.device);
     }
@@ -88,6 +90,7 @@ pub struct Manager {
     cq: Option<chibio_cq::Server>,
     local: Arc<Local>,
     fwd: Arc<Forwarder>,
+    live: Arc<Live>,
 }
 
 impl Manager {
@@ -100,7 +103,9 @@ impl Manager {
             .enable_all()
             .build()?;
         let fwd = Arc::new(Forwarder::new(&dir));
-        let local = Arc::new(Local::new(cfg.local, dir.clone(), fwd.clone(), Arc::new(PresenceRecord::default())));
+        let live = Live::new(&dir);
+        live.start();
+        let local = Arc::new(Local::new(cfg.local, fwd.clone(), Arc::new(PresenceRecord::default()), live.clone()));
         let served = Served { fwd: fwd.clone(), local: local.clone() };
         let control = crate::sock::bind(&crate::control_socket(&dir))?;
         let hal = crate::sock::bind(&crate::hal_socket(&dir))?;
@@ -124,7 +129,7 @@ impl Manager {
         let stop_ping = Arc::new(AtomicBool::new(false));
         start_presence_ping(&dir, stop_ping.clone());
         tracing::info!(dir = %dir.display(), "manager serving");
-        Ok(Manager { rt: Some(rt), stop, stop_ping, cq: Some(cq), local, fwd })
+        Ok(Manager { rt: Some(rt), stop, stop_ping, cq: Some(cq), local, fwd, live })
     }
 
     /// The presence record (tests).
@@ -135,6 +140,11 @@ impl Manager {
     /// The experiment lifecycle (tests: the join status).
     pub fn lifecycle(&self) -> &Arc<crate::lifecycle::Lifecycle> {
         self.local.lifecycle()
+    }
+
+    /// The live state (tests).
+    pub fn live(&self) -> &Arc<Live> {
+        &self.live
     }
 
     /// The forwarder (tests: in-flight counts).
@@ -150,6 +160,7 @@ impl Manager {
 
     fn stop_now(&mut self) {
         self.stop_ping.store(true, Ordering::SeqCst);
+        self.live.stop();
         let _ = self.stop.send(true);
         if let Some(cq) = self.cq.take() {
             cq.shutdown();

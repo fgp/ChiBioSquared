@@ -157,11 +157,6 @@ fn reactor_control_every_method() {
     let client = h.reactors();
     let d = m0;
     assert_eq!(client.ping(d()).unwrap(), ping_info());
-    // status rotates through every RunState variant
-    for expected in status_variants() {
-        assert_eq!(client.status(d()).unwrap(), expected);
-    }
-    assert_eq!(client.variables(d()).unwrap(), var_snapshot());
     for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
         let p = chibio_api::stream::PlainValue::from(v);
         assert_eq!(client.set_value(d(), "var/thermostat.target".into(), p.clone()).unwrap(), p);
@@ -170,7 +165,6 @@ fn reactor_control_every_method() {
     assert_eq!(client.manual_set(d(), sess.clone(), vn("hw.heater.duty"), Value::Float(0.2)).unwrap(), Value::Float(0.2));
     assert_eq!(client.manual_keepalive(d(), sess.clone()).unwrap(), vec!["heater".to_string()]);
     client.release_manual(d(), sess, "heater".into()).unwrap();
-    assert_eq!(client.script_state(d(), "thermostat".into()).unwrap(), script_state_map());
     client.activate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_script(d(), "thermostat".into()).unwrap();
     client.deactivate_all(d()).unwrap();
@@ -255,7 +249,6 @@ fn dto_json_roundtrip() {
     for e in reactor_entries() {
         rt(&e);
     }
-    rt(&system_health());
     rt(&experiment_info(true));
     rt(&time_status());
     rt(&Some(experiment_info(false)));

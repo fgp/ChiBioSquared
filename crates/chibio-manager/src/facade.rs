@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use chibio_api::control::{
     ControlError, ControlResult, JoinRequest, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
-    ReactorControl, ReactorStatus, ResumeChunk, RunRequest,
+    ReactorControl, ResumeChunk, RunRequest,
 };
 use chibio_api::stream::PlainValue;
 use chibio_api::ids::{DeviceId, ManualSession};
-use chibio_api::vars::{Value, VarName, VarSnapshot};
+use chibio_api::vars::{Value, VarName};
 
 use crate::api::ReactorsClient;
 
@@ -47,12 +47,6 @@ impl ReactorControl for DeviceReactor {
     fn ping(&self) -> ControlResult<PingInfo> {
         self.client.ping(self.d())
     }
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        self.client.status(self.d())
-    }
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        self.client.variables(self.d())
-    }
     fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
         self.client.set_value(self.d(), key.to_string(), value)
     }
@@ -64,9 +58,6 @@ impl ReactorControl for DeviceReactor {
     }
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>> {
         self.client.manual_keepalive(self.d(), session.clone())
-    }
-    fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
-        self.client.script_state(self.d(), script.to_string())
     }
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
         Err(stack_only("lifecycle_state"))

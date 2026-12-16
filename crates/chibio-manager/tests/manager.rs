@@ -1,18 +1,16 @@
 //! The manager's own behaviour: its script calls, the presence record and
-//! `ping`, the interim `reactors` / `health`, the in-flight limit and the
+//! `ping`, the in-flight limit and the
 //! urgent lane, and a request that expires while the manager is stopped.
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::*;
-use chibio_api::hal::DeviceState;
 use chibio_api::ids::*;
+use chibio_api::stream::PlainValue;
 use chibio_api::vars::Value;
-use chibio_api::Slot;
 use chibio_cq::services::manager as manager_wire;
 use chibio_manager::forward::{MAX_IN_FLIGHT_PER_TARGET, Target};
 use common::*;
@@ -135,49 +133,6 @@ fn presence_notices_and_ping() {
 }
 
 #[test]
-fn interim_reactors_and_health() {
-    let h = Harness::new();
-    let hal = FakeHal::new();
-    let rc = FakeReactorControl::new();
-    let sup = FakeSupervisor::new();
-    let _a = h.start_hal(&hal);
-    let _b = h.start_reactor(&rc);
-    let _c = h.start_supervisor(&sup);
-    let m = h.start_manager();
-    let gone = dev("gone-1");
-    h.notify(&m0(), Presence::Present);
-    h.notify(&gone, Presence::Gone);
-    wait_for("the notices", Duration::from_secs(5), || m.presence().snapshot().len() == 2);
-
-    let list = h.control().reactors().unwrap();
-    let by: BTreeMap<_, _> = list.iter().map(|e| (e.device_id.clone(), e)).collect();
-    assert_eq!(by.len(), 4, "{list:?}");
-    let e = by[&m0()];
-    assert_eq!(e.process, ProcessState::Running { pid: ping_info().pid });
-    // No experiment: no names.
-    assert_eq!((e.slot, e.hal_state, e.name.as_deref()), (Some(Slot::M0), DeviceState::Ready, None));
-    assert_eq!(e.socket, chibio_cq::services::reactor::ext_socket_path(h.dir.path(), &m0()).display().to_string());
-    assert_eq!(by[&m2()].process, ProcessState::Stopped);
-    assert_eq!(by[&m2()].hal_state, DeviceState::Faulted);
-    assert_eq!((by[&gone].process.clone(), by[&gone].slot), (ProcessState::Stopped, None));
-
-    let health = h.control().health().unwrap();
-    assert_eq!(health.hal_info, Some(hal_info()));
-    // (The fake's health always has a next page: every page is fetched.)
-    let hh = health.hal.unwrap();
-    assert_eq!((hh.bus, hh.slots.len()), (hal_health().bus, hal_health().slots.len() * (Slot::ALL.len() + 1)));
-    assert_eq!(health.hal_process, ProcessState::Running { pid: 0 });
-    assert_eq!(health.time, time_status());
-    assert_eq!(health.experiment, None);
-    assert_eq!(health.reactors.len(), 4);
-
-    // The HAL down: the summary says so, the rest still answers.
-    drop(_a);
-    let health = h.control().health().unwrap();
-    assert_eq!((health.hal_info, health.hal_process), (None, ProcessState::Stopped));
-}
-
-#[test]
 fn in_flight_limit_and_the_urgent_lane() {
     let h = Harness::new();
     let rc = FakeReactorControl::new();
@@ -193,7 +148,7 @@ fn in_flight_limit_and_the_urgent_lane() {
     let calls: Vec<_> = (0..40)
         .map(|i| {
             let c = conns[i % 4].clone();
-            std::thread::spawn(move || c.status(m0()))
+            std::thread::spawn(move || c.set_value(m0(), "var/x".into(), PlainValue::Int(1)))
         })
         .collect();
     let target = Target::Reactor(m0());
@@ -208,14 +163,14 @@ fn in_flight_limit_and_the_urgent_lane() {
 
     // An ordinary call that cannot get a slot before its deadline times out.
     let short = client.with_deadline(Duration::from_millis(300));
-    let r = short.variables(m0());
+    let r = short.set_value(m0(), "var/expired".into(), PlainValue::Int(2));
     assert!(matches!(r, Err(ControlError::Timeout { .. })), "{r:?}");
 
     for c in calls {
         c.join().unwrap().unwrap();
     }
     assert_eq!(m.forwarder().in_flight(&target), 0);
-    assert!(!rc.beh.calls().contains(&"variables".to_string()), "the expired call never reached the reactor");
+    assert!(!rc.beh.calls().iter().any(|c| c.contains("var/expired")), "the expired call never reached the reactor");
 }
 
 /// The manager stopped (`SIGSTOP`) with a `manual_set` in its socket: the

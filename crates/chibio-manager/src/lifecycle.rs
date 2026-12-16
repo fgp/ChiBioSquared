@@ -52,6 +52,7 @@ use chibio_script::library::ScriptLibrary;
 use tokio::sync::Notify;
 
 use crate::forward::{Forwarder, Target};
+use crate::live::{EXPERIMENT_KEY, Live, join_key, name_key};
 use crate::local::PresenceRecord;
 
 /// The intervals of the lifecycle; tests shorten them.
@@ -228,6 +229,10 @@ pub struct Lifecycle {
     /// Serialises create, end, `add_device`, cleanup and delete.
     op: tokio::sync::Mutex<()>,
     devices: Mutex<BTreeMap<DeviceId, Arc<DeviceJoin>>>,
+    /// The manager's keys (`manager/…`) go there.
+    live: Arc<Live>,
+    /// The `manager/name/<device>` keys set.
+    names: Mutex<BTreeMap<DeviceId, String>>,
 }
 
 impl Lifecycle {
@@ -238,6 +243,7 @@ impl Lifecycle {
         presence: Arc<PresenceRecord>,
         boot_id: String,
         timing: Timing,
+        live: Arc<Live>,
     ) -> Arc<Lifecycle> {
         let clock = chibio_clock::SystemClock::shared();
         Arc::new(Lifecycle {
@@ -250,6 +256,8 @@ impl Lifecycle {
             timing,
             op: tokio::sync::Mutex::new(()),
             devices: Mutex::new(BTreeMap::new()),
+            live,
+            names: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -265,6 +273,7 @@ impl Lifecycle {
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move {
+            me.publish().await;
             loop {
                 let cur = match me.current_file().await {
                     Ok(c) => c,
@@ -388,6 +397,48 @@ impl Lifecycle {
         Ok(self.current_file().await?.map(|c| self.info(c, true)))
     }
 
+    /// The manager's keys of the current experiment (6.6, section 14):
+    /// `manager/experiment` and `manager/name/<device>`.
+    pub async fn publish(&self) {
+        let cur = match self.current_experiment().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("reading the current experiment: {e}");
+                return;
+            }
+        };
+        let names = cur.as_ref().map(|c| c.file.reactor_names.clone()).unwrap_or_default();
+        let plain = cur.as_ref().and_then(|c| serde_json::to_value(c).ok()).and_then(|j| PlainValue::from_json(&j));
+        self.live.set_key(EXPERIMENT_KEY.to_string(), plain);
+        let mut set = lock(&self.names);
+        for d in set.keys().filter(|d| !names.contains_key(*d)) {
+            self.live.set_key(name_key(d), None);
+        }
+        for (d, n) in &names {
+            self.live.set_key(name_key(d), Some(PlainValue::String(n.clone())));
+        }
+        *set = names;
+    }
+
+    fn publish_join(&self, device: &DeviceId, st: &JoinStatus) {
+        let mut m = BTreeMap::new();
+        m.insert("runs".to_string(), PlainValue::Int(st.runs as i64));
+        m.insert("failures".to_string(), PlainValue::Int(st.failures as i64));
+        if let Some(b) = st.backoff {
+            m.insert("backoff_s".to_string(), PlainValue::Float(b.as_secs_f64()));
+        }
+        if let Some(f) = &st.last_failure {
+            m.insert("last_failure".to_string(), PlainValue::String(f.clone()));
+        }
+        if let Some(a) = &st.last_action {
+            m.insert("last_action".to_string(), PlainValue::String(a.clone()));
+        }
+        if let Some(g) = st.generation {
+            m.insert("generation".to_string(), PlainValue::String(g.to_string()));
+        }
+        self.live.set_key(join_key(device), Some(PlainValue::Map(m)));
+    }
+
     /// `experiments`: every experiment with its condition, newest first. A
     /// temporary folder (an interrupted creation) is listed half-created,
     /// by its folder name.
@@ -503,7 +554,9 @@ impl Lifecycle {
         let me = self.clone();
         tokio::spawn(async move {
             let _op = me.op.lock().await;
-            f(me.clone()).await
+            let r = f(me.clone()).await;
+            me.publish().await;
+            r
         })
         .await
         .map_err(internal)?
@@ -790,6 +843,7 @@ impl Lifecycle {
         let store = self.store.clone();
         let f = folder.clone();
         let file = blocking(move || store.set_notes(&f, &notes).map_err(io_err)).await?;
+        self.publish().await;
         Ok(self.info(file, cur.as_deref() == Some(folder.as_str())))
     }
 
@@ -800,7 +854,9 @@ impl Lifecycle {
         }
         let c = self.current_file().await?.ok_or(ControlError::NoExperiment)?;
         let store = self.store.clone();
-        blocking(move || store.set_reactor_name(&c.folder, &device, name.as_deref()).map(|_| ()).map_err(io_err)).await
+        blocking(move || store.set_reactor_name(&c.folder, &device, name.as_deref()).map(|_| ()).map_err(io_err)).await?;
+        self.publish().await;
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -886,6 +942,8 @@ impl Lifecycle {
                         }
                     }
                 };
+                let st = lock(&dj.status).clone();
+                self.publish_join(&device, &st);
                 if done {
                     break;
                 }
