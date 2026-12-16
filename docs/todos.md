@@ -207,16 +207,6 @@ fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 
 ## Control API and backend
 
-### `chibioctl`: the datalogger's raw stream
-
-`chibioctl --json watch` (no device, no prefix) prints every item of the
-manager's window unfiltered: the state per checkpoint, records, history
-rows, system, presence, datalogger up/down. The datalogger's own stream as
-it is on the wire (values before their checkpoint, the checkpoint items,
-`connection`, `reset`, `committed`) is not reachable (User, 2026-12-16).
-A debugging mode, e.g. `chibioctl stream --raw`, could relay it through the
-manager (clients only talk to the manager), one JSON line per item.
-
 ### Reboot the device when nothing else helps
 The supervisor could reboot the device (a) when the bus has been unusable for
 longer than X s (`BusHealth::unusable_for`), or (b) when the HAL still does
