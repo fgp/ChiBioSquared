@@ -7,7 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-default = []
+default = ["mimalloc"]
+# mimalloc as the global allocator of every binary that links this crate
+# (all of the stack's; docs/proposal-rpc-redesign.md 10, "Allocator").
+# Off only to compare with the system allocator (`--no-default-features`,
+# the device test `tests/alloc_livelock.rs`).
+mimalloc = ["dep:mimalloc"]
 # The async multiplexed client `CqMux` (for the RPC service).
 tokio = ["dep:tokio"]
 # The datalogger's service (`services::datalogger`): its clients and the
@@ -25,6 +30,7 @@ tracing = { workspace = true }
 # The non-blocking log writer (`logging`).
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

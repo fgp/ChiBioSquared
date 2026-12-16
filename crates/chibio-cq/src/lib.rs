@@ -27,7 +27,15 @@
 //!   ([`chibio_api::limits`]); the types are in [`chibio_api::stream`].
 //! * Process plumbing for the stack's binaries: [`logging`] (a `tracing`
 //!   writer that never blocks the logging thread), [`pidlock`] and [`rt`]
-//!   (real-time priorities and the reactors' budget).
+//!   (real-time priorities and the budget of the real-time processes).
+//! * **The global allocator** of every binary that links this crate (all
+//!   of the stack's, their tests and tools): mimalloc (feature `mimalloc`,
+//!   on by default; proposal 10, "Allocator"). The libc of the device build
+//!   (Zig 0.17's) allocates through a per-CPU slot lock that spins without
+//!   sleeping; on the single core a real-time thread that preempted the
+//!   slot's holder spun on it for ever. mimalloc allocates from
+//!   thread-local heaps and its few locks are `pthread` mutexes (futexes):
+//!   a waiter sleeps and the holder runs.
 //!
 //! # Choices this crate makes where the design is silent
 //!
@@ -67,6 +75,11 @@
 //!   [`sock::STREAM_BUFFER`]; a connection that subscribes is raised to the
 //!   stream buffer. All configurable on the [`ServerBuilder`].
 
+/// The global allocator (see the crate docs).
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod batch;
 #[cfg(feature = "datalogger")]
 pub mod keyed;
@@ -98,3 +111,18 @@ pub use server::{
 #[doc(hidden)]
 pub use tracing as __tracing;
 pub use wire::{MAX_MESSAGE, MAX_REPLY_BODY, MAX_REQUEST_BODY, Refusal, RefuseReason};
+
+#[cfg(all(test, feature = "mimalloc"))]
+mod allocator_tests {
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+
+    /// The global allocator is mimalloc: a `Box` lives in its heap.
+    #[test]
+    fn the_global_allocator_is_mimalloc() {
+        let b = Box::new([7u8; 100]);
+        // SAFETY: a query on a live pointer; mimalloc only looks it up.
+        assert!(unsafe { mi_is_in_heap_region(b.as_ptr().cast()) });
+    }
+}
