@@ -12,6 +12,7 @@ Related documents:
 | Document | Content |
 |---|---|
 | [hal.md](hal.md) | the hardware abstraction layer: interface, safety mechanisms, faults |
+| [rpc-methods.md](rpc-methods.md) | the method tables of the command queue: ids, lanes, kinds, deadlines, callers |
 | [controlscripts.md](controlscripts.md) | the scripting API and how to write a control script |
 | [usermanual.md](usermanual.md) | the web interface, `chibioctl`, setup notes |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | building, testing, deploying |
@@ -71,38 +72,50 @@ flowchart TB
     ctl["chibioctl"]
     subgraph bbb["Controller"]
         web["chibio-web"]
+        mgr["chibio-manager"]
         sup["chibio-supervisor"]
         ra["chibio-reactor, device A"]
         rb["chibio-reactor, device B"]
         hal["chibio-hal"]
+        dl["chibio-datalogger"]
         db[("experiment.sqlite")]
         st[("state: current experiment, time confirmation")]
     end
     hw["I2C multiplexer and reactors, watchdog pin"]
 
     browser -- "HTTP and SSE, port 5000 (configurable)" --> web
-    web -- "control.sock" --> sup
-    web -- "reactor-ID.sock" --> ra
-    web -- "reactor-ID.sock" --> rb
-    ctl -- "control.sock, reactor-ID.sock, hal.sock" --> sup
+    web -- "tarpc/JSON sockets" --> mgr
+    ctl -- "tarpc/JSON sockets" --> mgr
     sup -- "spawns, monitors" --> hal
+    sup -- "spawns, monitors" --> dl
+    sup -- "spawns, monitors" --> mgr
     sup -- "spawns, monitors" --> ra
     sup -- "spawns, monitors" --> rb
-    sup -- "hal.sock" --> hal
+    sup -- "presence notices" --> mgr
+    sup -- "system state" --> dl
+    mgr -- "join, resume, run, stop, forwarded calls" --> ra
+    mgr -- "join, resume, run, stop, forwarded calls" --> rb
+    mgr -- "forwarded calls" --> hal
+    mgr -- "forwarded calls" --> sup
+    mgr -- "flush, listen" --> dl
     ra -- "hal.sock" --> hal
     rb -- "hal.sock" --> hal
-    ra -- "control.sock: clock trust" --> sup
+    ra -- "values, events, checkpoints" --> dl
+    rb -- "values, events, checkpoints" --> dl
     hal -- "I2C, GPIO" --> hw
-    ra -- "own rows" --> db
-    rb -- "own rows" --> db
-    sup -- "experiment row, durability" --> db
-    sup --> st
+    dl -- "records, history, state" --> db
+    mgr -- "metadata, reads" --> db
+    mgr -- "pointer" --> st
+    sup -- "time confirmation" --> st
 ```
 
-All arrows between processes are RPC calls over Unix sockets, from the
-caller to the callee. There is no shared memory and no server push between
-processes. `chibioctl` talks to all three kinds of server; the diagram shows
-one arrow for it.
+Inside the controller the processes talk through the **command queue**
+(section 3.2): Unix sockets with one message per request, reply or
+one-way message. There is no shared memory. The web and `chibioctl`
+reach the stack only through the manager, over tarpc with JSON; the
+diagram shows one arrow for both. The reactors push their state to the
+datalogger as a stream; the manager subscribes to it and serves it to
+the clients.
 
 ---
 
@@ -112,10 +125,12 @@ one arrow for it.
 
 | Process | Started by | Count | Responsibility |
 |---|---|---|---|
-| `chibio-supervisor` | systemd (`chibiosq.service`) | 1 | Starts, monitors and restarts the HAL and the reactor processes. Owns the experiment as a whole (create, end, names, notes, export) and the clock trust state. Serves `ControlService`. Does no hardware work |
+| `chibio-supervisor` | systemd (`chibiosq.service`) | 1 | Starts, monitors and restarts the HAL, the datalogger, the manager and the reactor processes. Sends presence notices to the manager, publishes the system state to the datalogger, owns the clock trust state. Serves `ControlService`. Does no hardware work and holds no experiment state |
 | `chibio-hal` | supervisor | 1 | The only process that touches I2C and GPIO. Offers coarse, atomic operations per reactor. Enforces leases, TTLs, the thermal interlock and the actuator envelope. Detects faults per reactor. Toggles the watchdog. Holds no control loops |
-| `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime, recording and checkpoints. Serves `ReactorControl` |
-| `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests as RPC calls, polls for the live stream, keeps manual-control sessions alive. No business logic, no data |
+| `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime. Sends its keyed state and its events to the datalogger. No SQLite. Serves `ReactorControl` |
+| `chibio-datalogger` | supervisor | 1 | The data stream: numbers and stamps the events, keeps each reactor's consistent state, derives the history rows, writes everything to the experiment database in batches, and relays it to its one subscriber, the manager. Not real time |
+| `chibio-manager` | supervisor | 1 | The experiment lifecycle (create, end, names, notes, clean-up, export), the joins and resumes of the reactors, all other database work, the live data for clients (`state`, `watch_next`, `history`, `records`, `query`). The one door for the web and `chibioctl`; forwards their calls to the HAL, the reactors and the supervisor. Not real time |
+| `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests to the manager and relays its live data to the browsers. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of the manager; runs scripts on the built-in simulator (`script test`, through `chibio-script-test`); offline reads and export (through `chibio-manager --offline`) |
 | browser | the user | any number | The web app: displays what the backend exports, sends commands |
 
@@ -123,19 +138,21 @@ one arrow for it.
 
 | Crate | Kind | Content | Uses |
 |---|---|---|---|
-| `chibio-clock` | lib | `Clock` trait, `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs` | — |
-| `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, record and checkpoint types, `ClockTrust`. No implementations | clock |
-| `chibio-manager` | lib + bin | the manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; its own script calls; the generated async and blocking tarpc clients (docs/proposal-rpc-redesign.md 6) | api, cq, script, store-read |
+| `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `mono_ns`: the monotonic time all processes of a boot read alike), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs`, `boot_id` | — |
+| `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, the data-stream types (keys, entries, batches, records, `watch`), the message bounds (`limits`), `ClockTrust`. No implementations | clock |
+| `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the non-blocking log writer, the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
+| `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; offline mode; the generated async and blocking tarpc clients | api, cq, control (storage), script, store-read |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
-| `chibio-store-read` | lib | Read-only access to experiment databases: records, clock corrections, checkpoints, downsampled history | api, clock |
+| `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, clock corrections, downsampled history | api, clock |
 | `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
-| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, recording, `ReactorControl`), `storage` (database writer, CSV export) | api, clock, rpc, store-read, script |
-| `chibio-supervisor` | bin | Child processes, `ControlService`, clock trust | rpc, control (storage), script (library) |
-| `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, rpc |
-| `chibioctl` | bin | CLI | rpc, control, hal-core, sim |
-| `chibio-testkit` | lib + bins, for tests only | Scenarios with fault injection, in process or against the real binaries, and invariant checks; the device fault campaign (`chibio-fault-campaign`) | control, hal-core, rpc, sim |
+| `chibio-datalogger` | lib + bin | The datalogger: the board (per-device consistent state, held items), the committer, the subscription, the write side of the experiment database (`db`) | api, clock, cq, store-read |
+| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, the keyed state sent to the datalogger, `ReactorControl`), `storage` (experiment folders and metadata, the pointer, CSV export; the manager uses it) | api, clock, cq, datalogger, store-read, script |
+| `chibio-supervisor` | bin | Child processes, presence notices, the system state, `ControlService`, clock trust | api, clock, cq |
+| `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, manager |
+| `chibioctl` | bin | CLI | api, manager, clock |
+| `chibio-testkit` | lib + bins, for tests only | Scenarios with fault injection, in process or against the real binaries, and invariant checks; the device fault campaign (`chibio-fault-campaign`); `chibio-script-test` (the script test on the simulator, not deployed) | control, datalogger, hal-core, manager, cq, sim |
 
 Outside `crates/`: `scripts/std/` (the standard control scripts),
 `web/` (the browser app), `deploy/` (build and deploy scripts, systemd
@@ -144,25 +161,28 @@ units), `tools/validation/` (measurements on the device), `tests/fixtures/`
 
 `chibio-api` is the contract between the components. The HAL traits have
 three implementations: `HalCore` (in process, over the real backend or the
-simulator), the RPC client (`chibio_rpc::client::HalClient`), and fakes in
-tests. Code above the HAL is written against the traits and does not know
-which one it has.
+simulator), the command-queue client (`chibio_cq::services::hal::HalClient`),
+and fakes in tests; the manager's tarpc facades implement them too for the
+web and `chibioctl`. Code above the HAL is written against the traits and
+does not know which one it has.
 
 ### 2.3 Who owns what
 
 | Concern | Owner | Others |
 |---|---|---|
 | I2C bus, GPIO, watchdog pin | `chibio-hal` | nobody else opens the devices; a file lock (`/tmp/chibio-hw.lock`) and a check for a running legacy program guard against a second user |
-| Limits on outputs (heater cut-off, duty and level caps, longest pump run, TTLs) | `chibio-hal` (`SafetyConfig`, from its configuration file) | the reactor process reads it from the HAL's `health` and derives the ranges of the raw variables from it. The set-point cap is hard-coded |
+| Limits on outputs (heater cut-off, duty and level caps, longest pump run, TTLs) | `chibio-hal` (`SafetyConfig`, from its configuration file) | the reactor process reads it from the HAL's `hal_info` and derives the ranges of the raw variables from it. The set-point cap is hard-coded |
 | Which slot a device is in | `chibio-hal` (scan) | everybody else addresses reactors by device ID |
 | Who may drive an actuator now | the reactor's variable store (owner per resource) | mirrored into HAL leases by the adapters; the HAL enforces the lease |
-| Desired values of actuators, sensor values, script variables | the reactor's variable store | scripts and API calls read and write through it; the UI shows snapshots |
+| Desired values of actuators, sensor values, script variables | the reactor's variable store | scripts and API calls read and write through it; the UI shows what the reactor exports |
 | Control algorithms | the scripts of a reactor | the runtime only schedules them and applies their effects |
-| A reactor's records, segments, checkpoints, run configuration | that reactor's process (its rows of the experiment database) | readers open the database read-only |
-| The experiment's scripts (copy of the library in `scripts/`, with their hashes in the database) | supervisor, at the creation; never changed afterwards | reactors read the files and check the hashes |
-| The experiment (name, creation, end, notes, reactor names), the pointer to the current experiment | supervisor | reactor processes read the pointer at start and are told of changes |
-| Durability of the database | supervisor (periodic WAL checkpoint) | a reactor does it itself after forced commits and if the supervisor's is missing |
-| Clock trust; setting the system clock | supervisor | reactor processes poll it and stamp their records accordingly |
+| What a reactor sends (its keyed state, its events) | that reactor's process | the datalogger receives it |
+| Numbers, times, history rows and the stored state of a reactor; commits to the experiment database; the WAL checkpoint | the datalogger | readers open the database read-only |
+| The experiment's scripts (copy of the library in `scripts/`, with their hashes in the database) | manager, at the creation; never changed afterwards | reactors read the files and check the hashes |
+| The experiment (name, creation, end, notes, reactor names), the pointer to the current experiment | manager | the datalogger opens the pointer's experiment at its start; the manager tells it of changes |
+| Joining, resuming and stopping the reactors | manager | it acts on the supervisor's presence notices |
+| What a client sees (current values, history, records) | manager | web and `chibioctl` ask only it |
+| Clock trust; setting the system clock | supervisor | the datalogger reads it from the system state, stamps the times and corrects tentative wall times; reactors keep no trust state and stamp nothing |
 | Child processes | supervisor | systemd only supervises the supervisor and the web service |
 | Presentation, user interaction | the browser app | it holds no state the backend does not have, except what the user is typing |
 | Manual-control sessions | created by the client (web: one per open page), kept alive by `chibio-web`, enforced by the reactor process | — |
@@ -173,34 +193,54 @@ which one it has.
 
 ### 3.1 Services and sockets
 
-| Service | Server | Socket | Trait(s) served |
+| Service | Server | Sockets | Served |
 |---|---|---|---|
-| `HalService` | `chibio-hal` | `<dir>/hal.sock` | `Controller`, `Reactor` (per device ID), `HalAdmin` |
-| `ReactorService` | `chibio-reactor` | `<dir>/reactor-<device-id>.sock` | `ReactorControl` |
-| `SupervisorService` | `chibio-supervisor` | `<dir>/control.sock` | `ControlService` |
+| HAL | `chibio-hal` | `<dir>/hal.sock`, `hal.ext.sock` | `Controller`, `Reactor` (per device ID), `HalAdmin` |
+| reactor | `chibio-reactor` | `<dir>/reactor-<device-id>.sock`, `.ext.sock` | `ReactorControl` |
+| supervisor | `chibio-supervisor` | `<dir>/control.sock`, `control.ext.sock` | `ControlService` |
+| datalogger | `chibio-datalogger` | `<dir>/datalogger.sock`, `datalogger.ext.sock` | the data stream, `flush`, `listen` |
+| manager (stack side) | `chibio-manager` | `<dir>/manager.sock` | presence notices, `ping` |
+| manager (clients) | `chibio-manager` | `<dir>/control.json.sock`, `hal.json.sock`, `reactors.json.sock` | tarpc/JSON: everything the web and `chibioctl` may call |
 
-The socket directory `<dir>` is the `--socket-dir` argument, else
-`$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`. The systemd unit uses
-`/run/chibio`, which is also the default of `chibioctl`. The supervisor passes its directory to its children.
+The method tables (ids, lanes, kinds, deadlines, callers) are in
+[rpc-methods.md](rpc-methods.md). The socket directory `<dir>` is the
+`--socket-dir` argument, else `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`. The
+systemd unit uses `/run/chibio`, which is also the default of `chibioctl`.
+The supervisor passes its directory to its children.
+
+Each serving process of the stack has two listeners: `<name>.sock` for
+the stack's own processes, and `<name>.ext.sock` for the manager, served
+by a second dispatcher thread. The stack's dispatcher can therefore run
+real time, and the manager's requests are handled at normal priority,
+never in front of a reactor's.
 
 A server creates the directory (mode 0700) if it is missing and binds the
 socket with mode 0600. If a socket file exists, the server first tries to
 connect to it: if that succeeds another instance is running and the server
-exits; otherwise the stale file is removed. A reactor process also holds an
-exclusive lock file (`reactor-<device-id>.lock`, with its pid inside) for
-its whole life, so that there is never more than one process per device.
+exits; otherwise the stale file is removed. A reactor process, the
+datalogger and the manager also hold an exclusive lock file
+(`reactor-<device-id>.lock`, `datalogger.lock`, `manager.lock`, with the
+pid inside) for their whole life, so that there is never more than one
+process of a kind.
 
 Who calls whom:
 
 | Caller | Callee | For |
 |---|---|---|
-| web, chibioctl | supervisor | reactor list (with socket paths), health, rescan, time, experiments, history, export, restart and reset actions |
-| web, chibioctl | reactor processes | status, variables, lifecycle, manual control, measurements, records |
-| chibioctl | HAL | diagnostics (`chibioctl hal …`, `sim …`) |
-| reactor process | HAL | `Reactor` operations for its own device; `health` for the safety configuration |
-| reactor process | supervisor | `time_status`, every 2 s (falls back to systemd-timesyncd's flag file when the supervisor does not answer) |
-| supervisor | HAL | `health` (liveness), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
-| supervisor | reactor processes | `ping` (liveness), `status`, `join_experiment`, `leave_experiment`, `history` |
+| web, chibioctl | manager | everything: experiments, `state`, `watch_next`, `history`, `records`, `query`, export; the calls it forwards (below) |
+| reactor | HAL | `Reactor` operations for its own device; `hal_info` (start, `started_at`, safety configuration); `wait_events` |
+| reactor | datalogger | `value`, `event`, `checkpoint`, one-way, one connection per sending thread |
+| supervisor | HAL | `hal_info` and `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
+| supervisor | reactors, datalogger, manager | `ping` or `health` (liveness) |
+| supervisor | datalogger | `value`, `event` for the system state, one-way |
+| supervisor | manager | presence notices, one-way |
+| manager | supervisor | `presence_ping` (one-way); `time_status`, `confirm_time`, `rescan`, `restart_reactor`, `reset_*`: its own and forwarded |
+| manager | reactors | `join`, `resume`, `run`, `stop`, `lifecycle_state`; forwarded: `set_value`, manual control, script activation, `manual_measure` |
+| manager | HAL | forwarded calls (`chibioctl hal …`, `sim …`) |
+| manager | datalogger | `open_experiment`, `close_experiment`, `flush`; `listen` (its one subscription) |
+
+Nobody inside the stack waits on the manager: the supervisor's presence
+notices are one-way and never block it.
 
 The operations of the HAL are described in [hal.md](hal.md), "Interface".
 The operations of `ReactorControl` and `ControlService` are documented on
@@ -209,64 +249,90 @@ explain what they do.
 
 ### 3.2 Transport
 
-> **Redesign in progress** (docs/proposal-rpc-redesign.md). The HAL, the
-> reactors and the supervisor are served over the command queue
-> (`chibio-cq`, SOCK_SEQPACKET; tables in docs/rpc-methods.md); the reactor
-> and the supervisor link no tokio. The outside clients (web, `chibioctl`)
-> reach the reactors and the supervisor on their `.ext.sock` sockets
-> (`chibio-rpc`'s `CqMux` clients). The tarpc description below still holds
-> for the HAL's tarpc front in `chibio-rpc` until WP7.
+**Inside the stack** (HAL, reactors, supervisor, datalogger, manager's
+stack side) the transport is `chibio-cq`:
 
-* [tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
-  sockets, length-delimited frames, **JSON** codec. Messages are the serde
-  forms of the `chibio-api` types, so captured traffic is readable.
-  Durations inside data types are seconds as floats.
-* The services are only callable from Rust. Debugging and scripting from a
-  shell go through `chibioctl` (`--json` for machine-readable output).
-* Each process has one small tokio runtime for RPC (two worker threads).
-  Everything else (HAL executors, script threads, the supervisor's child
-  management) runs on plain threads.
-* **Server side.** Requests on a connection run concurrently, at most 32 in
-  flight per connection; a 33rd is rejected (not queued) and the client
-  sees `Unavailable` "server busy". Every handler runs its blocking work on
-  tokio's blocking pool, never on a runtime worker.
-* **Client side.** One connection per (process, server), shared by all
-  threads. Two layers: async clients (used by `chibio-web`), and blocking
-  facades that implement the `chibio-api` traits (used everywhere else).
-  A facade call made from inside a tokio context (an RPC handler calling
-  another service) runs on a separate helper runtime, so it never waits for
-  the thread it blocks.
+* Unix sockets of type `SOCK_SEQPACKET`: one message per request, reply or
+  one-way message, with a fixed header and a MessagePack body. A message
+  is at most 4 KiB (`MAX_MESSAGE`), header included; there are no
+  fragments. Every message type is bounded below that by construction
+  (`chibio_api::limits`): lists are sliced, texts cut, counts limited, and
+  a bound is checked where data enter. A message above it fails with
+  `TooLarge` or `Internal`; large data go through the database.
+* A connection starts with a hello (service, build version, client name,
+  instance id). A server refuses a client of another build version and
+  logs it.
+* **No tokio, no JSON, no thread per request.** Each listener has one
+  dispatcher thread. It checks a request's deadline and answers it at once
+  (`Inline` methods, which only take leaf locks), hands it to a thread that
+  exists already (in the HAL an executor, `hal-maint`, `hal-safety` or the
+  event hub), or queues it on a fixed lane thread (`api`, `lifecycle`,
+  `measure`, `store`). Any thread can send the reply. Nothing blocks in
+  the dispatcher.
+* **Sends never block.** A full socket buffer (`EAGAIN`) is an error at the
+  queue's level: a request fails with `Unavailable` and was not delivered;
+  a reply or a stream item that finds the buffer full closes the
+  connection; a data-stream thread loses that live send and closes its
+  connection.
+* **Client side.** One connection per (client, thread), made at the first
+  call, so no call waits for another thread's. A call sends its request
+  right behind the hello and waits for the reply until its deadline plus
+  250 ms. A multiplexed client (`CqMux`, used by the manager) shares one
+  connection among its callers.
+* Messages are the serde forms of the `chibio-api` types in MessagePack
+  with named fields. The same service tables also generate the tarpc
+  services of the manager.
+
+**Outside** (web, `chibioctl`) the manager serves
+[tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
+sockets, length-delimited frames, **JSON** codec, generated from the same
+tables. Durations inside data types are seconds as floats. Every method
+takes the caller's absolute deadline as an extra argument. At most 32
+requests per tarpc connection are in flight (the excess is rejected at
+once); the manager sends at most 30 ordinary requests per target on to the
+command queue (a request waits for its turn until its deadline), and
+switch-offs and the reactor's session releases and stops use a connection
+of their own, so they never wait behind a full one. The services are only
+callable from Rust; debugging and scripting from a shell go through
+`chibioctl` (`--json` for machine-readable output).
 
 How a server treats a request whose deadline has already passed depends on
-the kind of operation (`Run` in `crates/chibio-rpc/src/server.rs`):
+its kind (given per method in rpc-methods.md):
 
-| Class | Rule | Examples |
+| Kind | Rule | Examples |
 |---|---|---|
-| Read | not started once its deadline has passed | `status`, `variables`, `info`, `health`, `history`, `measure_spectrum`, `wait_events` |
-| Mutate | not started once its deadline has passed; the deadline is passed down so the HAL also drops it from its executor queue. A request that timed out can therefore not act later | HAL `acquire`, `renew`, `set_outputs` with a non-zero level, `run_pump` with a duration, `pulse`, `scan`; reactor `manual_set` |
-| Always | always executed | lifecycle and supervisor operations, `set_variable`, `manual_keepalive`, `release_manual` |
-| Safety | always executed, on a thread of its own (not the shared blocking pool), so threads parked behind a stuck executor cannot delay it | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
+| `read` | not started once its deadline has passed: dropped by the dispatcher, by a lane when its turn comes | `ping`, `info`, `hal_info`, `health`, `lifecycle_state`, `wait_events` |
+| `mutate` | the same; the deadline is passed down so the HAL also drops it from an executor queue when the job starts. A request that timed out can therefore not act later | HAL `acquire`, `renew`, `set_outputs` with a non-zero level, `run_pump` with a duration, `pulse`, `scan`; reactor `manual_set` |
+| `always` | always executed | lifecycle operations (`join`, `resume`, `run`, `stop`, `deactivate_*`), `set_value`, `manual_keepalive`, `release_manual`, the datalogger's `flush` |
+| `safety` | always executed, at the front of the executor queue | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
 
 The rule behind it: **an operation that switches something on must not run
 after its caller gave up; an operation that switches something off must
-never be dropped.** The reactor process applies the same rule to calls that
-wait for its lifecycle lock: `join` and `join_experiment` do nothing if
-their deadline passed while they waited; deactivation and
-`leave_experiment` always run.
+never be dropped.** The reactor process applies the same rule to a `join`
+that waits for its lifecycle lock: it does nothing if its deadline passed
+while it waited; deactivation and `stop` always run.
+
+A second rule protects against stale requests that are still within
+their deadline: every output request carries a **per-lease sequence
+number**, and the HAL refuses a lower one than it applied (the refusal
+reaches the caller as `Timeout`). Switch-offs are never refused. The
+manager forwards outside clients' output requests with number 0, which
+is never refused and checks nothing. Details: [hal.md](hal.md) 2.10.
 
 ### 3.3 Deadlines
 
-Every call carries a deadline: now plus the default of its group
-(`chibio_rpc::deadlines`), unless the caller overrides it.
+Every call carries an absolute deadline (`CLOCK_MONOTONIC` nanoseconds):
+now plus the default of its group (`chibio_cq::service::deadlines`),
+unless the caller overrides it.
 
 | Group | Default | Methods |
 |---|---|---|
 | `DEFAULT` | 30 s | everything not listed below |
-| `MEASURE` | 60 s | reactor `measure` |
+| `MEASURE` | 60 s | reactor `manual_measure` |
 | `SCAN` | 60 s | HAL `scan`, `reset_fault`, `reprobe_slot`; supervisor `rescan`, `reset_fault` |
-| `STOP` | 120 s | reactor `deactivate_script`, `deactivate_all`, `join_experiment`, `leave_experiment` |
-| `LONG` | 120 s | supervisor `end_experiment`, `export_csv` |
-| long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events` |
+| `STOP` | 120 s | reactor `deactivate_script`, `deactivate_all`, `run`, `stop` |
+| `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `cleanup`, `export`, `query`; datalogger `close_experiment`, `flush` |
+| long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events`; manager `watch_next` |
 | `LIVENESS` | 10 s | the supervisor's polls of its children |
 
 **Deadlines are not a safety mechanism.** The HAL keeps outputs safe by
@@ -278,79 +344,99 @@ component makes the outcome of the call unknown and causes repeated work.
 A user interface that wants to stay responsive shows a call as pending
 instead of shortening its deadline.
 
-Calls that make a nested call use a shorter inner deadline, so that the
-outer call reports the inner failure instead of timing out itself:
-
-| Outer call | Inner call | Inner deadline |
-|---|---|---|
-| supervisor `health` | HAL `health` | 5 s |
-| supervisor `create_experiment` | reactor `join_experiment` | 10 s (a slower reactor is told again by the reconciliation poll) |
-| reactor's poll of the HAL | `info`, `health` | 3 s (`HAL_POLL_DEADLINE`) |
+The supervisor judges the non-real-time children (datalogger, manager) by
+their exit or by a much longer liveness timeout (60 s), so a database
+that keeps the datalogger busy doesn't get it killed.
 
 ### 3.4 Errors
 
 Every service method returns `Result<T, E>` with a domain error:
-`HalError` for the HAL, `ControlError` for the other two (serialised as
-`{"kind": "...", ...}`). A HAL error passes through a reactor process or
-the supervisor unchanged as `ControlError::Hal`. The client maps transport
+`HalError` for the HAL, `ControlError` for the other services (serialised
+as `{"kind": "...", ...}`). A HAL error passes through a reactor process
+or the manager unchanged as `ControlError::Hal`. The client maps transport
 failures into the same enums:
 
 | Condition | Error |
 |---|---|
-| deadline exceeded | `Timeout` |
+| deadline exceeded, or the request was refused as expired or stale | `Timeout` |
 | cannot connect; connection broke or closed during the call | `Unavailable` |
-| server has 32 requests in flight on the connection (not executed) | `Unavailable` ("server busy") |
-| the handler panicked (caught on the server), or the server rejected the request | `Internal` |
+| not delivered: the socket buffer is full (`EAGAIN`, `ENOBUFS`), or no kernel memory; the server is busy, shutting down, or dropped the request | `Unavailable` |
+| the manager's in-flight limit reached until the deadline | `Unavailable` |
+| a request too large for the command queue, from an outside client | `InvalidArgument` |
+| a message too large between two processes of the stack, an unknown command, a body that doesn't decode, a handler that panicked | `Internal` |
 
-`Timeout` and `Unavailable` mean **the outcome is unknown**: the operation
-may or may not have happened. Error messages of `ControlError` are written
-to be shown to the user as they are ("`thermostat.target` must be between 0
-and 65 °C", "`pump1` is controlled by script:chemostat").
+`Timeout` and `Unavailable` mean **the outcome is unknown**, except that a
+request that was not delivered certainly did not act. Error messages of
+`ControlError` are written to be shown to the user as they are
+("`thermostat.target` must be between 0 and 65 °C", "`pump1` is controlled
+by script:chemostat").
 
 ### 3.5 Reconnect and retries
 
 * A client connects lazily at the first call and again after any transport
   failure. A connection that the peer closed while the client was idle is
-  detected before the next call and replaced, so a restarted server costs
-  no failed call. Connecting may take at most 1 s and counts against the
-  call's deadline.
-* **The RPC layer never retries a call**: operations are not idempotent in
-  general. Callers that get `Timeout` or `Unavailable` read the state
-  again (`info`, `status`) and decide. The adapters of the reactor process
-  do exactly that (section 6.5).
+  detected when the next message is sent, and replaced once, so a
+  restarted server costs no failed call. Connecting may take at most 1 s
+  and counts against the call's deadline (a switch-off may wait for its
+  whole deadline).
+* **The command queue never retries a call**: operations are not
+  idempotent in general. Callers that get `Timeout` or `Unavailable` read
+  the state again (`info`, `state`) and decide. The adapters of the reactor
+  process do exactly that (section 6.5).
+* What is retried is built on top and is idempotent: the supervisor's
+  presence notices (about once a second until sent, coalesced to the
+  newest state per device); the manager's join and resume steps for a
+  device (back-off from 1 s doubling to 60 s, no cap on attempts) and its
+  `flush` at an end; a data-stream thread's reconnect, with its full state
+  re-sent (at most about once a second).
 
 ### 3.6 Versioning
 
 All binaries are built from one commit and deployed together. There is no
-version negotiation on the wire. `HalHealth`, `PingInfo` and `SystemHealth`
-carry the build version; the supervisor logs a warning when a child
-reports a different one.
+version negotiation on the wire: the hello carries the build version and a
+server refuses a client of another one. `HalInfo` and `PingInfo` carry the build version; the supervisor logs a
+warning when a child reports a different one.
 
 ### 3.7 Events
 
-There is no push between processes. State is polled:
+Nothing inside the stack is polled for data. Data flow as streams:
 
-* the supervisor polls its children (`ping`, `status`, `health`);
-* a reactor process polls the HAL's `info` and `health` and the
-  supervisor's `time_status` every 2 s;
-* `chibio-web` polls the supervisor and the reactor processes once per
-  second and turns the differences into a stream for the browsers
-  (section 9).
+* every reactor thread sends changed keys, events and checkpoints to the
+  datalogger (one-way, section 7);
+* the datalogger relays them to the manager over one subscription (`listen`,
+  then a one-way stream); the manager keeps a window of recent items;
+* the manager's clients read with **`watch_next(cursor, filter,
+  max_wait)`**, a long poll over that window: it answers as soon as there
+  are items after the cursor (changed entries of a consistent state,
+  events, committed numbers, connection changes, system state, presence),
+  or after `max_wait` (at most 10 s) with none. A fresh cursor first gets
+  the consistent state under the filter; a cursor older than the window
+  or from before a `Reset` gets `Reload`. **`state(device, prefix)`**
+  answers a consistent snapshot of a device's keys, or, without a
+  device, the system state (the HAL's health, the processes, the reactor
+  list, the time status). `history` and `records` read the committed data
+  by pages.
 
-Two calls are shaped for polling without loss:
+What is still polled, by liveness and recovery, not by data flow:
+
+* the supervisor pings its children (every 5 s; six failed polls of a
+  real-time child, or no answer within 60 s from a non-real-time one,
+  get it restarted) and polls the HAL's health for the system state;
+* a reactor process polls the HAL's `info` and `hal_info` every 2 s (slot
+  changes, heater lock, HAL restart, safety configuration);
+* the manager's presence notices and joins are retried as above.
+
+One call is shaped for polling without loss:
 
 * `Reactor::wait_events(after_seq, max_wait)` is a **long poll** on the
   HAL: it returns as soon as the device has completions of timed actions
   (a pump run or light pulse that ended) with a sequence number above
-  `after_seq`, or after `max_wait` (at most 30 s) with nothing. The HAL
+  `after_seq`, or after `max_wait` (at most 30 s) with nothing. It answers
+  at most 16 completions at a time, the rest with the next call. The HAL
   keeps the last 1024 completions per device, so a poller that failed just
   polls again with the same `after_seq`. A changed `instance_id` in the
   reply means the HAL restarted and everything was switched off. One
   thread per reactor process uses it (section 6.6).
-* `ReactorControl::variable_updates(after_seq, names, limit)` returns the
-  values recorded after a record sequence number, from memory. Together
-  with `history` (whose reply carries the `last_seq` it includes) a client
-  gets every recorded value exactly once.
 
 ### 3.8 An interaction end to end
 
@@ -360,33 +446,43 @@ A user changes the temperature set-point in the browser:
 sequenceDiagram
     participant B as Browser
     participant W as chibio-web
+    participant M as chibio-manager
     participant R as reactor: API and store
     participant S as script thread: thermostat
     participant A as adapter thread
     participant H as chibio-hal
+    participant D as chibio-datalogger
 
     B->>W: PUT /api/v2/reactors/ID/variables/thermostat.target
-    W->>R: set_variable(thermostat.target, 30)
+    W->>M: reactors.json.sock: set_value(ID, var/thermostat.target, 30)
+    M->>R: set_value (forwarded)
     Note over R: the store checks kind, type, range and set-point cap
-    R-->>W: the stored value
+    R-->>M: the stored value
+    M-->>W: the stored value
     W-->>B: 200, name and value
+    R->>D: value: the changed key (one-way)
     Note over S: next run of the control handler
     S->>R: reads thermostat.target and hw.temp.ir
-    S->>R: on return: writes hw.heater.duty, a sample is recorded
+    S->>R: on return: writes hw.heater.duty
     R->>A: change hook wakes the adapter thread
     A->>H: set_outputs(lease, HEAT, TTL)
     loop every 10 s while the script is healthy
         A->>H: renew the lease, refresh the heater TTL
     end
-    loop every second
-        W->>R: status, variables, variable_updates(after_seq)
+    D-->>M: the consistent state at the next checkpoint (subscription)
+    loop long polls
+        W->>M: watch_next(cursor, filter)
+        M-->>W: the changed entries
         W-->>B: SSE: values, updates
     end
 ```
 
 The write returns as soon as the store has the value. Nothing in this chain
 waits for a script: the script sees the new value when it next reads it,
-and the hardware follows through the adapter thread.
+and the hardware follows through the adapter thread. The browser sees the
+new value when the datalogger has relayed the checkpoint that contains it
+(about a second later at most); a variable flagged `record: true` also
+gets a history row at that checkpoint.
 
 ---
 
@@ -427,23 +523,28 @@ A reactor with a replaced IR thermometer is a new device.
 
 ## 5. Supervisor
 
-The supervisor is the main process of the control stack. It does no
-hardware work and holds no control state; it can be restarted while an
-experiment runs without disturbing it.
+The supervisor is the main process of the control stack. It starts, stops
+and watches the other processes, announces them, publishes the system
+state and keeps the clock trust. It does no hardware work, has no SQLite,
+no Rhai and no experiment state; it links no tokio. It runs at real-time
+priority (section 11.1), below the HAL and above the reactors.
 
 ### 5.1 Start-up
 
-1. Delete leftover temporary files in `state/`. Read the pointer to the
-   current experiment (`state/current_experiment.json`); if it is missing
-   or corrupt, rebuild it by scanning the experiment folders. This happens
-   before any reactor process starts, because they read the pointer too.
-2. Open and check the current experiment's database and make durable what
-   the last run left in its write-ahead log.
-3. Determine the clock trust state (see "Time").
-4. Serve `ControlService` on `control.sock`.
-5. Start the worker threads: they spawn `chibio-hal`, wait until its
-   `health` answers, run a `scan`, and spawn one `chibio-reactor` per
-   device found.
+1. Determine the clock trust state (see "Time"): the newest commit time
+   over the experiment databases (from the files' modification times),
+   and a user confirmation from this boot (`state/time_confirmation.json`).
+2. Create the pipe whose read end every child gets, and serve
+   `ControlService` on `control.sock` and `control.ext.sock`.
+3. End what an earlier supervisor left behind: the HAL (found by its
+   socket), the datalogger, the manager and the reactors (found by their
+   lock files), each only if its command line names the right binary.
+   They have seen the end of their parent pipe and are shutting down;
+   they get time to do so before SIGTERM.
+4. Start the worker threads: they spawn `chibio-hal` and wait until it
+   answers; spawn `chibio-datalogger`; run a `scan` and spawn one
+   `chibio-reactor` per device found; once the first scan has started the
+   reactors, spawn `chibio-manager`.
 
 ### 5.2 Child processes
 
@@ -454,88 +555,84 @@ only the supervisor, which then stops them in order.
 |---|---|
 | a child exits | respawn after a back-off of 1, 2, 4, … s, at most 60 s (`--max-backoff`); the back-off starts over once a child ran for 60 s |
 | before a reactor process is (re)spawned | `force_release` of the device's leases at the HAL, so the outputs of the dead process go off at once instead of at lease expiry |
-| a new child does not answer | given up after 120 s (HAL) or 600 s (reactor process: opening a long experiment takes time); then treated as unresponsive |
-| a running child fails 6 liveness polls in a row (every 5 s, 10 s deadline each) | SIGTERM, so that a merely slow process can run its shutdown (the HAL switches everything off); SIGKILL if it is still there 30 s later; then respawn |
+| a new child does not answer | given up after 120 s (HAL, datalogger, manager) or 600 s (reactor process); then treated as unresponsive |
+| a running real-time child (HAL, reactor) fails 6 liveness polls in a row (every 5 s, 10 s deadline each) | SIGTERM, so that a merely slow process can run its shutdown (the HAL switches everything off); SIGKILL if it is still there 30 s later; then respawn |
+| a running non-real-time child (datalogger, manager) gives no answer for 60 s | the same: SIGTERM, SIGKILL 30 s later, respawn. The long timeout is for a busy database or a slow flash write |
 | the HAL restarted | nothing for the reactor processes: they pause and recover by themselves (section 6.2) |
-| `restart_reactor` (user) | SIGTERM, wait up to 30 s, SIGKILL; a new process only once the old one is gone and its lock file is free |
+| `restart_reactor` (the manager's, at an experiment end for a `stop` that failed; or a user) | SIGTERM, wait up to 30 s, SIGKILL; a new process only once the old one is gone and its lock file is free |
 
-Liveness of a reactor process is decided by `ping`, which is answered from
-memory without any lock that a HAL call could hold. `status` is polled too,
-but only to learn the run state; its failure does not count.
+The liveness calls are `hal_info` (HAL), `ping` (reactor and manager) and
+`health` (datalogger). A reactor's `ping` is answered by the dispatcher
+from memory without any lock that a HAL call could hold.
 
-**Children die with the supervisor** (proposal-rpc-redesign.md, section 7;
-WP13a). Each child gets the read end of the supervisor's pipe as fd 3
-(`--parent-pipe 3`); when the supervisor dies, every child sees its end of
-file and shuts down as on SIGTERM (the HAL switches off first, so the
-reactors lose power). A new supervisor ends whatever an earlier one left
-behind (outside systemd) and starts every process afresh; there is no
-adoption. The systemd unit uses `KillMode=mixed`.
+**Children die with the supervisor.** Each child gets the read end of the
+supervisor's pipe as fd 3 (`--parent-pipe 3`); when the supervisor dies,
+every child sees its end of file and shuts down as on SIGTERM (the HAL
+switches off first, so the reactors lose power). A new supervisor ends
+whatever an earlier one left behind (outside systemd) and starts every
+process afresh; there is no adoption. The systemd unit uses
+`KillMode=mixed`. That a supervisor death power-cycles every reactor is
+accepted: the supervisor is small and has nothing that can fail often
+(no SQLite, no scripts, no tokio).
 
 ### 5.3 Scanning
 
 The supervisor asks the HAL to scan the slots when the HAL becomes ready,
 every 60 s (`--rescan-interval`) and on request (`rescan`; concurrent
 requests share one scan). A device seen for the first time gets a reactor
-process. A process whose device has disappeared stays alive in
-`WaitingForReactor`; a device that moved to another slot keeps its process.
+process. A process whose device has disappeared stays alive (the system state
+shows the device as `Absent`); a device that moved to another slot keeps
+its process.
 
-### 5.4 Experiments
+### 5.4 Presence notices
 
-An experiment is device-wide: it has a name and a creation time and holds
-the data of every reactor that joins it. There is at most one current
-experiment.
+At every start, restart and end of a reactor process the supervisor sends
+the manager a one-way **presence notice** (`reactor_presence` on
+`manager.sock`: the device and `Present` or `Gone`), from one thread on
+one connection, so they arrive in order. A send that fails (no manager, a
+full buffer) is tried again about once a second; pending notices are
+coalesced to the newest state per device. The notice carries no process
+number: the manager asks the reactor for its `lifecycle_state` and joins
+and resumes it as that requires (section 6.3), so a repeated notice is
+harmless. When the manager starts it sends `presence_ping`, and the
+supervisor sends the presence of every reactor it runs again. Nothing
+waits for the manager.
 
-* **`create_experiment(name, confirm_time, default_config)`** fails with
-  `ExperimentActive` if one is current and with `ClockUnconfirmed` if the
-  clock is not trusted and no time is given (a given time confirms the
-  clock). It creates the folder and the database, writes the pointer, and
-  tells every running reactor process (`join_experiment`). The reactors
-  are *not* part of the experiment yet: each is added by the user
-  (section 6.3). `default_config` is only stored: it is the set of scripts
-  the web UI preselects when a reactor is added.
-* **`end_experiment`** calls `leave_experiment` on every reactor process
-  (each switches its scripts off, writes its final checkpoint and
-  releases its outputs). If a reachable reactor fails to leave, the call
-  fails and the experiment stays current; an unreachable process is
-  skipped. Then the experiment is marked ended, the pointer is removed and
-  the write-ahead log is truncated.
-* **Reconciliation.** With every status poll the supervisor compares the
-  experiment a reactor process reports with the current one and sends
-  `join_experiment` or `leave_experiment` if they differ. This covers
-  reactor processes that started late, were unreachable during create or
-  end, or read the pointer just before it changed. Create and end exclude
-  reconciliation while they run.
-* **`delete_experiment`** deletes a past experiment's folder for good; it
-  refuses the current one. The web UI asks the user to type a sentence first
-  (also before `end_experiment`).
-* `set_reactor_name`, `set_experiment_notes` (at most 64 KiB; also for
-  ended experiments), `export_csv` and `experiment_history` complete the
-  experiment part of the service. `experiment_history` forwards to the
-  reactor process for the current experiment (it also knows the values not
-  yet committed) and reads the database itself otherwise, so a caller need
-  not know which applies.
+The supervisor knows no experiment: it has no reactor names, run states
+or joins. Those are the manager's.
 
-### 5.5 Other duties
+### 5.5 System state and other duties
 
-* **Clock trust**: see "Time". The supervisor is the only process that
-  sets the system clock (`confirm_time`).
-* **Durability tick**: every 15 min (`--wal-checkpoint-interval`) the
-  supervisor checkpoints the database's write-ahead log, which is the one
-  fsync that makes the commits of all processes durable. It logs an error
-  when the log stays above 64 MB after that (a reader is holding it up).
-  See "Experiments and data".
-* **Pass-through** of `reset_fault` and `reset_heater_lock` to the HAL.
-* **`health`** assembles the HAL's health, the process states, the
-  reactor list, the time status and the current experiment in one reply;
-  it is what the web service polls.
+* **The system state.** The supervisor publishes to the datalogger,
+  one-way and non-blocking, as keyed entries without a device and
+  without checkpoints: `hal/…` (from its poll of the HAL's `health`:
+  `hal/healthy`, `hal/bus`, `hal/watchdog`, `hal/slot/<slot>`, and the
+  counters `hal/counters` at most every 10 s) and `system/…`
+  (`system/process/<hal|datalogger|manager>`, `system/reactor/<device>`
+  with the process state and the HAL's view of the device,
+  `system/time`). It looks at the state every second and sends what
+  changed, and everything after a new connection. The datalogger keeps
+  it in memory and streams it to the manager, which serves it as
+  `state(None, prefix)`; nobody polls the supervisor for it. Its `health`
+  poll of the HAL has a 5 s deadline, so a hung HAL shows as not healthy.
+* **Clock trust** (see "Time"): the supervisor is the only process that
+  sets the system clock (`confirm_time`); every 2 s it updates the trust
+  state, once a minute the newest commit time.
+* **Pass-through** (called by the manager): `rescan`, `restart_reactor`,
+  `time_status`, `confirm_time`, `reset_fault`, `reset_heater_lock`.
+* **No durability duty.** The write-ahead log of the experiment database
+  is the datalogger's (section 7).
 
 ### 5.6 Shutdown
 
-On SIGTERM or SIGINT: send SIGTERM to all reactor processes in parallel
-and wait up to 45 s for each (they write their final checkpoints; then
-SIGKILL); then stop the HAL (up to 30 s: it switches every output off and
-stops the watchdog, so the reactors lose power); then make the database
-durable and stop serving. systemd allows 120 s for all of it.
+On SIGTERM or SIGINT, in the reverse order of the start: stop the manager
+(SIGTERM, up to 10 s: it holds nothing to save); send SIGTERM to all
+reactor processes in parallel and wait up to 45 s for each (they send
+their final values and a commit checkpoint, then SIGKILL); stop the
+datalogger (up to 40 s: it writes what still arrives, commits and
+checkpoints the log); then stop the HAL (up to 30 s: it switches every
+output off and stops the watchdog, so the reactors lose power); then stop
+serving. systemd allows 150 s for all of it.
 
 ---
 
