@@ -329,6 +329,24 @@ clock must set `scan_confirm_probes: 0` or drive the clock, else they hang.
 `urgent = front && name == "safety_pass"`. (Documentation clean-up,
 2026-12-10.)
 
+### Real time: what WP14b left (allocator, allocations)
+Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
+* C code still calls the libc allocator of the Zig build (the spinning
+  `SmpAllocator`): SQLite in the datalogger and the manager. Both run
+  `SCHED_OTHER`, so a busy slot costs time slices, not a livelock. Routing
+  it to mimalloc (`override`, or `sqlite3_config(SQLITE_CONFIG_MALLOC)`)
+  only if they ever go real time. The rest of the Zig libc (its locks, its
+  stdio) was not audited for spinning.
+* mimalloc (v3) has a rare busy wait (`mi_bfield_atomic_clear_once_set`:
+  a free into an abandoned page while another thread maps it; its yield is
+  `sleep(0)`). On one CPU an RT thread can spin there behind a lower
+  thread for up to the budget (20 ms) before the demotion lets the other
+  run. Accepted; watch for "exceeded its real-time budget" in the logs.
+* `hal-maint` calls `Backend::bus_health` every tick, which clones the
+  last bus error string: one allocation per tick after a bus error. Not
+  removed: the trait is a `chibio-api` contract.
+(WP14b, 2026-12-16.)
+
 ## Simplifications and clean-up
 
 ### Backend simplifications
