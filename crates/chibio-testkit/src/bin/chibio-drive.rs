@@ -148,9 +148,13 @@ fn main() {
                         .iter()
                         .map(|x| {
                             format!(
-                                "{}:{:?}{}{}",
+                                "{}:{:?}{}{}{}",
                                 x.name,
                                 x.state,
+                                x.last_run
+                                    .as_ref()
+                                    .map(|r| format!(" last={}@{}+{:.4}s{}", r.handler, r.started.0, r.duration_s, if r.ok { "" } else { "!" }))
+                                    .unwrap_or_default(),
                                 if x.rt_demotions > 0 { format!(" demotions={}", x.rt_demotions) } else { String::new() },
                                 x.last_error.as_ref().map(|e| format!(" err={e:?}")).unwrap_or_default()
                             )
