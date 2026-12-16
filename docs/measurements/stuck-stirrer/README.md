@@ -622,3 +622,8 @@ the std monitor after stuck mode was dropped (01621a3), as the test copy
 Questions: which wiggle lengths free a bar (a freed bar shows as a
 turning phase right after the wiggle), and does the gentler off half work as
 well as 0?
+
+**00:14 JST, run 24 stopped after 11 min** (device needed for the RPC
+tests). All reactors were still in the warm-up, with no wiggles. The experiment
+was ended and kept (2.6 MB); restart run 24 from the start when the device is
+free.
