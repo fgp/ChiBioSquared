@@ -573,8 +573,18 @@ fn supervisor_kill_restarts_the_stack() {
     // Since WP13a a supervisor death restarts the whole stack (proposal 7):
     // the children exit through the parent pipe, the new supervisor starts
     // them afresh (V11's "pids unchanged" no longer holds for this case).
-    let mut run = go(Case::new("supervisor-kill", Process::Supervisor, 100.0, None));
+    let mut run = go(Case::new("supervisor-kill", Process::Supervisor, 100.0, None).waive(&[Inv::V11]));
     let kill = run.stop_t();
+    // The records around each gap in the database (V9).
+    if let Ok(db) = run.rig.db_path() {
+        if let Ok(recs) = chibio_control::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(0), 0, None)) {
+            for w in recs.windows(2) {
+                if w[1].seq != w[0].seq + 1 {
+                    eprintln!("gap in the database: {:?} -> {:?}", w[0], w[1]);
+                }
+            }
+        }
+    }
     if let Err(e) = chibio_api::control::ReactorControl::ping(run.rig.reactor(0)) {
         run.problem(format!("the reactor does not answer after the stack restarted: {e}"));
     }
@@ -849,19 +859,19 @@ fn datalogger_stop_20s_reactors_append_web_streams() {
     run.finish();
 }
 
-/// 45 s: the supervisor's polls fail for 30 s, it sends SIGTERM (pending
-/// while stopped). On SIGCONT the datalogger shuts down cleanly (its final
-/// commit holds what it had) and is respawned. Control is unaffected, any
-/// gap is marked, the web's stream continues on the new incarnation.
+/// 45 s: below the non-RT liveness timeout (60 s, proposal 7): the
+/// supervisor's polls fail, but it neither stops nor replaces the
+/// datalogger (V11 strict). Control is unaffected, any gap is marked, the
+/// web's stream continues.
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
-fn datalogger_stop_45s_term_on_resume() {
-    let c = Case::new("datalogger-stop-45s", Process::Datalogger, 100.0, Some(45.0)).reactors(2).waive(&[Inv::V11]);
+fn datalogger_stop_45s_below_the_liveness_timeout() {
+    let c = Case::new("datalogger-stop-45s", Process::Datalogger, 100.0, Some(45.0)).reactors(2);
     let (mut run, ws) = go_datalogger(c, |_| {});
     let (stop, cont) = (run.stop_t(), run.cont_t());
     let end = run.rig.trace().last().map(|s| s.t).unwrap_or(cont);
-    if !pid_changed(&run.rig, "datalogger") {
-        run.problem("the datalogger was not replaced after a 45 s stop (SIGTERM from the supervisor expected)".into());
+    if pid_changed(&run.rig, "datalogger") {
+        run.problem("the datalogger was replaced after a 45 s stop (the liveness timeout is 60 s)".into());
     }
     let from = run.t0 + 5.0;
     control_unaffected(&mut run, from, end);
@@ -870,8 +880,8 @@ fn datalogger_stop_45s_term_on_resume() {
     run.finish();
 }
 
-/// 90 s: the supervisor escalates to SIGKILL (30 s of failed polls, 30 s
-/// after SIGTERM) and respawns the datalogger while the reactors keep
+/// 90 s: the supervisor escalates (SIGTERM after 60 s without an answer,
+/// SIGKILL after the grace) and respawns the datalogger while the reactors keep
 /// sending. What the killed one held is lost and marked as a gap; control
 /// is unaffected throughout; the web's stream continues.
 #[test]
