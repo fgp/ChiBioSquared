@@ -519,15 +519,17 @@ impl Board {
     }
 
     /// Adds an event made by the datalogger itself (`records_lost` after
-    /// an unclean stop) to `device`'s uncommitted rows.
-    pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, stamp: Stamp) {
+    /// an unclean stop) to `device`'s uncommitted rows; `exp`: the
+    /// experiment time and segment of the device's newest stored record
+    /// (the event's own, so experiment time never goes back).
+    pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, stamp: Stamp, exp: Option<(f64, Option<u32>)>) {
         let times = RowTimes {
             t_wall: stamp.t_wall,
             t_mono: stamp.t_mono,
             boot_id: self.boot_id.clone(),
-            t_exp: None,
+            t_exp: exp.map(|e| e.0),
             t_tentative: self.tentative(),
-            segment: None,
+            segment: exp.and_then(|e| e.1),
             slot: None,
         };
         let d = self.devs.entry(device.clone()).or_insert_with(|| Dev::new(1));

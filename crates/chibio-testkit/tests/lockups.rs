@@ -1148,7 +1148,8 @@ fn hal_stop_5s_with_full_buffers() {
 }
 
 /// The reactor stopped for 20 s in its measurement handler: the HAL's
-/// replies to its calls wait in its connections, its leases run out. On
+/// replies to its calls wait in its connections, its leases run out (the
+/// measurement fails: "it took too long", the script's own check). On
 /// SIGCONT the late replies are discarded, the connections stay: no storm
 /// of reconnects. A call connection holds one call, so the HAL's replies to
 /// a stopped reactor never fill a buffer (`EAGAIN` on a reply is in
@@ -1160,7 +1161,7 @@ fn hal_stop_5s_with_full_buffers() {
 fn reactor_stop_20s_while_the_hal_replies_no_reconnect_storm() {
     let log: std::sync::Arc<std::sync::Mutex<Option<SocketLog>>> = Default::default();
     let l2 = log.clone();
-    let mut run = go_hooked(Case::new("reactor-stop-20s-hal-replies", Process::Reactor(0), 65.3, Some(20.0)).allow_script_error("wedged"), move |rig| {
+    let mut run = go_hooked(Case::new("reactor-stop-20s-hal-replies", Process::Reactor(0), 65.3, Some(20.0)).allow_script_error("took too long"), move |rig| {
         rig.at_activation("chemostat", secs(0.0), "count sockets", move |rig| {
             let procs = [Process::Hal, Process::Reactor(0)].into_iter().filter_map(|p| rig.pid(p).map(|pid| (stack_invariants_name(p), pid))).collect();
             *l2.lock().unwrap() = Some(SocketLog::start(procs, hook_clock(rig), 250.0));
@@ -1241,6 +1242,9 @@ fn stop_during_a_long_manual_measure() {
             if *took > 5.0 {
                 problems.push(format!("the stop took {took:.1} s behind a running manual measurement"));
             }
+            let stir: Vec<(f64, f64)> =
+                rig.trace().iter().filter(|s| s.t >= at - 2.0 && s.t <= at + 30.0).filter_map(|s| s.reactors[0].stir.map(|x| (s.t - at, x))).collect();
+            eprintln!("stirrer around the stop (s after it, level): {stir:.2?}");
             if let Some(on) = outputs_on(&rig, 0, at + 2.0) {
                 problems.push(format!("outputs on 2 s after the stop: {on}"));
             }

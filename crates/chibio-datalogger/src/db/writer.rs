@@ -136,6 +136,28 @@ impl ExperimentDb {
         Ok(out)
     }
 
+    /// Per device, the experiment time and segment of its newest record
+    /// that has one: a marker the datalogger adds after an unclean stop
+    /// carries them, so experiment time never goes back in the stream.
+    pub fn last_exp_times(&self) -> Result<BTreeMap<DeviceId, (f64, Option<u32>)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(String, f64, Option<i64>)> = tx
+            .prepare(
+                "SELECT d.device_id, r.t_exp, r.segment FROM devices d
+                 JOIN records r ON r.dev = d.dev AND r.seq = (
+                   SELECT max(seq) FROM records x WHERE x.dev = d.dev AND x.t_exp IS NOT NULL)",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        tx.commit()?;
+        let mut out = BTreeMap::new();
+        for (id, t, seg) in rows {
+            let id = DeviceId::new(&id).map_err(|e| DbError::Invalid(format!("device id {id:?}: {e}")))?;
+            out.insert(id, (t, seg.and_then(|s| u32::try_from(s).ok())));
+        }
+        Ok(out)
+    }
+
     fn dev(tx: &Transaction<'_>, devs: &mut HashMap<DeviceId, i64>, device: &DeviceId, now: EpochMs) -> Result<i64> {
         if let Some(d) = devs.get(device) {
             return Ok(*d);
