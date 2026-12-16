@@ -74,8 +74,9 @@ fn an_idle_reactors_state_is_relayed_and_never_written() {
     drop(c);
 }
 
-/// `stop` sends the last values and events and a commit checkpoint with
-/// `sync` before the run keys go: the final state is the committed one.
+/// `stop` deactivates every script, sends the last values and events and a
+/// commit checkpoint with `sync` before the run keys go: the final state is
+/// the committed one.
 #[test]
 fn stop_commits_and_then_removes_the_run_keys() {
     let rig = Rig::new();
@@ -87,7 +88,7 @@ fn stop_commits_and_then_removes_the_run_keys() {
     assert_eq!(st[keys::RUN_EXPERIMENT], PlainValue::String(rig.exp.folder.clone()));
     assert_eq!(st["var/probe.n"], PlainValue::Int(2), "{st:?}");
     assert_eq!(st["script/probe/n"], PlainValue::Int(2));
-    assert!(st.contains_key("run/active/probe"), "{st:?}");
+    assert!(!st.contains_key("run/active/probe"), "stop's state: every script off: {st:?}");
     // The idle state follows, relayed and never written.
     let rel = relayed(&rig, Duration::from_millis(300));
     assert!(!rel.contains_key(keys::RUN_EXPERIMENT), "relayed: idle");
@@ -131,6 +132,33 @@ fn a_restarted_datalogger_gets_the_whole_view_from_the_woken_coordinator() {
     let st = db_state(&rig);
     assert_eq!(st["var/probe.n"], PlainValue::Int(2), "{st:?}");
     assert!(st.contains_key("script/probe/n"));
+    server.shutdown();
+    rig.crash(c);
+}
+
+/// The coordinator closing its own watched connection (at a hang-up, here
+/// one made up by a second `set_poster`) is no hang-up of the next one: the
+/// old connection's watch fires late, and taken as the new one's hang-up it
+/// closed that one too, and so on (a reconnect loop, each connection with
+/// the full state, that filled the datalogger's queue).
+#[test]
+fn closing_its_own_connection_is_no_hang_up_of_the_next() {
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    let server = crate::coordinator::serve(&rig.dir.path().join("reactor"), &rig.id, c.clone()).unwrap();
+    c.set_poster(server.poster());
+    rig.run_for(2.0);
+    let newest = |rig: &Rig| rig.ds.inspect(|b| b.sender_conns().into_iter().max().unwrap_or(0));
+    for _ in 0..5 {
+        let before = newest(&rig);
+        c.set_poster(server.poster());
+        for _ in 0..10 {
+            rig.run_for(0.1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let after = newest(&rig);
+        assert!(after - before <= 3, "connections {before} -> {after}: a reconnect loop");
+    }
     server.shutdown();
     rig.crash(c);
 }

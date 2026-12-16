@@ -147,6 +147,9 @@ struct Joined {
     scripts: Vec<ScriptRow>,
     /// The scripts a first start activates.
     activate: Vec<String>,
+    /// What the `joined` event says about the scripts (title, description,
+    /// variables).
+    info: serde_json::Value,
     /// The resume chunks received, by index.
     chunks: BTreeMap<u32, Vec<Entry>>,
     /// A chunk index arrived twice: `run` is refused.
@@ -796,14 +799,17 @@ impl Inner {
                 sources.into_iter().map(|(row, src)| (row.name, src)).collect();
             self.host.load(&pairs)
         });
-        if let Err(e) = res {
-            tracing::warn!(experiment = %req.experiment.folder, "join refused: {e}");
-            let mut msg = e.to_string();
-            chibio_api::limits::cut_text(&mut msg, chibio_api::limits::MAX_EVENT_TEXT);
-            self.status.write().unwrap_or_else(|e| e.into_inner()).join_error = Some(msg);
-            self.sink.send(Scope::all(), None, false);
-            return Err(e);
-        }
+        let infos = match res {
+            Ok(infos) => infos,
+            Err(e) => {
+                tracing::warn!(experiment = %req.experiment.folder, "join refused: {e}");
+                let mut msg = e.to_string();
+                chibio_api::limits::cut_text(&mut msg, chibio_api::limits::MAX_EVENT_TEXT);
+                self.status.write().unwrap_or_else(|e| e.into_inner()).join_error = Some(msg);
+                self.sink.send(Scope::all(), None, false);
+                return Err(e);
+            }
+        };
         self.status.write().unwrap_or_else(|e| e.into_inner()).join_error = None;
         tracing::info!(experiment = %req.experiment.folder, generation = req.generation, "joined: loaded");
         life.joined = Some(Joined {
@@ -811,6 +817,7 @@ impl Inner {
             generation: req.generation,
             scripts: req.scripts,
             activate: req.activate,
+            info: crate::storage::state::describe(&infos),
             chunks: BTreeMap::new(),
             repeated: None,
             running: false,
@@ -883,7 +890,7 @@ impl Inner {
             // then the run configuration and the first state committed and
             // synced (one-way: the reactor doesn't wait).
             self.sink.send(Scope::all(), None, true);
-            self.sink.event("runtime", events::JOINED, json!({"scripts": scripts}));
+            self.sink.event("runtime", events::JOINED, json!({"scripts": scripts, "info": j.info.clone()}));
             self.sink.commit(true);
             for name in &activate {
                 if let Err(e) = self.host.activate(name) {
@@ -915,8 +922,14 @@ impl Inner {
         }
         let running = Self::matching(&mut life, experiment, generation)?.running;
         if running {
-            // Each script thread sends its last values as it ends; stopping
-            // releases the scripts' resources (outputs off).
+            // Every script off (`script_deactivated {by: experiment_end}`,
+            // the final state with the empty active set), then the threads
+            // shut down: each sends its last values as it ends, and the
+            // scripts' resources are released (outputs off). The joins
+            // quiesce them before the commit below; a change another thread
+            // took from the view but hasn't sent yet is in the commit too
+            // (it carries the whole view).
+            self.host.deactivate_all("experiment_end");
             self.host.stop();
         }
         self.end_manual_sessions();

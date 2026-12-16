@@ -105,6 +105,7 @@ impl Ops for DataloggerService {
 
     fn connection_opened(&self, conn: ConnId, client: &str, instance_id: u64) -> Option<Drain> {
         let (old, start_over) = self.ds.hello(conn, client, instance_id);
+        tracing::debug!(conn, client, instance_id, ?old, start_over, "data stream: hello");
         if old.is_empty() {
             if start_over {
                 self.ds.start_over(conn);
@@ -147,6 +148,7 @@ impl Ops for DataloggerService {
     }
 
     fn connection_closed(&self, conn: ConnId) {
+        tracing::debug!(conn, "data stream: closed");
         if let Some(id) = self.subs().remove(&conn) {
             self.ds.unlisten(id);
         }

@@ -199,7 +199,7 @@ impl Datalogger {
         let p = b.paused();
         if self.paused.swap(p, Ordering::Relaxed) != p {
             if p {
-                tracing::warn!(bytes = b.bytes(), "the queue is full: not reading the senders until a commit makes room");
+                tracing::warn!(bytes = b.bytes(), queue = %b.queue_summary(), "the queue is full: not reading the senders until a commit makes room");
             } else {
                 tracing::info!("the queue has room again: reading the senders");
             }

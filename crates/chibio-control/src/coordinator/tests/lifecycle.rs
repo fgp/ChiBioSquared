@@ -85,15 +85,17 @@ fn reactivation_within_experiment() {
         last.t_exp
     );
 
-    // `stop` shuts the scripts down and commits; the final state keeps
-    // the active set (a later resume would continue it).
+    // `stop` deactivates every script, shuts them down and commits the
+    // final state, with the empty active set.
     rig.leave(&c);
     assert_eq!(phase(&c), LifecyclePhase::Idle);
     assert_eq!(c.status().unwrap().run_state, RunState::Idle);
     let st = db_state(&rig);
-    // (SQLite has no booleans.)
-    assert_eq!(st.get("run/active/probe"), Some(&PlainValue::Int(1)), "{st:?}");
+    assert!(!st.keys().any(|k| k.starts_with("run/active/")), "{st:?}");
     assert_eq!(st.get("script/probe/n"), Some(&PlainValue::Int(4)), "{st:?}");
+    let recs = db_records(&rig);
+    let off = events(&recs, "script_deactivated");
+    assert_eq!(event_data(off.last().unwrap())["by"], "experiment_end");
 }
 
 /// A faulted / absent device pauses the scripts with their state kept; the
@@ -191,8 +193,7 @@ fn bad_scripts_are_refused_without_side_effects() {
     assert!(matches!(c.join(rig.join_request(vec![missing], &[])), Err(ControlError::Script { .. })));
     assert_eq!(phase(&c), LifecyclePhase::Idle);
     // The refusal is published under `status/` (live: an idle reactor's
-    // state is not written), at the coordinator's next checkpoint.
-    rig.run_for(2.0);
+    // state is not written).
     let st = live_state(&rig);
     assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("missing")), "{st:?}");
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);

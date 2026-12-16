@@ -193,6 +193,18 @@ impl View {
             .collect()
     }
 
+    /// Every key with its value (removed ones as removals), version and
+    /// metadata: what a commit checkpoint carries (see the sink).
+    pub fn all(&self) -> Vec<Entry> {
+        self.known
+            .iter()
+            .map(|(k, v)| match &v.value {
+                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: Some(v.meta.clone()) },
+                None => Entry::remove(k.clone()).at(v.version),
+            })
+            .collect()
+    }
+
     /// The current value of `key`, if known.
     pub fn get(&self, key: &str) -> Option<&PlainValue> {
         self.known.get(key).and_then(|k| k.value.as_ref())

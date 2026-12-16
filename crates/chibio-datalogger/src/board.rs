@@ -283,6 +283,30 @@ impl Board {
         self.bytes
     }
 
+    /// Per device: held items and bytes, the uncommitted rows' bytes, the
+    /// ticket it holds behind (diagnostics of a full queue).
+    pub fn queue_summary(&self) -> String {
+        let mut out = format!("requested {} done {};", self.requested, self.done);
+        for (k, d) in &self.devs {
+            let held: usize = d.held.iter().map(|h| h.bytes).sum();
+            let unc: usize = d.uncommitted.iter().map(|(_, b)| *b).sum();
+            if held == 0 && unc == 0 && d.hold.is_none() {
+                continue;
+            }
+            let name = k.as_ref().map_or("system".to_string(), |d| d.to_string());
+            out.push_str(&format!(
+                " {name}: held {} items {held} B, uncommitted {} rows {unc} B, hold {:?}, conns {:?}, writable {}, names {};",
+                d.held.len(),
+                d.uncommitted.len(),
+                d.hold,
+                d.conns,
+                d.writable,
+                d.value(keys::RUN_EXPERIMENT).and_then(as_str) == self.open.as_deref() && self.open.is_some(),
+            ));
+        }
+        out
+    }
+
     /// A commit was asked for that isn't done.
     pub fn commit_wanted(&self) -> bool {
         self.requested > self.done

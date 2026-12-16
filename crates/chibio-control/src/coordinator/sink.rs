@@ -16,7 +16,13 @@
 //!   wakes it when the datalogger goes, so it reconnects and sends;
 //! * any thread an event as it happens (without a checkpoint);
 //! * commit checkpoints (`run`, `stop`, shutdown, the restart for a wedged
-//!   script) from the thread that makes them, after the whole view.
+//!   script) from the thread that makes them, with the whole view (every
+//!   key, not only what changed since the view was last read): a change
+//!   another thread has taken from the view but not sent yet is in the
+//!   commit too. Without it, `stop` could miss a script's last values that
+//!   the coordinator had read just before (the script thread itself, joined
+//!   by then, found nothing new to send), and they would never be written
+//!   (the run keys go right after the commit).
 //!
 //! A thread whose connection is new sends the whole keyed view as last
 //! seen first (blocking); versions make the overlap with other threads'
@@ -26,7 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -180,6 +186,8 @@ pub struct DataSink {
     on_hangup: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
     /// The coordinator's connection was closed by the datalogger.
     hung_up: Arc<AtomicBool>,
+    /// The number of the coordinator's current connection (`new`).
+    current: Arc<AtomicU64>,
 }
 
 impl DataSink {
@@ -189,18 +197,29 @@ impl DataSink {
         let on_hangup: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> = Arc::default();
         let mut opts = DataStreamOptions::new(socket, format!("reactor-{device}"), true);
         let hung_up: Arc<AtomicBool> = Arc::default();
-        let (p, h, flag) = (poster.clone(), on_hangup.clone(), hung_up.clone());
+        // The coordinator's connections, numbered: a watch reports only the
+        // current one's hang-up. The watch of a connection the coordinator
+        // closed itself (`take_hangup`) fires too, often after the next
+        // connection is up; taken as a hang-up of that one, it would close
+        // it, whose watch would close the next... (a reconnect livelock,
+        // each connection with the full state). So a connection the
+        // coordinator closes stops being current first.
+        let current: Arc<AtomicU64> = Arc::default();
+        let (p, h, flag, cur) = (poster.clone(), on_hangup.clone(), hung_up.clone(), current.clone());
         opts.on_connect = Some(Arc::new(move |thread: &str, fd: BorrowedFd<'_>| {
             if thread != COORDINATOR {
                 return;
             }
+            let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
             if let (Some(p), Some(h), Ok(fd)) = (p.get(), h.get(), fd.try_clone_to_owned()) {
-                let (h, flag) = (h.clone(), flag.clone());
+                let (h, flag, current) = (h.clone(), flag.clone(), cur.clone());
                 p.watch_hangup(
                     fd,
                     Box::new(move || {
-                        flag.store(true, Ordering::SeqCst);
-                        h()
+                        if current.load(Ordering::SeqCst) == n {
+                            flag.store(true, Ordering::SeqCst);
+                            h()
+                        }
                     }),
                 );
             }
@@ -220,6 +239,7 @@ impl DataSink {
             poster,
             on_hangup,
             hung_up,
+            current,
         })
     }
 
@@ -365,10 +385,21 @@ impl DataSink {
         self.label_and_send(Batch { entries, events: Vec::new(), checkpoint })
     }
 
-    /// The whole view's changes and a commit checkpoint (`sync`: forced to
-    /// flash).
+    /// The whole view (every key, read now) and a commit checkpoint
+    /// (`sync`: forced to flash). See the module docs.
     pub fn commit(&self, sync: bool) -> Sent {
-        self.send(Scope::all(), Some(CheckpointArgs { commit: true, sync }), true)
+        DIRTY.with(|d| d.borrow_mut().clear());
+        let scope = Scope::all();
+        let entries = match self.collect.get() {
+            Some(c) => {
+                let cur = c(&scope);
+                let mut v = lock(&self.view);
+                v.update(&scope, cur);
+                v.all()
+            }
+            None => lock(&self.view).all(),
+        };
+        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: Some(CheckpointArgs { commit: true, sync }) })
     }
 
     /// The calling thread's full state: the whole keyed view as last seen
@@ -389,6 +420,7 @@ impl DataSink {
     pub fn take_hangup(&self) -> bool {
         let h = self.hung_up.swap(false, Ordering::SeqCst);
         if h {
+            self.current.fetch_add(1, Ordering::SeqCst);
             self.ds.disconnect();
         }
         h

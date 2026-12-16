@@ -65,7 +65,7 @@ fn a_resume_in_chunks_restores_the_state_exactly() {
     let c = rig.coordinator();
     rig.resume_with(&c, 1500, |_| {});
     assert!(running(&c));
-    rig.run_for(2.0); // (the coordinator's next checkpoint)
+    rig.settle();
     let after = restorable(&db_state(&rig));
     assert_eq!(after, before);
     // And it goes on: the next tick at 180 s.
@@ -204,11 +204,11 @@ fn a_deactivation_sends_the_reset_fields_and_outputs() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("o", OUT)]);
-    rig.run_for(2.0); // (the coordinator's next checkpoint)
+    rig.settle();
     let st = db_state(&rig);
     assert_eq!((&st["var/o.out"], &st["script/o/x"]), (&PlainValue::Float(5.0), &PlainValue::Int(3)));
     rig.drive(|| c.deactivate_script("o").unwrap());
-    rig.run_for(2.0); // (the coordinator's next checkpoint)
+    rig.settle();
     let st = db_state(&rig);
     assert_eq!(st["var/o.out"], PlainValue::Float(0.0));
     assert_eq!(st["var/o.kept"], PlainValue::Float(5.0));
@@ -232,7 +232,7 @@ fn a_resume_restores_no_status_key() {
         st.insert("status/join_error".into(), PlainValue::from("bogus"));
         st.insert("status/alerts".into(), PlainValue::Array(vec![PlainValue::from("bogus")]));
     });
-    rig.run_for(2.0); // (the coordinator's next checkpoint)
+    rig.settle();
     let st = db_state(&rig);
     assert!(!st.contains_key("status/join_error"), "{st:?}");
     assert!(!c.status().unwrap().alerts.iter().any(|a| a == "bogus"));
@@ -317,7 +317,7 @@ fn a_resume_after_a_reboot_starts_a_new_segment() {
     let st = c.status().unwrap();
     assert!((st.t_exp.unwrap() - 5000.0).abs() < 1e-6, "{:?}", st.t_exp);
     assert_eq!(st.segment, Some(1));
-    rig.run_for(2.0); // (the coordinator's next checkpoint)
+    rig.settle();
     let db = db_state(&rig);
     assert_eq!(db[keys::RUN_SEGMENT], PlainValue::Int(1));
     let PlainValue::Map(m) = &db[keys::RUN_TIME_BASE] else { panic!() };
