@@ -573,3 +573,11 @@ old vial) caught up with M4 after midnight (4 → 15). **M4 hard-stuck at
 04:35 JST** after a full stop (stuck 0.93; every check since at the evidence
 clip, 4.7: clearly still); the sweep has not freed it in 75 min. Left in
 stuck mode for the user to check.
+
+**State at 09:08 JST (13.6 h):** no errors. M4 still hard-stuck (since
+04:35). Full stop / idle: M0 0/1120 – 0/1119, M3 8/1114 – **13/1114**,
+M7 18/1115 – 0/1108. M3's first still-looking start after idling came at
+06:54; since then 13 of its 15 came after idling (one every 5–10 min), all
+freed by the first wiggle. Until 06:31 M3 had 6, all after full stops.
+Guess: M3's bar no longer turns at 0.17 (0.14 was measured on one bar), so
+its idle has become a stop; not checked.
