@@ -344,15 +344,6 @@ The channel number is (`LEDn_ON_L` − 6) / 4, taken from
     the time.
   * Pulses shorter than the lock-detection time, with gaps long enough to
     reset the IC, always get a full start.
-* **Stuck bar.** At 4500 rpm the field turns about 75 times a second. A
-  bar at rest or off centre can lock on only to a slowly turning field.
-  This is the classic "decoupled stir bar": the usual remedy is stopping
-  and restarting slowly. Bursts at 1.0 let the fan run up past that speed;
-  very short pulses keep it slow. The freeing attempts and their results
-  are in [measurements/stuck-stirrer](measurements/stuck-stirrer/plan.md).
-* The legacy spin-up (1.0 for 1.5 s,
-  [hal.md 4.3](hal.md#43-stirrer-spin-up)) brings the field to full speed
-  at once. Whether that itself decouples bars is open **[inferred]**.
 
 ### 4.5 Laser (650 nm)
 
