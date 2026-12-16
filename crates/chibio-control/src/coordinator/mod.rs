@@ -862,6 +862,13 @@ impl Inner {
         }));
         self.sink.set_time(Some(time));
         let t_exp = self.sink.t_exp().unwrap_or(0.0);
+        if !first {
+            // The run keys before the restored scripts start: they take
+            // their resources at once (`ownership_changed`), and the
+            // datalogger keeps a device's records only while its state
+            // names the open experiment.
+            self.sink.send_run_keys();
+        }
         if let Err(e) = self.host.start(StartOptions { t_exp, restore }) {
             self.sink.set_run(None);
             return Err(e);

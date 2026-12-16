@@ -19,6 +19,9 @@
 //!   learns the reactors from the presence notices, again after it was
 //!   killed (`presence_ping` at its start) and after a reactor restart; a
 //!   hung manager (`SIGSTOP`) is found by its `ping` and replaced.
+//! * `a_restart_leaves_no_unmarked_gap_in_the_records`: after kill -9 of
+//!   the supervisor and after a clean restart, every gap in the stored
+//!   records is covered by a `records_lost` marker (invariant V9).
 //! * `a_reactor_killed_after_a_checkpoint_resumes_its_state`: with the
 //!   periodic commit long ago, a reactor killed right after a checkpoint
 //!   with a change resumes the changed state (soak finding, WP13b3).
@@ -835,6 +838,78 @@ fn kill_tests() {
     assert!(pids.iter().all(|p| !alive(*p)));
     assert!(!supervisor_wire::socket_path(st.sock.path()).exists());
     assert!(!supervisor_wire::ext_socket_path(st.sock.path()).exists());
+}
+
+/// Device finding (h0-kill-supervisor, invariant V9): after a restart of
+/// the stack, every gap in a device's stored records is covered by a
+/// `records_lost` marker. Checked after kill -9 of the supervisor (the
+/// children stop through the parent pipe) and after a clean restart.
+#[test]
+fn a_restart_leaves_no_unmarked_gap_in_the_records() {
+    let mut st = Stack::new();
+    st.set_ntp(true);
+    st.start();
+    let l = st.reactors_up();
+    let m0 = l[0].device_id.clone();
+    let r0 = st.reactor(&m0);
+    st.control_long()
+        .create_experiment(CreateExperiment {
+            name: "restart gaps".into(),
+            confirm_time: None,
+            default_config: None,
+            members: vec![MemberSpec {
+                device: m0.clone(),
+                scripts: vec![
+                    ScriptSpec { name: "thermostat".into(), path: "test/thermostat.rhai".into() },
+                    ScriptSpec { name: "probe".into(), path: "test/probe.rhai".into() },
+                ],
+                activate: vec!["thermostat".into(), "probe".into()],
+            }],
+        })
+        .unwrap();
+    wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
+    probe_advances(&r0, 3, "M0's probe");
+
+    // Every record follows the one before it, or a records_lost marker
+    // accounts for the gap.
+    let check = |st: &Stack, what: &str, resumes: usize| {
+        let recs = wait_for("the resume committed", Duration::from_secs(10), || {
+            let r = all_records(st, &m0);
+            (events(&r, "resume") >= resumes).then_some(r)
+        });
+        let mut prev: Option<u64> = None;
+        for r in &recs {
+            if let Some(p) = prev {
+                let listing: Vec<String> = recs.iter().map(|r| format!("{} {:?}", r.seq, r.body)).collect();
+                assert!(
+                    r.seq == p + 1,
+                    "{what}: record seq {} follows {p} without a records_lost marker:\n{}",
+                    r.seq,
+                    listing.join("\n")
+                );
+            }
+            prev = Some(chibio_api::data::RecordsLost::covered_by(r));
+        }
+    };
+
+    // --- kill -9 the supervisor: every child stops through the parent pipe ---
+    let before = st.child_pids();
+    st.kill9();
+    wait_for("every child exited", Duration::from_secs(60), || before.iter().all(|p| !alive(*p)).then_some(()));
+    st.start();
+    st.reactors_up();
+    wait_for("M0 runs again", Duration::from_secs(60), || running(&r0).then_some(()));
+    probe_advances(&r0, 2, "M0's probe after the stack came back");
+    check(&st, "after kill -9 of the supervisor", 1);
+
+    // --- clean restart ---
+    st.stop();
+    st.start();
+    st.reactors_up();
+    wait_for("M0 runs after the clean restart", Duration::from_secs(60), || running(&r0).then_some(()));
+    probe_advances(&r0, 2, "M0's probe after the clean restart");
+    check(&st, "after a clean restart", 2);
+    st.stop();
 }
 
 /// Soak finding (WP13b3): the periodic commit long ago (10 min here), a

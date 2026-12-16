@@ -45,9 +45,14 @@ pub const DRAIN_LIMIT: usize = 4096;
 pub const PAUSE_TICK: Duration = Duration::from_millis(10);
 
 /// Work a service asks of its dispatcher before it reads on (the
-/// datalogger's commit checkpoints, a reconnecting sender, `flush`): read
-/// each connection in `conns` to its current end (what is queued on it, at
-/// most [`DRAIN_LIMIT`] messages), dispatching every message as usual; with
+/// datalogger's commit checkpoints, a reconnecting sender, `flush`): first
+/// accept the connections waiting on the listener and read every
+/// connection that hasn't passed its hello to its current end (a client
+/// whose `connect` returned before the drain has sent its hello and what
+/// followed, but the dispatcher may not have seen it yet: the service
+/// learns of it, and of its messages, only so); then read each connection
+/// in `conns` to its current end (what is queued on it, at most
+/// [`DRAIN_LIMIT`] messages), dispatching every message as usual; with
 /// `close`, then close it ([`Service::connection_closed`]); then run
 /// `then`, on the dispatcher. A connection already being drained (a drain
 /// asked for while draining) is skipped.
@@ -236,7 +241,8 @@ type OnHangup = Box<dyn FnOnce() + Send>;
 
 /// Work posted to a dispatcher from another thread ([`Poster`]).
 enum Job {
-    /// Read every connection to its current end, then run the closure.
+    /// Read every connection, the waiting ones included, to its current
+    /// end (a [`Drain`] of all), then run the closure.
     DrainAll(Box<dyn FnOnce() + Send>),
     /// Watch `fd` for a hang-up (`EPOLLRDHUP`); run the closure once when it
     /// comes, then close the fd.
@@ -740,6 +746,8 @@ impl Dispatcher {
     fn run_job(&mut self, job: Job) {
         match job {
             Job::DrainAll(then) => {
+                // The waiting and the fresh connections are read by the
+                // drain itself.
                 let conns: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_some()).map(|(&id, _)| id).collect();
                 self.run_drain(Drain { conns, close: false, then: Some(then) });
             }
@@ -758,17 +766,18 @@ impl Dispatcher {
         }
     }
 
-    /// Does a [`Drain`]: reads each connection to its current end (at most
-    /// [`DRAIN_LIMIT`] messages), closes it if asked, then runs `then`.
+    /// Does a [`Drain`]: accepts the waiting connections and reads the
+    /// ones without a hello, then reads each connection of `conns` to its
+    /// current end (at most [`DRAIN_LIMIT`] messages), closes it if asked,
+    /// then runs `then`.
     fn run_drain(&mut self, d: Drain) {
+        self.accept_all();
+        let fresh: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_none()).map(|(&id, _)| id).collect();
+        for id in fresh {
+            self.drain_one(id);
+        }
         for id in d.conns {
-            if self.draining.contains(&id) {
-                continue;
-            }
-            self.draining.push(id);
-            self.read_some(id, DRAIN_LIMIT);
-            self.draining.retain(|&x| x != id);
-            if d.close {
+            if self.drain_one(id) && d.close {
                 self.remove(id);
             }
         }
@@ -777,6 +786,18 @@ impl Dispatcher {
                 tracing::error!(dispatcher = self.label, "a drain's continuation panicked");
             }
         }
+    }
+
+    /// Reads `id` to its current end, unless it is being drained already
+    /// (then `false`).
+    fn drain_one(&mut self, id: ConnId) -> bool {
+        if self.draining.contains(&id) {
+            return false;
+        }
+        self.draining.push(id);
+        self.read_some(id, DRAIN_LIMIT);
+        self.draining.retain(|&x| x != id);
+        true
     }
 
     fn accept_all(&mut self) {

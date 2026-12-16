@@ -354,6 +354,7 @@ impl Datalogger {
             return Err(DataloggerError::Ended(folder.into()));
         }
         let last = db.last_seqs()?;
+        let exp_times = db.last_exp_times()?;
         let clean = db.take_clean_stop()?;
         let now = self.stamp();
         self.with_board(|b| {
@@ -366,7 +367,7 @@ impl Datalogger {
                     for (device, (_, at)) in &last {
                         let key = if *device == sys { None } else { Some(device.clone()) };
                         let data = RecordsLostData { count: None, from: *at, to: Some(now.t_wall) };
-                        b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), now);
+                        b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), now, exp_times.get(device).copied());
                     }
                 }
                 None => {}

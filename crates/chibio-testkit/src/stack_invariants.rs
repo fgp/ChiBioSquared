@@ -34,6 +34,7 @@ pub fn process_name(p: Process) -> String {
         Process::Supervisor => "supervisor".into(),
         Process::Web => "web".into(),
         Process::Datalogger => "datalogger".into(),
+        Process::Manager => "manager".into(),
     }
 }
 

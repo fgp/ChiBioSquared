@@ -820,9 +820,13 @@ refused, staying `loaded`, unless every resume chunk from 0 to
   `run/time_base`, ...), a `joined` event (script names and hashes), and a
   commit checkpoint with `sync`; then it activates the scripts the join
   named.
-* Otherwise it is a **resume**: it restores the variables, the scripts'
-  fields, the timers and last runs, the active set and the time base from
-  the chunks, sends its view, a `resume` event and a commit checkpoint.
+* Otherwise it is a **resume**: it sends the run keys first (the
+  datalogger stores a device's records only while its state names the
+  open experiment, and the restored scripts take their resources at once,
+  with `ownership_changed` events); then it restores the variables, the
+  scripts' fields, the timers and last runs, the active set and the time
+  base from the chunks, starts the scripts that were active, and sends its
+  view, a `resume` event and a commit checkpoint.
   The state before the crash is the datalogger's last commit, so a script
   may repeat what it did after it (for example a dilution step).
 
@@ -1709,10 +1713,10 @@ start (6.2):
 4. It sends `join` with the scripts of the stored `run/config/...` keys,
    the entries as resume chunks (slices of at most one message, split
    between keys), and `run` with the number of chunks.
-5. `run` restores the variables, script fields, timers, last runs and
-   active set, sets the time base (8.1), sends the state, a `resume` event
-   and a commit checkpoint, and starts the scripts that were active without
-   their activation checks. If the device is not Ready the run is paused at
+5. `run` sets the time base (8.1) and sends the run keys, restores the
+   variables, script fields, timers, last runs and active set, starts the
+   scripts that were active without their activation checks, and sends the
+   state, a `resume` event and a commit checkpoint. If the device is not Ready the run is paused at
    once and continues when it is (6.2); nothing waits for the clock.
 
 A failure of any message is retried with a back-off of 1 s doubling to

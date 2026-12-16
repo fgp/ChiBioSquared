@@ -317,7 +317,7 @@ fn h0_scenarios() -> Vec<DeviceScenario> {
     // strace patterns.
     ioctl_patterns(&mut v, set, "h0", &["hw-install-check"], SETUP_H0);
     // All signals x {0.5, 3, 15, 45 s}.
-    for (proc_name, p) in [("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web), ("hal", Process::Hal)] {
+    for (proc_name, p) in [("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web), ("manager", Process::Manager), ("hal", Process::Hal)] {
         for l in [500u64, 3000, 15_000, 45_000] {
             v.push(sc(&format!("h0-stop-{proc_name}-{l}ms"), set, none, vec![hook(SETUP_H0), stop(p, ms(l)), check("recovered-v10"), Step::Wait(LOCKUP_SPACING)]));
         }
@@ -369,7 +369,7 @@ fn h1_scenarios() -> Vec<DeviceScenario> {
     let mut v = Vec::new();
     ioctl_patterns(&mut v, set, "h1", &req, SETUP_H1);
     // Reactor/supervisor/web signals (bounded by the HAL TTL); HAL STOP 3 s, 15 s and KILL (after HW-0).
-    for (proc_name, p) in [("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web)] {
+    for (proc_name, p) in [("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web), ("manager", Process::Manager)] {
         for l in [3000u64, 15_000] {
             v.push(sc(&format!("h1-stop-{proc_name}-{l}ms"), set, &req, vec![hook(SETUP_H1), stop(p, ms(l)), check("recovered-v10"), Step::Wait(LOCKUP_SPACING)]));
         }
@@ -401,7 +401,7 @@ fn sim_scenarios() -> Vec<DeviceScenario> {
     // no hardware. No strace, no heater class beyond H0.
     let set = Set::DeviceSim;
     let mut v = Vec::new();
-    for (name, p) in [("hal", Process::Hal), ("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web)] {
+    for (name, p) in [("hal", Process::Hal), ("reactor", Process::Reactor(0)), ("supervisor", Process::Supervisor), ("web", Process::Web), ("manager", Process::Manager)] {
         for l in [500u64, 3000, 15_000, 45_000] {
             v.push(sc(&format!("sim-stop-{name}-{l}ms"), set, &[], vec![hook("start-stack-sim"), stop(p, ms(l)), check("recovered-v10")]));
         }
@@ -563,6 +563,7 @@ impl DeviceRig for RpcRig {
             Process::Supervisor => ("chibio-supervisor", None),
             Process::Web => ("chibio-web", None),
             Process::Datalogger => ("chibio-datalogger", None),
+            Process::Manager => ("chibio-manager", None),
             Process::Reactor(i) => {
                 let devs = self.client.with_deadline(Duration::from_secs(2)).devices().map_err(|e| e.to_string())?;
                 let id = devs.get(i).map(|d| d.device_id.to_string()).ok_or_else(|| format!("no reactor #{i}"))?;

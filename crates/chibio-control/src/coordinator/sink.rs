@@ -385,6 +385,17 @@ impl DataSink {
         self.label_and_send(Batch { entries, events: Vec::new(), checkpoint })
     }
 
+    /// Only the `run/` keys of the run context, without a checkpoint (a
+    /// resume sends them before the restored scripts start: the
+    /// datalogger stores a device's records only while its state names
+    /// the open experiment).
+    pub fn send_run_keys(&self) -> Sent {
+        let (keys, _) = self.run_keys();
+        // No scope: nothing counts as removed, only these keys are sent.
+        let entries = lock(&self.view).update(&Scope::default(), Collected { keys, ..Collected::default() });
+        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: None })
+    }
+
     /// The whole view (every key, read now) and a commit checkpoint
     /// (`sync`: forced to flash). See the module docs.
     pub fn commit(&self, sync: bool) -> Sent {
