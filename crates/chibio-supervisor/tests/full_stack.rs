@@ -457,8 +457,7 @@ fn run_config() -> RunConfig {
 }
 
 /// A reactor's client, and where its live values are: the datalogger's
-/// stream (the reactor's `variables` reply is phase A's and above
-/// `MAX_MESSAGE` with these scripts).
+/// stream.
 struct Rx {
     client: ReactorClient,
     sock: PathBuf,

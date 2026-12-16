@@ -381,8 +381,8 @@ impl Drop for DataStream {
 // ---------------------------------------------------------------------------
 
 /// The datalogger's client for calls: `health` (the supervisor),
-/// `open_experiment`, `close_experiment` and `flush` (the manager; until
-/// WP13b3 the supervisor's interim experiment code). Cheap to clone.
+/// `open_experiment`, `close_experiment` and `flush` (the manager). Cheap
+/// to clone.
 #[derive(Clone, Debug)]
 pub struct DataloggerClient {
     client: Client,

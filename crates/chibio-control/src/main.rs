@@ -4,7 +4,7 @@
 //! * Connects to the HAL (`HalClient`, lazy reconnect; while the HAL is
 //!   unreachable the run pauses with its state kept and resumes when it is
 //!   back, re-applying outputs after a `boot_epoch` change).
-//! * Starts `idle`: the manager (until WP13b3, the supervisor) joins it
+//! * Starts `idle`: the manager joins it
 //!   to an experiment and resumes a run (proposal 8).
 //! * Serves its method table on the command queue:
 //!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and

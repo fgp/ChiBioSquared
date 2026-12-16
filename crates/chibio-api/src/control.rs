@@ -802,8 +802,7 @@ pub enum ProcessState {
     Stopped,
 }
 
-/// One reactor in the supervisor's published system state (phase A's
-/// `publish_system`; keyed state from WP13b1).
+/// One reactor in the supervisor's published system state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorEntry {
     pub device_id: DeviceId,

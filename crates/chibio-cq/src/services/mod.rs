@@ -160,9 +160,8 @@ macro_rules! hal_methods {
 /// A reactor process's method table (docs/rpc-methods.md, "Reactor",
 /// phase B; sockets `reactor-<id>.sock`, `reactor-<id>.ext.sock`).
 /// Removed, ids free: `history`, `variable_updates`, `records`, `library`,
-/// `validate_config` (21), `join_experiment` (25), `leave_experiment`
-/// (26). `status`, `variables` and `script_state` stay until the manager's
-/// `state` replaces them (WP13c).
+/// `status`, `variables`, `script_state`, `validate_config` (21),
+/// `join_experiment` (25), `leave_experiment` (26).
 #[macro_export]
 macro_rules! reactor_methods {
     ($callback:path $(, $($extra:tt)*)?) => {

@@ -6,9 +6,6 @@
 //! stack, never by cutting a message. The packages that check a bound use
 //! these constants; the size test (`chibio-cq`, `tests/message_sizes.rs`)
 //! measures the encodings against them.
-//!
-//! The values are the proposed ones (proposal 14) until the size test of
-//! WP13b3 has settled them.
 
 use std::time::Duration;
 

@@ -61,8 +61,7 @@ impl LocalConfig {
 }
 
 /// The presence of the reactor processes, as the supervisor's notices
-/// told it (proposal 7). Minimal until the lifecycle uses it (WP13b3):
-/// the newest presence per device.
+/// told it (proposal 7): the newest presence per device.
 #[derive(Default)]
 pub struct PresenceRecord {
     state: Mutex<BTreeMap<DeviceId, Presence>>,
