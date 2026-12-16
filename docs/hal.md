@@ -212,10 +212,11 @@ flowchart TB
     subgraph clients["Clients (other processes)"]
         RP["chibio-reactor (one per device)"]
         SUP["chibio-supervisor"]
+        MGR["chibio-manager"]
         CTL["chibioctl / chibio-hal-client"]
     end
     subgraph hal["chibio-hal process"]
-        RPC["RPC server: HalService on hal.sock"]
+        RPC["command-queue server: hal.sock, hal.ext.sock"]
         subgraph core["chibio-hal-core: HalCore"]
             ST["State: devices, slots, leases, outputs"]
             EX["Executors: one thread per slot"]
@@ -232,6 +233,7 @@ flowchart TB
 
     RP --> RPC
     SUP --> RPC
+    MGR --> RPC
     CTL --> RPC
     RPC --> ST
     RPC --> EX
@@ -252,6 +254,7 @@ Who calls the HAL:
 |---|---|
 | reactor process | `Reactor` for its own device; `Controller::health` for the safety configuration |
 | supervisor | `Controller` (`scan` every 60 s by default, `health` as liveness poll), `HalAdmin` |
+| manager | the outside clients' HAL calls, forwarded on `hal.ext.sock` (section 2.10 for the sequence numbers) |
 | `chibioctl`, `chibio-hal-client` | everything, for diagnostics |
 
 The web service never talks to the HAL.
@@ -1390,8 +1393,24 @@ switching everything off.
 | `hal-safety` | fires pump ends, pulse ends and spin-up steps at their deadlines, and answers `wait_events` long polls whose `max_wait` ran out; every `safety_tick` (250 ms): lease expiry, TTL expiry, interlock reads due, and the same deadlines again as backstop. Changes the desired state and queues safety passes. Never touches the bus |
 | `hal-maint` | requested scans (joined), `reset_fault`, `reprobe_slot` and fault injection as they come; every 250 ms: bus recovery (at most once per second), the controlled power cycle, re-initialisation after the watchdog resumed, re-probes of quarantined slots, optional auto-scan |
 | `hal-watchdog` | evaluates the gate and toggles the pin |
-| command-queue dispatcher | reads requests, answers the `Inline` ones (`info`, `acquire`, `devices`, `health`, …) from memory, and starts the others in their completion form; never waits for a reactor |
+| `cq-dispatch` | the dispatcher of `hal.sock`: reads requests, answers the `Inline` ones (`info`, `acquire`, `devices`, `health`, …) from memory, and starts the others in their completion form; never waits for a reactor |
+| `cq-dispatch-ext` | the same for `hal.ext.sock` (the manager, `chibioctl`), at normal priority, so outside requests are never handled in front of a reactor's |
+| pipe watcher | shuts the HAL down as on SIGTERM when the supervisor's pipe closes (the supervisor died) |
 | main | waits for a signal |
+
+**Scheduling.** The HAL runs real time (`SCHED_FIFO`, priority 40, above the
+supervisor's 35 and the reactors' 30): `hal-safety`, `hal-watchdog`, the
+executors, `hal-maint`, `cq-dispatch` and, at shutdown, the main thread.
+All of them sit at the one priority; the other threads run at normal
+priority. Early in `main` the process sets `RLIMIT_RTTIME` (soft 20 ms, hard
+1 s): a thread that runs 20 ms without blocking is demoted to `SCHED_OTHER`
+and promoted again at its next wait, not before a minute has passed; at the
+hard limit the kernel kills the process (a HAL crash, handled like any
+other). `CHIBIO_RT=off` turns all this off; without the permission the
+process runs at normal priority. The allocator is mimalloc, because the
+libc of the device build spins on a lock that a real-time thread can
+never get while a lower thread holds it (design.md). `hal-safety`
+and `hal-watchdog` allocate nothing while nothing is due.
 
 All core threads wait only through the `Clock` abstraction and register
 with it, so the whole core runs deterministically on a virtual clock in
