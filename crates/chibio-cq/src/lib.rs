@@ -26,7 +26,8 @@
 //!   records into messages below phase B's `MAX_MESSAGE`
 //!   ([`chibio_api::limits`]); the types are in [`chibio_api::stream`].
 //! * Process plumbing for the stack's binaries: [`logging`] (a `tracing`
-//!   writer that never blocks the logging thread) and [`pidlock`].
+//!   writer that never blocks the logging thread), [`pidlock`] and [`rt`]
+//!   (real-time priorities and the reactors' budget).
 //!
 //! # Choices this crate makes where the design is silent
 //!
@@ -77,6 +78,7 @@ pub mod parent_pipe;
 #[cfg(feature = "tokio")]
 pub mod mux;
 pub mod pidlock;
+pub mod rt;
 pub mod server;
 pub mod service;
 mod service_macro;

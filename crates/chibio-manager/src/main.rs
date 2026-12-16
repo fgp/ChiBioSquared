@@ -71,6 +71,11 @@ fn install_signal_handlers() {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    // Not real time (proposal 10): explicitly `SCHED_OTHER`, nice 0, before
+    // any thread starts (they inherit it). The supervisor starts this
+    // process in a session (and autogroup) of its own.
+    chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
+    chibio_cq::rt::set_current("main", chibio_cq::rt::NORMAL);
     let log = chibio_cq::logging::init(&args.log_level);
     let code = match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

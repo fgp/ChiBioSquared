@@ -121,22 +121,10 @@ fn install_panic_hook() {
     }));
 }
 
-fn init_logging(level: &str) {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new(level)).unwrap_or_else(|_| EnvFilter::new("info"));
-    // A log line that cannot be written is lost, not reported with
-    // `eprintln!`: that panics when stderr fails too, and a panic in a HAL
-    // thread aborts the process (the reactors lose power).
-    tracing_subscriber::fmt()
-        .log_internal_errors(false)
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
-}
-
-/// Blocks until SIGTERM/SIGINT.
+/// Blocks until SIGTERM/SIGINT. The main thread then runs the shutdown
+/// (all-off) at the dispatcher's real-time priority.
 fn wait_for_signal() {
+    chibio_cq::rt::set_current("main", chibio_cq::rt::prio::HAL_DISPATCH);
     while SIGNALS.load(Ordering::SeqCst) == 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -179,14 +167,21 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    init_logging(&cli.log_level);
+    // Non-blocking (proposal 10): a stalled log reader must not stop a
+    // real-time thread. A line that cannot be written is lost, not
+    // reported with `eprintln!` (which panics when stderr fails; a panic in
+    // a HAL thread aborts the process).
+    let log = chibio_cq::logging::init(&cli.log_level);
+    chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
     install_panic_hook();
     install_signal_handlers();
-    match run(cli) {
+    let code = match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("chibio-hal: {e:#}");
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    drop(log);
+    code
 }

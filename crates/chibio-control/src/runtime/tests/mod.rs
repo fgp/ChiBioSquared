@@ -15,6 +15,7 @@ mod failures;
 mod measure;
 mod regressions;
 mod restore;
+mod rt;
 mod std_scripts;
 
 use std::sync::Arc;

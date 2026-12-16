@@ -28,6 +28,8 @@ use chibio_cq::services::reactor::{self as wire, Ops};
 
 use super::Coordinator;
 
+use chibio_cq::rt::prio;
+
 type R<T> = Reply<T, ControlError>;
 
 /// Serves the coordinator over the command queue.
@@ -36,10 +38,15 @@ pub struct Served(pub Arc<Coordinator>);
 /// Serves `coordinator` on `reactor-<device>.sock` (the supervisor) and
 /// `reactor-<device>.ext.sock` (the outside clients) in `socket_dir`, with
 /// the table's lanes.
+/// The dispatcher and the lanes run real time (proposal 10, [`prio`]).
 pub fn serve(socket_dir: &Path, device: &DeviceId, coordinator: Arc<Coordinator>) -> std::io::Result<chibio_cq::Server> {
     let builder = wire::server_builder()
         .listener(wire::socket_path(socket_dir, device))
-        .ext_listener(wire::ext_socket_path(socket_dir, device));
+        .ext_listener(wire::ext_socket_path(socket_dir, device))
+        .dispatcher_sched(prio::REACTOR_DISPATCH)
+        .lane_sched("lifecycle", prio::REACTOR_LIFECYCLE)
+        .lane_sched("api", prio::REACTOR_LANES)
+        .lane_sched("measure", prio::REACTOR_LANES);
     wire::serve(builder, Arc::new(Served(coordinator)))
 }
 

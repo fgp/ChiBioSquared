@@ -294,6 +294,10 @@ macro_rules! service {
                 self.ops.connection_closed(conn);
             }
 
+            fn method_name(&self, command: u16) -> ::std::option::Option<&'static str> {
+                METHODS.iter().find(|m| m.id == command).map(|m| m.name)
+            }
+
             fn after_oneway(&self) -> ::std::option::Option<$crate::Drain> {
                 self.ops.after_oneway()
             }

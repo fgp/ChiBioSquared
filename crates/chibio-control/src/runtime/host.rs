@@ -116,6 +116,9 @@ pub(super) struct Slot {
     compiled: Mutex<Option<Compiled>>,
     /// The running thread; it hands the script back to `compiled` when it ends (`op`).
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The script thread's real-time budget (proposal 10): its demotions,
+    /// shown in the status.
+    rt: Arc<chibio_cq::rt::ThreadBudget>,
 }
 
 /// The script thread's phase, with the monotonic time it began.
@@ -425,6 +428,7 @@ impl ScriptHost {
                 *e = e.max(l);
             }
             slots.push(Arc::new(Slot {
+                rt: chibio_cq::rt::ThreadBudget::new(format!("script:{}", info.name)),
                 info,
                 ctx: c.ctx.clone(),
                 timers: Mutex::new(timers),
@@ -882,6 +886,8 @@ impl ScriptHost {
                     timers: Vec::new(),
                     last_run: None,
                     last_error: None,
+                    rt_demotions: 0,
+                    rt_demoted: false,
                 })
                 .collect();
         }
@@ -899,6 +905,8 @@ impl ScriptHost {
                     timers,
                     last_run: st.last_run.clone(),
                     last_error: st.last_error.clone(),
+                    rt_demotions: s.rt.demotions(),
+                    rt_demoted: s.rt.is_demoted(),
                 }
             })
             .collect()
@@ -1179,6 +1187,54 @@ fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
     );
 }
 
+/// The monitor's verdict on one script thread in `phase` at `now`: why it
+/// is wedged (`None`: it isn't), and when to look again. `grace`: the
+/// phase's start and until when it is given grace, kept per slot.
+fn judge(
+    script: &str,
+    phase: Phase,
+    now: chibio_clock::MonoTime,
+    stall: Duration,
+    grace: &mut Option<(chibio_clock::MonoTime, chibio_clock::MonoTime)>,
+) -> (Option<String>, Option<chibio_clock::MonoTime>) {
+    match phase {
+        Phase::Waiting(None) | Phase::Hal => (None, None),
+        Phase::Ended => (Some("the script thread ended unexpectedly".to_string()), None),
+        Phase::Busy(t) | Phase::Waiting(Some(t)) if now < t + stall => (None, Some(t + stall)),
+        Phase::Busy(t) | Phase::Waiting(Some(t)) => match *grace {
+            Some((g, until)) if g == t && now < until => (None, Some(until)),
+            Some((g, _)) if g == t => (
+                Some(format!(
+                    "the script thread made no progress for {} s ({phase:?}), nor in the {} s of grace after the process was held up",
+                    stall.as_secs_f64(),
+                    STALL_GRACE.as_secs_f64()
+                )),
+                None,
+            ),
+            _ if now - (t + stall) > MONITOR_LATE => {
+                tracing::warn!(
+                    script,
+                    "the script monitor ran {:.1} s late (the process was stopped or starved): {} s of grace",
+                    (now - (t + stall)).as_secs_f64(),
+                    STALL_GRACE.as_secs_f64()
+                );
+                *grace = Some((t, now + STALL_GRACE));
+                (None, Some(now + STALL_GRACE))
+            }
+            _ => (
+                Some(format!("the script thread made no progress for {} s ({phase:?})", stall.as_secs_f64())),
+                None,
+            ),
+        },
+    }
+}
+
+/// How late the monitor may find a deadline passed before it concludes
+/// that it did not run itself (see [`monitor_thread`]).
+const MONITOR_LATE: Duration = Duration::from_secs(1);
+/// The grace a script thread gets after the monitor found itself held up.
+const STALL_GRACE: Duration = Duration::from_secs(5);
+
 enum Next {
     Run(Fire),
     /// Check the script's conditions (a hold expires).
@@ -1194,6 +1250,7 @@ fn script_thread(
     monitor: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
+    let _rt = chibio_cq::rt::attach(&slot.rt, chibio_cq::rt::prio::SCRIPT);
     let _p = env.clock.participant(&format!("script:{}", slot.info.name));
     let _end = EndGuard(&slot, &monitor);
     let _ = registered.send(());
@@ -1263,6 +1320,10 @@ fn script_thread(
             Next::Check => conditions::check(&env, &all),
             Next::Wait(at) => {
                 slot.set_phase(Phase::Waiting(at), &monitor);
+                // The end of a handler run, just before the thread blocks:
+                // a demoted thread gets its priority back here, once the
+                // delay has passed (proposal 10).
+                chibio_cq::rt::before_block();
                 env.clock.wait_until(at, Some(&slot.ctx.wake));
             }
         }
@@ -1479,11 +1540,13 @@ fn completion_thread(
     sig: Signal,
     registered: std::sync::mpsc::Sender<()>,
 ) {
+    let _rt = chibio_cq::rt::enter("script-completions", chibio_cq::rt::prio::REACTOR_SCRIPT_SERVICE);
     let _p = env.clock.participant("script-completions");
     let _ = registered.send(());
     let Some(hw) = env.hardware.clone() else { return };
     while !stop.load(Ordering::SeqCst) {
         let after = lock(&hw.actions).last_seq;
+        chibio_cq::rt::before_block();
         let r = match hw.reactor.wait_events(after, POLL_WAIT) {
             Ok(r) => r,
             Err(e) => {
@@ -1720,16 +1783,25 @@ fn run_handler(
 /// owner is marked unhealthy (its outputs are then no longer renewed and the
 /// HAL's lease and TTL make them safe) and `Env::wedged` is called (the process
 /// restarts).
+///
+/// A deadline found passed by more than [`MONITOR_LATE`] means the monitor
+/// itself did not run on time: the whole process was stopped (`SIGSTOP`) or
+/// starved, the script thread with it. It then gets [`STALL_GRACE`] from
+/// now to show progress before it counts as wedged (soak finding,
+/// 2026-12-16: a `SIGSTOP` of 30 s or more restarted the reactor).
 fn monitor_thread(
     env: Arc<Env>,
     slots: Arc<Vec<Arc<Slot>>>,
     m: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
+    let _rt = chibio_cq::rt::enter("script-monitor", chibio_cq::rt::prio::REACTOR_SCRIPT_SERVICE);
     let _p = env.clock.participant("script-monitor");
     let _ = registered.send(());
     let stall = env.limits.stall;
     let mut wedged = vec![false; slots.len()];
+    // Per slot: the phase's start time and until when it is given grace.
+    let mut grace: Vec<Option<(chibio_clock::MonoTime, chibio_clock::MonoTime)>> = vec![None; slots.len()];
     loop {
         m.sig.clear();
         if m.stop.load(Ordering::SeqCst) {
@@ -1747,18 +1819,10 @@ fn monitor_thread(
                 continue;
             }
             let phase = *lock(&s.phase);
-            let why = match phase {
-                Phase::Waiting(None) | Phase::Hal => None,
-                Phase::Ended => Some("the script thread ended unexpectedly".to_string()),
-                Phase::Busy(t) | Phase::Waiting(Some(t)) if now < t + stall => {
-                    consider(t + stall);
-                    None
-                }
-                Phase::Busy(_) | Phase::Waiting(Some(_)) => Some(format!(
-                    "the script thread made no progress for {} s ({phase:?})",
-                    stall.as_secs_f64()
-                )),
-            };
+            let (why, wake) = judge(&s.info.name, phase, now, stall, &mut grace[k]);
+            if let Some(w) = wake {
+                consider(w);
+            }
             match why {
                 Some(msg) if !wedged[k] => {
                     wedged[k] = true;
@@ -1776,5 +1840,40 @@ fn monitor_thread(
             }
         }
         env.clock.wait_until(earliest, Some(&m.sig));
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use chibio_clock::MonoTime;
+
+    use super::*;
+
+    fn at(s: u64) -> MonoTime {
+        MonoTime::ZERO + Duration::from_secs(s)
+    }
+
+    /// A whole-process stop (`SIGSTOP`) longer than the stall limit: the
+    /// monitor finds the deadline passed long ago and gives the thread a
+    /// grace instead of declaring it wedged (soak finding); a thread that
+    /// makes no progress in the grace is still wedged. A punctual monitor
+    /// judges at once.
+    #[test]
+    fn a_late_monitor_gives_grace_before_a_script_counts_as_wedged() {
+        let stall = Duration::from_secs(30);
+        let mut g = None;
+        // Punctual: wedged at the deadline.
+        assert!(judge("s", Phase::Busy(at(0)), at(30) + Duration::from_millis(500), stall, &mut g).0.is_some());
+        // 60 s late (the process was stopped): grace, look again then.
+        let (why, wake) = judge("s", Phase::Busy(at(0)), at(90), stall, &mut g);
+        assert_eq!((why, wake), (None, Some(at(95))));
+        assert_eq!(judge("s", Phase::Busy(at(0)), at(94), stall, &mut g), (None, Some(at(95))));
+        // Progress (a new phase) ends the grace.
+        assert_eq!(judge("s", Phase::Busy(at(93)), at(95), stall, &mut g), (None, Some(at(123))));
+        // No progress within the grace: wedged.
+        let mut g = None;
+        judge("s", Phase::Waiting(Some(at(0))), at(90), stall, &mut g);
+        let (why, _) = judge("s", Phase::Waiting(Some(at(0))), at(95), stall, &mut g);
+        assert!(why.unwrap().contains("grace"));
     }
 }

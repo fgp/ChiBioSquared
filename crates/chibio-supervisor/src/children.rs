@@ -37,9 +37,27 @@ impl Proc {
     /// `/dev/null`, stdout/stderr inherited (journald in production),
     /// `NO_COLOR=1` (plain log lines). With `pipe` (the read end of the
     /// supervisor's pipe) the child gets it as fd 3 and `--parent-pipe 3`.
-    pub fn spawn(program: &Path, args: &[String], pipe: Option<RawFd>) -> std::io::Result<Proc> {
+    /// With `own_session` (the non-real-time children, datalogger and
+    /// manager) it runs in a session of its own (`setsid`, also a process
+    /// group of its own): the kernel gives it an autogroup of its own, so
+    /// the stack's ordinary threads don't share one CFS weight with it
+    /// (proposal 3.2, 10; collector proposal 3.7).
+    pub fn spawn(program: &Path, args: &[String], pipe: Option<RawFd>, own_session: bool) -> std::io::Result<Proc> {
         let mut cmd = Command::new(program);
-        cmd.args(args).env("NO_COLOR", "1").stdin(Stdio::null()).process_group(0);
+        cmd.args(args).env("NO_COLOR", "1").stdin(Stdio::null());
+        if own_session {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+            };
+        } else {
+            cmd.process_group(0);
+        }
         if let Some(fd) = pipe {
             cmd.arg("--parent-pipe").arg(CHILD_FD.to_string());
             // SAFETY: the closure only calls dup2/fcntl (async-signal-safe).
@@ -285,7 +303,7 @@ mod tests {
 
     #[test]
     fn exit_detection_and_termination() {
-        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None).unwrap();
+        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None, false).unwrap();
         assert!(p.try_exited().is_none());
         // (right after the fork the child may not have exec'd yet)
         let t0 = Instant::now();
@@ -304,7 +322,7 @@ mod tests {
         let pipe = ParentPipe::new().unwrap();
         // `cat <&3` ends at the pipe's end of file; the extra arguments go
         // to $0 and $1.
-        let mut p = Proc::spawn(Path::new("/bin/sh"), &["-c".into(), "cat <&3; echo \"$1 $2\" >&2".into()], Some(pipe.read_fd()))
+        let mut p = Proc::spawn(Path::new("/bin/sh"), &["-c".into(), "cat <&3; echo \"$1 $2\" >&2".into()], Some(pipe.read_fd()), false)
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(p.try_exited().is_none(), "the child waits while the pipe is open");
@@ -316,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_leftover_started_by_hand_is_terminated() {
-        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None).unwrap();
+        let mut p = Proc::spawn(Path::new("/bin/sleep"), &["30".into()], None, false).unwrap();
         let pid = p.pid();
         let t0 = Instant::now();
         while !proc_cmdline(pid).unwrap_or_default().contains("sleep 30") {

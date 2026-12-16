@@ -352,6 +352,8 @@ pub fn script_statuses() -> Vec<ScriptStatus> {
         ],
         last_run: Some(HandlerRun { handler: "on_timer".into(), started: EpochMs(3), duration_s: 0.012, ok: true }),
         last_error: None,
+        rt_demotions: 0,
+        rt_demoted: false,
     };
     let mut failed = base("c", ScriptState::Idle);
     failed.last_run = None;

@@ -198,7 +198,21 @@ fn start_core<B: Backend>(
         "chibio-hal starting"
     );
     tracing::info!(safety = ?cfg.safety, watchdog = ?cfg.watchdog, "active configuration");
-    let opts = HalCoreOptions { version: version.to_string(), ..HalCoreOptions::default() };
+    let opts = HalCoreOptions {
+        version: version.to_string(),
+        thread_start: chibio_hal_core::ThreadHook(Some(Arc::new(|name: &str| {
+            use chibio_cq::rt::{self, prio};
+            let s = match name {
+                "hal-safety" => prio::HAL_SAFETY,
+                "hal-watchdog" => prio::HAL_WATCHDOG,
+                "hal-maint" => prio::HAL_MAINT,
+                n if n.starts_with("hal-exec-") => prio::HAL_EXEC,
+                _ => return,
+            };
+            rt::set_current(name, s);
+        }))),
+        ..HalCoreOptions::default()
+    };
     let core = Arc::new(
         HalCore::start(backend, SystemClock::shared(), cfg, opts)
             .map_err(|e| anyhow::anyhow!("HAL core did not start: {e}"))?,
@@ -206,7 +220,10 @@ fn start_core<B: Backend>(
     // From here on, dropping `running` performs the shutdown sequence.
     let mut running =
         RunningHal { core: core.clone(), server: None, socket: socket.clone(), ext_socket: ext_socket.clone(), lock };
-    let builder = wire::server_builder().listener(&socket).ext_listener(&ext_socket);
+    let builder = wire::server_builder()
+        .listener(&socket)
+        .ext_listener(&ext_socket)
+        .dispatcher_sched(chibio_cq::rt::prio::HAL_DISPATCH);
     running.server = Some(
         wire::serve(builder, Arc::new(HalServer::new(core)))
             .with_context(|| format!("cannot serve the HAL on {} and {}", socket.display(), ext_socket.display()))?,

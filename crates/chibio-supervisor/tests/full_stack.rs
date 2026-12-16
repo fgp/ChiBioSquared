@@ -70,6 +70,14 @@ export("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectiona
 export("thermalized", #{ default: true, persist: false });
 "#;
 
+/// Spins in its handler while `spin.go` is set (not persisted: a resumed
+/// run doesn't spin again).
+const SPIN: &str = r#"
+export("go", #{ direction: "input", default: false, persist: false });
+on(every(1.0), "run");
+fn run(info) { while spin.go { } }
+"#;
+
 fn bin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_chibio-supervisor"))
         .parent()
@@ -128,6 +136,7 @@ fn make_library(dir: &Path) {
     std::fs::create_dir_all(dir.join("test")).unwrap();
     std::fs::write(dir.join("test/thermostat.rhai"), THERMOSTAT_STUB).unwrap();
     std::fs::write(dir.join("test/probe.rhai"), PROBE).unwrap();
+    std::fs::write(dir.join("test/spin.rhai"), SPIN).unwrap();
 }
 
 fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
@@ -177,6 +186,8 @@ struct Stack {
     extra: Vec<String>,
     /// The datalogger's commit interval (s).
     commit_interval: u32,
+    /// Further environment of the supervisor (inherited by its children).
+    env: Vec<(String, String)>,
 }
 
 impl Stack {
@@ -204,6 +215,7 @@ impl Stack {
             starts: 0,
             extra: Vec::new(),
             commit_interval: 1,
+            env: Vec::new(),
         }
     }
 
@@ -252,6 +264,7 @@ impl Stack {
             .args(&self.extra)
             .env("RUST_LOG", "info")
             .env("CHIBIO_COMMIT_INTERVAL", self.commit_interval.to_string())
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -1000,4 +1013,97 @@ fn the_manager_learns_the_reactors_and_is_restarted() {
     assert!(alive(m3));
     st.stop();
     assert!(!alive(m3), "the manager stops with the supervisor");
+}
+
+/// The thread of process `pid` named `name` (`/proc/<pid>/task/*/comm`).
+fn thread_of(pid: u32, name: &str) -> Option<i32> {
+    std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten().find_map(|e| {
+        let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
+        (comm.trim_end() == name).then(|| e.file_name().to_string_lossy().parse().ok())?
+    })
+}
+
+fn spin_status(r: &Rx) -> Option<chibio_api::control::ScriptStatus> {
+    r.status().ok()?.scripts.into_iter().find(|s| s.name == "spin")
+}
+
+/// An experiment with the spinning script on M0, switched on, not spinning.
+fn spin_experiment(st: &Stack) -> (Up, Rx) {
+    let l = st.reactors_up();
+    let up = Up { device_id: l[0].device_id.clone(), pid: l[0].pid };
+    let r0 = st.reactor(&up.device_id);
+    st.control_long()
+        .create_experiment(CreateExperiment {
+            name: "rt".into(),
+            confirm_time: None,
+            default_config: None,
+            members: vec![MemberSpec {
+                device: up.device_id.clone(),
+                scripts: vec![ScriptSpec { name: "spin".into(), path: "test/spin.rhai".into() }],
+                activate: vec![],
+            }],
+        })
+        .unwrap();
+    wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
+    r0.activate_script("spin").unwrap();
+    (up, r0)
+}
+
+/// WP14, the soft limit in the real reactor process (proposal 10): the
+/// reactor installs the budget; a `SIGXCPU` on a script thread (what the
+/// kernel sends at the soft limit; the host runs unprivileged, without real
+/// time) demotes it and the script's status shows it. The device run (as
+/// root) gets there by the kernel: `a_script_spinning_at_real_time_...`.
+#[test]
+fn a_script_thread_at_its_budget_is_demoted_and_shows_it() {
+    let mut st = Stack::new();
+    st.set_ntp(true);
+    st.start();
+    let (up, r0) = spin_experiment(&st);
+    let tid = wait_for("the script thread", Duration::from_secs(10), || thread_of(up.pid, "script:spin"));
+    assert_eq!(spin_status(&r0).map(|s| (s.rt_demotions, s.rt_demoted)), Some((0, false)));
+    // SAFETY: tgkill to a thread of a child of this test.
+    assert_eq!(unsafe { libc::syscall(libc::SYS_tgkill, up.pid as i32, tid, libc::SIGXCPU) }, 0);
+    wait_for("the demotion in the status", Duration::from_secs(10), || {
+        spin_status(&r0).filter(|s| s.rt_demotions == 1 && s.rt_demoted).map(|_| ())
+    });
+    assert!(alive(up.pid), "the reactor survives its soft limit");
+    wait_for("the demotion logged", Duration::from_secs(10), || {
+        st.log(1).contains("exceeded its real-time budget").then_some(())
+    });
+    st.stop();
+}
+
+/// WP14, the hard limit (proposal 10, 11): with the demotion off
+/// (`CHIBIO_RT_DEMOTION=0`), a script spinning at real-time priority is
+/// killed by the kernel at the hard `RLIMIT_RTTIME` limit (1 s); the
+/// supervisor restarts the reactor, the manager joins and resumes it; the
+/// non-real-time processes keep running meanwhile. Needs real-time
+/// priority (root): on the device,
+/// `full_stack-<hash> --ignored --test-threads=1 a_script_spinning`.
+#[test]
+#[ignore = "needs real-time priority (root): run on the device"]
+fn a_script_spinning_at_real_time_without_demotion_is_killed_at_the_hard_limit_and_resumed() {
+    let mut st = Stack::new();
+    st.env.push((chibio_cq::rt::ENV_DEMOTION.into(), "0".into()));
+    st.set_ntp(true);
+    st.start();
+    let (up, r0) = spin_experiment(&st);
+    let tid = wait_for("the script thread", Duration::from_secs(10), || thread_of(up.pid, "script:spin"));
+    assert_eq!(chibio_cq::rt::current_policy(tid).unwrap(), (libc::SCHED_FIFO, 20), "the script runs real time");
+    let (dl, mgr) = (st.datalogger_pid().unwrap(), st.manager_pid().unwrap());
+    set(&r0, "spin.go", Value::Bool(true));
+    wait_for("the reactor killed", Duration::from_secs(10), || (!alive(up.pid)).then_some(()));
+    wait_for("the SIGKILL logged", Duration::from_secs(10), || st.log(1).contains("signal 9").then_some(()));
+    let l = wait_for("M0 respawned", Duration::from_secs(30), || {
+        let l = st.reactors_up();
+        (l[0].pid != up.pid).then_some(l)
+    });
+    wait_for("M0 joined and resumed", Duration::from_secs(60), || running(&r0).then_some(()));
+    assert_eq!(spin_status(&r0).map(|s| s.state != chibio_api::control::ScriptState::Inactive), Some(true));
+    assert_eq!(var(&r0, "spin.go"), Some(PlainValue::Bool(false)), "a resumed run doesn't spin");
+    assert!(alive(l[0].pid));
+    assert_eq!((st.datalogger_pid(), st.manager_pid()), (Some(dl), Some(mgr)), "the non-RT processes kept running");
+    assert!(st.control().current_experiment().is_ok(), "the manager answers");
+    st.stop();
 }

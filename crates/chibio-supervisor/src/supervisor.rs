@@ -512,7 +512,8 @@ impl Supervisor {
     fn spawn_child(&self, name: &str, args: &[String]) -> std::io::Result<Proc> {
         let bin = self.cfg.bin_dir.join(name);
         tracing::info!("spawning {} {}", bin.display(), args.join(" "));
-        Proc::spawn(&bin, args, Some(self.pipe.read_fd()))
+        let own_session = matches!(name, "chibio-datalogger" | "chibio-manager");
+        Proc::spawn(&bin, args, Some(self.pipe.read_fd()), own_session)
     }
 
     fn hal_loop(self: Arc<Self>) {
@@ -1265,8 +1266,23 @@ fn short(d: &DeviceId) -> String {
     s[s.len().saturating_sub(6)..].to_string()
 }
 
+/// Spawns a supervisor thread. The monitoring threads run real time
+/// (proposal 10: below the HAL's dispatcher, above the reactors);
+/// `sup-publish` (the system state for the datalogger) and `sup-time` (it
+/// runs `timedatectl`) at normal priority.
 fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().name(name.to_string()).spawn(f).expect("spawning a supervisor thread");
+    let sched = match name {
+        "sup-publish" | "sup-time" => chibio_cq::rt::NORMAL,
+        _ => chibio_cq::rt::prio::SUPERVISOR,
+    };
+    let n = name.to_string();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _rt = chibio_cq::rt::enter(&n, sched);
+            f()
+        })
+        .expect("spawning a supervisor thread");
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,7 +1757,7 @@ mod tests {
             Arc::new(reactor_wire::SyncReactor::new(Arc::new(PingOnly))),
         )
         .unwrap();
-        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None).unwrap();
+        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None, false).unwrap();
         let pid = proc.pid();
         {
             let mut i = lock(&r.inner);

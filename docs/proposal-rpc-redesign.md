@@ -1862,6 +1862,25 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 * the kernel's RT throttle (`sched_rt_runtime_us`) stays, so sshd and the
   way out stay alive.
 
+**As implemented (WP14).** `chibio_cq::rt` (the table in `rt::prio`):
+HAL `hal-safety` FIFO 49, `hal-watchdog` 48, `hal-exec-*` 45, `hal-maint`
+44, `cq-dispatch` and the main thread (shutdown) 40; supervisor
+`cq-dispatch` and `sup-*` monitoring 35 (`sup-publish`, `sup-time`
+normal); reactor `cq-dispatch` 30, `adapters` and `coordinator` 28,
+`script-completions` and `script-monitor` 26, lane `lifecycle` and
+`shutdown` 22, lanes `api`, `measure` and `measure:*` 21, `script:*` 20
+under the budget (soft 20 ms, hard 1 s, re-promotion after 60 s). Every
+`cq-dispatch-ext`, the supervisor's `api` lane, the log writer, the pipe
+watcher and `rt-budget` run `SCHED_OTHER` nice 0; the datalogger and the
+manager are `SCHED_OTHER` nice 0 in sessions (autogroups) of their own.
+Real-time threads use `SCHED_RESET_ON_FORK`, so nothing inherits a
+real-time priority. `CHIBIO_RT=off` turns it all off; without the
+permission (an unprivileged process) the refusal is logged once and the
+process runs on at normal priority. A demoted thread other than a script
+thread gets its priority back the same way where it has a wait point of
+its own (dispatchers, lanes, `adapters`, `coordinator`,
+`script-completions`); others stay demoted, logged.
+
 ## 11. Failure modes and recovery
 
 | What fails | What happens | Recovery |
@@ -2503,9 +2522,9 @@ WP10 alongside both phases
   `manager/join/<device>`. WP13b3, WP13c.
 * The exact keys of `run/…` and `status/…` (how the status splits into
   parts, timer ids); WP13b2.
-* The `RLIMIT_RTTIME` budget and hard limit (e.g. 20 ms and 1 s; to be
-  measured, WP14), and the non-RT children's liveness timeout (60 s to
-  start).
+* The `RLIMIT_RTTIME` budget and hard limit (20 ms and 1 s since WP14;
+  to be measured on the device), and the non-RT children's liveness
+  timeout (60 s, unchanged by WP14; to be checked under RT load, WP9b).
 * The `history` page size (5000 points until V3 measures it).
 * One multi-call binary for the stack, if flash or RSS is tight (WP11b
   measures; the user decides).

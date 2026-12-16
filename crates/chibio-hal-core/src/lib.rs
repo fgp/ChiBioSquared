@@ -264,6 +264,24 @@ pub struct HalCoreOptions {
     pub scan_confirm_delay: Duration,
     /// Reported as `HalInfo::version`. Default: this crate's version.
     pub version: String,
+    /// Run by each core thread (`hal-watchdog`, `hal-exec-<slot>`,
+    /// `hal-safety`, `hal-maint`) when it starts, with its name: the HAL
+    /// binary sets the thread's real-time priority there (proposal 10).
+    /// Default: nothing.
+    pub thread_start: ThreadHook,
+}
+
+/// See [`HalCoreOptions::thread_start`].
+#[derive(Clone, Default)]
+pub struct ThreadHook(pub Option<ThreadStartFn>);
+
+/// The function of a [`ThreadHook`]: gets the thread's name.
+pub type ThreadStartFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl std::fmt::Debug for ThreadHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "ThreadHook(set)" } else { "ThreadHook(none)" })
+    }
 }
 
 impl Default for HalCoreOptions {
@@ -281,6 +299,7 @@ impl Default for HalCoreOptions {
             scan_confirm_probes: 2,
             scan_confirm_delay: Duration::from_millis(300),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            thread_start: ThreadHook::default(),
         }
     }
 }
@@ -911,15 +930,20 @@ pub struct HalCore<B: Backend> {
 /// registration, so virtual time cannot advance while the thread is starting.
 fn spawn(
     clock: &Arc<dyn Clock>,
+    hook: &ThreadHook,
     name: String,
     f: impl FnOnce() + Send + 'static,
 ) -> HalResult<JoinHandle<()>> {
     let hold = clock.hold();
     let c = clock.clone();
     let n = name.clone();
+    let hook = hook.0.clone();
     std::thread::Builder::new()
         .name(name.clone())
         .spawn(move || {
+            if let Some(h) = hook {
+                h(&n);
+            }
             let _p = c.participant(&n);
             drop(hold);
             f()
@@ -985,7 +1009,7 @@ impl<B: Backend> HalCore<B> {
         if inner.cfg.watchdog.enabled {
             let i = inner.clone();
             core.push_thread(
-                spawn(&inner.clock, "hal-watchdog".into(), move || {
+                spawn(&inner.clock, &inner.opts.thread_start, "hal-watchdog".into(), move || {
                     i.watchdog_loop()
                 })?,
                 false,
@@ -997,18 +1021,18 @@ impl<B: Backend> HalCore<B> {
             let ex = inner.execs[&s].clone();
             let c = inner.clock.clone();
             core.push_thread(
-                spawn(&inner.clock, format!("hal-exec-{s}"), move || ex.run(sb, c))?,
+                spawn(&inner.clock, &inner.opts.thread_start, format!("hal-exec-{s}"), move || ex.run(sb, c))?,
                 true,
             );
         }
         let i = inner.clone();
         core.push_thread(
-            spawn(&inner.clock, "hal-safety".into(), move || i.safety_loop())?,
+            spawn(&inner.clock, &inner.opts.thread_start, "hal-safety".into(), move || i.safety_loop())?,
             false,
         );
         let i = inner.clone();
         core.push_thread(
-            spawn(&inner.clock, "hal-maint".into(), move || {
+            spawn(&inner.clock, &inner.opts.thread_start, "hal-maint".into(), move || {
                 i.maintenance_loop()
             })?,
             false,

@@ -156,6 +156,7 @@ fn main() -> anyhow::Result<()> {
     install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the supervision.
     let _log = chibio_cq::logging::init("info");
+    chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
     let args = Args::parse();
     let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     let bin_dir = match args.bin_dir {
@@ -231,7 +232,10 @@ fn main() -> anyhow::Result<()> {
     let sup = Supervisor::new(cfg, SystemClock::shared())?;
     let socket_dir = sup.cfg.socket_dir.clone();
     let builder =
-        wire::server_builder().listener(wire::socket_path(&socket_dir)).ext_listener(wire::ext_socket_path(&socket_dir));
+        wire::server_builder()
+            .listener(wire::socket_path(&socket_dir))
+            .ext_listener(wire::ext_socket_path(&socket_dir))
+            .dispatcher_sched(chibio_cq::rt::prio::SUPERVISOR);
     let server = wire::serve(builder, Arc::new(SyncSupervisor::new(Arc::new(Served(sup.clone())))))
         .with_context(|| format!("serving in {} (is another supervisor running?)", socket_dir.display()))?;
     tracing::info!(paths = ?server.paths(), "serving");

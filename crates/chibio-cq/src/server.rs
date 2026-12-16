@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::codec;
 use crate::mono::MonoNs;
+use crate::rt::Sched;
 use crate::sock::{self, SendError};
 use crate::wire::{
     self, Hello, HelloReply, MAX_MESSAGE, Message, MsgKind, REPLY_HEADER, Refusal, RefuseReason, ReplyHeader,
@@ -30,8 +31,12 @@ use crate::wire::{
 /// turns to the next, so that one busy client can't starve the others.
 pub const READ_BATCH: usize = 16;
 /// A handler run on the dispatcher thread that takes longer than this is
-/// logged and counted ([`ServerStats::slow_handlers`]).
+/// counted ([`ServerStats::slow_handlers`]) and logged: the first at once,
+/// later ones in a summary per method at most once per
+/// [`SLOW_LOG_INTERVAL`].
 pub const SLOW_HANDLER: Duration = Duration::from_millis(5);
+/// How often a dispatcher logs its summary of slow handlers at most.
+pub const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// The most messages a [`Drain`] reads from one connection: what is queued
 /// on it, bounded, so a sender that keeps sending can't hold the drain.
 pub const DRAIN_LIMIT: usize = 4096;
@@ -193,6 +198,12 @@ pub trait Service: Send + Sync + 'static {
     /// may still be running. Must be quick, like an `Inline` handler.
     fn connection_closed(&self, conn: ConnId) {
         let _ = conn;
+    }
+
+    /// The name of method `command`, for logs. By default none.
+    fn method_name(&self, command: u16) -> Option<&'static str> {
+        let _ = command;
+        None
     }
 }
 
@@ -542,6 +553,7 @@ impl Lane {
                     if let Some(item) = q.items.pop_front() {
                         break item;
                     }
+                    crate::rt::before_block();
                     q = self.cv.wait(q).unwrap();
                 }
             };
@@ -574,6 +586,8 @@ struct Shared {
     instance_id: u64,
     pid: u32,
     lanes: HashMap<&'static str, Arc<Lane>>,
+    /// The scheduling of the lanes' threads (default normal).
+    lane_sched: HashMap<&'static str, Sched>,
     stream_buffer: usize,
     connections: AtomicUsize,
     accepted: AtomicU64,
@@ -610,6 +624,17 @@ struct Dispatcher {
     watches: HashMap<u64, (OwnedFd, OnHangup)>,
     /// Connections being drained now (nested drains skip them).
     draining: Vec<ConnId>,
+    /// Slow handlers not yet logged.
+    slow: std::cell::RefCell<SlowLog>,
+}
+
+/// Slow handlers on one dispatcher, summarised per method.
+#[derive(Default)]
+struct SlowLog {
+    /// When the last line was logged.
+    last: Option<Instant>,
+    /// Since then: count and longest per command.
+    pending: std::collections::BTreeMap<u16, (u64, Duration)>,
 }
 
 /// The outcome of one message: keep the connection or close it.
@@ -649,6 +674,7 @@ impl Dispatcher {
             buf: vec![0; MAX_MESSAGE + 1],
             watches: HashMap::new(),
             draining: Vec::new(),
+            slow: Default::default(),
         })
     }
 
@@ -657,6 +683,8 @@ impl Dispatcher {
         loop {
             let paused = self.shared.service.paused();
             let mut skipped = false;
+            self.log_slow(false);
+            crate::rt::before_block();
             // SAFETY: epoll_wait into a live buffer of `events.len()` entries.
             let n = unsafe { libc::epoll_wait(self.epfd.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
             if n < 0 {
@@ -814,6 +842,7 @@ impl Dispatcher {
     }
 
     fn close_all(&mut self) {
+        self.log_slow(true);
         let ids: Vec<u64> = self.conns.keys().copied().collect();
         for id in ids {
             self.remove(id);
@@ -1012,7 +1041,42 @@ impl Dispatcher {
         let took = start.elapsed();
         if took > SLOW_HANDLER {
             self.shared.slow_handlers.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(dispatcher = self.label, command, ?took, "handler on the dispatcher took longer than {SLOW_HANDLER:?}");
+            {
+                let mut s = self.slow.borrow_mut();
+                let e = s.pending.entry(command).or_default();
+                *e = (e.0 + 1, e.1.max(took));
+            }
+            self.log_slow(false);
+        }
+    }
+
+    /// Logs the slow handlers not yet logged: at once if nothing was logged
+    /// for [`SLOW_LOG_INTERVAL`] (or with `now`), else later. Every slow
+    /// handler is counted; on a loaded single core preemption alone makes
+    /// many of them (soak, 2026-12-16), so they are summarised.
+    fn log_slow(&self, now: bool) {
+        let mut s = self.slow.borrow_mut();
+        if s.pending.is_empty() || !(now || s.last.is_none_or(|t| t.elapsed() >= SLOW_LOG_INTERVAL)) {
+            return;
+        }
+        let since = s.last.map(|t| t.elapsed());
+        s.last = Some(Instant::now());
+        let list: Vec<String> = std::mem::take(&mut s.pending)
+            .into_iter()
+            .map(|(c, (n, max))| {
+                let name = self.shared.service.method_name(c).map_or_else(|| format!("#{c}"), str::to_owned);
+                format!("{name} {n}x (max {max:?})")
+            })
+            .collect();
+        drop(s);
+        match since {
+            None => tracing::warn!(dispatcher = self.label, "handler on the dispatcher took longer than {SLOW_HANDLER:?}: {}", list.join(", ")),
+            Some(d) => tracing::warn!(
+                dispatcher = self.label,
+                "handlers on the dispatcher that took longer than {SLOW_HANDLER:?} in the last {:.0} s: {}",
+                d.as_secs_f64(),
+                list.join(", ")
+            ),
         }
     }
 }
@@ -1031,6 +1095,8 @@ pub struct ServerBuilder {
     stack_buffer: usize,
     ext_buffer: usize,
     stream_buffer: usize,
+    dispatch_sched: Sched,
+    lane_sched: HashMap<&'static str, Sched>,
 }
 
 impl ServerBuilder {
@@ -1050,6 +1116,20 @@ impl ServerBuilder {
     /// Adds a lane: one thread `cq-lane-<name>` with a FIFO queue.
     pub fn lane(mut self, name: &'static str) -> Self {
         self.lanes.push(name);
+        self
+    }
+
+    /// The scheduling of `cq-dispatch` (default normal; `cq-dispatch-ext`
+    /// always runs at normal priority). Set by the thread itself
+    /// ([`crate::rt`]).
+    pub fn dispatcher_sched(mut self, s: Sched) -> Self {
+        self.dispatch_sched = s;
+        self
+    }
+
+    /// The scheduling of lane `name`'s thread (default normal).
+    pub fn lane_sched(mut self, name: &'static str, s: Sched) -> Self {
+        self.lane_sched.insert(name, s);
         self
     }
 
@@ -1109,6 +1189,7 @@ impl ServerBuilder {
             instance_id: random_u64(),
             pid: std::process::id(),
             lanes,
+            lane_sched: self.lane_sched,
             stream_buffer: self.stream_buffer,
             connections: AtomicUsize::new(0),
             accepted: AtomicU64::new(0),
@@ -1119,15 +1200,21 @@ impl ServerBuilder {
         for (&name, lane) in &shared.lanes {
             let lane = lane.clone();
             let sh = shared.clone();
-            let t = std::thread::Builder::new()
-                .name(format!("cq-lane-{name}"))
-                .spawn(move || lane.run(name, &*sh.service))?;
+            let sched = shared.lane_sched.get(name).copied().unwrap_or(crate::rt::NORMAL);
+            let t = std::thread::Builder::new().name(format!("cq-lane-{name}")).spawn(move || {
+                let _rt = crate::rt::enter(&format!("cq-lane-{name}"), sched);
+                lane.run(name, &*sh.service)
+            })?;
             server.lane_threads.push(t);
         }
         for (fd, label, buffer) in bound {
             let d = Dispatcher::new(shared.clone(), label, fd, buffer)?;
             let waker = d.waker.clone();
-            let t = std::thread::Builder::new().name(label.to_owned()).spawn(move || d.run())?;
+            let sched = if label == "cq-dispatch" { self.dispatch_sched } else { crate::rt::NORMAL };
+            let t = std::thread::Builder::new().name(label.to_owned()).spawn(move || {
+                let _rt = crate::rt::enter(label, sched);
+                d.run()
+            })?;
             server.dispatchers.push((t, waker));
         }
         Ok(server)
@@ -1213,6 +1300,8 @@ impl Server {
             stack_buffer: sock::CALL_BUFFER,
             ext_buffer: sock::STREAM_BUFFER,
             stream_buffer: sock::STREAM_BUFFER,
+            dispatch_sched: crate::rt::NORMAL,
+            lane_sched: HashMap::new(),
         }
     }
 

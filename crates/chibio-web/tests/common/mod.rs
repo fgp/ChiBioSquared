@@ -161,6 +161,8 @@ fn script_statuses(config: &RunConfig, decls: &std::collections::BTreeMap<String
                 timers: vec![],
                 last_run: None,
                 last_error: None,
+                rt_demotions: 0,
+                rt_demoted: false,
             }
         })
         .collect()
