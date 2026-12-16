@@ -603,3 +603,7 @@ timer. Restarted by deactivating and activating M3's chemostat (12:29).
 Fixed in `monitor/chemostat_test.rhai` for later runs (an early timer waits
 for the rest). The device was busy (load 4–5, another session's simulator
 stack). M3's data at 0.2 starts at 12:29.
+
+**15:35, run 23 ended** (device needed for the RPC hardware tests).
+- All reactors were switched off and the experiment deleted (408 MB).
+- Only the last 1000 records of M3 (about 13 min, idle 0.2) were saved first. They show no still-looking start, after either kind of stop. That is too short to say how M3 does at 0.2.
