@@ -588,6 +588,8 @@ its idle has become a stop; not checked.
 stuck: every edge of the pulse sweep, up to 25 a second, records a full
 sample), the other reactors about 73 k each (about 1.5 MB/h). With 572 MB
 free on the device, a long stuck episode fills the disk in about 12 h.
-Recording a full sample on every pulse edge needs a fix before stuck mode
-goes into use (e.g. no samples from `stir_override` changes, or the sweep
-not recorded per edge).
+The cause is the runtime, not the monitor: every successful handler run
+writes a sample of all recorded variables, and each pulse edge runs two
+handlers (the monitor sets `chemostat.stir_override`, the chemostat sets
+`hw.stir.level`). The user expects the RPC redesign to fix this; check
+again with it before stuck mode goes into use.
