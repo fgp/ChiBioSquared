@@ -852,7 +852,8 @@ pub enum StreamItem {
 pub enum FlushState {
     /// Everything read before the barrier is committed.
     Committed,
-    /// No checkpoint since the datalogger's start: nothing to commit.
+    /// No checkpoint of the device's coordinator since its state started
+    /// over (the datalogger's start, a restarted reactor): nothing written.
     NoState,
 }
 

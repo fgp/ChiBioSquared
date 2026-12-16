@@ -996,7 +996,9 @@ impl Board {
                 markers += 1;
             }
             if report.devices.len() < MAX_BOARD_DEVICES {
-                report.devices.insert(device.clone(), if d.has_state { FlushState::Committed } else { FlushState::NoState });
+                // `NoState` until the coordinator's checkpoint: before it nothing
+                // of the device is written (`plan`).
+                report.devices.insert(device.clone(), if d.writable { FlushState::Committed } else { FlushState::NoState });
             } else {
                 report.more += 1;
             }
