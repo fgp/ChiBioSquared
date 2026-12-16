@@ -184,9 +184,8 @@ tied to a stream connection). Needs a decision. (Web session, 2026-12-10.)
 `/reactors/{id}/state` and `/export/{file}` in
 `crates/chibio-web/src/api.rs` are not used by the UI (`chibioctl` uses
 the manager directly; WP13c removed `/health`, `/reactors`, `GET
-/variables` and the script routes);
-`Guarded::serialise` and the `serial` mutexes in `backend.rs` are unused.
-Remove them or document them as the HTTP API. (Post-merge review,
+/variables` and the script routes). Remove them or document them as the
+HTTP API. (Post-merge review,
 2026-12-10.)
 
 ### chibio-web: asset caching and typed API
