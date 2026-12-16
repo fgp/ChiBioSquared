@@ -76,11 +76,26 @@ In short:
    `monitor/protocols.rhai`, then the PWM-frequency sweep (last resort;
    everything but the stirrer off, prescale restored). Neither is in the
    monitor yet; stuck mode has no end and no alert of its own (open).
-3. **Stir slowly instead of stopping** (user's idea, open): the user
-   finds the lowest level at which the bar reliably keeps turning; then
-   compare measuring at that level with stopping. Needs a spin-up when
-   going up from the low level (HAL or chemostat).
-4. **Before merging:** the checklist above.
+3. **Idle instead of stopping** (done: `chemostat.stir_idle`; run 23).
+   Idling at 0.17 prevented still-looking starts on M0, M4 and M7 (0 of
+   about 2900 after idles, 34 after full stops). M3 began to stick after
+   idles too after 11 h; raised to 0.2 (result open). The lowest level at
+   which a bar keeps turning differs between reactors and may drift.
+4. **Auto-adjust the idle level** (user, 2026-12-16; waits for M3's
+   result at 0.2): after every still-looking start that followed an idle,
+   raise `chemostat.stir_idle` by 0.01; never above 0.25 (the level sweeps
+   saw settled-like readings up to about 0.3); a still-looking start at the
+   cap raises an alert (hardware). Never lowered within an experiment;
+   each experiment starts at the configured level. The monitor owns
+   `stir_idle` for this, as it owns `stir_override`. No down-step: with
+   idling there are no full stops to compare the readings with, and a
+   probe downwards costs stuck bars. Why it works (user): the magnets
+   couple bar and motor so strongly that the bar never slips; when stuck,
+   the *motor* stands still too. A pinned bar (static friction, pulled
+   down hard) holds the motor; a turning one only needs sliding friction.
+   So the bar can only stick when it stops, and a still-looking start after
+   an idle means it stopped during the idle: a higher idle is the remedy.
+5. **Before merging:** the checklist above.
 
 ## Freeing options and their risks
 
@@ -93,4 +108,5 @@ In short:
 | Reverse the stirrer | jolt the bar the other way | not possible: one low-side MOSFET, no H-bridge (Side board V1.3) |
 | PWM frequency sweep | may hit a mechanical resonance of fan and bar | changes all channels of the board at once, chip sleeps briefly, unknown fan behaviour; diagnostics tool `chibio-hal-diag pwm-sweep` exists, not yet tried on a stuck bar; last resort (plan 2) |
 | Move or tap the reactor | mechanical | needs a person; freed M4 once (run 3) |
-| Never stop (low level while measuring) | fewer starts from rest, where bars presumably stick | open (plan 5) |
+| Never stop (idle level while measuring) | no starts from rest, where bars stick | `stir_idle`; prevented sticking in run 23 where the level was high enough (plan 3, 4) |
+| Weaker coupling (spacer under the vial, larger gap) | the motor could slip and spin up, and the field catch the bar | hardware; untested idea |
