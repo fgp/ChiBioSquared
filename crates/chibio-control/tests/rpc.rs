@@ -53,15 +53,33 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn reactor_control_over_rpc_with_a_simulated_hal() {
+/// The reactor's wiring of this file's tests (see the module doc).
+struct Rig {
+    _dir: tempfile::TempDir,
+    sock_dir: std::path::PathBuf,
+    sim: chibio_sim::SimBackend,
+    hal_srv: chibio_cq::Server,
+    exps: ExperimentStore,
+    e: chibio_api::data::ExperimentFile,
+    ds: Arc<Datalogger>,
+    ds_srv: chibio_cq::Server,
+    c: Arc<Coordinator>,
+    srv: chibio_cq::Server,
+    client: ReactorClient,
+    id: chibio_api::ids::DeviceId,
+}
+
+/// The wiring, with `files` (`(name, source)`) in the script library.
+fn rig(files: &[(&str, &str)]) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let sock_dir = dir.path().join("sock");
     let data_dir = dir.path().join("data");
     // The library the experiment's copy is made from.
     let library = dir.path().join("library");
     std::fs::create_dir(&library).unwrap();
-    std::fs::write(library.join("probe.rhai"), PROBE).unwrap();
+    for (name, src) in files {
+        std::fs::write(library.join(name), src).unwrap();
+    }
     let clock: Arc<dyn Clock> = SystemClock::shared();
     let sim = SimBuilder::new(clock.clone()).seed(3).first_n(1).build();
     sim.set_temp(Slot::M0, 25.0);
@@ -114,6 +132,12 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     assert!(reactor_wire::socket_path(&sock_dir, &id).exists());
     let client = ReactorClient::new(reactor_wire::ext_socket_path(&sock_dir, &id), "test");
 
+    Rig { _dir: dir, sock_dir, sim, hal_srv, exps, e, ds, ds_srv, c, srv, client, id }
+}
+
+#[test]
+fn reactor_control_over_rpc_with_a_simulated_hal() {
+    let Rig { _dir, sock_dir, sim, hal_srv, exps, e, ds, ds_srv, c, srv, client, id } = rig(&[("probe.rhai", PROBE)]);
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Idle);
     let generation = 0x5eed_u64 << 40;
     let experiment = ExperimentRef {
@@ -181,6 +205,61 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     drop(c);
     flush();
     assert_eq!(state(&DbReader::open(&db_path).unwrap())["var/probe.n"].as_scalar().unwrap().as_f64().unwrap(), n);
+    ds_srv.shutdown();
+    ds.shutdown_committer();
+    hal_srv.shutdown();
+}
+
+/// The thread of this process named `name` (`/proc/self/task/*/comm`).
+fn thread_named(name: &str) -> i32 {
+    let found = std::fs::read_dir("/proc/self/task").unwrap().flatten().find_map(|e| {
+        let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
+        (comm.trim_end() == name).then(|| e.file_name().to_string_lossy().parse().ok())?
+    });
+    found.unwrap_or_else(|| panic!("no thread named {name}"))
+}
+
+/// On the device (root), with the reactor's real-time setting
+/// (`rt::Budget::THROTTLE`): the `lifecycle` lane runs at normal priority,
+/// the other lanes real time; a join of the largest library script
+/// (`std/legacy_control.rhai`, compiled and loaded twice per join) through
+/// the lane doesn't run into the 1 s real-time limit. Run with
+/// `rpc-<hash> --ignored --test-threads=1 --nocapture`.
+#[test]
+#[ignore = "needs real-time priority (root): run on the device"]
+fn a_join_of_the_largest_library_script_runs_at_normal_priority() {
+    use chibio_cq::rt;
+    const SRC: &str = include_str!("../../../scripts/std/legacy_control.rhai");
+    rt::init(rt::Mode::On);
+    rt::install_budget(rt::Budget::THROTTLE).unwrap();
+    let Rig { _dir, sock_dir: _, sim: _, hal_srv, exps, e, ds, ds_srv, c, srv, client, id: _ } =
+        rig(&[("legacy_control.rhai", SRC)]);
+    let lifecycle = rt::current_policy(thread_named("cq-lane-lifecyc")).unwrap();
+    let api = rt::current_policy(thread_named("cq-lane-api")).unwrap();
+    let experiment = ExperimentRef {
+        folder: e.folder.clone(),
+        path: exps.layout().experiment_dir(&e.folder).to_string_lossy().into_owned(),
+        name: e.name.clone(),
+    };
+    let sha256 = chibio_control::storage::sha256_hex(SRC.as_bytes());
+    let t0 = Instant::now();
+    let r = client.join(JoinRequest {
+        experiment,
+        generation: 0x5eed_u64 << 40,
+        scripts: vec![ScriptRow { name: "legacy_control".into(), path: "legacy_control.rhai".into(), sha256 }],
+        activate: vec![],
+    });
+    let took = t0.elapsed();
+    let phase = client.lifecycle_state().unwrap().phase;
+    rt::init(rt::Mode::Off);
+    eprintln!("lifecycle lane {lifecycle:?}, api lane {api:?}; join of legacy_control.rhai: {took:?}, {r:?}, {phase:?}");
+    assert_eq!(lifecycle.0, libc::SCHED_OTHER);
+    assert_eq!(api, (libc::SCHED_FIFO, 30), "needs real-time priority (root)");
+    r.unwrap();
+    assert_eq!(phase, LifecyclePhase::Loaded);
+    srv.shutdown();
+    c.shutdown();
+    drop(c);
     ds_srv.shutdown();
     ds.shutdown_committer();
     hal_srv.shutdown();

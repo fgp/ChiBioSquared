@@ -124,7 +124,7 @@ fn install_panic_hook() {
 /// Blocks until SIGTERM/SIGINT. The main thread then runs the shutdown
 /// (all-off) at the HAL's real-time priority.
 fn wait_for_signal() {
-    chibio_cq::rt::enter_thread("main", chibio_cq::rt::prio::HAL);
+    chibio_cq::rt::set_current("main", chibio_cq::rt::prio::HAL);
     while SIGNALS.load(Ordering::SeqCst) == 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -174,7 +174,7 @@ fn main() -> std::process::ExitCode {
     let log = chibio_cq::logging::init(&cli.log_level);
     // Real time with the budget (proposal 10), before any thread goes real
     // time.
-    chibio_cq::rt::init_realtime();
+    chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
     install_panic_hook();
     install_signal_handlers();
     let code = match run(cli) {

@@ -158,7 +158,7 @@ fn main() -> anyhow::Result<()> {
     let _log = chibio_cq::logging::init("info");
     // Real time with the budget (proposal 10), before any thread goes real
     // time.
-    chibio_cq::rt::init_realtime();
+    chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
     let args = Args::parse();
     let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     let bin_dir = match args.bin_dir {

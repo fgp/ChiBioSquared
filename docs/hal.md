@@ -1402,11 +1402,10 @@ switching everything off.
 supervisor's 35 and the reactors' 30): `hal-safety`, `hal-watchdog`, the
 executors, `hal-maint`, `cq-dispatch` and, at shutdown, the main thread.
 All of them sit at the one priority; the other threads run at normal
-priority. Early in `main` the process sets `RLIMIT_RTTIME` (soft 20 ms, hard
-1 s): a thread that runs 20 ms without blocking is demoted to `SCHED_OTHER`
-and promoted again at its next wait, not before a minute has passed; at the
-hard limit the kernel kills the process (a HAL crash, handled like any
-other). `CHIBIO_RT=off` turns all this off; without the permission the
+priority. Early in `main` the process sets `RLIMIT_RTTIME` (soft = hard =
+1 s, no `SIGXCPU` handler): a real-time thread that runs 1 s without
+blocking kills the process. Such a spin is a bug in our code, and the
+crash is the tested recovery (a HAL crash, handled like any other). `CHIBIO_RT=off` turns all this off; without the permission the
 process runs at normal priority. The allocator is mimalloc, because the
 libc of the device build spins on a lock that a real-time thread can
 never get while a lower thread holds it (design.md). `hal-safety`

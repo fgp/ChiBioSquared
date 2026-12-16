@@ -269,30 +269,6 @@ pub struct HalCoreOptions {
     /// binary sets the thread's real-time priority there (proposal 10).
     /// Default: nothing.
     pub thread_start: ThreadHook,
-    /// Run by those threads just before they block for their next piece of
-    /// work (the waits of their loops): the HAL binary gives a thread that
-    /// was demoted for exceeding its real-time budget its priority back
-    /// there (proposal 10). Default: nothing.
-    pub before_wait: WaitHook,
-}
-
-/// See [`HalCoreOptions::before_wait`].
-#[derive(Clone, Default)]
-pub struct WaitHook(pub Option<Arc<dyn Fn() + Send + Sync>>);
-
-impl WaitHook {
-    /// Runs the hook, if set.
-    pub fn call(&self) {
-        if let Some(f) = &self.0 {
-            f();
-        }
-    }
-}
-
-impl std::fmt::Debug for WaitHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() { "WaitHook(set)" } else { "WaitHook(none)" })
-    }
 }
 
 /// See [`HalCoreOptions::thread_start`].
@@ -324,7 +300,6 @@ impl Default for HalCoreOptions {
             scan_confirm_delay: Duration::from_millis(300),
             version: env!("CARGO_PKG_VERSION").to_string(),
             thread_start: ThreadHook::default(),
-            before_wait: WaitHook::default(),
         }
     }
 }
@@ -1048,9 +1023,8 @@ impl<B: Backend> HalCore<B> {
         for (s, sb) in backends {
             let ex = inner.execs[&s].clone();
             let c = inner.clock.clone();
-            let w = inner.opts.before_wait.clone();
             core.push_thread(
-                spawn(&inner.clock, &inner.opts.thread_start, format!("hal-exec-{s}"), move || ex.run(sb, c, w))?,
+                spawn(&inner.clock, &inner.opts.thread_start, format!("hal-exec-{s}"), move || ex.run(sb, c))?,
                 true,
             );
         }

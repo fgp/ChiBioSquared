@@ -7,9 +7,9 @@
 //! test puts the two side by side on one CPU: a `SCHED_FIFO` thread that
 //! allocates every millisecond next to a `SCHED_OTHER` thread that
 //! allocates continuously; the `SCHED_FIFO` thread's CPU time must stay
-//! small. A budget (`RLIMIT_RTTIME`, soft limit 500 ms) demotes the thread
-//! if it spins, so that a failure ends the test instead of holding the CPU
-//! (the kernel's RT throttle is the next backstop).
+//! small. The HAL's limit (`RLIMIT_RTTIME`, 1 s, [`rt::Budget::KILL`])
+//! kills the test if the thread spins, so that a failure ends the test
+//! instead of holding the CPU.
 //!
 //! Needs real-time priority (root): on the device,
 //! `alloc_livelock-<hash> --ignored --test-threads=1`. It passes with
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chibio_cq::rt::{self, BudgetConfig, Sched, ThreadBudget};
+use chibio_cq::rt::{self, Sched};
 
 /// How long the real-time thread runs.
 const RUN: Duration = Duration::from_secs(3);
@@ -54,13 +54,7 @@ fn pin_to_cpu0() {
 fn a_fifo_thread_allocating_next_to_a_busy_allocator_does_not_spin() {
     pin_to_cpu0();
     rt::init(rt::Mode::On);
-    rt::install_budget(BudgetConfig {
-        soft: Duration::from_millis(500),
-        hard: Duration::from_secs(5),
-        repromote_after: Duration::from_secs(3600),
-        demote: true,
-    })
-    .unwrap();
+    rt::install_budget(rt::Budget::KILL).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     // SCHED_OTHER (as the test thread that creates it): allocates
@@ -79,10 +73,8 @@ fn a_fifo_thread_allocating_next_to_a_busy_allocator_does_not_spin() {
         n
     });
     let Sched::Fifo(prio) = rt::prio::HAL else { unreachable!() };
-    let budget = ThreadBudget::new("fifo-alloc");
-    let b2 = budget.clone();
     let fifo = std::thread::spawn(move || {
-        let _a = rt::attach(&b2, rt::prio::HAL);
+        rt::set_current("fifo-alloc", rt::prio::HAL);
         let policy = rt::current_policy(0).unwrap();
         let cpu0 = thread_cpu();
         let t0 = Instant::now();
@@ -100,10 +92,8 @@ fn a_fifo_thread_allocating_next_to_a_busy_allocator_does_not_spin() {
     stop.store(true, Ordering::Relaxed);
     let busy_allocs = busy.join().unwrap();
     eprintln!(
-        "FIFO thread: {rounds} rounds, CPU {cpu:?}, demotions {}; busy thread: {busy_allocs} allocations",
-        budget.demotions()
+        "FIFO thread: {rounds} rounds, CPU {cpu:?}; busy thread: {busy_allocs} allocations"
     );
     assert_eq!(policy, (libc::SCHED_FIFO, i32::from(prio)), "needs real-time priority (root)");
-    assert_eq!(budget.demotions(), 0, "the FIFO thread ran 500 ms without blocking: it spun in the allocator");
     assert!(cpu < MAX_CPU, "the FIFO thread used {cpu:?} of CPU in {RUN:?}: it spun in the allocator");
 }

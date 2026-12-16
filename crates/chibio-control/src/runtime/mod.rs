@@ -233,6 +233,7 @@ impl Env {
             extend: None,
             #[cfg(test)]
             extend: Some(register_test_block),
+            throttle: Some(throttle),
         });
         Arc::new(Env {
             script,
@@ -249,6 +250,20 @@ impl Env {
             wedged: e.wedged,
             paused: AtomicBool::new(false),
         })
+    }
+}
+
+/// The scripts' progress callback (between two Rhai operations, no lock
+/// held): a script thread that ran its real-time budget (50 ms) without a
+/// pause sleeps 1 s here (proposal 10, [`chibio_cq::rt::throttle_point`]).
+fn throttle(script: &str) {
+    if let Some(n) = chibio_cq::rt::throttle_point() {
+        tracing::warn!(
+            script,
+            "ran {:?} at real-time priority without a pause: paused for {:?} ({n} time(s) so far)",
+            chibio_cq::rt::Budget::THROTTLE.soft,
+            chibio_cq::rt::THROTTLE_PAUSE
+        );
     }
 }
 

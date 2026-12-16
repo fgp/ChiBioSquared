@@ -116,7 +116,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     // Real time (proposal 10): the budget before any thread goes real time
     // (`SIGXCPU`'s default action would kill the process at the soft limit).
-    chibio_cq::rt::init_realtime();
+    chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::THROTTLE);
     let device =
         DeviceId::new(args.device.clone()).map_err(|e| anyhow::anyhow!("--device: {e}"))?;
     let socket_dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
@@ -182,7 +182,7 @@ fn main() -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("shutdown".into())
         .spawn(move || {
-            let _rt = chibio_cq::rt::enter("shutdown", chibio_cq::rt::prio::REACTOR);
+            chibio_cq::rt::set_current("shutdown", chibio_cq::rt::prio::REACTOR);
             // Stop serving first (a lane busy with a measurement is waited
             // for, within the bound below), then the coordinator's shutdown.
             server.shutdown();
@@ -216,7 +216,7 @@ fn main() -> anyhow::Result<()> {
     let c = coordinator.clone();
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let _ = std::thread::Builder::new().name("release".into()).spawn(move || {
-        let _rt = chibio_cq::rt::enter("release", chibio_cq::rt::prio::REACTOR);
+        chibio_cq::rt::set_current("release", chibio_cq::rt::prio::REACTOR);
         c.release_all();
         let _ = tx.send(());
     });
