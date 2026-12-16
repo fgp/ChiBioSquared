@@ -140,6 +140,16 @@ Decided against: manual heater, authentication, multi-point OD
 calibration, device characterisation in the UI. (UI redesign §3,
 2026-12-09.)
 
+### Web UI: script editor
+
+A script editor in the web UI (User, 2026-12-16): write and change control
+scripts in the browser, with syntax highlighting, and the check a load does
+(compile and top level, as `chibioctl script test` and the reactor's
+`validate`) before saving, with the error line and column. It saves to the
+script library (or the experiment's folder for an inline script) through the
+manager: script sources never travel on the command queue, only paths and
+hashes. It covers the "custom inline scripts (upload or paste)" item above.
+
 ### Web UI: structure clean-up
 Two clock-difference blocks (`main.js:44-55`, `pages/experiments.js:105-141`),
 two rename fields with different lengths (`pages/reactor.js:34`,
@@ -196,6 +206,16 @@ fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 (Concurrency fix review, C17 web row, 2026-12-09.)
 
 ## Control API and backend
+
+### `chibioctl`: the datalogger's raw stream
+
+`chibioctl --json watch` (no device, no prefix) prints every item of the
+manager's window unfiltered: the state per checkpoint, records, history
+rows, system, presence, datalogger up/down. The datalogger's own stream as
+it is on the wire (values before their checkpoint, the checkpoint items,
+`connection`, `reset`, `committed`) is not reachable (User, 2026-12-16).
+A debugging mode, e.g. `chibioctl stream --raw`, could relay it through the
+manager (clients only talk to the manager), one JSON line per item.
 
 ### Reboot the device when nothing else helps
 The supervisor could reboot the device (a) when the bus has been unusable for
