@@ -19,10 +19,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use chibio_api::control::{ControlError, LifecycleState, MeasureResult, PingInfo, ReactorControl, ReactorStatus};
+use chibio_api::control::{ControlError, LifecycleState, MeasureResult, PingInfo, ReactorControl};
 use chibio_api::ids::DeviceId;
 use chibio_api::stream::PlainValue;
-use chibio_api::vars::{Value, VarSnapshot};
+use chibio_api::vars::Value;
 use chibio_cq::service::{Call, Reply, answer_sync};
 use chibio_cq::services::reactor::{self as wire, Ops};
 
@@ -54,12 +54,6 @@ impl Ops for Served {
     fn ping(&self, call: Call<wire::ping::Request>, reply: R<PingInfo>) {
         answer_sync(call, reply, |_| self.0.ping())
     }
-    fn status(&self, call: Call<wire::status::Request>, reply: R<ReactorStatus>) {
-        answer_sync(call, reply, |_| self.0.status())
-    }
-    fn variables(&self, call: Call<wire::variables::Request>, reply: R<VarSnapshot>) {
-        answer_sync(call, reply, |_| self.0.variables())
-    }
     fn lifecycle_state(&self, call: Call<wire::lifecycle_state::Request>, reply: R<LifecycleState>) {
         answer_sync(call, reply, |_| self.0.lifecycle_state())
     }
@@ -74,9 +68,6 @@ impl Ops for Served {
     }
     fn manual_keepalive(&self, call: Call<wire::manual_keepalive::Request>, reply: R<Vec<String>>) {
         answer_sync(call, reply, |a| self.0.manual_keepalive(&a.session))
-    }
-    fn script_state(&self, call: Call<wire::script_state::Request>, reply: R<chibio_cq::services::prelude::JsonMap>) {
-        answer_sync(call, reply, |a| self.0.script_state(&a.script))
     }
     fn join(&self, call: Call<wire::join::Request>, reply: R<()>) {
         let by = call.deadline_instant();

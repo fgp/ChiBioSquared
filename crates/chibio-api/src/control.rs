@@ -18,12 +18,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{ExperimentFile, Record};
 use crate::hal::{
-    DeviceState, DeviceSummary, HalError, HalHealth, HalInfo, LedVersion, ReactorState, Spectrum, SpectrumRequest, Temperatures,
+    DeviceState, DeviceSummary, HalError, LedVersion, ReactorState, Spectrum, SpectrumRequest, Temperatures,
 };
 use crate::ids::{Band, DeviceId, ManualSession, Output, Slot};
 use crate::safety::HeaterLock;
 use crate::time::TimeStatus;
-use crate::vars::{VarMeta, VarName, VarSnapshot, Value, VarType};
+use crate::vars::{VarMeta, VarName, Value, VarType};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -383,7 +383,7 @@ pub struct CheckpointInfo {
     pub at: EpochMs,
 }
 
-/// Result of [`ReactorControl::status`]: cheap, served from memory.
+/// The status of a reactor process: the coordinator publishes it as `status/…` keys (one per part; proposal 5.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorStatus {
     pub device_id: DeviceId,
@@ -478,6 +478,45 @@ pub struct HistoryRange {
     /// (committed or not). Live records (the datalogger's stream) with a higher
     /// `seq` continue the series exactly.
     pub last_seq: u64,
+}
+
+/// Most points (summed over the series) in one page of the manager's
+/// `history` (proposal 6.6; 5000 until V3 measures it).
+pub const HISTORY_PAGE_POINTS: u32 = 5000;
+
+/// Where the next page of a `history` query starts (proposal 6.6): the
+/// first page's bucket grid and `last_seq`, and the first bucket of the
+/// next page. Pass it back unchanged, with the same query.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    /// The grid: the whole query's range and bucket count.
+    pub from_t_exp: f64,
+    pub to_t_exp: f64,
+    pub max_points: u32,
+    /// The first page's `last_seq`: no page includes a later row.
+    pub last_seq: u64,
+    /// The next page's first bucket.
+    pub bucket: u32,
+}
+
+/// One page of the manager's `history`: the points of buckets
+/// `[bucket, next.bucket)` of the grid (`range.from_t_exp`,
+/// `range.to_t_exp`, `range.bucket_s` are the whole query's), filled
+/// forward; `next` is `None` on the last page. `range.last_seq` is the
+/// same on every page of a query: `watch_next` continues after it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub range: HistoryRange,
+    pub next: Option<HistoryCursor>,
+}
+
+/// The answer of the manager's `query` (6.5): column names and rows, each
+/// value as JSON (integers, reals, text; blobs as arrays of bytes; NULL as
+/// `null`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
 }
 
 /// One value of a variable at a time, from a `sample` record
@@ -661,13 +700,6 @@ pub trait ReactorControl: Send + Sync {
     /// Liveness (used by the supervisor's periodic ping).
     fn ping(&self) -> ControlResult<PingInfo>;
 
-    /// Status snapshot (lifecycle, scripts, HAL state). Served from memory.
-    fn status(&self) -> ControlResult<ReactorStatus>;
-
-    /// All variables with metadata, owners and values (one consistent
-    /// snapshot).
-    fn variables(&self) -> ControlResult<VarSnapshot>;
-
     /// Sets any key of the reactor's keyed state (proposal 5.1; a
     /// debugging aid), ignoring direction and owner: a variable
     /// (`var/<name>`, validated by type and range), a script field
@@ -718,9 +750,6 @@ pub trait ReactorControl: Send + Sync {
     /// gets fewer knows it lost them. Urgent: not dropped for a passed
     /// deadline.
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>>;
-
-    /// Committed `state` map of a script (read-only, for debugging).
-    fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>>;
 
     /// The reactor's phase, experiment and generation (proposal 8), from
     /// a snapshot under a leaf lock: never waits for a lifecycle call.
@@ -805,23 +834,6 @@ pub struct ReactorEntry {
     pub socket: String,
     /// Last known lifecycle (from the last ping/status), if any.
     pub run_state: Option<RunState>,
-}
-
-/// Overall system health, as the supervisor publishes it to the
-/// datalogger (phase A's `publish_system`; no longer a call).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SystemHealth {
-    pub hal_process: ProcessState,
-    /// `None` if the HAL is unreachable. All pages in one (`next` is `None`).
-    pub hal: Option<HalHealth>,
-    /// What the HAL is (backend, version, start time, safety limits);
-    /// `None` if the HAL is unreachable.
-    pub hal_info: Option<HalInfo>,
-    pub reactors: Vec<ReactorEntry>,
-    pub time: TimeStatus,
-    pub experiment: Option<ExperimentInfo>,
-    pub supervisor_uptime_s: f64,
-    pub version: String,
 }
 
 // ---------------------------------------------------------------------------

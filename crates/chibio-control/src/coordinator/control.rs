@@ -20,6 +20,25 @@ use super::Coordinator;
 use crate::runtime::ScriptKey;
 use crate::store::Writer;
 
+/// In-process reads (tests, `chibio-script-test`): no longer calls of the
+/// reactor's table (proposal 6.6: clients read the manager's `state`).
+impl Coordinator {
+    /// The status as the `status/…` keys publish it, as one struct.
+    pub fn status(&self) -> ControlResult<ReactorStatus> {
+        Ok(self.inner.status_now())
+    }
+
+    /// Every variable with its metadata and value.
+    pub fn variables(&self) -> ControlResult<VarSnapshot> {
+        Ok(self.inner.store.snapshot())
+    }
+
+    /// A script's committed `state` map.
+    pub fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
+        self.inner.host.script_state(script)
+    }
+}
+
 impl ReactorControl for Coordinator {
     fn ping(&self) -> ControlResult<PingInfo> {
         let i = &self.inner;
@@ -35,13 +54,7 @@ impl ReactorControl for Coordinator {
         })
     }
 
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        Ok(self.inner.status_now())
-    }
 
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        Ok(self.inner.store.snapshot())
-    }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
         self.inner.manual_set(session, name, value)
     }
@@ -56,13 +69,6 @@ impl ReactorControl for Coordinator {
 
     fn release_manual(&self, session: &ManualSession, resource: &str) -> ControlResult<()> {
         self.inner.release_manual(session, resource)
-    }
-
-    fn script_state(
-        &self,
-        script: &str,
-    ) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
-        self.inner.host.script_state(script)
     }
 
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {

@@ -145,7 +145,6 @@ fn every_fixture_round_trips_through_messagepack() {
     rt(&experiment_info(true));
     rt(&Some(experiment_info(false)));
     rt(&reactor_entries());
-    rt(&system_health());
     rt(&fault_spec());
     rt(&active_fault());
     rt(&sim_snapshot(&m0()));
@@ -344,10 +343,6 @@ fn reactor_every_method() {
     let client = ReactorClient::new(&path, "test");
 
     assert_eq!(client.ping().unwrap(), ping_info());
-    for expected in status_variants() {
-        assert_eq!(client.status().unwrap(), expected);
-    }
-    assert_eq!(client.variables().unwrap(), var_snapshot());
     assert_eq!(client.lifecycle_state().unwrap(), lifecycle_state());
     for v in [Value::Float(0.1 + 0.2), Value::Float(3.0), Value::Int(-7), Value::Bool(true), Value::String("sträng \"q\"".into())] {
         let v = chibio_api::stream::PlainValue::from(v);
@@ -357,7 +352,6 @@ fn reactor_every_method() {
     assert_eq!(client.manual_set(&sess, &vn("hw.heater.duty"), Value::Float(0.2)).unwrap(), Value::Float(0.2));
     assert_eq!(client.manual_keepalive(&sess).unwrap(), vec!["heater".to_string()]);
     client.release_manual(&sess, "heater").unwrap();
-    assert_eq!(client.script_state("thermostat").unwrap(), script_state_map());
     client.join(join_request()).unwrap();
     client.resume(resume_chunk()).unwrap();
     client.run(RunRequest { experiment: "2026-12-08_test".into(), generation: u64::MAX - 3, chunks: 3 }).unwrap();
@@ -371,8 +365,6 @@ fn reactor_every_method() {
 
     let calls = fake.beh.calls();
     let mut expect = vec!["ping".to_string()];
-    expect.extend(std::iter::repeat_n("status".to_string(), status_variants().len()));
-    expect.push("variables".into());
     expect.push("lifecycle_state".into());
     expect.push("set_value var/thermostat.target Float(0.30000000000000004)".into());
     assert_eq!(calls[..expect.len()], expect[..]);

@@ -78,12 +78,6 @@ impl ReactorControl for ReactorClient {
     fn ping(&self) -> ControlResult<PingInfo> {
         domain(self.client.ping(None))
     }
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        domain(self.client.status(None))
-    }
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        domain(self.client.variables(None))
-    }
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
         domain(self.client.lifecycle_state(None))
     }
@@ -98,9 +92,6 @@ impl ReactorControl for ReactorClient {
     }
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>> {
         domain(self.client.manual_keepalive(session.clone(), None))
-    }
-    fn script_state(&self, script: &str) -> ControlResult<JsonMap> {
-        domain(self.client.script_state(script.to_string(), None))
     }
     fn join(&self, request: JoinRequest) -> ControlResult<()> {
         domain(self.client.join(request, None))
@@ -150,12 +141,6 @@ impl Ops for SyncReactor {
     fn ping(&self, call: Call<ping::Request>, reply: R<PingInfo>) {
         answer_sync(call, reply, |_| self.inner.ping())
     }
-    fn status(&self, call: Call<status::Request>, reply: R<ReactorStatus>) {
-        answer_sync(call, reply, |_| self.inner.status())
-    }
-    fn variables(&self, call: Call<variables::Request>, reply: R<VarSnapshot>) {
-        answer_sync(call, reply, |_| self.inner.variables())
-    }
     fn lifecycle_state(&self, call: Call<lifecycle_state::Request>, reply: R<LifecycleState>) {
         answer_sync(call, reply, |_| self.inner.lifecycle_state())
     }
@@ -170,9 +155,6 @@ impl Ops for SyncReactor {
     }
     fn manual_keepalive(&self, call: Call<manual_keepalive::Request>, reply: R<Vec<String>>) {
         answer_sync(call, reply, |a| self.inner.manual_keepalive(&a.session))
-    }
-    fn script_state(&self, call: Call<script_state::Request>, reply: R<JsonMap>) {
-        answer_sync(call, reply, |a| self.inner.script_state(&a.script))
     }
     fn join(&self, call: Call<join::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.join(a.request))

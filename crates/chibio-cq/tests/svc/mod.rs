@@ -542,18 +542,6 @@ pub fn reactor_entries() -> Vec<ReactorEntry> {
         .collect()
 }
 
-pub fn system_health() -> SystemHealth {
-    SystemHealth {
-        hal_process: ProcessState::Running { pid: 100 },
-        hal: Some(hal_health()),
-        hal_info: Some(hal_info()),
-        reactors: reactor_entries(),
-        time: time_status(),
-        experiment: Some(experiment_info(true)),
-        supervisor_uptime_s: 99.5,
-        version: "0.1.0".into(),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Fake behaviour (shared by the three fakes)
@@ -779,16 +767,6 @@ impl ReactorControl for FakeReactorControl {
         }
         Ok(ping_info())
     }
-    fn status(&self) -> ControlResult<ReactorStatus> {
-        self.beh.enter("status".into())?;
-        let v = status_variants();
-        let n = self.status_counter.fetch_add(1, Ordering::SeqCst);
-        Ok(v[n % v.len()].clone())
-    }
-    fn variables(&self) -> ControlResult<VarSnapshot> {
-        self.beh.enter("variables".into())?;
-        Ok(var_snapshot())
-    }
     fn lifecycle_state(&self) -> ControlResult<LifecycleState> {
         self.beh.enter("lifecycle_state".into())?;
         Ok(lifecycle_state())
@@ -807,10 +785,6 @@ impl ReactorControl for FakeReactorControl {
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>> {
         self.beh.enter(format!("manual_keepalive {session}"))?;
         Ok(vec!["heater".into()])
-    }
-    fn script_state(&self, script: &str) -> ControlResult<serde_json::Map<String, serde_json::Value>> {
-        self.beh.enter(format!("script_state {script}"))?;
-        Ok(script_state_map())
     }
     fn join(&self, request: JoinRequest) -> ControlResult<()> {
         self.beh.enter(format!("join {request:?}"))

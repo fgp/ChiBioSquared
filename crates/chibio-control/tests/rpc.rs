@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::{
     ExperimentRef, JoinRequest, LifecyclePhase, MeasureRequest, MeasureResult, ReactorControl, RunRequest,
-    RunState, ScriptRow,
+    ScriptRow,
 };
 use chibio_api::data::RecordBody;
 use chibio_api::hal::{Controller, HalConfig, WatchdogConfig};
@@ -132,7 +132,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         .unwrap();
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Loaded);
     client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0 }).unwrap();
-    assert_eq!(client.status().unwrap().run_state, RunState::Running);
+    assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Running);
     wait_for("three runs", || {
         c.store().get_f64("probe.n").unwrap_or(0.0) >= 3.0
     });

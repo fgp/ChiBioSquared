@@ -178,11 +178,6 @@ macro_rules! reactor_methods {
             }
             /// Liveness. The supervisor calls it with `LIVENESS`.
             1 ping() -> PingInfo [Inline, read, DEFAULT];
-            /// Status snapshot. On a lane until `Host::start` no longer
-            /// holds `host.inner` across a compile (docs/todos.md).
-            2 status() -> ReactorStatus [Lane(api), read, DEFAULT];
-            /// All variables.
-            3 variables() -> VarSnapshot [Inline, read, DEFAULT];
             /// The phase, experiment and generation (a snapshot under a
             /// leaf lock, never the lifecycle lock).
             4 lifecycle_state() -> LifecycleState [Inline, read, DEFAULT];
@@ -194,8 +189,6 @@ macro_rules! reactor_methods {
             12 release_manual(session: ManualSession, resource: String) -> () [Lane(api), always, DEFAULT];
             /// Renews a manual session.
             13 manual_keepalive(session: ManualSession) -> Vec<String> [Inline, always, DEFAULT];
-            /// A script's committed `state` map.
-            14 script_state(script: String) -> JsonMap [Lane(api), read, DEFAULT];
             /// `idle` → `loaded`: reads, checks and compiles the scripts
             /// (keeps its own deadline check while it waits for the
             /// lifecycle lock).
