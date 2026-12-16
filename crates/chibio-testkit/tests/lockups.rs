@@ -575,7 +575,7 @@ fn supervisor_kill_restarts_the_stack() {
     // them afresh (V11's "pids unchanged" no longer holds for this case).
     let mut run = go(Case::new("supervisor-kill", Process::Supervisor, 100.0, None));
     let kill = run.stop_t();
-    if let Err(e) = chibio_api::control::ReactorControl::status(run.rig.reactor(0)) {
+    if let Err(e) = chibio_api::control::ReactorControl::ping(run.rig.reactor(0)) {
         run.problem(format!("the reactor does not answer after the stack restarted: {e}"));
     }
     if !run.rig.trace().iter().any(|s| s.t > kill && s.pids.iter().any(|(n, p)| n == "supervisor" && *p != 0)) {

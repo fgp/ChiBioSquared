@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
 use chibio_api::control::{
-    ControlService, CreateExperiment, ReactorControl, ReactorStatus, RunConfig, RunState,
+    ControlService, CreateExperiment, LifecyclePhase, ReactorControl, ReactorStatus, RunConfig, RunState,
 };
 use chibio_api::fault::{self, FaultId, FaultKind, FaultSpec, FaultTarget, Schedule};
 use chibio_api::hal::{Controller, HalAdmin, HalHealth, Reactor, ReactorState};
@@ -57,7 +57,7 @@ use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient}
 
 use crate::fault::Fault;
 use crate::inproc::std_scripts;
-use crate::observe::{ObsRecord, Observation, ProcessObs, ReactorObs, Truth};
+use crate::observe::{ObsRecord, Observation, ProcessObs, ReactorObs, Truth, status_from_keys, vars_from_keys};
 use crate::report::ScenarioResult;
 use crate::rig::{Applied, Rig, RigError, Tier};
 use crate::scenario::{Action, Process, Restart, Scenario, Scripts, Sig};
@@ -232,8 +232,13 @@ pub struct StackRig {
     sup_ctl: SupervisorClient,
     /// The rig's experiment's database (created through the manager).
     db: Option<PathBuf>,
+    /// The reactors' `lifecycle_state` (the run state's phase), short
+    /// deadline.
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
+    /// The manager's `state` (status and variables; proposal 6.6), short
+    /// deadline.
+    manager_obs: chibio_manager::api::ControlClient,
     caches: Vec<Cache>,
     stopped: BTreeSet<String>,
     /// pid of every stopped process (a stopped process the supervisor has
@@ -422,6 +427,8 @@ impl StackRig {
         // The external socket, like `chibioctl hal`.
         let hal_path = chibio_cq::services::hal::ext_socket_path(sock.path());
         let sup_path = supervisor_wire::ext_socket_path(sock.path());
+        let manager_obs =
+            chibio_manager::api::ControlClient::new(chibio_manager::control_socket(sock.path())).with_deadline(obs);
         let mut rig = StackRig {
             sup_ctl: SupervisorClient::new(&sup_path, "stack-rig").with_deadline(ctl),
             db: None,
@@ -446,6 +453,7 @@ impl StackRig {
             safety: SafetyConfig::default(),
             reactors_obs: Vec::new(),
             reactors_ctl: Vec::new(),
+            manager_obs,
             caches: Vec::new(),
             stopped: BTreeSet::new(),
             stop_pid: BTreeMap::new(),
@@ -468,14 +476,14 @@ impl StackRig {
         wait_until("the control socket", Duration::from_secs(60), || rig.sup_ctl.time_status().ok())?;
         let n = rig.opts.reactors;
         // The supervisor has no `list_reactors` any more (WP13a): the HAL's
-        // devices, each with a reactor process that answers `status`.
+        // devices, each with a reactor process that answers `ping`.
         let list = wait_until(&format!("{n} running reactor processes"), Duration::from_secs(90), || {
             let mut l = rig.hal_ctl.devices().ok()?;
             l.sort_by_key(|d| d.slot);
             let up = l.iter().all(|d| {
                 ReactorClient::new(reactor_wire::ext_socket_path(rig.sock.path(), &d.device_id), "stack-rig/obs")
                     .with_deadline(obs)
-                    .status()
+                    .ping()
                     .is_ok()
             });
             (l.len() == n && up).then_some(l)
@@ -520,8 +528,14 @@ impl StackRig {
                     (r.lifecycle_state().ok()?.phase == chibio_api::control::LifecyclePhase::Running).then_some(())
                 })?;
             }
-            let status = r.status().map_err(|e| err("status", e))?;
-            let vars = r.variables().map_err(|e| err("variables", e))?;
+            let phase = r.lifecycle_state().map_err(|e| err("lifecycle_state", e))?.phase;
+            let dev = rig.devices[i].clone();
+            // (The manager's live state may still be coming up.)
+            let entries = wait_until("the manager's state", Duration::from_secs(30), || {
+                rig.manager_obs.state(Some(dev.clone()), String::new()).ok().filter(|e| !e.is_empty())
+            })?;
+            let status = status_from_keys(&dev, &entries, Some(phase));
+            let vars = vars_from_keys(&entries);
             let last_seq = rig.db_path().ok().and_then(|db| newest_committed_seq(&db, &rig.devices[i])).unwrap_or(0);
             rig.caches.push(Cache { status, vars, last_seq, pid: None });
         }
@@ -1347,7 +1361,7 @@ impl Rig for StackRig {
             let mut reachable = false;
             if up {
                 let pid = self.pids.get(&format!("reactor{i}")).copied();
-                if let Ok(s) = self.reactors_obs[i].status() {
+                if let Ok(l) = self.reactors_obs[i].lifecycle_state() {
                     reachable = true;
                     let db = self.db_path().ok();
                     let c = &mut self.caches[i];
@@ -1355,17 +1369,29 @@ impl Rig for StackRig {
                     // datalogger has seen, and the rig reads committed
                     // records only: nothing to rewind.
                     c.pid = pid;
-                    c.status = s;
-                    // Records, then the variables, then the records again until
-                    // nothing new shows up: the variables then belong to the
-                    // records read.
+                    // Records, then the state (the manager's), then the
+                    // records again until nothing new shows up: the
+                    // variables then belong to the records read.
                     let mut after = c.last_seq;
-                    let cl = &self.reactors_obs[i];
                     let dev = &self.devices[i];
                     for _ in 0..4 {
                         fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);
-                        if let Ok(v) = cl.variables() {
-                            c.vars = v;
+                        match self.manager_obs.state(Some(dev.clone()), String::new()) {
+                            Ok(entries) => {
+                                c.status = status_from_keys(dev, &entries, Some(l.phase));
+                                c.vars = vars_from_keys(&entries);
+                            }
+                            // (The manager or the datalogger is down: the
+                            // last state, the phase now.)
+                            Err(_) => {
+                                let paused = matches!(c.status.run_state, RunState::Paused { .. });
+                                c.status.run_state = match l.phase {
+                                    LifecyclePhase::Running if paused => c.status.run_state.clone(),
+                                    LifecyclePhase::Running => RunState::Running,
+                                    LifecyclePhase::Loaded => RunState::Loaded,
+                                    LifecyclePhase::Idle => RunState::Idle,
+                                };
+                            }
                         }
                         let n = new_records.len();
                         fetch_records(db.as_deref(), dev, &mut after, self.origin_wall, i, &mut new_records);

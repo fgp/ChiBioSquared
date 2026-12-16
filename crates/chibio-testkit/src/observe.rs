@@ -165,3 +165,127 @@ impl<'a> CondCtx<'a> {
             .any(|o| o.reactor == r && o.t <= self.obs.t && derived_events(&o.record).iter().any(|e| e == name))
     }
 }
+
+// ---------------------------------------------------------------------------
+// A reactor's keyed state (the manager's `state`, proposal 6.6) as the
+// status and variables the observations carry
+// ---------------------------------------------------------------------------
+
+/// The status from a device's `status/…` keys; `phase` (the reactor's
+/// `lifecycle_state`) and `status/paused` give the run state. The parts
+/// the keys leave out (experiment time, script timers and last runs) are
+/// empty.
+pub fn status_from_keys(
+    device: &chibio_api::ids::DeviceId,
+    entries: &[chibio_api::stream::Entry],
+    phase: Option<chibio_api::control::LifecyclePhase>,
+) -> ReactorStatus {
+    use chibio_api::control::{LifecyclePhase, RunState};
+    use chibio_api::stream::PlainValue;
+    let mut obj = serde_json::Map::new();
+    let mut scripts = Vec::new();
+    let mut paused = None;
+    for e in entries {
+        let (Some(part), Some(v)) = (e.key.strip_prefix("status/"), e.value.as_ref()) else { continue };
+        if part.starts_with("script/") {
+            let mut j = v.to_json();
+            if let Some(m) = j.as_object_mut() {
+                m.entry("timers").or_insert(serde_json::Value::Array(Vec::new()));
+                m.entry("last_run").or_insert(serde_json::Value::Null);
+            }
+            match serde_json::from_value(j) {
+                Ok(s) => scripts.push(s),
+                Err(err) => eprintln!("observe: {}: {err}", e.key),
+            }
+        } else if part == "paused" {
+            if let PlainValue::String(r) = v {
+                paused = Some(r.clone());
+            }
+        } else if part != "join_error" {
+            obj.insert(part.to_string(), v.to_json());
+        }
+    }
+    obj.insert("device_id".into(), serde_json::Value::String(device.to_string()));
+    obj.entry("alerts").or_insert(serde_json::Value::Array(Vec::new()));
+    obj.entry("boot_epoch").or_insert(0.into());
+    obj.insert("scripts".into(), serde_json::Value::Array(Vec::new()));
+    obj.insert("run_state".into(), serde_json::to_value(RunState::Idle).unwrap_or_default());
+    let mut st: ReactorStatus = match serde_json::from_value(serde_json::Value::Object(obj)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("observe: the status keys of {device}: {e}");
+            ReactorStatus {
+                device_id: device.clone(),
+                slot: None,
+                hal_state: None,
+                led_version: None,
+                boot_epoch: 0,
+                heater_lock: None,
+                run_state: RunState::Idle,
+                scripts: Vec::new(),
+                t_exp: None,
+                segment: None,
+                alerts: Vec::new(),
+            }
+        }
+    };
+    st.scripts = scripts;
+    st.run_state = match (phase, paused) {
+        (Some(LifecyclePhase::Running), Some(reason)) => RunState::Paused { reason },
+        (Some(LifecyclePhase::Running), None) => RunState::Running,
+        (Some(LifecyclePhase::Loaded), _) => RunState::Loaded,
+        _ => RunState::Idle,
+    };
+    st
+}
+
+/// The variables from a device's `var/…` keys (their metadata as far as
+/// the keys carry it: no default, the current value instead).
+pub fn vars_from_keys(entries: &[chibio_api::stream::Entry]) -> VarSnapshot {
+    use chibio_api::stream::{KeyKind, keys};
+    use chibio_api::vars::{Owner, VarEntry, VarKind, VarMeta, VarName, VarType};
+    let mut vars = Vec::new();
+    for e in entries {
+        let (Some(name), Some(v)) = (keys::var_name(&e.key), e.value.as_ref()) else { continue };
+        let (Ok(name), Some(value)) = (VarName::new(name), v.as_scalar()) else { continue };
+        let m = e.meta.clone().unwrap_or_else(|| chibio_api::stream::Meta::new(KeyKind::Input { persist: false }));
+        let ty = m.ty.unwrap_or(match &value {
+            Value::Bool(_) => VarType::Bool,
+            Value::Int(_) => VarType::Int,
+            Value::Float(_) => VarType::Float,
+            _ => VarType::String,
+        });
+        let persist = matches!(m.kind, KeyKind::Input { persist: true } | KeyKind::Output { persist: true });
+        let kind = m.direction.unwrap_or(VarKind::Info);
+        vars.push(VarEntry {
+            meta: VarMeta {
+                name,
+                kind,
+                ty,
+                unit: m.unit,
+                min: m.min,
+                max: m.max,
+                default: value.clone(),
+                writable: matches!(kind, VarKind::Input | VarKind::Bidirectional),
+                record: m.record,
+                persist,
+                role: m.role,
+                owner: m.owner.unwrap_or(Owner::Runtime),
+                controlled_by: m.controlled_by,
+                description: m.description,
+                label: m.label,
+                group: m.group,
+                advanced: m.advanced,
+                choices: m.choices,
+                step: m.step,
+                precision: m.precision,
+                plot: m.plot,
+                overview: m.overview,
+            },
+            value,
+            updated: None,
+        });
+    }
+    vars.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+    VarSnapshot { version: 0, taken_at: chibio_api::clock::EpochMs(0), vars }
+}
