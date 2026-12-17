@@ -52,6 +52,9 @@ impl Clock for TestClock {
     fn set_system_time(&self, _wall: EpochMs) -> Result<(), ClockError> {
         Ok(())
     }
+    fn boot_id(&self) -> String {
+        "test-boot".into()
+    }
 }
 
 /// One recorded call.

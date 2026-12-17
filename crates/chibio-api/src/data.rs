@@ -29,8 +29,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 ///
 /// ```json
 /// { "seq": 18342, "kind": "sample", "values": {"cycle.od": 0.512, "hw.temp.ir": 37.02},
-///   "source": "cycle", "slot": "M0", "t_wall": 1765180800123, "t_exp": 86400.12,
-///   "t_tentative": false, "segment": 3 }
+///   "source": "cycle", "slot": "M0", "t_exp": 86400.12, "t_real": 1765180800123 }
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -48,18 +47,12 @@ pub struct Record {
     /// Slot the reactor was plugged into when the record was produced; `None`
     /// if it was absent. The only place the slot is persisted (docs/design.md, "Reactor identity").
     pub slot: Option<Slot>,
-    /// Wall time (epoch ms) when the record was produced; tentative if
-    /// `t_tentative`.
-    pub t_wall: EpochMs,
-    /// Elapsed experiment time in seconds (accumulated across resumes; see
-    /// docs/design.md, "Experiment time and segments").
+    /// Experiment time in seconds (the only time stored; docs/design.md,
+    /// "Experiment time and the time base").
     pub t_exp: f64,
-    /// `true` while the clock was unconfirmed.
-    pub t_tentative: bool,
-    /// Resume counter of this reactor run: 0 for the first start in the
-    /// experiment, +1 for every later start or resume (each opens a new
-    /// segment).
-    pub segment: u32,
+    /// Real time of `t_exp` (epoch ms), translated by the reader from the
+    /// experiment's `time_base` table; `None` where it can't be.
+    pub t_real: Option<EpochMs>,
 }
 
 /// The kind-specific part of a [`Record`].
@@ -258,10 +251,8 @@ mod tests {
             body: RecordBody::Sample { values: [("cycle.od".to_string(), Value::Float(0.512))].into() },
             source: "cycle".into(),
             slot: Some(Slot::M0),
-            t_wall: EpochMs(1765180800123),
             t_exp: 86400.12,
-            t_tentative: false,
-            segment: 3,
+            t_real: Some(EpochMs(1765180800123)),
         };
         let j = serde_json::to_value(&r).unwrap();
         assert_eq!(j["kind"], "sample");

@@ -66,30 +66,32 @@ CREATE TABLE scripts (
   CHECK ((info IS NULL) <> (error IS NULL))
 ) STRICT;
 
--- Segments, derived from the records by the writer in the same transaction.
-CREATE TABLE segments (
-  dev INTEGER NOT NULL REFERENCES devices,
-  segment INTEGER NOT NULL,
-  tentative INTEGER NOT NULL,
-  PRIMARY KEY (dev, segment)
-) STRICT, WITHOUT ROWID;
+-- The experiment's time base (docs/design.md, "Experiment time and the
+-- time base"): one row per boot of the experiment (its segment), naming one
+-- instant in three bases: exp (experiment time, s), boot (CLOCK_BOOTTIME of
+-- that boot, s) and real (epoch ms; NULL: floating, the boot's real time is
+-- not known). The first row (segment 0) is the start (exp 0) and always has
+-- real; a later row is a boot's instant (boot 0) at the highest experiment
+-- time stored before it. Written by the manager (a row per boot, at its
+-- first resume) and the datalogger (real, while the clock is trusted;
+-- only the current boot's row). boot_id finds the current boot's row.
+CREATE TABLE time_base (
+  segment INTEGER PRIMARY KEY,
+  exp REAL NOT NULL,
+  boot REAL NOT NULL,
+  real INTEGER,
+  boot_id TEXT NOT NULL UNIQUE
+) STRICT;
 
 -- The data stream (proposal-rpc-redesign 5.1): numbered per device by the
 -- datalogger. kind: 0 a history row (its values in sample_values), 1 an
--- event. t_mono
--- (CLOCK_MONOTONIC, ns) and boot_id when the datalogger read it: the
--- tentative wall times of the current boot are corrected from them once the
--- clock is trusted. t_exp and segment are NULL without a run context.
+-- event. The only time is the experiment time when the datalogger read it
+-- (NULL without a run context); real time comes from time_base.
 CREATE TABLE records (
   dev INTEGER NOT NULL REFERENCES devices,
   seq INTEGER NOT NULL,
   kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 1),
-  t_wall INTEGER NOT NULL,
-  t_mono INTEGER NOT NULL DEFAULT 0,
-  boot_id TEXT NOT NULL DEFAULT '',
   t_exp REAL,
-  t_tentative INTEGER NOT NULL,
-  segment INTEGER,
   slot TEXT,
   source TEXT NOT NULL,
   event TEXT,
@@ -98,7 +100,6 @@ CREATE TABLE records (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX records_event ON records(dev, event) WHERE event IS NOT NULL;
 CREATE INDEX records_t_exp ON records(dev, t_exp);
-CREATE INDEX records_tentative ON records(boot_id) WHERE t_tentative;
 
 CREATE TABLE variables (
   var INTEGER PRIMARY KEY,
@@ -133,17 +134,12 @@ CREATE TABLE state (
   PRIMARY KEY (dev, key)
 ) STRICT, WITHOUT ROWID;
 
--- The checkpoint the stored state is from: the highest seq given before it,
--- its stamps, and when it was written.
+-- The checkpoint the stored state is from: the highest seq given before it
+-- and its experiment time.
 CREATE TABLE state_commits (
   dev INTEGER PRIMARY KEY REFERENCES devices,
   seq INTEGER NOT NULL,
-  t_wall INTEGER NOT NULL,
-  t_mono INTEGER NOT NULL,
-  boot_id TEXT NOT NULL,
-  t_exp REAL,
-  t_tentative INTEGER NOT NULL,
-  written_at INTEGER NOT NULL
+  t_exp REAL
 ) STRICT;
 
 -- The datalogger's clean-stop mark (proposal 5.3): written when it stopped
@@ -155,19 +151,21 @@ CREATE TABLE clean_stop (
   at INTEGER NOT NULL
 ) STRICT;
 
--- History values (changes only: fill forward) with the epoch, as in the
--- CSV export: 0 if the time is known, else the number (1, 2, ...) of the
--- segment among those whose times are provisional.
+-- History values (changes only: fill forward) with experiment time and
+-- real time (epoch ms) as in the CSV export: the row of a time is the last
+-- with exp < t_exp (the first for the start), its real time that of the
+-- last anchored row at or before it, carried forward.
 CREATE VIEW samples AS
 SELECT d.device_id AS device_id,
        coalesce(d.name, d.device_id) AS reactor,
        r.seq AS seq,
-       r.t_wall AS t_wall,
        r.t_exp AS t_exp,
-       CASE WHEN r.t_tentative
-            THEN (SELECT count(*) FROM segments p
-                  WHERE p.dev = r.dev AND p.segment <= r.segment AND p.tentative)
-            ELSE 0 END AS epoch,
+       (SELECT a.real + CAST(round((r.t_exp - a.exp) * 1000) AS INTEGER)
+          FROM time_base a
+         WHERE a.real IS NOT NULL
+           AND a.segment <= coalesce((SELECT max(b.segment) FROM time_base b WHERE b.exp < r.t_exp),
+                                     (SELECT min(b.segment) FROM time_base b))
+         ORDER BY a.segment DESC LIMIT 1) AS t_real,
        r.slot AS slot,
        r.source AS source,
        v.name AS variable,

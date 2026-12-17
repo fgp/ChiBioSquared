@@ -1,7 +1,7 @@
-//! Absolute `CLOCK_MONOTONIC` time in nanoseconds, the unit of request
+//! Absolute `CLOCK_BOOTTIME` time in nanoseconds, the unit of request
 //! deadlines.
 //!
-//! `CLOCK_MONOTONIC` is the same for every process on one machine, so a
+//! `CLOCK_BOOTTIME` is the same for every process on one machine, so a
 //! deadline written by the client means the same instant to the server, and
 //! a request that waited in a socket buffer can't come back with a fresh
 //! deadline. This is real time, never the virtual `chibio_clock`: the
@@ -9,7 +9,8 @@
 
 use std::time::Duration;
 
-/// A point in `CLOCK_MONOTONIC` time, in nanoseconds.
+/// A point in `CLOCK_BOOTTIME` time, in nanoseconds (the stack uses no
+/// `CLOCK_MONOTONIC`: docs/design.md, "Time").
 ///
 /// `std::time::Instant` can't be built from raw nanoseconds, so the wire
 /// format needs its own type.
@@ -21,8 +22,8 @@ impl MonoNs {
     pub fn now() -> MonoNs {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: clock_gettime only writes the timespec we pass.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_BOOTTIME) failed");
         #[allow(clippy::useless_conversion)] // time_t and c_long are 32 bit on armv7
         MonoNs(i64::from(ts.tv_sec) * 1_000_000_000 + i64::from(ts.tv_nsec))
     }

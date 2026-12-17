@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 pub enum ClockTrust {
     /// `systemd-timesyncd` reports NTP synchronisation.
     Synced,
-    /// Not synchronised and not confirmed (or the wall clock is earlier than
-    /// the newest persisted `last_commit_wall`). Data timestamps are
-    /// tentative.
+    /// Not synchronised and not confirmed in this boot: the real time of
+    /// the experiment's current boot is not known yet.
     Unconfirmed,
     /// A user confirmed the time (`ControlService::confirm_time`), which set
     /// the system clock.
@@ -50,8 +49,6 @@ pub struct TimeStatus {
     pub now: EpochMs,
     /// Since when the clock has been `Unconfirmed` (for the UI banner).
     pub unconfirmed_since: Option<EpochMs>,
-    /// The newest `last_commit_wall` found in any persisted state.
-    pub newest_commit_wall: Option<EpochMs>,
     /// Raw `NTPSynchronized` reading (`false` if unreadable).
     pub ntp_synchronized: bool,
     /// When and how the time was last confirmed.

@@ -131,6 +131,7 @@ fn run(args: &Args) -> Result<(), String> {
         None => tracing::info!("no current experiment open"),
     }
     ds.spawn_committer().map_err(|e| format!("starting the committer: {e}"))?;
+    ds.spawn_clock_watch().map_err(|e| format!("starting the clock watch: {e}"))?;
     let server = serve::serve(serve::server_builder(dir), ds.clone()).map_err(|e| format!("serving in {}: {e}", dir.display()))?;
     tracing::info!(incarnation = ds.incarnation(), "serving");
 

@@ -41,11 +41,25 @@ pub fn system_device() -> DeviceId {
     DeviceId::new("system").expect("a valid device id")
 }
 
-/// When the datalogger read an item.
+/// When the datalogger read an item: its clock's boot time (ns) and wall
+/// time (only for anchoring the time base: nothing stores or sends it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stamp {
-    pub t_wall: EpochMs,
-    pub t_mono: i64,
+    pub boot_ns: i64,
+    pub wall: EpochMs,
+}
+
+/// The open experiment's row of the current boot (`time_base`): what
+/// experiment time is, and what anchoring rewrites.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BootRow {
+    pub segment: u32,
+    /// `exp - boot` (s): experiment time = boot time (s) + offset.
+    pub offset: f64,
+    /// The row's instant in boot time (s).
+    pub boot: f64,
+    /// The row has a real time.
+    pub anchored: bool,
 }
 
 /// What a sender's connection carries, in the order read.
@@ -119,17 +133,19 @@ struct Conn {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Lost {
     count: u64,
-    from: Option<EpochMs>,
-    to: Option<EpochMs>,
+    from: Option<f64>,
+    to: Option<f64>,
     first_seq: Option<u64>,
     last_seq: Option<u64>,
 }
 
 impl Lost {
-    fn add(&mut self, count: u64, wall: EpochMs, seq: Option<u64>) {
+    fn add(&mut self, count: u64, t_exp: Option<f64>, seq: Option<u64>) {
         self.count += count;
-        self.from = Some(self.from.map_or(wall, |f| f.min(wall)));
-        self.to = Some(self.to.map_or(wall, |t| t.max(wall)));
+        if let Some(t) = t_exp {
+            self.from = Some(self.from.map_or(t, |f| f.min(t)));
+            self.to = Some(self.to.map_or(t, |x| x.max(t)));
+        }
         if let Some(s) = seq {
             self.first_seq = Some(self.first_seq.map_or(s, |f| f.min(s)));
             self.last_seq = Some(self.last_seq.map_or(s, |l| l.max(s)));
@@ -166,7 +182,6 @@ struct Dev {
     /// History: the last value given per record variable.
     hist_prev: BTreeMap<String, Option<Value>>,
     hist_all: bool,
-    hist_segment: Option<Option<u32>>,
     /// History: the run (`run/experiment`, `run/generation`) of the last
     /// history row; a new run starts with a full row.
     hist_run: Option<(Option<PlainValue>, Option<PlainValue>)>,
@@ -175,7 +190,7 @@ struct Dev {
     next_seq: u64,
     committed_seq: u64,
     uncommitted: Vec<(Row, usize)>,
-    /// Committed rows, with the monotonic time of their commit.
+    /// Committed rows, with the boot time of their commit.
     window: VecDeque<(i64, Row)>,
     last_checkpoint: Option<CheckpointItem>,
     commit_stamp: Option<StateCommit>,
@@ -202,9 +217,7 @@ impl Dev {
 #[derive(Clone, Debug, Default)]
 struct Context {
     experiment: Option<String>,
-    segment: Option<u32>,
     slot: Option<String>,
-    time_base: Option<(f64, i64, String)>,
 }
 
 /// One subscriber.
@@ -246,14 +259,17 @@ pub struct Plan {
     pub sync: bool,
     pub writes: Vec<DeviceWrite>,
     marks: Vec<Mark>,
-    pub correction: Option<(String, EpochMs, i64)>,
+    /// Anchor the time base row `segment` at this real time.
+    pub anchor: Option<(u32, EpochMs)>,
 }
 
 /// See the module docs.
 pub struct Board {
     pub incarnation: u64,
-    boot_id: String,
     window_ns: i64,
+    /// The open experiment's row of this boot (`None`: none open, or the
+    /// manager hasn't written it yet).
+    time: Option<BootRow>,
     open: Option<String>,
     devs: BTreeMap<DevKey, Dev>,
     conns: HashMap<ConnId, Conn>,
@@ -263,7 +279,11 @@ pub struct Board {
     bytes: usize,
     /// `system/time` says trusted (`None`: no system state yet).
     trusted: Option<bool>,
-    correction: Option<(EpochMs, i64)>,
+    /// The current row is to be anchored at the next stamp (the clock
+    /// turned trusted, or jumped while trusted).
+    anchor_wanted: bool,
+    /// An anchor for the next commit.
+    anchor: Option<(u32, EpochMs)>,
     requested: u64,
     done: u64,
     sync_upto: u64,
@@ -271,8 +291,8 @@ pub struct Board {
     next_flush: u64,
     tick: u64,
     own_version: u64,
-    /// The newest wall/monotonic time seen (for the datalogger's keys).
-    pub last_commit: Option<EpochMs>,
+    /// The experiment time of the last commit (for the datalogger's keys).
+    pub last_commit: Option<f64>,
     pub commit_error: Option<String>,
 }
 
@@ -286,12 +306,12 @@ fn parse_device(name: &str) -> Option<(DevKey, &str, bool)> {
 }
 
 impl Board {
-    pub fn new(incarnation: u64, boot_id: String, window: std::time::Duration) -> Board {
+    pub fn new(incarnation: u64, window: std::time::Duration) -> Board {
         let mut devs = BTreeMap::new();
         devs.insert(None, Dev::new(1));
         Board {
             incarnation,
-            boot_id,
+            time: None,
             window_ns: window.as_nanos().min(i64::MAX as u128) as i64,
             open: None,
             devs,
@@ -300,7 +320,8 @@ impl Board {
             next_sub: 1,
             bytes: 0,
             trusted: None,
-            correction: None,
+            anchor_wanted: false,
+            anchor: None,
             requested: 0,
             done: 0,
             sync_upto: 0,
@@ -369,8 +390,9 @@ impl Board {
         self.request(false)
     }
 
-    fn tentative(&self) -> bool {
-        self.trusted != Some(true)
+    /// Experiment time at `stamp` (`None` without the current boot's row).
+    fn t_exp(&self, stamp: Stamp) -> Option<f64> {
+        self.time.map(|t| stamp.boot_ns as f64 / 1e9 + t.offset)
     }
 
     // ---- connections -----------------------------------------------------------
@@ -440,6 +462,7 @@ impl Board {
     fn hold_item(&mut self, key: &DevKey, conn: ConnId, input: Input, stamp: Stamp) {
         if self.full() {
             let names_open = self.names_open(key);
+            let t_exp = self.t_exp(stamp);
             let d = self.devs.get_mut(key).expect("on the board");
             // This connection's last three held items, newest first.
             let mine: Vec<usize> = d.held.iter().enumerate().rev().filter(|(_, h)| h.conn == conn).map(|(i, _)| i).take(3).collect();
@@ -449,7 +472,7 @@ impl Board {
                 Input::Events(events) => {
                     if names_open {
                         for _ in &events {
-                            d.lost.add(1, stamp.t_wall, None);
+                            d.lost.add(1, t_exp, None);
                         }
                     }
                     return;
@@ -553,7 +576,8 @@ impl Board {
                 for e in tx {
                     if self.full() {
                         if self.names_open(key) {
-                            self.devs.get_mut(key).expect("on the board").lost.add(1, stamp.t_wall, None);
+                            let t = self.t_exp(stamp);
+                            self.devs.get_mut(key).expect("on the board").lost.add(1, t, None);
                         }
                         continue;
                     }
@@ -637,19 +661,11 @@ impl Board {
         }
     }
 
+    /// The times of an item: experiment time only for a device whose state
+    /// names the open experiment (experiment time is the experiment's).
     fn times(&self, ctx: &Context, stamp: Stamp) -> RowTimes {
-        let t_exp = ctx.time_base.as_ref().and_then(|(exp, mono, boot)| {
-            (*boot == self.boot_id).then(|| exp + (stamp.t_mono - mono) as f64 / 1e9)
-        });
-        RowTimes {
-            t_wall: stamp.t_wall,
-            t_mono: stamp.t_mono,
-            boot_id: self.boot_id.clone(),
-            t_exp,
-            t_tentative: self.tentative(),
-            segment: ctx.segment,
-            slot: ctx.slot.clone(),
-        }
+        let in_open = ctx.experiment.is_some() && ctx.experiment == self.open;
+        RowTimes { t_exp: if in_open { self.t_exp(stamp) } else { None }, slot: ctx.slot.clone() }
     }
 
     /// Numbers, relays and (if `ctx` names the open experiment) stores
@@ -668,7 +684,7 @@ impl Board {
             let full = store && self.full();
             let d = self.devs.get_mut(key).expect("on the board");
             if full {
-                d.lost.add(1, stamp.t_wall, None);
+                d.lost.add(1, row.times.t_exp, None);
                 continue;
             }
             let row = Row { seq: d.next_seq, ..row };
@@ -684,18 +700,10 @@ impl Board {
 
     /// Adds an event made by the datalogger itself (`records_lost` after
     /// an unclean stop) to `device`'s uncommitted rows; `exp`: the
-    /// experiment time and segment of the device's newest stored record
-    /// (the event's own, so experiment time never goes back).
-    pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, stamp: Stamp, exp: Option<(f64, Option<u32>)>) {
-        let times = RowTimes {
-            t_wall: stamp.t_wall,
-            t_mono: stamp.t_mono,
-            boot_id: self.boot_id.clone(),
-            t_exp: exp.map(|e| e.0),
-            t_tentative: self.tentative(),
-            segment: exp.and_then(|e| e.1),
-            slot: None,
-        };
+    /// experiment time of the device's newest stored record (the event's
+    /// own, so experiment time never goes back).
+    pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, exp: Option<f64>) {
+        let times = RowTimes { t_exp: exp, slot: None };
         let d = self.devs.entry(device.clone()).or_insert_with(|| Dev::new(1));
         let seq = d.next_seq;
         d.next_seq += 1;
@@ -759,23 +767,9 @@ impl Board {
             self.history(key, &changed, &ctx, &times);
         }
         let d = self.devs.get_mut(key).expect("on the board");
-        let ck = CheckpointItem {
-            device: device.clone(),
-            seq: d.next_seq - 1,
-            t_wall: stamp.t_wall,
-            t_mono: stamp.t_mono,
-            commit: args.commit,
-            sync: args.sync,
-        };
+        let ck = CheckpointItem { device: device.clone(), seq: d.next_seq - 1, t_exp: times.t_exp, commit: args.commit, sync: args.sync };
         d.last_checkpoint = Some(ck.clone());
-        d.commit_stamp = Some(StateCommit {
-            seq: d.next_seq - 1,
-            t_wall: stamp.t_wall,
-            t_mono: stamp.t_mono,
-            boot_id: times.boot_id.clone(),
-            t_exp: times.t_exp,
-            t_tentative: times.t_tentative,
-        });
+        d.commit_stamp = Some(StateCommit { seq: d.next_seq - 1, t_exp: times.t_exp });
         self.relay(StreamItem::Checkpoint(ck));
         if args.commit {
             self.commit_hold(key, args.sync);
@@ -785,8 +779,6 @@ impl Board {
     fn history(&mut self, key: &DevKey, changed: &[Entry], ctx: &Context, times: &RowTimes) {
         let store = ctx.experiment == self.open;
         let d = self.devs.get_mut(key).expect("on the board");
-        let new_segment = d.hist_segment != Some(ctx.segment);
-        d.hist_segment = Some(ctx.segment);
         // A new experiment or join in the same incarnations: its first row
         // is full, and nothing of the previous run counts as given.
         let run = (d.value(keys::RUN_EXPERIMENT).cloned(), d.value(keys::RUN_GENERATION).cloned());
@@ -797,7 +789,7 @@ impl Board {
             }
             d.hist_run = Some(run);
         }
-        let all = d.hist_all || new_segment;
+        let all = d.hist_all;
         d.hist_all = false;
         let is_record = |s: &KeyState| s.meta.as_ref().is_some_and(|m| m.record);
         let candidates: Vec<String> = if all {
@@ -851,7 +843,7 @@ impl Board {
         if store && self.full() {
             // Dropped: the next row writes every record variable again.
             let d = self.devs.get_mut(key).expect("on the board");
-            d.lost.add(1, times.t_wall, None);
+            d.lost.add(1, times.t_exp, None);
             d.hist_all = true;
             return;
         }
@@ -974,37 +966,59 @@ impl Board {
         }
     }
 
-    /// The clock trust changed. Turning trusted, the tentative rows of this
-    /// boot get their wall time from the trusted clock (in memory now, in
-    /// the database at the next commit).
+    /// The clock trust changed. Turning trusted, the current boot's row is
+    /// anchored (at the next stamp, [`anchor_now`](Self::anchor_now)).
     fn set_trusted(&mut self, trusted: bool) {
         let was = self.trusted;
         self.trusted = Some(trusted);
         if trusted && was != Some(true) {
-            self.correction = Some((EpochMs(0), 0)); // filled by the caller's stamp
+            self.anchor_wanted = true;
         }
     }
 
-    /// Applies a pending tentative-time correction with `now`.
-    pub fn correct_tentative(&mut self, now: Stamp) {
-        if self.correction.is_none() {
+    /// Whether the clock is trusted (`system/time`).
+    pub fn trusted(&self) -> bool {
+        self.trusted == Some(true)
+    }
+
+    /// The real-time clock was set (a user's confirmation, an NTP step,
+    /// `date -s`): while it is trusted the current row is anchored again.
+    pub fn clock_was_set(&mut self) {
+        if self.trusted() {
+            self.anchor_wanted = true;
+        }
+    }
+
+    /// The open experiment's row of this boot, as read from the database
+    /// (`None`: it has none yet). A row without a real time is anchored
+    /// while the clock is trusted.
+    pub fn set_time_base(&mut self, row: Option<BootRow>) {
+        let changed = row.map(|r| r.segment) != self.time.map(|r| r.segment);
+        self.time = row;
+        if changed && row.is_some_and(|r| !r.anchored) {
+            self.anchor_wanted |= self.trusted();
+        }
+    }
+
+    /// The current row and its anchor waiting for the next commit, if any.
+    pub fn time_base(&self) -> (Option<BootRow>, Option<(u32, EpochMs)>) {
+        (self.time, self.anchor)
+    }
+
+    /// Takes a wanted anchor at `now`: the real time of the row's instant,
+    /// back-projected from the trusted clock (`real = wall - (boot_now -
+    /// row.boot)`; boot time runs at the NTP rate like real time). It goes
+    /// into the next commit; a later one replaces it (the last wins).
+    pub fn anchor_now(&mut self, now: Stamp) {
+        if !self.anchor_wanted || !self.trusted() {
             return;
         }
-        self.correction = Some((now.t_wall, now.t_mono));
-        for d in self.devs.values_mut() {
-            for (r, _) in &mut d.uncommitted {
-                if r.times.t_tentative && r.times.boot_id == self.boot_id {
-                    r.times.t_wall = EpochMs(now.t_wall.0 - (now.t_mono - r.times.t_mono) / 1_000_000);
-                    r.times.t_tentative = false;
-                }
-            }
-            if let Some(c) = &mut d.commit_stamp {
-                if c.t_tentative && c.boot_id == self.boot_id {
-                    c.t_wall = EpochMs(now.t_wall.0 - (now.t_mono - c.t_mono) / 1_000_000);
-                    c.t_tentative = false;
-                }
-            }
-        }
+        self.anchor_wanted = false;
+        let Some(t) = self.time.as_mut() else { return };
+        let real = EpochMs(now.wall.0 - ((now.boot_ns as f64 / 1e9 - t.boot) * 1000.0).round() as i64);
+        t.anchored = true;
+        self.anchor = Some((t.segment, real));
+        self.request(false);
     }
 
     /// Sets one of the datalogger's own keys (`datalogger/…`) in the system
@@ -1051,7 +1065,7 @@ impl Board {
         self.set_own(format!("{}alert/commit", keys::DATALOGGER), err);
         let exp = self.open.clone().map(PlainValue::String);
         self.set_own(format!("{}experiment", keys::DATALOGGER), exp);
-        let lc = self.last_commit.map(|t| PlainValue::Int(t.0));
+        let lc = self.last_commit.map(PlainValue::Float);
         self.set_own(format!("{}last_commit", keys::DATALOGGER), lc);
     }
 
@@ -1078,6 +1092,8 @@ impl Board {
 
     pub fn close_experiment(&mut self) {
         self.open = None;
+        self.time = None;
+        self.anchor = None;
         for d in self.devs.values_mut() {
             d.lost = Lost::default();
         }
@@ -1129,16 +1145,15 @@ impl Board {
             writes.push(w);
             marks.push((key.clone(), top, dirty, generation));
         }
-        let correction = self.correction.filter(|(w, _)| w.0 != 0).map(|(w, m)| (self.boot_id.clone(), w, m));
-        Plan { ticket, sync: self.sync_upto > self.done, writes, marks, correction }
+        Plan { ticket, sync: self.sync_upto > self.done, writes, marks, anchor: self.anchor }
     }
 
     /// The plan is committed (`now`: the monotonic time). Moves the rows to
     /// the window, releases the devices holding behind it (applying their
     /// held items in order) and answers the flushes it completes.
     pub fn committed(&mut self, plan: &Plan, now: Stamp) {
-        if plan.correction.is_some() {
-            self.correction = None;
+        if plan.anchor.is_some() && plan.anchor == self.anchor {
+            self.anchor = None;
         }
         for (key, top, dirty, generation) in &plan.marks {
             let Some(d) = self.devs.get_mut(key) else { continue };
@@ -1146,7 +1161,7 @@ impl Board {
                 let n = d.uncommitted.iter().take_while(|(r, _)| r.seq <= top).count();
                 for (r, b) in d.uncommitted.drain(..n) {
                     self.bytes -= b;
-                    d.window.push_back((now.t_mono, r));
+                    d.window.push_back((now.boot_ns, r));
                 }
                 d.committed_seq = d.committed_seq.max(top);
             }
@@ -1165,14 +1180,16 @@ impl Board {
             }
         }
         // The window: at least its duration.
-        let cutoff = now.t_mono - self.window_ns;
+        let cutoff = now.boot_ns - self.window_ns;
         for d in self.devs.values_mut() {
             while d.window.front().is_some_and(|(t, _)| *t < cutoff) {
                 d.window.pop_front();
             }
         }
         self.done = self.done.max(plan.ticket);
-        self.last_commit = Some(now.t_wall);
+        if let Some(t) = self.t_exp(now) {
+            self.last_commit = Some(t);
+        }
         self.commit_error = None;
         self.release();
         self.finish_flushes();
@@ -1197,7 +1214,7 @@ impl Board {
                     // The values after the gap need a full row.
                     d.hist_all = true;
                 }
-                d.lost.add(1, r.times.t_wall, Some(r.seq));
+                d.lost.add(1, r.times.t_exp, Some(r.seq));
             }
         }
         self.done = self.done.max(plan.ticket);
@@ -1260,7 +1277,7 @@ impl Board {
                 continue;
             }
             if d.hold.is_some() {
-                d.held.push_back(Held { conn: 0, input: Input::Barrier(id), stamp: Stamp { t_wall: EpochMs(0), t_mono: 0 }, bytes: 0 });
+                d.held.push_back(Held { conn: 0, input: Input::Barrier(id), stamp: Stamp { boot_ns: 0, wall: EpochMs(0) }, bytes: 0 });
                 markers += 1;
             }
         }
@@ -1430,31 +1447,8 @@ fn as_str(v: &PlainValue) -> Option<&str> {
 
 fn context_of<'a>(get: impl Fn(&str) -> Option<&'a PlainValue>) -> Context {
     let experiment = get(keys::RUN_EXPERIMENT).and_then(as_str).map(str::to_string);
-    let segment = match get(keys::RUN_SEGMENT) {
-        Some(PlainValue::Int(i)) => u32::try_from(*i).ok(),
-        _ => None,
-    };
     let slot = get(keys::RUN_SLOT).and_then(as_str).map(str::to_string);
-    let time_base = match get(keys::RUN_TIME_BASE) {
-        Some(PlainValue::Map(m)) => {
-            let exp = match m.get("exp") {
-                Some(PlainValue::Float(f)) => Some(*f),
-                Some(PlainValue::Int(i)) => Some(*i as f64),
-                _ => None,
-            };
-            let mono = match m.get("mono_ns") {
-                Some(PlainValue::Int(i)) => Some(*i),
-                _ => None,
-            };
-            let boot = m.get("boot_id").and_then(as_str).map(str::to_string);
-            match (exp, mono, boot) {
-                (Some(e), Some(m), Some(b)) => Some((e, m, b)),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    Context { experiment, segment, slot, time_base }
+    Context { experiment, slot }
 }
 
 /// `system/time`'s value says the clock is trusted: `true`, or a map with
@@ -1482,12 +1476,8 @@ fn record_of(r: &Row) -> Record {
         source,
         event,
         data,
-        t_wall: r.times.t_wall,
-        t_mono: r.times.t_mono,
-        boot_id: r.times.boot_id.clone(),
         t_exp: r.times.t_exp,
-        t_tentative: r.times.t_tentative,
-        segment: r.times.segment,
+        t_real: None,
         slot: slot_of(&r.times.slot),
     }
 }
@@ -1501,10 +1491,8 @@ fn history_items(device: &DeviceId, r: &Row) -> Vec<StreamItem> {
             Some(StreamItem::History(HistoryItem {
                 device: device.clone(),
                 seq: r.seq,
-                t_wall: r.times.t_wall,
                 t_exp: r.times.t_exp,
-                t_tentative: r.times.t_tentative,
-                segment: r.times.segment,
+                t_real: None,
                 slot: slot_of(&r.times.slot),
                 var: VarName::new(name).ok()?,
                 value: v.clone(),

@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::Slot;
 use chibio_api::vars::Value;
-use chibio_clock::EpochMs;
 use rusqlite::types::ValueRef;
+
+use crate::timebase::TimeBase;
 
 use super::{DbError, Result, json_err};
 
@@ -77,39 +78,32 @@ pub fn kind_of_name(n: &str) -> i64 {
 pub struct RecordRow {
     pub seq: i64,
     pub kind: i64,
-    pub t_wall: i64,
     pub t_exp: f64,
-    pub t_tentative: bool,
-    pub segment: i64,
     pub slot: Option<String>,
     pub source: String,
     pub event: Option<String>,
     pub data: Option<String>,
 }
 
-/// `t_exp` and `segment` are NULL for an item without a run context; read
-/// as 0.
-pub const RECORD_COLUMNS: &str =
-    "seq, kind, t_wall, coalesce(t_exp, 0.0), t_tentative, coalesce(segment, 0), slot, source, event, data";
+/// `t_exp` is NULL for an item without a run context; read as 0.
+pub const RECORD_COLUMNS: &str = "seq, kind, coalesce(t_exp, 0.0), slot, source, event, data";
 
 impl RecordRow {
     pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRow> {
         Ok(RecordRow {
             seq: r.get(0)?,
             kind: r.get(1)?,
-            t_wall: r.get(2)?,
-            t_exp: r.get(3)?,
-            t_tentative: r.get(4)?,
-            segment: r.get(5)?,
-            slot: r.get(6)?,
-            source: r.get(7)?,
-            event: r.get(8)?,
-            data: r.get(9)?,
+            t_exp: r.get(2)?,
+            slot: r.get(3)?,
+            source: r.get(4)?,
+            event: r.get(5)?,
+            data: r.get(6)?,
         })
     }
 
     /// The [`Record`]; `values` are the sample values (kind sample only).
-    pub fn into_record(self, values: Option<BTreeMap<String, Value>>) -> Result<Record> {
+    /// `t_real` is translated from `time_base`.
+    pub fn into_record(self, values: Option<BTreeMap<String, Value>>, time_base: &TimeBase) -> Result<Record> {
         let ctx = |w: &str| format!("record {}: {w}", self.seq);
         let data = |d: &Option<String>, what: &str| -> Result<serde_json::Value> {
             match d {
@@ -134,10 +128,8 @@ impl RecordRow {
             body,
             source: self.source,
             slot,
-            t_wall: EpochMs(self.t_wall),
             t_exp: self.t_exp,
-            t_tentative: self.t_tentative,
-            segment: self.segment as u32,
+            t_real: time_base.real_of(self.t_exp),
         })
     }
 }

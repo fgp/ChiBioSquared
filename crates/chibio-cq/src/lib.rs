@@ -10,7 +10,7 @@
 //! * Sends never block: a full buffer is an error. On a request the caller
 //!   gets [`NotDelivered::Busy`]; on a reply or stream item the server
 //!   closes the connection.
-//! * Every request carries an absolute `CLOCK_MONOTONIC` deadline
+//! * Every request carries an absolute `CLOCK_BOOTTIME` deadline
 //!   ([`MonoNs`]); the server drops expired `read`/`mutate` requests,
 //!   never `always`/`safety` ones.
 //! * Servers ([`Server`]) have one dispatcher thread per listener and fixed

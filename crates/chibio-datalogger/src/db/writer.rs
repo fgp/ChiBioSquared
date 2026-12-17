@@ -16,15 +16,10 @@ use super::convert::value_sql;
 use super::{DbError, Result, TickReport, VType, open_rw, wal_bytes, wal_checkpoint};
 use chibio_store_read::json_err;
 
-/// When and where an item was read by the datalogger, and its run context.
+/// When (experiment time) and where an item was read by the datalogger.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowTimes {
-    pub t_wall: EpochMs,
-    pub t_mono: i64,
-    pub boot_id: String,
     pub t_exp: Option<f64>,
-    pub t_tentative: bool,
-    pub segment: Option<u32>,
     pub slot: Option<String>,
 }
 
@@ -50,11 +45,7 @@ pub struct Row {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateCommit {
     pub seq: u64,
-    pub t_wall: EpochMs,
-    pub t_mono: i64,
-    pub boot_id: String,
     pub t_exp: Option<f64>,
-    pub t_tentative: bool,
 }
 
 /// One device's part of a commit.
@@ -123,14 +114,14 @@ impl ExperimentDb {
         Ok(e.map(EpochMs))
     }
 
-    /// The highest `seq` per device with rows, and its last commit's wall
-    /// time (`state_commits`), in one read snapshot.
-    pub fn last_seqs(&self) -> Result<BTreeMap<DeviceId, (u64, Option<EpochMs>)>> {
+    /// The highest `seq` per device with rows, and its last commit's
+    /// experiment time (`state_commits`), in one read snapshot.
+    pub fn last_seqs(&self) -> Result<BTreeMap<DeviceId, (u64, Option<f64>)>> {
         let tx = self.conn.unchecked_transaction()?;
-        let rows: Vec<(String, Option<i64>, Option<i64>)> = tx
+        let rows: Vec<(String, Option<i64>, Option<f64>)> = tx
             .prepare(
                 "SELECT d.device_id, (SELECT max(seq) FROM records r WHERE r.dev = d.dev),
-                        (SELECT t_wall FROM state_commits c WHERE c.dev = d.dev)
+                        (SELECT t_exp FROM state_commits c WHERE c.dev = d.dev)
                  FROM devices d ORDER BY d.dev",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -142,31 +133,36 @@ impl ExperimentDb {
                 continue;
             }
             let id = DeviceId::new(&id).map_err(|e| DbError::Invalid(format!("device id {id:?}: {e}")))?;
-            out.insert(id, (seq.unwrap_or(0) as u64, at.map(EpochMs)));
+            out.insert(id, (seq.unwrap_or(0) as u64, at));
         }
         Ok(out)
     }
 
-    /// Per device, the experiment time and segment of its newest record
-    /// that has one: a marker the datalogger adds after an unclean stop
-    /// carries them, so experiment time never goes back in the stream.
-    pub fn last_exp_times(&self) -> Result<BTreeMap<DeviceId, (f64, Option<u32>)>> {
+    /// Per device, the experiment time of its newest record that has one:
+    /// a marker the datalogger adds after an unclean stop carries it, so
+    /// experiment time never goes back in the stream.
+    pub fn last_exp_times(&self) -> Result<BTreeMap<DeviceId, f64>> {
         let tx = self.conn.unchecked_transaction()?;
-        let rows: Vec<(String, f64, Option<i64>)> = tx
+        let rows: Vec<(String, f64)> = tx
             .prepare(
-                "SELECT d.device_id, r.t_exp, r.segment FROM devices d
+                "SELECT d.device_id, r.t_exp FROM devices d
                  JOIN records r ON r.dev = d.dev AND r.seq = (
                    SELECT max(seq) FROM records x WHERE x.dev = d.dev AND x.t_exp IS NOT NULL)",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
         tx.commit()?;
         let mut out = BTreeMap::new();
-        for (id, t, seg) in rows {
+        for (id, t) in rows {
             let id = DeviceId::new(&id).map_err(|e| DbError::Invalid(format!("device id {id:?}: {e}")))?;
-            out.insert(id, (t, seg.and_then(|s| u32::try_from(s).ok())));
+            out.insert(id, t);
         }
         Ok(out)
+    }
+
+    /// The experiment's `time_base` table.
+    pub fn time_base(&self) -> Result<chibio_store_read::TimeBase> {
+        Ok(chibio_store_read::read_time_base(&self.conn)?)
     }
 
     fn dev(tx: &Transaction<'_>, devs: &mut HashMap<DeviceId, i64>, device: &DeviceId, now: EpochMs) -> Result<i64> {
@@ -233,12 +229,9 @@ impl ExperimentDb {
             insert_rows(&tx, dev, &w.rows, &self.vars, &mut new_vars)?;
             if let Some(c) = &w.commit {
                 tx.execute(
-                    "INSERT INTO state_commits (dev, seq, t_wall, t_mono, boot_id, t_exp, t_tentative, written_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT (dev) DO UPDATE SET seq = excluded.seq, t_wall = excluded.t_wall,
-                       t_mono = excluded.t_mono, boot_id = excluded.boot_id, t_exp = excluded.t_exp,
-                       t_tentative = excluded.t_tentative, written_at = excluded.written_at",
-                    params![dev, c.seq as i64, c.t_wall.0, c.t_mono, c.boot_id, c.t_exp, c.t_tentative, now.0],
+                    "INSERT INTO state_commits (dev, seq, t_exp) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (dev) DO UPDATE SET seq = excluded.seq, t_exp = excluded.t_exp",
+                    params![dev, c.seq as i64, c.t_exp.filter(|x| x.is_finite())],
                 )?;
             }
         }
@@ -252,22 +245,10 @@ impl ExperimentDb {
         Ok(())
     }
 
-    /// Rewrites the tentative wall times of boot `boot_id` from a trusted
-    /// wall clock: `wall` at monotonic `mono` (ns). Clears their flag.
-    pub fn correct_tentative(&self, boot_id: &str, wall: EpochMs, mono: i64) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
-        let n = tx.execute(
-            "UPDATE records SET t_wall = ?1 - (?2 - t_mono) / 1000000, t_tentative = 0
-             WHERE t_tentative AND boot_id = ?3",
-            params![wall.0, mono, boot_id],
-        )?;
-        tx.execute(
-            "UPDATE state_commits SET t_wall = ?1 - (?2 - t_mono) / 1000000, t_tentative = 0
-             WHERE t_tentative AND boot_id = ?3",
-            params![wall.0, mono, boot_id],
-        )?;
-        tx.commit()?;
-        Ok(n)
+    /// Anchors the time base row `segment` (the current boot's) at real
+    /// time `real` (the last anchor wins).
+    pub fn anchor(&self, segment: u32, real: EpochMs) -> Result<()> {
+        Ok(chibio_store_read::anchor_time_base(&self.conn, segment, real)?)
     }
 
     /// Size of the WAL file in bytes.
@@ -323,15 +304,10 @@ fn insert_rows(
         return Ok(());
     }
     let mut ins = tx.prepare_cached(
-        "INSERT INTO records (dev, seq, kind, t_wall, t_mono, boot_id, t_exp, t_tentative, segment, slot, source, event, data)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO records (dev, seq, kind, t_exp, slot, source, event, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut ins_val = tx.prepare_cached("INSERT INTO sample_values (dev, seq, var, value) VALUES (?1, ?2, ?3, ?4)")?;
-    let mut seg = tx.prepare_cached(
-        "INSERT INTO segments (dev, segment, tentative) VALUES (?1, ?2, ?3)
-         ON CONFLICT (dev, segment) DO UPDATE SET tentative = max(tentative, excluded.tentative)
-         WHERE excluded.tentative > tentative",
-    )?;
     for r in rows {
         let t = &r.times;
         let t_exp = t.t_exp.filter(|x| x.is_finite());
@@ -348,20 +324,12 @@ fn insert_rows(
             dev,
             r.seq as i64,
             kind,
-            t.t_wall.0,
-            t.t_mono,
-            t.boot_id,
             t_exp,
-            t.t_tentative,
-            t.segment.map(i64::from),
             t.slot,
             source,
             event,
             data,
         ])?;
-        if let Some(s) = t.segment {
-            seg.execute(params![dev, i64::from(s), t.t_tentative])?;
-        }
         if let RowBody::History { values } = &r.body {
             for (name, v) in values {
                 // A removed variable: its last type, or float.

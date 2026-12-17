@@ -11,6 +11,7 @@
 //! |---|---|
 //! | [`DbReader`] | a read-only connection: experiment row, devices, records (filtered, forward or backward), run configuration |
 //! | [`state`] | the stored state of the devices (`state`, `state_commits`): [`read_state`] |
+//! | [`timebase`] | the experiment's `time_base` table and the translation of experiment time into real time: [`TimeBase::real_of`] |
 //! | [`history`] | [`history_range`]: downsampled min/max/mean per bucket over a `t_exp` range, filled forward (history rows hold changes only); [`history_page`]: one page of it plus the rows held in memory |
 //!
 //! # Reader rules (docs/design.md, "Readers")
@@ -27,6 +28,7 @@ pub mod history;
 mod read;
 pub mod scripts;
 pub mod state;
+pub mod timebase;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +40,7 @@ pub use convert::{
     value_from,
 };
 pub use state::{StoredCommit, StoredEntry, read_state, read_state_commit};
+pub use timebase::{TimeBase, TimeBaseRow, anchor_time_base, insert_time_base, max_stored_exp, read_time_base};
 pub use scripts::{ScriptText, hash_mismatch_header, script_text};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_page, history_range, history_with,
@@ -53,7 +56,7 @@ pub const APPLICATION_ID: i32 = 0x4348_4942;
 
 /// The schema version (`PRAGMA user_version`) this build writes and reads; any
 /// other version is refused.
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// How long a connection waits for a lock before the call fails with a busy
 /// error (writers retry at the next flush, readers report it).

@@ -155,10 +155,10 @@ struct ThreadStream {
     /// Events not sent yet, with their encoded sizes, in order.
     unsent: VecDeque<(EventRecord, usize)>,
     unsent_bytes: usize,
-    /// Events dropped beyond the cap since the last connection, and when.
+    /// Events dropped beyond the cap since the last connection (the
+    /// sender knows no experiment time, and sends no other: the event has
+    /// no time range).
     dropped: u64,
-    dropped_from: Option<chibio_api::clock::EpochMs>,
-    dropped_to: Option<chibio_api::clock::EpochMs>,
     /// Removals made since the connection's last checkpoint (or the last
     /// send, without checkpoints) and while not connected: key → version.
     kept: BTreeMap<String, u64>,
@@ -188,10 +188,6 @@ pub struct DataStream {
 fn encode_msg<T: Serialize>(command: u16, body: &T) -> Vec<u8> {
     let body = crate::codec::encode(body).expect("data-stream messages encode");
     wire::encode_request(&request_header(MsgKind::OneWay, command, 0, 0), &body)
-}
-
-fn now_wall() -> chibio_api::clock::EpochMs {
-    chibio_api::clock::EpochMs::from_system_time(std::time::SystemTime::now())
 }
 
 /// The messages of a batch: values (in slices), events, the checkpoint.
@@ -273,10 +269,7 @@ impl DataStream {
         for e in events {
             let len = crate::codec::encode(&e).map_or(usize::MAX, |b| b.len());
             if ts.unsent_bytes.saturating_add(len) > self.opts.max_unsent_event_bytes {
-                let now = now_wall();
                 ts.dropped += 1;
-                ts.dropped_from.get_or_insert(now);
-                ts.dropped_to = Some(now);
             } else {
                 ts.unsent_bytes += len;
                 ts.unsent.push_back((e, len));
@@ -369,7 +362,7 @@ impl DataStream {
         full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
         msgs.extend(batch_messages(full, Vec::new(), None));
         if ts.dropped > 0 {
-            let data = RecordsLostData { count: Some(ts.dropped), from: ts.dropped_from, to: ts.dropped_to, ..Default::default() };
+            let data = RecordsLostData { count: Some(ts.dropped), ..Default::default() };
             let source = if self.opts.checkpoints { SOURCE_REACTOR } else { SOURCE_SYSTEM };
             let lost = EventRecord::immediate(source, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default());
             msgs.extend(batch_messages(Vec::new(), vec![lost], None));
@@ -392,8 +385,6 @@ impl DataStream {
         ts.unsent.clear();
         ts.unsent_bytes = 0;
         ts.dropped = 0;
-        ts.dropped_from = None;
-        ts.dropped_to = None;
         ts.kept.clear();
         Sent::Reconnected
     }

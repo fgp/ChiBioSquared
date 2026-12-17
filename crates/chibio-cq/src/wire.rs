@@ -102,7 +102,7 @@ pub struct RequestHeader {
     pub sender: u32,
     /// Chosen by the client, unique per connection; 0 for one-way and hello.
     pub request_id: u64,
-    /// Absolute `CLOCK_MONOTONIC` ns; 0 = none.
+    /// Absolute `CLOCK_BOOTTIME` ns; 0 = none.
     pub deadline: i64,
 }
 

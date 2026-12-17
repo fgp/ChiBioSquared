@@ -17,6 +17,18 @@
 //! counts them (the [`board`](Board)). Everything is relayed to the **subscribers**
 //! ([`Datalogger::listen`]). The memory is the [`board`](Board).
 //!
+//! # Time
+//! Everything is stamped with experiment time only: boot time
+//! (`CLOCK_BOOTTIME`) plus the offset of the open experiment's row of this
+//! boot in its `time_base` table, which the manager writes (the first at
+//! the creation, one per boot at its first resume) and the datalogger reads
+//! at `open_experiment` (again at a repeated one). The datalogger
+//! *anchors* that row: while the clock is trusted (`system/time`) it sets
+//! the row's real time, back-projected to the row's instant, when the clock
+//! turns trusted and whenever the real-time clock is set
+//! ([`clockwatch`], [`Datalogger::clock_was_set`]); the last anchor wins.
+//! Rows of earlier boots are never touched.
+//!
 //! | Module | Content |
 //! |---|---|
 //! | [`db`] | the write side of the experiment database: [`db::ExperimentDb`], [`db::ManagerDb`], the schema |
@@ -32,6 +44,7 @@
 //! input and the subscriptions never wait for the flash.
 
 mod board;
+pub mod clockwatch;
 pub mod db;
 pub mod items;
 pub mod serve;
@@ -50,7 +63,7 @@ use chibio_api::stream::{
 };
 use chibio_clock::{Clock, Signal};
 
-pub use board::{Board, ConnId, DevKey, Input, Stamp, system_device};
+pub use board::{Board, BootRow, ConnId, DevKey, Input, Stamp, system_device};
 use db::{DbError, ExperimentDb, TickReport};
 pub use items::{Delivery, Item, Subscriber};
 
@@ -88,8 +101,9 @@ pub struct DataloggerConfig {
     /// `wal_checkpoint(PASSIVE)` after the first periodic commit past each
     /// interval.
     pub wal_checkpoint_interval: Duration,
-    /// The kernel's boot ID (the monotonic stamps are of this boot).
-    pub boot_id: String,
+    /// The boot whose `time_base` row the datalogger uses (`None`: the
+    /// clock's, [`Clock::boot_id`]; tests set their own).
+    pub boot_id: Option<String>,
 }
 
 impl DataloggerConfig {
@@ -99,7 +113,7 @@ impl DataloggerConfig {
             data_root: data_root.into(),
             commit_interval: DEFAULT_COMMIT_INTERVAL,
             wal_checkpoint_interval: DEFAULT_WAL_CHECKPOINT_INTERVAL,
-            boot_id: chibio_clock::boot_id().to_string(),
+            boot_id: None,
         }
     }
 
@@ -167,7 +181,7 @@ impl Datalogger {
     pub fn new(clock: Arc<dyn Clock>, config: DataloggerConfig) -> Arc<Datalogger> {
         let incarnation = chibio_cq::process_instance() ^ random_u64();
         Arc::new(Datalogger {
-            board: Mutex::new(Board::new(incarnation, config.boot_id.clone(), config.window())),
+            board: Mutex::new(Board::new(incarnation, config.window())),
             clock,
             config,
             incarnation,
@@ -191,7 +205,42 @@ impl Datalogger {
 
     /// When an item is read: now.
     pub fn stamp(&self) -> Stamp {
-        Stamp { t_wall: self.clock.wall(), t_mono: self.clock.mono_ns() }
+        Stamp { boot_ns: self.clock.boot_ns(), wall: self.clock.wall() }
+    }
+
+    /// The boot whose `time_base` row is used.
+    fn boot_id(&self) -> String {
+        self.config.boot_id.clone().unwrap_or_else(|| self.clock.boot_id())
+    }
+
+    /// The real-time clock was set (from [`clockwatch`], or a test): while
+    /// it is trusted, the current boot's row is anchored again.
+    pub fn clock_was_set(&self) {
+        let s = self.stamp();
+        self.with_board(|b| {
+            b.clock_was_set();
+            b.anchor_now(s);
+        });
+    }
+
+    /// Starts the thread that notices settings of the real-time clock
+    /// ([`clockwatch::ClockSetWatch`]); production only (a virtual clock's
+    /// tests call [`clock_was_set`](Self::clock_was_set)).
+    pub fn spawn_clock_watch(self: &Arc<Self>) -> std::io::Result<()> {
+        let w = clockwatch::ClockSetWatch::new()?;
+        let me = Arc::downgrade(self);
+        std::thread::Builder::new().name("ds-clock-watch".into()).spawn(move || {
+            loop {
+                if let Err(e) = w.wait() {
+                    tracing::error!("watching the real-time clock: {e}; clock settings are no longer noticed");
+                    return;
+                }
+                let Some(me) = me.upgrade() else { return };
+                tracing::info!(wall = %me.clock.wall(), "the real-time clock was set");
+                me.clock_was_set();
+            }
+        })?;
+        Ok(())
     }
 
     /// Runs `f` on the board, then logs a change of the byte bound and wakes
@@ -242,7 +291,7 @@ impl Datalogger {
         let s = self.stamp();
         self.with_board(|b| {
             b.input(conn, Input::Values(batch.entries), s);
-            b.correct_tentative(s);
+            b.anchor_now(s);
         });
     }
 
@@ -355,15 +404,41 @@ impl Datalogger {
 
     // ---- the `store` lane ---------------------------------------------------------
 
-    /// `open_experiment`: starts writing `folder` (idempotent). The
-    /// counters continue above the database's highest `seq`; without a
-    /// clean-stop mark each device with rows gets a `records_lost` event
-    /// from its last commit to now.
+    /// The row of this boot in the open experiment's `time_base` (read
+    /// from the database) goes onto the board.
+    fn load_time_base(&self, db: &ExperimentDb, folder: &str) -> Result<()> {
+        let boot_id = self.boot_id();
+        let tb = db.time_base()?;
+        let row = tb.of_boot(&boot_id).map(|r| BootRow {
+            segment: r.segment,
+            offset: r.offset(),
+            boot: r.boot,
+            anchored: r.real.is_some(),
+        });
+        match &row {
+            Some(r) => tracing::info!(folder, segment = r.segment, offset = r.offset, "experiment time of this boot"),
+            None => tracing::info!(folder, "no time base row of this boot yet (the manager writes it at its first resume)"),
+        }
+        let s = self.stamp();
+        self.with_board(|b| {
+            b.set_time_base(row);
+            b.anchor_now(s);
+        });
+        Ok(())
+    }
+
+    /// `open_experiment`: starts writing `folder` (idempotent; a repeated
+    /// one reads the experiment's time base again: the manager calls it
+    /// after it wrote a new boot's row). The counters continue above the
+    /// database's highest `seq`; without a clean-stop mark each device with
+    /// rows gets a `records_lost` event from its last commit on.
     pub fn open_experiment(&self, folder: &str) -> Result<()> {
         check_folder(folder)?;
         let mut w = lock(&self.writer);
         match &*w {
-            Some(open) if open.folder == folder => return Ok(()),
+            Some(open) if open.folder == folder => {
+                return self.load_time_base(&open.db, folder);
+            }
             Some(open) => return Err(DataloggerError::OtherOpen { open: open.folder.clone() }),
             None => {}
         }
@@ -374,7 +449,6 @@ impl Datalogger {
         let last = db.last_seqs()?;
         let exp_times = db.last_exp_times()?;
         let clean = db.take_clean_stop()?;
-        let now = self.stamp();
         self.with_board(|b| {
             b.open_experiment(folder, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect());
             match clean {
@@ -384,8 +458,8 @@ impl Datalogger {
                     let sys = system_device();
                     for (device, (_, at)) in &last {
                         let key = if *device == sys { None } else { Some(device.clone()) };
-                        let data = RecordsLostData { count: None, from: *at, to: Some(now.t_wall), ..Default::default() };
-                        b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), now, exp_times.get(device).copied());
+                        let data = RecordsLostData { count: None, from: *at, to: None, ..Default::default() };
+                        b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), exp_times.get(device).copied());
                     }
                 }
                 None => {}
@@ -393,6 +467,7 @@ impl Datalogger {
             b.publish_own();
         });
         tracing::info!("experiment {folder} open");
+        self.load_time_base(&db, folder)?;
         *w = Some(Writer { folder: folder.to_string(), db });
         Ok(())
     }
@@ -445,12 +520,12 @@ impl Datalogger {
             None => Ok(()),
             Some(w) => {
                 let mut r = Ok(());
-                if let Some((boot, wall, mono)) = &plan.correction {
-                    r = w.db.correct_tentative(boot, *wall, *mono).map(|n| {
-                        tracing::info!(rows = n, "the clock is trusted: tentative wall times corrected");
+                if let Some((segment, real)) = plan.anchor {
+                    r = w.db.anchor(segment, real).map(|()| {
+                        tracing::info!(segment, real = %real, "the time base of this boot is anchored in real time");
                     });
                 }
-                r.and_then(|()| w.db.commit(&plan.writes, now.t_wall, plan.sync))
+                r.and_then(|()| w.db.commit(&plan.writes, now.wall, plan.sync))
             }
         };
         let mut b = lock(&self.board);
