@@ -265,6 +265,32 @@ fn uv_has_ttl_and_leds_are_direct() {
     );
 }
 
+/// A switch-off never shares a call with a switch-on: an all-zero call is
+/// a `safety` request in the HAL (no deadline, never stale), a mixed one
+/// is not.
+#[test]
+fn switch_offs_go_in_a_call_of_their_own() {
+    let h = harness();
+    let o = h.script("all", &["heater", "stir", "led_a"]);
+    h.set("hw.heater.duty", 0.3, &o);
+    h.set("hw.led_a.level", 0.1, &o);
+    assert_eq!(outs(&h.step()).len(), 2);
+    h.set("hw.heater.duty", 0.0, &o);
+    h.set("hw.led_a.level", 0.0, &o);
+    h.set("hw.stir.level", 0.5, &o);
+    let v = outs(&h.step());
+    assert_eq!(v.len(), 2, "{v:?}");
+    let mut offs = v[0].0.clone();
+    offs.sort_by_key(|(o, _)| format!("{o:?}"));
+    assert_eq!(
+        offs,
+        vec![(Output::Heat, 0.0), (Output::Led(Led::A), 0.0)],
+        "the switch-offs first, together"
+    );
+    assert_eq!(v[0].1, None);
+    assert_eq!(v[1], (vec![(Output::Stir, 0.5)], None));
+}
+
 #[test]
 fn a_pump_runs_until_it_is_stopped() {
     let h = harness();

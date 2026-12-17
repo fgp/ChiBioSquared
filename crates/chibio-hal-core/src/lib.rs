@@ -132,6 +132,27 @@ pub type SeqDone<T> = Box<dyn FnOnce(Result<HalResult<T>, Stale>) + Send + 'stat
 /// is the caller's real time.
 pub type Deadline = Option<Instant>;
 
+/// The most jobs queued on one slot's executor that a request with a
+/// deadline (a `read` or `mutate`) may join; past it the request is
+/// refused `Unavailable` without running. Switch-offs, `safety` and
+/// `always` requests (no deadline) and the HAL's own jobs are always
+/// queued. Checked before the job is queued, so a few concurrent
+/// submitters can overshoot it a little.
+pub const MAX_EXEC_QUEUE: usize = 64;
+
+/// The most jobs (and the most callers joined to one queued scan) waiting
+/// for `hal-maint`; past it an admin request is refused `Unavailable`.
+pub const MAX_MAINT_QUEUE: usize = 64;
+
+/// The most `wait_events` long polls waiting on one device; past it a new
+/// one is refused `Unavailable` (one reactor process polls its device
+/// once at a time).
+pub const MAX_EVENT_WAITERS: usize = 16;
+
+pub(crate) fn queue_full(what: &str, n: usize) -> HalError {
+    HalError::Unavailable { message: format!("{what} full ({n} waiting); not run, retry later") }
+}
+
 /// A [`Done`] as a [`SeqDone`], for operations without a sequence number
 /// (never [`Stale`]).
 pub(crate) fn plain<T: 'static>(done: Done<T>) -> SeqDone<T> {
@@ -494,6 +515,12 @@ impl<B: Backend> Inner<B> {
             Ok(s) => s,
             Err(e) => return done(Ok(Err(e))),
         };
+        // A request with a deadline that is not a switch-off may be refused
+        // when the executor's queue is full; nothing else ever is.
+        let refusable = deadline.is_some() && !seq.is_some_and(|c| c.off);
+        if refusable && self.execs.get(&slot).is_some_and(|ex| ex.queue_len() >= MAX_EXEC_QUEUE) {
+            return done(Ok(Err(queue_full(&format!("the executor queue of slot {slot}"), MAX_EXEC_QUEUE))));
+        }
         enum Gate {
             Run,
             Moved,
@@ -554,10 +581,21 @@ impl<B: Backend> Inner<B> {
         if let Err(e) = self.check_running() {
             return done(Err(e));
         }
-        self.push_maint(MaintItem::Job(Box::new(move |inner| match expired(deadline, name) {
-            Some(e) => done(Err(e)),
-            None => done(f(inner)),
-        })));
+        {
+            let mut q = self.maint.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return; // dropped: answered `Unavailable`
+            }
+            if q.items.len() >= MAX_MAINT_QUEUE {
+                drop(q);
+                return done(Err(queue_full("the maintenance queue", MAX_MAINT_QUEUE)));
+            }
+            q.items.push_back(MaintItem::Job(Box::new(move |inner| match expired(deadline, name) {
+                Some(e) => done(Err(e)),
+                None => done(f(inner)),
+            })));
+        }
+        self.maint_wake.raise();
     }
 
     /// Queues a scan for `hal-maint`, joined with one queued and not yet
@@ -571,24 +609,22 @@ impl<B: Backend> Inner<B> {
             if q.closed {
                 return;
             }
+            let full = q.items.len() >= MAX_MAINT_QUEUE;
             match q.items.iter_mut().find_map(|i| match i {
                 MaintItem::Scan(v) => Some(v),
                 MaintItem::Job(_) => None,
             }) {
+                Some(v) if v.len() >= MAX_MAINT_QUEUE => {
+                    drop(q);
+                    return done(Err(queue_full("the queued scan's callers", MAX_MAINT_QUEUE)));
+                }
                 Some(v) => v.push((deadline, done)),
+                None if full => {
+                    drop(q);
+                    return done(Err(queue_full("the maintenance queue", MAX_MAINT_QUEUE)));
+                }
                 None => q.items.push_back(MaintItem::Scan(vec![(deadline, done)])),
             }
-        }
-        self.maint_wake.raise();
-    }
-
-    fn push_maint(&self, item: MaintItem<B>) {
-        {
-            let mut q = self.maint.lock().unwrap_or_else(|e| e.into_inner());
-            if q.closed {
-                return; // dropped: answered `Unavailable`
-            }
-            q.items.push_back(item);
         }
         self.maint_wake.raise();
     }

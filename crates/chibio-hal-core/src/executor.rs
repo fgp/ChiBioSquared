@@ -218,6 +218,11 @@ impl<S: SlotBackend> Exec<S> {
         true
     }
 
+    /// How many jobs are queued (not counting the running one).
+    pub(crate) fn queue_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
+    }
+
     /// Stops the executor: queued jobs are dropped (their callers get
     /// `Unavailable`), the thread exits after the current job.
     pub(crate) fn stop(&self) {

@@ -506,7 +506,10 @@ to that reactor.
   dispatcher before dispatching (answered `refused: expired`), by a lane
   when their turn comes, by an executor when the job starts.
 * `safety` and `always` are never dropped. `safety` jobs go to the front
-  of the executor queue.
+  of the executor queue. *(Changed 2026-12-17, user decision D1: a
+  client's switch-off stays in order in the executor queue, so it can't
+  overtake an older switch-on of the same client; only the HAL's own
+  safety passes and all-offs go to the front. hal.md 9.2.)*
 
 So a switch-on never runs after its deadline, and a switch-off is never
 dropped (design.md §3.2).

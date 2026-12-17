@@ -246,11 +246,55 @@ error naming the quarantine instead.
 `health` reports a toggling watchdog while the pin is not driven (and the
 reactors lose power). (Documentation clean-up, 2026-12-10.)
 
+### A failed hazardous off-write has no time bound while the device stays Ready
+When a TTL expiry or an interlock trip sets HEAT (or UV) to 0 and the
+off-write keeps failing, the HAL rewrites it every 250 ms (a safety pass),
+but nothing bounds how long:
+* `heating()` looks only at the desired outputs
+  (`crates/chibio-hal-core/src/state.rs`), so the interlock's IR reads stop
+  at once while the chip may still drive the heater;
+* any successful operation (a lease renewal, a sampler read, an LED write)
+  resets the device's `consecutive_failures`
+  (`crates/chibio-hal-core/src/lib.rs`, `finish`), so a device whose other
+  operations work never reaches `fault_after_failures`: no all-off and no
+  power cycle, contrary to design.md's "5 failures fault the reactor".
+Options (each a new escalation, so for the user): count HEAT/UV as heating
+while their rewrite is pending (keeps the IR reads, and with them the
+interlock); fault the device, or require a confirmed off, when a hazardous
+off-write stays pending for N ticks, independent of the failure counter.
+(Final correctness review, item 5, 2026-12-17.)
+
+### A quick HAL respawn may not cut power; an unidentified slot is never zeroed
+After a HAL crash the supervisor respawns it after 1 s. The new process's
+first watchdog edge comes about 1.1-1.4 s after the old one's last toggle,
+below the measured drop-out of 1.5-1.9 s, so the PCA9685s may keep the old
+heater duty (`crates/chibio-hal/src/backend.rs`, `open_linux`). The initial
+scan zeroes only identified reactors, through their init
+(`crates/chibio-hal-core/src/scan.rs`); a slot whose IR or ID chip can't
+be read (Unidentified, or a failed probe) gets no all-off, and the new
+process has no record that it needs one, so its heater could run with no
+TTL and no interlock. Options (new failure handling, so for the user):
+hold the watchdog low for at least `powercycle_off_s` before the first
+toggle at start-up (every HAL start then power-cycles every reactor); or
+a best-effort `all_off` on unidentified and failed-probe slots.
+(Final correctness review, item 6, 2026-12-17.)
+
+### The watchdog gate doesn't check that `hal-safety` is alive
+The watchdog gate (`crates/chibio-hal-core/src/lib.rs`, `gate`)
+checks the executors, the bus and the power cycle, not `hal-safety`. A
+`hal-safety` that hangs (not panics: a panic aborts the process,
+`crates/chibio-hal/src/panic.rs`) leaves the watchdog toggling while no
+TTL, lease or pump expiry and no interlock runs. Option: a heartbeat of
+`hal-safety` in the gate (a new failure case: the HAL then stops toggling,
+and every reactor loses power, when `hal-safety` is late). For the user.
+(Final correctness review, item 7, 2026-12-17; the panic hook part is
+fixed.)
+
 ### HAL: a panicking job aborts the process although the executor catches it
 The executor wraps jobs in `catch_unwind` and its comments say it carries
 on (`crates/chibio-hal-core/src/executor.rs`), but the panic hook of the
 `chibio-hal` binary aborts on any panic in a thread named `hal-*`
-(`crates/chibio-hal/src/main.rs`, `install_panic_hook`), which includes the executors. A
+(`crates/chibio-hal/src/panic.rs`), which includes the executors. A
 HAL exit power-cycles every reactor. Decide which behaviour is intended.
 (Documentation clean-up, 2026-12-10.)
 
