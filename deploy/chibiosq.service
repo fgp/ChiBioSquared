@@ -21,9 +21,14 @@
 # * Delegate=memory: the supervisor gets its control group with the memory
 #   controller. It moves itself (and so the HAL, the datalogger and the
 #   manager) into the leaf "supervisor" and runs each reactor process in a
-#   group "reactor-<device>" of its own with memory.max
+#   group "reactor-<device>" of its own with a memory limit
 #   (CHIBIO_REACTOR_MEMORY_MAX, MiB): a runaway script kills only its
-#   reactor process, which the supervisor restarts.
+#   reactor process, which the supervisor restarts. cgroup v2: memory.max;
+#   cgroup v1 (Debian 10's hybrid layout on the BeagleBone): the memory
+#   hierarchy's memory.limit_in_bytes (and memory.memsw.limit_in_bytes).
+#   Needed with v1 too: without delegation systemd (re)starting or
+#   re-realizing the unit migrates all its processes back into the
+#   service's own cgroup in every v1 hierarchy, out of their limits.
 # * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
 #   the I2C bus at the same time (starting one stops the other).
 # * Configuration: /etc/default/chibiosq (optional; example in

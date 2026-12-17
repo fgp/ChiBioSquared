@@ -1143,7 +1143,7 @@ The script author's view (the API, the rules, examples) is in
   is an error); a script restarts its chains in `lifecycle(started)`,
   which runs first at every resume.
   Their number is not limited: what bounds a runaway script is the
-  memory limit of its reactor process (a cgroup `memory.max` the
+  memory limit of its reactor process (a memory cgroup limit the
   supervisor sets, 32 MiB by default): over it the process is killed and
   restarted, like any crash (a script that does it again loops; no
   culprit detection).
@@ -2399,7 +2399,7 @@ confirms.
 | Output left on after a browser closed or a `chibioctl` command ended | manual session TTL 10 s (7), then lease and TTL (4) |
 | Two controllers drive the same actuator | ownership in the store (7); lease conflict at the HAL (4) |
 | A measurement is disturbed by another script's light or by a half-finished sequence | atomic measurements with exclusive optics in the HAL |
-| A script loops for ever or grows without bound | operation and size limits (8); the reactor process's memory limit (cgroup `memory.max`, set by the supervisor, 6): over it the process is killed and restarted |
+| A script loops for ever or grows without bound | operation and size limits (8); the reactor process's memory limit (a memory cgroup limit, set by the supervisor, 6): over it the process is killed and restarted |
 | A script fails halfway through a control step | effects apply only on success (8) |
 | One faulty reactor stops the others | per-slot executors and `Faulted` state (5); one process per reactor (6) |
 | Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL; `Conflicts=chibio-legacy.service` in the systemd units |
@@ -2571,7 +2571,7 @@ configuration are the defaults unless noted.
 | `CHECKPOINT_DELAY` | 1 s | `chibio-api/src/limits.rs` | a thread's checkpoint at most this long after its first change |
 | `MAX_UNSENT_EVENT_BYTES` / `MAX_HELD_BYTES` | 256 KiB / 4 MiB | same | events a sending thread keeps while the datalogger is away / the datalogger's queue of items not yet committed |
 | `MAX_EVENT_TEXT` | 1 KiB | same | every free text (event texts, error texts, health texts), cut where it is made |
-| reactor memory limit | 32 MiB (measured peak about 6 MiB per reactor with the standard scripts) | `chibio-supervisor` `--reactor-memory-max` (`CHIBIO_REACTOR_MEMORY_MAX`, MiB; 0: none) | cgroup `memory.max` of each reactor process; over it the kernel kills the process and the supervisor restarts it. Needs `Delegate=memory` in `chibiosq.service`; where the supervisor's cgroup isn't delegated (tests, a dev PC) it logs that and runs without |
+| reactor memory limit | 32 MiB (measured peak about 6 MiB per reactor with the standard scripts) | `chibio-supervisor` `--reactor-memory-max` (`CHIBIO_REACTOR_MEMORY_MAX`, MiB; 0: none) | a memory cgroup of each reactor process: `memory.max` with cgroup v2, else (the BeagleBone's Debian 10, systemd's hybrid layout) the v1 memory hierarchy's `memory.limit_in_bytes` and, where the kernel has it, `memory.memsw.limit_in_bytes`; found from `/proc/self/cgroup` and the mount table. Over it the kernel kills the process and the supervisor restarts it. Needs `Delegate=memory` in `chibiosq.service` (with v1 too: without it systemd may move the processes back into the service's cgroup); where the supervisor's cgroup isn't delegated or holds other processes (tests, a dev PC, an ssh session) it logs `reactor memory limit: off (reason)` and runs without |
 | `max_run` | 10 s | `chibio-script` `Limits` | |
 | `stall` | 30 s | same | script thread without progress: wedged, the process restarts |
 | `POLL_WAIT` | 2 s | `runtime/host.rs` | `max_wait` of the completion poller |

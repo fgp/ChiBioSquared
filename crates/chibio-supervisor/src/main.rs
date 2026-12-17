@@ -117,8 +117,8 @@ struct Args {
     /// Upper bound of the respawn back-off, seconds.
     #[arg(long, default_value_t = 60.0)]
     max_backoff: f64,
-    /// Memory limit of each reactor process, MiB (cgroup `memory.max`; 0:
-    /// none). Needs the supervisor's cgroup delegated (`Delegate=memory`
+    /// Memory limit of each reactor process, MiB (cgroup v2 `memory.max`,
+    /// v1 `memory.limit_in_bytes`; 0: none). Needs the supervisor's cgroup delegated (`Delegate=memory`
     /// in `chibiosq.service`); without that the reactors run without it.
     #[arg(long, env = "CHIBIO_REACTOR_MEMORY_MAX", default_value_t = REACTOR_MEMORY_MAX_MIB)]
     reactor_memory_max: u64,
