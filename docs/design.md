@@ -312,7 +312,7 @@ its kind (given per method in rpc-methods.md):
 | `read` | not started once its deadline has passed: dropped by the dispatcher, by a lane when its turn comes | `ping`, `info`, `hal_info`, `health`, `lifecycle_state`, `wait_events` |
 | `mutate` | the same; the deadline is passed down so the HAL also drops it from an executor queue when the job starts. A request that timed out can therefore not act later | HAL `acquire`, `renew`, `set_outputs` with a non-zero level, `run_pump` with a duration, `pulse`, `scan`; reactor `manual_set` |
 | `always` | always executed | lifecycle operations (`join`, `resume`, `run`, `stop`, `deactivate_*`), `set_value`, `manual_keepalive`, `release_manual`, the datalogger's `flush` |
-| `safety` | always executed, at the front of the executor queue | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
+| `safety` | always executed, never refused; in order in the executor queue (only the HAL's own safety passes and all-offs go to the front: hal.md 9.2) | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
 
 The rule behind it: **an operation that switches something on must not run
 after its caller gave up; an operation that switches something off must
@@ -1008,7 +1008,10 @@ the adapters issue it under the script's lease.
 apply non-zero outputs **only for a healthy owner**. A script is healthy
 while the runtime says so (section 6.6); a manual session is healthy until
 its own deadline. For an unhealthy owner the adapters do nothing, and the
-HAL's expiry switches the outputs off. Writing a zero is always applied.
+HAL's expiry switches the outputs off. Writing a zero is always applied,
+and the zeros of a lease go in a `set_outputs` call of their own (all
+levels 0: a `safety` request, never dropped or refused as stale), sent
+before that lease's switch-ons.
 
 **Errors** are never fatal. A failed call is noted in the adapter status
 and retried after 2 s. A call whose outcome is unknown (`Timeout`,

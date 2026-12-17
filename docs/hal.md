@@ -302,7 +302,10 @@ After step 2 nothing toggles the watchdog pin, so the reactors lose power:
 the documented safe state. A second signal during shutdown exits at once
 (`_exit(1)`). A panic in any thread named `hal-*` aborts the process, so a
 HAL that no longer enforces TTLs or leases never keeps running; panics in
-request handlers are caught per request.
+request handlers are caught per request. The panic hook aborts before any
+write that can block: it logs the panic through the non-blocking log
+writer, gives it 100 ms, and aborts; a stalled journald can't hold a
+panicking `hal-safety` in its hook while the watchdog keeps toggling.
 
 ---
 
@@ -1429,8 +1432,25 @@ Each slot has one executor: a thread with a job queue.
 * **Serial per slot.** Jobs run one at a time in queue order, so operations
   on a reactor are atomic with respect to each other. Slots run in
   parallel; the bus lock interleaves them burst by burst.
-* **Front of the queue.** Safety work (safety passes, all-off) is queued at
-  the front; everything else at the back.
+* **Front of the queue.** The HAL's own safety work (safety passes,
+  all-off) is queued at the front; everything else at the back, in order,
+  including a client's switch-offs (`set_outputs` with all levels 0,
+  `run_pump` with duration 0, `stop_pumps`). A switch-off at the front
+  could overtake an older switch-on of the same client still in the queue
+  (with sequence number 0, as the manager forwards, nothing would then
+  refuse the switch-on), and the output would stay on. A switch-off is
+  never dropped, so it waits at most for the jobs before it. (The proposal,
+  4.5, put every `safety` job at the front; the user decided on 2026-12-17
+  to keep client switch-offs in order.)
+* **Bounded queues.** A request with a deadline (`read`, `mutate`) that is
+  not a switch-off is refused `Unavailable` without running when its
+  slot's queue already holds `MAX_EXEC_QUEUE` (64) jobs. Switch-offs,
+  `safety` and `always` requests and the HAL's own jobs are always queued.
+  Likewise `hal-maint` takes at most `MAX_MAINT_QUEUE` (64) admin jobs
+  (and callers joined to one queued scan), and a device at most
+  `MAX_EVENT_WAITERS` (16) waiting `wait_events` polls; past them a request
+  is refused `Unavailable`. A refused request did nothing; its client
+  retries.
 * **Safety pass.** A job that reads the IR temperature if the interlock is
   due and then writes the desired value of every resource marked *dirty*.
   At most one is queued per device.
