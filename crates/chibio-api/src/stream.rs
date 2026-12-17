@@ -7,11 +7,11 @@
 //!   and name nothing: no device, `seq` or times;
 //! * what the datalogger stores and streams: the numbered and stamped
 //!   [`Record`], the [`StreamItem`]s of a subscription ([`ListenRequest`]),
-//!   [`FlushReport`] and [`DataloggerLiveness`];
+//!   and [`DataloggerLiveness`];
 //! * the key namespaces ([`keys`]).
 //!
-//! The datalogger's methods use them since WP13b1. The bounds are in [`crate::limits`]; splitting lists
-//! into messages below `MAX_MESSAGE` is in `chibio-cq` (`batch`).
+//! The datalogger's methods use them since WP13b1. Splitting lists into
+//! messages below `MAX_MESSAGE` is in `chibio-cq` (`batch`).
 //!
 //! Choices where the design leaves a field type open:
 //! * values are [`PlainValue`] (a type of its own: `vars::Value` holds
@@ -32,7 +32,6 @@ use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{DeviceId, Slot};
-use crate::limits::{BoundError, MAX_EVENT_TEXT, MAX_KEY_BYTES, MAX_META_TEXT, MAX_VALUE_BYTES};
 use crate::vars::{Owner, Value, VarKind, VarName, VarRole, VarType};
 
 // ---------------------------------------------------------------------------
@@ -152,10 +151,6 @@ pub mod keys {
         key.strip_prefix(VAR)
     }
 
-    /// `key` is at most [`MAX_KEY_BYTES`].
-    pub fn check(key: &str) -> Result<(), BoundError> {
-        BoundError::check("key", key.len(), MAX_KEY_BYTES)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -165,7 +160,7 @@ pub mod keys {
 /// A value of the keyed state: plain data, a scalar, an array or a map
 /// (proposal 5.1). Serialised untagged, so MessagePack and JSON carry it as
 /// the plain value; there is no null (an [`Entry`] without a value removes
-/// its key). At most [`MAX_VALUE_BYTES`] encoded ([`Self::check`]).
+/// its key).
 ///
 /// MessagePack carries non-finite floats; JSON doesn't (the manager refuses
 /// them, proposal 4.7).
@@ -227,11 +222,6 @@ impl PlainValue {
                 header_len(m.len(), 16, false) + m.iter().map(|(k, v)| str_len(k) + v.encoded_len()).sum::<usize>()
             }
         }
-    }
-
-    /// At most [`MAX_VALUE_BYTES`] encoded.
-    pub fn check(&self) -> Result<(), BoundError> {
-        BoundError::check("value", self.encoded_len(), MAX_VALUE_BYTES)
     }
 
     /// The value of a JSON value: `None` for `null`; `null`s inside arrays
@@ -378,8 +368,7 @@ pub enum KeyKind {
 
 /// A key's metadata (proposal 5.1): sent in the first set after a new
 /// connection and when it changes; other entries carry only the value. It
-/// holds no value of its own (no current value, no default). Its free texts
-/// together are at most [`MAX_META_TEXT`] ([`Self::text_bytes`]).
+/// holds no value of its own (no current value, no default).
 ///
 /// Besides the fields the design names (type, owner, role, direction, unit,
 /// description, record, kind) it carries the display fields of a declared
@@ -508,7 +497,8 @@ impl Meta {
     /// Its free texts together, in bytes: unit, description, label, group,
     /// plot, `controlled_by`, the owner's string form, and each choice
     /// (its display length, at least 9 bytes, the most a number encodes
-    /// to). Bounded by [`MAX_META_TEXT`]; everything else is fixed size.
+    /// to); everything else is fixed size. The datalogger's estimate of
+    /// what it holds.
     pub fn text_bytes(&self) -> usize {
         let texts = [&self.unit, &self.description, &self.label, &self.group, &self.plot, &self.controlled_by];
         let owner = self.owner.as_ref().map_or(0, |o| o.to_string().len());
@@ -516,10 +506,6 @@ impl Meta {
         texts.iter().map(|t| t.as_ref().map_or(0, String::len)).sum::<usize>() + owner + choices
     }
 
-    /// Its texts are at most [`MAX_META_TEXT`].
-    pub fn check(&self) -> Result<(), BoundError> {
-        BoundError::check("metadata texts", self.text_bytes(), MAX_META_TEXT)
-    }
 }
 
 static WRITE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -536,7 +522,7 @@ pub fn next_version() -> u64 {
 /// 5.1). Without a value it removes the key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
-    /// The key ([`keys`]), at most [`MAX_KEY_BYTES`].
+    /// The key ([`keys`]).
     pub key: String,
     /// The value; `None` removes the key.
     pub value: Option<PlainValue>,
@@ -566,18 +552,6 @@ impl Entry {
     pub fn at(mut self, version: u64) -> Entry {
         self.version = version;
         self
-    }
-
-    /// Key, value and metadata are within their bounds.
-    pub fn check(&self) -> Result<(), BoundError> {
-        keys::check(&self.key)?;
-        if let Some(v) = &self.value {
-            v.check()?;
-        }
-        if let Some(m) = &self.meta {
-            m.check()?;
-        }
-        Ok(())
     }
 }
 
@@ -621,8 +595,8 @@ pub const SOURCE_SYSTEM: &str = "system";
 
 /// One event record as a sender makes it: no device, `seq` or times; the
 /// datalogger adds them, giving the stored [`Record`]. Its free texts are
-/// cut where it is made, together at most [`MAX_EVENT_TEXT`]
-/// ([`Self::text_bytes`]). Event names are those of
+/// cut where it is made
+/// ([`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT)). Event names are those of
 /// [`data::events`](crate::data::events).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
@@ -634,28 +608,6 @@ pub struct EventRecord {
     /// The event's fields.
     #[serde(default)]
     pub data: serde_json::Value,
-}
-
-fn json_text_bytes(v: &serde_json::Value) -> usize {
-    match v {
-        serde_json::Value::String(s) => s.len(),
-        serde_json::Value::Array(a) => a.iter().map(json_text_bytes).sum(),
-        serde_json::Value::Object(m) => m.iter().map(|(k, v)| k.len() + json_text_bytes(v)).sum(),
-        _ => 0,
-    }
-}
-
-impl EventRecord {
-    /// Its texts together: source, event name, and every string and map
-    /// key in `data`.
-    pub fn text_bytes(&self) -> usize {
-        self.source.len() + self.event.len() + json_text_bytes(&self.data)
-    }
-
-    /// Its texts are at most [`MAX_EVENT_TEXT`].
-    pub fn check(&self) -> Result<(), BoundError> {
-        BoundError::check("event texts", self.text_bytes(), MAX_EVENT_TEXT)
-    }
 }
 
 /// The `data` of a `records_lost` event (source [`SOURCE_REACTOR`]
@@ -843,30 +795,8 @@ pub enum StreamItem {
 }
 
 // ---------------------------------------------------------------------------
-// flush and health
+// health
 // ---------------------------------------------------------------------------
-
-/// One device in a [`FlushReport`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FlushState {
-    /// Everything read before the barrier is committed.
-    Committed,
-    /// No checkpoint of the device's coordinator since its state started
-    /// over (the datalogger's start, a restarted reactor): nothing written.
-    NoState,
-}
-
-/// The answer of `flush`: at most
-/// [`MAX_BOARD_DEVICES`](crate::limits::MAX_BOARD_DEVICES) devices listed,
-/// the rest counted.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlushReport {
-    /// Per device.
-    pub devices: BTreeMap<DeviceId, FlushState>,
-    /// Devices not listed.
-    pub more: u32,
-}
 
 /// The datalogger's `health`: liveness only; its health data are
 /// `datalogger/…` keys in its stream.
@@ -900,8 +830,6 @@ mod tests {
         assert_eq!(keys::namespace("other/x"), None);
         assert!(keys::Namespace::Script.is_resumed());
         assert!(!keys::Namespace::Status.is_resumed());
-        assert!(keys::check(&"a".repeat(MAX_KEY_BYTES)).is_ok());
-        assert!(keys::check(&"a".repeat(MAX_KEY_BYTES + 1)).is_err());
     }
 
     #[test]
@@ -909,26 +837,6 @@ mod tests {
         assert!(!CheckpointArgs::default().commits());
         assert!(CheckpointArgs { commit: false, sync: true }.commits());
         assert!(CheckpointArgs { commit: true, sync: false }.commits());
-    }
-
-    #[test]
-    fn text_bounds() {
-        let mut m = Meta::new(KeyKind::Output { persist: true });
-        m.description = Some("x".repeat(500));
-        m.owner = Some(Owner::Script("od".into())); // "script:od" = 9
-        assert_eq!(m.text_bytes(), 509);
-        m.choices = vec![Value::Int(1)];
-        assert_eq!(m.text_bytes(), 518);
-        assert!(m.check().is_err());
-        let e = EventRecord {
-            source: "od".into(),
-            event: "script_log".into(),
-            data: serde_json::json!({"message": "hi", "n": [1, "ab"]}),
-        };
-        assert_eq!(e.text_bytes(), 2 + 10 + 7 + 2 + 1 + 2);
-        assert!(e.check().is_ok());
-        let big = Entry::set("var/a.b", PlainValue::String("x".repeat(MAX_VALUE_BYTES)));
-        assert!(big.check().is_err());
     }
 
     #[test]

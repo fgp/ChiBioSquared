@@ -18,7 +18,7 @@
 //! | [`control`] | `ReactorControl`, `ControlService`, their DTOs, `ControlError` | docs/design.md, "Supervisor", "Reactor process" |
 //! | [`data`] | records, checkpoint, experiment metadata | docs/design.md, "Experiments and data" |
 //! | [`time`] | `ClockTrust`, `TimeStatus`, folder timestamps | docs/design.md, "Time" |
-//! | [`limits`] | phase B message bounds (`MAX_MESSAGE`, `MAX_VALUE_BYTES`, …) | docs/proposal-rpc-redesign.md 4.2 |
+//! | [`limits`] | the message size (`MAX_MESSAGE`), text cut, buffer bounds | docs/design.md, "Limits" |
 //! | [`watch`] | the manager's live data for clients: `WatchCursor`, `WatchFilter`, `WatchItem`, `WatchReply` | docs/proposal-rpc-redesign.md 6.6 |
 //! | [`stream`] | phase B data stream: `Entry`, `Meta`, keys, batches, stored `Record`, stream items | docs/proposal-rpc-redesign.md 5.1–5.2; docs/rpc-methods.md, "Datalogger" |
 //!
