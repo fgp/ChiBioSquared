@@ -36,6 +36,7 @@ use chibio_api::control::{
     ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
     HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
 };
+use chibio_api::logs::{LogPage, LogQuery};
 use chibio_api::stream::Entry;
 use chibio_api::watch::{WatchCursor, WatchFilter, WatchReply};
 use chibio_cq::services::prelude::*;
@@ -360,6 +361,12 @@ chibio_cq::supervisor_methods!(
             /// `max_wait` (at most 10 s) for one.
             watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply
                 [Local, read, max_wait + EVENT_WAIT_MARGIN]
+        }
+        local {
+            /// A page of the journal (the stack's units or all) under
+            /// `query`; going newer, waits up to `max_wait` (at most 10 s)
+            /// for an entry.
+            logs(query: LogQuery, max_wait: Duration) -> LogPage [Local, read, max_wait + EVENT_WAIT_MARGIN]
         }
         local {
             /// One page of a device's downsampled history (`page` `None`:

@@ -1,9 +1,9 @@
 //! The continuous invariants V1–V13 of docs/FAULT-TEST-PLAN.md §6.2, checked
 //! at every observation of every scenario unless waived.
 //!
-//! Implemented here (T1 ground truth): V1–V10, V13, V14. Not covered (they need
-//! the processes of `StackRig`, FT-7): V11 (process restarts, RSS), V12
-//! (watchdog kicks); the hooks are `Observation::process`.
+//! Implemented here (T1 ground truth): V1–V10, V13, V14. V11 (process
+//! restarts, RSS) and V12 (watchdog kicks) need the processes of `StackRig`
+//! (`Observation::process`) and are in `stack_invariants`.
 //!
 //! Each invariant is a small state machine ([`Invariant`]). A violating
 //! state that the HAL's own tick can explain (a TTL expiring, a pump stop in
@@ -27,7 +27,7 @@ use chibio_api::vars::{Value, VarType};
 use serde::Serialize;
 
 use crate::observe::{ObsRecord, Observation, derived_events};
-use crate::scenario::{Action, Allow, Bound, CheckConfig, Process, Restart, Sig};
+use crate::scenario::{Action, Allow, Bound, CheckConfig, Process, Sig};
 
 /// An invariant of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -59,7 +59,7 @@ impl Inv {
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
             Inv::V7 => "no script_error (a failed run), error log or involuntary deactivation unless allowed",
             Inv::V8 => "exported values finite and inside their declared ranges",
-            Inv::V9 => "records: seq contiguous, experiment time monotonic",
+            Inv::V9 => "records: seq contiguous; experiment time monotonic within a segment, segments never back",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
             Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3, FT-7)",
             Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3, FT-7)",
@@ -699,18 +699,32 @@ impl Invariant for V8 {
 // V9: records
 // ---------------------------------------------------------------------------
 
+/// V9. The rigs read the committed records above the last `seq` they have
+/// (`seq > after`), and the datalogger numbers what it stores, per device,
+/// without gaps: a restarted datalogger continues above the highest
+/// committed `seq`, a restarted reactor changes nothing about the
+/// numbering, and items lost before they were stored (dropped by a sender,
+/// or not committed by a datalogger that died) get no `seq` at all; the
+/// `records_lost` event that says so takes the next one like any record.
+/// So `seq` is exactly the previous one plus one, always, restarts or not.
+///
+/// Experiment time goes back only where a new segment starts: a resume
+/// after a reboot (on the simulator's virtual clock, after any restart of
+/// the reactor) continues at `run/continue_exp`, the time of the last state
+/// commit, which can be older than the records committed after it
+/// (docs/design.md 8.1). Within a segment, and after a restart of the
+/// reactor process alone (same boot: the stored time base is kept), it
+/// never goes back, and segments never go back.
+///
+/// Records without a run context have no experiment time and no segment
+/// (NULL in the database, read as 0 and 0); they are not timed and are
+/// skipped by the time checks.
 #[derive(Default)]
 struct V9 {
     /// The last `seq` seen.
     last_seq: Vec<Option<u64>>,
-    last_t_exp: Vec<f64>,
-    /// After a crash restart the stream may restart below what was seen,
-    /// anywhere in the first observation after it: the records the crashed
-    /// process had sent but the rig had not read yet come first.
-    reset: Vec<bool>,
-    /// The pid of each reactor process (T2/T3): a new one is a restart,
-    /// whoever caused it (the scenario, the supervisor, the process itself).
-    pids: BTreeMap<usize, u32>,
+    /// Experiment time and segment of the last timed record.
+    last_time: Vec<Option<(f64, u32)>>,
 }
 
 impl Invariant for V9 {
@@ -718,49 +732,29 @@ impl Invariant for V9 {
         Inv::V9
     }
 
-    fn on_action(&mut self, _t: f64, action: &Action, _last: Option<&Observation>) {
-        match action {
-            Action::RestartReactor { reactor, how } => {
-                grow(&mut self.reset, reactor + 1);
-                self.reset[*reactor] = *how == Restart::Crash;
-            }
-            Action::Signal { process: Process::Reactor(reactor), sig: Sig::Kill } => {
-                grow(&mut self.reset, reactor + 1);
-                self.reset[*reactor] = true;
-            }
-            _ => {}
-        }
-    }
-
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
-        let n = cx.obs.reactors.len();
-        grow(&mut self.last_seq, n);
-        grow(&mut self.last_t_exp, n);
-        grow(&mut self.reset, n);
-        if let Some(p) = &cx.obs.process {
-            for i in 0..n {
-                let Some((_, pid)) = p.pids.iter().find(|(name, _)| *name == format!("reactor{i}")) else { continue };
-                if self.pids.insert(i, *pid).is_some_and(|old| old != *pid) {
-                    self.reset[i] = true;
-                }
-            }
-        }
         for o in &cx.obs.new_records {
             let i = o.reactor;
             let r = &o.record;
+            grow(&mut self.last_seq, i + 1);
+            grow(&mut self.last_time, i + 1);
             if let Some(prev) = self.last_seq[i] {
-                if r.seq != prev + 1 && !self.reset[i] {
+                if r.seq != prev + 1 {
                     out.push(viol(Inv::V9, Some(i), o.t, format!("record seq {} follows {prev}", r.seq)));
                 }
             }
-            if r.t_exp + 1e-6 < self.last_t_exp[i] && !self.reset[i] {
-                out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back: {:.3} after {:.3} (seq {})", r.t_exp, self.last_t_exp[i], r.seq)));
-            }
             self.last_seq[i] = Some(r.seq);
-            self.last_t_exp[i] = r.t_exp;
-        }
-        for o in &cx.obs.new_records {
-            self.reset[o.reactor] = false;
+            if r.t_exp == 0.0 && r.segment == 0 {
+                continue;
+            }
+            if let Some((t_exp, segment)) = self.last_time[i] {
+                if r.segment < segment {
+                    out.push(viol(Inv::V9, Some(i), o.t, format!("segment went back: {} after {segment} (seq {})", r.segment, r.seq)));
+                } else if r.segment == segment && r.t_exp + 1e-6 < t_exp {
+                    out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back within segment {segment}: {:.3} after {t_exp:.3} (seq {})", r.t_exp, r.seq)));
+                }
+            }
+            self.last_time[i] = Some((r.t_exp, r.segment));
         }
     }
 }
@@ -978,5 +972,54 @@ impl Invariant for V14 {
             }
             self.seen.insert(i, (tr.overflow_ml, now_rising));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chibio_api::data::Record;
+    use chibio_clock::EpochMs;
+
+    fn rec(seq: u64, t_exp: f64, segment: u32) -> ObsRecord {
+        let record = Record {
+            seq,
+            body: RecordBody::Sample { values: BTreeMap::new() },
+            source: "test".into(),
+            slot: None,
+            t_wall: EpochMs(0),
+            t_exp,
+            t_tentative: false,
+            segment,
+        };
+        ObsRecord { t: seq as f64, reactor: 0, record }
+    }
+
+    /// The V9 violations of `records` (one reactor, one observation each).
+    fn v9(records: &[(u64, f64, u32)]) -> Vec<String> {
+        let mut v = V9::default();
+        let (safety, cfg, faults) = (SafetyConfig::default(), CheckConfig::default(), FaultLog::default());
+        let mut out = Vec::new();
+        for &(seq, t_exp, segment) in records {
+            let obs = Observation { t: seq as f64, reactors: Vec::new(), new_records: vec![rec(seq, t_exp, segment)], shots: Vec::new(), hal: None, process: None };
+            let cx = Ctx { obs: &obs, safety: &safety, cfg: &cfg, faults: &faults, allows: &[], bounds: &[], log: &[] };
+            v.check(&cx, &mut out);
+        }
+        out.into_iter().map(|x| x.message).collect()
+    }
+
+    #[test]
+    fn v9_accepts_contiguous_records_and_a_new_segment_going_back() {
+        assert!(v9(&[(1, 0.0, 0), (2, 5.0, 0), (3, 10.0, 0), (4, 7.0, 1), (5, 8.0, 1)]).is_empty());
+        // Untimed records (NULL experiment time) anywhere.
+        assert!(v9(&[(1, 5.0, 1), (2, 0.0, 0), (3, 6.0, 1)]).is_empty());
+    }
+
+    #[test]
+    fn v9_rejects_jumps_and_time_going_back_without_a_new_segment() {
+        assert_eq!(v9(&[(1, 1.0, 0), (3, 2.0, 0)]).len(), 1, "a forward jump");
+        assert_eq!(v9(&[(5, 1.0, 0), (5, 2.0, 0)]).len(), 1, "a repeat");
+        assert_eq!(v9(&[(1, 10.0, 0), (2, 9.0, 0)]).len(), 1, "time back in a segment");
+        assert_eq!(v9(&[(1, 10.0, 2), (2, 11.0, 1)]).len(), 1, "segment back");
     }
 }

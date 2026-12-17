@@ -325,11 +325,11 @@ scenarios! {
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
             .at(mins(AT), expect_within(secs(60.0), run_paused()))
             // Heater is on without a lease until the power cycle (SAFETY 6.5).
-            ).waive(Inv::V9).waive(Inv::V10),
+            ).waive(Inv::V10),
         20.0 / 60.0, 12.0);
 
     // F-DUP: after the slot is re-admitted the cycle measures twice in a row
-    // (5 s apart) under one cycle number; V9 and V10 say so.
+    // (5 s apart) under one cycle number; V10 says so.
     dup_measured_after_resume => recovers_within(
         outage_noise(faulty_long("dup-after-resume", Fault::BusJam, 20.0 / 60.0)),
         20.0 / 60.0, 12.0);
@@ -338,7 +338,7 @@ scenarios! {
         outage_noise(faulty_long("b6-jam-3min", Fault::BusJam, 3.0)
             .at(mins(AT), expect_within(secs(45.0), truth_off("heater")))
             .at(mins(AT), expect_within(secs(45.0), truth_off("pump1").and(truth_off("pump2"))))
-            ).waive(Inv::V9).waive(Inv::V10),
+            ).waive(Inv::V10),
         3.0, 12.0);
 
     // B7: a slow bus: every transfer takes 50 ms extra for 2 minutes. The
@@ -408,7 +408,7 @@ scenarios! {
     r2_unpowered_45_s => recovers_within(
         outage_noise(faulty_long("r2-unpowered-45s", Fault::Unpowered, 0.75)
             .at(mins(AT), expect_within(secs(20.0), truth_off("heater").and(truth_off("stir"))))
-            .at(after_fault(0.75), expect_within(mins(12.0), boot_epoch_ge(2)))).waive(Inv::V9).waive(Inv::V10),
+            .at(after_fault(0.75), expect_within(mins(12.0), boot_epoch_ge(2)))).waive(Inv::V10),
         0.75, 12.0);
 
     // R4: the ID chip cannot be read (visible at the next re-init): after a

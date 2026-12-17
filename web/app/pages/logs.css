@@ -1,0 +1,21 @@
+.log-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; margin-bottom: 10px; }
+.log-filters label.field { margin-bottom: 0; }
+.log-filters input[type=text] { width: 11rem; }
+.log-filters .log-text input { width: 14rem; }
+.log-check { display: flex; align-items: center; gap: 4px; padding-bottom: 8px; }
+.log-scroll { overflow-x: auto; }
+.log-table { font-size: .9rem; }
+.log-table td { padding: 3px 8px; }
+.log-time { white-space: nowrap; font-variant-numeric: tabular-nums; font-family: ui-monospace, monospace; font-size: .85rem; }
+.log-msg { white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .85rem; width: 100%; }
+.log-fields { color: var(--muted); font-size: .8rem; display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 2px; }
+.log-level { font-size: .8rem; font-weight: 600; text-transform: uppercase; }
+.log-table tr.lv-err { background: var(--bad-bg); }
+.log-table tr.lv-err .log-level { color: var(--bad); }
+.log-table tr.lv-warn { background: var(--warn-bg); }
+.log-table tr.lv-warn .log-level { color: var(--warn); }
+.log-table tr.lv-notice .log-level { color: var(--info); }
+.log-table tr.lv-info .log-level { color: var(--ok); }
+.log-table tr.lv-debug { color: var(--muted); }
+.log-more { margin-top: 8px; }
+.log-table td.log-nw { white-space: nowrap; }

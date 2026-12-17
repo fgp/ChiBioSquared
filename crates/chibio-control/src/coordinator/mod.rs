@@ -855,7 +855,9 @@ impl Inner {
         let (restore, time) = if first {
             (None, TimeBase::fresh(&*self.clock))
         } else {
-            let entries = std::mem::take(&mut j.chunks).into_values().flatten();
+            // Copied, not taken: a start that fails leaves the chunks for a
+            // repeated `run`.
+            let entries = j.chunks.values().flatten().cloned();
             let (r, t) = restored(entries, &*self.clock);
             (Some(r), t)
         };
@@ -885,6 +887,7 @@ impl Inner {
             return Err(e);
         }
         j.running = true;
+        j.chunks.clear();
         let experiment = j.experiment.folder.clone();
         let activate = std::mem::take(&mut j.activate);
         let scripts: BTreeMap<String, String> =
@@ -1316,14 +1319,6 @@ fn restored(entries: impl Iterator<Item = Entry>, clock: &dyn Clock) -> (Restore
     r.timers = timers.into_iter().map(|(s, t)| (s, t.into_values().collect())).collect();
     let time = TimeBase::resumed(base, segment, continue_exp, clock);
     (r, time)
-}
-
-/// A random join generation (proposal 8: never repeats across restarts).
-pub fn random_generation() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    h.finish()
 }
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {

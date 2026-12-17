@@ -53,8 +53,8 @@ legacy"; each needs a decision before cutover. (Refactoring plan §11,
 Measured ≈ 174 MB/day per reactor (goal ≤ 100; the 24 h soak was ended
 after 37 min), and not re-measured after the last change of the storage
 layout (checkpoint in every commit, WAL checkpoint every 15 min), which
-saves 35 % of the page writes on the host. To do: a 24 h soak with
-`tools/validation/stats.py`, then decide on the levers: commit records less
+saves 35 % of the page writes on the host. To do: a 24 h soak measuring the
+flash writes (`/proc/diskstats`), then decide on the levers: commit records less
 often than every 60 s (the datalogger's commit interval), one writer per experiment,
 or ext4 mount options (`commit=`, `lazytime`; outside `/root/chibio`, needs
 permission). See docs/looseends.md, "Flash writes: what was measured and why the design is as it is". (SQLite storage plan
@@ -394,14 +394,14 @@ or found since; none changes behaviour. Paths are under `crates/chibio-control/s
 unless a crate is named. (Post-merge review, 2026-12-10.)
 * The current-experiment pointer file is a cache of "newest experiment
   without `ended`" with its own repair path
-  (`storage/experiment.rs`); with it gone, the crash-injection `Io`
-  layer (`storage/io.rs`, 249 lines) wraps almost nothing.
+  (`chibio-manager/src/storage/experiment.rs`); with it gone, the crash-injection `Io`
+  layer (`chibio-manager/src/storage/io.rs`, 249 lines) wraps almost nothing.
 * `guarded()` (`chibio-store-read/src/history.rs`) spawns a watchdog
   thread per statement.
 * `Reactor::stop_pumps` (`chibio-api/src/hal.rs`) is called by the dev
   client only; `chibio-hal-client` overlaps `chibioctl hal`. Contract
   change.
-* Civil-date arithmetic three times (`storage/export.rs`,
+* Civil-date arithmetic three times (`chibio-manager/src/storage/export.rs`,
   `chibio-api/src/time.rs`, `chibioctl/src/fmt.rs`).
 * `RuntimeEnv` and `Env` carry largely the same fields
   (`runtime/mod.rs`); `manual_renew` / `manual_keepalive`

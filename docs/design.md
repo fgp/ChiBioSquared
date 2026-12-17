@@ -129,7 +129,7 @@ the clients.
 | `chibio-hal` | supervisor | 1 | The only process that touches I2C and GPIO. Offers coarse, atomic operations per reactor. Enforces leases, TTLs, the thermal interlock and the actuator envelope. Detects faults per reactor. Toggles the watchdog. Holds no control loops |
 | `chibio-reactor --device <id>` | supervisor | one per connected reactor | One reactor's control: the variable store, the adapters that keep the hardware at the desired values, the script runtime. Sends its keyed state and its events to the datalogger. No SQLite. Serves `ReactorControl` |
 | `chibio-datalogger` | supervisor | 1 | The data stream: numbers and stamps the events, keeps each reactor's consistent state, derives the history rows, writes everything to the experiment database in batches, and relays it to its one subscriber, the manager. Not real time |
-| `chibio-manager` | supervisor | 1 | The experiment lifecycle (create, end, names, notes, clean-up, export), the joins and resumes of the reactors, all other database work, the live data for clients (`state`, `watch_next`, `history`, `records`, `query`). The one door for the web and `chibioctl`; forwards their calls to the HAL, the reactors and the supervisor. Not real time |
+| `chibio-manager` | supervisor | 1 | The experiment lifecycle (create, end, names, notes, clean-up, export), the joins and resumes of the reactors, all other database work, the live data for clients (`state`, `watch_next`, `history`, `records`, `query`), the journal (`logs`). The one door for the web and `chibioctl`; forwards their calls to the HAL, the reactors and the supervisor. Not real time |
 | `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests to the manager and relays its live data to the browsers. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of the manager; runs scripts on the built-in simulator (`script test`, through `chibio-script-test`); offline reads and export (through `chibio-manager --offline`) |
 | browser | the user | any number | The web app: displays what the backend exports, sends commands |
@@ -141,14 +141,14 @@ the clients.
 | `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `mono_ns`: the monotonic time all processes of a boot read alike), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs`, `boot_id` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, the data-stream types (keys, entries, batches, records, `watch`), the message bounds (`limits`), `ClockTrust`. No implementations | clock |
 | `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the logging (to journald, without blocking; `logging`), the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
-| `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; offline mode; the generated async and blocking tarpc clients | api, cq, control (storage), script, store-read |
+| `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; `logs` (the journal through `journalctl`); offline mode; the generated async and blocking tarpc clients; `storage` (experiment folders and metadata, the pointer, CSV export) | api, cq, datalogger (the database's write side, for the experiment metadata), script, store-read |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
 | `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, the scripts' copies, downsampled history | api, clock |
-| `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
+| `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts; reading a script of an experiment's copy against its SHA-256), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
 | `chibio-datalogger` | lib + bin | The datalogger: the board (per-device consistent state, held items), the committer, the subscription, the write side of the experiment database (`db`) | api, clock, cq, store-read |
-| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, the keyed state sent to the datalogger, `ReactorControl`), `storage` (experiment folders and metadata, the pointer, CSV export; the manager uses it) | api, clock, cq, datalogger, store-read, script |
+| `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, the keyed state sent to the datalogger, `ReactorControl`). No SQLite | api, clock, cq, script |
 | `chibio-supervisor` | bin | Child processes, presence notices, the system state, `ControlService`, clock trust | api, clock, cq |
 | `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, manager |
 | `chibioctl` | bin | CLI | api, manager, clock |
@@ -156,7 +156,7 @@ the clients.
 
 Outside `crates/`: `scripts/std/` (the standard control scripts),
 `web/` (the browser app), `deploy/` (build and deploy scripts, systemd
-units), `tools/validation/` (measurements on the device), `tests/fixtures/`
+units), `tests/fixtures/`
 (reference data recorded from the legacy program).
 
 `chibio-api` is the contract between the components. The HAL traits have
@@ -229,7 +229,7 @@ Who calls whom:
 
 | Caller | Callee | For |
 |---|---|---|
-| web, chibioctl | manager | everything: experiments, `state`, `watch_next`, `history`, `records`, `query`, export; the calls it forwards (below) |
+| web, chibioctl | manager | everything: experiments, `state`, `watch_next`, `history`, `records`, `query`, `logs`, export; the calls it forwards (below) |
 | reactor | HAL | `Reactor` operations for its own device; `hal_info` (start, `started_at`, safety configuration); `wait_events` |
 | reactor | datalogger | `value`, `event`, `checkpoint`, one-way, one connection per sending thread |
 | supervisor | HAL | `hal_info` and `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
@@ -355,7 +355,7 @@ unless the caller overrides it.
 | `SCAN` | 60 s | HAL `scan`, `reset_fault`, `reprobe_slot`; supervisor `rescan`, `reset_fault` |
 | `STOP` | 120 s | reactor `deactivate_script`, `deactivate_all`, `run`, `stop` |
 | `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `export`, `query`; datalogger `close_experiment`, `flush` |
-| long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events`; manager `watch_next` |
+| long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events`; manager `watch_next`, `logs` |
 | `LIVENESS` | 10 s | the supervisor's polls of its children |
 
 **Deadlines are not a safety mechanism.** The HAL keeps outputs safe by
@@ -1035,7 +1035,7 @@ afresh.
 
 | Variables | HAL calls |
 |---|---|
-| `hw.heater.duty` | `set_outputs(HEAT)` with a TTL of min(`max_heat_ttl`, 30 s), refreshed every 10 s |
+| `hw.heater.duty` | `set_outputs(HEAT)` with a TTL of min(`max_heat_ttl`, 30 s), refreshed with the lease (every 10 s; a third of the TTL if that is shorter) |
 | `hw.uv.level` | `set_outputs(UV)` with a TTL, refreshed likewise |
 | `hw.stir.level`, `hw.laser.level`, `hw.led_a.level` … `hw.led_i.level` | `set_outputs` (the HAL does the stirrer's spin-up) |
 | `hw.led_v.level`, `hw.led_v.scale` | mixed into LED B (`led_b + led_v × scale`) and LED I (`led_i + led_v`), each limited to 1, as in the legacy program |
@@ -1324,7 +1324,7 @@ the database, and the supervisor and the web service do not touch it. The
 code is split by role: the write side is `chibio-datalogger::db`, the
 read side a crate of its own, `chibio-store-read` (used by the manager),
 and the file-level code (folders, the pointer, the CSV export) is the
-library `chibio-control::storage`, used by the manager. What is stored and
+manager's module `chibio-manager::storage`. What is stored and
 when is decided by the datalogger (7.3, 7.6); what the reactors send is in
 6.10.
 
@@ -1616,7 +1616,7 @@ every record from what it receives and stores it:
 
 | Field | Content |
 |---|---|
-| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); continues from the highest stored in the open experiment. After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event |
+| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); never goes back while the datalogger runs: at the opening of an experiment it continues from the higher of the device's current number and the highest stored in that experiment, so a new experiment's numbers may start above 1 (and the device's committed `seq` in the stream may name rows of the previous experiment). After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event |
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
@@ -1756,6 +1756,7 @@ stream; the reactors serve none of them.
 | `records(device, experiment, RecordQuery)` | event records, forward or backward, filtered by kind, event name and source | `limit` 1 to 1000 |
 | `state(device, prefix)` | a consistent snapshot of the device's keys under `prefix` with their metadata; with no device, the system state (`hal/`, `system/`, `datalogger/`, `manager/`) | |
 | `watch_next(cursor, filter, max_wait)` | the next items, or `reload` | `max_wait` at most 10 s |
+| `logs(LogQuery, max_wait)` | a page of the journal (the stack's units or all), filtered, with cursors back and forward; going forward a long poll | `limit` 1 to 1000; `max_wait` at most 10 s; docs/rpc-methods.md |
 
 **`history`** reads the committed rows from the database and adds the rows
 the manager holds in its window above the database's highest `seq`. All
@@ -2198,6 +2199,7 @@ result as JSON.
 | `PUT /experiments/{folder}/notes` | `set_notes` |
 | `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined; `points` 1 to 10 000 (else 400) |
 | `GET /experiments/{folder}/state` | `experiment_state` |
+| `GET /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | `logs` (the parameters are the `LogQuery`, `wait_ms` its `max_wait`; a long poll gets a connection of its own, as the live stream) |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |
 | `PUT /reactors/{id}/variables/{name}` | `set_value` |
@@ -2294,6 +2296,7 @@ import map in `index.html`.
 | `app/pages/experiments.js` | create, end, delete, notes, download, past experiments |
 | `app/pages/experiment.js` | one experiment: its reactors' scripts and saved variables |
 | `app/pages/system.js` | HAL and process health, clock, faults, heater lock |
+| `app/pages/logs.js` | the Log page and each reactor's Log tab: the journal through `/logs`, filters, load older, follow (a long poll) |
 | `app/ui.js`, `format.js`, `states.js`, `lib.js` | shared widgets, formatting, state names, re-exports of the libraries |
 
 Pages read signals and call `api.js`; there is no other state. The user's
@@ -2415,7 +2418,7 @@ confirms.
 |---|---|
 | `chibio-hal` | `cq-dispatch` (the stack's listener) and `cq-dispatch-ext` (the manager's); `hal-exec-Mx` (one per slot: runs that slot's jobs in order); `hal-safety` (expiry of leases and TTLs, ends of pump runs and pulses, spin-up steps; never touches the bus); `hal-maint` (bus recovery, re-probes, re-initialisation); `hal-watchdog`; the pipe watcher. Details: [hal.md](hal.md), "Threads, executor and locking" |
 | `chibio-reactor` | `cq-dispatch`, `cq-dispatch-ext`; the lanes `cq-lane-api`, `cq-lane-lifecycle`, `cq-lane-measure`; `coordinator` (maintenance and the data stream's full state); `adapters`; `script:<name>` (one per active script); `measure:<name>` (one per measurement in progress); `script-monitor`; `script-completions`; `shutdown`, `release` and `wedge-save` (the bounded exits); the pipe watcher. No tokio, no SQLite |
-| `chibio-supervisor` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-api`; `sup-hal`, `sup-datalogger`, `sup-manager` (spawn, poll and respawn that child); `sup-scan` (scans, device list, new reactor processes); `sup-r-<id>` (one per reactor process: spawn, `force_release`, ping, respawn); `sup-presence` (presence notices to the manager); `sup-publish` (the system state to the datalogger); `sup-time` (clock trust every 2 s, the newest commit time every 60 s from the database files' modification times); the pipe watcher. No tokio, no SQLite |
+| `chibio-supervisor` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-api`; `sup-hal`, `sup-datalogger`, `sup-manager` (spawn, poll and respawn that child); `sup-scan` (scans, device list, new reactor processes); `sup-r<n>-<id>` (one per reactor process: spawn, `force_release`, ping, respawn; `n` counts the devices seen, the id is cut from the front to fit Linux's 15 bytes); `sup-presence` (presence notices to the manager); `sup-publish` (the system state to the datalogger); `sup-time` (clock trust every 2 s, the newest commit time every 60 s from the database files' modification times); the pipe watcher. No tokio, no SQLite |
 | `chibio-datalogger` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-store` (`flush`, `open_experiment`, `close_experiment`); `ds-committer` (commits at the interval and at commit checkpoints, the WAL checkpoints); `ds-shutdown-writer`; the pipe watcher. No tokio |
 | `chibio-manager` | a tokio runtime (`manager-rt`, 2 workers; a blocking pool for SQLite and `query`); `cq-dispatch` (presence notices, `ping`); `manager-live` (the datalogger subscription); `manager-presence-ping`; the pipe watcher |
 | `chibio-web` | one tokio runtime: request handlers, per stream connection a `watch_next` loop and a keep-alive task |
@@ -2546,6 +2549,7 @@ configuration are the defaults unless noted.
 | `EVENT_WAIT_MARGIN` | 10 s | same | added to `max_wait` of `wait_events` and `watch_next` |
 | `MAX_EVENT_WAIT` | 30 s | `chibio-api/src/hal.rs` | longest `wait_events` long poll |
 | `MAX_WATCH_WAIT` | 10 s | `chibio-api/src/watch.rs` | longest `watch_next` long poll |
+| `MAX_LOG_WAIT`, `MAX_LOG_ENTRIES` | 10 s, 1000 | `chibio-api/src/logs.rs` | longest `logs` long poll; most entries per page (also `REPLY_BUDGET` 128 KiB, `MAX_SCAN` 20 000 entries, `SCAN_TIME` 2 s in `chibio-manager/src/journal.rs`) |
 | `MAX_MESSAGE` | 4 KiB | `chibio-api/src/limits.rs` | longest command-queue message, header included |
 | connect timeout | 1 s | `chibio-cq/src/client.rs` | |
 | `SLOW_HANDLER` | 5 ms | `chibio-cq/src/server.rs` | a handler on a dispatcher that takes longer is counted and logged |
@@ -2555,7 +2559,7 @@ configuration are the defaults unless noted.
 | `safety_tick` | 250 ms | `chibio-api/src/hal.rs` `HalConfig` | backstop period of the HAL's safety thread |
 | `executor_stuck_after` / `bus_fault_after` | 5 s / 10 s | same | when the HAL stops the watchdog |
 | `default_lease` (`min` / `max`) | 30 s (1 / 120 s) | `SafetyConfig` | lease duration; the adapters renew at a third |
-| `max_heat_ttl` | 120 s | `SafetyConfig` | the adapters use min(this, 30 s), refreshed every 10 s |
+| `max_heat_ttl` | 120 s | `SafetyConfig` | the adapters use min(this, 30 s), refreshed every 10 s (a third of the TTL if that is shorter; the lease is renewed as often) |
 | `max_uv_ttl` | 120 s | `SafetyConfig` | likewise |
 | `max_pump_run` / `max_pulse` | 300 s / 3600 s | `SafetyConfig` | longest HAL-timed action |
 | `interlock_read_interval` | 2 s | `SafetyConfig` | IR reads while heating |
@@ -2656,7 +2660,7 @@ guards the hardware.
   `hal-maint` and main thread (its shutdown: all-off), the supervisor's
   `cq-dispatch`, `cq-dispatch-ext` and monitoring threads (`sup-hal`,
   `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`,
-  `sup-r-*`) and all of a reactor's threads (both dispatchers, lanes
+  `sup-r*`) and all of a reactor's threads (both dispatchers, lanes
   but `lifecycle`, `adapters`, `coordinator`, script, measurement and
   monitor threads) are real time. The outside dispatcher
   (`cq-dispatch-ext`, the manager's requests) runs at the process's
@@ -2776,7 +2780,7 @@ How to run everything is in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 Results of runs on the device are kept in [measurements/](measurements/):
 the on-device validation (soak, flash writes, kill tests, watchdog timing,
-load; the remaining scripts are in `tools/validation/`, the load generators were removed), the thermostat's
+load; the scripts used are removed), the thermostat's
 convergence, the device test and the fault campaign. What is not tested yet is listed in [todos.md](todos.md),
 "Tests and tooling" and "Before production use".
 

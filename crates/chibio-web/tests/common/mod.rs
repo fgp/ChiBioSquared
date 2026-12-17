@@ -180,6 +180,8 @@ pub struct Stack {
     servers: Mutex<Vec<chibio_cq::Server>>,
     dl: Mutex<Option<(Arc<Datalogger>, chibio_cq::Server)>>,
     manager: Mutex<Option<Manager>>,
+    /// The journal the manager's `logs` reads.
+    pub journal: Arc<chibio_manager::journal::FakeJournal>,
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -223,6 +225,7 @@ impl Stack {
             servers: Mutex::new(servers),
             dl: Mutex::new(None),
             manager: Mutex::new(None),
+            journal: Arc::default(),
         };
         s.start_datalogger();
         s.start_manager();
@@ -248,9 +251,11 @@ impl Stack {
     }
 
     pub fn start_manager(&self) {
+        let mut local = LocalConfig::new(self.data.path().to_path_buf(), self.data.path().join("scripts"), None);
+        local.log_source = self.journal.clone();
         let cfg = ManagerConfig {
             socket_dir: self.sock.path().to_path_buf(),
-            local: LocalConfig::new(self.data.path().to_path_buf(), self.data.path().join("scripts"), None),
+            local,
             workers: 2,
         };
         *self.manager.lock().unwrap() = Some(Manager::start(cfg).unwrap());

@@ -94,7 +94,7 @@ struct Inner {
 
 fn new_epoch() -> u64 {
     loop {
-        let e = chibio_control::coordinator::random_generation();
+        let e = crate::random_generation();
         if e != 0 {
             return e;
         }

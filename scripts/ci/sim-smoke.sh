@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Quick end-to-end smoke test on the simulated HAL (no hardware, no lock).
-# Starts the supervisor (HAL + reactor), creates an experiment, joins M0 with
+# Starts the supervisor (with it the HAL, the datalogger, the manager and the
+# reactor of M0), creates an experiment, joins M0 with
 # the standard scripts, activates the thermostat, checks that variables update
 # and records appear, then ends the experiment and exports it.
 # Usage: scripts/ci/sim-smoke.sh [BIN_DIR]   (default: target/debug; build first)

@@ -79,6 +79,10 @@ pub struct ExperimentDb {
     path: PathBuf,
     devs: HashMap<DeviceId, i64>,
     vars: HashMap<(String, VType), i64>,
+    /// `PRAGMA synchronous` as the last commit's transaction saw it, for
+    /// the tests (2 = FULL, 1 = NORMAL).
+    #[cfg(test)]
+    pub(crate) synchronous_at_commit: i64,
 }
 
 /// The SQL value of a state value: scalars as themselves, arrays and maps
@@ -99,7 +103,14 @@ impl ExperimentDb {
     /// Opens the experiment database. Never creates the file (the
     /// supervisor does) and refuses other schema versions.
     pub fn open(path: &Path) -> Result<ExperimentDb> {
-        Ok(ExperimentDb { conn: open_rw(path)?, path: path.to_path_buf(), devs: HashMap::new(), vars: HashMap::new() })
+        Ok(ExperimentDb {
+            conn: open_rw(path)?,
+            path: path.to_path_buf(),
+            devs: HashMap::new(),
+            vars: HashMap::new(),
+            #[cfg(test)]
+            synchronous_at_commit: -1,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -230,6 +241,10 @@ impl ExperimentDb {
                     params![dev, c.seq as i64, c.t_wall.0, c.t_mono, c.boot_id, c.t_exp, c.t_tentative, now.0],
                 )?;
             }
+        }
+        #[cfg(test)]
+        {
+            self.synchronous_at_commit = tx.pragma_query_value(None, "synchronous", |r| r.get(0))?;
         }
         tx.commit()?;
         self.devs.extend(new_devs);

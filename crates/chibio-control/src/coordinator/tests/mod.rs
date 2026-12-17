@@ -34,8 +34,9 @@ use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
-use super::{Coordinator, CoordinatorConfig, random_generation};
-use crate::storage::{ExperimentStore, Io, Layout};
+use super::{Coordinator, CoordinatorConfig};
+use chibio_manager::random_generation;
+use chibio_manager::storage::{ExperimentStore, Io, Layout};
 
 /// 2026-12-08T15:30:00Z.
 pub(super) const T0: EpochMs = EpochMs(1_796_743_800_000);
@@ -195,7 +196,7 @@ impl Rig {
         let dir = test_dir();
         let exps = ExperimentStore::new(Layout::new(dir.path()), Io::new(), c);
         let e = exps
-            .create_experiment(&crate::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[library], &chibio_script::library::undescribed)
+            .create_experiment(&chibio_manager::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[library], &chibio_script::library::undescribed)
             .unwrap();
         exps.set_current(&e.folder, T0).unwrap();
         let exp = ExperimentRef {
@@ -237,7 +238,7 @@ impl Rig {
         scripts
             .iter()
             .map(|(name, code)| {
-                let sha = crate::storage::sha256_hex(code.as_bytes());
+                let sha = chibio_store_read::sha256_hex(code.as_bytes());
                 let path = format!("test/{name}-{}.rhai", &sha[..12]);
                 std::fs::write(dir.join(format!("{name}-{}.rhai", &sha[..12])), code).unwrap();
                 ScriptRow { name: name.to_string(), path, sha256: sha }
@@ -253,7 +254,7 @@ impl Rig {
             .iter()
             .map(|(name, path)| {
                 let code = std::fs::read(dir.join(path)).unwrap();
-                ScriptRow { name: name.to_string(), path: path.to_string(), sha256: crate::storage::sha256_hex(&code) }
+                ScriptRow { name: name.to_string(), path: path.to_string(), sha256: chibio_store_read::sha256_hex(&code) }
             })
             .collect()
     }
@@ -434,7 +435,7 @@ fn serve_datalogger(
 /// committed everything sent so far.
 pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
     rig.flush();
-    crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
+    chibio_store_read::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .records(&rig.id, 0, None)
         .unwrap()
@@ -450,7 +451,7 @@ pub(super) fn live_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::Plai
 
 pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {
     rig.flush();
-    crate::storage::db::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
+    chibio_store_read::DbReader::open(&rig.exps.db_path(&rig.exp.folder))
         .unwrap()
         .state(&rig.id)
         .unwrap()

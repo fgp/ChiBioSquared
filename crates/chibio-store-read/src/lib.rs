@@ -45,7 +45,7 @@ pub use history::{
 };
 pub use read::{
     DbReader, DeviceInfo, ExperimentMeta, Member, RunConfig, ScriptFile, ScriptRow, dev_of, last_seq, load_run_config,
-    query_records, read_devices, read_experiment, read_members, read_records, read_script, experiment_scripts, experiment_script_hashes, scripts_dir,
+    query_records, read_devices, read_experiment, read_members, read_records, experiment_scripts, experiment_script_hashes, scripts_dir,
 };
 
 /// `PRAGMA application_id` of an experiment database: `'CHIB'`.

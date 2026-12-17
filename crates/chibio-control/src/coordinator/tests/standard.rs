@@ -5,7 +5,7 @@ use super::*;
 use chibio_api::control::ExportRequest;
 use chibio_api::ids::Output;
 
-use crate::storage::export_csv;
+use chibio_manager::storage::export_csv;
 
 #[test]
 fn standard_experiment_48h() {

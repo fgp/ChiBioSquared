@@ -130,3 +130,47 @@ async fn many_concurrent_requests_stay_under_the_rpc_limit() {
     assert_eq!(st, StatusCode::OK);
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_pages_and_follows() {
+    let s = Stack::new();
+    for i in 0..5 {
+        let prio = if i == 3 { "3" } else { "6" };
+        s.journal.push(1000 + i, &[
+            ("_SYSTEMD_UNIT", "chibiosq.service"),
+            ("SYSLOG_IDENTIFIER", "chibio-reactor"),
+            ("DEVICE", A),
+            ("SCRIPT", "thermostat"),
+            ("PRIORITY", prio),
+            ("MESSAGE", &format!("m{i}")),
+        ]);
+    }
+    s.journal.push(2000, &[("_SYSTEMD_UNIT", "ssh.service"), ("SYSLOG_IDENTIFIER", "sshd"), ("MESSAGE", "login")]);
+    let (st, p) = s.get("/api/v2/logs?limit=2").await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let msgs = |p: &serde_json::Value| p["entries"].as_array().unwrap().iter().map(|e| e["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(msgs(&p), ["m3", "m4"]);
+    assert_eq!(p["entries"][1]["device"], A);
+    assert_eq!(p["entries"][1]["process"], "chibio-reactor");
+    let older = p["older"].as_str().unwrap().to_string();
+    let (_, p2) = s.get(&format!("/api/v2/logs?limit=10&cursor={older}")).await;
+    assert_eq!(msgs(&p2), ["m0", "m1", "m2"]);
+    assert!(p2["older"].is_null());
+    let (_, p) = s.get("/api/v2/logs?max_priority=4&script=thermostat").await;
+    assert_eq!(msgs(&p), ["m3"]);
+    let (_, p) = s.get("/api/v2/logs?scope=all&process=sshd").await;
+    assert_eq!(msgs(&p), ["login"]);
+    let (st, _) = s.get("/api/v2/logs?scope=nope").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Follow: a long poll that an entry ends.
+    let (_, first) = s.get("/api/v2/logs?limit=1").await;
+    let newer = first["newer"].as_str().unwrap().to_string();
+    let j = s.journal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        j.push(3000, &[("_SYSTEMD_UNIT", "chibiosq-web.service"), ("SYSLOG_IDENTIFIER", "chibio-web"), ("MESSAGE", "new")]);
+    });
+    let (st, p) = s.get(&format!("/api/v2/logs?direction=newer&cursor={newer}&wait_ms=5000")).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(msgs(&p), ["new"]);
+}

@@ -577,7 +577,7 @@ fn supervisor_kill_restarts_the_stack() {
     let kill = run.stop_t();
     // The records around each gap in the database (V9).
     if let Ok(db) = run.rig.db_path() {
-        if let Ok(recs) = chibio_control::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(0), 0, None)) {
+        if let Ok(recs) = chibio_manager::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(0), 0, None)) {
             for w in recs.windows(2) {
                 if w[1].seq != w[0].seq + 1 {
                     eprintln!("gap in the database: {:?} -> {:?}", w[0], w[1]);
@@ -787,7 +787,7 @@ fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, String)> {
         }
     };
     for r in 0..run.c.reactors {
-        let recs = match chibio_control::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(r), 0, None)) {
+        let recs = match chibio_manager::storage::db::DbReader::open(&db).and_then(|d| d.records(run.rig.device(r), 0, None)) {
             Ok(v) => v,
             Err(e) => {
                 run.problem(format!("reading the records of reactor {r}: {e}"));

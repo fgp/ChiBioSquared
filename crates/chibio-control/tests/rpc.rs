@@ -29,7 +29,7 @@ use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_api::stream::PlainValue;
 use chibio_store_read::DbReader;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
-use chibio_control::storage::{ExperimentStore, Io, Layout};
+use chibio_manager::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_cq::services::hal::{self as hal_wire, HalClient};
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
@@ -110,7 +110,7 @@ fn rig(files: &[(&str, &str)]) -> Rig {
     let exps = ExperimentStore::new(Layout::new(&data_dir), Io::new(), clock.clone());
     let e = exps
         .create_experiment(
-            &chibio_control::storage::NewExperiment::named("rpc", clock.wall(), ClockTrust::Synced),
+            &chibio_manager::storage::NewExperiment::named("rpc", clock.wall(), ClockTrust::Synced),
             &[&library],
             &chibio_script::library::undescribed,
         )
@@ -145,7 +145,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         path: exps.layout().experiment_dir(&e.folder).to_string_lossy().into_owned(),
         name: e.name.clone(),
     };
-    let sha256 = chibio_control::storage::sha256_hex(PROBE.as_bytes());
+    let sha256 = chibio_store_read::sha256_hex(PROBE.as_bytes());
     client
         .join(JoinRequest {
             experiment,
@@ -241,7 +241,7 @@ fn a_join_of_the_largest_library_script_runs_at_normal_priority() {
         path: exps.layout().experiment_dir(&e.folder).to_string_lossy().into_owned(),
         name: e.name.clone(),
     };
-    let sha256 = chibio_control::storage::sha256_hex(SRC.as_bytes());
+    let sha256 = chibio_store_read::sha256_hex(SRC.as_bytes());
     let t0 = Instant::now();
     let r = client.join(JoinRequest {
         experiment,

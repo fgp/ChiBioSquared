@@ -23,6 +23,7 @@
 //! | [`api`] | the tarpc services and clients, expanded from the command queue's tables |
 //! | [`finite`] | refusing the floats JSON cannot carry (NaN, infinity) |
 //! | [`forward`] | the cq side: one `CqMux` per target, the in-flight limit, the urgent lane |
+//! | [`journal`] | `logs`: pages of the systemd journal (`journalctl -o json`) |
 //! | [`lifecycle`] | the experiment lifecycle (create, end, delete, …) and the reactors' joins |
 //! | [`live`] | the datalogger subscription: live state, window, `watch_next` |
 //! | [`local`] | the manager's own calls (the lifecycle's rows, `sysconfig`, `scripts`, `state`, `history`, …) |
@@ -31,12 +32,14 @@
 //! | [`client`] | the reconnecting tarpc link of the clients |
 //! | [`facade`] | blocking facades implementing `ControlService`, `ReactorControl`, `Controller` … |
 //! | [`runtime`], [`sock`] | the tokio runtime; binding sockets |
+//! | [`storage`] | experiment folders and metadata, the current-experiment pointer, the CSV export, a device's stored state |
 
 pub mod api;
 pub mod client;
 pub mod facade;
 pub mod finite;
 pub mod forward;
+pub mod journal;
 pub mod lifecycle;
 pub mod live;
 pub mod local;
@@ -44,10 +47,20 @@ pub mod reads;
 pub mod runtime;
 pub mod server;
 pub mod sock;
+pub mod storage;
 
 use std::path::{Path, PathBuf};
 
 pub use chibio_cq::service::deadlines;
+
+/// A random join generation or live-stream epoch (proposal 8: never repeats
+/// across restarts).
+pub fn random_generation() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.finish()
+}
 
 /// Resolves the socket directory: `explicit` (a `--socket-dir` argument) if
 /// given, else `$CHIBIO_SOCKET_DIR`, else [`DEV_SOCKET_DIR`].

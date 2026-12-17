@@ -45,8 +45,8 @@
 //!   (docs/hal.md, "Jammed slot"; FORK-ROBUSTNESS §6.1), so the best-effort all-off
 //!   on fault entry is skipped for `BusJam`. **Exception** (docs/hal.md,
 //!   "Jammed slot"): if HEAT or UV may be on, the executor makes ONE
-//!   [`SlotBackend::emergency_off`] burst right away, then
-//!   [`Backend::recover_bus`] whatever the outcome. If that fails, a
+//!   [`SlotBackend::emergency_off`] burst right away (a bus that stays
+//!   blocked is recovered by `hal-maint`, not by the executor). If the burst fails, a
 //!   **controlled power cycle** of all reactors follows once the hot
 //!   output's remaining TTL has run out (watchdog off for
 //!   `safety.powercycle_off_s`, then boot wait and a forced re-init scan,
@@ -797,9 +797,11 @@ impl<B: Backend> Inner<B> {
     }
 
     /// A slot reported `BusJam` (on its executor, `sb` is its backend):
-    /// quarantine it; if HEAT/UV may be on, make the one emergency-off burst,
-    /// reset the mux whatever the outcome, and schedule a controlled power
-    /// cycle if the off could not be confirmed (docs/hal.md, "Jammed slot").
+    /// quarantine it; if HEAT/UV may be on, make the one emergency-off burst
+    /// and schedule a controlled power cycle if the off could not be
+    /// confirmed (docs/hal.md, "Jammed slot"). No bus recovery here: a bus
+    /// that stays blocked is recovered by `hal-maint` (which may reload the
+    /// I2C driver, seconds long) while the watchdog keeps toggling.
     pub fn on_jam(self: &Arc<Self>, slot: Slot, detail: &str, sb: &mut Beat<B::Slot>) {
         let now = self.now();
         // While the HAL's own watchdog keeps (or may have kept) the reactors
@@ -832,9 +834,6 @@ impl<B: Backend> Inner<B> {
         }
         tracing::error!(%slot, "jammed reactor may still be heating (HEAT/UV on): emergency off");
         let r = sb.emergency_off();
-        if let Err(e) = self.backend.recover_bus() {
-            tracing::warn!(error = %e, "mux reset after emergency off failed");
-        }
         let mut st = self.lock();
         let note = match &r {
             Ok(()) => {

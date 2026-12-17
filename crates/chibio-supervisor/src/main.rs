@@ -67,13 +67,14 @@ struct Args {
     /// executable).
     #[arg(long)]
     bin_dir: Option<PathBuf>,
-    /// The user's script library (default: `<data-dir>/scripts`): listed
-    /// by `library` and copied into each new experiment.
+    /// The user's script library (default: `<data-dir>/scripts`), passed
+    /// to the manager (`--script-dir`), which lists it and copies it into
+    /// each new experiment. The supervisor itself doesn't read it.
     #[arg(long)]
     script_dir: Option<PathBuf>,
-    /// The system script library (the shipped scripts), searched before the
-    /// user's: a user file with the path of a system file is not used
-    /// (default: none).
+    /// The system script library (the shipped scripts), passed to the
+    /// manager like `--script-dir`; searched before the user's: a user file
+    /// with the path of a system file is not used (default: none).
     #[arg(long, env = "CHIBIO_SYSTEM_SCRIPT_DIR")]
     system_script_dir: Option<PathBuf>,
     /// systemd-timesyncd's flag file (tests point it elsewhere).
