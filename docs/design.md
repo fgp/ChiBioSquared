@@ -1621,7 +1621,10 @@ next commit as soon as the datalogger reads it. A *transactional* event
 (a script handler run's) waits in its connection's buffer with the keys
 sent since the connection's last checkpoint; at the next checkpoint it is
 numbered, relayed and stored together with them, in the run context of
-the consistent state that checkpoint makes; a connection that ends
+the consistent state that checkpoint makes and with the checkpoint's
+times (not those of its reading: an immediate event read in between may
+already have a later number, and a device's times grow with `seq`); a
+connection that ends
 without a checkpoint drops it like its keys. The datalogger never guesses
 from the source. The system (the supervisor) has no checkpoints: its
 events are always taken as immediate.

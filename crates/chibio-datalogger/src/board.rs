@@ -109,9 +109,9 @@ struct Conn {
     coordinator: bool,
     /// Updates since its last checkpoint, newest version per key.
     pending: BTreeMap<String, Entry>,
-    /// Transactional events since its last checkpoint, with when they were
-    /// read and their share of the byte bound.
-    events: Vec<(EventRecord, Stamp, usize)>,
+    /// Transactional events since its last checkpoint, with their share of
+    /// the byte bound (they get the checkpoint's times).
+    events: Vec<(EventRecord, usize)>,
 }
 
 /// Records of a device that were lost (dropped beyond the byte bound, or
@@ -560,7 +560,7 @@ impl Board {
                     }
                     let b = event_bytes(&e);
                     let Some(c) = self.conns.get_mut(&conn) else { return };
-                    c.events.push((e, stamp, b));
+                    c.events.push((e, b));
                     self.bytes += b;
                 }
             }
@@ -719,7 +719,7 @@ impl Board {
         let pending = std::mem::take(&mut c.pending);
         let tx_events = std::mem::take(&mut c.events);
         let coordinator = c.coordinator;
-        self.bytes -= tx_events.iter().map(|(_, _, b)| b).sum::<usize>();
+        self.bytes -= tx_events.iter().map(|(_, b)| b).sum::<usize>();
         self.tick += 1;
         let tick = self.tick;
         let d = self.devs.get_mut(key).expect("on the board");
@@ -750,9 +750,11 @@ impl Board {
             self.relay(item);
         }
         // The connection's transactional events, in the run context of the
-        // state they belong to; then history.
+        // state they belong to and with the checkpoint's times (so that
+        // times grow with `seq`: an immediate event read after them may
+        // already have a number); then history.
         let ctx = self.consistent_context(key);
-        self.events(key, tx_events.into_iter().map(|(e, s, _)| (e, s)).collect(), &ctx);
+        self.events(key, tx_events.into_iter().map(|(e, _)| (e, stamp)).collect(), &ctx);
         let times = self.times(&ctx, stamp);
         if ctx.experiment.is_some() {
             self.history(key, &changed, &ctx, &times);
@@ -918,7 +920,7 @@ impl Board {
         let Some(c) = self.conns.remove(&conn) else { return };
         // What it sent after its last checkpoint goes, events included.
         drop(c.pending);
-        self.bytes -= c.events.iter().map(|(_, _, b)| b).sum::<usize>();
+        self.bytes -= c.events.iter().map(|(_, b)| b).sum::<usize>();
         let d = self.devs.get_mut(key).expect("on the board");
         d.conns.remove(&conn);
         d.state.retain(|_, s| {

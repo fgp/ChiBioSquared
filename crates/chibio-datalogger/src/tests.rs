@@ -653,6 +653,14 @@ fn transactional_events_wait_for_their_connections_checkpoint() {
     assert!(events_in(&sub.take()).is_empty(), "not relayed before its checkpoint");
     s.set(3, "var/a.x", 1i64).checkpoint();
     assert_eq!(events_in(&sub.take()), vec!["t1".to_string()]);
+    // Read before an immediate event, numbered after it: it gets its
+    // checkpoint's time, so times grow with seq.
+    tx("t3");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    c.event("mid");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    s.checkpoint();
+    assert_eq!(events_in(&sub.take()), vec!["mid".to_string(), "t3".to_string()]);
     // An immediate event goes at once.
     c.event("now");
     // A connection that ends without a checkpoint drops it, like its keys.
@@ -662,7 +670,17 @@ fn transactional_events_wait_for_their_connections_checkpoint() {
     rig.ds.commit_now().unwrap();
     rig.ds.commit_now().unwrap();
     let ev: Vec<String> = rig.events(DEV).into_iter().map(|e| e.1).collect();
-    assert_eq!(ev, vec!["t1".to_string(), "now".to_string()]);
+    assert_eq!(ev, vec!["t1".to_string(), "mid".to_string(), "t3".to_string(), "now".to_string()]);
+    let r = rig.reader();
+    let times: Vec<(i64, i64)> = r
+        .connection()
+        .prepare("SELECT t_wall, t_mono FROM records ORDER BY dev, seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(times.windows(2).all(|w| w[0].1 <= w[1].1), "monotonic times grow with seq: {times:?}");
 }
 
 #[test]
