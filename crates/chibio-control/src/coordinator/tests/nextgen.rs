@@ -855,7 +855,7 @@ fn chemostat_ignores_the_stir_override_without_a_hold() {
         r.rig.run_for(1.0);
         levels.push(r.var("hw.stir.level"));
     }
-    assert!(levels.iter().any(|l| *l == 0.5), "the override moved the stirrer: {levels:?}");
+    assert!(levels.contains(&0.5), "the override moved the stirrer: {levels:?}");
     assert!(levels.iter().all(|l| *l == 0.5 || *l == 0.0), "{levels:?}");
     r.finish();
 }
