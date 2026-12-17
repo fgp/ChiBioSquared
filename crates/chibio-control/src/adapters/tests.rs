@@ -867,3 +867,13 @@ fn measure_od_readings_returns_the_single_readings() {
     assert_eq!(m.measure_od_readings(3, None).unwrap(), vec![1000.0, 1100.0, 1200.0]);
     assert!(m.measure_od_readings(0, None).is_err() && m.measure_od_readings(17, None).is_err());
 }
+
+#[test]
+fn a_short_ttl_shortens_the_refresh() {
+    let d = AdapterConfig::from_safety(&SafetyConfig::default());
+    assert_eq!(d.renew_every(), d.lease_duration.min(Duration::from_secs(30)) / 3);
+    let s = SafetyConfig { max_heat_ttl: Duration::from_secs(6), ..SafetyConfig::default() };
+    let c = AdapterConfig::from_safety(&s);
+    assert_eq!(c.heat_ttl, Duration::from_secs(6));
+    assert_eq!(c.renew_every(), Duration::from_secs(2));
+}

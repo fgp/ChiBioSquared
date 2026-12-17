@@ -855,7 +855,9 @@ impl Inner {
         let (restore, time) = if first {
             (None, TimeBase::fresh(&*self.clock))
         } else {
-            let entries = std::mem::take(&mut j.chunks).into_values().flatten();
+            // Copied, not taken: a start that fails leaves the chunks for a
+            // repeated `run`.
+            let entries = j.chunks.values().flatten().cloned();
             let (r, t) = restored(entries, &*self.clock);
             (Some(r), t)
         };
@@ -885,6 +887,7 @@ impl Inner {
             return Err(e);
         }
         j.running = true;
+        j.chunks.clear();
         let experiment = j.experiment.folder.clone();
         let activate = std::mem::take(&mut j.activate);
         let scripts: BTreeMap<String, String> =

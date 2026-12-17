@@ -350,8 +350,9 @@ impl DataStream {
             Err(e) => {
                 tracing::debug!(thread, "data stream: connect failed: {e}");
                 ts.next_connect = Some(now + self.opts.connect_interval);
-                // The datalogger that knew the removed keys is gone.
-                ts.kept.clear();
+                // The removals stay for the next full state: a connect that
+                // only timed out against a busy datalogger leaves it holding
+                // the removed keys (a restarted one ignores them).
                 self.keep_events(ts, batch.events);
                 return Sent::NotConnected;
             }

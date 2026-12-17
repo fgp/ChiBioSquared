@@ -37,7 +37,8 @@
 //! the bookkeeping (release, record), is late or gone. **Only for healthy
 //! owners** do they
 //! * renew leases and refresh the TTL of `hw.heater.duty` / `hw.uv.level`
-//!   (TTL = `min(max_*_ttl, 30 s)`, refreshed every lease-duration/3),
+//!   (TTL = `min(max_*_ttl, 30 s)`; both at a third of the shorter of
+//!   the lease duration and the TTLs),
 //! * start or repeat pump runs, and apply any non-zero output.
 //!
 //! For an unhealthy owner they do nothing, so the HAL's TTL and lease expiry
@@ -213,7 +214,8 @@ impl Liveness for HealthRegistry {
 #[derive(Clone, Debug)]
 pub struct AdapterConfig {
     /// Lease duration requested from the HAL (default 30 s, clamped to the
-    /// safety config's lease bounds). Renewed at a third of it.
+    /// safety config's lease bounds). Renewed at a third of it, or of a
+    /// shorter TTL ([`AdapterConfig::renew_every`]).
     pub lease_duration: Duration,
     /// TTL used for `hw.heater.duty > 0` (`min(max_heat_ttl, 30 s)`).
     pub heat_ttl: Duration,
@@ -240,8 +242,11 @@ impl AdapterConfig {
         }
     }
 
+    /// How often leases are renewed and the TTL outputs refreshed: a third
+    /// of the shorter of the lease duration and the TTLs, so a heater or UV
+    /// TTL shorter than the lease never runs out between refreshes.
     fn renew_every(&self) -> Duration {
-        self.lease_duration / 3
+        self.lease_duration.min(self.heat_ttl).min(self.uv_ttl) / 3
     }
 }
 
