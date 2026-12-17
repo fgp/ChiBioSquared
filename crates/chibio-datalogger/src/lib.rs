@@ -50,8 +50,10 @@ pub use board::{Board, ConnId, DevKey, Input, Stamp, system_device};
 use db::{DbError, ExperimentDb, TickReport};
 pub use items::{Delivery, Item, Subscriber};
 
-/// Default data root (also taken from `CHIBIO_DATA_DIR`).
-pub const DEFAULT_DATA_ROOT: &str = "/root/chibio";
+/// Default data root (also taken from `CHIBIO_DATA_DIR`), the same as the
+/// supervisor's and the manager's. The supervisor always passes its own
+/// with `--data-root`.
+pub const DEFAULT_DATA_ROOT: &str = "/var/lib/chibiosq";
 
 /// Default commit interval (proposal-data-collector 3.5).
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
