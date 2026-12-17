@@ -635,3 +635,25 @@ train needs at least 0.3 s. Random lengths are now 0.3–4 s, and a bar
 believed stuck gets 4 s every cycle, giving up after 10 in a row. The same
 in std, except that std's pauses and off halves are always 0 (the test
 copy: the wiggle's off level, 0 or `stir_idle`).
+
+## Run 25: the merged monitor, idle 0 / 0.2 / 0.25 (from 2026-12-17)
+
+Experiment `2026-12-17T12-58-11_stirring-monitor-0.9-run-25-merged-idle-0-0.2-0.25`,
+from 21:58 JST, on master 426d094 as deployed in production (the std
+scripts from the library: thermostat, chemostat, od, stirring_monitor;
+not the test copies). M0, M3, M7 (water; M4 not joined; M7 is now device
+51211625181728357670). Stirring 0.9, cycle 1 min, no pumping (rates 0),
+thermostat 26.5 °C (M7 27.5 °C). The idle level rotates every 8 h so that
+each reactor runs each level:
+
+| Hours | M0 | M3 | M7 |
+|---|---|---|---|
+| 0–8 | 0 | 0.2 | 0.25 |
+| 8–16 | 0.2 | 0.25 | 0 |
+| 16–24 | 0.25 | 0 | 0.2 |
+
+Questions: do the reduced wiggles (1 s trains, 0.5 s pauses, at most 4 s,
+give-up after 10) free bars as well as before; any side effects (false
+wiggles, give-ups, script errors); which idle level avoids still-looking
+starts. The RPC session runs a simulated 8-reactor experiment on the device
+in parallel (about half the CPU for 70 min, no hardware access).
