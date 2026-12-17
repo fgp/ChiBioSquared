@@ -759,8 +759,8 @@ fn wiggle_records(recs: &[Record], t0: f64) -> Vec<(f64, f64, Vec<f64>)> {
 }
 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
-/// the first still cycle, at most 9 s in trains of at most 1 s, pulse times
-/// 0.05-0.1 s); once it is believed stuck, a 9 s wiggle every cycle. Once the
+/// the first still cycle, at most 4 s in at most 3 trains, pulse times
+/// 0.05-0.1 s); once it is believed stuck, a 4 s wiggle every cycle. Once the
 /// bar is free, the belief falls and no wiggles follow. The override is back
 /// at -1 afterwards.
 #[test]
@@ -779,15 +779,15 @@ fn stirring_monitor_wiggles_until_freed() {
     let wiggles = wiggle_records(&all_records(&r.c), t_stuck);
     eprintln!("wiggles: {wiggles:?}");
 
-    // Growing, the first about 1 s, at most 9 s in trains of at most 1 s, short pulses.
+    // Growing, the first about 1 s, at most 4 s in at most 3 trains, short pulses.
     assert!(wiggles.len() >= 4, "too few wiggles: {wiggles:?}");
     assert!(wiggles[0].1 >= 1.0 && wiggles[0].1 < 2.0, "first wiggle {}", wiggles[0].1);
     assert!(wiggles[1].1 > wiggles[0].1, "effort does not grow: {wiggles:?}");
-    assert!(wiggles.iter().all(|w| w.1 <= 9.0 && w.2.len() as f64 == (w.1 - 0.01).ceil()), "{wiggles:?}");
+    assert!(wiggles.iter().all(|w| w.1 <= 4.0 && !w.2.is_empty() && w.2.len() <= 3), "{wiggles:?}");
     assert!(wiggles.iter().flat_map(|w| w.2.iter()).all(|d| (0.0495..=0.1005).contains(d)), "on-times: {wiggles:?}");
-    // Believed stuck: 9 s every cycle from then on.
+    // Believed stuck: 4 s (3 trains) every cycle from then on.
     let sure: Vec<_> = wiggles.iter().filter(|w| w.0 > t_stuck + 60.0 * (first as f64 + 1.0) + 1.0).collect();
-    assert!(sure.len() >= 3 && sure.iter().all(|w| w.1 == 9.0), "not 9 s every cycle: {wiggles:?}");
+    assert!(sure.len() >= 3 && sure.iter().all(|w| w.1 == 4.0 && w.2.len() == 3), "not 4 s (3 trains) every cycle: {wiggles:?}");
     assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
 
     // Freed: the belief falls, the wiggles stop.

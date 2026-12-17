@@ -1,7 +1,7 @@
 // TEST COPY of std/stirring_monitor.rhai for run 24 (docs/measurements/stuck-stirrer/monitor/):
 // each wiggle below P_STUCK lasts a random time, log-uniform from RAND_MIN to
 // SHAKE_MAX (not set by the belief), and its off half is 0 or `chemostat.stir_idle`
-// (50/50; gentler on the fan). Believed stuck: 9 s every cycle, as in std. The
+// (50/50; gentler on the fan). Believed stuck: SHAKE_MAX every cycle, as in std. The
 // wiggle record adds `wiggle_floor`. Question: which lengths free a bar, and does
 // the gentler off half work as well?
 //
@@ -83,14 +83,16 @@ const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log
 const P_SHAKE = 0.0005;                  // wiggle from this belief on (one still-looking cycle)
 const P_STUCK = 0.9;                     // believed stuck: wiggle at SHAKE_MAX every cycle, warn
 const SHAKE_MIN = 1.0;                   // s: the first attempt
-const SHAKE_STEP = 4.0;                  // s: warm-up wiggle steps (1, 5, 9 s)
-const SHAKE_MAX = 9.0;                   // s of pulses (at most 9 trains of 1 s, with pauses in between)
+const SHAKE_STEP = 1.5;                  // s: warm-up wiggle steps (1, 2.5, 4 s)
+const SHAKE_MAX = 4.0;                   // s, pauses included (at most 3 trains of 1 s; user)
 // Wiggle trains: at most TRAIN s each, PAUSE s apart (off; easier on the fan and
-// its driver, user), pulse time (on, then off) log-uniform
+// its driver, user; the pauses count into the wiggle's length, and a last,
+// shorter train needs at least TRAIN / 2), pulse time
+// (on, then off) log-uniform
 // between ON_MIN and ON_MAX. Longer pulses freed M4 less often (runs 11-21:
 // 18/18 below 0.1 s, 20/34 at 0.1-0.5 s).
 const TRAIN = 1.0;
-const PAUSE = 0.5;
+const PAUSE = 0.33;
 const ON_MIN = 0.05;
 const ON_MAX = 0.1;
 const RAND_MIN = 0.3;                    // run 24: shortest random wiggle (s)
@@ -135,12 +137,12 @@ fn handle_stirring(info) {
         state.wiggle = 0.0;
         let trains = [];
         let left = s;
-        while left > 0.01 {
+        while trains.is_empty() || left >= TRAIN / 2.0 {
             let t = train(min(TRAIN, left));
             trains.push(t);
-            left -= max(min(TRAIN, left), 2.0 * t[0] * t[1]);
+            left -= max(min(TRAIN, left), 2.0 * t[0] * t[1]) + PAUSE;
         }
-        hold("chemostat.stirring", HOLD_S + s + PAUSE * (trains.len() - 1) + VORTEX_S);
+        hold("chemostat.stirring", HOLD_S + s + VORTEX_S);
         pulse_trains(s, trains);
     } else {
         hold("chemostat.stirring", HOLD_S + VORTEX_S);
@@ -159,10 +161,11 @@ fn reset_reads() {
 
 // ---- pulse trains (through chemostat.stir_override, while we hold `stirring`)
 
-// A train of at most `len` s, pulse time log-uniform in [ON_MIN, ON_MAX]:
+// A train of at most `len` s, pulse time log-uniform in [ON_MIN, ON_MAX]
+// (at most len / 2, so a short last train still fits a pulse):
 // [on_s, pulses] (the pulses rounded down, user).
 fn train(len) {
-    let d = ON_MIN * (ON_MAX / ON_MIN) ** rnd();
+    let d = ON_MIN * (clamp(len / 2.0, ON_MIN, ON_MAX) / ON_MIN) ** rnd();
     [d, max(1, (len / (2.0 * d)).to_int())]
 }
 
