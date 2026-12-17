@@ -164,7 +164,7 @@ watchdog does. Only unplugging the reactor's 12 V supply stops it.
   from about 2 s to about 50 ms
   ([forum](https://chi.bio/forums/topic/frequent-connection-errors-and-communication-failures/page/2/)).
   Its source is not published. The HAL does not set `I2C_TIMEOUT`; the
-  driver's own applies.
+  driver's own applies. Details: [kernel.md](kernel.md).
 
 #### Resets and the state after a boot
 

@@ -189,84 +189,93 @@ To release: bump the version in `Cargo.toml` on master, commit, then
 
 ## OS image
 
-`deploy/build-image.sh` turns the 2021 Chi.Bio OS image (BeagleBoard.org
-Debian 10 IoT, kernel 4.19.94-ti-r61, an eMMC flasher) into
-`chibiosq-os-<version>.img.xz` with the package installed. The kernel
-stays the base's 4.19.94-ti-r61: a Chi.Bio rebuild of BeagleBoard's
-(<https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>) with a shorter
-I2C timeout (docs/hal.md), whose changed source is not published; both
-scripts check its sha256, and it is not rebuilt here. The image lists where the
-sources of its parts are (GPL) in `/usr/share/doc/chibiosq-os/SOURCES`; the user's view
-is in [usermanual.md](usermanual.md), 8.5 and 8.6. Everything it does is
-listed in the script's header; in short: apt from archive.debian.org
-(BeagleBoard's repository off), kernel/boot/firmware packages held and other
-kernels pinned out, the legacy software, web servers, IDE, Node.js, Python,
-compilers and rsyslog purged, `apt-get full-upgrade` within buster, `sshfs`
-and the package installed, web UI on port 80, host name `chibio` and a
-DNS-SD record, then the secrets and logs cleaned (SSH host keys and
-machine-id regenerated at first boot), free space trimmed and the result
-compressed. It fails if `/boot` or `/lib/modules` changed, a held package is
-gone, or a unit is not in the expected state.
+The OS image `chibiosq-os-<version>.img.xz` (an SD card image that flashes
+the BeagleBone's eMMC; the user's view: [usermanual.md](usermanual.md), 8.5
+and 8.6) is built in two stages:
+
+1. **The base**, `chibiosq-base-<N>.img.xz` (`deploy/build-base.sh`):
+   everything that does not depend on the package's version, made from the
+   2021 Chi.Bio OS image (`ChiBio-OS-2021-06-18.img.xz`, BeagleBoard.org
+   Debian 10 IoT, kernel 4.19.94-ti-r61, an eMMC flasher; from the Chi.Bio
+   project's Dropbox; sha256 in the script). apt from archive.debian.org
+   (BeagleBoard's repository off), kernel/boot/firmware packages held and
+   every kernel package pinned out, the legacy software, web servers, IDE,
+   Node.js, Python, compilers and rsyslog purged, `apt-get full-upgrade`
+   within buster, `sshfs`, host name `chibio`, the journal on flash with a
+   cap (usermanual 8.3), then secrets and logs cleaned. Built rarely, when
+   the script changes; `BASE_VERSION` (N) in the script is bumped then.
+   Each base is published once as a release asset (release `base-<N>`) and
+   recorded in `deploy/base-image.txt` (name, sha256, URL).
+2. **The image** (`deploy/build-image.sh`): the recorded base plus the
+   chibiosq `.deb`: the package installed with dpkg (it needs only systemd
+   and init-system-helpers), the web UI on port 80, a DNS-SD record, the
+   sources file `/usr/share/doc/chibiosq-os/SOURCES`, clean-up, trim, xz.
+   No network apart from downloading the base, a few minutes.
+
+The kernel is the 2021 image's 4.19.94-ti-r61, built by the Chi.Bio project
+from <https://github.com/beagleboard/linux/tree/4.19.94-ti-r61> (per its forum
+with the I2C timeout shortened; [kernel.md](kernel.md), docs/hal.md). It is not rebuilt here: both
+stages check its sha256 and fail if `/boot` or `/lib/modules` change. The
+headers of the scripts list every step.
 
 ```sh
+# The base (rarely; needs the network):
+deploy/build-base.sh --docker --from ChiBio-OS-2021-06-18.img.xz --out dist
+deploy/check-image.sh --docker --base dist/chibiosq-base-<N>.img.xz
+# The image (downloads the base of deploy/base-image.txt into the work dir):
 deploy/build-deb.sh --out dist
-sudo deploy/build-image.sh --deb dist/chibiosq_*_armhf.deb \
-    --base ChiBio-OS-2021-06-18.img.xz --out dist
-# Without root, in a privileged container (needs the docker group):
-deploy/build-image.sh --docker --deb ... --base ... --out dist
+deploy/build-image.sh --docker --deb dist/chibiosq_*_armhf.deb --out dist
+deploy/check-image.sh --docker dist/chibiosq-os-<version>.img.xz
 ```
-* Needs Linux, root (loop devices, mount, chroot), and binfmt_misc for armhf
-  (`qemu-user-static`; on a GitHub runner `docker/setup-qemu-action`).
-  `--docker` runs it in `debian:bookworm`; `CHIBIO_IMAGE_DOCKER_ARGS`
-  passes options to `docker run` (on the build machine:
-  `"--cpuset-cpus 2-7,10-15 --memory 8g"`).
-* The base: `--base FILE` (`.img` or `.img.xz`) or `--base-url URL`; its
-  sha256 is in the script. On the build machine it is in
-  `~/chibio-build/osimage/`.
+* Both need Linux, root (loop devices, mount, chroot), and binfmt_misc for
+  armhf (`qemu-user-static`; on a GitHub runner `docker/setup-qemu-action`),
+  or `--docker` (runs them in a privileged `debian:bookworm` container; needs
+  the docker group). `CHIBIO_IMAGE_DOCKER_ARGS` passes options to `docker
+  run` (on the build machine: `"--cpuset-cpus 2-7,10-15 --memory 8g"`).
+  Shared code: `deploy/image-lib.sh`.
+* `build-image.sh --base FILE` uses a local copy of the base (its sha256
+  must match `deploy/base-image.txt`; `--unrecorded-base` accepts another,
+  to test a new base before publishing it).
 * `--work DIR` (default `<out>/work`) holds the image while it is built
-  (2.6 GB; deleted unless `--keep-work`) and an apt package cache that later
-  builds reuse; `--hostname` (default `chibio`), `--no-zero` (no trim of the
-  free space: faster, bigger `.xz`).
-* Output: the `.img.xz`, its `.sha256`, and `.manifest.txt` (the held,
-  purged, upgraded and installed packages, the used space before and after).
-* Settings of the lab's device that the image may take over are functions
-  `device_<name>`, applied with `--device-setting <name>` (repeatable) or
-  always once listed in `DEVICE_SETTINGS` after the user confirmed them.
-  Available and confirmed (so always on): `journald` (the capped persistent
-  journal of usermanual 8.3). Not taken over (user, 2026-12-18): the
-  device's time zone (the image stays on UTC), its `joe` editor.
-* Takes about 15 minutes on the build machine (qemu emulates the armhf
-  package scripts); the `.xz` is about 250 MB, 670 MB used of the 2.3 GB
-  root file system (the base: 1.9 GB).
+  (2.6 GB; deleted unless `--keep-work`), the downloaded base and an apt
+  package cache; `--no-zero` skips trimming the free space (faster, bigger
+  `.xz`).
+* Outputs: the `.img.xz`, its `.sha256` and a `.manifest.txt` (for the base:
+  the held, purged, upgraded and installed packages; both: the used space).
+* Decided with the user (2026-12-18): from the lab's device only the capped
+  persistent journal is taken over, not its time zone (UTC stays) or its
+  `joe` editor; the default passwords of the 2021 image stay
+  (usermanual 8.5); `os-image-proposals` in the coordinator's notes has the
+  full comparison.
+* Times and sizes on the build machine: SIZES.
 
-Test without hardware: `deploy/check-image.sh [--docker] IMAGE` mounts the
-result read-only and checks the units, the removed packages, the kernel
-(only 4.19.94-ti-r61, held, pinned), host name, DNS-SD record, network
-set-up, that no keys, logs or histories are left, then runs `systemd-analyze
-verify` and the packaged stack on the simulator in the armhf chroot
-(`chibioctl status`, the web UI answering); one line per check, exit status 1
-if one failed. Booting the image needs a spare BeagleBone: it flashes the
-eMMC of the board it boots on.
+Test without hardware: `deploy/check-image.sh [--docker] [--base] IMAGE`
+mounts the result read-only and checks the units, the removed packages, the
+kernel (only 4.19.94-ti-r61, its sha256, held, pinned), host name, journal,
+DNS-SD record, network set-up, that no keys, logs or histories are left,
+then (not with `--base`) runs `systemd-analyze verify` and the packaged stack
+on the simulator in the armhf chroot (`chibioctl status`, the web UI
+answering); one line per check, exit status 1 if one failed. Booting the
+image needs a spare BeagleBone: it flashes the eMMC of the board it boots
+on.
 
-**Release workflow**: the job `image` in `.github/workflows/release.yml` builds
-the image from the job `deb`'s package and attaches it to the release, with
-a note on the kernel's source in the release text. The base
-`ChiBio-OS-2021-06-18.img.xz` (622 MB, over GitHub's 100 MB limit per file
-in a repository) is an asset of the release `base-os-2021-06-18`, uploaded
-once by hand:
+**Publishing a base** (by hand, once per N; the 2021 image's files, among
+them the kernel, become public with it):
 
 ```sh
-git tag base-os-2021-06-18 <commit> && git push origin base-os-2021-06-18
-gh release create base-os-2021-06-18 --verify-tag --prerelease \
-  --title "Base image for the OS image build" \
-  --notes "ChiBio-OS-2021-06-18.img.xz, the base of deploy/build-image.sh (sha256 checked there)." \
-  ChiBio-OS-2021-06-18.img.xz
+git tag base-<N> <commit> && git push origin base-<N>
+gh release create base-<N> --verify-tag --prerelease \
+  --title "OS image base <N>" \
+  --notes "chibiosq-base-<N>.img.xz: the base of deploy/build-image.sh (deploy/build-base.sh at this tag)." \
+  dist/chibiosq-base-<N>.img.xz dist/chibiosq-base-<N>.img.xz.sha256 dist/chibiosq-base-<N>.manifest.txt
 ```
+Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.
 
-The job downloads it from there with `gh release download`; the repository
-variable `CHIBIO_BASE_IMAGE_URL` (a direct download link), when set, is used
-instead. The image (about 250 MB) is within GitHub's 2 GiB limit per release
-asset.
+**Release workflow**: the job `image` in `.github/workflows/release.yml` runs
+`build-image.sh` on the job `deb`'s package (downloading the recorded base)
+and attaches the image to the release, with a note on the kernel's source in
+the release text. The image (about 250 MB) is within GitHub's 2 GiB limit per
+release asset.
 
 ## Running tests on the device
 

@@ -1,0 +1,3 @@
+# The base of the OS image (deploy/build-base.sh), used by deploy/build-image.sh:
+# NAME SHA256 URL. Change it only together with a newly published base.
+chibiosq-base-1.img.xz 0000000000000000000000000000000000000000000000000000000000000000 https://github.com/fgp/ChiBioSquared/releases/download/base-1/chibiosq-base-1.img.xz

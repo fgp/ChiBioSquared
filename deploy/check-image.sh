@@ -2,7 +2,11 @@
 # Checks an OS image built by deploy/build-image.sh offline, without booting
 # it (docs/DEVELOPMENT.md, "OS image"):
 #
-#   deploy/check-image.sh [--docker] [--no-sim] IMAGE(.img|.img.xz)
+#   deploy/check-image.sh [--docker] [--no-sim] [--base] IMAGE(.img|.img.xz)
+#
+# --base checks a base (deploy/build-base.sh) instead: everything below
+# except what the package brings (its units, CHIBIO_LISTEN, DNS-SD record,
+# the stack on the simulator).
 #
 # * Units: chibiosq, chibiosq-web and the base services the device needs are
 #   enabled; the removed services (nginx, BoneScript, Cloud9, Node-RED,
@@ -23,22 +27,23 @@
 # --docker in a privileged debian:bookworm container.
 set -euo pipefail
 
-docker=0 sim=1 img=""
+docker=0 sim=1 base=0 img=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --docker) docker=1 ;;
         --no-sim) sim=0 ;;
-        -*) echo "usage: $0 [--docker] [--no-sim] IMAGE" >&2; exit 2 ;;
+        --base) base=1; sim=0 ;;
+        -*) echo "usage: $0 [--docker] [--no-sim] [--base] IMAGE" >&2; exit 2 ;;
         *) img="$1" ;;
     esac
     shift
 done
-[ -n "$img" ] && [ -f "$img" ] || { echo "usage: $0 [--docker] [--no-sim] IMAGE" >&2; exit 2; }
+[ -n "$img" ] && [ -f "$img" ] || { echo "usage: $0 [--docker] [--no-sim] [--base] IMAGE" >&2; exit 2; }
 img="$(realpath "$img")"
 self="$(realpath "${BASH_SOURCE[0]}")"
 
 if [ "$docker" = 1 ]; then
-    args=("$img"); [ "$sim" = 1 ] || args=(--no-sim "$img")
+    args=("$img"); [ "$sim" = 1 ] || args=(--no-sim "$img"); [ "$base" = 0 ] || args=(--base "$img")
     # shellcheck disable=SC2086  # extra docker options, word-split on purpose
     exec docker run --rm --privileged ${CHIBIO_IMAGE_DOCKER_ARGS:-} -v "$self:/check-image.sh:ro" \
         -v "$img:$img:ro" debian:bookworm bash -c '
@@ -52,7 +57,7 @@ fi
 [ -e /proc/sys/fs/binfmt_misc/status ] || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
 
 KERNEL=4.19.94-ti-r61
-KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8  # the Chi.Bio build (build-image.sh)
+KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8  # the Chi.Bio build (image-lib.sh)
 tmp="$(mktemp -d)"
 R="$tmp/root"
 loop=""
@@ -87,7 +92,8 @@ enabled() { find "$R/etc/systemd/system" -path '*.wants/*' -name "$1" | grep -q 
 unit_exists() { [ -e "$R/lib/systemd/system/$1" ] || [ -e "$R/etc/systemd/system/$1" ]; }
 
 echo "== units"
-for u in chibiosq.service chibiosq-web.service connman.service avahi-daemon.service ssh.service \
+pkg_units=(chibiosq.service chibiosq-web.service); [ "$base" = 0 ] || pkg_units=()
+for u in "${pkg_units[@]}" connman.service avahi-daemon.service ssh.service \
          generic-board-startup.service systemd-timesyncd.service wpa_supplicant.service; do
     check "$u enabled" enabled "$u"
 done
@@ -101,7 +107,11 @@ done
 check "no dangling unit links in /etc/systemd/system" eval "[ -z \"\$(ch find /etc/systemd/system -xtype l)\" ]"
 
 echo "== packages"
-check "chibiosq installed ($(ch dpkg-query -W -f '${Version}' chibiosq 2>/dev/null))" eval "ch dpkg-query -W -f '\${db:Status-Abbrev}' chibiosq | grep -q '^ii'"
+if [ "$base" = 0 ]; then
+    check "chibiosq installed ($(ch dpkg-query -W -f '${Version}' chibiosq 2>/dev/null))" eval "ch dpkg-query -W -f '\${db:Status-Abbrev}' chibiosq | grep -q '^ii'"
+else
+    check "chibiosq not installed (a base)" eval "! has_pkg chibiosq"
+fi
 for p in systemd udev connman bb-usb-gadgets bb-customizations bb-cape-overlays dnsmasq openssh-server \
          avahi-daemon sudo apt i2c-tools curl wget less nano sshfs fake-hwclock; do
     check "$p installed" has_pkg "$p"
@@ -143,9 +153,12 @@ check "initramfs updates on (restored after the build)" grep -qx 'update_initram
 echo "== configuration"
 check "host name chibio" eval "[ \"\$(cat $R/etc/hostname)\" = chibio ]"
 check "/etc/hosts: 127.0.1.1 chibio" grep -qE '^127\.0\.1\.1\s.*\bchibio$' "$R/etc/hosts"
+if [ "$base" = 0 ]; then
 check "/etc/default/chibiosq: CHIBIO_LISTEN=0.0.0.0:80" grep -qx 'CHIBIO_LISTEN=0.0.0.0:80' "$R/etc/default/chibiosq"
 check "/etc/default/chibiosq: data and script dirs default (FHS)" eval "! grep -qE '^CHIBIO_(DATA_DIR|SYSTEM_SCRIPT_DIR)=' $R/etc/default/chibiosq"
 check "DNS-SD record _http._tcp port 80" eval "grep -q '<type>_http._tcp</type>' $R/etc/avahi/services/chibiosq.service && grep -q '<port>80</port>' $R/etc/avahi/services/chibiosq.service"
+check "SOURCES (where the sources are)" grep -q 'beagleboard/linux/tree/' "$R/usr/share/doc/chibiosq-os/SOURCES"
+fi
 check "avahi on all interfaces" eval "! grep -qE '^(allow|deny)-interfaces' $R/etc/avahi/avahi-daemon.conf"
 check "/etc/network/interfaces: only lo" eval "[ \"\$(grep -E '^\s*(auto|iface|allow-)' $R/etc/network/interfaces | grep -v -w lo)\" = '' ] && [ -z \"\$(ls -A $R/etc/network/interfaces.d)\" ]"
 check "connman: no saved services (DHCP on eth0 by default)" eval "[ -z \"\$(find $R/var/lib/connman -mindepth 1 -type d)\" ]"
