@@ -20,7 +20,7 @@ reads the experiment's data to see how it behaved.
 
 | Use case | Through |
 |---|---|
-| Write, change and check control scripts, try them on the simulator, put them into the library | the new script tools (section 4) |
+| Write, change and check control scripts, try them on the simulator, put them into the library | the script tools (section 4), editing once the manager has it |
 | "How are the reactors doing?": current values, scripts, alerts, health, clock | `state` |
 | Explain what happened: OD, temperature, pumping over the last hours; why a script switched off; why a reactor faulted | `history`, `records`, `logs`, the experiment's scripts |
 | Analyse an experiment, current or past: growth rates, dilution, comparison of reactors | `history`, `records`, `experiment_state`, the CSV export |
@@ -137,26 +137,15 @@ a SHA-256 per file; reactors run only these copies, and the copies never
 change. So editing the library never affects a running experiment, which
 makes it safe to let an agent edit it.
 
-### 4.2 The script API in the manager: to be designed
+### 4.2 Script editing comes from the manager
 
-Not designed yet (user, 2026-12-17). Its requirements:
-
-* **One API for the web UI and MCP.** The web UI gets script editing
-  too, so the methods live in the manager's client API and both clients
-  use them the same way. The sources travel on the manager's tarpc API
-  only (as `experiment_scripts(include_sources)` already does), never on
-  the command queue.
-* **Versions.** Scripts refer to each other by name: a script's name is
-  its namespace (`chemostat.pump1_rate`), and `needs(["chemostat"])` names
-  another script. Replacing the chemostat therefore means another
-  *version* of the script named `chemostat`, not a script with another
-  name. Today a name is the file's stem, so the only way to have two
-  chemostats is two directories (`std/chemostat.rhai`,
-  `mine/chemostat.rhai`); a reactor's set already names each script by
-  name and path (`ScriptSpec`), so it can pick one of them.
-
-The MCP tools follow whatever the API becomes: list, read, save, validate
-a set (`validate_config` against the library), test (4.3).
+Script editing (and versions of scripts) is designed separately, for
+the web UI and the MCP server alike, and lands in the manager's client
+API. Once it has, the MCP server exposes it as tools, one per manager
+call, with no logic of its own. Until then the MCP server offers the
+library read-only: listing it (`scripts()`), reading a script
+(resources, 3.4) and validating a set (`validate_config` against the
+library).
 
 ### 4.3 Trying a script: the simulator
 
@@ -281,29 +270,26 @@ the two apart.
 * **Crate:** `crates/chibio-mcp` (bin), depending on `chibio-api` and
   `chibio-manager` (its clients) only. The unit
   `deploy/chibiosq-mcp.service`; the binary in `CHIBIO_STACK_BINS`.
-* **Manager:** `read_script`, `write_script`, `delete_script` (4.2), with
-  tests, and their rows in rpc-methods.md.
 * **Tests:** on the host against the manager on the simulated stack (as
   `chibioctl`'s tests do): every tool's answer shape, errors passed
   through, the `Origin` check, the deletion refused without
-  elicitation and with a wrong name, the script writes (conflict, system
-  path, invalid path).
+  elicitation and with a wrong name.
 * **Effort:** the server with the tools of section 3 and the resources:
-  about three days; the manager's script methods: one day; the script
-  test on the device: one to two days with the measurements.
-* **Work-package plan:** two packages: the manager's script methods
-  (touches `chibio-manager`, design.md, rpc-methods.md: sign-off), then
-  `chibio-mcp` (a new crate, the workspace `Cargo.toml`, `deploy/`).
-  After the current fix batch.
+  about three days; the script test on the device: one to two days with
+  the measurements; the script-editing tools, once the manager has them:
+  a day.
+* **Work-package plan:** one package, `chibio-mcp` (a new crate, the
+  workspace `Cargo.toml`, `deploy/`), after the current fix batch; its
+  script-editing tools follow the manager's script editing in a later
+  package.
 
 ## 7. Decisions still open
 
-1. The manager's script API and the versions of scripts (4.2).
-2. Authentication for the web UI and MCP together (5.4).
-3. The script test (4.3): on the device (8 MB of disk, low priority,
+1. Authentication for the web UI and MCP together (5.4).
+2. The script test (4.3): on the device (8 MB of disk, low priority,
    measured first) or only on the user's computer?
-4. New scripts in a running experiment (4.4): leave as is, or a separate
+3. New scripts in a running experiment (4.4): leave as is, or a separate
    proposal?
-5. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
+4. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
    for deletion?
-6. New dependencies `rmcp` and `schemars`, pinned.
+5. New dependencies `rmcp` and `schemars`, pinned.
