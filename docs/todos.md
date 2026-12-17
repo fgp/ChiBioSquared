@@ -297,6 +297,24 @@ session expires (`CoordinatorConfig::manual_session_ttl`, 10 s). If exact
 manual doses are needed, add a manual call that uses the HAL's timed
 `pump_run`. (UI backend B8, 2026-12-09.)
 
+### Experiment time across a reboot: decide it retroactively
+After a reboot the experiment time is decided at the resume, from what is
+known at that moment: the downtime is added only if the clock is already
+trusted, which right after a reboot it usually is not (NTP has not synced
+yet), so the downtime is almost always 0. Without a stored
+`run/continue_exp` the reactor falls back to the stored time base, and
+without any `run/time_base` it restarts experiment time at 0 in segment 0
+(`TimeBase::resumed`, `crates/chibio-control/src/coordinator/sink.rs`;
+the manager's resume, `crates/chibio-manager/src/lifecycle.rs`).
+Nothing needs to wait for the clock: every clock-related decision can be
+made retroactively, as long as it is made before the next reboot. The
+resume should start at once with tentative times and settle the downtime,
+the experiment time and the segment's times when the clock becomes
+trusted, or at the latest before the next shutdown. Rethink the approach
+to time as a whole (with "Clock discrepancy in the data" and "One
+experiment-time clock instead of two"). (Final review D26, B4 and
+correctness finding 8, 2026-12-17.)
+
 ### Clock discrepancy in the data
 When NTP corrects a user-confirmed time, the supervisor only logs it
 (`clock_discrepancy` in `crates/chibio-supervisor/src/supervisor.rs`); the planned
