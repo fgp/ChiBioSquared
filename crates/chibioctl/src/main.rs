@@ -16,6 +16,28 @@
 //! A device (`<DEV>`) is a slot name (`M0`), a device ID, or a readable name
 //! from the current experiment. `--json` prints machine-readable output.
 
+/// `print!` / `println!` that end the process quietly (exit 0) when the
+/// reader of stdout has gone (`chibioctl … | head`), instead of the std
+/// macros' panic. SIGPIPE stays ignored, as Rust sets it: a closed socket
+/// to the stack must stay an error, not a silent death.
+macro_rules! print {
+    ($($t:tt)*) => { $crate::write_stdout(format_args!($($t)*)) };
+}
+macro_rules! println {
+    () => { $crate::write_stdout(format_args!("\n")) };
+    ($($t:tt)*) => { $crate::write_stdout(format_args!("{}\n", format_args!($($t)*))) };
+}
+
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Err(e) = std::io::stdout().lock().write_fmt(args) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
+}
+
 mod fault;
 mod fmt;
 mod manual;
