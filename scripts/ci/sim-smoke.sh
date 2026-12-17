@@ -57,7 +57,6 @@ ctl reactor M0 activate thermostat || fail "activate thermostat"
 
 step "variables update"
 vars() { ctl reactor M0 vars --all; }
-# (No `vars | grep -q`: grep exits at the match, and chibioctl fails on the closed pipe.)
 now=$(vars)
 grep -q 'thermostat.target' <<<"$now" || fail "thermostat.target not among the variables"
 grep -Eq '^hw\.heater\.duty +[0-9.]*[1-9]' <<<"$now" || fail "thermostat does not drive the heater (hw.heater.duty is 0)"
