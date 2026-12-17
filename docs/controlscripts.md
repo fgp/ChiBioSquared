@@ -1645,10 +1645,10 @@ one, then stays. A calibration can be repeated at any time.
 | `max_drift` | input | 0.0005 OD/min | the largest allowed `drift`, up or down |
 | `window` | input | 20 | how many readings are taken for the calibration |
 | `value` | output, recorded | 0 | the OD |
-| `raw` | output, recorded | 0 | the mean raw reading of the last measurement |
+| `raw` | output, recorded | 0 | the mean raw reading of the last measurement, every cycle, also before the calibration (while calibrating only once the temperature is right); other scripts, e.g. the stirring monitor, use it |
 | `calibrated`, `zero` | exports (`zero` recorded) | false, 0 | the result of the calibration |
 | `status` | output | | what it is doing, in words |
-| `raw`, `spread` | outputs | 0 | the mean and the standard deviation of the last measurement's raw readings, every cycle: also before the calibration and while calibrating (other scripts, e.g. the stirring monitor, use them) |
+| `spread` | output | 0 | the standard deviation of the last measurement's raw readings, with `raw` |
 | `readings`, `error`, `drift`, `drifting` | exports | | the progress of the calibration |
 
 `raw`, `zero` and `true_od` are recorded, so the raw readings and each
@@ -1856,7 +1856,7 @@ All of it rests on three things:
   and 2 (section 4.3), so while it is on neither another script nor the user
   can start them.
 * **One chain of steps.** Off, settle, measure, pump, stir: each step starts
-  the next one, and the chain starts at the tick, once per cycle (`chemostat.cycle`, normally a minute). The tick drops what is left of the
+  the next one, and the chain starts at the tick, once per cycle (`chemostat.cycle`, normally a minute); if somebody holds `stirring` then, the stop comes at its release. The tick drops what is left of the
   last chain (`clear_events`, section 3.7), so that two chains never mix.
 * **`chemostat.settled` is the permission to measure.** The scripts that
   measure do so only when they get this condition (section 3.6), and hold it meanwhile. The
@@ -1867,6 +1867,7 @@ All of it rests on three things:
 | **Nothing is measured before the culture has settled** | The tick switches the stirrer off, and `settled` is emitted 5 s later. `od` and `fluorescence` start their measurements in the handler of `settled` and nowhere else | `chemostat`: `handle_tick`, `handle_settled`; `od`, `fluorescence`: `handle_settled` |
 | **The culture is still until everybody has measured** | Everyone who measures holds `settled`. Only `stir()` switches the stirrer on, and it runs only after the release | `chemostat`: `on(released("settled"))` |
 | **A script that hangs cannot stop the stirring** | A hold ends after 10 s at the latest | `hold("chemostat.settled", 10.0)` |
+| **The stirrer stops in every cycle** | A holder of `stirring` (the stirring monitor, up to 38 s) only delays the stop until its release or the end of its hold; the tick remembers the stop (`state.stop`) | `chemostat`: `handle_tick`, `handle_stirred` |
 | **An OD that was measured too slowly is not used** | When `od`'s hold runs out, the chemostat may already be stirring. `od` then ignores the result | `od`: `on(expired(..))`, `state.measuring` |
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
 | **The pumps don't run while the culture is stirred** | They start only in `handle_measured`, when the stirrer is off. It is switched on when pump 2 is done (`pumped_out`), and pump 1 is done by then, because it runs for less than a quarter of the time (at most for as long, if both run all the time) | `chemostat`: `handle_measured`, `handle_pumped_out` |
@@ -1875,7 +1876,7 @@ All of it rests on three things:
 | **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
 | **Only the turbidostat sets the pump rates while it is on** | It owns them (section 4.3). When it is switched off, they go back to what they were before | `turbidostat`: `own` |
 | **A wrong OD cannot flood the vial** | The turbidostat pumps at most `dose_limit` ml of medium per cycle, which cannot be set above 5 ml | `turbidostat`: `dose_limit` |
-| **There is no OD without a calibration** | `od` measures only if it has a zero or is calibrating; `od.value` is not written during a calibration | `od`: `handle_settled` |
+| **There is no OD without a calibration** | `od` writes `od.value` only once it is calibrated, and not during a calibration (it measures every cycle all the same, for `raw`) | `od`: `handle_readings` |
 | **The calibration starts only once the temperature has reached the target** | While it calibrates, `od` measures only if `thermostat.thermalized` | `od`: `handle_settled` |
 | **A failed measurement changes nothing** | `od.value` is not updated, hence no pumping in this cycle. `od.status` says why | `od`: `failed` |
 | **The heater does not stay on without a temperature** | Without a usable reading its duty falls to 0 within 25 minutes | `thermostat`: `control` |
@@ -1908,7 +1909,8 @@ Limits of this:
 * With hand-set rates the chemostat pumps in every cycle, whatever the OD.
 * They cover only these scripts. A script of your own that measures must
   do it like `od`: in a handler of `chemostat.settled`, with `hold` and
-  `release`. Pumps 3 and 4 and measurements by hand (on the Manual tab) are possible at any time.
+  `release` (or, to measure the stirred culture, like the stirring monitor:
+  under `chemostat.stirring`). Pumps 3 and 4 and measurements by hand (on the Manual tab) are possible at any time.
 
 #### `legacy_control`
 

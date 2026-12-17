@@ -629,8 +629,9 @@ was ended and kept (2.6 MB); restart run 24 from the start when the device is
 free.
 
 **From the restart on (user, 2026-12-17):** trains of at most 1 s (was 3 s),
-0.5 s apart at the wiggle's off level (0 or `stir_idle`), easier on the fan
-and its driver; wiggles of at most 4 s (was 9 s), pauses included (none
-after the last train), so at most 3 trains; a train needs at least 0.3 s.
-Random lengths are now 0.3–4 s, and a bar believed stuck gets 4 s every
-cycle, giving up after 10 in a row. The same in std.
+0.5 s apart, easier on the fan and its driver; wiggles of at most 4 s (was
+9 s), pauses included (none after the last train), so at most 3 trains; a
+train needs at least 0.3 s. Random lengths are now 0.3–4 s, and a bar
+believed stuck gets 4 s every cycle, giving up after 10 in a row. The same
+in std, except that std's pauses and off halves are always 0 (the test
+copy: the wiggle's off level, 0 or `stir_idle`).

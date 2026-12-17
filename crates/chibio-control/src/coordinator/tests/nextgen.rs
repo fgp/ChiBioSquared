@@ -838,7 +838,36 @@ fn stirring_monitor_relearns() {
     r.stuck_per_minute(20);
     assert_eq!(r.text("stirring_monitor.status"), "watching");
     assert!(r.var("stirring_monitor.armed") > 0.9, "armed {}", r.var("stirring_monitor.armed"));
+
+    // Pressed at all points of the cycle, also in the middle of a stirring
+    // phase: no handler fails, and it learns again.
+    for _ in 0..25 {
+        r.c.set_value("var/stirring_monitor.relearn", PlainValue::Bool(true)).unwrap();
+        r.rig.run_for(7.0);
+    }
+    r.stuck_per_minute(25);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
     r.finish();
+}
+
+/// A restart of the reactor process (results in flight are lost) in the
+/// middle of a stirring phase: the monitor goes on measuring and still
+/// notices a stuck bar.
+#[test]
+fn stirring_monitor_survives_a_restart() {
+    let Run { rig, c } = Run::new(MONITORED, 0.3, 4.0);
+    rig.run_for(25.0 * 60.0 + 25.0);
+    rig.crash(c);
+    let c = rig.coordinator();
+    rig.resume(&c);
+    let r = Run { rig, c };
+    let turning = r.stuck_per_minute(10);
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(8);
+    assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck after the restart: {stuck:?}");
+    r.finish_expecting(&["the stir bar is stuck"]);
 }
 
 /// Without anybody holding `stirring`, the override is ignored: a value left

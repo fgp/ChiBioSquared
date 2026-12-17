@@ -83,7 +83,7 @@ fn handle_tick(info) {
 // Nobody measures the stirred culture any more: stop now if the cycle wants to.
 fn handle_stirred(info) {
     if state.stop { state.stop = false; stop(); return; }
-    if state.stirring { hw.stir.level = chemostat.stir_level; }   // the override ends with the hold
+    if state.stirring && chemostat.stir_override >= 0.0 { hw.stir.level = chemostat.stir_level; }   // an override left set ends with the hold
 }
 
 // The override takes effect at once, but only while the stirrer is meant to run
@@ -135,14 +135,10 @@ fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chem
 fn handle_pumped_out(info) { stir(); }
 
 fn stir() {
-    if !state.stirring && chemostat.stir_level > 0.0 {
-        state.stirring = true;
-        hw.stir.level = stir_level_actual();
-        steady_later();
-        return;
-    }
+    let start = !state.stirring && chemostat.stir_level > 0.0;
     state.stirring = chemostat.stir_level > 0.0;
     hw.stir.level = stir_level_actual();
+    if start { steady_later(); }         // `stirring` once it stirs steadily
 }
 
 fn steady_later() {

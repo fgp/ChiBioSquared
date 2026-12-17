@@ -5,17 +5,13 @@ plan for what is left, and the ways to free a stuck bar with their risks.
 
 ## Before merging into master (user, 2026-12-15)
 
-- **Remove the extra logging** (done, 2026-12-16). The monitor records only
-  `stirring_stuck` and `armed` (once per scored phase) and one record per
-  wiggle (`wiggle_s`, `wiggle_on`); `detectable` is advanced and not
-  recorded. Left: the runtime samples all recorded variables of a reactor
-  after every handler run, so pulse handlers still write samples several
-  times a second during a wiggle; the RPC redesign is expected to fix that
-  (user).
-- **Fix and re-enable CI.** CI is off for this branch (`branches-ignore:
-  [stirring-monitor]` in `.github/workflows/ci.yml`, commit db483d4): revert
-  that, fix what fails (at least the clippy warning in the monitor tests,
-  `nextgen.rs:825`), and merge only once CI passes on the branch.
+- **Remove the extra logging** (done, 2026-12-16). The monitor records
+  `stirring_stuck`, `armed` and, per wiggle, `wiggles`, `wiggle_s` and
+  `wiggle_on`; `detectable` is advanced and not recorded. Since the RPC
+  redesign history rows come only at checkpoints and only for changed
+  values, so pulse handlers no longer write rows several times a second.
+- **Re-enable CI** (done, 2026-12-17: the `branches-ignore` is reverted,
+  clippy is clean).
 - The measurement scripts under `monitor/` stay in `docs/measurements/`; the
   test chemostat is not part of `scripts/std`.
 
@@ -58,21 +54,24 @@ In short:
 - At 0.5 (legacy default) nothing tells a stuck bar from a turning one.
   Stuck-prone experiments therefore stir at 0.9 (user).
 - M4 sticks often (about 10 wiggles an hour, 25–30 s/h). Short wiggles free
-  it most of the time; stuck mode starts about once every few hours, and
-  the sweep has freed it within minutes. A bar stuck for 2 h was freed by
-  the long sweep at 0.053–0.060 s (run 17).
+  it most of the time. Hard-stuck episodes (about once every few hours)
+  were not freed reliably by anything: stuck mode's pulse sweeps (dropped
+  2026-12-16), the PWM-frequency sweep and the protocols failed; one bar
+  stuck for 2 h came free during the long sweep at 0.053–0.060 s (run 17).
 - A bar stuck during the warm-up is no longer learned as turning: the
   warm-up wiggles free it first.
 
 ## Plan
 
 1. **Long device runs:** collect wiggle effort and how often bars stick.
-   Next (run 24, proposed): random wiggle lengths, to see which lengths
-   free a bar.
+   Run 24 (random wiggle lengths, to see which lengths free a bar) was
+   stopped after 11 min for the RPC tests; next: a round with idle levels
+   0, 0.2 and 0.25 and the reduced wiggles (at most 4 s, 1 s trains).
 2. **If wiggles do not free a bar:** the protocols in
    `monitor/protocols.rhai`, then the PWM-frequency sweep (last resort;
    everything but the stirrer off, prescale restored). Neither is in the
-   monitor; wiggling has no end and no alert of its own (open).
+   monitor. The monitor gives up after 10 wiggles in a row at 4 s, with a
+   warning; whether that should raise an alert is open.
 3. **Idle instead of stopping** (done: `chemostat.stir_idle`; run 23).
    Idling at 0.17 prevented still-looking starts on M0, M4 and M7 (0 of
    about 2900 after idles, 34 after full stops). M3 began to stick after
@@ -92,7 +91,7 @@ In short:
    down hard) holds the motor; a turning one only needs sliding friction.
    So the bar can only stick when it stops, and a still-looking start after
    an idle means it stopped during the idle: a higher idle is the remedy.
-5. **Before merging:** the checklist above.
+5. **Before merging:** the checklist above (done; merged 2026-12-17).
 
 ## Freeing options and their risks
 

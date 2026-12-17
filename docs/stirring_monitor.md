@@ -53,7 +53,7 @@ The user's priorities, in order:
 | condition `chemostat.settled` | `chemostat` | emitted 5 s after the stirrer stops. The monitor holds it (at most 10 s) for one dark and one LED C reading |
 | `chemostat.stir_override` | `chemostat` exports it; the monitor claims it with `own(["chemostat.stir_override"])` | −1: none. 0 to 1: the stirrer runs at this level instead of `stir_level`, at once, but only while somebody holds `stirring`. Without a holder the chemostat ignores it, and the release of `stirring` returns the stirrer to `stir_level`. Because the monitor owns it, the runtime sets it back to −1 when the monitor is deactivated, so a pulse train cut off in the middle cannot leave the stirrer pulsing (test `stirring_monitor_deactivated_while_wiggling_releases_the_override`) |
 | `chemostat.stir_level` | `chemostat` | read at each settled phase; a new level starts a new model |
-| `od.raw`, `od.spread` | `od` | the mean and the SD of the 4 settled OD readings. `od` publishes them every cycle, also before and during its calibration (run 11 measured nothing for 20 minutes because `od` then only published calibrated values). The monitor reacts to `updated("od.spread")` |
+| `od.raw`, `od.spread` | `od` | the mean and the SD of the 4 settled OD readings. `od` publishes them every cycle, also before its calibration and, once the temperature is right, during it (run 11 measured nothing for 20 minutes because `od` then only published calibrated values). The monitor reacts to `updated("od.spread")` |
 | LED C, band `CLEAR` | HAL (`measure`) | the monitor's own measurements: LED C at 0.1, gain index 9 (256×), 255 steps; minus a dark reading with the same settings |
 | exports `stirring_stuck`, `armed`, `detectable`, `status`, `wiggles`, `wiggle_s`, `wiggle_on`, event `relearn` | monitor | section 4.8 and [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor) |
 
@@ -403,8 +403,9 @@ as trains of at most `TRAIN` = 1 s, `PAUSE` = 0.5 s apart with the stirrer
 off (easier on the fan and its driver; user, 2026-12-17; until then up to
 9 s in trains of up to 3 s back to back). The pauses count into the
 wiggle's length (none after the last train), and a train needs at least
-`MIN_TRAIN` = 0.3 s of it: a 4 s wiggle is 3 trains of 1 s, a 2.7 s one
-2 (1 s and 0.7 s), a 1.25 s one 1.
+`MIN_TRAIN` = 0.3 s of it: a 4 s wiggle is 3 trains of 1 s; a 2.7 s one
+2 trains of 1 s (2.5 s; the 0.2 s left are too short for a train); a 1.25 s
+one 1. `wiggle_s` records the planned length.
 Each train has one
 on-time drawn log-uniformly between `ON_MIN` = 0.05 s and `ON_MAX` = 0.1 s,
 pulses at 1.0 with off = on, and as many whole pulses as fit the train's
@@ -451,9 +452,17 @@ does not help where wiggles do not, and dropped it (2026-12-16).
 * The monitor holds `stirring` for at most 30 s + the wiggle + 4 s
   (38 s with a 4 s wiggle). If the hold runs out (readings
   too slow), the stirrer stops anyway; the monitor judges what it has.
-* Every pulse handler and reading carries the phase number; a late one from
-  an earlier phase is ignored. A reading answered after its phase ended is
-  dropped (sent/received counters).
+* Every pulse handler carries the phase number; a late one from an
+  earlier phase is ignored. A reading is used only while one is pending
+  in a stirring phase: a newer `measure` replaces a pending one, and a
+  restart of the reactor process loses it, so a stale result can only come
+  when none is pending.
+* At a switch-on and after a restart (`lifecycle(started)`) the monitor
+  starts with no phase in progress and the override at −1, and a phase
+  without a wiggle sets the override to −1 as well: a value left from a
+  pulse is never applied.
+* *Relearn* in the middle of a stirring phase ends the phase (and its hold)
+  before it forgets the model.
 * Deactivating the monitor resets the override to −1 (it owns it), and the
   chemostat ignores the override without a hold.
 
@@ -563,13 +572,13 @@ catch; that would explain why short trains work. Not verified.
 
 ## 8. Open points
 
-* **Stir slowly instead of stopping** (user's idea). Bars presumably stick
-  at the start from rest. Stirring at a low level (0.05–0.1 equal settled
-  readings in water) while measuring and pumping would avoid most starts.
-  Open: the lowest level at which a bar reliably keeps turning, and the
-  spin-up, which the HAL runs only from 0, so a bar that stopped at the
-  low level would get 0.9 without one
-  ([plan.md](measurements/stuck-stirrer/plan.md), item 5).
+* **Idle stirring level.** `chemostat.stir_idle` (default 0, legacy) lets
+  the stirrer slow down instead of stopping, so a bar does not start from
+  rest. Open: which level to use (the lowest at which a bar reliably keeps
+  turning differs between reactors), adjusting it automatically
+  ([plan.md](measurements/stuck-stirrer/plan.md), item 4), and the spin-up,
+  which the HAL runs only from 0, so a bar that stopped at the idle level
+  gets the stirring level without one.
 * **PWM frequency changes as a last resort** for a bar that the wiggles
   do not free. The PCA9685's frequency is one setting for the whole
   reactor board (LEDs, UV, heater, stirrer); it needs a HAL change and the
@@ -585,6 +594,3 @@ catch; that would explain why short trains work. Not verified.
 * **A bar stuck through the whole warm-up** leaves the monitor saying "no
   vortex seen"; it should ask the user to look at the bar (plan.md, item
   4).
-* **Before merging into master:** the checklist in
-  [plan.md](measurements/stuck-stirrer/plan.md) (re-enable CI; the
-  analysis-only records are gone).

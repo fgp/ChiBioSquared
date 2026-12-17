@@ -69,6 +69,7 @@ on(expired("chemostat.stirring"), "handle_expired");
 on(event("chemostat.settled"), "handle_settled");
 on(updated("od.spread"), "handle_od");
 on(event("stirring_monitor.relearn"), "handle_relearn");
+on(lifecycle(started), "handle_started");
 
 // The learner. Kinds of reading: o (OD, the laser), c (LED C's scatter).
 const KINDS = ["o", "c"];
@@ -114,8 +115,6 @@ persist.model = #{};                     // empty: nothing learned yet
 state.phase = "";                        // "stirring", "settled" or ""
 state.gen = 0;                           // counts stirring phases (stale one-shots are ignored)
 state.busy = false;                      // a stirring reading is in progress
-state.sent = 0;                          // stirring readings asked for, and answered: a reading
-state.recv = 0;                          //   from an earlier phase (chemostat restarted) is dropped
 state.next = "o";                        // the kind of the next reading
 state.reads = [];                        // this phase's readings: [kind, d]
 state.tries = 0;                         // readings asked for this phase
@@ -156,9 +155,19 @@ fn handle_stirring(info) {
         hold("chemostat.stirring", HOLD_S + s + VORTEX_S);
         pulse_trains(s, trains);
     } else {
+        chemostat.stir_override = -1.0;  // none left over (the chemostat would apply it while we hold)
         hold("chemostat.stirring", HOLD_S + VORTEX_S);
         read();
     }
+}
+
+// At a switch-on and after a restart (pending one-shots and results are
+// lost): no phase in progress, and no override left from a pulse.
+fn handle_started(info) {
+    state.phase = "";
+    state.busy = false;
+    state.gen += 1;
+    chemostat.stir_override = -1.0;
 }
 
 fn reset_reads() {
@@ -208,11 +217,10 @@ fn handle_pulse(info, gen, up) {
         on(after(state.on_s), "handle_pulse", gen, false);
         return;
     }
-    chemostat.stir_override = state.floor;
     state.pulses -= 1;
-    if state.pulses > 0 { on(after(state.on_s), "handle_pulse", gen, true); return; }
-    if state.trains.len() > 0 { on(after(PAUSE), "handle_train", gen); return; }
-    chemostat.stir_override = -1.0;      // back to the stirring level; the vortex forms again
+    if state.pulses > 0 { chemostat.stir_override = state.floor; on(after(state.on_s), "handle_pulse", gen, true); return; }
+    if state.trains.len() > 0 { chemostat.stir_override = state.floor; on(after(PAUSE), "handle_train", gen); return; }
+    chemostat.stir_override = -1.0;      // the last off half: back to the stirring level; the vortex forms again
     on(after(VORTEX_S), "handle_read", gen);
 }
 
@@ -236,7 +244,6 @@ fn handle_read(info, gen) {
 
 fn read() {
     state.busy = true;
-    state.sent += 1;
     state.tries += 1;
     if state.next == "o" {
         measure(#{ od: 1 }, "handle_reading");
@@ -246,8 +253,9 @@ fn read() {
 }
 
 fn handle_reading(info, result) {
-    state.recv += 1;
-    if state.recv != state.sent { return; }                 // from an earlier phase
+    // A newer measure replaces a pending one (and a restart loses it), so a
+    // result can only be stale when no reading is pending.
+    if !state.busy || state.phase != "stirring" { return; }
     state.busy = false;
     let kind = state.next;
     state.next = if kind == "o" { "c" } else { "o" };
@@ -334,6 +342,14 @@ fn led_light() { let l = #{}; l[LED] = LED_LEVEL; l }
 // ---- learning -------------------------------------------------------------------
 
 fn handle_relearn(info) {
+    if state.phase == "stirring" {       // its readings would meet an empty model
+        state.phase = "";
+        state.gen += 1;
+        state.busy = false;
+        reset_reads();
+        chemostat.stir_override = -1.0;
+        release("chemostat.stirring");
+    }
     persist.model = #{};
     stirring_monitor.stirring_stuck = 0.0;
     stirring_monitor.detectable = 0.0;
