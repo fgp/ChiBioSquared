@@ -1,0 +1,19 @@
+Package: chibiosq
+Version: @VERSION@
+Architecture: armhf
+Maintainer: Florian G. Pflug <florian.pflug@oist.jp>
+Installed-Size: @INSTALLED_SIZE@
+Depends: systemd, init-system-helpers (>= 1.54~)
+Section: science
+Priority: optional
+Homepage: https://github.com/fgp/ChiBioSquared
+Description: Chi.Bio OS: control software for Chi.Bio bioreactors
+ The control stack for a Chi.Bio device (BeagleBone Black): the
+ supervisor with the hardware abstraction layer, the reactor processes
+ that run the control scripts, the datalogger and the manager
+ (chibiosq.service), the web interface (chibiosq-web.service, port 5000)
+ and the command-line tool chibioctl.
+ .
+ Experiment data lives in /var/lib/chibiosq and is kept when the package
+ is removed or purged. The legacy Chi.Bio software (chibio-legacy.service)
+ must not run at the same time; the units conflict with it.

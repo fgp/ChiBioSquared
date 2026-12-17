@@ -1,0 +1,249 @@
+# Release: the Debian package for the device and the OS image
+# (docs/DEVELOPMENT.md, "Debian package", "OS image").
+#
+# * A published GitHub release whose tag is v<version> (the
+#   [workspace.package] version of Cargo.toml, e.g. v0.9.0-alpha.1; created
+#   in the web interface or with gh release create, a pre-release too; a
+#   draft only once it is published): builds chibiosq_<debian version>_armhf.deb
+#   from the tag, runs lintian, and attaches the .deb to that release.
+#   Releases with other tags (e.g. base-<N>, docs/DEVELOPMENT.md) are ignored.
+# * workflow_dispatch: the same build and lintian on the chosen branch, the
+#   .deb as a workflow artifact only (no release).
+# * Job apt, after the job deb (also when run by hand): the apt repository on
+#   GitHub Pages (https://fgp.github.io/ChiBioSquared/debian/), rebuilt from
+#   the .deb of every published v* release and signed (secret
+#   APT_SIGNING_KEY).
+# * Job image, after the job deb, only for a final release (a tag without
+#   -alpha, -beta or -rc) that is the highest final version (job newest):
+#   the OS image, the base of deploy/base-image.txt plus the .deb, attached
+#   to the release too; then the images of all other v* releases are deleted
+#   (their .deb stays), so only the latest final release carries one.
+#
+# The tests run in ci.yml; this workflow only builds.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Versions of the cross toolchain (the dev PC uses the same ones).
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
+  ZIGLANG_VERSION: "0.17.1"
+
+jobs:
+  deb:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: deb-armv7
+      - name: Cross toolchain (cargo-zigbuild and zig from PyPI)
+        # cargo-zigbuild runs zig as `python3 -m ziglang`: the venv's python
+        # must come first on PATH.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install -q "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - name: Version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cargo_version=$(awk '/^\[/ { p = ($0 == "[workspace.package]") } p && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }' Cargo.toml)
+          echo "cargo=$cargo_version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$TAG" != "v$cargo_version" ]; then
+            echo "::error::tag $TAG does not match the workspace version $cargo_version (expected v$cargo_version)"
+            exit 1
+          fi
+      - name: Build the package
+        id: deb
+        run: |
+          deb=$(deploy/build-deb.sh --out dist)
+          echo "path=$deb" >> "$GITHUB_OUTPUT"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+      - name: lintian
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lintian
+          lintian --version
+          # Errors fail the build, warnings are shown.
+          lintian --fail-on error --display-info "${{ steps.deb.outputs.path }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chibiosq-deb
+          path: ${{ steps.deb.outputs.path }}
+          if-no-files-found: error
+      - name: Attach to the GitHub release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          DEB: ${{ steps.deb.outputs.path }}
+        run: |
+          gh release upload "$TAG" "$DEB" --clobber
+          # How to install it: a note in the release text, once.
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"Debian package"*) ;; *)
+            gh release edit "$TAG" --notes "$body
+
+          Debian package $(basename "$DEB") for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)." ;;
+          esac
+
+  # The apt repository on GitHub Pages (deploy/build-apt-repo.sh;
+  # https://fgp.github.io/ChiBioSquared/debian/, suites stable and testing):
+  # rebuilt from the .deb of every published v* release, signed with the
+  # secret APT_SIGNING_KEY, deployed after the job deb has attached this
+  # release's package. Also when run by hand (e.g. after a release was
+  # deleted). The Pages environment must allow tags v* to deploy.
+  apt:
+    needs: deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}debian/
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the packages of all releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/debs"
+          gh release list --limit 1000 --exclude-drafts --json tagName -q '.[].tagName' | grep -E '^v[0-9]' | while read -r t; do
+            gh release download "$t" -p 'chibiosq_*_armhf.deb' -D "$RUNNER_TEMP/debs" --clobber </dev/null || echo "$t: no package"
+          done
+          ls -l "$RUNNER_TEMP/debs"
+      - name: Build and sign the repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          [ -n "$APT_SIGNING_KEY" ] || { echo "::error::secret APT_SIGNING_KEY missing"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          # The secret key must be the one whose public key the image carries.
+          want=$(gpg --show-keys --with-colons deploy/apt/chibiosq-archive-keyring.gpg | awk -F: '/^fpr/ {print $10; exit}')
+          gpg --list-secret-keys --with-colons | grep -q "^fpr:::::::::$want:" || { echo "::error::APT_SIGNING_KEY is not the key of deploy/apt/chibiosq-archive-keyring.gpg ($want)"; exit 1; }
+          deploy/build-apt-repo.sh "$RUNNER_TEMP/debs" site
+          rm -rf "$GNUPGHOME"
+          gpgv --keyring "$PWD/deploy/apt/chibiosq-archive-keyring.gpg" site/debian/dists/stable/InRelease
+          gpgv --keyring "$PWD/deploy/apt/chibiosq-archive-keyring.gpg" site/debian/dists/testing/InRelease
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  # Whether the release gets an OS image: only a final release (no -alpha,
+  # -beta or -rc in the tag, e.g. not v0.9.0-alpha.1) that is the highest
+  # final version published (a later fix of an older line, v1.0.1 after
+  # v1.1.0, gets only its .deb). Not when run by hand.
+  newest:
+    if: >-
+      github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') &&
+      !contains(github.event.release.tag_name, '-alpha') &&
+      !contains(github.event.release.tag_name, '-beta') &&
+      !contains(github.event.release.tag_name, '-rc')
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.newest.outputs.image }}
+    steps:
+      - id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          highest=$(gh release list --limit 1000 --exclude-drafts --json tagName -q '.[].tagName' \
+            | grep -E '^v[0-9]' | grep -vE -- '-(alpha|beta|rc)' | sed 's/^v//' | sort -V | tail -1)
+          echo "highest final release: v$highest; this one: $TAG"
+          if [ "v$highest" = "$TAG" ]; then echo "image=true" >> "$GITHUB_OUTPUT"; else echo "image=false" >> "$GITHUB_OUTPUT"; fi
+
+  # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
+  # the base (deploy/build-base.sh; name, sha256 and download URL in
+  # deploy/base-image.txt) plus the package from the job deb, attached to the
+  # release after the .deb; only when the job newest says so. The image is
+  # about 150 MB (GitHub's limit per release asset: 2 GiB).
+  image:
+    needs: [deb, newest]
+    if: needs.newest.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+      - uses: actions/download-artifact@v4
+        with:
+          name: chibiosq-deb
+          path: dist
+      - name: Build the image
+        id: image
+        run: |
+          deb=$(ls dist/chibiosq_*_armhf.deb)
+          img=$(sudo deploy/build-image.sh --deb "$deb" --out dist --work "$RUNNER_TEMP/image")
+          echo "path=$img" >> "$GITHUB_OUTPUT"
+          cat "${img%.img.xz}.manifest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chibiosq-os-image
+          path: |
+            ${{ steps.image.outputs.path }}
+            ${{ steps.image.outputs.path }}.sha256
+          compression-level: 0
+          if-no-files-found: error
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          IMG: ${{ steps.image.outputs.path }}
+        run: |
+          gh release upload "$TAG" "$IMG" "$IMG.sha256" --clobber
+          # The image's sources (GPL): a note in the release text, once.
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"OS image"*) ;; *)
+            gh release edit "$TAG" --notes "$body
+
+          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 as in the Chi.Bio OS image of 2021, built by the Chi.Bio project from https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 (per the Chi.Bio forum with the I2C timeout shortened); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
+          esac
+      - name: Remove the image from the other releases
+        # Only the highest final release keeps an image (about 150 MB each);
+        # the other releases (all older) keep their .deb, and their text says
+        # where the image went.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release list --limit 1000 --json tagName -q '.[].tagName' | while read -r t; do
+            case "$t" in "$TAG"|[!v]*) continue ;; esac
+            assets=$(gh release view "$t" --json assets -q '.assets[].name' </dev/null | grep -E '^chibiosq-os-.*\.img\.xz(\.sha256)?$' || true)
+            [ -n "$assets" ] || continue
+            for a in $assets; do
+              echo "$t: removing $a"
+              gh release delete-asset "$t" "$a" --yes </dev/null
+            done
+            body=$(gh release view "$t" --json body -q .body </dev/null)
+            gh release edit "$t" --notes "$body
+
+          The OS image of this release was removed when $TAG was published; the current image is attached to the latest final release." </dev/null
+          done

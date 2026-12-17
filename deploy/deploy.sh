@@ -7,7 +7,9 @@
 #
 # Default destination: $CHIBIO_HOST:$CHIBIO_DEVICE_DIR/bin/, i.e.
 # chibio:/root/chibio/dev/<current-branch>/bin/. Only ever deploy into
-# /root/chibio (CLAUDE.md); the systemd units use /root/chibio/bin/.
+# /root/chibio (CLAUDE.md); the units of deploy/, installed by hand in
+# /etc/systemd/system/, use /root/chibio/bin/. Production installs use the
+# Debian package instead (deploy/build-deb.sh; binaries in /usr/lib/chibiosq/).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 cd "$CHIBIO_ROOT"

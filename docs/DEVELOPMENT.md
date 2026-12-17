@@ -57,8 +57,11 @@ scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
 web/                    browser app (index.html, app/, vendor/), embedded
                         into chibio-web at build time
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
-                        systemd units chibiosq.service, chibiosq-web.service
+                        systemd units chibiosq.service, chibiosq-web.service;
+                        build-deb.sh and debian/ (the Debian package)
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
+.github/workflows/      ci.yml (clippy, tests, smoke test), release.yml (the
+                        Debian package for a published release v*)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
                         openissues, todos, legacy-architecture,
@@ -124,6 +127,209 @@ Environment overrides: `CHIBIO_HOST` (default `chibio`), `CHIBIO_DEVICE_DIR`
 (default `/root/chibio/dev/<current branch>`). The script refuses
 destinations outside `/root/chibio`, and binaries that are not stripped
 armv7 release builds.
+
+These are development deploys. Production installs use the Debian package
+(below); with it installed, unit files of deploy/ copied to
+`/etc/systemd/system/` override the package's units (remove them to go back
+to the package).
+
+## Debian package
+
+One package, `chibiosq`, holds the whole stack for the device (Debian 10,
+armhf): `deploy/build-deb.sh` builds the release binaries (as
+`deploy/build.sh`, only the packaged crates) and packs them with
+`dpkg-deb` (no debhelper, no source package; the control file and the
+maintainer scripts are in `deploy/debian/`).
+
+```sh
+deploy/build-deb.sh                     # build, then target/deb/chibiosq_<version>_armhf.deb
+deploy/build-deb.sh --no-build --out /tmp/deb
+dpkg-deb -I target/deb/chibiosq_*.deb   # control file;  -c: the files
+```
+On the dev PC run the build inside the memory-capped scope like any build
+(for example `deploy/build.sh -j 2 -p ...` first, then `--no-build`). Needs
+`dpkg-deb` >= 1.19 and `file`. Everything is in `deploy/build-deb.sh`'s
+header; in short:
+
+* Version: `[workspace.package] version` of `Cargo.toml`; a semver
+  pre-release becomes a Debian `~` version that sorts before the release
+  (`0.9.0-alpha.1` -> `0.9.0~alpha.1`).
+* Layout: `/usr/lib/chibiosq/` the supervisor, its children (it starts them
+  from its own directory) and `chibio-web`; `/usr/lib/chibiosq/scripts/std/`
+  the system script library; `/usr/bin/chibioctl` (it finds `chibio-manager`
+  for `--offline` next to itself or in `../lib/chibiosq/`);
+  `/lib/systemd/system/` the two units (deploy/'s, with `/root/chibio/bin/`
+  rewritten to `/usr/lib/chibiosq/`); `/etc/default/chibiosq` (conffile);
+  `/usr/share/doc/chibiosq/`. The user manual, section 8.2, has the table.
+* Not packaged: `chibio-hal-client`, `chibio-hal-diag` (bring-up and
+  development tools; `deploy.sh` still deploys them),
+  `chibio-script-test`, the fault-campaign tools.
+* Maintainer scripts: postinst creates `/var/lib/chibiosq`, enables and
+  starts the units (not while `chibio-legacy` is enabled or running), and
+  warns about unit files in `/etc/systemd/system/`; prerm stops the units on
+  removal and before an upgrade (a running stack never mixes versions);
+  purge removes the configuration but keeps `/var/lib/chibiosq`.
+* xz compression (Debian 10's dpkg cannot read zstd, the default of
+  Ubuntu's dpkg-deb); timestamps from `SOURCE_DATE_EPOCH` (default: the last
+  commit).
+* About 8 MB as a .deb, 34 MB installed.
+
+**Releases** (`.github/workflows/release.yml`): publishing a GitHub release
+whose tag is `v<version>` (exactly the workspace version, e.g.
+`v0.9.0-alpha.1`; the workflow fails otherwise) builds the package from that
+tag on an Ubuntu runner (cargo-zigbuild and zig from PyPI, the versions
+pinned in the workflow), runs lintian (errors fail, warnings are shown) and
+attaches the `.deb` to the release, with an install note in its text.
+Releases with other tags (`base-<N>`) are ignored; a draft counts only once
+it is published. Run it by hand (Actions, "Release", "Run workflow") to get
+the package of a branch as a workflow artifact, without a release. The
+tests run in `ci.yml`.
+
+To release: bump the version in `Cargo.toml` on master, commit, then create
+the release (a pre-release for a version with a pre-release part), e.g.
+`git tag v<version> && git push origin v<version>` and
+`gh release create v<version> --verify-tag [--prerelease] --notes "..."`, or
+in the web interface.
+
+## apt repository
+
+`https://fgp.github.io/ChiBioSquared/debian/` (GitHub Pages, source "GitHub
+Actions": no `gh-pages` branch; each deployment replaces the whole site).
+The job `apt` of `.github/workflows/release.yml` rebuilds it after the job
+`deb` of every published `v*` release (and when the workflow is run by
+hand): it downloads the `.deb` of every published `v*` release and runs
+`deploy/build-apt-repo.sh` (`apt-ftparchive`), which writes the suites
+`stable` (versions without `~alpha`, `~beta`, `~rc`) and `testing` (all),
+component `main`, architecture `armhf`, signed (`InRelease`, `Release.gpg`).
+Deleting a release and running the workflow by hand removes its package.
+
+* **The key**: ed25519, no expiry, fingerprint
+  `D6FA6D0CC194AC9416BE39D10AF802CCD3A76978`. The public key is
+  `deploy/apt/chibiosq-archive-keyring.gpg` (and `.asc`); the image installs
+  it in `/usr/share/keyrings/` and `/etc/apt/sources.list.d/chibiosq.list`
+  (suite `stable`). The secret key is only in the repository secret
+  `APT_SIGNING_KEY` (armored, no passphrase); the job fails if the secret
+  does not belong to the committed public key. A new key means a new public
+  key in `deploy/apt/`, the secret replaced, and every installed device
+  given the new keyring.
+* **Settings**: Pages with build type "GitHub Actions"; the environment
+  `github-pages` must allow deployments from tags `v*` (besides `master`).
+* **Locally** (unsigned without a secret key in `GNUPGHOME`):
+  `deploy/build-apt-repo.sh <dir with .debs> <out>`, needs `apt-utils` and
+  `gpg` (e.g. in a `debian:bookworm` container).
+
+## OS image
+
+The OS image `chibiosq-os-<version>.img.xz` (an SD card image that flashes
+the BeagleBone's eMMC; the user's view: [usermanual.md](usermanual.md), 8.5
+and 8.6) is built in two stages:
+
+1. **The base**, `chibiosq-base-<N>.img.xz` (`deploy/build-base.sh`):
+   everything that does not depend on the package's version, made from the
+   2021 Chi.Bio OS image (`ChiBio-OS-2021-06-18.img.xz`, BeagleBoard.org
+   Debian 10 IoT, kernel 4.19.94-ti-r61, an eMMC flasher; from the Chi.Bio
+   project's Dropbox, link and sha256 in the script). apt from archive.debian.org
+   (BeagleBoard's repository off), kernel/boot/firmware packages held and
+   every kernel package pinned out, the legacy software, web servers, IDE,
+   Node.js, Python, compilers, rsyslog, Wi-Fi and Bluetooth, the BeagleBone
+   AI's firmware and unused libraries and tools purged, files no package
+   owns that nobody needs deleted, `apt-get full-upgrade` within buster,
+   `sshfs`, host name `chibio`, the journal on flash with a cap
+   (usermanual 8.3), `/etc/network/interfaces` only `lo` (enforced), then
+   secrets and logs cleaned. Built rarely, when
+   the script changes; `BASE_VERSION` (N) in the script is bumped then.
+   Each base is published once as a release asset (release `base-<N>`) and
+   recorded in `deploy/base-image.txt` (name, sha256, URL).
+2. **The image** (`deploy/build-image.sh`): the recorded base plus the
+   chibiosq `.deb`: the package installed with dpkg (it needs only systemd
+   and init-system-helpers), the web UI on port 80, a DNS-SD record, the
+   sources file `/usr/share/doc/chibiosq-os/SOURCES`, clean-up, trim, xz.
+   No network apart from downloading the base, a few minutes.
+
+The kernel is the 2021 image's 4.19.94-ti-r61, built by the Chi.Bio project
+from <https://github.com/beagleboard/linux/tree/4.19.94-ti-r61> (per its forum
+with the I2C timeout shortened; [kernel.md](kernel.md), docs/hal.md). It is not rebuilt here: both
+stages check its sha256 and fail if `/boot` or `/lib/modules` change. The
+headers of the scripts list every step.
+
+```sh
+# The base (rarely; needs the network):
+deploy/build-base.sh --docker --out dist   # downloads the 2021 original (Dropbox; or --from FILE)
+deploy/check-image.sh --docker --base dist/chibiosq-base-<N>.img.xz
+# The image (downloads the base of deploy/base-image.txt into the work dir):
+deploy/build-deb.sh --out dist
+deploy/build-image.sh --docker --deb dist/chibiosq_*_armhf.deb --out dist
+deploy/check-image.sh --docker dist/chibiosq-os-<version>.img.xz
+```
+* Both need Linux, root (loop devices, mount, chroot), and binfmt_misc for
+  armhf (`qemu-user-static`; on a GitHub runner `docker/setup-qemu-action`),
+  or `--docker` (runs them in a privileged `debian:bookworm` container; needs
+  the docker group). `CHIBIO_IMAGE_DOCKER_ARGS` passes options to `docker
+  run` (on the build machine: `"--cpuset-cpus 2-7,10-15 --memory 8g"`).
+  Both scripts are self-contained (no shared library): the tag `base-<N>`
+  holds only the `build-base.sh` that made base N.
+* `build-image.sh --base FILE` uses a local copy of the base (its sha256
+  must match `deploy/base-image.txt`; `--unrecorded-base` accepts another,
+  to test a new base before publishing it).
+* `--work DIR` (default `<out>/work`) holds the image while it is built
+  (2.6 GB; deleted unless `--keep-work`), the downloaded base and an apt
+  package cache; `--no-zero` skips trimming the free space (faster, bigger
+  `.xz`).
+* Outputs: the `.img.xz`, its `.sha256` and a `.manifest.txt` (for the base:
+  the held, purged, upgraded and installed packages; both: the used space).
+* Decided with the user (2026-12-18): from the lab's device only the capped
+  persistent journal is taken over, not its time zone (UTC stays) or its
+  `joe` editor; the default passwords of the 2021 image stay
+  (usermanual 8.5). Removed: Wi-Fi and Bluetooth, the BeagleBone AI/DRA7
+  packages, the libraries and tools listed in `PURGE_RE`, the boot scripts'
+  git history, a cape's test video, the old kernel's initrd. Kept on
+  purpose: `bind9-host` (avahi-daemon needs it, and it pulls in libicu),
+  `perl` (i2c-tools), `gnupg` (apt keys), `screen`, `tmux`, `moreutils`,
+  man pages and documentation. Compression: `xz -9e` (bzip2 -9 was 35 %
+  bigger, gzip -9 48 %, zstd -19 --long about as big as xz -6).
+* Times and sizes on the build machine (2026-12-18): the base about 11
+  minutes (with the download of the original), 139 MB `.xz`, 434 MB used
+  of the 2.3 GB root file system (the original: 1.9 GB used, 622 MB `.xz`);
+  the image about 1.5 minutes, 144 MB `.xz`, 467 MB used. The check takes
+  about 2 minutes.
+
+Test without hardware: `deploy/check-image.sh [--docker] [--base] IMAGE`
+mounts the result read-only and checks the units, the removed packages, the
+kernel (only 4.19.94-ti-r61, its sha256, held, pinned), host name, journal,
+DNS-SD record, network set-up, that no keys, logs or histories are left,
+then (not with `--base`) runs `systemd-analyze verify` and the packaged stack
+on the simulator in the armhf chroot (`chibioctl status`, the web UI
+answering); one line per check, exit status 1 if one failed. Booting the
+image needs a spare BeagleBone: it flashes the eMMC of the board it boots
+on.
+
+**Publishing a base** (by hand, once per N; the original's files, among them
+the kernel, become public with it). The tag `base-<N>` points at a commit
+without parents whose tree holds only the `build-base.sh` that made the base;
+the release `base-<N>` holds the base:
+
+```sh
+blob=$(git hash-object -w deploy/build-base.sh)
+commit=$(printf '100755 blob %s\tbuild-base.sh\n' "$blob" | git mktree \
+  | xargs git commit-tree -m "build-base.sh of OS image base <N>")
+git tag -a base-<N> -m "OS image base <N>" "$commit" && git push origin base-<N>
+gh release create base-<N> --verify-tag --prerelease --latest=false \
+  --title "OS image base <N>" --notes-file <notes> \
+  dist/chibiosq-base-<N>.img.xz dist/chibiosq-base-<N>.img.xz.sha256 dist/chibiosq-base-<N>.manifest.txt
+```
+Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.
+
+**Release workflow**: the job `image` in `.github/workflows/release.yml` runs
+after the job `deb`, only for a final release (a tag `v<version>` without
+`-alpha`, `-beta` or `-rc`) that is the highest final version published (a
+later fix of an older line, v1.0.1 after v1.1.0, gets no image; job
+`newest`): `build-image.sh` on the job's package
+(downloading the recorded base), the image attached to the release with a
+note on the kernel's source in the release text. Then it deletes the image
+from every other `v*` release (their `.deb` stays; their text gets a line
+saying so): only the newest final release carries an image. Pre-releases get
+the `.deb` only. The image (about 150 MB) is within GitHub's 2 GiB limit per
+release asset.
 
 ## Running tests on the device
 

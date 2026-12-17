@@ -32,7 +32,7 @@ the web interface:
 
 The old (legacy) Python software and this software must never run at the
 same time; the two systemd units conflict on purpose, so starting one stops
-the other.
+the other. The OS image (section 8.5) contains no legacy software.
 
 ### 1.2 Concepts
 
@@ -1010,18 +1010,94 @@ last commits are lost.
 the Chi.Bio software does not change them. Measure before and after (for
 example `/sys/block/mmcblk1/stat`, field 7: sectors written).
 
-### 8.2 Services
+### 8.2 Installing, upgrading and removing; the services
+
+The software comes as one Debian package for the device (BeagleBone Black,
+Debian 10, armhf), `chibiosq_<version>_armhf.deb`, attached to each
+release on GitHub (a pre-release such as `0.9.0-alpha.1` has the package
+version `0.9.0~alpha.1`; the file name may show the `~` as a `.`). It needs
+about 35 MB of disk (the file itself about 8 MB). Copy it to the device and, as root:
+
+```sh
+apt install ./chibiosq_0.9.0~alpha.1_armhf.deb
+```
+
+(the `./` makes apt read the file rather than look the name up).
+
+*From the apt repository.* The packages of all releases are also in an apt
+repository, `https://fgp.github.io/ChiBioSquared/debian/`, signed with its
+own key. Suite `stable` has the final releases, `testing` also the alpha,
+beta and rc releases. The OS image (section 8.5) is set up for `stable`; on
+another installation, as root:
+
+```sh
+curl -fsSL -o /usr/share/keyrings/chibiosq-archive-keyring.gpg \
+  https://fgp.github.io/ChiBioSquared/debian/chibiosq-archive-keyring.gpg
+echo 'deb [arch=armhf signed-by=/usr/share/keyrings/chibiosq-archive-keyring.gpg] https://fgp.github.io/ChiBioSquared/debian stable main' \
+  > /etc/apt/sources.list.d/chibiosq.list
+apt update && apt install chibiosq
+```
+
+(the key's fingerprint: `D6FA 6D0C C194 AC94 16BE  39D1 0AF8 02CC D3A7 6978`).
+For pre-releases, write `testing` instead of `stable`. Then `apt upgrade`
+also upgrades the Chi.Bio software, so run it only between experiments
+(see *Upgrading* below).
+
+What goes where:
+
+| Path | Contents |
+|---|---|
+| `/usr/bin/chibioctl` | the command-line tool (section 3) |
+| `/usr/lib/chibiosq/` | the programs the services run: `chibio-supervisor` and the programs it starts (`chibio-hal`, `chibio-datalogger`, `chibio-reactor`, `chibio-manager`), and `chibio-web` |
+| `/usr/lib/chibiosq/scripts/std/` | the shipped control scripts (section 4.1) |
+| `/lib/systemd/system/chibiosq.service`, `chibiosq-web.service` | the services |
+| `/etc/default/chibiosq` | the configuration (section 8.4), all settings commented out |
+| `/var/lib/chibiosq/` | the data directory (section 5.1), created on installation |
+| `/run/chibio/` | the sockets, while the control stack runs |
+| `/usr/share/doc/chibiosq/examples/journald-chibio.conf` | the optional journal settings of section 8.3 |
 
 The control stack and the web service are the systemd units
-`chibiosq.service` and `chibiosq-web.service` (installed in
-`/etc/systemd/system/`). The control unit stops the legacy service
-`chibio-legacy.service` when it starts, and the other way round. Stopping the
+`chibiosq.service` and `chibiosq-web.service`. Installation enables and
+starts both. The control unit stops the legacy service
+`chibio-legacy.service` when it starts, and the other way round: so that
+installing never stops an experiment of the legacy software, the package
+neither enables nor starts its units while `chibio-legacy` is enabled or
+running, and says so. Switch over when no legacy experiment runs:
+
+```sh
+systemctl disable --now chibio-legacy
+systemctl enable --now chibiosq chibiosq-web
+```
+
+Stopping the
 control unit stops its children in order (the manager, then the reactors
 write a final checkpoint, the datalogger writes what still arrives, then
-the HAL switches everything off); allow up to two minutes. Software is
-updated only between experiments. Their settings (web port, data directory,
-system script directory, commit interval, real-time priorities) are in
-section 8.4.
+the HAL switches everything off); allow up to two minutes. Their settings
+(web port, data directory, system script directory, commit interval,
+real-time priorities) are in section 8.4.
+
+*Upgrading.* Upgrade only between experiments (no experiment current, or
+at least none you mind interrupting): `apt install ./chibiosq_<new>_armhf.deb`
+(or, from the apt repository, `apt update && apt upgrade`) stops both services, replaces the programs and starts the services again.
+An experiment in progress does not survive a version change, and while the
+software is young, a new version may not read the experiments of an older
+one: export what you need first (section 5.2). Your changes to
+`/etc/default/chibiosq` are kept (dpkg asks if the shipped file changed
+too).
+
+*Removing.* `apt remove chibiosq` stops the services and removes the
+programs; the configuration and the data stay. `apt purge chibiosq` also
+removes `/etc/default/chibiosq`. Neither deletes the data directory
+`/var/lib/chibiosq` (your experiments and your own scripts): delete it by
+hand if you no longer need it.
+
+*Unit files in `/etc/systemd/system/`.* A `chibiosq.service` or
+`chibiosq-web.service` there (from an installation by hand) takes
+precedence over the package's; the package warns about it on installation.
+Remove it (`rm /etc/systemd/system/chibiosq*.service && systemctl
+daemon-reload`) unless you want it. For a local change to a unit, use
+`systemctl edit chibiosq` (a drop-in file), not the file in
+`/lib/systemd/system/`, which an upgrade replaces.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
@@ -1055,7 +1131,8 @@ operation, and the logs survive a reboot or power cut. Programs that log
 through syslog (`/dev/log`) still do: their lines go into the journal
 (`journalctl -t sshd`, `journalctl -k` for the kernel). Setup (once, as
 root; outside `/root/chibio`):
-1. Copy `deploy/journald-chibio.conf` to
+1. Copy `/usr/share/doc/chibiosq/examples/journald-chibio.conf` (in the
+   source: `deploy/journald-chibio.conf`) to
    `/etc/systemd/journald.conf.d/chibio.conf`.
 2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
 3. `systemctl restart systemd-journald`
@@ -1071,8 +1148,8 @@ the Chi.Bio software does not change them.
 
 ### 8.4 Configuration: port, data and script directories
 
-The units read the optional file `/etc/default/chibiosq` (an example with
-comments is `deploy/chibiosq.default`). Without the file, or for a setting
+The units read the file `/etc/default/chibiosq` (installed by the package
+with every setting commented out; in the source `deploy/chibiosq.default`). Without the file, or for a setting
 it leaves out, the defaults in the unit files apply:
 
 | Setting | Default | Read by |
@@ -1099,6 +1176,116 @@ the current experiment there and does not find the old one. `chibioctl`
 does not read this file; its commands that read the data directory directly
 (`--data-dir`) take `CHIBIO_DATA_DIR` from the environment
 (`export CHIBIO_DATA_DIR=...`).
+
+### 8.5 Installing from the OS image
+
+The latest final release (the highest version that is not an alpha, beta or
+rc pre-release) also has a
+complete system image for the controller (older releases keep only their
+package),
+`chibiosq-os-<version>.img.xz` (about 150 MB; a SHA-256 checksum file next to
+it). It is the Chi.Bio OS image of 2021 (BeagleBoard.org Debian 10 IoT,
+kernel 4.19.94-ti-r61) with these changes:
+
+* the Chi.Bio software installed (the package of section 8.2), starting at
+  boot, with the web interface on port 80 (`http://chibio.local/`);
+* no legacy software: neither its files nor a service for it;
+* none of the base image's other web servers and development tools: no
+  nginx, Cloud9 IDE, Node-RED, BoneScript or Node.js, no Python, no
+  compilers. What remains: the boot loader, the kernel and its device
+  tree overlays, the eMMC flasher and BeagleBoard's start-up scripts,
+  networking, SSH, the journal, apt, and some tools (`i2c-tools`, `curl`,
+  `nano`, `vim`, `sshfs`);
+* no Wi-Fi or Bluetooth (neither firmware nor tools): the controller is
+  connected by Ethernet or USB (section 8.6);
+* Debian 10 updated to its last release (2024, from archive.debian.org),
+  except the kernel (below);
+* no rsyslog: the logs are in the journal (`journalctl`), kept on the flash
+  with a size cap as in section 8.3 (`/etc/systemd/journald.conf.d/chibio.conf`:
+  at most 32 MB, at least 200 MB left free);
+* host name `chibio` (section 8.6).
+
+*The image erases the controller.* It is an eMMC flasher: booted from an
+SD card, it copies itself to the BeagleBone's built-in flash (eMMC),
+replacing whatever system and data are there, then switches the board off.
+Copy your experiments off first (section 5.3).
+
+1. Write the image to a microSD card (4 GB or more), for example with
+   balenaEtcher (it reads the `.xz` directly) or
+   `xzcat chibiosq-os-<version>.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync`
+   (`/dev/sdX`: the card; check twice).
+2. Switch the controller off, insert the card, hold the boot button (S2,
+   next to the SD slot) and switch it on; release the button when the
+   LEDs start to flash.
+3. Flashing takes about 10 minutes; the four user LEDs light in a running
+   pattern. When it is done the board switches itself off (all LEDs off).
+4. Remove the card and switch the controller on. It boots from the eMMC.
+
+*First boot.* The first start takes a minute or two longer: the board
+creates new SSH host keys and a machine ID (the image contains neither, so
+each controller has its own). SSH clients that knew the controller before
+warn about the changed host key; remove the old entry
+(`ssh-keygen -R chibio.local`). The clock is right once the controller has
+reached an NTP server (section 6).
+
+*Logging in.* The image keeps the passwords of the 2021 Chi.Bio OS image:
+user `debian`, password `temppwd` (it may use `sudo`), and `root` with the
+password `root`; SSH accepts both. Change them at the first login (`passwd`;
+`sudo passwd root`), or better, put your SSH key into `~/.ssh/authorized_keys`
+and switch password logins off. Keep the controller on a trusted network
+in any case (section 2.1).
+
+*The kernel is held.* The controller needs its kernel, 4.19.94-ti-r61 as
+in the 2021 Chi.Bio OS image: a Chi.Bio rebuild of BeagleBoard's kernel
+(<https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>) whose I2C
+driver gives up a failed transfer after about 50 ms instead of about 2 s.
+No package provides this build, and BeagleBoard's package of the same name
+would replace it with the stock one. The image therefore
+holds the kernel, boot and firmware packages (`apt-mark showhold` lists
+them), forbids installing any kernel package
+(`/etc/apt/preferences.d/chibiosq-kernel`), and has BeagleBoard's package
+repository (repos.rcn-ee.com, which offers newer kernels) switched off in
+`/etc/apt/sources.list`. `apt update && apt upgrade` is safe: it upgrades
+Debian 10 packages only. Don't remove the holds, don't switch the
+BeagleBoard repository on, and don't run BeagleBoard's
+`/opt/scripts/tools/update_kernel.sh`.
+
+*Sources.* The image contains free software under several licenses (the
+kernel and U-Boot under GPL-2.0, Debian's packages, the Chi.Bio software
+under GPL-3.0). `/usr/share/doc/chibiosq-os/SOURCES` on the controller says
+where the source of each part is; the license of each package is in
+`/usr/share/doc/<package>/copyright`.
+
+### 8.6 Networking
+
+The controller has two network connections; the image sets them up as
+follows (BeagleBoard's defaults):
+
+* *Ethernet (RJ45, `eth0`)*: a DHCP client. The network's DHCP server
+  assigns the address (a fixed address for the controller is set up
+  there, by its MAC address). eth0 is managed by connman, and only by
+  it (`/etc/network/interfaces` configures only the loopback interface). A
+  fixed address instead of DHCP:
+  `connmanctl services` (shows the service name, `ethernet_<mac>_cable`),
+  then `connmanctl config ethernet_<mac>_cable --ipv4 manual <address>
+  <netmask> <gateway> --nameservers <dns>`; back to DHCP with
+  `--ipv4 dhcp`.
+* *USB (the mini-USB port, to a PC)*: the board appears as a network
+  adapter and gives the PC an address by DHCP. The controller is
+  `192.168.7.2` (the PC gets 192.168.7.1; the RNDIS adapter, for Windows)
+  and `192.168.6.2` (the PC gets 192.168.6.1; the second adapter, for Linux
+  and macOS). BeagleBoard's start-up script sets it up, dnsmasq serves the
+  addresses; the settings are in `/etc/default/bb-boot`. connman leaves the
+  USB interfaces alone.
+
+*Finding the controller.* It announces itself by mDNS (Avahi) on all
+interfaces: `http://chibio.local/` opens the web interface, `ssh
+debian@chibio.local` logs in, and the web interface shows up as "Chi.Bio
+(chibio)" in DNS-SD/Bonjour browsers. With several controllers on one
+network, rename them (`sudo hostnamectl set-hostname chibio-2`, and the
+same name in `/etc/hosts`, then reboot); otherwise Avahi renames the second
+one to `chibio-2.local` by itself, and which one gets which name depends on
+the order they start in. Over USB, `http://192.168.7.2/` always works.
 
 ## 9. Troubleshooting
 

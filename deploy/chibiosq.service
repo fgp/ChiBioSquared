@@ -1,6 +1,11 @@
 # Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger,
 # one chibio-reactor per device, chibio-manager; all from the supervisor's
-# directory). Install to /etc/systemd/system/ (see docs/usermanual.md, "System setup notes").
+# directory). The Debian package installs it as
+# /lib/systemd/system/chibiosq.service with the binaries in /usr/lib/chibiosq/
+# and WorkingDirectory=/var/lib/chibiosq (deploy/build-deb.sh rewrites the two
+# /root/chibio lines below; docs/usermanual.md, 8.2). Development set-ups on the
+# device install this file as it is in /etc/systemd/system/ (which overrides the
+# package's unit) with the binaries in /root/chibio/bin/ (deploy/deploy.sh).
 # The web (chibiosq-web.service) is a unit of its own.
 #
 # * KillMode=mixed: SIGTERM goes to the supervisor only; it starts its
