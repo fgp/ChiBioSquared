@@ -163,6 +163,9 @@ pub struct Config {
     /// At start, how long a process left by an earlier supervisor (it saw
     /// the end of its parent pipe) gets to stop by itself before SIGTERM.
     pub leftover_wait: Duration,
+    /// The memory limit of each reactor process (`memory.max` of its
+    /// cgroup, [`crate::cgroup`]), bytes; 0: none.
+    pub reactor_memory_max: u64,
 }
 
 /// What to do with an unresponsive child: SIGTERM first (a process that is
@@ -362,6 +365,8 @@ pub struct Supervisor {
     /// The children's parent pipe (fd 3 in each).
     pipe: ParentPipe,
     presence: Presence,
+    /// The reactor processes' memory limit, if it can be had.
+    cgroups: Option<crate::cgroup::ReactorCgroups>,
 }
 
 fn hal_err(e: HalError) -> ControlError {
@@ -391,7 +396,9 @@ impl Supervisor {
             chibio_cq::services::manager::socket_path(&cfg.socket_dir),
             "supervisor",
         );
+        let cgroups = crate::cgroup::ReactorCgroups::setup(cfg.reactor_memory_max);
         let sup = Arc::new(Supervisor {
+            cgroups,
             ds_child: Mutex::new(Child::new(cfg.max_backoff, now)),
             ds_op: Mutex::new(()),
             datalogger,
@@ -513,11 +520,11 @@ impl Supervisor {
         lock(&self.hal_child).ready
     }
 
-    fn spawn_child(&self, name: &str, args: &[String]) -> std::io::Result<Proc> {
+    fn spawn_child(&self, name: &str, args: &[String], cgroup: Option<std::ffi::CString>) -> std::io::Result<Proc> {
         let bin = self.cfg.bin_dir.join(name);
         tracing::info!("spawning {} {}", bin.display(), args.join(" "));
         let own_session = matches!(name, "chibio-datalogger" | "chibio-manager");
-        Proc::spawn(&bin, args, Some(self.pipe.read_fd()), own_session)
+        Proc::spawn(&bin, args, Some(self.pipe.read_fd()), own_session, cgroup)
     }
 
     fn hal_loop(self: Arc<Self>) {
@@ -537,7 +544,7 @@ impl Supervisor {
             let mut h = lock(&self.hal_child);
             h.reap("chibio-hal", now);
             if h.proc.is_none() && now >= h.next_spawn {
-                let res = self.spawn_child("chibio-hal", &self.hal_args());
+                let res = self.spawn_child("chibio-hal", &self.hal_args(), None);
                 h.spawned("chibio-hal", res, now);
                 if h.proc.is_some() {
                     self.hal_started.store(true, Ordering::SeqCst);
@@ -618,7 +625,7 @@ impl Supervisor {
             let mut d = lock(&self.ds_child);
             d.reap("chibio-datalogger", now);
             if d.proc.is_none() && now >= d.next_spawn {
-                let res = self.spawn_child("chibio-datalogger", &self.ds_args());
+                let res = self.spawn_child("chibio-datalogger", &self.ds_args(), None);
                 d.spawned("chibio-datalogger", res, now);
                 if d.proc.is_some() {
                     self.ds_started.store(true, Ordering::SeqCst);
@@ -712,7 +719,7 @@ impl Supervisor {
             let mut m = lock(&self.mgr_child);
             m.reap("chibio-manager", now);
             if m.proc.is_none() && now >= m.next_spawn {
-                let res = self.spawn_child("chibio-manager", &self.mgr_args());
+                let res = self.spawn_child("chibio-manager", &self.mgr_args(), None);
                 m.spawned("chibio-manager", res, now);
             }
             m.poll_due(self.cfg.ping_interval, now)
@@ -862,7 +869,8 @@ impl Supervisor {
         }
         self.force_release(&r.device);
         let args = self.reactor_args(&r.device);
-        self.spawn_child("chibio-reactor", &args)
+        let cgroup = self.cgroups.as_ref().and_then(|c| c.prepare(&r.device));
+        self.spawn_child("chibio-reactor", &args, cgroup)
     }
 
     fn reactor_loop(self: Arc<Self>, r: Arc<ReactorChild>) {
@@ -1243,18 +1251,9 @@ fn load_confirmation(path: &Path) -> Option<EpochMs> {
     (Some(&f.boot_id) == boot_id().as_ref()).then_some(f.confirmed_at)
 }
 
-/// The HAL's health, all its pages in one; `None`
-/// if a page fails.
+/// The HAL's health; `None` if the call fails.
 fn hal_health(hal: &HalClient) -> Option<HalHealth> {
-    let mut h = hal.health(None).ok()?;
-    // At most one page per slot.
-    for _ in 0..chibio_api::Slot::ALL.len() {
-        let Some(from) = h.next.take() else { break };
-        let page = hal.health(Some(from)).ok()?;
-        h.slots.extend(page.slots);
-        h.next = page.next;
-    }
-    Some(h)
+    hal.health().ok()
 }
 
 /// The pid of the process serving the HAL socket `path` (a command-queue
@@ -1428,6 +1427,7 @@ mod tests {
             max_backoff: Duration::from_secs(1),
             stop_grace: Duration::from_secs(2),
             leftover_wait: Duration::from_secs(1),
+            reactor_memory_max: 0,
         }
     }
 
@@ -1759,7 +1759,7 @@ mod tests {
             Arc::new(reactor_wire::SyncReactor::new(Arc::new(PingOnly))),
         )
         .unwrap();
-        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None, false).unwrap();
+        let proc = Proc::spawn(Path::new("/bin/sleep"), &["300".to_string()], None, false, None).unwrap();
         let pid = proc.pid();
         {
             let mut i = lock(&r.inner);

@@ -18,6 +18,7 @@
 //! arrives), then the HAL (all-off, watchdog stop), stop serving, exit 0.
 //! Signals are counted by a plain handler; the process links no tokio.
 
+mod cgroup;
 mod children;
 mod presence;
 mod publish;
@@ -113,6 +114,11 @@ struct Args {
     /// Upper bound of the respawn back-off, seconds.
     #[arg(long, default_value_t = 60.0)]
     max_backoff: f64,
+    /// Memory limit of each reactor process, MiB (cgroup `memory.max`; 0:
+    /// none). Needs the supervisor's cgroup delegated (`Delegate=memory`
+    /// in `chibiosq.service`); without that the reactors run without it.
+    #[arg(long, env = "CHIBIO_REACTOR_MEMORY_MAX", default_value_t = REACTOR_MEMORY_MAX_MIB)]
+    reactor_memory_max: u64,
     /// Sim: occupied slots (`chibio-hal --sim-reactors`).
     #[arg(long)]
     sim_reactors: Option<String>,
@@ -135,6 +141,9 @@ struct Args {
     #[arg(long)]
     sim_watchdog_powers_reactors: bool,
 }
+
+/// The default memory limit of a reactor process, MiB.
+const REACTOR_MEMORY_MAX_MIB: u64 = 64;
 
 /// SIGTERM and SIGINT received so far.
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -220,6 +229,7 @@ fn main() -> anyhow::Result<()> {
         // finish its final checkpoint and release; the
         // same 30 s as the supervisor's own shutdown.
         stop_grace: Duration::from_secs(30),
+        reactor_memory_max: args.reactor_memory_max << 20,
     };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

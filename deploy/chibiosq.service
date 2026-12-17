@@ -18,6 +18,12 @@
 #   power); systemd restarts the whole stack afresh
 #   (docs/proposal-rpc-redesign.md, section 7). Nothing survives a restart,
 #   so the runtime directory is not preserved.
+# * Delegate=memory: the supervisor gets its control group with the memory
+#   controller. It moves itself (and so the HAL, the datalogger and the
+#   manager) into the leaf "supervisor" and runs each reactor process in a
+#   group "reactor-<device>" of its own with memory.max
+#   (CHIBIO_REACTOR_MEMORY_MAX, MiB): a runaway script kills only its
+#   reactor process, which the supervisor restarts.
 # * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
 #   the I2C bus at the same time (starting one stops the other).
 # * Configuration: /etc/default/chibiosq (optional; example in
@@ -44,6 +50,7 @@ ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/ch
 RuntimeDirectory=chibio
 KillMode=mixed
 KillSignal=SIGTERM
+Delegate=memory
 # One after the other: the manager gets 10 s, the reactors 45 s for their
 # final checkpoint, the datalogger 40 s (it waits up to 30 s for the
 # reactors' last messages), the HAL 30 s for all-off: 125 s at most.

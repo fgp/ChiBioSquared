@@ -6,7 +6,8 @@
 #
 #   systemctl restart chibiosq-web     # CHIBIO_LISTEN
 #   systemctl restart chibiosq         # CHIBIO_DATA_DIR, CHIBIO_SYSTEM_SCRIPT_DIR,
-#                                      # CHIBIO_COMMIT_INTERVAL, CHIBIO_RT
+#                                      # CHIBIO_COMMIT_INTERVAL, CHIBIO_RT,
+#                                      # CHIBIO_REACTOR_MEMORY_MAX
 #                                      # (only between experiments)
 #
 # Format: systemd EnvironmentFile, one NAME=value per line, no spaces around
@@ -34,6 +35,11 @@
 # reactors at once). What arrived since the last commit is lost in a power
 # cut; a shorter interval means more flash writes.
 #CHIBIO_COMMIT_INTERVAL=60
+
+# Memory limit of each reactor process (all its scripts), MiB; 0: none.
+# Over it the kernel kills the process and the supervisor restarts it (a
+# runaway script). Needs Delegate=memory in chibiosq.service.
+#CHIBIO_REACTOR_MEMORY_MAX=64
 
 # Real-time priorities of the supervisor, the HAL and the reactors
 # (docs/proposal-rpc-redesign.md, section 10). "off" runs them at normal
