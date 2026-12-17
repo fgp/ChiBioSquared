@@ -227,8 +227,9 @@ connects), the deletion is refused with the message to delete it in the
 web UI. Claude Code shows such forms in an interactive session; in
 unattended runs nobody answers, so the deletion is refused.
 
-The same mechanism could guard `end_experiment` and `reset_heater_lock`
-(7.5).
+Creating and ending experiments need no such confirmation: the agent
+may start and end experiments (user, 2026-12-17). Whether
+`reset_heater_lock` gets it is open (7.2).
 
 ### 5.4 Authentication: to be designed
 
@@ -281,6 +282,5 @@ the two apart.
 ## 7. Decisions still open
 
 1. Authentication for the web UI and MCP together (5.4).
-2. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
-   for deletion?
+2. Elicitation also for `reset_heater_lock`, or only for deletion?
 3. New dependencies `rmcp` and `schemars`, pinned.
