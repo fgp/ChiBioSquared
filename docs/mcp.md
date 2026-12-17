@@ -1,6 +1,6 @@
 # Proposal: an MCP server for Chi.Bio
 
-**Status: proposal, not built.** The user has decided where it runs and
+**Status: design agreed, not built.** The user has decided where it runs and
 what the first version does (MCP over HTTP in its own process; everything
 the web interface can do except manual control; editing scripts as a
 main goal; a safeguard for deleting experiments). Section 7 lists
@@ -281,7 +281,7 @@ the two apart.
   script-editing tools follow the manager's script editing in a later
   package.
 
-## 7. Decisions still open
+## 7. Still open
 
-None. To be measured on the device before the script test's caps are
+No decisions. To be measured on the device before the script test's caps are
 chosen: how fast a simulated hour runs, and the test's peak RSS (4.3).
