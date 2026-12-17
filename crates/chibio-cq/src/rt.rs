@@ -83,7 +83,7 @@ pub mod prio {
     pub const HAL: Sched = Sched::Fifo(40);
     /// The supervisor: `cq-dispatch`, `cq-dispatch-ext` and the monitoring
     /// threads (`sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`,
-    /// `sup-presence`, `sup-r-<device>`).
+    /// `sup-presence`, `sup-r<n>-<device>`).
     pub const SUPERVISOR: Sched = Sched::Fifo(35);
     /// A reactor: `cq-dispatch`, `cq-dispatch-ext`, `adapters`,
     /// `coordinator`, the lanes but `lifecycle`, `script-completions`,

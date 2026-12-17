@@ -358,8 +358,10 @@ the connection and logs it.
   restarted.
 
 **Body codec: MessagePack** (`rmp-serde`, named fields): the only binary
-format that encodes every type unchanged (2); a standard format, so
-`chibioctl cq-decode` turns a capture into JSON; exact for floats.
+format that encodes every type unchanged (2); a standard format, so a
+capture could be turned into JSON with standard tools; exact for floats.
+(A `chibioctl cq-decode` was planned and dropped: nobody captures cq
+traffic.)
 
 ### 4.4 Client side
 
@@ -822,8 +824,9 @@ every thread that produces data sends it itself, on its own connection.
   full state can't show what it removed. So each thread keeps the
   removals it made since its connection's last checkpoint and while it
   is not connected, and sends them with its next full state. A failed
-  connect drops them: the datalogger that knew those keys is gone, and
-  a restarted one starts without state.
+  connect keeps them (as built, final review 2026-12-17): a connect that
+  only timed out leaves a live datalogger holding those keys, and a
+  restarted one ignores removals of keys it doesn't have.
 * **While not connected** (the connect failed), values are not queued:
   the next full state carries them. Events go into the thread's
   unsent-event queue, up to `MAX_UNSENT_EVENT_BYTES` per thread, beyond
@@ -1806,8 +1809,7 @@ other (5.3).
 ### 9.2 `chibioctl`
 
 `chibioctl` talks only to the manager: `history` (paged), `records`,
-`updates`; `watch` (a loop of `watch_next`); `db query` (6.5);
-`cq-decode` (MessagePack to JSON, for captures). When the manager is
+`updates`; `watch` (a loop of `watch_next`); `db query` (6.5). When the manager is
 down it can't reach the stack; there is no `--direct` mode.
 `chibio-hal-client` talks to the HAL over cq, for diagnosis.
 
@@ -1931,7 +1933,7 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 | process | priority | its RT threads |
 |---|---|---|
 | HAL | 40 | `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint`, `cq-dispatch`, `cq-dispatch-ext`, main (shutdown: all-off) |
-| supervisor | 35 | `cq-dispatch`, `cq-dispatch-ext`, `sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`, `sup-r-*` |
+| supervisor | 35 | `cq-dispatch`, `cq-dispatch-ext`, `sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`, `sup-r*` |
 | reactor | 30 | `cq-dispatch`, `cq-dispatch-ext`, `adapters`, `coordinator`, lanes `api`, `measure`, `measure:*`, `script-completions`, `script-monitor`, `script:*`, `shutdown`, `release` |
 
 All below the kernel's interrupt threads (50). The limit in all three
@@ -2043,7 +2045,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 * **Messages above 4 KiB fail**, and a message can fail for lack of
   kernel memory (`ENOBUFS`). Large payloads go through the database or are
   sliced (4.2); a script value too large for one message isn't recorded.
-* **Captures are binary** (`chibioctl cq-decode`).
+* **Captures are binary** (MessagePack; no decoder is built).
 * **Thread-local connections** close with their thread; this affects only
   script and measure threads, which live for minutes or more.
 * **A long transaction outside the datalogger** (manager writes, `query`,
@@ -2527,7 +2529,7 @@ the manager and of the datalogger under RT load: not killed in a loop.
 campaign scripts; the new unit file. Measure stripped sizes and RSS.
 
 **WP10 docs.** Sonnet, checked by the coordinating session, through both
-phases: design.md, hal.md; DEVELOPMENT.md (new processes, `cq-decode`,
+phases: design.md, hal.md; DEVELOPMENT.md (new processes,
 `watch_next`, offline mode); usermanual.md (the commit interval,
 half-created and half-ended experiments, `chibioctl db query`);
 FAULT-TEST-PLAN.md (new failure cases); openissues.md (the stale-on

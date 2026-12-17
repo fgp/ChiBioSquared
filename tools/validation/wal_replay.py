@@ -2,7 +2,7 @@
 """Replay of the experiment database's write pattern, to compare commit
 cadences and writer layouts by the WAL frames (pages) they write.
 
-Uses the real schema (extracted from crates/chibio-control/src/storage/db/
+Uses the real schema (extracted from crates/chibio-datalogger/src/db/
 schema.rs), four reactors at about the standard scripts' rate (23 handler
 runs per minute per reactor, one record each, ~9 values per sample, one in
 ten records an event), a 1.3 KB checkpoint blob per reactor every 60 s, and
@@ -14,8 +14,9 @@ into the database file.
 
 INTERVAL is the commit interval in seconds (a commit only if something is
 waiting); 0 commits every handler run at once. --one-writer commits all
-reactors in one transaction per interval (a collector process), else each
-reactor commits on its own connection at its own phase (today).
+reactors in one transaction per interval (the datalogger, today), else
+each reactor commits on its own connection at its own phase (the earlier
+layout).
 
 Runs on the development host (python3, sqlite3); the numbers are pages, not
 eMMC bytes. Calibration: at 60 s and separate writers it gives about 956
@@ -30,7 +31,7 @@ import sqlite3
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCHEMA_RS = os.path.join(ROOT, "crates/chibio-control/src/storage/db/schema.rs")
+SCHEMA_RS = os.path.join(ROOT, "crates/chibio-datalogger/src/db/schema.rs")
 NDEV = 4
 NVARS = 40
 # (period s, values per sample): 2 + 2 + 1 + 12 + 6 = 23 runs per minute.

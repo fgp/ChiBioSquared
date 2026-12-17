@@ -16,7 +16,9 @@ use crate::ids::{DeviceId, Slot};
 use crate::time::ClockTrust;
 use crate::vars::{Value, is_identifier};
 
-/// Schema version of every file defined in this module.
+/// Schema version of the current-experiment pointer
+/// ([`CurrentExperimentFile::schema`]), the only file of this module that
+/// carries one (the database has its own, `chibio_store_read::SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------------------

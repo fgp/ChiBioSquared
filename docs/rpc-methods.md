@@ -134,8 +134,10 @@ What phase B changed against phase A's HAL:
   process, whose clones share the counters); `chibio-hal-client` sends
   one call at a time. The manager's ordinary and urgent connections are
   not ordered against each other (6.1), so it forwards outside clients'
-  output requests (`chibioctl hal` among them) with `seq` 0 (never refused,
-  nothing checked); the user documentation says so.
+  output requests (`set_outputs`, `run_pump`, `pulse`, `stop_pumps` on
+  `hal.json.sock`) with `seq` 0 (never refused, nothing checked).
+  `chibioctl hal` sends none of them (its only output command, `all-off`,
+  carries no number).
 
 ### Reactor (`reactor-<id>.sock`, `reactor-<id>.ext.sock`)
 
@@ -147,7 +149,7 @@ runs, no output driven), `running`.
 |---|---|---|---|---|---|---|
 | 1 | `ping() -> PingInfo` | Inline | read | LIVENESS (supervisor) / DEFAULT | all | supervisor; manager (forwarded) |
 | 4 | `lifecycle_state() -> LifecycleState` | Inline | read | DEFAULT | all | manager |
-| 10 | `set_value(key, value) -> Value` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`; `run` restores the values) | manager (forwarded) |
+| 10 | `set_value(key, value: PlainValue) -> PlainValue` | Lane(api) | always | DEFAULT | `idle`, `running` (`loaded`: `InvalidState`; `run` restores the values) | manager (forwarded) |
 | 11 | `manual_set(session, name, value) -> Value` | Lane(api) | mutate | DEFAULT | `idle`; `running` (only resources no active script owns); `loaded`: `InvalidState` | manager (forwarded) |
 | 12 | `release_manual(session, resource) -> ()` | Lane(api) | always | DEFAULT | all (a no-op where nothing is held) | manager (forwarded, urgent) |
 | 13 | `manual_keepalive(session) -> Vec<String>` | Inline | always | DEFAULT | all (empty where nothing is held) | manager (forwarded, urgent) |

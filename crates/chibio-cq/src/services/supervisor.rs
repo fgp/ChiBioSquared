@@ -13,13 +13,13 @@ use crate::service::{CallOptions, Call, CqCallError, Reply, answer_sync};
 crate::supervisor_methods!(crate::service);
 
 /// The supervisor's stack socket in `socket_dir` (`control.sock`: the
-/// reactors).
+/// reactors, and the manager's `presence_ping`).
 pub fn socket_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("control.sock")
 }
 
 /// The supervisor's external socket in `socket_dir` (`control.ext.sock`:
-/// the outside clients, later the manager).
+/// the manager, forwarding the outside clients' calls).
 pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("control.ext.sock")
 }

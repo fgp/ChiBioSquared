@@ -527,7 +527,7 @@ by hand (`--session ID` on `set` lets several commands share a session).
 
 | Command | Does |
 |---|---|
-| `hal devices` / `hal health` / `hal scan` | Devices with state, leases and outputs; HAL health as the supervisor publishes it; a scan |
+| `hal devices` / `hal health` / `hal scan` | Devices with slot, state and LED version; HAL health as the supervisor publishes it; a scan |
 | `hal hal-info` | Backend, version, start time and safety limits of the HAL |
 | `hal info DEV` / `hal temps DEV` | A device's information; its three temperatures |
 | `hal reprobe SLOT` | Probe one slot again |

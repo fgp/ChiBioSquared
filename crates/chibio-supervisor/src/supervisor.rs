@@ -130,14 +130,14 @@ pub struct Config {
     /// Directory holding `chibio-hal`, `chibio-reactor`,
     /// `chibio-datalogger` and `chibio-manager`.
     pub bin_dir: PathBuf,
-    /// The script library (`None`: `<data-dir>/scripts`): listed by
-    /// `library`, and copied into each new experiment
-    /// (`<experiment>/scripts/`), which is where the reactors read their
-    /// scripts.
+    /// The script library (`None`: `<data-dir>/scripts`), passed to the
+    /// manager (`--script-dir`), which lists it and copies it into each new
+    /// experiment (`<experiment>/scripts/`, where the reactors read their
+    /// scripts). The supervisor doesn't read it.
     pub script_dir: Option<PathBuf>,
     /// The system script library (the shipped scripts; `None`: none),
-    /// searched before `script_dir`: listed and copied with it, a user file
-    /// with the path of a system file is not used.
+    /// passed to the manager like `script_dir`, which searches it first: a
+    /// user file with the path of a system file is not used.
     pub system_script_dir: Option<PathBuf>,
     pub ntp_flag: PathBuf,
     pub timedatectl: bool,
