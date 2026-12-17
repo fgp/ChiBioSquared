@@ -294,7 +294,10 @@ stack side) the transport is `chibio-cq`:
 **Outside** (web, `chibioctl`) the manager serves
 [tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
 sockets, length-delimited frames, **JSON** codec, generated from the same
-tables. Durations inside data types are seconds as floats. Every method
+tables. Durations inside data types are seconds as floats. JSON cannot
+carry NaN or infinity: the manager refuses a reply holding one
+(`Internal`) and its clients a request holding one (`InvalidArgument`),
+instead of sending `null` (which in an entry would remove its key). Every method
 takes the caller's absolute deadline as an extra argument. At most 32
 requests per tarpc connection are in flight (the excess is rejected at
 once); the manager sends at most 30 ordinary requests per target on to the

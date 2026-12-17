@@ -21,6 +21,7 @@
 //! | Module | Contents |
 //! |---|---|
 //! | [`api`] | the tarpc services and clients, expanded from the command queue's tables |
+//! | [`finite`] | refusing the floats JSON cannot carry (NaN, infinity) |
 //! | [`forward`] | the cq side: one `CqMux` per target, the in-flight limit, the urgent lane |
 //! | [`lifecycle`] | the experiment lifecycle (create, end, cleanup, …) and the reactors' joins |
 //! | [`live`] | the datalogger subscription: live state, window, `watch_next` |
@@ -34,6 +35,7 @@
 pub mod api;
 pub mod client;
 pub mod facade;
+pub mod finite;
 pub mod forward;
 pub mod lifecycle;
 pub mod live;

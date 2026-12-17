@@ -17,6 +17,10 @@
 //! the generated clients ([`AsyncHalClient`], [`AsyncReactorsClient`],
 //! [`AsyncControlClient`]) fill it in from the row's deadline group.
 //!
+//! JSON cannot carry NaN or infinity ([`crate::finite`]): the served side
+//! refuses a reply holding one (`Internal`), the clients a request holding
+//! one (`InvalidArgument`), each with a clear error.
+//!
 //! The served side ([`Served`]) forwards a row with one generic function,
 //! [`Forwarder::call`](crate::forward::Forwarder::call): the row's request
 //! type of the cq wire layer (`seq` 0 where it has one), its kind (a
@@ -103,7 +107,14 @@ macro_rules! tarpc_service {
             $(
                 async fn $name(self, _ctx: ::tarpc::context::Context, deadline: i64, $($a: $t),*) -> Result<$out, $err> {
                     let deadline = ::chibio_cq::MonoNs::from_nanos(deadline);
-                    $crate::api::fwd_body!($kind; self, deadline, $name, [$($a),*], [$($at)*])
+                    let r: Result<$out, $err> = $crate::api::fwd_body!($kind; self, deadline, $name, [$($a),*], [$($at)*]);
+                    // JSON would carry a non-finite float as `null`.
+                    match r.as_ref().ok().and_then($crate::finite::non_finite) {
+                        Some(x) => Err(<$err as ::chibio_cq::service::TransportError>::internal(
+                            $crate::finite::message(stringify!($name), "reply", x),
+                        )),
+                        None => r,
+                    }
                 }
             )*
         }
@@ -143,6 +154,11 @@ macro_rules! tarpc_service {
             $(
                 $(#[$m])*
                 pub async fn $name(&self, $($a: $t),*) -> Result<$out, $err> {
+                    if let Some(x) = $crate::finite::non_finite(&($(&$a,)*)) {
+                        return Err(<$err as $crate::forward::ArgumentError>::invalid_argument(
+                            $crate::finite::message(stringify!($name), "request", x),
+                        ));
+                    }
                     let over = self.link.opts.override_for(stringify!($name));
                     let total = $crate::api::client_deadline!(over; [$($at)*]);
                     self.link

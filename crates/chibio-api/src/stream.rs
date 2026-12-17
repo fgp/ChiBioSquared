@@ -167,8 +167,10 @@ pub mod keys {
 /// the plain value; there is no null (an [`Entry`] without a value removes
 /// its key). At most [`MAX_VALUE_BYTES`] encoded ([`Self::check`]).
 ///
-/// MessagePack carries non-finite floats; JSON doesn't (the manager refuses
-/// them, proposal 4.7).
+/// MessagePack carries non-finite floats; JSON doesn't (`serde_json`
+/// writes them as `null`). On its tarpc side the manager refuses them with
+/// an error: in a reply `Internal`, in a request `InvalidArgument` (its
+/// generated clients check before sending; proposal 4.7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlainValue {
