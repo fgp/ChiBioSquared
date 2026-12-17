@@ -988,6 +988,12 @@ impl RawAdapters {
                 continue; // dropped meanwhile
             }
             let healthy = self.healthy(&rec.owner);
+            // Three kinds of call: the switch-offs together (all levels
+            // 0, so the HAL treats the call as `safety`: no deadline,
+            // never stale), the other levels together, and each TTL output
+            // on its own. A zero batched with a switch-on would make the
+            // whole call a `mutate`.
+            let mut offs: Vec<OutputLevel> = Vec::new();
             let mut plain: Vec<OutputLevel> = Vec::new();
             let mut ttl_calls: Vec<OutputLevel> = Vec::new();
             for r in &rec.resources {
@@ -1000,13 +1006,18 @@ impl RawAdapters {
                     continue;
                 }
                 let lvl = OutputLevel::new(*o, want);
-                if want > 0.0 && self.ttl_for(*o).is_some() {
+                if want == 0.0 {
+                    offs.push(lvl);
+                } else if self.ttl_for(*o).is_some() {
                     ttl_calls.push(lvl);
                 } else {
                     plain.push(lvl);
                 }
             }
             let mut batches: Vec<(Vec<OutputLevel>, Option<Duration>)> = Vec::new();
+            if !offs.is_empty() {
+                batches.push((offs, None));
+            }
             if !plain.is_empty() {
                 batches.push((plain, None));
             }
