@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Common environment for the deploy scripts (sourced, not executed).
 #
 # * cargo-zigbuild lives in ~/.cargo/bin, which may not be on PATH.

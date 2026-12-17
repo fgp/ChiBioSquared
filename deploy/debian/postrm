@@ -8,12 +8,12 @@ UNITS="chibiosq.service chibiosq-web.service"
 
 case "$1" in
     remove)
-        if [ -x /usr/bin/deb-systemd-helper ]; then
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
             for u in $UNITS; do deb-systemd-helper mask "$u" >/dev/null || true; done
         fi
         ;;
     purge)
-        if [ -x /usr/bin/deb-systemd-helper ]; then
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
             for u in $UNITS; do
                 deb-systemd-helper purge "$u" >/dev/null || true
                 deb-systemd-helper unmask "$u" >/dev/null || true

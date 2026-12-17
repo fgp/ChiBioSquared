@@ -1,1 +1,10 @@
-# lintian overrides of chibiosq (deploy/build-deb.sh installs them).
+# lintian overrides of chibiosq (deploy/build-deb.sh installs them as
+# /usr/share/lintian/overrides/chibiosq).
+#
+# Static musl binaries on purpose: one build for the device, independent of
+# its C library (docs/DEVELOPMENT.md, "Building for the device").
+chibiosq: statically-linked-binary [usr/bin/chibioctl]
+chibiosq: statically-linked-binary [usr/lib/chibiosq/*]
+# postinst asks whether the legacy service chibio-legacy is enabled or running
+# (systemctl is-active / is-enabled) so as not to stop its experiment.
+chibiosq: maintainer-script-calls-systemctl [postinst:*]

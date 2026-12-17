@@ -38,8 +38,8 @@ case "$1" in
         if legacy_in_use; then
             skip=1
             echo "chibiosq: the legacy service chibio-legacy is enabled or running;" >&2
-            echo "chibiosq: chibiosq and chibiosq-web were not enabled or started. When no" >&2
-            echo "chibiosq: legacy experiment runs:" >&2
+            echo "chibiosq: chibiosq and chibiosq-web were not started (and not enabled," >&2
+            echo "chibiosq: unless they already were). When no legacy experiment runs:" >&2
             echo "chibiosq:   systemctl disable --now chibio-legacy" >&2
             echo "chibiosq:   systemctl enable --now chibiosq chibiosq-web" >&2
         fi
