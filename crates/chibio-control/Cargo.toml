@@ -2,6 +2,7 @@
 name = "chibio-control"
 description = "The reactor process: variable store, raw adapters, Rhai runtime, experiment coordinator, data stream, ReactorControl"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

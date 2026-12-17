@@ -2,6 +2,7 @@
 name = "chibio-web"
 description = "Stateless web service: /api/v2"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

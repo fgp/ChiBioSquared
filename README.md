@@ -75,3 +75,7 @@ in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
   running), [docs/controlscripts.md](docs/controlscripts.md) (writing scripts),
   [docs/design.md](docs/design.md) (software design and safety) and
   [docs/hal.md](docs/hal.md) (hardware layer).
+
+## License
+
+GPL-3.0-only: see [LICENSE](LICENSE).

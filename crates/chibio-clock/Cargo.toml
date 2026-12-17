@@ -2,6 +2,7 @@
 name = "chibio-clock"
 description = "Clock abstraction: monotonic + wall time, interruptible waits, SystemClock and the deterministic VirtualClock"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

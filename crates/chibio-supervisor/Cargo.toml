@@ -2,6 +2,7 @@
 name = "chibio-supervisor"
 description = "Main process of chibiosq.service: spawns/monitors the HAL, datalogger, manager and reactor processes, presence notices, system state, clock trust"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
