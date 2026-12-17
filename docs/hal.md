@@ -800,9 +800,6 @@ Fixed in the drivers, not reachable through any API or configuration:
   are repeated instead, as in legacy.
 * **PWM frequencies.** Reactor PCA9685 prescale `0x03` (≈ 1526 Hz), pump
   board prescale `0x1e` (≈ 200 Hz). The actuators were designed for these.
-  The one exception is the diagnostic `chibio-hal-diag pwm-sweep` (stack
-  stopped, everything but the stirrer off, prescale restored afterwards),
-  a last resort for a stuck stir bar; it needs the user's permission.
 * **Laser scaling.** `sf = 0.303` limits the laser diode current. There is
   no call that takes a raw DAC code.
 * **Chip set-up.** MODE1 `0x10` (sleep, all-call off), `0x04 = 0xe6`

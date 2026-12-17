@@ -10,9 +10,7 @@
 //!   `OFF = int(level × 4095.99)`; pumps repeat the four channel writes;
 //!   the reactor chip reads OFF_L, OFF_H, ON_L, ON_H back and compares.
 //!
-//! The prescales are constants: no API can change the PWM frequency. The one
-//! exception is [`set_prescale`], for the on-device diagnostics tool only
-//! (`chibio-hal-diag pwm-sweep`, stuck-stirrer tests).
+//! The prescales are constants: no API can change the PWM frequency.
 
 use chibio_api::ids::{Led, Output, PumpId};
 
@@ -91,17 +89,6 @@ pub fn startup(dev: &mut Dev<'_>, addr: u8, prescale: u8) -> Result<(), OpError>
     dev.write8(addr, REG_MODE1, MODE1_SLEEP)?;
     dev.write8(addr, REG_SUBADR3, 0xE6)?;
     dev.write8(addr, REG_PRESCALE, prescale)?;
-    Ok(())
-}
-
-/// **Diagnostics only** (`chibio-hal-diag pwm-sweep`): changes the PWM
-/// frequency of a running chip. Sleep (keeping the sub-address set-up),
-/// prescale, wake; the next [`set_pwm`] restarts the channels. Every channel
-/// keeps its duty. `prescale` is clamped to the chip's 3..=255.
-pub fn set_prescale(dev: &mut Dev<'_>, addr: u8, prescale: u8) -> Result<(), OpError> {
-    dev.write8(addr, REG_MODE1, MODE1_SLEEP)?;
-    dev.write8(addr, REG_PRESCALE, prescale.max(3))?;
-    dev.write8(addr, REG_MODE1, 0x00)?;
     Ok(())
 }
 

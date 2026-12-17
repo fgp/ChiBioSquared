@@ -42,8 +42,9 @@ In short:
 - Device test scripts in `monitor/`: `chemostat_test.rhai` (can fake a
   stuck bar), `sweep.rhai` (the long pulse sweep), `protocols.rhai`
   (inching and lock-cycle attempts), analysis scripts (`monstats.py`,
-  `wigeff.py`, `timeline.py`, …). `chibio-hal-diag pwm-sweep` sweeps the
-  PWM frequency (diagnostics only, everything but the stirrer off).
+  `wigeff.py`, `timeline.py`, …). `chibio-hal-diag pwm-sweep` swept the
+  PWM frequency (diagnostics only, everything but the stirrer off; not in
+  master, commit 7bdc0ec).
 
 ## What works and what does not (water, 20 ml)
 
@@ -102,7 +103,7 @@ In short:
 | Irregular pulses | as above, without a fixed rate | as above; random trains did not free a hard-stuck M4 in 2 h, a regular sweep did (run 17) |
 | Higher level | more torque | 1.0 is the legacy maximum; M4 got stuck at 1.0 in run 4 |
 | Reverse the stirrer | jolt the bar the other way | not possible: one low-side MOSFET, no H-bridge (Side board V1.3) |
-| PWM frequency sweep | may hit a mechanical resonance of fan and bar | changes all channels of the board at once, chip sleeps briefly, unknown fan behaviour; diagnostics tool `chibio-hal-diag pwm-sweep` exists, not yet tried on a stuck bar; last resort (plan 2) |
+| PWM frequency sweep | may hit a mechanical resonance of fan and bar | changes all channels of the board at once, chip sleeps briefly, unknown fan behaviour; the diagnostics tool `chibio-hal-diag pwm-sweep` did not free M4 (run 22) and was left out of master (user, 2026-12-17; commit 7bdc0ec on the branch); last resort (plan 2) |
 | Move or tap the reactor | mechanical | needs a person; freed M4 once (run 3) |
 | Never stop (idle level while measuring) | no starts from rest, where bars stick | `stir_idle`; prevented sticking in run 23 where the level was high enough (plan 3, 4) |
 | Weaker coupling (spacer under the vial, larger gap) | the motor could slip and spin up, and the field catch the bar | hardware; untested idea |

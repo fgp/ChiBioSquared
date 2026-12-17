@@ -582,8 +582,10 @@ catch; that would explain why short trains work. Not verified.
 * **PWM frequency changes as a last resort** for a bar that the wiggles
   do not free. The PCA9685's frequency is one setting for the whole
   reactor board (LEDs, UV, heater, stirrer); it needs a HAL change and the
-  user's sign-off. `chibio-hal-diag pwm-sweep` waits for the next
-  hard-stuck bar (plan.md, item 3).
+  user's sign-off. A diagnostic sweep (`chibio-hal-diag pwm-sweep`, run 22)
+  did not free a hard-stuck bar; it was left out of master (user,
+  2026-12-17) and is in the history of the `stirring-monitor` branch
+  (commit 7bdc0ec).
 * **Thread priorities** for short pulses: each pulse passes two script
   threads and the HAL on a single core
   ([todos.md](todos.md), "Timing of short actuator pulses"). Run 11

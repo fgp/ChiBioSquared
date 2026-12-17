@@ -497,22 +497,3 @@ fn an_all_ones_device_id_word_is_a_faulty_read() {
     fake.inject(Match::addr(0x5a).reg(0x3F), 100, FaultAction::ReadValue(0xFFFF));
     assert!(m2.read_device_id().is_err());
 }
-
-/// `chibio-hal-diag pwm-sweep`: the prescale changes on a running chip (the
-/// chip's write protection needs sleep), the stirrer keeps working, the
-/// change counts as a power loss, and `init` restores the legacy prescale.
-#[test]
-fn diag_prescale_change_and_restore() {
-    let (fake, be) = two_reactors();
-    let mut m0 = be.slot(Slot::M0);
-    m0.diag_set_reactor_prescale(0x79).unwrap();
-    assert_eq!(fake.with_reactor(Slot::M0, |r| r.pwm.regs[0xFE]), 0x79);
-    m0.set_output(Output::Stir, 0.5).unwrap();
-    assert_eq!(fake.with_reactor(Slot::M0, |r| r.pwm.regs[0x00] & 0x10), 0, "awake");
-    assert!(m0.power_lost().unwrap());
-    m0.diag_set_reactor_prescale(0).unwrap();
-    assert_eq!(fake.with_reactor(Slot::M0, |r| r.pwm.regs[0xFE]), 3, "clamped to the chip's minimum");
-    m0.init().unwrap();
-    assert!(!m0.power_lost().unwrap());
-    assert_eq!(fake.with_reactor(Slot::M0, |r| r.pwm.regs[0xFE]), 0x03);
-}
