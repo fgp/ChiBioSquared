@@ -23,6 +23,16 @@ fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// Whether every thread of `pid` is stopped (state `T` in its stat).
+fn all_threads_stopped(pid: i32) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    tasks.flatten().all(|t| {
+        let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+        // The state follows the command name, which is in parentheses.
+        stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next()) == Some("T")
+    })
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -204,6 +214,10 @@ fn a_request_expires_in_a_stopped_manager() {
 
     // SAFETY: signals to the child we started.
     unsafe { libc::kill(pid, libc::SIGSTOP) };
+    // `kill` returns before the process stops: the group stop happens when
+    // the woken thread next runs, and until then the other threads keep
+    // serving (under load they forwarded the request below).
+    wait_for("the manager stopped", Duration::from_secs(10), || all_threads_stopped(pid));
     let sess = ManualSession::new("s").unwrap();
     let c = client.with_deadline(Duration::from_millis(500));
     let s2 = sess.clone();
