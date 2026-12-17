@@ -137,30 +137,26 @@ a SHA-256 per file; reactors run only these copies, and the copies never
 change. So editing the library never affects a running experiment, which
 makes it safe to let an agent edit it.
 
-### 4.2 Proposed manager extension
+### 4.2 The script API in the manager: to be designed
 
-New methods on the manager's client API (`control.json.sock`), so that
-every client (MCP now, the web UI's editor later) edits scripts the same
-way:
+Not designed yet (user, 2026-12-17). Its requirements:
 
-| Method | Meaning |
-|---|---|
-| `read_script(path) -> {source, sha256, system: bool}` | a library script's text |
-| `write_script(path, source, expected_sha256: Option<String>) -> LibraryScript` | writes a file in the **user** directory, atomically (temporary file, rename), and answers the parsed entry (title, exports, or the load error). `expected_sha256`: the hash the writer last read; a mismatch is `Conflict` (somebody else changed it), `None` only for a new file. Refused: absolute paths, `..`, more than three levels, a name that is not a valid script name, a path of a system script (the system file would win and the user file be ignored) |
-| `delete_script(path, expected_sha256)` | removes a user script; system scripts are refused |
+* **One API for the web UI and MCP.** The web UI gets script editing
+  too, so the methods live in the manager's client API and both clients
+  use them the same way. The sources travel on the manager's tarpc API
+  only (as `experiment_scripts(include_sources)` already does), never on
+  the command queue.
+* **Versions.** Scripts refer to each other by name: a script's name is
+  its namespace (`chemostat.pump1_rate`), and `needs(["chemostat"])` names
+  another script. Replacing the chemostat therefore means another
+  *version* of the script named `chemostat`, not a script with another
+  name. Today a name is the file's stem, so the only way to have two
+  chemostats is two directories (`std/chemostat.rhai`,
+  `mine/chemostat.rhai`); a reactor's set already names each script by
+  name and path (`ScriptSpec`), so it can pick one of them.
 
-The source travels on the manager's tarpc API only (as
-`experiment_scripts(include_sources)` already does), never on the command
-queue: the manager reads and writes the files itself. Size: a script is
-a few KB to 40 KB (`legacy_control`); the tarpc JSON API has no 4 KiB
-message limit. This is a change to the manager's API and to design.md
-(section 2.3: the library gets an owner that writes it, the manager) and
-needs the user's sign-off.
-
-The MCP tools map onto it one to one: `list_scripts` (`scripts()`),
-`read_script`, `write_script`, `delete_script`, `validate_scripts`
-(`validate_config` against the library, for a set of scripts as a reactor
-would get them).
+The MCP tools follow whatever the API becomes: list, read, save, validate
+a set (`validate_config` against the library), test (4.3).
 
 ### 4.3 Trying a script: the simulator
 
@@ -307,8 +303,7 @@ the two apart.
 
 ## 7. Decisions still open
 
-1. The manager extension for scripts (4.2): methods as proposed, with the
-   optimistic check by hash?
+1. The manager's script API and the versions of scripts (4.2).
 2. Port and the token (5.4): a token file as proposed, or no
    authentication, like the web UI?
 3. The script test (4.3): on the device (8 MB of disk, low priority,
