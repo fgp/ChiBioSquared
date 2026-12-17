@@ -11,7 +11,7 @@ import { href } from '../main.js';
 const TRUST = {
   synced: 'synchronised (NTP)',
   user_confirmed: 'confirmed by a user',
-  unconfirmed: 'not confirmed (times are tentative)',
+  unconfirmed: 'not confirmed',
 };
 
 /** The name to show for a device in an experiment. */
@@ -125,8 +125,8 @@ function NewExperimentForm({ close }) {
       onInput=${(e) => setName(e.target.value)}
       onKeyDown=${(e) => { if (e.key === 'Enter' && valid) e.target.closest('.dialog').querySelector('.btn.primary')?.click(); }} />
   </label>
-  ${unconfirmed && html`<${Banner} tone="warn">The device clock is not confirmed. Creating the experiment
-      confirms this browser's time as the device time.<//>
+  ${unconfirmed && html`<${Banner} tone="warn">The device clock is not synchronised. Creating the experiment
+      sets the device's clock to this browser's time.<//>
     <${KV} rows=${[
       ['This browser', new Date(browser).toLocaleString()],
       ['Device', new Date(device).toLocaleString()],
@@ -150,7 +150,7 @@ function NewExperimentForm({ close }) {
   </div>
   <div class="actions">
     <button class="btn" onClick=${() => close()}>Cancel</button>
-    <${Action} kind="primary" disabled=${!valid} run=${create}>${unconfirmed ? 'Confirm time and create' : 'Create'}<//>
+    <${Action} kind="primary" disabled=${!valid} run=${create}>${unconfirmed ? 'Set the clock and create' : 'Create'}<//>
   </div>`;
 }
 

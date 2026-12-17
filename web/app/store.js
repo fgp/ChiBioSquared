@@ -5,7 +5,7 @@
 //
 // `reactors.value` maps device ID → reactor:
 //   { id, entry, status, status_error, vars: {name: {meta, value, updated}},
-//     updates: [{seq, t_exp, t_tentative, name, value}], updatesEpoch, t_exp }
+//     updates: [{seq, t_exp, t_real, name, value}], updatesEpoch, t_exp }
 // `entry` is the supervisor's `system/reactor/<id>` (with the manager's
 // `manager/name/<id>`); `status` the reactor's `status/…` keys; `vars` its
 // `var/…` keys. `updates` are the history rows after a history's
@@ -169,7 +169,7 @@ function publish(changedDevices) {
 
 function historyRows(d, rows) {
   // (Plots show numbers: other values are skipped where they are drawn.)
-  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_tentative: h.t_tentative, name: h.var, value: h.value }));
+  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_real: h.t_real, name: h.var, value: h.value }));
   d.updates = d.updates.concat(ups).slice(-KEEP_UPDATES);
 }
 

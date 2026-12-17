@@ -4,7 +4,6 @@
 
 use super::*;
 use chibio_api::control::{ControlError, ControlResult};
-use chibio_api::stream::keys;
 
 /// Fields that encode to more than 4 KiB together (each below 2 KiB),
 /// arrays and maps, a timer, handlers' last runs.
@@ -34,7 +33,7 @@ fn slow(info) { }
 "#;
 
 /// The keys a resume restores: script fields, timers, last runs, the
-/// active set, the time base.
+/// active set.
 fn restorable(st: &BTreeMap<String, PlainValue>) -> BTreeMap<String, PlainValue> {
     st.iter()
         .filter(|(k, _)| {
@@ -42,8 +41,6 @@ fn restorable(st: &BTreeMap<String, PlainValue>) -> BTreeMap<String, PlainValue>
                 || k.starts_with("run/timer/")
                 || k.starts_with("run/last_run/")
                 || k.starts_with("run/active/")
-                || *k == keys::RUN_TIME_BASE
-                || *k == keys::RUN_SEGMENT
                 || k.starts_with("var/big.")
         })
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -184,7 +181,7 @@ fn a_restart_loses_pending_items_and_keeps_the_timers() {
     let t: Vec<f64> = s["t"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     assert_eq!(t.len(), 4, "{t:?}");
     for (k, x) in t.iter().enumerate() {
-        assert!((x - 60.0 * k as f64).abs() < 1e-6, "{t:?}");
+        assert!((x - t[0] - 60.0 * k as f64).abs() < 1e-6, "{t:?}");
     }
     rig.crash(c);
 }
@@ -279,13 +276,14 @@ fn a_restart_within_one_boot_continues_experiment_time() {
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(100.0);
-    rig.crash(c);
+    let t_before = c.status().unwrap().t_exp.unwrap();
     let t_crash = rig.clock.now();
+    rig.crash(c);
     rig.run_for(42.0);
     let c = rig.coordinator();
     rig.resume(&c);
     let st = c.status().unwrap();
-    let expect = 100.0 + 42.0 + rig.clock.now().saturating_duration_since(t_crash).as_secs_f64() - 42.0;
+    let expect = t_before + rig.clock.now().saturating_duration_since(t_crash).as_secs_f64();
     assert!((st.t_exp.unwrap() - expect).abs() < 1e-6, "{:?} vs {expect}", st.t_exp);
     assert_eq!(st.segment, Some(0));
     // The tick due at 120 s ran at the resume (142 s): dt 82 s, nothing missed.
@@ -297,29 +295,23 @@ fn a_restart_within_one_boot_continues_experiment_time() {
     rig.crash(c);
 }
 
-/// A resume with another boot ID starts a new segment at
-/// `run/continue_exp`.
+/// A resume takes the experiment time and segment of the `time_base` row
+/// the manager sends with `join` (after a reboot: the new boot's row).
 #[test]
-fn a_resume_after_a_reboot_starts_a_new_segment() {
+fn a_resume_takes_the_time_base_row_it_is_given() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(100.0);
     rig.crash(c);
     let c = rig.coordinator();
-    rig.resume_with(&c, 3000, |st| {
-        let Some(PlainValue::Map(m)) = st.get_mut(keys::RUN_TIME_BASE) else { panic!("no time base") };
-        m.insert("boot_id".into(), PlainValue::from("an-earlier-boot"));
-        st.insert(keys::RUN_CONTINUE_EXP.into(), PlainValue::Float(5000.0));
-    });
-    let st = c.status().unwrap();
-    assert!((st.t_exp.unwrap() - 5000.0).abs() < 1e-6, "{:?}", st.t_exp);
-    assert_eq!(st.segment, Some(1));
+    let mut state = db_state(&rig);
+    state.retain(|k, _| !k.starts_with("status/"));
+    let boot = rig.clock.boot_ns() as f64 / 1e9;
+    resume_stored_at(&c, rig.exp.clone(), state, 3000, (5000.0 - boot, 1));
     rig.settle();
-    let db = db_state(&rig);
-    assert_eq!(db[keys::RUN_SEGMENT], PlainValue::Int(1));
-    let PlainValue::Map(m) = &db[keys::RUN_TIME_BASE] else { panic!() };
-    assert_eq!(m["exp"], PlainValue::Float(5000.0));
-    assert_eq!(m["boot_id"], PlainValue::from(chibio_clock::boot_id()));
+    let st = c.status().unwrap();
+    assert!((st.t_exp.unwrap() - 5000.0).abs() < 1.0, "{:?}", st.t_exp);
+    assert_eq!(st.segment, Some(1));
     rig.crash(c);
 }

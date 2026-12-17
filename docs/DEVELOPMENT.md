@@ -452,13 +452,13 @@ malformed; Debian 10's Python has 3.27). Two rules:
 sqlite3 -readonly experiments/<folder>/experiment.sqlite \
   "SELECT dev, device_id, name, joined_at FROM devices;"
 # The `samples` view: one row per value change, readable reactor name,
-# `epoch` (0 if the time is known, else the number of the provisional
-# segment; as in the CSV export):
+# experiment time `t_exp` and real time `t_real` (epoch ms, from the
+# experiment's time base; as in the CSV export):
 sqlite3 -readonly -header -csv experiments/<folder>/experiment.sqlite \
   "SELECT * FROM samples WHERE variable = 'od.value' ORDER BY device_id, seq;" > od.csv
 # Events:
 sqlite3 -readonly experiments/<folder>/experiment.sqlite \
-  "SELECT dev, seq, t_wall, source, event, data FROM records WHERE event IS NOT NULL;"
+  "SELECT dev, seq, t_exp, source, event, data FROM records WHERE event IS NOT NULL;"
 ```
 ```python
 import sqlite3, pandas as pd

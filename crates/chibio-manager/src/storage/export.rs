@@ -2,9 +2,10 @@
 //!
 //! One file per device, `<experiment>/export/<label>.csv`, written atomically;
 //! rows are the `sample` records (history rows), filled forward up to a
-//! variable's removal (a NULL history value). `epoch` is 0
-//! for rows whose time is known; the rows of each segment whose times are
-//! provisional are an epoch of their own. The exporter
+//! variable's removal (a NULL history value). Each row carries both
+//! times: experiment time (`t_exp_s`, `t_exp_h`) and real time (`time_utc`,
+//! `t_real_ms`), translated from the experiment's time base (empty where
+//! it can't be). The exporter
 //! only reads (a read-only connection to the experiment database, one short
 //! read per device, safe while the datalogger writes); the manager runs it.
 //!
@@ -32,9 +33,8 @@ use super::{ExperimentStore, Result, StorageError};
 pub const NOTES_FILE: &str = "notes.txt";
 
 /// The fixed leading columns.
-pub const FIXED_COLUMNS: [&str; 10] = [
-    "reactor", "device_id", "seq", "time_utc", "t_wall_ms", "t_exp_s", "t_exp_h", "epoch", "slot", "source",
-];
+pub const FIXED_COLUMNS: [&str; 9] =
+    ["reactor", "device_id", "seq", "time_utc", "t_real_ms", "t_exp_s", "t_exp_h", "slot", "source"];
 
 /// Exports the experiment named by `request` (`None` = current). Returns the
 /// absolute paths of the written files and the total number of rows.
@@ -100,14 +100,6 @@ pub fn render(
     records: &[chibio_api::data::Record],
     removed: &BTreeMap<u64, Vec<String>>,
 ) -> (String, u64) {
-    // The segments whose times are provisional, in order: epochs 1, 2, ...
-    let floating: Vec<u32> = records
-        .iter()
-        .filter(|r| r.t_tentative)
-        .map(|r| r.segment)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
     let mut rows = Vec::new();
     let mut keys = BTreeSet::new();
     for r in records {
@@ -131,16 +123,10 @@ pub fn render(
             reactor.to_string(),
             device.as_str().to_string(),
             r.seq.to_string(),
-            iso_utc(r.t_wall),
-            r.t_wall.0.to_string(),
+            r.t_real.map(iso_utc).unwrap_or_default(),
+            r.t_real.map(|t| t.0.to_string()).unwrap_or_default(),
             r.t_exp.to_string(),
             (r.t_exp / 3600.0).to_string(),
-            if r.t_tentative {
-                floating.iter().position(|s| *s == r.segment).map_or(0, |i| i + 1)
-            } else {
-                0
-            }
-            .to_string(),
             r.slot.map(|s| s.to_string()).unwrap_or_default(),
             r.source.clone(),
         ];

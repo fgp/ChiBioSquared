@@ -27,7 +27,7 @@
 //! * **sup-presence** — sends the presence notices to the manager
 //!   ([`crate::presence`]).
 //! * **sup-time** — the clock trust state every 2 s (NTP flag, wall-clock
-//!   steps); every minute the newest commit time ([`newest_commit_wall`]).
+//!   steps).
 //! * **sup-publish** — the system state (`hal/…`, `system/…` keys) on
 //!   the data stream when it changes, polled every
 //!   [`SYSTEM_PUBLISH_INTERVAL`] ([`crate::publish`]).
@@ -72,8 +72,6 @@ const TICK: Duration = Duration::from_millis(250);
 /// The system state is looked at this often; what changed goes to the
 /// datalogger.
 pub const SYSTEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
-/// The newest commit time is looked at this often (the clock trust).
-const COMMIT_SCAN: Duration = Duration::from_secs(60);
 /// How long a reactor process gets to stop at the supervisor's stop (its
 /// own bound is 25 s).
 const REACTOR_STOP: Duration = Duration::from_secs(45);
@@ -378,11 +376,9 @@ impl Supervisor {
     pub fn new(mut cfg: Config, clock: Arc<dyn Clock>) -> anyhow::Result<Arc<Supervisor>> {
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
         cfg.socket_dir = std::path::absolute(&cfg.socket_dir)?;
-        // Clock trust: newest commit over all experiments, a confirmation
-        // from this boot.
-        let newest = newest_commit_wall(&cfg.data_dir);
+        // Clock trust: NTP, or a confirmation from this boot.
         let confirmed = load_confirmation(&confirmation_path(&cfg.data_dir));
-        let mut tracker = TrustTracker::new(newest, confirmed);
+        let mut tracker = TrustTracker::new(confirmed);
         let ntp = NtpProbe::new(&cfg.ntp_flag, cfg.timedatectl);
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
@@ -428,7 +424,7 @@ impl Supervisor {
         });
         sup.log_trust_events(&events);
         let t = lock(&sup.trust).status(sup.clock.wall());
-        tracing::info!(trust = ?t.trust, ntp = t.ntp_synchronized, newest_commit = ?t.newest_commit_wall, "clock trust");
+        tracing::info!(trust = ?t.trust, ntp = t.ntp_synchronized, "clock trust");
         Ok(sup)
     }
 
@@ -1000,12 +996,7 @@ impl Supervisor {
     // -----------------------------------------------------------------
 
     fn time_loop(self: Arc<Self>) {
-        let mut last_scan = Instant::now();
         while !self.stopping() {
-            if last_scan.elapsed() >= COMMIT_SCAN {
-                last_scan = Instant::now();
-                self.note_commit_wall(newest_commit_wall(&self.cfg.data_dir));
-            }
             let ntp = self.ntp.synchronized();
             let ev = lock(&self.trust).update(ntp, self.clock.wall(), self.mono_ms());
             self.log_trust_events(&ev);
@@ -1016,11 +1007,6 @@ impl Supervisor {
                 sleep_tick();
             }
         }
-    }
-
-    /// The newest commit time over all experiments ([`newest_commit_wall`]).
-    pub(crate) fn note_commit_wall(&self, newest: Option<EpochMs>) {
-        lock(&self.trust).note_commit_wall(newest);
     }
 
     fn log_trust_events(&self, ev: &[TrustEvent]) {
@@ -1035,12 +1021,6 @@ impl Supervisor {
                 TrustEvent::Stepped { delta_ms, discrepancy: false } => {
                     tracing::warn!("the wall clock stepped by {:.3} s", *delta_ms as f64 / 1000.0)
                 }
-                TrustEvent::NtpBeforeCommit { wall, newest } => tracing::warn!(
-                    "NTP reports synchronisation, but the wall clock ({}) is before the newest checkpoint ({}): \
-                     staying Unconfirmed until the user confirms the time",
-                    wall.0,
-                    newest.0
-                ),
             }
         }
     }
@@ -1229,20 +1209,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
     std::fs::File::open(dir)?.sync_all()
-}
-
-/// The newest commit time over all experiments, for the clock trust: the
-/// newest modification time of an experiment database or its WAL
-/// (`experiments/*/experiment.sqlite[-wal]`; every commit writes the WAL).
-/// The supervisor has no SQLite: the file times stand for the stored
-/// commit times.
-pub fn newest_commit_wall(data_dir: &Path) -> Option<EpochMs> {
-    let rd = std::fs::read_dir(data_dir.join("experiments")).ok()?;
-    rd.filter_map(|e| e.ok())
-        .flat_map(|e| ["experiment.sqlite", "experiment.sqlite-wal"].map(|f| e.path().join(f)))
-        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .map(EpochMs::from_system_time)
-        .max()
 }
 
 fn load_confirmation(path: &Path) -> Option<EpochMs> {

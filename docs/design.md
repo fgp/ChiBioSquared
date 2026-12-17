@@ -138,7 +138,7 @@ the clients.
 
 | Crate | Kind | Content | Uses |
 |---|---|---|---|
-| `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `mono_ns`: the monotonic time all processes of a boot read alike), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs`, `boot_id` | — |
+| `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `boot_ns`: `CLOCK_BOOTTIME`, which all processes of a boot read alike, `boot_id`), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, the data-stream types (keys, entries, batches, records, `watch`), the message bounds (`limits`), `ClockTrust`. No implementations | clock |
 | `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the logging (to journald, without blocking; `logging`), the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
 | `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; `logs` (the journal through `journalctl`); offline mode; the generated async and blocking tarpc clients; `storage` (experiment folders and metadata, the pointer, CSV export) | api, cq, datalogger (the database's write side, for the experiment metadata), script, store-read |
@@ -182,7 +182,7 @@ does not know which one it has.
 | The experiment (name, creation, end, notes, reactor names), the pointer to the current experiment | manager | the datalogger opens the pointer's experiment at its start; the manager tells it of changes |
 | Joining, resuming and stopping the reactors | manager | it acts on the supervisor's presence notices |
 | What a client sees (current values, history, records) | manager | web and `chibioctl` ask only it |
-| Clock trust; setting the system clock | supervisor | the datalogger reads it from the system state, stamps the times and corrects tentative wall times; reactors keep no trust state and stamp nothing |
+| Clock trust; setting the system clock | supervisor | the datalogger reads it from the system state and anchors the experiment's time base while it is trusted (8.4); reactors keep no trust state and stamp nothing |
 | Child processes | supervisor | systemd only supervises the supervisor and the web service |
 | Presentation, user interaction | the browser app | it holds no state the backend does not have, except what the user is typing |
 | Manual-control sessions | created by the client (web: one per open page), kept alive by `chibio-web`, enforced by the reactor process | — |
@@ -344,7 +344,7 @@ is never refused and checks nothing. Details: [hal.md](hal.md) 2.10.
 
 ### 3.3 Deadlines
 
-Every call carries an absolute deadline (`CLOCK_MONOTONIC` nanoseconds):
+Every call carries an absolute deadline (`CLOCK_BOOTTIME` nanoseconds):
 now plus the default of its group (`chibio_cq::service::deadlines`),
 unless the caller overrides it.
 
@@ -839,10 +839,10 @@ the script library (7.1) and a SHA-256, never source text):
 refused, staying `loaded`, unless every resume chunk from 0 to
 `chunks - 1` arrived exactly once.
 
-* With `chunks = 0` it is a **first start**: experiment time starts at 0
-  now, segment 0. The reactor sends its keyed view with the run context
-  (`run/experiment`, `run/generation`, `run/config/<script>`,
-  `run/time_base`, ...), then switches on the scripts the join named
+* With `chunks = 0` it is a **first start**: experiment time is the
+  experiment's, from the offset and segment of the `join` (8.1). The
+  reactor sends its keyed view with the run context
+  (`run/experiment`, `run/generation`, `run/config/<script>`, ...), then switches on the scripts the join named
   (each `lifecycle(check)` and `lifecycle(enabled)`, while handlers are
   still held back), then sends a `joined` event (script names and hashes)
   and a commit checkpoint with `sync` whose view carries `run/joined`.
@@ -1260,7 +1260,7 @@ is a **key** with a value, sent to the datalogger as it changes:
 |---|---|
 | `var/<name>` | a declared variable, with its metadata (type, owner, unit, `record`, ...) |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
+| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
 | `status/...` | the reactor's status, one key per part (HAL state, boot epoch, alerts, the join error, one key per script); shown, never resumed |
 
 Values are plain data (scalar, array, map); a value that is not scalar
@@ -1329,7 +1329,9 @@ when is decided by the datalogger (7.3, 7.6); what the reactors send is in
 6.10.
 
 Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
-`INTEGER`), experiment times are seconds (`f64`, SQL `REAL`).
+`INTEGER`), experiment times are seconds (`f64`, SQL `REAL`). The data
+(records, stored states) carries experiment time only; the time base
+(`time_base`, 8.1) gives the real time of it.
 
 ### 7.1 Storage layout on disk
 
@@ -1398,7 +1400,7 @@ erDiagram
     experiment
     members
     scripts
-    devices ||--o{ segments : "dev"
+    time_base
     devices ||--o{ records : "dev"
     devices ||--o{ state : "dev"
     devices ||--o| state_commits : "dev"
@@ -1412,23 +1414,23 @@ erDiagram
 | `members` | `device_id` (unique), `scripts` (JSON: name, path and hash of each script of the first start), `activate` (JSON: which to switch on), `added_at`. A device stays a member until the experiment ends | manager |
 | `scripts` | `path` (key; relative to the experiment's `scripts/`), `sha256` (of the copied file), `info` (its declarations, `ScriptInfo` as JSON) or `error` (why it does not load); exactly one of `info` and `error`. No source text | manager, at the creation |
 | `devices` | `dev` (integer key), `device_id` (unique), `name` (readable name, may be NULL), `joined_at` (NULL: named but never joined) | datalogger (its row, at the device's first commit); manager (`name`) |
-| `segments` | `dev`, `segment`, `tentative`; key (`dev`, `segment`) | datalogger, derived from the records it writes |
-| `records` | `dev`, `seq`, `kind` (0 history row, 1 event), `t_wall`, `t_mono`, `boot_id`, `t_exp`, `t_tentative`, `segment`, `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | datalogger |
+| `time_base` | `segment` (key; one row per boot of the controller), `exp`, `boot`, `real` (NULL: floating), `boot_id` (unique): the experiment's time base (8.1) | manager (the first row at the creation, a new boot's row at its first resume); datalogger (`real` of the current boot's row, 8.4) |
+| `records` | `dev`, `seq`, `kind` (0 history row, 1 event), `t_exp` (NULL for an idle device's), `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | datalogger |
 | `variables` | `var` (integer key), `name`, `type` (`bool`, `int`, `float`, `string`); unique (`name`, `type`) | datalogger, insert only |
 | `sample_values` | `dev`, `seq`, `var`, `value`; key (`dev`, `seq`, `var`): the values of a history row, only the variables that changed (a NULL ends a variable) | datalogger |
 | `state` | `dev`, `key`, `value`, `meta`; key (`dev`, `key`): one row per key of the device's last committed consistent state | datalogger |
-| `state_commits` | `dev` (key), `seq`, `t_wall`, `t_mono`, `boot_id`, `t_exp`, `t_tentative`, `written_at`: the stamps of the checkpoint the stored state is from | datalogger |
+| `state_commits` | `dev` (key), `seq`, `t_exp`: the checkpoint the stored state is from | datalogger |
 | `clean_stop` | one row: the datalogger stopped after it had written every reactor's last messages | datalogger |
 
 Indexes: `records_event (dev, event)` for event records (event filters),
-`records_t_exp (dev, t_exp)` (history ranges), `records_tentative (boot_id)`
-(the wall-time correction, 8.4) and `sample_values_var (dev, var, seq)`
-(filling forward). `records`, `sample_values`, `state` and `segments` are
+`records_t_exp (dev, t_exp)` (history ranges) and `sample_values_var (dev,
+var, seq)` (filling forward). `records`, `sample_values` and `state` are
 `WITHOUT ROWID`.
 
 The view `samples` is meant for analysis with external tools: one row per
-history value with `device_id`, `reactor` (name or ID), `seq`, `t_wall`,
-`t_exp`, `epoch`, `slot`, `source`, `variable` and `value`. As history rows
+history value with `device_id`, `reactor` (name or ID), `seq`, `t_exp`,
+`t_real` (epoch ms, from the time base as in 8.4; NULL where it can't be),
+`slot`, `source`, `variable` and `value`. As history rows
 hold changes only, a variable has a row only where it changed; fill
 forward in the analysis (the CSV export does).
 
@@ -1439,8 +1441,6 @@ forward in the analysis (the CSV export does).
 * **Values keep their type.** A variable is keyed by name and type; bools
   are stored as 0/1. `sample_values.value` and `state.value` are `ANY`
   columns; arrays and maps in `state.value` are JSON text.
-* **`segments` is derived**: the datalogger maintains it from the records
-  it writes, in the same transaction.
 
 **Connections.** Read-write connections (`open_rw`) never create the file
 and set:
@@ -1583,11 +1583,10 @@ the device that the open experiment names is written, so an idle reactor
 (manual control) never overwrites a stored state. A resume restores the
 `var/`, `script/` and `run/` keys and never `status/`.
 
-`state_commits` holds, per device, the stamps of the checkpoint the rows
-are from: the highest `seq` given before it, wall time, monotonic time and
-boot ID, experiment time, whether the wall time was tentative, and when it
-was written. The manager reads it to continue experiment time after a
-reboot (7.10, 8.1).
+`state_commits` holds, per device, the checkpoint the rows are from: the
+highest `seq` given before it and its experiment time. A new boot's row of
+the time base starts at the highest experiment time of the records and
+these (8.1).
 
 **What a consistent state is.** Each thread of a reactor sends its keys and
 then a checkpoint: the keys sent up to it are a consistent state of what
@@ -1620,10 +1619,8 @@ every record from what it receives and stores it:
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
-| `t_wall`, `t_mono`, `boot_id` | wall time and monotonic time when the datalogger read the item, and the boot; for items of a device with no run context only these exist |
-| `t_exp` | experiment time: computed from `t_mono` and the device's `run/time_base` (8.1) |
-| `t_tentative` | the clock was not trusted when it was stamped: the wall time is corrected later (8.4) |
-| `segment` | the segment of 8.1, from `run/segment` |
+| `t_exp` | experiment time when the datalogger read the item, from its boot time and the current boot's row of the time base (8.1); none for a device with no run context (stored as NULL, read as 0) |
+| `t_real` | not stored: the real time of `t_exp`, which the manager (and the store's readers) add from the time base when they hand a record out (8.4) |
 
 | Kind | Payload | Storage |
 |---|---|---|
@@ -1764,9 +1761,9 @@ pages of one query share the first page's bucket grid and `last_seq`, so
 they join without overlap. History rows hold changes only, so the read
 fills forward: a bucket without a row carries the last value before it
 (`n = 0`), and the first page starts from the last row before its range.
-Only numeric values are returned (bools as 0/1); a bucket is flagged
-`tentative` if one of its rows is (8.4). An unknown variable gives an empty
-series.
+Only numeric values are returned (bools as 0/1); each bucket has its
+experiment time and its real time (8.4). An unknown variable gives an
+empty series.
 
 **The live state is the manager's.** It is the datalogger's one
 subscriber: on subscribing it gets the consistent states the datalogger
@@ -1818,12 +1815,12 @@ database, so it runs while the datalogger writes; it contains what is
 committed (up to one commit interval behind).
 
 Rows are the history rows in `seq` order. Columns: `reactor`, `device_id`,
-`seq`, `time_utc` (ISO 8601 with milliseconds), `t_wall_ms`, `t_exp_s`,
-`t_exp_h`, `epoch`, `slot`, `source`, then one column per variable found,
-sorted by name; a cell that has no value yet is empty, every other cell
-carries the variable's last value (filled forward). `epoch` is 0 if the
-wall time is final, and 1, 2, ... for the segments whose times are still
-tentative, in order. Separator `,`, decimal point `.`, line end `\n`, RFC
+`seq`, `time_utc` (ISO 8601 with milliseconds), `t_real_ms`, `t_exp_s`,
+`t_exp_h`, `slot`, `source`, then one column per variable found, sorted by
+name; a cell that has no value yet is empty, every other cell carries the
+variable's last value (filled forward). Both times: `t_exp_s`/`t_exp_h` is
+experiment time, `time_utc`/`t_real_ms` its real time from the time base
+(8.4), empty where it can't be translated. Separator `,`, decimal point `.`, line end `\n`, RFC
 4180 quoting. A device without data gives a header-only file.
 
 `chibioctl --offline export` runs the same code without a running stack, on
@@ -1845,7 +1842,9 @@ start (6.2):
    the reactor is restarted through the supervisor).
 2. It sends the datalogger `flush`, which also commits what the crashed
    process's connections last checkpointed, and reads the device's rows of
-   the `state` table and its `state_commits` row. Without `run/joined` in
+   the `state` table. The first resume of a boot writes the boot's row of
+   the time base (8.1) and opens the experiment in the datalogger again;
+   every `join` carries the row's offset and segment. Without `run/joined` in
    the stored state it is a first start (`join` with the member's scripts
    and the ones to switch on, `run` with no chunks), then the join is
    confirmed: a `flush`, and `run/joined` in the stored state. A failed
@@ -1854,15 +1853,10 @@ start (6.2):
    retries; the next sequence starts afresh unless the join was committed
    after all. A `flush` that fails before the join (datalogger down or
    busy) is retried with back-off; the reactor stays `idle` meanwhile.
-3. After a reboot (the stored `run/time_base` names another boot than the
-   current one) it adds the key `run/continue_exp`: the experiment time of
-   the last commit, plus the wall-clock time since its wall time if the
-   clock is trusted now and that stamp was not tentative, else plus
-   nothing (8.1).
-4. It sends `join` with the scripts of the stored `run/config/...` keys,
+3. It sends `join` with the scripts of the stored `run/config/...` keys,
    the entries as resume chunks (slices of at most one message, split
    between keys), and `run` with the number of chunks.
-5. `run` sets the time base (8.1) and sends the run keys, restores the
+4. `run` takes the time base of the `join` (8.1) and sends the run keys, restores the
    variables, script fields, timers, last runs and active set, starts the
    scripts that were active (only `lifecycle(started)` runs), and sends the
    state, a `resume` event and a commit checkpoint. If the device is not Ready the run is paused at
@@ -1962,83 +1956,88 @@ the datalogger itself reads the pointer at its start.
 
 ## 8. Time
 
-Two clocks are used, both through the `Clock` trait of `chibio-clock`
-(`SystemClock` in production, `VirtualClock` in tests and the simulator):
+Two time bases are used:
 
-* **Monotonic time** (`MonoTime`, `CLOCK_MONOTONIC`) for everything that is
-  scheduled or measured: deadlines, leases, timers, `dt`, and the progress
-  of experiment time. It never jumps. `Clock::mono_ns()` is the raw
-  monotonic clock in nanoseconds, which every process of one boot reads
-  alike (`Clock::now()` counts from the process's start); it stamps what
-  crosses processes. `chibio_clock::boot_id()` is the kernel's boot ID:
-  monotonic stamps compare only within one boot.
-* **Wall time** (`EpochMs`, `CLOCK_REALTIME`) only for timestamps in data
-  and metadata. It may jump (NTP, a user's confirmation), and after a power
-  cut it may be wrong: the board has no battery-backed clock, so without a
+* **Experiment time** `t_exp` (seconds) is the only time that is stored
+  and the only time that travels between the stack's processes (on the
+  command queue). It belongs to the *experiment*, not to a device: 0 at
+  the creation, continuous, and without the downtime of the controller.
+  A device that joins later starts at the experiment's current time.
+* **Real time** (`EpochMs`, wall time) is derived from experiment time by
+  the experiment's time base (8.1). The manager translates; everything it
+  hands out to clients that carries a time carries both (8.4). Metadata
+  of the experiment (its creation, end, members) keeps wall times.
+
+Both come through the `Clock` trait of `chibio-clock` (`SystemClock` in
+production, `VirtualClock` in tests and the simulator):
+
+* **Boot time** (`CLOCK_BOOTTIME`) for everything that is scheduled or
+  measured: deadlines, leases, timers, `dt`, and the progress of
+  experiment time. It never jumps and, unlike `CLOCK_MONOTONIC`, it
+  includes a suspend. `Clock::boot_ns()` reads it in nanoseconds, alike
+  in every process of one boot (`Clock::now()` counts from the process's
+  start); `Clock::boot_id()` is the kernel's boot ID (a `VirtualClock`
+  has its own, and `VirtualClock::reboot` starts a new boot). The command
+  queue's deadlines (`MonoNs`) are on it too.
+* **Wall time** (`CLOCK_REALTIME`) only to anchor the time base and for
+  metadata. It may jump (NTP, a user's setting), and after a power cut it
+  may be wrong: the board has no battery-backed clock, so without a
   network it starts at an old time.
 
 The principle that follows: **operations never wait for the clock.** After
-a restart everything resumes at once. Only the *data* treats its wall
-timestamps as provisional until the clock is known to be right, and
-corrects them afterwards. The reactor has no wall clock and no clock trust
-at all: its scripts get `now()` (experiment time) and nothing else, and
-the wall times of its data are the datalogger's.
+a restart everything resumes at once. Only the translation into real time
+waits until the clock is known to be right. The reactor has no wall clock
+and no clock trust at all: its scripts get `now()` (experiment time) and
+nothing else.
 
-### 8.1 Experiment time and segments
+### 8.1 Experiment time and the time base
 
-Experiment time `t_exp` is the time in seconds since a device started in
-the experiment, including downtime where it is known. Each device has its
-own. The reactor keeps it as a **time base**, the key `run/time_base`: the
-experiment time `exp` at one monotonic instant `mono_ns` of boot
-`boot_id`. Then
+The experiment's database holds its **time base**, the table `time_base`
+(7.5), one row per boot of the controller (a *segment*):
 
-```
-t_exp = exp + (mono_ns_now - mono_ns) / 1e9
-```
-
-so it advances with the monotonic clock and is not affected by wall-clock
-steps. Script timers and `info.dt` are kept in experiment time
-(docs/controlscripts.md, "Events and handlers"). The datalogger computes
-the experiment time of every record from the same base and the monotonic
-stamp it took when it read the item, so no sender stamps anything.
-
-A **segment** (`run/segment`) is the part of a device's stream recorded
-during one boot of the controller; within it, all times relative to each
-other are known. A first start opens segment 0 with `exp = 0`; the first
-resume after a reboot opens the next one. Nothing else does: a restart of
-the reactor process alone, activating and deactivating scripts, a pause,
-and a restart of the HAL or of the device leave the segment as it is.
-(Where the boot ID is not available, as on the simulator's virtual clock,
-every restart of the process counts as a reboot.)
-
-Creating an experiment requires a trusted clock (`ClockUnconfirmed`
-otherwise): a user is present then and can confirm the time, and the
-first segment's wall times would otherwise be tentative from the start. A
-resume never waits for it.
-
-At a resume the reactor takes the stored `run/time_base` and
-`run/segment` from the stored state it is sent (6.2, 7.10):
-
-| Condition | Segment and time base |
+| Column | Meaning |
 |---|---|
-| The stored base names the current boot ID (only the process restarted) | the stored base and segment are kept: experiment time continues exactly, the downtime of the process counts in it, and the first run of a handler sees it in `info.dt` |
-| Another boot (the controller restarted) | a new segment (`run/segment` plus one) with a new base at the experiment time the manager gives in `run/continue_exp`, at the current monotonic instant |
+| `segment` | 0, 1, ... |
+| `exp` | the experiment time at which the boot's row begins |
+| `boot` | the boot time (s) of that instant in its boot |
+| `real` | the real time (epoch ms) of that instant; `NULL`: not known yet ("floating") |
+| `boot_id` | the kernel's boot ID, to find the current boot's row |
 
-The manager computes `run/continue_exp` from the datalogger's stamps of the
-device's last commit (`state_commits`, 7.5): that commit's experiment time
-plus the wall-clock time since its wall time, if the clock is trusted now
-(it asks the supervisor's `time_status`) and the stamp was not tentative;
-otherwise the commit's experiment time alone, the downtime counting as 0.
-A `resume` event records the segment. Nothing is guessed about an unknown
-gap.
+* **The first row** is written at the creation: `exp` 0, the boot time
+  and the real time of the creation. It always has `real`: creating an
+  experiment needs a trusted clock (8.5).
+* **A new boot's row** is written by the manager at the first resume of a
+  boot, before any reactor of the boot starts (6.4): `boot` 0, `exp` the
+  highest experiment time stored before the reboot (records and stored
+  states, all devices), `real` `NULL`. The downtime is not counted: the
+  experiment continues where its data ends. The manager then opens the
+  experiment in the datalogger again, which reads the row.
+* **Within a boot** experiment time is
+
+  ```
+  t_exp = boot_now + (exp - boot)
+  ```
+
+  The manager sends each reactor the row's offset `exp - boot` and its
+  segment with every `join` (first start and resume); the reactor computes
+  `now()` from it. A restart of the reactor or the datalogger in the same
+  boot gets the same offset, so experiment time continues exactly, the
+  downtime of the process counts in it, and the first run of a handler
+  sees it in `info.dt`. Script timers and `info.dt` are in experiment
+  time (docs/controlscripts.md, "Events and handlers").
+* **The datalogger stamps** every record and checkpoint of a device in
+  the open experiment with experiment time, from its boot time when it
+  reads the item and the current boot's row. Items of an idle device (no
+  run context) get none.
+
+Experiment time never goes back.
 
 ### 8.2 Pause and resume
 
 When the device becomes unavailable (faulted, absent, or the HAL does not
 answer), the coordinator pauses the run: no new handler runs start, a run
 in progress finishes. State and timers are kept. Experiment time keeps
-running, because time is continuous within the process; no segment is
-opened. A `device_unavailable` event marks the pause and a `device_ready`
+running. A `device_unavailable` event marks the pause and a `device_ready`
 event its end, after which each due handler runs once and `info.missed`
 counts the periods that passed.
 
@@ -2050,7 +2049,7 @@ The supervisor owns the trust state (`ClockTrust`, reported by
 ```mermaid
 stateDiagram-v2
     [*] --> Unconfirmed
-    Unconfirmed --> Synced : NTP synchronised, clock not before newest commit
+    Unconfirmed --> Synced : NTP synchronised
     Unconfirmed --> UserConfirmed : confirm_time sets the system clock
     UserConfirmed --> Synced : NTP synchronised
 ```
@@ -2058,8 +2057,8 @@ stateDiagram-v2
 | State | Meaning |
 |---|---|
 | `Synced` | systemd-timesyncd reports synchronisation |
-| `UserConfirmed` | a user confirmed the time; the supervisor set the system clock |
-| `Unconfirmed` | neither; wall timestamps of the data are provisional |
+| `UserConfirmed` | a user set the time in this boot; the supervisor set the system clock |
+| `Unconfirmed` | neither; the current boot's row of the time base stays floating |
 
 **How the supervisor establishes it** (`TrustTracker`, re-evaluated every
 2 s by `sup-time`):
@@ -2067,14 +2066,8 @@ stateDiagram-v2
 * **NTP.** `NtpProbe` reads systemd-timesyncd's flag file
   `/run/systemd/timesync/synchronized`; if it is absent it asks
   `timedatectl show -p NTPSynchronized` (at most every 30 s). Both are
-  read-only.
-* **Sanity check.** NTP synchronisation is not accepted while the wall
-  clock is earlier than the newest commit of any experiment, because the
-  clock is then certainly wrong. The supervisor has no SQLite: it takes
-  the newest modification time of `experiment.sqlite` and its `-wal` file
-  in every experiment folder (every commit writes the WAL), at its start
-  and then every 60 s. The check only blocks the step to `Synced` (a
-  warning is logged once).
+  read-only. Nothing else is checked: the stored data holds no wall times
+  to compare the clock with.
 * **Sticky.** Once trusted, the state stays trusted for the life of the
   supervisor process. A later NTP correction is a clock step, not a loss
   of trust.
@@ -2083,77 +2076,84 @@ stateDiagram-v2
   restarted within the same boot starts `UserConfirmed` again, since the
   system clock it set is still valid. After a reboot the file is ignored.
 * **Steps.** A wall-clock step of more than 2 s against the monotonic
-  clock is logged. A step after a user confirmation while NTP is
-  synchronised is logged as `clock_discrepancy` (NTP corrected the
-  confirmed time). No data is rewritten and no record is written for it.
+  clock is logged; one after a user confirmation while NTP is
+  synchronised as `clock_discrepancy`.
 
 **Who learns it.** The supervisor sends the state as `system/time` to the
-datalogger (changes within a second), which stamps every item with it
-(8.4); the manager asks `time_status` directly, when it creates an
-experiment and when it resumes a device after a reboot (8.1). Nobody else
-needs it, and no reactor process polls it.
+datalogger (changes within a second), which anchors the time base (8.4);
+the manager asks `time_status` when it creates an experiment (8.5).
+No reactor process needs it.
 
-### 8.4 Provisional timestamps and their correction
+### 8.4 Anchoring the time base
 
-The datalogger gives every event and checkpoint the wall time and the
-monotonic time at which it reads it. Until it knows the clock is trusted
-(`system/time` says so; and until the first system state after its start
-says anything) the item's wall time is **tentative**: `t_tentative` is set
-on the record and on the `state_commits` row, and the row keeps its
-monotonic stamp and the boot ID. Experiment time is not affected: it comes
-from the monotonic clock (8.1).
+The datalogger writes `real` of the **current boot's** row whenever the
+clock is trusted:
 
-When `system/time` turns trusted, the datalogger **rewrites the tentative
-wall times of the current boot** (in memory and in the database, at the
-next commit) from the trusted wall clock and the monotonic stamps:
+* when it becomes trusted (`system/time`: NTP synchronised, or a user
+  set the time), and when a row of this boot is read while it is (a new
+  boot's row, a restart of the datalogger);
+* whenever the real-time clock is set while it is trusted (an NTP step, a
+  user's setting). The thread `ds-clock-watch` waits on a `timerfd` on
+  `CLOCK_REALTIME` with `TFD_TIMER_CANCEL_ON_SET`, which the kernel
+  cancels at every setting of the clock: no polling.
+
+The real time is projected back to the row's instant:
 
 ```
-t_wall = wall_now - (mono_now - t_mono)
+real = real_now - (boot_now - row.boot)
 ```
 
-and clears their flag. Rows of an earlier boot (a reboot before the clock
-was trusted) stay tentative, since their downtime is unknown, and so does
-their experiment time after the resume: the continuation counted the
-downtime as 0 (8.1). Experiment time is never corrected, and no record is
-written for the correction. The `segments` table records only whether a
-segment was tentative.
+and written with the next commit. The last anchor wins; rows of earlier
+boots are never touched. No record is written for it, and experiment time
+is never changed.
 
-Readers show what is stored: the history and export mark rows that are
-still tentative (`tentative` per bucket; the export's `epoch`, 7.9).
+**Translation** (`TimeBase::real_of`, used by the manager, the export and
+the `samples` view): the row of an experiment time `t` is the last row
+whose `exp` is below `t` (the first row for `t` at or before 0);
 
-### 8.5 The "confirm time" flow
+```
+real(t) = row.real + (t - row.exp)          (row anchored)
+real(t) = prev.real + (t - prev.exp)        (row floating: chained from the
+                                             last anchored row before it)
+```
 
-The API offers three ways in (`ControlService`, forwarded by the manager to
-the supervisor; HTTP: `GET /time`, `POST /time/confirm {"now": <epoch
-ms>}`; `chibioctl time status`, `chibioctl time confirm <TIME>`):
+So the times of a boot that was never anchored (a reboot without network
+and without a user) continue those of the boot before it, as if the
+downtime had been 0; they become exact once the boot is anchored, even
+much later in the same boot.
+
+### 8.5 Setting the time and creating an experiment
+
+The API offers (`ControlService`, forwarded by the manager to the
+supervisor; HTTP: `GET /time`, `POST /time/confirm {"now": <epoch ms>}`;
+`chibioctl time status`, `chibioctl time confirm <TIME>`):
 
 * `time_status()` returns the `TimeStatus`: `trust`, `now`,
-  `unconfirmed_since`, `newest_commit_wall`, `ntp_synchronized` and
-  `last_confirmation` (time and source). A client shows a notice while
-  the state is `Unconfirmed` and offers to confirm the time, with its own
-  clock as the default.
+  `unconfirmed_since`, `ntp_synchronized` and `last_confirmation` (time
+  and source). Clients show the state the backend exports; the web UI
+  holds no logic of its own about it.
 * `confirm_time(now)`:
   1. If the clock is already trusted, nothing changes and the status is
      returned.
   2. A time before 2020-01-01 or after 2100-01-01 is refused
      (`InvalidArgument`).
   3. The supervisor sets the system clock with
-     `clock_settime(CLOCK_REALTIME)`. It does not use `timedatectl
-     set-time`, which refuses while time synchronisation is enabled;
-     systemd-timesyncd stays active and takes over when it gets a sync.
-     The monotonic clock is not affected, so nothing that is scheduled
-     jumps.
+     `clock_settime(CLOCK_REALTIME)` (the journal gets it too). It does
+     not use `timedatectl set-time`, which refuses while time
+     synchronisation is enabled; systemd-timesyncd stays active and takes
+     over when it gets a sync. Boot time is not affected, so nothing that
+     is scheduled jumps.
   4. The state becomes `UserConfirmed`, and the confirmation is stored for
-     this boot (8.3).
-* `create_experiment {name, confirm_time, members, default_config}`: the
-  manager applies `confirm_time` first if it is given, and fails with
-  `ClockUnconfirmed` if the clock is then still not trusted. An experiment
-  therefore always has a trusted creation time, which also names its
-  folder; `experiment.created_clock` records how it was trusted.
-
-Within a second of the state turning trusted the datalogger corrects the
-tentative wall times of the current boot (8.4). If NTP synchronises before
-anyone confirms, the same happens.
+     this boot (8.3). The datalogger anchors the current boot's row (8.4).
+* `create_experiment {name, confirm_time, members, default_config}`:
+  creating an experiment needs a trusted clock, since its first row is
+  anchored at the creation. If the clock is not trusted and the request
+  carries a time (the web UI sends the browser's), the manager has the
+  supervisor set the clock to it and confirm it (as `confirm_time`), then
+  creates. Without trust and without a time it fails with
+  `ClockUnconfirmed`. A trusted clock is never set. The web UI's create
+  dialog shows a warning while the clock is untrusted, that the browser's
+  time will set the device's clock, with both times.
 
 ---
 
@@ -2375,9 +2375,9 @@ off is never dropped or refused as stale.
 **Clock trust** (see "Time"). A wrong clock cannot corrupt control:
 intervals, timers, deadlines, TTLs and leases use monotonic time only,
 and a reactor process (and its scripts) knows no wall clock at all, only
-experiment time. Wall time appears only in the datalogger's timestamps of
-the data, which are marked tentative while the clock is not trusted and
-corrected afterwards. The one operation that fixes a time origin for good,
+experiment time. Wall time appears only in the anchors of the
+experiment's time base, written while the clock is trusted, and in the
+experiment's metadata. The one operation that fixes a time origin for good,
 creating an experiment, requires a trusted clock or a time the user
 confirms.
 
@@ -2634,7 +2634,7 @@ How they fit together:
 | `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
 | The database cannot be written (full, I/O error, busy for long) | none | each failed commit's events and history rows are lost and `datalogger/alert/commit` is raised; the datalogger never stops reading its senders: the keyed state stays current in memory, and beyond `MAX_HELD_BYTES` new events and history rows are dropped and counted; the stack keeps running and that time's records are lost, marked by `records_lost` events with their counts and `seq` ranges | the first commit that succeeds writes the current state and the `records_lost` events |
-| Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, giving each the experiment time to continue from (a downtime of 0 while the clock is untrusted), with timestamps marked tentative until the clock is confirmed (see "Time") |
+| Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, after writing the new boot's row of the time base: experiment time continues from the highest stored time (the downtime is not counted); the boot's real time is anchored once the clock is trusted (see "Time") |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
 No path was found on which a timeout or a crash leaves an output *on*:
@@ -2786,7 +2786,7 @@ convergence, the device test and the fault campaign. What is not tested yet is l
 
 | Level | What is tested | With | Where |
 |---|---|---|---|
-| Unit | types and their JSON forms, the store, the adapters, timers, the database writer and readers (including crashes in the middle of commits), the datalogger's correction of tentative wall times, CSV export | plain `cargo test` | `#[cfg(test)]` modules and `tests/` of each crate |
+| Unit | types and their JSON forms, the store, the adapters, timers, the database writer and readers (including crashes in the middle of commits), the time base (its rows, anchoring, translation), CSV export | plain `cargo test` | `#[cfg(test)]` modules and `tests/` of each crate |
 | Golden traces | the chip drivers produce the same I2C register sequences and decoded values as the legacy program | a fake bus (`chibio-hal/src/fake.rs`) replaying traces recorded from the unmodified legacy `app.py` | `crates/chibio-hal/tests/golden.rs`, `tests/fixtures/golden/` |
 | Characterisation | the control math of the standard scripts (thermostat, OD regulation, zigzag) gives the same outputs as the legacy functions | vectors exported from the legacy program | `chibio-control/src/runtime/tests/std_scripts.rs`, `tests/fixtures/vectors/` |
 | HAL core | leases, TTLs, interlock, envelope, fault model, scan, power-cycle escalation, timing of pump stops, concurrency | a mock backend, and the simulator on a virtual clock; the real drivers on the fake bus | `crates/chibio-hal-core/tests/`, `crates/chibio-hal/tests/` |
@@ -2859,8 +2859,8 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | One SQLite database per experiment, in WAL mode, with a WAL checkpoint by the datalogger every 15 min | Events, history and the stored state commit atomically in one transaction; far fewer flash writes than files synced every minute; data readable with standard tools during a run. A crash of any process loses nothing committed; only a power loss can cost the minutes since the last sync, which is acceptable for a controller that falls back to a slightly older state |
 | The datalogger commits every 60 s and at commit checkpoints (`run`, `stop`, the end of a connection) | The time scale of the experiments is minutes; extra commits cost flash writes without changing what a resume can do |
 | No sample records and no script `record(map)`: history rows are the changed `record: true` variables at each checkpoint, filled forward by readers | One mechanism for what is shown and what is stored; an unchanged variable costs nothing. Accepted: one value per variable and checkpoint |
-| CSV only as an export | The stored form keeps types, events and the tentative marks of wall times; CSV is derived on demand |
-| After a restart with an untrusted clock: resume at once, assume a zero gap, mark timestamps tentative, correct them later | A culture must not wait for a network time server. Control uses monotonic time; only the timestamps need the wall clock, and they can be corrected when it is known |
+| CSV only as an export | The stored form keeps types, events and experiment time with its time base; CSV is derived on demand |
+| Only experiment time is stored, continuous across reboots (downtime excluded); real time comes from a per-boot time base anchored when the clock is trusted | A culture must not wait for a network time server. Control uses boot time; only the translation into real time needs the wall clock, and a boot's anchor can be written whenever the clock becomes known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
 | One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |

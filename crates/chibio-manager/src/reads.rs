@@ -60,10 +60,8 @@ fn event_record(r: &stream::Record) -> Record {
         body: RecordBody::Event { event: r.event.clone(), data: r.data.clone() },
         source: r.source.clone(),
         slot: r.slot,
-        t_wall: r.t_wall,
         t_exp: r.t_exp.unwrap_or(0.0),
-        t_tentative: r.t_tentative,
-        segment: r.segment.unwrap_or(0),
+        t_real: None,
     }
 }
 
@@ -77,10 +75,8 @@ fn history_records(rows: &[HistoryItem]) -> Vec<Record> {
             // (The samples' source, as in the database.)
             source: "reactor".into(),
             slot: h.slot,
-            t_wall: h.t_wall,
             t_exp: h.t_exp.unwrap_or(0.0),
-            t_tentative: h.t_tentative,
-            segment: h.segment.unwrap_or(0),
+            t_real: None,
         });
         if let (RecordBody::Sample { values }, Some(v)) = (&mut r.body, &h.value) {
             values.insert(h.var.as_str().to_string(), v.clone());
@@ -107,16 +103,27 @@ pub fn records(
     }
     query.filter.validate().map_err(|message| ControlError::InvalidArgument { message })?;
     let limit = query.limit as usize;
-    let (mut out, db_last) = if db.exists() {
+    let (mut out, db_last, time_base) = if db.exists() {
         let r = chibio_store_read::DbReader::open(db).map_err(db_error)?;
         // (`Some(0)`: from the newest.)
         let before = query.before_seq.map(|b| if b == 0 { i64::MAX as u64 } else { b });
         let recs = r.query_records(device, query.after_seq, before, &query.filter, limit).map_err(db_error)?;
-        (recs, r.last_seq(device).map_err(db_error)?)
+        (recs, r.last_seq(device).map_err(db_error)?, r.time_base().map_err(db_error)?)
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), 0, chibio_store_read::TimeBase::default())
     };
-    let mut mem: Vec<Record> = events.iter().map(event_record).chain(history_records(rows)).filter(|r| r.seq > db_last).collect();
+    // The window's records have experiment time only (the cq carries no
+    // other): their real time from the time base, like the database's.
+    let mut mem: Vec<Record> = events
+        .iter()
+        .map(event_record)
+        .chain(history_records(rows))
+        .filter(|r| r.seq > db_last)
+        .map(|mut r| {
+            r.t_real = time_base.real_of(r.t_exp);
+            r
+        })
+        .collect();
     let last_seq = mem.iter().map(|r| r.seq).max().unwrap_or(0).max(db_last);
     mem.retain(|r| query.filter.matches(r));
     match query.before_seq {

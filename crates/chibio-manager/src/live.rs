@@ -20,6 +20,11 @@
 //!   a `reset` drops its uncommitted records and history rows and starts a
 //!   new epoch, so every client reloads. `watch_next` reads it
 //!   ([`Live::watch_next`]); nothing is held per client.
+//! * **Times.** The stream carries experiment time only. `watch_next`
+//!   adds the real time to what it answers, from the current
+//!   experiment's `time_base` table ([`Live::set_time_source`]), read
+//!   again at most every [`TIME_BASE_TTL`] (the datalogger anchors a row
+//!   when the clock becomes trusted or is set).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -29,9 +34,10 @@ use std::time::Duration;
 
 use chibio_api::control::{ControlError, ControlResult, Presence};
 use chibio_api::ids::DeviceId;
-use chibio_api::stream::{CheckpointItem, Entry, HistoryItem, ListenRequest, PlainValue, Record, StreamItem, keys};
+use chibio_api::stream::{CheckpointItem, Entry, HistoryItem, ListenRequest, PlainValue, Record, StreamItem};
 use chibio_api::watch::{MAX_WATCH_ITEMS, MAX_WATCH_WAIT, StateItem, WatchCursor, WatchFilter, WatchItem, WatchReply};
 use chibio_cq::MonoNs;
+use chibio_store_read::TimeBase;
 use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
 
 /// Items the window holds at most.
@@ -41,6 +47,8 @@ pub const WINDOW_ITEMS: usize = 20_000;
 pub const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 /// The wait before listening again.
 pub const RELISTEN: Duration = Duration::from_secs(1);
+/// How long the time base read for the replies is used.
+pub const TIME_BASE_TTL: Duration = Duration::from_secs(2);
 /// The manager's own keys in the system state.
 pub const MANAGER: &str = "manager/";
 
@@ -92,6 +100,60 @@ struct Inner {
     dropped: BTreeMap<DeviceId, u64>,
 }
 
+/// The current experiment's time base, as last read.
+#[derive(Default)]
+struct TimeCache {
+    db: Option<PathBuf>,
+    base: TimeBase,
+    read_at: Option<std::time::Instant>,
+}
+
+impl TimeCache {
+    fn get(&mut self) -> &TimeBase {
+        let fresh = self.read_at.is_some_and(|t| t.elapsed() < TIME_BASE_TTL);
+        if !fresh && let Some(db) = &self.db {
+            // A failed read keeps the last one (or none).
+            match chibio_store_read::DbReader::open(db).and_then(|r| r.time_base()) {
+                Ok(b) => self.base = b,
+                Err(e) => tracing::debug!("reading the time base of {}: {e}", db.display()),
+            }
+            self.read_at = Some(std::time::Instant::now());
+        }
+        &self.base
+    }
+}
+
+/// Adds the real times to `item` (the stream has experiment time only).
+fn with_real(item: &mut WatchItem, tb: &TimeBase) {
+    match item {
+        WatchItem::State(s) => s.t_real = s.t_exp.and_then(|t| tb.real_of(t)),
+        WatchItem::Records { records, .. } => {
+            for r in records {
+                r.t_real = r.t_exp.and_then(|t| tb.real_of(t));
+            }
+        }
+        WatchItem::History { rows, .. } => {
+            for r in rows {
+                r.t_real = r.t_exp.and_then(|t| tb.real_of(t));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The same for a reply.
+fn reply_with_real(mut reply: WatchReply, tb: &mut TimeCache) -> WatchReply {
+    if let WatchReply::Items { items, .. } = &mut reply
+        && items.iter().any(|i| matches!(i, WatchItem::State(_) | WatchItem::Records { .. } | WatchItem::History { .. }))
+    {
+        let base = tb.get();
+        for it in items {
+            with_real(it, base);
+        }
+    }
+    reply
+}
+
 fn new_epoch() -> u64 {
     loop {
         let e = crate::random_generation();
@@ -99,18 +161,6 @@ fn new_epoch() -> u64 {
             return e;
         }
     }
-}
-
-/// The experiment time at `t_mono` from a `run/time_base`.
-fn t_exp_at(base: Option<&Entry>, t_mono: i64) -> Option<f64> {
-    let PlainValue::Map(m) = base?.value.as_ref()? else { return None };
-    let exp = match m.get("exp")? {
-        PlainValue::Float(x) => *x,
-        PlainValue::Int(x) => *x as f64,
-        _ => return None,
-    };
-    let PlainValue::Int(mono) = m.get("mono_ns")? else { return None };
-    Some(exp + (t_mono - mono) as f64 / 1e9)
 }
 
 /// An item's size in the window: its MessagePack encoding.
@@ -275,7 +325,7 @@ impl Inner {
                 }
             }
         }
-        d.t_exp = t_exp_at(d.state.get(keys::RUN_TIME_BASE), ck.t_mono);
+        d.t_exp = ck.t_exp;
         let entries: Vec<Entry> = if full {
             let mut v: Vec<Entry> = d.state.values().cloned().collect();
             v.extend(old.keys().filter(|k| !d.state.contains_key(*k)).map(|k| Entry::remove(k.clone())));
@@ -286,9 +336,8 @@ impl Inner {
         let item = StateItem {
             device: ck.device.clone(),
             seq: ck.seq,
-            t_wall: ck.t_wall,
-            t_mono: ck.t_mono,
             t_exp: d.t_exp,
+            t_real: None,
             full,
             entries,
         };
@@ -308,9 +357,8 @@ impl Inner {
                 let item = WatchItem::State(StateItem {
                     device: dev.clone(),
                     seq: ck.seq,
-                    t_wall: ck.t_wall,
-                    t_mono: ck.t_mono,
                     t_exp: d.t_exp,
+                    t_real: None,
                     full: true,
                     entries: d.state.values().cloned().collect(),
                 });
@@ -376,6 +424,7 @@ pub struct Live {
     tx: tokio::sync::watch::Sender<u64>,
     socket: PathBuf,
     stop: AtomicBool,
+    time: Mutex<TimeCache>,
 }
 
 impl Live {
@@ -400,6 +449,7 @@ impl Live {
             tx,
             socket: ext_socket_path(socket_dir),
             stop: AtomicBool::new(false),
+            time: Mutex::new(TimeCache::default()),
         })
     }
 
@@ -511,6 +561,15 @@ impl Live {
         self.wake(&i);
     }
 
+    /// The database whose `time_base` gives the replies' real times (the
+    /// current experiment's; `None`: none).
+    pub fn set_time_source(&self, db: Option<PathBuf>) {
+        let mut t = self.time.lock().unwrap_or_else(|e| e.into_inner());
+        if t.db != db {
+            *t = TimeCache { db, ..TimeCache::default() };
+        }
+    }
+
     /// Whether the subscription is up.
     pub fn up(&self) -> bool {
         self.lock().up
@@ -562,6 +621,18 @@ impl Live {
         max_wait: Duration,
         deadline: MonoNs,
     ) -> WatchReply {
+        let reply = self.watch_items(cursor, filter, max_wait, deadline).await;
+        // (A short read of a few rows, at most every TIME_BASE_TTL.)
+        reply_with_real(reply, &mut self.time.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn watch_items(
+        &self,
+        cursor: WatchCursor,
+        filter: Vec<WatchFilter>,
+        max_wait: Duration,
+        deadline: MonoNs,
+    ) -> WatchReply {
         // Answer a little before the deadline, so the answer arrives.
         let wait = max_wait.min(MAX_WATCH_WAIT).min(deadline.remaining().saturating_sub(Duration::from_millis(500)));
         let until = tokio::time::Instant::now() + wait;
@@ -597,7 +668,6 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use chibio_api::clock::EpochMs;
     use chibio_api::vars::{Value, VarName};
 
     use super::*;
@@ -606,10 +676,8 @@ mod tests {
         let row = |seq| HistoryItem {
             device: device.clone(),
             seq,
-            t_wall: EpochMs(0),
             t_exp: Some(seq as f64),
-            t_tentative: false,
-            segment: None,
+            t_real: None,
             slot: None,
             var: VarName::new("od.value").unwrap(),
             value: Some(Value::String("x".repeat(200))),

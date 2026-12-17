@@ -44,12 +44,12 @@
 //! doesn't match is refused (`InvalidState`).
 //!
 //! # Experiment time
-//! Experiment time is `CLOCK_MONOTONIC` from a base (`run/time_base`:
-//! experiment time, monotonic ns, boot ID). A first start sets it to 0 now,
-//! segment 0. A resume within the same boot keeps the stored base, so time
-//! continues exactly across a restart of the process; a resume after a
-//! reboot opens segment `run/segment + 1` at `run/continue_exp`. There is
-//! no wall clock and no clock trust.
+//! Experiment time is the experiment's (not the device's): `CLOCK_BOOTTIME`
+//! plus the offset of the experiment's current boot, which the manager
+//! sends with every `join` (with the boot's segment). A restart of the
+//! process in the same boot gets the same offset, so time continues
+//! exactly; after a reboot the manager's new row continues it. There is no
+//! wall clock and no clock trust.
 //!
 //! # Data
 //! The reactor numbers, stamps and stores nothing: it streams its keyed view
@@ -147,6 +147,8 @@ struct Joined {
     scripts: Vec<ScriptRow>,
     /// The scripts a first start activates.
     activate: Vec<String>,
+    /// The experiment's current boot (`join`).
+    time: TimeBase,
     /// The resume chunks received, by index.
     chunks: BTreeMap<u32, Vec<Entry>>,
     /// A chunk index arrived twice: `run` is refused.
@@ -810,6 +812,7 @@ impl Inner {
             generation: req.generation,
             scripts: req.scripts,
             activate: req.activate,
+            time: TimeBase { offset: req.time_offset_s, segment: req.segment },
             chunks: BTreeMap::new(),
             repeated: None,
             running: false,
@@ -852,14 +855,13 @@ impl Inner {
             return refuse(format!("resume chunk {i} is beyond the {} announced", req.chunks));
         }
         let first = req.chunks == 0;
-        let (restore, time) = if first {
-            (None, TimeBase::fresh(&*self.clock))
+        let time = j.time.clone();
+        let restore = if first {
+            None
         } else {
             // Copied, not taken: a start that fails leaves the chunks for a
             // repeated `run`.
-            let entries = j.chunks.values().flatten().cloned();
-            let (r, t) = restored(entries, &*self.clock);
-            (Some(r), t)
+            Some(restored(j.chunks.values().flatten().cloned()))
         };
         let segment = time.segment;
         self.sink.set_run(Some(RunCtx {
@@ -1248,12 +1250,9 @@ impl Inner {
 
 /// What a resume restores from the keyed map of its chunks (proposal 8):
 /// the active scripts, their fields, `every` timers and last runs, the
-/// variables, and the time base. `status/` and unknown keys are ignored.
-fn restored(entries: impl Iterator<Item = Entry>, clock: &dyn Clock) -> (RestoreData, TimeBase) {
+/// variables. `status/` and unknown keys are ignored.
+fn restored(entries: impl Iterator<Item = Entry>) -> RestoreData {
     let mut r = RestoreData::default();
-    let mut base = None;
-    let mut segment = None;
-    let mut continue_exp = None;
     let mut timers: BTreeMap<String, BTreeMap<String, TimerState>> = BTreeMap::new();
     for e in entries {
         let Some(v) = e.value else { continue };
@@ -1302,23 +1301,10 @@ fn restored(entries: impl Iterator<Item = Entry>, clock: &dyn Clock) -> (Restore
                 _ => continue,
             };
             r.last_runs.entry(s.to_string()).or_default().insert(h.to_string(), t);
-        } else if k == keys::RUN_TIME_BASE {
-            base = TimeBase::from_plain(&v);
-        } else if k == keys::RUN_SEGMENT {
-            if let PlainValue::Int(x) = v {
-                segment = u32::try_from(x).ok();
-            }
-        } else if k == keys::RUN_CONTINUE_EXP {
-            continue_exp = match v {
-                PlainValue::Float(x) => Some(x),
-                PlainValue::Int(x) => Some(x as f64),
-                _ => None,
-            };
         }
     }
     r.timers = timers.into_iter().map(|(s, t)| (s, t.into_values().collect())).collect();
-    let time = TimeBase::resumed(base, segment, continue_exp, clock);
-    (r, time)
+    r
 }
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {

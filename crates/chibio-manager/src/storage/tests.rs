@@ -73,15 +73,7 @@ fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, reco
             };
             Row {
                 seq: next + i as u64,
-                times: RowTimes {
-                    t_wall: r.t_wall,
-                    t_mono: 0,
-                    boot_id: "b".into(),
-                    t_exp: Some(r.t_exp),
-                    t_tentative: r.t_tentative,
-                    segment: Some(r.segment),
-                    slot: r.slot.map(|s| s.to_string()),
-                },
+                times: RowTimes { t_exp: Some(r.t_exp), slot: r.slot.map(|s| s.to_string()) },
                 body,
             }
         })
@@ -110,10 +102,8 @@ fn event(name: &str, t_exp: f64) -> Record {
         body: RecordBody::Event { event: name.into(), data: serde_json::json!({}) },
         source: "runtime".into(),
         slot: None,
-        t_wall: T0,
         t_exp,
-        t_tentative: false,
-        segment: 0,
+        t_real: None,
     }
 }
 
@@ -328,7 +318,7 @@ fn creation_copies_the_library_and_records_the_hashes() {
 // Corrections and CSV export
 // ---------------------------------------------------------------------------
 
-fn sample_at(seg: u32, tentative: bool, t_exp: f64, t_wall: i64, v: f64) -> Record {
+fn sample_at(t_exp: f64, v: f64) -> Record {
     Record {
         seq: 0,
         body: RecordBody::Sample {
@@ -336,10 +326,8 @@ fn sample_at(seg: u32, tentative: bool, t_exp: f64, t_wall: i64, v: f64) -> Reco
         },
         source: "cycle".into(),
         slot: Some(Slot::M2),
-        t_wall: EpochMs(t_wall),
         t_exp,
-        t_tentative: tentative,
-        segment: seg,
+        t_real: None,
     }
 }
 
@@ -352,15 +340,19 @@ fn csv_export() {
         [(dev("D1"), "Reactor, \"A\"".to_string()), (dev("D2"), "Reactor/A".to_string())].into();
     let e = s.create_experiment(&super::NewExperiment { reactor_names: names, ..super::NewExperiment::named("exp", T0, ClockTrust::Synced) }, &[library()], &chibio_script::library::undescribed).unwrap();
     s.set_current(&e.folder, T0).unwrap();
+    write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(3600.0, 0.5), event("start", 0.0)]);
+    // A reboot at 3600 s; its row anchored at T0 + 10 000 s.
+    let m = super::db::ManagerDb::open(&s.db_path(&e.folder)).unwrap();
+    let (row, _) = m.boot_row("boot-2").unwrap();
+    assert_eq!(row.exp, 3600.0);
+    super::db::ExperimentDb::open(&s.db_path(&e.folder)).unwrap().anchor(row.segment, EpochMs(T0.0 + 10_000_000)).unwrap();
     write_dev(
         &s,
         &e.folder,
         &dev("D1"),
         vec![
-            sample_at(0, false, 3600.0, T0.0, 0.5),
-            event("start", 0.0),
-            sample_at(1, true, 7200.0, T0.0 + 1000, 0.6),
-            sample_at(2, true, 9000.0, T0.0 + 2000, 0.7),
+            sample_at(7200.0, 0.6),
+            sample_at(9000.0, 0.7),
             Record {
                 seq: 0,
                 body: RecordBody::Sample {
@@ -372,14 +364,12 @@ fn csv_export() {
                 },
                 source: "manual".into(),
                 slot: None,
-                t_wall: EpochMs(T0.0 + 5000),
                 t_exp: 9200.0,
-                t_tentative: false,
-                segment: 2,
+                t_real: None,
             },
         ],
     );
-    write_dev(&s, &e.folder, &dev("D2"), vec![sample_at(0, false, 1.0, T0.0, 9.0)]);
+    write_dev(&s, &e.folder, &dev("D2"), vec![sample_at(1.0, 9.0)]);
     write_dev(&s, &e.folder, &dev("D3"), vec![]);
     let req = ExportRequest { experiment: None, devices: None };
     let res = export_csv(&s, &req).unwrap();
@@ -395,20 +385,19 @@ fn csv_export() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(
         lines[0],
-        "reactor,device_id,seq,time_utc,t_wall_ms,t_exp_s,t_exp_h,epoch,slot,source,cycle.od,hw.temp.ir,manual.note,x.flag"
+        "reactor,device_id,seq,time_utc,t_real_ms,t_exp_s,t_exp_h,slot,source,cycle.od,hw.temp.ir,manual.note,x.flag"
     );
     assert_eq!(lines.len(), 5, "{csv}");
     assert_eq!(
         lines[1],
-        format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T15:30:00.000Z,{},3600,1,0,M2,reactor,0.5,37,,", T0.0)
+        format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T16:30:00.000Z,{},3600,1,M2,reactor,0.5,37,,", T0.0 + 3_600_000)
     );
-    // seq 3 is in the tentative segment 1: an epoch of its own.
-    assert!(lines[2].contains(",D1,3,") && lines[2].contains(",7200,2,1,M2,"), "{}", lines[2]);
-    // seq 4 in the tentative segment 2: the next epoch.
-    assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:30:02.000Z,{},9000,", T0.0 + 2_000)), "{}", lines[3]);
-    assert!(lines[3].contains(",2,M2,reactor,0.7,37,,"));
+    // Both times: the real time from the anchored row of the second boot.
+    assert!(lines[2].contains(&format!(",D1,3,2026-12-08T19:16:40.000Z,{},7200,2,M2,", T0.0 + 13_600_000)), "{}", lines[2]);
+    assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T19:46:40.000Z,{},9000,", T0.0 + 15_400_000)), "{}", lines[3]);
+    assert!(lines[3].contains(",M2,reactor,0.7,37,,"));
     // History rows fill forward.
-    assert!(lines[4].ends_with(",0,,reactor,0.7,37,\"a,b\"\"c\",true"), "{}", lines[4]);
+    assert!(lines[4].ends_with(",,reactor,0.7,37,\"a,b\"\"c\",true"), "{}", lines[4]);
     // D3 has no data: header only. D2 uses the sanitised readable name plus the id.
     let d3 = fs::read_to_string(dir.join("D3.csv")).unwrap();
     assert_eq!(d3.lines().count(), 1);
@@ -432,7 +421,7 @@ fn csv_export_fills_forward_until_a_removal() {
     s.set_current(&e.folder, T0).unwrap();
     let row = |t_exp: f64, values: &[(&str, f64)]| Record {
         body: RecordBody::Sample { values: values.iter().map(|(k, v)| (k.to_string(), Value::Float(*v))).collect() },
-        ..sample_at(0, false, t_exp, T0.0, 0.0)
+        ..sample_at(t_exp, 0.0)
     };
     write_dev_removing(
         &s,
@@ -468,7 +457,7 @@ fn an_experiment_is_deleted_with_its_data() {
     let mut folders = Vec::new();
     for name in ["keep", "drop"] {
         let e = s.create_experiment(&super::NewExperiment::named(name, T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
-        write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);
+        write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(1.0, 0.5)]);
         export_csv(&s, &ExportRequest { experiment: Some(e.folder.clone()), devices: None }).unwrap();
         folders.push(e.folder);
     }
@@ -494,7 +483,7 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     let e = s.create_experiment(&super::NewExperiment::named("exp", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(e.notes, "");
     s.set_current(&e.folder, T0).unwrap();
-    write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(0, false, 1.0, T0.0, 0.5)]);
+    write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(1.0, 0.5)]);
 
     let n = s.set_notes(&e.folder, "strain A\nOD target 0.4 \u{fc}").unwrap();
     assert_eq!(n.notes, "strain A\nOD target 0.4 \u{fc}");

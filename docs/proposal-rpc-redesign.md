@@ -314,7 +314,7 @@ All integers little-endian.
 | `command` | u16 | method id within the service |
 | `sender` | u32 | the sender's pid, for logs; checked against `SO_PEERCRED` |
 | `request_id` | u64 | chosen by the client, unique per connection; 0 for one-way |
-| `deadline` | i64 | absolute `CLOCK_MONOTONIC` time in ns; 0 = none |
+| `deadline` | i64 | absolute `CLOCK_BOOTTIME` time in ns; 0 = none |
 | `data_len` | u32 | body length |
 | `data` | bytes | MessagePack of the argument tuple |
 
@@ -334,7 +334,7 @@ All integers little-endian.
 * **The absolute deadline** keeps a switch-on from running after its
   caller gave up (design.md §3.2). A relative deadline rebuilt on
   arrival becomes fresh again when the request waited in a socket buffer;
-  `CLOCK_MONOTONIC` is the same for every process on the machine, so an
+  `CLOCK_BOOTTIME` is the same for every process on the machine, so an
   absolute one can't. Each side reads it with its own `clock_gettime`.
   The outside clients put the same absolute deadline into their tarpc
   requests (4.7), so a stalled manager can't make it fresh either.
@@ -689,28 +689,26 @@ version per key.
   the old incarnation that were never committed are given again; the
   `Reset` item (5.2) is all the handling this needs.
 * **The datalogger stamps the times**: every event and every checkpoint
-  gets the wall time and the monotonic time at which the datalogger
-  reads it from the connection, also when it is then held. Everything
-  else is resolved when the item is applied: its `seq`, and the
-  experiment, the segment, the slot and the time base from the device's
-  state as it stands then (pending updates included), so an event
-  belongs to the experiment its device's `run/experiment` names at that
-  point of the stream. The experiment time is computed from the
-  monotonic stamp and that time base (below).
-  The wall time is tentative while the supervisor's `system/time` says
-  the clock isn't trusted, and until the first system state after the
-  datalogger's start says anything. A timestamp is late by the time the
+  gets the boot time (`CLOCK_BOOTTIME`) at which the datalogger reads it
+  from the connection, also when it is then held. Everything else is
+  resolved when the item is applied: its `seq`, and the experiment and
+  the slot from the device's state as it stands then (pending updates
+  included), so an event belongs to the experiment its device's
+  `run/experiment` names at that point of the stream. Its experiment
+  time is the boot time plus the offset of the current boot's row of the
+  experiment's time base (design.md 8.1); only experiment time is stored
+  and sent on. A timestamp is late by the time the
   item waited in the socket buffer, normally milliseconds; a datalogger
   starved of CPU by the RT processes (up to the 60 s of 4.5) stamps that
   much late. Accepted: the history's resolution is one checkpoint
   anyway, and control uses the reactor's own monotonic clock.
-* **Tentative wall times are corrected** once the clock is trusted, as
-  far as is cheap: each record and each `state_commits` row keeps its
-  monotonic stamp and the boot ID, so when `system/time` turns trusted
-  the datalogger rewrites the tentative wall times of the current boot
-  from the trusted wall clock and the monotonic stamps, and clears their
-  flag. Rows of an earlier boot (a reboot without a trusted clock) stay
-  tentative. Experiment time is never corrected.
+* **Real time comes from the time base**: the datalogger anchors the
+  current boot's row of the experiment's `time_base` (its real time,
+  projected back to the row's instant) when the clock becomes trusted and
+  whenever it is set while trusted; the manager translates experiment
+  time into real time for its clients (design.md 8.4). Experiment time
+  is never corrected. (This replaced the tentative wall times and their
+  correction, 2026-12-17.)
 
 **A reactor's state is a set of keys**, each with one value, on the
 wire, in the datalogger, in the database and in the manager:
@@ -719,7 +717,7 @@ wire, in the datalogger, in the database and in the manager:
 |---|---|
 | `var/<name>` | a declared variable |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/…` | the run part: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base` (the experiment time at a monotonic instant, and the boot ID), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and SHA-256, set at a first start: the run configuration); `run/continue_exp` only in resume chunks (6.4) |
+| `run/…` | the run part: `run/experiment`, `run/generation`, `run/slot`, `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and SHA-256, set at a first start: the run configuration). The time base is not a key any more: the manager sends its offset with `join` (design.md 8.1) |
 | `status/…` | the reactor's status, one key per part; shown, never resumed |
 
 * **An entry** is a key, a value or none, its version and optional
@@ -917,12 +915,11 @@ only into the open experiment that `run/experiment` names ("At each
 commit", below), and the history rows take their segment and slot from
 there.
 
-**The time base.** `run/time_base` holds the reactor's experiment time
-at one monotonic instant and the boot ID (8). The monotonic clock is the
-same in every process of one boot, so the datalogger computes an item's
-experiment time as the base's plus the monotonic time since its instant;
-its wall time is the datalogger's own clock. An idle reactor has no time
-base: its items get wall and monotonic time only.
+**The time base.** (Superseded 2026-12-17 by the experiment-wide time base, design.md 8.) Experiment time is the experiment's:
+the table `time_base` holds one row per boot; within a boot it is
+`CLOCK_BOOTTIME` plus the row's offset, which the manager sends each
+reactor with `join` and the datalogger reads from the database. An idle
+reactor's items get no experiment time.
 
 **Commit checkpoints commit the device's state as it is at that
 point.** The reactor sets `commit` at `run` (first start or resume),
@@ -1005,9 +1002,8 @@ connection, `flush`) it writes, per device whose consistent state's
 `run/experiment` names the open experiment, the consistent state's
 changed keys into the `state` table and deletes its removed keys, in the
 same transaction as the events and history rows received up to the last
-checkpoint; the highest `seq` among them, the checkpoint's stamps (wall,
-monotonic, boot ID, experiment time, tentative) and the time written go
-into the device's row of `state_commits`.
+checkpoint; the highest `seq` among them and the checkpoint's
+experiment time go into the device's row of `state_commits`.
 * At the first write after `run/generation` changes (a new join; also
   from unknown, after the datalogger's start) it replaces all the
   device's rows, so no key of an earlier join stays behind.
@@ -1049,9 +1045,9 @@ are lost.
 
 **The tables:** `state (dev, key, value, meta)`, one row per key;
 `value` holds scalars as SQLite values and arrays and maps as JSON text;
-`meta` the key's metadata as JSON. `state_commits (dev, seq, t_wall,
-t_mono, boot_id, t_exp, t_tentative, written_at)`; `records` also keep
-`t_mono` and `boot_id`, for the wall-time correction. History is in
+`meta` the key's metadata as JSON. `state_commits (dev, seq, t_exp)`;
+`records` hold experiment time only, `time_base` the experiment's time
+base (design.md 8.1). History is in
 `records` and `sample_values`, for declared variables marked `record`
 only and only when they change, so the tables aren't bloated;
 `sample_values` has an index on `(dev, var, seq)` for filling forward.
@@ -1478,14 +1474,11 @@ to `flush`; that also commits the crashed process's last (commit)
 checkpoint, read off its connections first. Then it reads the device's
 rows of the `state` table (the `var/`, `script/` and `run/` keys; not
 `status/`) and sends them as resume chunks (8): plain slices of entries,
-in key order, each below `MAX_MESSAGE`, split only between entries. If
-the stored `run/time_base` names another boot than the current one, it
-adds `run/continue_exp`, the experiment time to continue from, from the
-datalogger's stamps of the device's last committed checkpoint (in
-`state_commits`): that experiment time plus the wall-clock time since
-its wall time if the clock is trusted now (asked with the supervisor's
-`time_status`, a direct call) and the stamp wasn't tentative; else that
-experiment time, the downtime counting as 0. A reactor crash loses only
+in key order, each below `MAX_MESSAGE`, split only between entries. The
+first resume of a boot writes the boot's row of the time base first
+(experiment time continues from the highest stored, the downtime not
+counted) and opens the experiment in the datalogger again; every `join`
+carries the row's offset (design.md 8.1). A reactor crash loses only
 the updates after its last checkpoint (5.1); a datalogger crash at most
 one commit interval, and a script deactivated after the last commit is
 active again. If the datalogger is down the `flush` fails; the manager
@@ -1723,8 +1716,10 @@ reactor holds is refused, so a delayed message from an earlier join, or
 from a manager before its restart, can't act.
 
 **Experiment time** is the reactor's `now()` and the time of its timers,
-on `CLOCK_MONOTONIC`; the reactor has no wall clock and no clock trust
-(scripts get `now()` only, controlscripts.md 5.1). A first start sets
+on `CLOCK_BOOTTIME`; the reactor has no wall clock and no clock trust
+(scripts get `now()` only, controlscripts.md 5.1). (Superseded
+2026-12-17: experiment time is the experiment's, from the offset the
+manager sends with `join`; design.md 8.1.) A first start sets
 `run/time_base` to experiment time 0 at the current monotonic instant
 and boot, segment 0. A resume within the same boot (the stored base
 names the current boot ID) keeps the stored base, so experiment time
@@ -2378,7 +2373,7 @@ supervised child with `ping`.
 * `set_value` on any key but the actuator variables and keys with
   nothing behind them (5.1).
 * Script time (controlscripts.md 5.1, 8 here): the runtime gives scripts
-  `now()` only, experiment time on `CLOCK_MONOTONIC` from
+  `now()` only, experiment time on `CLOCK_BOOTTIME` from
   `run/time_base`. Phase A's `wall_now()`, `clock_confirmed()` and
   `info.dt_reliable` go, and with them the reactor's wall clock, its
   clock trust (its `time_status` polling), its segment decision by clock

@@ -132,7 +132,6 @@ pub fn time(trust: ClockTrust) -> TimeStatus {
         trust,
         now: EpochMs::from_system_time(std::time::SystemTime::now()),
         unconfirmed_since: None,
-        newest_commit_wall: None,
         ntp_synchronized: trust == ClockTrust::Synced,
         last_confirmation: None,
     }

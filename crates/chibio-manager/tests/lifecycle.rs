@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use chibio_api::control::*;
 use chibio_api::ids::*;
 use chibio_api::vars::*;
-use chibio_api::stream::{CheckpointArgs, Entry, PlainValue, keys};
+use chibio_api::stream::{CheckpointArgs, Entry, EventRecord, PlainValue, keys};
 use chibio_api::time::ClockTrust;
-use chibio_clock::{Clock, SystemClock};
+use chibio_clock::{Clock, EpochMs, SystemClock};
 use chibio_cq::services::datalogger::{self as dl_wire, Batch, DataStream, DataStreamOptions, DataloggerClient};
 use chibio_cq::services::reactor as reactor_wire;
 use chibio_datalogger::{Datalogger, DataloggerConfig};
@@ -281,18 +281,6 @@ impl Rig {
 
     /// What a reactor in `folder` sent last: its run keys, `entries`, and
     /// a commit checkpoint; then its process dies (the connection ends).
-    /// The supervisor's `system/time`: whether the datalogger's rows are
-    /// tentative from now on. The stream stays connected.
-    fn system_time(&self, trusted: bool) -> DataStream {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.h.dir.path()), "supervisor", false);
-        o.connect_interval = Duration::ZERO;
-        let s = DataStream::new(o);
-        let v = PlainValue::Map([("trusted".to_string(), PlainValue::Bool(trusted))].into());
-        s.send("time", Batch::default(), &mut || vec![Entry::set("system/time", v.clone()).at(1)]);
-        DataloggerClient::new(dl_wire::ext_socket_path(self.h.dir.path()), "test").flush().unwrap();
-        s
-    }
-
     fn reactor_sent(&self, d: &DeviceId, folder: &str, generation: u64, entries: Vec<Entry>) {
         send_state(self.h.dir.path(), d, folder, generation, entries);
     }
@@ -301,26 +289,21 @@ impl Rig {
 /// What a reactor in `folder` sends: its run keys (with `run/joined`: it
 /// joined), `entries`, and a commit checkpoint; then its connection ends.
 fn send_state(dir: &Path, d: &DeviceId, folder: &str, generation: u64, entries: Vec<Entry>) {
+    send_state_with(dir, d, folder, generation, entries, Vec::new());
+}
+
+/// The same with events.
+fn send_state_with(dir: &Path, d: &DeviceId, folder: &str, generation: u64, entries: Vec<Entry>, events: Vec<EventRecord>) {
     let mut o = DataStreamOptions::new(dl_wire::socket_path(dir), format!("reactor-{d}"), true);
     o.connect_interval = Duration::ZERO;
     let s = DataStream::new(o);
-    let clock = SystemClock;
-    let tb = PlainValue::Map(
-        [
-            ("exp".to_string(), PlainValue::Float(100.0)),
-            ("mono_ns".to_string(), PlainValue::Int(clock.mono_ns())),
-            ("boot_id".to_string(), PlainValue::from(chibio_clock::boot_id())),
-        ]
-        .into(),
-    );
     let mut full = vec![
         Entry::set(keys::RUN_EXPERIMENT, folder.to_string()).at(1),
         Entry::set(keys::RUN_GENERATION, generation as i64).at(2),
-        Entry::set(keys::RUN_TIME_BASE, tb).at(3),
         Entry::set(keys::RUN_JOINED, true).at(4),
     ];
     full.extend(entries.into_iter().enumerate().map(|(i, e)| e.at(10 + i as u64)));
-    let b = Batch { checkpoint: Some(CheckpointArgs { commit: true, sync: false }), ..Batch::default() };
+    let b = Batch { events, checkpoint: Some(CheckpointArgs { commit: true, sync: false }), ..Batch::default() };
     s.send("coordinator", b, &mut || full.clone());
     // The datalogger may be down (a test stops it): then nothing is stored.
     let _ = DataloggerClient::new(dl_wire::ext_socket_path(dir), "test").flush();
@@ -414,7 +397,15 @@ fn joins_resumes_and_the_end() {
     }
     let st = resumed(&r0);
     assert_eq!(st.get("var/thermostat.target"), Some(&PlainValue::Float(33.5)), "{st:?}");
-    assert!(!st.contains_key(keys::RUN_CONTINUE_EXP), "same boot: no continue_exp");
+    {
+        // The same boot: the same time base row (the creation's).
+        let s = r0.st();
+        assert_eq!((s.joins[0].segment, s.joins[1].segment), (0, 0));
+        assert_eq!(s.joins[0].time_offset_s, s.joins[1].time_offset_s);
+        let tb = chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().time_base().unwrap();
+        assert_eq!(tb.rows.len(), 1);
+        assert_eq!(tb.rows[0].offset(), s.joins[0].time_offset_s);
+    }
 
     // M2 killed mid-resume (its new process loaded, not running) while the
     // manager is down: at the manager's start it gets stop + a fresh join;
@@ -453,44 +444,136 @@ fn joins_resumes_and_the_end() {
     rig.stop_manager();
 }
 
-/// A resume with another boot ID continues the experiment time: the last
-/// committed `t_exp` plus the wall-clock downtime while the clock is
-/// trusted, plus 0 while it is not.
+/// The first resume after a reboot (another boot ID) writes the boot's
+/// `time_base` row before the reactor starts: the next segment, at the
+/// highest experiment time stored, floating; the join carries its offset.
+/// The creation's row stays as it is.
 #[test]
 fn a_resume_after_a_reboot_continues_the_experiment_time() {
-    // (the supervisor's trust now, the trust at the commit, + downtime?)
-    for (trust, committed_trusted, plus_downtime) in [
-        (ClockTrust::Synced, true, true),
-        (ClockTrust::Synced, false, false),
-        (ClockTrust::Unconfirmed, true, false),
-    ] {
-        let mut rig = Rig::new();
-        rig.start_manager(Some("another-boot"));
-        let r0 = rig.r(&m0()).clone();
-        rig.present(&m0());
-        let e = rig.create(&[m0()]);
-        wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
-        let j = r0.st().joins[0].clone();
-        let _sys = rig.system_time(committed_trusted);
-        rig.reactor_sent(&m0(), &e.file.folder, j.generation, config_entries(&j));
-        let read = || chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().state_commit(&m0()).unwrap();
-        wait_for("the state's commit", || read().is_some());
-        let commit = read().unwrap();
-        let t_exp = commit.t_exp.expect("t_exp of the commit");
-        assert_eq!(commit.t_tentative, !committed_trusted);
-        std::thread::sleep(Duration::from_millis(300));
-        *rig.sup.trust.lock().unwrap() = Some(trust);
-        r0.restart();
-        rig.present(&m0());
-        wait_for("M0 resumed", || r0.phase() == LifecyclePhase::Running && r0.st().joins.len() == 2);
-        let PlainValue::Float(cont) = resumed(&r0)[keys::RUN_CONTINUE_EXP] else { panic!("continue_exp") };
-        if plus_downtime {
-            assert!(cont >= t_exp + 0.25 && cont < t_exp + 5.0, "{cont} vs {t_exp}");
-        } else {
-            assert_eq!(cont, t_exp);
-        }
-        rig.stop_manager();
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    let e = rig.create(&[m0()]);
+    wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
+    let j = r0.st().joins[0].clone();
+    assert_eq!(j.segment, 0);
+    rig.reactor_sent(&m0(), &e.file.folder, j.generation, config_entries(&j));
+    let db = || chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap();
+    wait_for("the state's commit", || db().state_commit(&m0()).unwrap().is_some());
+    let t_exp = db().state_commit(&m0()).unwrap().unwrap().t_exp.expect("t_exp of the commit");
+    let first = db().time_base().unwrap().rows[0].clone();
+    assert!(first.real.is_some(), "the creation's row is anchored");
+    // The reboot: a new manager in another boot; the reactor comes back.
+    rig.stop_manager();
+    rig.start_manager(Some("another-boot"));
+    r0.restart();
+    rig.present(&m0());
+    wait_for("M0 resumed", || r0.phase() == LifecyclePhase::Running && r0.st().joins.len() == 2);
+    let j = r0.st().joins[1].clone();
+    let tb = db().time_base().unwrap();
+    assert_eq!(tb.rows.len(), 2);
+    assert_eq!(tb.rows[0], first, "an old row is never touched");
+    let row = &tb.rows[1];
+    assert_eq!((row.segment, row.exp, row.boot, row.real, row.boot_id.as_str()), (1, t_exp, 0.0, None, "another-boot"));
+    assert_eq!((j.segment, j.time_offset_s), (1, t_exp));
+    // A second resume in the same boot: the same row.
+    r0.restart();
+    rig.present(&m0());
+    wait_for("M0 resumed again", || r0.phase() == LifecyclePhase::Running && r0.st().joins.len() == 3);
+    assert_eq!(r0.st().joins[2].time_offset_s, t_exp);
+    assert_eq!(db().time_base().unwrap().rows.len(), 2);
+    rig.stop_manager();
+}
+
+/// `create_experiment` needs a trusted clock: refused without one and
+/// without a time; with the client's time (the web UI's browser time) the
+/// supervisor sets the clock and confirms it first. A trusted clock is
+/// not set.
+#[test]
+fn create_needs_a_trusted_clock_or_a_time_to_set_it_to() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    *rig.sup.trust.lock().unwrap() = Some(ClockTrust::Unconfirmed);
+    let req = |t: Option<EpochMs>| CreateExperiment { name: "x".into(), confirm_time: t, default_config: None, members: vec![] };
+    assert!(matches!(rig.c().create_experiment(req(None)), Err(ControlError::ClockUnconfirmed)));
+    assert!(rig.c().current_experiment().unwrap().is_none());
+    let t = EpochMs(1_796_743_800_000);
+    let e = rig.c().create_experiment(req(Some(t))).unwrap();
+    assert!(rig.sup.beh.calls().contains(&format!("confirm_time {t:?}")));
+    assert_eq!(e.file.created_clock, ClockTrust::UserConfirmed);
+    let tb = chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().time_base().unwrap();
+    assert_eq!(tb.rows.len(), 1);
+    assert!(tb.rows[0].real.is_some() && tb.rows[0].exp == 0.0);
+    rig.c().end_experiment().unwrap();
+    let n = rig.sup.beh.calls().iter().filter(|c| c.starts_with("confirm_time")).count();
+    rig.c().create_experiment(req(Some(t))).unwrap();
+    assert_eq!(rig.sup.beh.calls().iter().filter(|c| c.starts_with("confirm_time")).count(), n, "trusted: not set");
+    rig.stop_manager();
+}
+
+/// Every time the manager hands out carries both times: experiment time
+/// and the real time of the experiment's time base (the creation's row:
+/// created + t_exp).
+#[test]
+fn replies_carry_experiment_and_real_time() {
+    use chibio_api::stream::{KeyKind, Meta};
+    use chibio_api::watch::{WatchCursor, WatchItem, WatchReply};
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    let e = rig.create(&[m0()]);
+    wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
+    let j = r0.st().joins[0].clone();
+    let mut var = Entry::set("var/thermostat.target", 33.5);
+    var.meta = Some(Meta { record: true, ..Meta::new(KeyKind::Output { persist: true }) });
+    let ev = EventRecord::immediate("test", "hello", serde_json::json!({}));
+    let mut entries = config_entries(&j);
+    entries.push(var);
+    send_state_with(rig.h.dir.path(), &m0(), &e.file.folder, j.generation, entries, vec![ev]);
+    let tb = chibio_store_read::DbReader::open(Path::new(&e.db_path)).unwrap().time_base().unwrap();
+    let created = tb.rows[0].real.unwrap();
+    let real = |t: f64| EpochMs(created.0 + (t * 1000.0).round() as i64);
+    // records
+    let q = RecordQuery { limit: 100, ..RecordQuery::default() };
+    let page = rig.c().records(m0(), None, q).unwrap();
+    assert!(page.records.len() >= 2, "{page:?}");
+    for r in &page.records {
+        assert!(r.t_exp > 0.0, "{r:?}");
+        assert_eq!(r.t_real, Some(real(r.t_exp)), "{r:?}");
     }
+    // history
+    let q = HistoryQuery { names: vec!["thermostat.target".into()], ..HistoryQuery::default() };
+    let h = rig.c().history(m0(), None, q, None).unwrap();
+    let points = &h.range.series[0].points;
+    assert!(!points.is_empty());
+    for p in points {
+        assert_eq!(p.t_real, Some(real(p.t_exp)), "{p:?}");
+    }
+    // experiment_state
+    let st = rig.c().experiment_state(None).unwrap();
+    let saved = st.reactors.iter().find(|r| r.device == m0()).unwrap();
+    let at = saved.saved_at_exp.expect("saved_at_exp");
+    assert_eq!(saved.saved_at, Some(real(at)));
+    // watch: the device's state and its records
+    let mut seen_state = false;
+    wait_for("the state in the watch", || {
+        let WatchReply::Items { items, .. } = rig.c().watch_next(WatchCursor::default(), vec![], Duration::from_millis(500)).unwrap() else {
+            return false;
+        };
+        for it in &items {
+            if let WatchItem::State(s) = it
+                && s.device == m0()
+                && let Some(t) = s.t_exp
+            {
+                assert_eq!(s.t_real, Some(real(t)), "{s:?}");
+                seen_state = true;
+            }
+        }
+        seen_state
+    });
+    rig.stop_manager();
 }
 
 /// The datalogger down: the join's flush is retried with back-off (shown

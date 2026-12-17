@@ -76,13 +76,21 @@ impl Rig {
 
     /// The supervisor's `system/time` (as `hello` + `value` on conn 99).
     pub fn system_time(&self, version: u64, trusted: bool) {
-        let (_, so) = self.ds.hello(99, "supervisor/time", 5);
-        if so {
-            self.ds.start_over(99);
-        }
-        let t: BTreeMap<String, PlainValue> = [("trusted".to_string(), PlainValue::Bool(trusted))].into();
-        self.ds.value(99, ValueBatch { entries: vec![Entry::set("system/time", PlainValue::Map(t)).at(version)] });
+        system_time(&self.ds, version, trusted);
     }
+}
+
+/// The supervisor's `system/time` to `ds` (as `hello` + `value` on conn 99).
+pub(crate) fn system_time(ds: &Datalogger, version: u64, trusted: bool) {
+    let (_, so) = ds.hello(99, "supervisor/time", 5);
+    if so {
+        ds.start_over(99);
+    }
+    let t: BTreeMap<String, PlainValue> = [("trusted".to_string(), PlainValue::Bool(trusted))].into();
+    ds.value(99, ValueBatch { entries: vec![Entry::set("system/time", PlainValue::Map(t)).at(version)] });
+}
+
+impl Rig {
 
     pub fn reader(&self) -> chibio_store_read::DbReader {
         chibio_store_read::DbReader::open(&self.ds.config().db_path(&self.folder)).unwrap()
@@ -553,33 +561,86 @@ fn a_new_row_under_a_trusted_clock_is_anchored_at_once() {
     assert_eq!(rig.time_base()[1].real, Some(EpochMs(wall.0 - 7_000)));
 }
 
-/// The real thing: the `timerfd` notices a setting of `CLOCK_REALTIME`.
-/// Sets the clock (needs root, changes the system clock: run on the device
-/// only, `--ignored`; see docs/FAULT-TEST-PLAN.md, "Clock settings"). The
-/// clock is set 5 s forward and back again; afterwards NTP is restarted.
+/// The device check of anchoring: a real datalogger on the system clock
+/// with its clock watch (`timerfd`, `TFD_TIMER_CANCEL_ON_SET`), an
+/// experiment created now, the clock trusted. The system clock is set 5 s
+/// forward with `date -s`, then back; each time the current boot's row of
+/// the time base must get a new real time, projected back to its instant:
+/// `real = wall_now - (boot_now - row.boot)`.
+///
+/// Sets the system clock and stops systemd-timesyncd meanwhile (root): on
+/// the device only, `--ignored` (docs/FAULT-TEST-PLAN.md has no entry; the
+/// coordinator's device agent runs it). At the end, also on a failure,
+/// timesyncd is started again and NTP switched on; `timedatectl` then
+/// reports whether the clock is synchronised again.
 #[test]
-#[ignore = "sets the system clock (root): run on the device"]
-fn the_clock_watch_notices_a_setting_of_the_system_clock() {
+#[ignore = "sets the system clock and stops timesyncd (root): run on the device"]
+fn a_setting_of_the_system_clock_re_anchors_the_current_row() {
+    use std::process::Command;
+    use std::time::Duration;
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("systemctl").args(["restart", "systemd-timesyncd"]).status();
+            let _ = Command::new("systemctl").args(["start", "systemd-timesyncd"]).status();
+            let _ = Command::new("timedatectl").args(["set-ntp", "true"]).status();
+            // (timesyncd needs a moment for its first sync.)
+            for _ in 0..30 {
+                let synced = Command::new("timedatectl")
+                    .args(["show", "-p", "NTPSynchronized", "--value"])
+                    .output()
+                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
+                if synced {
+                    eprintln!("NTP synchronised again");
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            eprintln!("WARNING: NTP not synchronised 30 s after the test: check `timedatectl`");
         }
     }
     let _restore = Restore;
-    let w = crate::clockwatch::ClockSetWatch::new().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while w.wait().is_ok() {
-            if tx.send(()).is_err() {
-                return;
+    assert!(Command::new("systemctl").args(["stop", "systemd-timesyncd"]).status().unwrap().success(), "stopping timesyncd");
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = chibio_clock::SystemClock::shared();
+    let cfg = DataloggerConfig::new(tmp.path());
+    let folder = meta().folder;
+    let p = cfg.db_path(&folder);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let start = TimeBaseRow {
+        segment: 0,
+        exp: 0.0,
+        boot: clock.boot_ns() as f64 / 1e9,
+        real: Some(clock.wall()),
+        boot_id: clock.boot_id(),
+    };
+    drop(ManagerDb::create(&p, &meta(), &start, &script_files(), &[]).unwrap());
+    let ds = Datalogger::new(clock.clone(), cfg);
+    ds.open_experiment(&folder).unwrap();
+    ds.spawn_clock_watch();
+    system_time(&ds, 1, true);
+    ds.commit_now().unwrap();
+    let row = || chibio_store_read::DbReader::open(&p).unwrap().time_base().unwrap().rows[0].clone();
+    let mut prev = row().real.unwrap();
+    eprintln!("row 0: boot {:.3} s, real {}", start.boot, prev.0);
+    for (step, delta_ms) in [("5 seconds", 5000i64), ("5 seconds ago", -5000)] {
+        let ok = Command::new("date").args(["-s", step]).status().unwrap().success();
+        assert!(ok, "date -s {step:?}");
+        let mut got = None;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            ds.commit_now().unwrap();
+            let real = row().real.unwrap();
+            if real != prev {
+                got = Some(real);
+                break;
             }
         }
-    });
-    for step in ["+5 seconds", "-5 seconds"] {
-        let ok = std::process::Command::new("date").args(["-s", step]).status().unwrap().success();
-        assert!(ok, "date -s {step}");
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the setting was noticed");
+        let real = got.unwrap_or_else(|| panic!("the row's real time was not rewritten after date -s {step:?}"));
+        let want = clock.wall().0 - ((clock.boot_ns() as f64 / 1e9 - start.boot) * 1000.0).round() as i64;
+        eprintln!("date -s {step:?}: real {} (was {}, {:+} ms), back-projected now {want}", real.0, prev.0, real.0 - prev.0);
+        assert!((real.0 - want).abs() < 300, "back-projected from boot time: {} vs {want}", real.0);
+        assert!((real.0 - prev.0 - delta_ms).abs() < 1000, "moved with the clock: {:+} ms", real.0 - prev.0);
+        prev = real;
     }
 }
 

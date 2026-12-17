@@ -1,4 +1,4 @@
-// A uPlot line chart over rows [{t (h), values, tent}], with series
+// A uPlot line chart over rows [{t (h), values}], with series
 // given as {name: variable name, label, color}.
 
 import { html, useRef, useEffect, useMemo, useState } from '../lib.js';

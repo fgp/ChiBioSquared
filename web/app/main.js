@@ -34,7 +34,7 @@ function ClockState() {
   if (!t) return null;
   if (t.trust === 'unconfirmed') {
     return html`<button class="btn warn small" onClick=${confirmTimeDialog}
-        title="The device clock is not trusted: data times are provisional until it is confirmed.">
+        title="The device clock is not synchronised: the real times of the data are not known until it is (or confirmed).">
       Clock unconfirmed — confirm</button>`;
   }
   const label = t.trust === 'synced' ? 'Clock synced' : 'Clock confirmed';

@@ -19,9 +19,8 @@ function buildRows(hist, updates, names, from, to) {
   for (const s of hist.series) {
     for (const p of s.points) {
       let row = byT.get(p.t_exp);
-      if (!row) byT.set(p.t_exp, (row = { t: p.t_exp / 3600, values: {}, tent: false }));
+      if (!row) byT.set(p.t_exp, (row = { t: p.t_exp / 3600, values: {} }));
       row.values[s.name] = p.mean;
-      if (p.tentative) row.tent = true;
     }
   }
   const rows = [...byT.values()].sort((x, y) => x.t - y.t);
@@ -31,7 +30,7 @@ function buildRows(hist, updates, names, from, to) {
     if (u.seq <= hist.last_seq || !want.has(u.name) || typeof u.value !== 'number') continue;
     if (u.t_exp < from || u.t_exp > to) continue;
     // Values recorded together (one sample record) share a row.
-    if (!row || row.seq !== u.seq) rows.push((row = { t: u.t_exp / 3600, values: {}, tent: !!u.t_tentative, seq: u.seq }));
+    if (!row || row.seq !== u.seq) rows.push((row = { t: u.t_exp / 3600, values: {}, seq: u.seq }));
     row.values[u.name] = u.value;
   }
   return rows;
@@ -123,7 +122,6 @@ export function Dashboard({ r }) {
   if (seen.current.key !== seenKey) seen.current = { key: seenKey, names: new Set() };
   noteSeen(seen.current.names, rows);
   const charts = all.map((c) => ({ ...c, series: c.series.filter((s) => seen.current.names.has(s.name)) })).filter((c) => c.series.length);
-  const tentative = rows.some((x) => x.tent);
   const onZoom = (a, b) => { if (b - a > 1 / 3600) setZoom([a * 3600, b * 3600]); };
 
   const ti = latest(r, 'hw.temp.internal');
@@ -139,7 +137,6 @@ export function Dashboard({ r }) {
       <${Metric} label="Experiment time" value=${t == null ? '–' : duration(t)} />
     </div></div>
     <${ControllerStates} r=${r} />
-    ${tentative && html`<${Banner} tone="warn">Some times are provisional: the clock was not confirmed. They are corrected once it is.<//>`}
     <div class="row rp-range">
       ${RANGES.map(([k, label]) => html`<button key=${k} class=${'btn' + (k === rangeKey ? ' primary' : '')} onClick=${() => { setRangeKey(k); setZoom(null); }}>${label}</button>`)}
       ${zoom && html`<button class="btn" onClick=${() => setZoom(null)}>Reset zoom</button>`}

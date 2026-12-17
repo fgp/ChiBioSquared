@@ -54,7 +54,7 @@ fn the_view_with_history_and_events_reaches_the_database() {
     assert!(st.contains_key("run/active/probe"));
     assert_eq!(st["var/probe.n"], PlainValue::Int(4), "{st:?}");
     assert_eq!(st["script/probe/n"], PlainValue::Int(4));
-    assert!(st.contains_key(keys::RUN_TIME_BASE) && st.contains_key("run/timer/probe/tick"));
+    assert!(st.contains_key("run/timer/probe/tick"));
     assert!(st.keys().any(|k| k.starts_with("status/")));
     // The first checkpoint writes every `record` variable (the default 0),
     // then one history row per change of `probe.n` (runs at 0, 60, 120,

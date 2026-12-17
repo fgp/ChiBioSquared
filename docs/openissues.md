@@ -297,14 +297,6 @@ blocks the `sup-time` thread for good (clock trust is no longer updated);
 nothing else waits for that lock. Only when the flag file is absent.
 (Concurrency review C17 / timing review T33, 2026-12-09.)
 
-### Supervisor: the newest commit time comes from file times
-The clock trust compares the wall clock with the newest commit of all
-experiments, which the supervisor reads from the database files'
-modification times (`newest_commit_wall` in
-`crates/chibio-supervisor/src/supervisor.rs`), not from the data. A copied
-or touched file, or a file system that rounds its times, shifts it.
-(Review of the manager and datalogger split, 2026-12-16.)
-
 ## Web service and UI
 
 ### Web UI: a failed history load is not retried
