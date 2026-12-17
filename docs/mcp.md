@@ -186,10 +186,7 @@ Not possible, by design: an experiment runs the copies made at its
 creation ("create a new experiment to use it", usermanual 4.1), and a
 reactor's scripts are fixed when it joins. For the agent this means the
 loop is: write, validate, test on the simulator, then use it in the next
-experiment. Changing that (adding a script to the current experiment's
-copy under a new path and attaching it to a reactor that has joined) is
-a change to the experiment and reactor lifecycle, a separate proposal,
-not part of this one (7.4).
+experiment. The MCP server follows whatever the backend allows here.
 
 ## 5. Safety and permissions
 
@@ -284,8 +281,6 @@ the two apart.
 ## 7. Decisions still open
 
 1. Authentication for the web UI and MCP together (5.4).
-2. New scripts in a running experiment (4.4): leave as is, or a separate
-   proposal?
-3. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
+2. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
    for deletion?
-4. New dependencies `rmcp` and `schemars`, pinned.
+3. New dependencies `rmcp` and `schemars`, pinned.
