@@ -57,7 +57,7 @@ threads, an estimated 3–6 MB RSS (to be measured). The binary is
 estimated at 4–5 MB stripped (`chibioctl` with the same clients is 4.1
 MB, `chibio-web` 4.1 MB; rmcp, schemars and axum's HTTP stack are mostly
 shared with what these already link). The script test (4.3) adds
-`chibio-script-test`, 8 MB, if it runs on the device. Calls go through the
+`chibio-script-test`, 8 MB. Calls go through the
 manager's limits (32 in flight per connection); `chibio-mcp` keeps its own
 connections, so an agent cannot crowd out the web UI.
 
@@ -154,18 +154,16 @@ does this today on the development machine, through
 `chibio-script-test`: the whole reactor runtime on the simulator, in
 virtual time. A tool `test_script(path, sim_duration, with_std, lib[],
 init{}, temp, seed)` would run it on a library script and return its
-records, failures, final exports and log lines. Where it runs is a
-decision (7.3):
-
-* **On the device**, as a child of `chibio-mcp`, one at a time, at the
-  lowest CPU priority (`nice 19`, `SCHED_IDLE`) in `chibio-mcp`'s cgroup
-  with a memory limit, with a cap on the simulated time and a wall-clock
-  timeout. The control stack runs at real-time priority and is not
-  slowed; the web UI, the manager and the datalogger share the core
-  with it. Costs 8 MB of disk; how fast a simulated hour runs on the
-  BeagleBone has to be measured.
-* **Not on the device**: the agent runs `chibioctl script test` on the
-  user's computer. Needs the binaries there; nothing on the device.
+records, failures, final exports and log lines. It runs **on the
+device** (user, 2026-12-17: otherwise the user's computer would need the
+binaries, built with a Rust toolchain), as a child of `chibio-mcp`, one
+at a time, at the lowest CPU priority (`nice 19`, `SCHED_IDLE`) in
+`chibio-mcp`'s cgroup with a memory limit, with a cap on the simulated
+time and a wall-clock timeout. The control stack runs at real-time
+priority and is not slowed; the web UI, the manager and the datalogger
+share the core with it. `chibio-script-test` is deployed for it (8 MB of
+disk). To be measured before the caps are chosen: how fast a simulated
+hour runs on the BeagleBone, and the test's peak RSS.
 
 `chibio-script-test` is not the whole stack: it runs one reactor's
 runtime (store, adapters, script host, coordinator) on the simulated HAL
@@ -286,10 +284,8 @@ the two apart.
 ## 7. Decisions still open
 
 1. Authentication for the web UI and MCP together (5.4).
-2. The script test (4.3): on the device (8 MB of disk, low priority,
-   measured first) or only on the user's computer?
-3. New scripts in a running experiment (4.4): leave as is, or a separate
+2. New scripts in a running experiment (4.4): leave as is, or a separate
    proposal?
-4. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
+3. Elicitation also for `end_experiment` and `reset_heater_lock`, or only
    for deletion?
-5. New dependencies `rmcp` and `schemars`, pinned.
+4. New dependencies `rmcp` and `schemars`, pinned.
