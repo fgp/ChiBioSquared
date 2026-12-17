@@ -57,6 +57,27 @@ impl Hal {
         unsafe { libc::kill(self.child.id() as i32, sig) };
     }
 
+    /// Stops the HAL and waits until every one of its threads is stopped
+    /// (state `T` in /proc): kill(2) returns before the stop has reached
+    /// all threads, and a request sent meanwhile may still be answered.
+    fn stop(&self) {
+        self.signal(libc::SIGSTOP);
+        let tasks = format!("/proc/{}/task", self.child.id());
+        let t = Instant::now();
+        loop {
+            let all = std::fs::read_dir(&tasks).unwrap().all(|e| {
+                let stat = std::fs::read_to_string(e.unwrap().path().join("stat")).unwrap_or_default();
+                // The state follows the ")" that ends the command name.
+                stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('T'))
+            });
+            if all {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "the HAL did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn term(&mut self) -> std::process::ExitStatus {
         self.signal(libc::SIGTERM);
         self.child.wait().unwrap()
@@ -381,7 +402,7 @@ fn a_stopped_hal_drops_an_expired_switch_on_and_applies_a_switch_off() {
     // The HAL stops; on this thread's connection an "on" (mutate) and an
     // "off" (safety) wait in the socket buffer, the "on" past its deadline
     // by the time the HAL reads it.
-    hal.signal(libc::SIGSTOP);
+    hal.stop();
     let short = r.with_deadline(Duration::from_millis(300));
     let on = short.set_outputs(l.lease, &[OutputLevel::new(led, 0.3)], None);
     assert!(matches!(on, Err(HalError::Timeout { .. })), "{on:?}");
