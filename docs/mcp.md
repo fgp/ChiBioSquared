@@ -246,25 +246,20 @@ unattended runs nobody answers, so the deletion is refused.
 The same mechanism could guard `end_experiment` and `reset_heater_lock`
 (7.5).
 
-### 5.4 Authentication
+### 5.4 Authentication: to be designed
 
-The web UI has no authentication (design.md 1.3: a trusted network). An
-MCP endpoint is a different kind of client: it lets software act, at the
-speed of software, and an agent may be reached by text from elsewhere
-(a pasted document, a web page) that tries to steer it. Proposal:
+Not designed yet (user, 2026-12-17), and to be designed together with the
+web UI's, which has none today (design.md 1.3: a trusted network): one
+concept of who may do what, for both clients. Points to settle there:
 
-* A **bearer token**, generated at installation into a file only root can
-  read (`/root/chibio/mcp.token`), required in the `Authorization`
-  header of every request. Claude Code sends it with
-  `claude mcp add --transport http chibio http://chibio:5001/mcp
-  --header "Authorization: Bearer …"`.
-* The server checks the `Origin` header (the MCP specification requires
-  it for HTTP servers, against DNS rebinding from a browser).
-* Plain HTTP on the lab network, as the web UI; the token is readable by
-  anyone who can sniff the network. TLS is out of scope for now.
-* Not reachable from outside the lab: remote MCP connectors (claude.ai)
-  would need a public address and OAuth, which this proposal does not
-  offer.
+* An MCP endpoint lets software act at the speed of software, and an
+  agent may be steered by text from elsewhere (a pasted document, a web
+  page), so it should not be weaker than whatever the web UI gets.
+* Whatever the scheme, the MCP server checks the `Origin` header (the
+  MCP specification requires it for HTTP servers, against DNS rebinding
+  from a browser).
+* Remote MCP connectors (claude.ai) would need a public address and
+  OAuth; out of scope.
 
 ### 5.5 The device rules for agents
 
@@ -290,7 +285,7 @@ the two apart.
   tests, and their rows in rpc-methods.md.
 * **Tests:** on the host against the manager on the simulated stack (as
   `chibioctl`'s tests do): every tool's answer shape, errors passed
-  through, the token and `Origin` checks, the deletion refused without
+  through, the `Origin` check, the deletion refused without
   elicitation and with a wrong name, the script writes (conflict, system
   path, invalid path).
 * **Effort:** the server with the tools of section 3 and the resources:
@@ -304,8 +299,7 @@ the two apart.
 ## 7. Decisions still open
 
 1. The manager's script API and the versions of scripts (4.2).
-2. Port and the token (5.4): a token file as proposed, or no
-   authentication, like the web UI?
+2. Authentication for the web UI and MCP together (5.4).
 3. The script test (4.3): on the device (8 MB of disk, low priority,
    measured first) or only on the user's computer?
 4. New scripts in a running experiment (4.4): leave as is, or a separate
