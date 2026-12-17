@@ -616,7 +616,7 @@ fn a_setting_of_the_system_clock_re_anchors_the_current_row() {
     drop(ManagerDb::create(&p, &meta(), &start, &script_files(), &[]).unwrap());
     let ds = Datalogger::new(clock.clone(), cfg);
     ds.open_experiment(&folder).unwrap();
-    ds.spawn_clock_watch();
+    ds.spawn_clock_watch().expect("the clock watch");
     system_time(&ds, 1, true);
     ds.commit_now().unwrap();
     let row = || chibio_store_read::DbReader::open(&p).unwrap().time_base().unwrap().rows[0].clone();

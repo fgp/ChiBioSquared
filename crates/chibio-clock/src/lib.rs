@@ -454,7 +454,7 @@ impl SystemClock {
 
     /// The `Instant` at which `t` is reached (the waits of the standard
     /// library are relative, so only the time remaining matters).
-    fn to_instant(&self, t: MonoTime) -> Instant {
+    fn instant_of(&self, t: MonoTime) -> Instant {
         Instant::now() + t.saturating_duration_since(self.now())
     }
 }
@@ -487,7 +487,7 @@ impl Clock for SystemClock {
     }
 
     fn wait_until(&self, deadline: Option<MonoTime>, signal: Option<&Signal>) -> WaitOutcome {
-        let deadline_i = deadline.map(|t| self.to_instant(t));
+        let deadline_i = deadline.map(|t| self.instant_of(t));
         match signal {
             Some(s) => s.wait_real(deadline_i),
             None => {

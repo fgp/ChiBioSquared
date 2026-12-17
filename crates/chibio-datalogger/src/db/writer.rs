@@ -162,7 +162,7 @@ impl ExperimentDb {
 
     /// The experiment's `time_base` table.
     pub fn time_base(&self) -> Result<chibio_store_read::TimeBase> {
-        Ok(chibio_store_read::read_time_base(&self.conn)?)
+        chibio_store_read::read_time_base(&self.conn)
     }
 
     fn dev(tx: &Transaction<'_>, devs: &mut HashMap<DeviceId, i64>, device: &DeviceId, now: EpochMs) -> Result<i64> {
@@ -248,7 +248,7 @@ impl ExperimentDb {
     /// Anchors the time base row `segment` (the current boot's) at real
     /// time `real` (the last anchor wins).
     pub fn anchor(&self, segment: u32, real: EpochMs) -> Result<()> {
-        Ok(chibio_store_read::anchor_time_base(&self.conn, segment, real)?)
+        chibio_store_read::anchor_time_base(&self.conn, segment, real)
     }
 
     /// Size of the WAL file in bytes.
