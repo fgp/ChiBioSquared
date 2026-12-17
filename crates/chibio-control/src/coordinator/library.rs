@@ -36,7 +36,7 @@ impl Inner {
                     .find(|r| r.name == spec.name)
                     .cloned()
                     .expect("the configuration is made from the rows");
-                let source = chibio_store_read::read_script(&dir, &row.path, &row.sha256)
+                let source = chibio_script::library::read_script(&dir, &row.path, &row.sha256)
                     .map_err(|message| ControlError::Script { script: row.name.clone(), message })?;
                 Ok((row, source))
             },

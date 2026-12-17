@@ -1478,7 +1478,7 @@ impl Rig for StackRig {
 /// database into `out` (the datalogger commits every second here).
 fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_wall: i64, reactor: usize, out: &mut Vec<ObsRecord>) {
     let Some(db) = db else { return };
-    let Ok(recs) = chibio_control::storage::db::DbReader::open(db).and_then(|r| r.records(device, *after, None)) else {
+    let Ok(recs) = chibio_manager::storage::db::DbReader::open(db).and_then(|r| r.records(device, *after, None)) else {
         return;
     };
     for r in recs {
@@ -1490,7 +1490,7 @@ fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_w
 
 /// The highest committed seq of `device`.
 pub fn newest_committed_seq(db: &Path, device: &DeviceId) -> Option<u64> {
-    let r = chibio_control::storage::db::DbReader::open(db).ok()?;
+    let r = chibio_manager::storage::db::DbReader::open(db).ok()?;
     r.records(device, 0, None).ok()?.last().map(|r| r.seq)
 }
 

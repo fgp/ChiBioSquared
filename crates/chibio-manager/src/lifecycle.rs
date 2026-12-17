@@ -58,7 +58,7 @@ use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_clock::Clock;
 #[cfg(test)]
 use chibio_clock::EpochMs;
-use chibio_control::storage::{ExperimentStore, Io, Layout, Listed, NewExperiment, StorageError};
+use crate::storage::{ExperimentStore, Io, Layout, Listed, NewExperiment, StorageError};
 use chibio_cq::MonoNs;
 use chibio_cq::services::{datalogger as dl_wire, reactor as reactor_wire, supervisor as supervisor_wire};
 use chibio_script::library::ScriptLibrary;
@@ -464,7 +464,7 @@ impl Lifecycle {
                 .file
                 .devices
                 .iter()
-                .map(|d| chibio_control::storage::state::from_db(&db, d))
+                .map(|d| crate::storage::state::from_db(&db, d))
                 .collect::<ControlResult<_>>()?;
             Ok(ExperimentState { experiment: info, reactors })
         })
@@ -480,7 +480,7 @@ impl Lifecycle {
         let store = self.store.clone();
         blocking(move || {
             let req = ExportRequest { experiment: Some(folder), ..request };
-            chibio_control::storage::export_csv(&store, &req).map_err(io_err)
+            crate::storage::export_csv(&store, &req).map_err(io_err)
         })
         .await
     }
@@ -903,7 +903,7 @@ impl Lifecycle {
         self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
         let (state, commit) = self.stored_state(&c.folder, device).await?;
         let experiment = self.exp_ref(&c);
-        let generation = chibio_control::coordinator::random_generation();
+        let generation = crate::random_generation();
         lock(&dj.status).generation = Some(generation);
         if !state.contains_key(keys::RUN_JOINED) {
             // No join was committed (none yet, or one that failed before its

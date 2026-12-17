@@ -252,10 +252,10 @@ impl Rig {
         drop(self.manager.take());
     }
 
-    fn store(&self) -> chibio_control::storage::ExperimentStore {
-        chibio_control::storage::ExperimentStore::new(
-            chibio_control::storage::Layout::new(self.h.data.path()),
-            chibio_control::storage::Io::new(),
+    fn store(&self) -> chibio_manager::storage::ExperimentStore {
+        chibio_manager::storage::ExperimentStore::new(
+            chibio_manager::storage::Layout::new(self.h.data.path()),
+            chibio_manager::storage::Io::new(),
             SystemClock::shared(),
         )
     }
@@ -561,7 +561,7 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     let lib = chibio_script::library::ScriptLibrary::new(rig.h.data.path().join("scripts"));
     let now = SystemClock.wall();
     let new = |name: &str| {
-        let mut n = chibio_control::storage::NewExperiment::named(name, now, ClockTrust::Synced);
+        let mut n = chibio_manager::storage::NewExperiment::named(name, now, ClockTrust::Synced);
         n.members = vec![member(&m0())];
         n
     };

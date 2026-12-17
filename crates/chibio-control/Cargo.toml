@@ -1,6 +1,6 @@
 [package]
 name = "chibio-control"
-description = "The reactor process: variable store, raw adapters, Rhai runtime, experiment coordinator, persistence, recorder, ReactorControl"
+description = "The reactor process: variable store, raw adapters, Rhai runtime, experiment coordinator, data stream, ReactorControl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,9 +16,7 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-clock = { workspace = true }
-chibio-store-read = { workspace = true }
 chibio-cq = { workspace = true, features = ["datalogger"] }
-chibio-datalogger = { workspace = true }
 chibio-script = { workspace = true }
 rhai = { workspace = true }
 tracing = { workspace = true }
@@ -31,6 +29,11 @@ anyhow = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+# The tests create experiments (the manager's storage), run a datalogger
+# and read the database; the reactor itself links no SQLite.
+chibio-datalogger = { workspace = true }
+chibio-manager = { workspace = true }
+chibio-store-read = { workspace = true }
 chibio-hal = { path = "../chibio-hal" }
 chibio-hal-core = { workspace = true }
 chibio-sim = { workspace = true }

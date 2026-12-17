@@ -288,6 +288,28 @@ pub fn undescribed(_root: &Path, _path: &str) -> ScriptInfo {
     }
 }
 
+/// Reads a script of the experiment's copy (`path` under `scripts_dir`) and
+/// checks it against the SHA-256 recorded at the copy. A path that leaves
+/// the folder, a missing file or another hash is an error: the copy is never
+/// changed after the experiment was created, so any of these means it was
+/// tampered with or damaged, and nothing may run from it.
+pub fn read_script(scripts_dir: &Path, path: &str, sha256: &str) -> std::result::Result<String, String> {
+    let rel = Path::new(path);
+    if path.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(format!("script path {path:?} must be relative, without '..'"));
+    }
+    let full = scripts_dir.join(rel);
+    let source = std::fs::read_to_string(&full).map_err(|e| format!("reading {}: {e}", full.display()))?;
+    let found = crate::inspect::sha256_hex(&source);
+    if found != sha256 {
+        return Err(format!(
+            "{} is not the file copied when the experiment was created (SHA-256 {found}, recorded {sha256})",
+            full.display()
+        ));
+    }
+    Ok(source)
+}
+
 /// The message of a load error as the UI shows it.
 pub fn error_text(e: &ControlError) -> String {
     match e {
@@ -304,6 +326,18 @@ mod tests {
 
     fn std_library() -> Arc<ScriptLibrary> {
         ScriptLibrary::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"))
+    }
+
+    #[test]
+    fn read_script_checks_path_and_hash() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("std")).unwrap();
+        std::fs::write(d.path().join("std/a.rhai"), "let x = 1;").unwrap();
+        let sha = crate::inspect::sha256_hex("let x = 1;");
+        assert_eq!(read_script(d.path(), "std/a.rhai", &sha).unwrap(), "let x = 1;");
+        assert!(read_script(d.path(), "std/a.rhai", &"0".repeat(64)).unwrap_err().contains("not the file copied"));
+        assert!(read_script(d.path(), "../a.rhai", &sha).unwrap_err().contains("relative"));
+        assert!(read_script(d.path(), "std/b.rhai", &sha).unwrap_err().contains("reading"));
     }
 
     #[test]

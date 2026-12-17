@@ -394,14 +394,14 @@ or found since; none changes behaviour. Paths are under `crates/chibio-control/s
 unless a crate is named. (Post-merge review, 2026-12-10.)
 * The current-experiment pointer file is a cache of "newest experiment
   without `ended`" with its own repair path
-  (`storage/experiment.rs`); with it gone, the crash-injection `Io`
-  layer (`storage/io.rs`, 249 lines) wraps almost nothing.
+  (`chibio-manager/src/storage/experiment.rs`); with it gone, the crash-injection `Io`
+  layer (`chibio-manager/src/storage/io.rs`, 249 lines) wraps almost nothing.
 * `guarded()` (`chibio-store-read/src/history.rs`) spawns a watchdog
   thread per statement.
 * `Reactor::stop_pumps` (`chibio-api/src/hal.rs`) is called by the dev
   client only; `chibio-hal-client` overlaps `chibioctl hal`. Contract
   change.
-* Civil-date arithmetic three times (`storage/export.rs`,
+* Civil-date arithmetic three times (`chibio-manager/src/storage/export.rs`,
   `chibio-api/src/time.rs`, `chibioctl/src/fmt.rs`).
 * `RuntimeEnv` and `Env` carry largely the same fields
   (`runtime/mod.rs`); `manual_renew` / `manual_keepalive`

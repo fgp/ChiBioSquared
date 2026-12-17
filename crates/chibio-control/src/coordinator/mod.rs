@@ -1318,14 +1318,6 @@ fn restored(entries: impl Iterator<Item = Entry>, clock: &dyn Clock) -> (Restore
     (r, time)
 }
 
-/// A random join generation (proposal 8: never repeats across restarts).
-pub fn random_generation() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    h.finish()
-}
-
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {
         Ok(g) => Some(g),
