@@ -33,9 +33,11 @@
 //! backend itself does).
 //!
 //! # Start-up order
-//! Validate the config → open the slots → start the watchdog → wait
-//! `watchdog.boot_wait` (only if the watchdog is enabled) → start executors,
-//! safety and maintenance threads → initial scan.
+//! Validate the config → open the slots → hold the watchdog pin low for
+//! `safety.powercycle_off_s` (a power cycle of every reactor, so nothing a
+//! previous HAL process left on survives) → start the watchdog → wait
+//! `watchdog.boot_wait` (these three only if the watchdog is enabled) →
+//! start executors, safety and maintenance threads → initial scan.
 //!
 //! # Decisions not fixed by the spec (documented here)
 //! * **Bus jam: no general all-off, but an emergency off when hot.** A
@@ -84,7 +86,7 @@ mod state;
 mod threads;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -97,6 +99,12 @@ pub(crate) const LAST_OFF_LEAD: Duration = Duration::from_secs(1);
 /// (measured, docs/hal.md "Watchdog"): a longer gap between toggles, or a
 /// jam later than this after the last toggle, may mean they lost power.
 pub(crate) const POWER_DROP_AFTER: Duration = Duration::from_millis(1500);
+
+/// How long `hal-safety` may go without a beat beyond its `safety_tick`
+/// before the watchdog thread aborts the HAL (docs/hal.md, "Watchdog"):
+/// with the default tick (250 ms) the limit is 1.25 s, below the reactors'
+/// drop-out.
+pub(crate) const SAFETY_STALL: Duration = Duration::from_secs(1);
 
 use chibio_api::backend::{Backend, BackendError, SlotBackend};
 use chibio_api::hal::{
@@ -361,6 +369,9 @@ pub(crate) struct Inner<B: Backend> {
     /// (possibly) earlier deadline was recorded, or the HAL is stopping.
     pub wake: Signal,
     pub watchdog: Mutex<WatchdogStatus>,
+    /// `hal-safety`'s heartbeat: raised by every round of its loop; 0
+    /// until the thread is started. Checked by the watchdog thread.
+    pub safety_beat: AtomicU64,
     /// The `wait_events` long polls; holds the instance id.
     pub hub: Arc<EventHub>,
     /// Work for `hal-maint` ([`MaintItem`]).
@@ -735,11 +746,14 @@ impl<B: Backend> Inner<B> {
                     let mut st = self.lock();
                     if let Some(d) = st.devices.get_mut(id) {
                         d.consecutive_failures += 1;
-                        tracing::debug!(device = %id, n = d.consecutive_failures, error = %msg, "operation failed");
-                        if d.is_ready() && d.consecutive_failures >= self.cfg.fault_after_failures {
+                        // An unconfirmed switch-off counts on its own, so
+                        // other operations that succeed don't hide it.
+                        let n = d.failure_count();
+                        tracing::debug!(device = %id, n, error = %msg, "operation failed");
+                        if d.is_ready() && n >= self.cfg.fault_after_failures {
                             let dropped = d.fault(
                                 FaultReason::OperationFailures {
-                                    consecutive: d.consecutive_failures,
+                                    consecutive: n,
                                     last_error: msg.clone(),
                                 },
                                 now,
@@ -1032,6 +1046,7 @@ impl<B: Backend> HalCore<B> {
                 kicks: 0,
                 stopped_reason: None,
             }),
+            safety_beat: AtomicU64::new(0),
             started_at: clock.wall(),
             backend,
             clock,
@@ -1044,16 +1059,24 @@ impl<B: Backend> HalCore<B> {
             exec_threads: Mutex::new(Vec::new()),
             shut: AtomicBool::new(false),
         };
-        // 1. Watchdog first: the reactors are powered only while it toggles.
+        // 1. Power cycle, then the watchdog: the watchdog thread holds the
+        //    pin low for `powercycle_off_s`, so the reactors lose power
+        //    whatever a previous HAL left on (a quick respawn, a slot that
+        //    probes unidentified); then it toggles, and the reactors are
+        //    powered only while it does. The boot wait follows. (The wait
+        //    here is on the clock, so a virtual clock needs the watchdog
+        //    thread as its participant first.)
         if inner.cfg.watchdog.enabled {
+            let off = inner.cfg.safety.powercycle_off_s;
+            tracing::info!(off_s = off.as_secs_f64(), "power cycle at start-up: watchdog held low");
             let i = inner.clone();
             core.push_thread(
                 spawn(&inner.clock, &inner.opts.thread_start, "hal-watchdog".into(), move || {
-                    i.watchdog_loop()
+                    i.watchdog_loop(off)
                 })?,
                 false,
             );
-            inner.clock.sleep(inner.cfg.watchdog.boot_wait);
+            inner.clock.sleep(off + inner.cfg.watchdog.boot_wait);
         }
         // 2. Executors, safety and maintenance threads.
         for (s, sb) in backends {
@@ -1065,6 +1088,8 @@ impl<B: Backend> HalCore<B> {
             );
         }
         let i = inner.clone();
+        // From here on the watchdog thread expects its beats.
+        inner.safety_beat.store(1, Ordering::Relaxed);
         core.push_thread(
             spawn(&inner.clock, &inner.opts.thread_start, "hal-safety".into(), move || i.safety_loop())?,
             false,

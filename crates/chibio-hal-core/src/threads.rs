@@ -1,6 +1,7 @@
 //! The safety, maintenance and watchdog threads.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chibio_api::backend::{Backend, BackendError};
@@ -8,7 +9,7 @@ use chibio_api::hal::{BusState, CompletionReason};
 use chibio_api::{Output, PumpId, Resource, Slot};
 use chibio_clock::{MonoTime, WaitOutcome};
 
-use crate::{Inner, LAST_OFF_LEAD, POWER_DROP_AFTER};
+use crate::{Inner, LAST_OFF_LEAD, POWER_DROP_AFTER, SAFETY_STALL};
 use crate::scan::ScanReq;
 use crate::state::{SlotKind, State};
 
@@ -33,6 +34,8 @@ impl<B: Backend> Inner<B> {
             // Until the next tick, fire pump / spin-up deadlines as they
             // fall due (the tick itself is only the backstop for them).
             loop {
+                // The heartbeat the watchdog thread checks.
+                self.safety_beat.fetch_add(1, Ordering::Relaxed);
                 // Clear before computing the deadline: a wake raised after
                 // this point is seen by the wait below.
                 self.wake.take();
@@ -395,7 +398,9 @@ impl<B: Backend> Inner<B> {
     // Watchdog thread
     // -----------------------------------------------------------------
 
-    pub(crate) fn watchdog_loop(self: Arc<Self>) {
+    /// Holds the pin low for `off` (the power cycle at start-up), then
+    /// toggles it while the gate allows.
+    pub(crate) fn watchdog_loop(self: Arc<Self>, off: Duration) {
         let wd = &self.cfg.watchdog;
         let mut pin_error = false;
         let mut set_pin = |high: bool| match self.backend.set_watchdog_pin(high) {
@@ -407,8 +412,32 @@ impl<B: Backend> Inner<B> {
                 pin_error = true;
             }
         };
+        set_pin(false);
+        if !self.sleep_until(self.now() + off) {
+            return;
+        }
+        let mut beat = SafetyBeat::default();
         loop {
             let now = self.now();
+            if let Some(stalled) = beat.check(self.safety_beat.load(Ordering::Relaxed), now) {
+                let limit = SAFETY_STALL + self.cfg.safety_tick;
+                if stalled > limit && !self.stop.is_raised() {
+                    // Like a panic in hal-safety: the HAL's panic hook
+                    // logs without blocking and aborts; the supervisor
+                    // respawns the HAL, which power-cycles at its start.
+                    set_pin(false);
+                    {
+                        let mut w = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+                        w.kicking = false;
+                        w.stopped_reason = Some("hal-safety stalled".into());
+                    }
+                    panic!(
+                        "hal-safety has not run for {:.1} s (limit {:.1} s): aborting the HAL",
+                        stalled.as_secs_f64(),
+                        limit.as_secs_f64()
+                    );
+                }
+            }
             self.bus_fault_tick(now);
             match self.gate(now) {
                 Ok(()) => {
@@ -483,6 +512,39 @@ impl<B: Backend> Inner<B> {
         let mut w = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
         w.kicking = false;
         w.stopped_reason = Some("HAL shut down".into());
+    }
+}
+
+/// The watchdog thread's view of `hal-safety`'s heartbeat: how long the
+/// beat has not moved, counted in the watchdog thread's own rounds. A
+/// round that came later than [`POWER_DROP_AFTER`] (the whole process was
+/// stopped, e.g. suspended) doesn't count: it says nothing about
+/// `hal-safety` alone.
+#[derive(Default)]
+struct SafetyBeat {
+    last: u64,
+    prev_check: Option<MonoTime>,
+    stalled: Duration,
+}
+
+impl SafetyBeat {
+    /// Feeds the beat seen at `now`; how long it has not moved, `None`
+    /// before `hal-safety` started (beat 0).
+    fn check(&mut self, beat: u64, now: MonoTime) -> Option<Duration> {
+        if beat == 0 {
+            return None;
+        }
+        if beat != self.last {
+            self.last = beat;
+            self.stalled = Duration::ZERO;
+        } else if let Some(p) = self.prev_check {
+            let d = now - p;
+            if d <= POWER_DROP_AFTER {
+                self.stalled += d;
+            }
+        }
+        self.prev_check = Some(now);
+        Some(self.stalled)
     }
 }
 

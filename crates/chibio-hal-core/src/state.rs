@@ -274,6 +274,13 @@ pub(crate) struct Device {
     pub init_pending: bool,
     pub interlock: Interlock,
     pub consecutive_failures: u32,
+    /// Failed writes of an unconfirmed switch-off of HEAT, UV or a pump
+    /// (its safe value is still `dirty`), per resource: reset only by a
+    /// successful write of that resource (or when the bookkeeping is
+    /// dropped), not by other operations that succeed. Feeds
+    /// `fault_after_failures` like [`consecutive_failures`](Self::consecutive_failures)
+    /// (docs/hal.md, "Failure counting"). Empty unless an off-write failed.
+    pub off_failures: BTreeMap<Resource, u32>,
     pub last_ok: Option<EpochMs>,
     /// Tagged actions that ended but whose stop is not applied yet.
     pub pending: Vec<Pending>,
@@ -297,6 +304,7 @@ impl Device {
             init_pending: false,
             interlock: Interlock::default(),
             consecutive_failures: 0,
+            off_failures: BTreeMap::new(),
             last_ok: None,
             pending: Vec::new(),
             events: EventLog::default(),
@@ -322,8 +330,35 @@ impl Device {
         }
     }
 
+    /// HEAT is desired on, or its switch-off is not confirmed yet (the 0
+    /// is still to be written): the IR reads and the interlock go on until
+    /// the off is confirmed.
     pub fn heating(&self) -> bool {
-        self.outputs.contains_key(&Output::Heat)
+        self.outputs.contains_key(&Output::Heat) || self.dirty.contains(&Resource::Output(Output::Heat))
+    }
+
+    /// A write of `r` to its safe value failed (not a jam or a mux error:
+    /// those have their own paths): counts it if `r` is HEAT, UV or a pump
+    /// ([`off_failures`](Self::off_failures)).
+    pub fn off_write_failed(&mut self, r: Resource) {
+        if matches!(r, Resource::Output(Output::Heat | Output::Uv) | Resource::Pump(_)) {
+            *self.off_failures.entry(r).or_insert(0) += 1;
+        }
+    }
+
+    /// A write of `r` succeeded: its unconfirmed switch-off (if any) is
+    /// confirmed.
+    pub fn write_ok(&mut self, r: Resource) {
+        if !self.off_failures.is_empty() {
+            self.off_failures.remove(&r);
+        }
+    }
+
+    /// The count that `fault_after_failures` is compared with: the
+    /// consecutive failures of the device's operations, or the failed
+    /// writes of its longest unconfirmed switch-off, whichever is higher.
+    pub fn failure_count(&self) -> u32 {
+        self.off_failures.values().copied().fold(self.consecutive_failures, u32::max)
     }
 
     /// Whether a hazardous output (HEAT, UV or a pump) may be on in the
@@ -560,6 +595,7 @@ impl Device {
         for (res, tagged) in running {
             self.pending.push(Pending { res, tagged, reason: CompletionReason::Fault });
         }
+        self.off_failures.clear();
         Dropped {
             outputs: std::mem::take(&mut self.outputs),
             pumps: std::mem::take(&mut self.pumps),
@@ -632,7 +668,7 @@ impl Device {
                 })
                 .collect(),
             heater_lock: self.interlock.info(),
-            consecutive_failures: self.consecutive_failures,
+            consecutive_failures: self.failure_count(),
             last_ok: self.last_ok,
         }
     }

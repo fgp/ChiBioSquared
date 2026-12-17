@@ -1,8 +1,10 @@
 //! The HAL's panic hook (`chibio_hal::panic`): a panic in a `hal-*` thread
-//! aborts the process even when stderr blocks (a stalled journald).
+//! aborts the process even when stderr blocks (a stalled journald). So
+//! does a stalled `hal-safety` (the watchdog thread checks its heartbeat).
 //!
-//! The test runs itself again as a child (`CHILD` set) whose stderr is a
-//! full pipe nobody reads: every blocking write to it would hang.
+//! Each test runs itself again as a child (`CHILD` set to what it should
+//! do) whose stderr is a full pipe nobody reads: every blocking write to it
+//! would hang.
 
 use std::io::Write as _;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -12,16 +14,51 @@ use std::time::{Duration, Instant};
 
 const CHILD: &str = "CHIBIO_PANIC_HOOK_CHILD";
 
-fn child() -> ! {
+fn child(what: &str) -> ! {
     let _log = chibio_cq::logging::init("info");
     chibio_hal::panic::install_hook();
-    let t = std::thread::Builder::new()
-        .name("hal-safety".into())
-        .spawn(|| panic!("a bug in hal-safety"))
-        .unwrap();
-    let _ = t.join();
+    match what {
+        "panic" => {
+            let t = std::thread::Builder::new()
+                .name("hal-safety".into())
+                .spawn(|| panic!("a bug in hal-safety"))
+                .unwrap();
+            let _ = t.join();
+        }
+        "stall" => stalled_safety_thread(),
+        _ => unreachable!("{what}"),
+    }
     // Not reached when the hook aborts.
     std::process::exit(0);
+}
+
+/// A HAL core (simulator) whose `hal-safety` never gets to its loop: the
+/// thread's start hook blocks it. Returns after 30 s if nothing aborted.
+fn stalled_safety_thread() {
+    use std::sync::Arc;
+
+    use chibio_api::hal::HalConfig;
+    use chibio_api::ids::Slot;
+    use chibio_clock::SystemClock;
+    use chibio_hal_core::{HalCore, HalCoreOptions, ThreadHook};
+    use chibio_sim::{ReactorConfig, SimBuilder};
+
+    let sim = SimBuilder::new(SystemClock::shared()).reactor(Slot::M0, ReactorConfig::default()).build();
+    let mut cfg = HalConfig::default();
+    cfg.safety.powercycle_off_s = Duration::from_millis(100);
+    cfg.watchdog.boot_wait = Duration::from_millis(100);
+    let opts = HalCoreOptions {
+        thread_start: ThreadHook(Some(Arc::new(|name: &str| {
+            if name == "hal-safety" {
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+        }))),
+        ..HalCoreOptions::default()
+    };
+    let _core = HalCore::start(Arc::new(sim), SystemClock::shared(), cfg, opts).expect("HAL core");
+    std::thread::sleep(Duration::from_secs(30));
 }
 
 /// A pipe whose buffer is full; returns (read end, write end). The write
@@ -50,32 +87,51 @@ fn full_pipe() -> (OwnedFd, OwnedFd) {
     (r, OwnedFd::from(f))
 }
 
-#[test]
-fn a_hal_thread_panic_aborts_while_stderr_blocks() {
-    if std::env::var_os(CHILD).is_some() {
-        child();
-    }
+/// Runs test `name` again as a child doing `what`, with a full pipe as
+/// its stderr; its exit status, and how long it ran. Kills it after
+/// `limit`.
+fn run_child(name: &str, what: &str, limit: Duration) -> (std::process::ExitStatus, Duration) {
     let (_read_end, write_end) = full_pipe();
     let mut c = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_hal_thread_panic_aborts_while_stderr_blocks", "--test-threads=1", "--nocapture"])
-        .env(CHILD, "1")
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(CHILD, what)
         .stdout(Stdio::null())
         .stderr(Stdio::from(write_end))
         .spawn()
         .unwrap();
     let start = Instant::now();
-    let status = loop {
+    loop {
         if let Some(s) = c.try_wait().unwrap() {
-            break s;
+            return (s, start.elapsed());
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > limit {
             let _ = c.kill();
-            let _ = c.wait();
-            panic!("the panicking HAL thread did not abort: blocked on stderr");
+            let s = c.wait().unwrap();
+            return (s, start.elapsed());
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(status.signal(), Some(libc::SIGABRT), "{status:?}");
+    }
+}
+
+#[test]
+fn a_hal_thread_panic_aborts_while_stderr_blocks() {
+    if let Some(what) = std::env::var_os(CHILD) {
+        child(what.to_str().unwrap());
+    }
+    let (status, _) =
+        run_child("a_hal_thread_panic_aborts_while_stderr_blocks", "panic", Duration::from_secs(10));
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "the panicking HAL thread did not abort: {status:?}");
+}
+
+#[test]
+fn a_stalled_safety_thread_aborts_the_hal() {
+    if let Some(what) = std::env::var_os(CHILD) {
+        child(what.to_str().unwrap());
+    }
+    let (status, took) = run_child("a_stalled_safety_thread_aborts_the_hal", "stall", Duration::from_secs(20));
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "a stalled hal-safety did not abort the HAL: {status:?}");
+    // Start-up (0.2 s), then the limit: 1 s + the safety tick (250 ms).
+    assert!(took >= Duration::from_millis(1400), "aborted after {took:?}");
 }
 
 #[test]
