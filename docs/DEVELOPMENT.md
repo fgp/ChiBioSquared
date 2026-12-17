@@ -261,9 +261,9 @@ deploy/check-image.sh --docker dist/chibiosq-os-<version>.img.xz
   man pages and documentation. Compression: `xz -9e` (bzip2 -9 was 35 %
   bigger, gzip -9 48 %, zstd -19 --long about as big as xz -6).
 * Times and sizes on the build machine (2026-12-18): the base about 11
-  minutes (with the download of the original), 160 MB `.xz`, 434 MB used
+  minutes (with the download of the original), 139 MB `.xz`, 434 MB used
   of the 2.3 GB root file system (the original: 1.9 GB used, 622 MB `.xz`);
-  the image about 1.5 minutes, 150 MB `.xz`, 467 MB used. The check takes
+  the image about 1.5 minutes, 144 MB `.xz`, 467 MB used. The check takes
   about 2 minutes.
 
 Test without hardware: `deploy/check-image.sh [--docker] [--base] IMAGE`
