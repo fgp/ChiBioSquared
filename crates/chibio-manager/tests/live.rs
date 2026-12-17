@@ -230,9 +230,12 @@ fn system_items_and_a_datalogger_restart() {
     let v = PlainValue::Map([("trusted".to_string(), PlainValue::Bool(true))].into());
     sup.send("time", Batch::default(), &mut || vec![Entry::set("system/time", v.clone()).at(1)]);
     rig.flush();
-    let (item, cursor) = poll_until(&c, cursor, &[], |i| matches!(i, WatchItem::System { .. }));
-    let WatchItem::System { entries, .. } = item else { unreachable!() };
-    assert!(entries.iter().any(|e| e.key == "system/time"), "{entries:?}");
+    // The datalogger's own `datalogger/…` keys are system items too: wait
+    // for the one carrying the supervisor's key.
+    let (item, cursor) = poll_until(&c, cursor, &[], |i| {
+        matches!(i, WatchItem::System { entries, .. } if entries.iter().any(|e| e.key == "system/time"))
+    });
+    let WatchItem::System { .. } = item else { unreachable!() };
     assert!(c.state(None, "system/".into()).unwrap().iter().any(|e| e.key == "system/time"));
 
     rig.stop_datalogger();
