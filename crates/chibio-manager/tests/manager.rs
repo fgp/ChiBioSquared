@@ -210,7 +210,8 @@ fn a_request_expires_in_a_stopped_manager() {
     let call = std::thread::spawn(move || c.manual_set(m0(), s2, vn("hw.heater.duty"), Value::Float(0.2)));
     std::thread::sleep(Duration::from_millis(1500));
     unsafe { libc::kill(pid, libc::SIGCONT) };
-    assert!(matches!(call.join().unwrap(), Err(ControlError::Timeout { .. })));
+    let r = call.join().unwrap();
+    assert!(matches!(r, Err(ControlError::Timeout { .. })), "{r:?}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!rc.beh.calls().iter().any(|c| c.starts_with("manual_set")), "{:?}", rc.beh.calls());
 
