@@ -220,6 +220,11 @@ close_image() {
     close_mounts
     if [ "$zero" = 1 ]; then
         log "trimming free space"
+        # Commit the journal first: ext4 trims blocks freed in a transaction
+        # that is not committed yet only later, so without it the files just
+        # deleted (apt lists, caches) would stay in the image as free but
+        # non-zero blocks (55 MB in a base built without it).
+        sync -f "$R"
         fstrim -v "$R" >&2
     fi
     umount "$R"
