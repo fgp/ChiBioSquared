@@ -134,7 +134,12 @@ fn wait_events_answers_what_fits_and_the_rest_at_once() {
     while seen < n {
         let ev = rx.wait_events(after, Duration::from_secs(1)).unwrap();
         assert!(!ev.truncated && !ev.events.is_empty());
-        assert!(ev.events.iter().map(|c| c.size_bound()).sum::<usize>() <= ActionEvents::EVENTS_BUDGET);
+        // The HAL takes each one's bound when it is recorded (age 0); the
+        // bound holds for any age (a number is at most 9 bytes encoded).
+        let at_record = |c: &chibio_api::hal::ActionCompletion| {
+            chibio_api::hal::ActionCompletion { age: Duration::ZERO, ..c.clone() }.size_bound()
+        };
+        assert!(ev.events.iter().map(at_record).sum::<usize>() <= ActionEvents::EVENTS_BUDGET);
         assert_eq!(ev.events[0].seq, after + 1);
         after = ev.events.last().unwrap().seq;
         seen += ev.events.len();
