@@ -743,6 +743,10 @@ impl ReactorControl for FakeReactorControl {
     }
     fn set_value(&self, key: &str, value: chibio_api::stream::PlainValue) -> ControlResult<chibio_api::stream::PlainValue> {
         self.beh.enter(format!("set_value {key} {value:?}"))?;
+        // A reply JSON cannot carry (the round-trip tests' NaN case).
+        if key == "var/answers_nan" {
+            return Ok(chibio_api::stream::PlainValue::Float(f64::NAN));
+        }
         Ok(value)
     }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {

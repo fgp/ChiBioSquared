@@ -239,14 +239,13 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
 * **`presence_ping`**: the supervisor re-sends the presence of every
   reactor it runs, once, with the usual retry.
 * **The system state.** The supervisor sends the datalogger
-  `value(ValueBatch)` and `event(EventBatch)` without a device and
-  without checkpoints, one-way and non-blocking, as keyed entries (5.1):
-  `hal/…` from its liveness poll of the HAL's `health`, `system/…` its
-  own (processes, reactors, clock trust, alerts). States are sent when
-  they change, counters (`hal/counters`) at most every 10 s, everything
-  after a new connection, in slices. Events worth keeping (a fault, an
-  alert, a reactor process restart) go as `event` with source `system`,
-  kept up to the byte cap per thread like a reactor's. Each publishing
+  `value(ValueBatch)` without a device and without checkpoints, one-way
+  and non-blocking, as keyed entries (5.1): `hal/…` from its liveness
+  poll of the HAL's `health`, `system/…` its own (processes, reactors,
+  clock trust). States are sent when they change, counters
+  (`hal/counters`) at most every 10 s, everything after a new
+  connection, in slices. It sends no events (a process death in the
+  experiment's records is a todo, docs/todos.md). Each publishing
   thread sends directly, non-blocking, on its own connection
   (`supervisor/<thread>`), every entry with its write version, with no
   lock; there is no sender or connect thread. When a thread's
@@ -265,7 +264,7 @@ the data stream are in 5.1–5.3.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device; none so far) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
@@ -329,7 +328,8 @@ table replaces phase A's in one step, together with every sender
   - `Values`: a device (none for the system state) and a `ValueBatch`,
     split between entries; a device's are the entries a checkpoint
     changed in its consistent state, sent just before that checkpoint;
-  - `Events`: a device (none for `system` events) and stored `Record`s,
+  - `Events`: a device (none for the device-less `system` records:
+    today only the datalogger's own `records_lost`) and stored `Record`s,
     each with the datalogger's `seq`, times, segment and slot, split
     between events;
   - `Checkpoint {device, seq, t_wall, t_mono, commit, sync}`: `seq` the
@@ -368,7 +368,9 @@ experiment. A method that needs a current experiment and finds none
 answers `NoExperiment`.
 
 **Forwarded** (one generic function per service, tarpc to cq;
-switch-offs and the reactor's stops on the urgent lane, 6.1):
+switch-offs and the reactor's stops on the urgent lane, 6.1; a `read` or
+`mutate` request whose deadline has passed is not forwarded, `always` and
+`safety` requests are forwarded even late):
 
 * `hal.json.sock`: every HAL method but `health` (the supervisor's
   only), signatures and deadlines as in the HAL table; `hal_info`
@@ -419,7 +421,7 @@ limit: a reactor's status and variables are read from the manager's
 | `state(device: Option<DeviceId>, prefix: String) -> Vec<Entry>` | DEFAULT | a consistent snapshot of the device's keys under `prefix` (`var/`, `script/<script>/`, `""` for all), metadata included; with `None` the system state, health included (`hal/`, `system/`, `datalogger/`); from the manager's live state (6.6); `Unavailable` while the datalogger is down |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and in the manager's window, at most 1000 |
-| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the `scripts/` folder) |
+| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the scripts that `experiment_scripts` hands out) |
 | `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
 | `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
@@ -468,8 +470,9 @@ limit: a reactor's status and variables are read from the manager's
   t_wall, t_mono, boot_id, t_exp, t_tentative, written_at)`** (5.1),
   replacing phase A's checkpoint blob; `records` gain `t_mono` and
   `boot_id`; an index on `sample_values (dev, var, seq)`.
-* **`system` records**: the supervisor's events (source `system`, no
-  reactor), committed while the experiment is open.
+* **`system` records**: device-less records (source `system`, no
+  reactor; today only the datalogger's own `records_lost`), committed
+  while the experiment is open.
 
 ### Key types, new or changed
 
@@ -559,7 +562,7 @@ limit: a reactor's status and variables are read from the manager's
   `State {device, seq, t_wall, t_mono, t_exp, full, entries}` (one per
   checkpoint; `full` for the whole state under the filter),
   `Records {device: Option<DeviceId>, records}` (event records; without
-  a device the `system` events), `History {device, rows}` (history
+  a device the device-less `system` records), `History {device, rows}` (history
   values), `Committed`, `Connection` (as the datalogger's stream items),
   `System {full, entries}` (the device-less `Values`: `hal/`, `system/`,
   `datalogger/` and the manager's own `manager/` keys), `Presence

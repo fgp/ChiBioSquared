@@ -232,7 +232,7 @@ Who calls whom:
 | reactor | datalogger | `value`, `event`, `checkpoint`, one-way, one connection per sending thread |
 | supervisor | HAL | `hal_info` and `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
 | supervisor | reactors, datalogger, manager | `ping` or `health` (liveness) |
-| supervisor | datalogger | `value`, `event` for the system state, one-way |
+| supervisor | datalogger | `value` for the system state, one-way (no events) |
 | supervisor | manager | presence notices, one-way |
 | manager | supervisor | `presence_ping` (one-way); `time_status`, `confirm_time`, `rescan`, `restart_reactor`, `reset_*`: its own and forwarded |
 | manager | reactors | `join`, `resume`, `run`, `stop`, `lifecycle_state`; forwarded: `set_value`, manual control, script activation, `manual_measure` |
@@ -294,13 +294,21 @@ stack side) the transport is `chibio-cq`:
 **Outside** (web, `chibioctl`) the manager serves
 [tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
 sockets, length-delimited frames, **JSON** codec, generated from the same
-tables. Durations inside data types are seconds as floats. Every method
+tables. Durations inside data types are seconds as floats. JSON cannot
+carry NaN or infinity: the manager refuses a reply holding one
+(`Internal`) and its clients a request holding one (`InvalidArgument`),
+instead of sending `null` (which in an entry would remove its key). Every method
 takes the caller's absolute deadline as an extra argument. At most 32
 requests per tarpc connection are in flight (the excess is rejected at
 once); the manager sends at most 30 ordinary requests per target on to the
 command queue (a request waits for its turn until its deadline), and
 switch-offs and the reactor's session releases and stops use a connection
-of their own, so they never wait behind a full one. The services are only
+of their own, so they never wait behind a full one. The manager applies
+the kinds below too: it does not forward a `read` or `mutate` request
+whose deadline has passed (e.g. one that sat in a stopped manager's
+socket), but forwards `always` and `safety` requests even late (trying
+for at least 1 s to get them out, and on a task of its own, so a caller
+that gives up does not cancel them). The services are only
 callable from Rust; debugging and scripting from a shell go through
 `chibioctl` (`--json` for machine-readable output).
 
@@ -1666,9 +1674,11 @@ the datalogger is down `state` answers `Unavailable` and clients see no
 current values.
 
 **`watch_next`** is a long poll. The manager keeps a window of its last
-20 000 items (event records, history rows, committed marks, `state` items
-with the entries a checkpoint changed, system state, presence notices and
-whether its subscription is up) and nothing per client.
+items, at most 20 000 and 4 MiB (their MessagePack size; one item can
+carry many records or rows): event records, history rows, committed
+marks, `state` items with the entries a checkpoint changed, system
+state, presence notices and whether its subscription is up. It keeps
+nothing per client.
 
 * *The filter* is a set of (device, key prefix); empty means everything.
   `state` items are cut to the keys under a prefix of their device.
@@ -2073,7 +2083,7 @@ result as JSON.
 | `POST /experiments`, `POST /experiments/current/end` | `create_experiment`, `end_experiment` |
 | `DELETE /experiments/{folder}` | `delete_experiment` |
 | `PUT /experiments/{folder}/notes` | `set_notes` |
-| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined |
+| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined; `points` 1 to 10 000 (else 400) |
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |

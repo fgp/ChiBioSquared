@@ -182,6 +182,31 @@ fn reactor_control_every_method() {
     assert!(matches!(client.ping(m2()), Err(ControlError::Unavailable { .. })), "{:?}", client.ping(m2()));
 }
 
+/// JSON cannot carry NaN or infinity (`serde_json` would write `null`):
+/// the client refuses such a request, the manager such a reply, each with
+/// a clear error, and nothing turns into `null`.
+#[test]
+fn non_finite_floats_are_refused_not_nulled() {
+    use chibio_api::stream::PlainValue;
+    let h = Harness::new();
+    let rc = FakeReactorControl::new();
+    let _srv = h.start_reactor(&rc);
+    let _m = h.start_manager();
+    let client = h.reactors();
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let r = client.set_value(m0(), "var/x".into(), PlainValue::Array(vec![PlainValue::Float(x)]));
+        assert!(matches!(&r, Err(ControlError::InvalidArgument { message }) if message.contains("non-finite")), "{r:?}");
+        let sess = ManualSession::new("s").unwrap();
+        let r = client.manual_set(m0(), sess, vn("hw.heater.duty"), Value::Float(x));
+        assert!(matches!(&r, Err(ControlError::InvalidArgument { .. })), "{r:?}");
+    }
+    assert!(rc.beh.calls().is_empty(), "nothing was sent: {:?}", rc.beh.calls());
+    let r = client.set_value(m0(), "var/answers_nan".into(), PlainValue::Int(1));
+    assert!(matches!(&r, Err(ControlError::Internal { message }) if message.contains("non-finite")), "{r:?}");
+    // The connection is fine afterwards.
+    assert_eq!(client.set_value(m0(), "var/x".into(), PlainValue::Float(1.5)).unwrap(), PlainValue::Float(1.5));
+}
+
 #[test]
 fn supervisor_every_method() {
     let h = Harness::new();

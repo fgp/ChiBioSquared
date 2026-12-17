@@ -40,6 +40,16 @@ pub fn history(
     if query.names.is_empty() {
         return Err(ControlError::InvalidArgument { message: "history: at least one variable name".into() });
     }
+    // The first page checks the query's bounds; a cursor comes from the
+    // client and is checked here, so it cannot ask for unbounded pages.
+    let max = chibio_api::control::HISTORY_MAX_POINTS;
+    if let Some(c) = page
+        && !(1..=max).contains(&c.max_points)
+    {
+        return Err(ControlError::InvalidArgument {
+            message: format!("history: the cursor's max_points {} is not in 1..={max}", c.max_points),
+        });
+    }
     chibio_store_read::history_page(db, device, query, page, recent, HISTORY_PAGE_POINTS).map_err(db_error)
 }
 

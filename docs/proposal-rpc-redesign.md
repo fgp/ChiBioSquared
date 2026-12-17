@@ -1065,7 +1065,7 @@ only and only when they change, so the tables aren't bloated;
 
 | Call | Class | What |
 |---|---|---|
-| `event` | `OneWay` | event records, without number, device or times. A live send that hits `EAGAIN` is lost and closes that connection ("Full buffers", above). While not connected (the datalogger down), each thread keeps its unsent events, those of a lost send included, in order, up to a byte cap per thread (`MAX_UNSENT_EVENT_BYTES`, e.g. 64 KiB), and sends them after its full state when it reconnects. Beyond the cap it drops new events and counts them, and its next connection starts with a `records_lost` event (the count, and the time range if known), then its full state, its kept events and, from a reactor, a checkpoint. From the supervisor: its `system` events |
+| `event` | `OneWay` | event records, without number, device or times. A live send that hits `EAGAIN` is lost and closes that connection ("Full buffers", above). While not connected (the datalogger down), each thread keeps its unsent events, those of a lost send included, in order, up to a byte cap per thread (`MAX_UNSENT_EVENT_BYTES`, e.g. 64 KiB), and sends them after its full state when it reconnects. Beyond the cap it drops new events and counts them, and its next connection starts with a `records_lost` event (the count, and the time range if known), then its full state, its kept events and, from a reactor, a checkpoint. The supervisor sends none (user decision 2026-12-17; docs/todos.md, "Process deaths in the experiment's records") |
 | `value` | `OneWay` | changed keyed entries, each with its version: a reactor's, or the supervisor's system state (no device). A `value` or checkpoint whose send is lost closes that connection, so the datalogger never merges an incomplete batch (above: full state, end of a connection) |
 | `checkpoint` | `OneWay` | `checkpoint(commit: bool, sync: bool)`, a reactor thread's checkpoint of its connection (above) |
 | `flush` | `Deferred` | a barrier: commit everything received up to now, answer when committed (below); from the manager before it reads a resume state and after the `stop`s of an end (6.2) |
@@ -1101,16 +1101,19 @@ state (`state` with no device, 6.6).
 | Keys | Published by | Content |
 |---|---|---|
 | `hal/…` | the supervisor, from its liveness poll of the HAL's `health` (so the HAL needs no link to the datalogger) | `hal/healthy`; `hal/bus` (state, `last_error`); `hal/watchdog` (state, `stopped_reason`); `hal/slot/<slot>` (slot and executor merged: content with its `detail`, `stuck`, and `current_op`, `busy_for`, `queue_len` only while stuck); `hal/counters` (mux resets, transient errors, failed bursts, watchdog kicks), at most every 10 s |
-| `system/…` | the supervisor | `system/process/<name>` (HAL, datalogger, manager: process state with `last_exit`); `system/reactor/<device>` (slot, HAL state, process state; no socket, it is derived from the device); `system/time` (clock trust); `system/alert/<kind>` |
+| `system/…` | the supervisor | `system/process/<name>` (HAL, datalogger, manager: process state with `last_exit`); `system/reactor/<device>` (slot, HAL state, process state; no socket, it is derived from the device); `system/time` (clock trust) |
 | `datalogger/…` | the datalogger itself, into its own stream (no message) | `datalogger/experiment`, `datalogger/last_commit`, `datalogger/alert/<kind>`, `datalogger/device/<device>` (connected, `last_seq`, `committed_seq`, uncommitted) |
 
 Static configuration is not health: backend, version, `started_at` and
 the `SafetyConfig` come once from the HAL's `hal_info`. The datalogger
 keeps the newest system state in memory and relays it whether an
-experiment is open or not; it never writes it to the database. Events
-worth keeping (a fault, an alert, a reactor process restart) come as
-records with source `system`, committed with the experiment when one is
-open and only relayed when none is.
+experiment is open or not; it never writes it to the database. The
+supervisor sends no events (user decision 2026-12-17: the planned
+`system` events for a fault, an alert or a reactor process restart are
+not built; docs/todos.md, "Process deaths in the experiment's
+records"). Device-less records (source `system`, today only the
+datalogger's own `records_lost`) are committed with the experiment when
+one is open and only relayed when none is.
 
 **Threads:** the dispatchers; the lane `store`; the committer; the
 shutdown writer (5.3). The committer copies what it commits out of the
@@ -1174,7 +1177,7 @@ reply, no request id. The items, in order:
 | Item | Content |
 |---|---|
 | `values` | device, the entries a checkpoint changed in the device's consistent state, relayed at that checkpoint, before its `checkpoint` item; without a device, the system state as it arrives |
-| `events` | device, a batch of event records in `seq` order, each with the datalogger's `seq` and times, segment and slot, split between events; without a device, the `system` events |
+| `events` | device, a batch of event records in `seq` order, each with the datalogger's `seq` and times, segment and slot, split between events; without a device, the device-less `system` records (today only the datalogger's own `records_lost`) |
 | `checkpoint` | device, `commit`, `sync`, the datalogger's wall and monotonic time of the checkpoint, and the highest `seq` given to the device before it: the values before it are consistent |
 | `history` | device, one history row value: the row's `seq`, the checkpoint's times, segment and slot, one variable and its value; relayed as the datalogger derives them at checkpoints, and in the backlog |
 | `committed` | device, `committed_seq`: everything up to it is in the database |
@@ -1426,7 +1429,11 @@ apart):
   experiment's copy with its hashes after. It is pure script analysis
   and needs no reactor.
 
-The export (zip) contains the whole `scripts/` folder.
+The export (zip) contains the scripts the database recorded at the
+creation, from the copy and with the hash rule's warnings (as
+`experiment_scripts` with sources hands them out). Another file in the
+copy's folder was not part of the copy: it is not the experiment's, and
+not exported (final review D33).
 
 ### 6.4 Joining and resuming the reactors
 
@@ -2600,7 +2607,7 @@ WP10 alongside both phases
 
 ## 14. Open
 
-* The `dev` value of the `system` records (source `system`, no
+* The `dev` value of the device-less `system` records (source `system`, no
   reactor) in the database; the datalogger numbers them with a counter
   of their own, like a device's.
 * The exact `MAX_VALUE_BYTES` (2 KiB proposed), `MAX_KEY_BYTES`
