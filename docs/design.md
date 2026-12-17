@@ -255,10 +255,15 @@ stack side) the transport is `chibio-cq`:
 * Unix sockets of type `SOCK_SEQPACKET`: one message per request, reply or
   one-way message, with a fixed header and a MessagePack body. A message
   is at most 4 KiB (`MAX_MESSAGE`), header included; there are no
-  fragments. Every message type is bounded below that by construction
-  (`chibio_api::limits`): lists are sliced, texts cut, counts limited, and
-  a bound is checked where data enter. A message above it fails with
-  `TooLarge` or `Internal`; large data go through the database.
+  fragments. Messages are small by design and carry nothing nobody reads;
+  there are no bounds per key, value or list. Lists that really exceed
+  4 KiB are split (a reactor's state to the datalogger, resume chunks,
+  `wait_events`, the manager's pages); texts are cut where they are made
+  (`MAX_EVENT_TEXT`). A message that doesn't fit fails where it is
+  encoded: a call gets a local `TooLarge` error, a one-way message is
+  dropped with a warning, a reply that doesn't fit drops the connection
+  (logged; the caller sees a lost connection). Large data go through the
+  database.
 * A connection starts with a hello (service, build version, client name,
   instance id). A server refuses a client of another build version and
   logs it.
@@ -440,7 +445,8 @@ One call is shaped for polling without loss:
   HAL: it returns as soon as the device has completions of timed actions
   (a pump run or light pulse that ended) with a sequence number above
   `after_seq`, or after `max_wait` (at most 30 s) with nothing. It answers
-  at most 16 completions at a time, the rest with the next call. The HAL
+  as many completions as fit one message (at least one), the rest with
+  the next call. The HAL
   keeps the last 1024 completions per device, so a poller that failed just
   polls again with the same `after_seq`. A changed `instance_id` in the
   reply means the HAL restarted and everything was switched off. One
@@ -1095,10 +1101,11 @@ The script author's view (the API, the rules, examples) is in
   queued events exist only in the process: they are not keys, so a
   restart of the reactor process, and so every resume, loses them. The
   timers of `every` handlers and the last runs are keys and are resumed.
-  A script that would hold more than `MAX_PENDING_PER_SCRIPT` (100) of
-  them gets a script error from the call that exceeds it; sizes of values
-  and the number of keys per script are bounded as well (`MAX_VALUE_BYTES`,
-  `MAX_KEYS_PER_SCRIPT`, `chibio-api` limits).
+  Their number is not limited: what bounds a runaway script is the
+  memory limit of its reactor process (a cgroup `memory.max` the
+  supervisor sets, 64 MiB by default): over it the process is killed and
+  restarted, like any crash (a script that does it again loops; no
+  culprit detection).
 * **Completions of timed actions.** One thread (`script-completions`)
   long-polls the HAL's `wait_events` and delivers the end of each pump run
   or pulse as an event to the script that started it. If the HAL
@@ -1212,8 +1219,9 @@ is a **key** with a value, sent to the datalogger as it changes:
 | `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
 | `status/...` | the reactor's status, one key per part (HAL state, boot epoch, alerts, the join error, one key per script); shown, never resumed |
 
-Values are plain data (scalar, array, map) of at most `MAX_VALUE_BYTES`
-(2 KiB); a value that is not scalar has no history row. An entry without a
+Values are plain data (scalar, array, map); a value that is not scalar
+has no history row. One that doesn't fit a message (4 KiB with its key
+and metadata) is dropped from the stream with a warning. An entry without a
 value removes the key (a timer that fired, a script that left). Each entry
 carries the store's version of its write; the datalogger keeps the newest
 per key, so the order in which different threads' entries arrive does not
@@ -1340,7 +1348,7 @@ erDiagram
 
 | Table | Columns | Written by |
 |---|---|---|
-| `experiment` | `id` (always 1), `folder`, `name` (as typed), `created`, `created_clock` (`synced` / `user_confirmed`), `ending` (the mark `end_experiment` writes first), `ended` (NULL while current), `notes` (free text, at most 64 KiB), `default_config` (the scripts offered first when a reactor is added, as JSON; NULL: the standard set) | manager |
+| `experiment` | `id` (always 1), `folder`, `name` (as typed), `created`, `created_clock` (`synced` / `user_confirmed`), `ending` (the mark `end_experiment` writes first), `ended` (NULL while current), `notes` (free text), `default_config` (the scripts offered first when a reactor is added, as JSON; NULL: the standard set) | manager |
 | `members` | `device_id` (unique), `scripts` (JSON: name, path and hash of each script of the first start), `activate` (JSON: which to switch on), `added_at`. A device stays a member until the experiment ends | manager |
 | `scripts` | `path` (key; relative to the experiment's `scripts/`), `sha256` (of the copied file), `info` (its declarations, `ScriptInfo` as JSON) or `error` (why it does not load); exactly one of `info` and `error`. No source text | manager, at the creation |
 | `devices` | `dev` (integer key), `device_id` (unique), `name` (readable name, may be NULL), `joined_at` (NULL: named but never joined) | datalogger (its row, at the device's first commit); manager (`name`) |
@@ -2270,7 +2278,7 @@ confirms.
 | Output left on after a browser closed or a `chibioctl` command ended | manual session TTL 10 s (7), then lease and TTL (4) |
 | Two controllers drive the same actuator | ownership in the store (7); lease conflict at the HAL (4) |
 | A measurement is disturbed by another script's light or by a half-finished sequence | atomic measurements with exclusive optics in the HAL |
-| A script loops for ever or grows without bound | operation and size limits (8) |
+| A script loops for ever or grows without bound | operation and size limits (8); the reactor process's memory limit (cgroup `memory.max`, set by the supervisor, 6): over it the process is killed and restarted |
 | A script fails halfway through a control step | effects apply only on success (8) |
 | One faulty reactor stops the others | per-slot executors and `Faulted` state (5); one process per reactor (6) |
 | Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL; `Conflicts=chibio-legacy.service` in the systemd units |
@@ -2440,6 +2448,8 @@ configuration are the defaults unless noted.
 | `manual_session_ttl` | 10 s | `CoordinatorConfig` | dead-man switch |
 | `CHECKPOINT_DELAY` | 1 s | `chibio-api/src/limits.rs` | a thread's checkpoint at most this long after its first change |
 | `MAX_UNSENT_EVENT_BYTES` / `MAX_HELD_BYTES` | 256 KiB / 4 MiB | same | events a sending thread keeps while the datalogger is away / the datalogger's queue of items not yet committed |
+| `MAX_EVENT_TEXT` | 1 KiB | same | every free text (event texts, error texts, health texts), cut where it is made |
+| reactor memory limit | 64 MiB | `chibio-supervisor` `--reactor-memory-max` (`CHIBIO_REACTOR_MEMORY_MAX`, MiB; 0: none) | cgroup `memory.max` of each reactor process; over it the kernel kills the process and the supervisor restarts it. Needs `Delegate=memory` in `chibiosq.service`; where the supervisor's cgroup isn't delegated (tests, a dev PC) it logs that and runs without |
 | `max_run` | 10 s | `chibio-script` `Limits` | |
 | `stall` | 30 s | same | script thread without progress: wedged, the process restarts |
 | `POLL_WAIT` | 2 s | `runtime/host.rs` | `max_wait` of the completion poller |
@@ -2616,7 +2626,7 @@ convergence, the device test and the fault campaign. What is not tested yet is l
 | Characterisation | the control math of the standard scripts (thermostat, OD regulation, zigzag) gives the same outputs as the legacy functions | vectors exported from the legacy program | `chibio-control/src/runtime/tests/std_scripts.rs`, `tests/fixtures/vectors/` |
 | HAL core | leases, TTLs, interlock, envelope, fault model, scan, power-cycle escalation, timing of pump stops, concurrency | a mock backend, and the simulator on a virtual clock; the real drivers on the fake bus | `crates/chibio-hal-core/tests/`, `crates/chibio-hal/tests/` |
 | Reactor runtime | scripts → store → adapters → HAL core → simulator: lifecycle (join, resume, run, stop), activation, failures, resume after a crash, manual sessions, the data stream the reactor sends | in-process, virtual clock; a dropped `Coordinator` behaves like a crash | `chibio-control/src/coordinator/tests/`, `runtime/tests/` |
-| Command queue | round trips, deadlines, error mapping, `EAGAIN` on each side, hello mismatches, reconnects, message sizes (every message type below 4 KiB), latency, a soak; the allocator livelock on one CPU (device only) | fake services over real sockets | `crates/chibio-cq/tests/` |
+| Command queue | round trips, deadlines, error mapping, `EAGAIN` on each side, hello mismatches, reconnects, message sizes (normal messages below 4 KiB, list splitting, `wait_events` filling), latency, a soak; the allocator livelock on one CPU (device only) | fake services over real sockets | `crates/chibio-cq/tests/` |
 | Datalogger | the data stream (versions, checkpoints, `Reset`, `flush`), commits and crashes in the middle of them, the subscription | the real datalogger over the command queue, with senders in the test | `crates/chibio-datalogger/src/tests.rs`, `tests/cq.rs` |
 | Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, `cleanup`), joins and resumes from presence notices, the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
 | Web | every route, the stream protocol, manual sessions, the lanes | the web service in front of the real manager and datalogger, with fake reactors and a fake supervisor | `crates/chibio-web/tests/` |

@@ -361,7 +361,7 @@ The page lists the current experiment and past ones.
 
 *Current experiment card*: name, creation time, age, folder name, clock state
 at creation, **End experiment**, an editable *Notes* box (**Save** or
-Ctrl+Enter; up to 64 KiB), **Download data**, and a table of its reactors
+Ctrl+Enter), **Download data**, and a table of its reactors
 with the name in this experiment (**Save**).
 
 *Past experiments*: name, created, ended, duration, number of reactors,

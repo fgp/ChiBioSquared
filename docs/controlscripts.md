@@ -279,9 +279,7 @@ fn handle_dosed(info, seconds, dose) { log(`dose ${dose}: ${seconds} s`); }
 ```
 
 * At most 4 arguments of plain data, as in `persist` (section 6): numbers,
-  bools, strings, `()`, arrays and maps of those. An event or one-shot's
-  name, arguments and due time together are at most 2 KiB serialised.
-  They are a snapshot from the time of the call, and every subscriber gets
+  bools, strings, `()`, arrays and maps of those. They are a snapshot from the time of the call, and every subscriber gets
   its own copy.
 * A handler may take fewer arguments than it is sent (it gets the first
   ones) or more (those are `()`).
@@ -371,12 +369,11 @@ For the activation check, `info` has the timer fields with `dt` 0 and
   Completions of timed actions that were in flight are **not** delivered
   after a restart either (the HAL still stops the actions on time), and
   neither are the results of measurements.
-* **Pending limit:** at most 100 pending one-shots and queued events per
-  script, in memory. An `emit`, `emit_after` or `on(after(..))` that would exceed it
-  for any script is an error of the run that calls it (so the run has no
-  effects). An event that no run made (a `done` event of a timed action,
-  a user's button) and finds no room is dropped with a warning in the
-  log.
+* **No count limit:** pending one-shots and queued events are not
+  counted. A script that piles them up without bound fills the memory of
+  its reactor process: over its limit (64 MiB by default, set by the
+  supervisor) the process is killed and restarted, which loses them all
+  (and a script that does it again restarts again).
 
 ### 3.4 A run's effects apply when it returns
 
@@ -879,10 +876,13 @@ sequence from its beginning.
   normally the copy becomes the committed memory; when it fails or is
   stopped the copy is discarded. The handler then runs again from the top
   at its next event, with the memory as it was.
-* **Size.** One field, serialised, may not exceed 2 KiB, and the
-  committed memory of a script (both maps together) 256 KiB; a run that
-  would exceed either fails. Split larger data over several fields, and
-  keep histories bounded (`if h.len() > 10 { h.remove(0); }`).
+* **Size.** The committed memory of a script (both maps together) may
+  not exceed 256 KiB serialised; a run that would exceed it fails. Each
+  field travels to the database as one message of at most 4 KiB with its
+  key: a field larger than that (about 3.5 KiB serialised) is not
+  recorded and so not resumed (a warning in the log). Split larger data
+  over several fields, and keep histories bounded
+  (`if h.len() > 10 { h.remove(0); }`).
 
 ### 6.2 Checkpoints
 
@@ -941,16 +941,14 @@ the software is not upgraded during an experiment.
 | `hold` | (0, 86 400] s |
 | `pump_run` / `pulse` duration | (0, 86 400] s, and 0 for `pump_run` (stops the pump); HAL: pump run ≤ 300 s, pulse ≤ 3600 s |
 | OD readings of one measurement | 1 to 16 |
-| Events, timed actions and measurements issued by one run | 100 |
-| Pending one-shots and queued events of a script | 100, in memory (more is an error of the run that calls `emit`, `emit_after` or `on(after(..))`) |
-| Keys of a script (fields, timers, last runs) | 256 |
 | Rhai operations of one handler run | 1 000 000 |
 | Call depth | 32 |
 | String length | 65 536 characters |
 | Array / map size | 10 000 elements |
-| One `persist` or `state` field, serialised | 2 KiB |
+| One `persist` or `state` field, a variable's value | recorded and resumed only if it fits one 4 KiB message with its key (else a warning, not recorded) |
 | `persist` + `state`, serialised | 256 KiB |
-| Arguments of an event or one-shot | 4; with its name and due time 2 KiB serialised |
+| Arguments of an event or one-shot | 4 |
+| Memory of the reactor process (all its scripts) | 64 MiB by default (the supervisor's `--reactor-memory-max`); over it the process is killed and restarted |
 | Duration of a handler run | 10 s |
 | Script thread without progress | 30 s |
 | Script thread at real-time priority without a pause | 50 ms of CPU time, then paused for 1 s |
