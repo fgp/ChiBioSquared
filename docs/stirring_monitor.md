@@ -397,7 +397,9 @@ third lifts $p$ above 0.9 (section 5.2). A turning bar keeps $p$ near $10^{-7}$,
 needs a phase that really looked still.
 
 At the next stirring start the monitor holds `stirring` and runs the wiggle
-as trains of at most `TRAIN` = 3 s (so at most 3 trains): each train has one
+as trains of at most `TRAIN` = 1 s (so up to 9 trains), `PAUSE` = 0.5 s
+apart with the stirrer off (easier on the fan and its driver; user,
+2026-12-17; until then trains of up to 3 s back to back): each train has one
 on-time drawn log-uniformly between `ON_MIN` = 0.05 s and `ON_MAX` = 0.1 s,
 pulses at 1.0 with off = on, and as many whole pulses as fit the train's
 length (rounded down, so a wiggle never runs past its effort). Then the
@@ -434,8 +436,8 @@ does not help where wiggles do not, and dropped it (2026-12-16).
 
 ### 5.3 Holds and limits
 
-* The monitor holds `stirring` for at most 30 s + the wiggle + 4 s
-  (43 s with a 9 s wiggle). If the hold runs out (readings
+* The monitor holds `stirring` for at most 30 s + the wiggle and its
+  pauses + 4 s (47 s with a 9 s wiggle). If the hold runs out (readings
   too slow), the stirrer stops anyway; the monitor judges what it has.
 * Every pulse handler and reading carries the phase number; a late one from
   an earlier phase is ignored. A reading answered after its phase ended is
@@ -539,7 +541,8 @@ catch; that would explain why short trains work. Not verified.
 | `P_SHAKE` | $5\cdot10^{-4}$ | wiggle from here (one still phase lifts $p$ to about $10^{-3}$) |
 | `SHAKE_MIN`, `SHAKE_MAX` | 1 s, 9 s | wiggle effort range |
 | `SHAKE_STEP` | 4 s | wiggle growth per still warm-up phase (1, 5, 9 s) |
-| `TRAIN` | 3 s | longest wiggle train (so at most 3) |
+| `TRAIN` | 1 s | longest wiggle train (so up to 9) |
+| `PAUSE` | 0.5 s | stirrer off between two trains (easier on the fan and its driver) |
 | `ON_MIN`, `ON_MAX` | 0.05 s, 0.1 s | wiggle on-times; short pulses freed M4 most often (18/18 below 0.1 s) |
 | `P_STUCK` | 0.9 | believed stuck above this: a 9 s wiggle every cycle, and a warning |
 | `ARMED_CYCLES` | 3 | `armed` asks for detection within the least possible number of cycles |

@@ -84,11 +84,13 @@ const P_SHAKE = 0.0005;                  // wiggle from this belief on (one stil
 const P_STUCK = 0.9;                     // believed stuck: wiggle at SHAKE_MAX every cycle, warn
 const SHAKE_MIN = 1.0;                   // s: the first attempt
 const SHAKE_STEP = 4.0;                  // s: warm-up wiggle steps (1, 5, 9 s)
-const SHAKE_MAX = 9.0;                   // s (at most 3 trains of 3 s)
-// Wiggle trains: at most TRAIN s each, pulse time (on, then off) log-uniform
+const SHAKE_MAX = 9.0;                   // s of pulses (at most 9 trains of 1 s, with pauses in between)
+// Wiggle trains: at most TRAIN s each, PAUSE s apart (off; easier on the fan and
+// its driver, user), pulse time (on, then off) log-uniform
 // between ON_MIN and ON_MAX. Longer pulses freed M4 less often (runs 11-21:
 // 18/18 below 0.1 s, 20/34 at 0.1-0.5 s).
-const TRAIN = 3.0;
+const TRAIN = 1.0;
+const PAUSE = 0.5;
 const ON_MIN = 0.05;
 const ON_MAX = 0.1;
 const RAND_MIN = 0.3;                    // run 24: shortest random wiggle (s)
@@ -128,7 +130,6 @@ fn handle_stirring(info) {
     state.next = "o";
     state.busy = false;
     if state.done { state.phase = ""; return; }
-    hold("chemostat.stirring", HOLD_S + state.wiggle + VORTEX_S);
     if state.wiggle > 0.0 {
         let s = state.wiggle;
         state.wiggle = 0.0;
@@ -139,8 +140,10 @@ fn handle_stirring(info) {
             trains.push(t);
             left -= max(min(TRAIN, left), 2.0 * t[0] * t[1]);
         }
+        hold("chemostat.stirring", HOLD_S + s + PAUSE * (trains.len() - 1) + VORTEX_S);
         pulse_trains(s, trains);
     } else {
+        hold("chemostat.stirring", HOLD_S + VORTEX_S);
         read();
     }
 }
@@ -190,9 +193,15 @@ fn handle_pulse(info, gen, up) {
     chemostat.stir_override = state.floor;
     state.pulses -= 1;
     if state.pulses > 0 { on(after(state.on_s), "handle_pulse", gen, true); return; }
-    if state.trains.len() > 0 { next_train(); return; }
+    if state.trains.len() > 0 { on(after(PAUSE), "handle_train", gen); return; }
     chemostat.stir_override = -1.0;      // back to the stirring level; the vortex forms again
     on(after(VORTEX_S), "handle_read", gen);
+}
+
+// The pause between two trains is over.
+fn handle_train(info, gen) {
+    if gen != state.gen || state.phase != "stirring" { return; }
+    next_train();
 }
 
 // A pseudo-random number in [0, 1) (an LCG).

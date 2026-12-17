@@ -627,3 +627,7 @@ well as 0?
 tests). All reactors were still in the warm-up, with no wiggles. The experiment
 was ended and kept (2.6 MB); restart run 24 from the start when the device is
 free.
+
+**From the restart on (user, 2026-12-17):** trains of at most 1 s (was 3 s),
+0.5 s apart at the wiggle's off level (0 or `stir_idle`), easier on the fan
+and its driver; the same in std. A 9 s wiggle is now 9 trains and 8 pauses.
