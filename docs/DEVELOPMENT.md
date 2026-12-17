@@ -294,7 +294,9 @@ Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.
 
 **Release workflow**: the job `image` in `.github/workflows/release.yml` runs
 after the job `deb`, only for a final release (a tag `v<version>` without
-`-alpha`, `-beta` or `-rc`): `build-image.sh` on the job's package
+`-alpha`, `-beta` or `-rc`) that is the highest final version published (a
+later fix of an older line, v1.0.1 after v1.1.0, gets no image; job
+`newest`): `build-image.sh` on the job's package
 (downloading the recorded base), the image attached to the release with a
 note on the kernel's source in the release text. Then it deletes the image
 from every other `v*` release (their `.deb` stays; their text gets a line

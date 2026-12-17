@@ -1159,7 +1159,8 @@ does not read this file; its commands that read the data directory directly
 
 ### 8.5 Installing from the OS image
 
-The newest final release (not an alpha, beta or rc pre-release) also has a
+The latest final release (the highest version that is not an alpha, beta or
+rc pre-release) also has a
 complete system image for the controller (older releases keep only their
 package),
 `chibiosq-os-<version>.img.xz` (about 150 MB; a SHA-256 checksum file next to

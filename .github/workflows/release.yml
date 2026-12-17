@@ -9,11 +9,11 @@
 #   Releases with other tags (e.g. base-<N>, docs/DEVELOPMENT.md) are ignored.
 # * workflow_dispatch: the same build and lintian on the chosen branch, the
 #   .deb as a workflow artifact only (no release).
-# * Job image, after the job deb and only for a final release (a tag without
-#   -alpha, -beta or -rc): the OS image, the base of deploy/base-image.txt
-#   plus the .deb, attached to the release too; then the images of all other
-#   v* releases are deleted (their .deb stays), so only the newest final
-#   release carries one.
+# * Job image, after the job deb, only for a final release (a tag without
+#   -alpha, -beta or -rc) that is the highest final version (job newest):
+#   the OS image, the base of deploy/base-image.txt plus the .deb, attached
+#   to the release too; then the images of all other v* releases are deleted
+#   (their .deb stays), so only the latest final release carries one.
 #
 # The tests run in ci.yml; this workflow only builds.
 name: Release
@@ -97,19 +97,39 @@ jobs:
           Debian package $(basename "$DEB") for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)." ;;
           esac
 
-  # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
-  # the base (deploy/build-base.sh; name, sha256 and download URL in
-  # deploy/base-image.txt) plus the package from the job deb, attached to the
-  # release after the .deb. Only for final releases: not for a tag with
-  # -alpha, -beta or -rc (e.g. v0.9.0-alpha.1), and not when run by hand.
-  # The image is about 150 MB (GitHub's limit per release asset: 2 GiB).
-  image:
-    needs: deb
+  # Whether the release gets an OS image: only a final release (no -alpha,
+  # -beta or -rc in the tag, e.g. not v0.9.0-alpha.1) that is the highest
+  # final version published (a later fix of an older line, v1.0.1 after
+  # v1.1.0, gets only its .deb). Not when run by hand.
+  newest:
     if: >-
       github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') &&
       !contains(github.event.release.tag_name, '-alpha') &&
       !contains(github.event.release.tag_name, '-beta') &&
       !contains(github.event.release.tag_name, '-rc')
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.newest.outputs.image }}
+    steps:
+      - id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          highest=$(gh release list --limit 1000 --exclude-drafts --json tagName -q '.[].tagName' \
+            | grep -E '^v[0-9]' | grep -vE -- '-(alpha|beta|rc)' | sed 's/^v//' | sort -V | tail -1)
+          echo "highest final release: v$highest; this one: $TAG"
+          if [ "v$highest" = "$TAG" ]; then echo "image=true" >> "$GITHUB_OUTPUT"; else echo "image=false" >> "$GITHUB_OUTPUT"; fi
+
+  # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
+  # the base (deploy/build-base.sh; name, sha256 and download URL in
+  # deploy/base-image.txt) plus the package from the job deb, attached to the
+  # release after the .deb; only when the job newest says so. The image is
+  # about 150 MB (GitHub's limit per release asset: 2 GiB).
+  image:
+    needs: [deb, newest]
+    if: needs.newest.outputs.image == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -152,9 +172,9 @@ jobs:
           OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 as in the Chi.Bio OS image of 2021, built by the Chi.Bio project from https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 (per the Chi.Bio forum with the I2C timeout shortened); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
           esac
       - name: Remove the image from the other releases
-        # Only the newest final release keeps an image (about 150 MB each);
-        # the other releases keep their .deb, and their text says where the
-        # image went.
+        # Only the highest final release keeps an image (about 150 MB each);
+        # the other releases (all older) keep their .deb, and their text says
+        # where the image went.
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
@@ -170,5 +190,5 @@ jobs:
             body=$(gh release view "$t" --json body -q .body </dev/null)
             gh release edit "$t" --notes "$body
 
-          The OS image of this release was removed when $TAG was published; the current image is attached to the newest final release." </dev/null
+          The OS image of this release was removed when $TAG was published; the current image is attached to the latest final release." </dev/null
           done
