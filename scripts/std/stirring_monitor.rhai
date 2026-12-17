@@ -77,15 +77,17 @@ const P_SHAKE = 0.0005;                  // wiggle from this belief on (one stil
 const P_STUCK = 0.9;                     // believed stuck: wiggle at SHAKE_MAX every cycle, warn
 const SHAKE_MIN = 1.0;                   // s: the first attempt
 const SHAKE_STEP = 1.5;                  // s: warm-up wiggle steps (1, 2.5, 4 s)
-const SHAKE_MAX = 4.0;                   // s, pauses included (at most 3 trains of 1 s; user)
+const SHAKE_MAX = 4.0;                   // s, pauses included (3 trains of 1 s; user)
+const GIVE_UP = 10;                      // wiggles in a row at SHAKE_MAX, then no more until the bar turns (user)
 // Wiggle trains: at most TRAIN s each, PAUSE s apart (off; easier on the fan and
-// its driver, user; the pauses count into the wiggle's length, and a last,
-// shorter train needs at least TRAIN / 2), pulse time
+// its driver, user; the pauses count into the wiggle's length, none after the
+// last train, and a train needs at least MIN_TRAIN), pulse time
 // (on, then off) log-uniform
 // between ON_MIN and ON_MAX. Longer pulses freed M4 less often (runs 11-21:
 // 18/18 below 0.1 s, 20/34 at 0.1-0.5 s).
 const TRAIN = 1.0;
-const PAUSE = 0.33;
+const PAUSE = 0.5;
+const MIN_TRAIN = 0.3;                   // s: less left of the wiggle, no further train (user)
 const ON_MIN = 0.05;
 const ON_MAX = 0.1;
 const VISIBLE = 5.0;                     // warm-up: a cycle counts only if a reading is this many
@@ -112,6 +114,7 @@ state.trains = [];                       // pulse trains still to come: [on_s, p
 state.on_s = 0.0;
 state.pulses = 0;
 state.seed = 0;
+state.full = 0;                          // wiggles in a row at SHAKE_MAX (GIVE_UP + 1: given up)
 
 // ---- stirring -----------------------------------------------------------------
 
@@ -128,7 +131,7 @@ fn handle_stirring(info) {
         state.wiggle = 0.0;
         let trains = [];
         let left = s;
-        while trains.is_empty() || left >= TRAIN / 2.0 {
+        while left >= MIN_TRAIN {
             let t = train(min(TRAIN, left));
             trains.push(t);
             left -= max(min(TRAIN, left), 2.0 * t[0] * t[1]) + PAUSE;
@@ -408,7 +411,23 @@ fn stuck_moments(m, n) {
 }
 
 // Wiggle the bar for about `s` seconds at the next stirring phase.
-fn wiggle(s) { state.wiggle = clamp(s, SHAKE_MIN, SHAKE_MAX); }
+// Plans a wiggle of `s` seconds. After GIVE_UP in a row at full effort the
+// monitor gives up until it sees the bar turn again (and warns once, unless in
+// the warm-up, where the vortex may just not reach the optics: the status says it).
+fn wiggle(s) {
+    let s = clamp(s, SHAKE_MIN, SHAKE_MAX);
+    if s >= SHAKE_MAX {
+        if state.full >= GIVE_UP {
+            if state.full == GIVE_UP {
+                state.full += 1;
+                if persist.model.n >= WARM { log_warn(`the stir bar is stuck: ${GIVE_UP} wiggles at full effort did not free it; giving up until it turns again (please check it)`); }
+            }
+            return;
+        }
+        state.full += 1;
+    }
+    state.wiggle = s;
+}
 
 // `armed`: the chance that a bar stuck from now on is believed stuck (p > 0.9)
 // within ARMED_CYCLES cycles. A stuck cycle's evidence, N(M, V) for MAX_READS
@@ -461,11 +480,12 @@ fn judge() {
             stirring_monitor.status = if m.still >= WARM {
                 `no vortex seen in ${m.still} cycles: the bar may be stuck, or the vortex not reach the optics at this level`
             } else {
-                `learning: ${m.n} of ${WARM} cycles (${m.still} in a row without a visible vortex)`
+                `learning: ${m.n} of ${WARM} cycles (${m.still} in a row without a visible vortex${if state.full > GIVE_UP { "; gave up wiggling" } else { "" }})`
             };
             return;
         }
         m.still = 0;
+        state.full = 0;
     }
     m.n += 1;
 
@@ -526,6 +546,7 @@ fn judge() {
     let stuck = m.p > P_STUCK;
     if stuck && !was_stuck { log_warn("the stir bar is stuck: wiggling it every cycle"); }
     if !stuck && was_stuck { log("the stir bar turns again"); }
+    if !stuck { state.full = 0; }
     if stuck {
         wiggle(SHAKE_MAX);
     } else if m.p >= P_SHAKE && L > 0.0 {
@@ -535,7 +556,8 @@ fn judge() {
     }
     stirring_monitor.detectable = min(det, 99.0);
     stirring_monitor.armed = armed(m);
-    stirring_monitor.status = if stuck { "the stir bar is stuck: wiggling it every cycle" }
+    stirring_monitor.status = if stuck && state.full > GIVE_UP { "the stir bar is stuck: gave up wiggling (please check it)" }
+                              else if stuck { "the stir bar is stuck: wiggling it every cycle" }
                               else if det < 0.3 { "cannot tell a stuck bar at this stirring level" } else { "watching" };
 }
 

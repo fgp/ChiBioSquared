@@ -326,7 +326,9 @@ learned it as "turning"). So a warm-up phase counts only if some reading
 lies more than `VISIBLE` = 5 still SDs from the settled reference,
 $|d| > 5\sqrt{W^0_k + C^0_k}$. A phase without one is not learned from; the
 monitor wiggles at the next stirring phase, 1, 2.5, 4, 4, … s after 1, 2,
-3, … such phases in a row, and the status says so. After 20 in a row the
+3, … such phases in a row, and the status says so; after ten 4 s wiggles
+(12 such phases) it stops wiggling (section 5.2), without a warning: the
+vortex may just not reach the optics. After 20 in a row the
 wiggles stop and the status says that no vortex was seen: the bar may be
 stuck, or the vortex not reach the optics at this level. `stirring_stuck`
 stays low then: with nothing learned the monitor cannot tell the two apart
@@ -397,11 +399,12 @@ third lifts $p$ above 0.9 (section 5.2). A turning bar keeps $p$ near $10^{-7}$,
 needs a phase that really looked still.
 
 At the next stirring start the monitor holds `stirring` and runs the wiggle
-as trains of at most `TRAIN` = 1 s, `PAUSE` = 0.33 s apart with the stirrer
+as trains of at most `TRAIN` = 1 s, `PAUSE` = 0.5 s apart with the stirrer
 off (easier on the fan and its driver; user, 2026-12-17; until then up to
 9 s in trains of up to 3 s back to back). The pauses count into the
-wiggle's length, and a last, shorter train runs only if it gets at least
-0.5 s: a 4 s wiggle is 3 trains of 1 s, a 2.7 s one 2, a 1.25 s one 1.
+wiggle's length (none after the last train), and a train needs at least
+`MIN_TRAIN` = 0.3 s of it: a 4 s wiggle is 3 trains of 1 s, a 2.7 s one
+2 (1 s and 0.7 s), a 1.25 s one 1.
 Each train has one
 on-time drawn log-uniformly between `ON_MIN` = 0.05 s and `ON_MAX` = 0.1 s,
 pulses at 1.0 with off = on, and as many whole pulses as fit the train's
@@ -424,7 +427,12 @@ Each wiggle writes one record: `wiggle_s` (its length) and `wiggle_on`
 When $p > 0.9$ after a phase, the monitor logs the warning
 `the stir bar is stuck: wiggling it every cycle` and starts every stirring
 phase with a wiggle of `SHAKE_MAX` = 4 s (whatever the phase's evidence),
-followed by the readings as usual. Everything else stays as in the normal
+followed by the readings as usual. After `GIVE_UP` = 10 wiggles in a row at
+4 s it gives up (user, 2026-12-17): the warning `the stir bar is stuck: 10
+wiggles at full effort did not free it; giving up until it turns again
+(please check it)`, the status `the stir bar is stuck: gave up wiggling
+(please check it)`, and no more wiggles until a phase shows the vortex
+(then the count starts over) or the monitor is activated again. Everything else stays as in the normal
 case: the filter runs, the settled statistics are learned, and the stirred
 model learns with the weight $(1-p)/\tau$, so hardly at all. Once a phase
 shows the vortex, the belief falls below 0.9 (one phase with $L = -4.7$
@@ -544,10 +552,12 @@ catch; that would explain why short trains work. Not verified.
 | `P_SHAKE` | $5\cdot10^{-4}$ | wiggle from here (one still phase lifts $p$ to about $10^{-3}$) |
 | `SHAKE_MIN`, `SHAKE_MAX` | 1 s, 4 s | wiggle effort range, pauses included (4 s: 3 trains; user) |
 | `SHAKE_STEP` | 1.5 s | wiggle growth per still warm-up phase (1, 2.5, 4 s) |
-| `TRAIN` | 1 s | longest wiggle train; a last, shorter one needs at least half of it |
-| `PAUSE` | 0.33 s | stirrer off between two trains (easier on the fan and its driver; part of the wiggle's length) |
+| `TRAIN` | 1 s | longest wiggle train |
+| `MIN_TRAIN` | 0.3 s | shortest train: less left of the wiggle, no further train |
+| `PAUSE` | 0.5 s | stirrer off between two trains (easier on the fan and its driver; part of the wiggle's length) |
 | `ON_MIN`, `ON_MAX` | 0.05 s, 0.1 s | wiggle on-times; short pulses freed M4 most often (18/18 below 0.1 s) |
 | `P_STUCK` | 0.9 | believed stuck above this: a 4 s wiggle every cycle, and a warning |
+| `GIVE_UP` | 10 | 4 s wiggles in a row, then none until the bar turns (and a warning) |
 | `ARMED_CYCLES` | 3 | `armed` asks for detection within the least possible number of cycles |
 
 ## 8. Open points
@@ -569,9 +579,8 @@ catch; that would explain why short trains work. Not verified.
   ([todos.md](todos.md), "Timing of short actuator pulses"). Run 11
   measured ±12 ms (90 %) and judged it not urgent for pulses of 50 ms or
   more.
-* **Wiggling has no end and no alert** beyond the warning and the status:
-  a bar that never comes free gets a 4 s wiggle every cycle forever. An
-  alert after some failed wiggles is an open question.
+* **Giving up raises no alert** beyond the warning and the status; whether
+  it should is open.
 * **A bar stuck through the whole warm-up** leaves the monitor saying "no
   vortex seen"; it should ask the user to look at the bar (plan.md, item
   4).

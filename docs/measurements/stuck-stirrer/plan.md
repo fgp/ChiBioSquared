@@ -36,8 +36,9 @@ In short:
   at 4.7 nats per phase, gives `stirring_stuck`; `armed` is the chance to
   notice a stuck bar within 3 cycles.
 - Response: a **wiggle** at the next stirring start after a still-looking
-  phase (1–4 s of 1 s trains at 1.0, 0.33 s apart, on-times 0.05–0.1 s, longer the higher
-  the belief); above 0.9 a 4 s wiggle every cycle until the bar turns.
+  phase (1–4 s of 1 s trains at 1.0, 0.5 s apart, on-times 0.05–0.1 s, longer the higher
+  the belief); above 0.9 a 4 s wiggle every cycle until the bar turns, giving up
+  after 10 in a row.
   Stuck mode (pulse sweeps with checks) was dropped (user, 2026-12-16): it
   ran 7.8 h on M4 in run 23 without freeing it.
 - Tests in `crates/chibio-control/src/coordinator/tests/nextgen.rs`

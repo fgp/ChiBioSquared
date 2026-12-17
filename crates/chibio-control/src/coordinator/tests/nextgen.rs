@@ -681,7 +681,7 @@ fn stirring_monitor_detects_a_stuck_bar() {
     let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
     assert!(first < 10, "believed stuck only after {} cycles", first + 1);
     assert!(stuck[first..].iter().all(|p| *p > 0.9), "let go while stuck: {stuck:?}");
-    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
+    assert!(r.text("stirring_monitor.status").starts_with("the stir bar is stuck: "), "{}", r.text("stirring_monitor.status"));
 
     r.rig.sim.set_stir_stuck(Slot::M0, false);
     let freed = r.stuck_per_minute(10);
@@ -799,6 +799,26 @@ fn stirring_monitor_wiggles_until_freed() {
     let after = wiggle_records(&all_records(&r.c), t_free + 75.0);
     assert!(after.is_empty(), "wiggles after the bar came free: {after:?}");
     assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// A bar that never comes free: 10 wiggles in a row at full effort (4 s),
+/// then the monitor gives up with a warning; it still judges the cycles.
+#[test]
+fn stirring_monitor_gives_up_after_ten_full_wiggles() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.stuck_per_minute(40);
+    let t_stuck = now_exp(&r.c);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(20);
+    eprintln!("stuck: {stuck:.4?}");
+    assert!(*stuck.last().unwrap() > 0.9, "not believed stuck: {stuck:?}");
+    let wiggles = wiggle_records(&all_records(&r.c), t_stuck);
+    eprintln!("wiggles: {wiggles:?}");
+    let full = wiggles.iter().filter(|w| w.1 == 4.0).count();
+    assert_eq!(full, 10, "{wiggles:?}");
+    assert_eq!(wiggles.last().unwrap().1, 4.0, "a wiggle after giving up: {wiggles:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: gave up wiggling (please check it)");
     r.finish_expecting(&["the stir bar is stuck"]);
 }
 
