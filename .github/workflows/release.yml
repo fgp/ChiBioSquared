@@ -92,7 +92,7 @@ jobs:
   # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
   # the base (deploy/build-base.sh; name, sha256 and download URL in
   # deploy/base-image.txt) plus the package from the job deb. The image is
-  # about 250 MB (GitHub's limit per release asset: 2 GiB).
+  # about 150 MB (GitHub's limit per release asset: 2 GiB).
   image:
     needs: deb
     runs-on: ubuntu-latest

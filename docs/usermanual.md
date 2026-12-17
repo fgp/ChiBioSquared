@@ -1160,7 +1160,7 @@ does not read this file; its commands that read the data directory directly
 ### 8.5 Installing from the OS image
 
 Each release also has a complete system image for the controller,
-`chibiosq-os-<version>.img.xz` (about 250 MB; a SHA-256 checksum file next to
+`chibiosq-os-<version>.img.xz` (about 150 MB; a SHA-256 checksum file next to
 it). It is the Chi.Bio OS image of 2021 (BeagleBoard.org Debian 10 IoT,
 kernel 4.19.94-ti-r61) with these changes:
 
