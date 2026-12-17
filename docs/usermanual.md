@@ -329,11 +329,12 @@ measurement. It works whether or not the reactor is in an experiment. Its
 sections are listed on the left, below the reactors; a green edge and the
 badge *on* mark those with an output that is on.
 
-* **Fill & clean**: *Stirring* (Off / On (0.5); *Other level* under
-  the drop-down), *Pump 1 (feed)* and *Pump 2 (waste)* (Forward, Reverse,
-  Stop).
-* **Pumps 3 & 4**, and **LEDs** (white (virtual), LED A to I) with
-  sliders that write when released.
+* **Fill & clean**: *Stirring* (**Off**, a *Level* field, 0.5 unless you
+  change it, and **On**, which starts the stirrer at that level; Enter in
+  the field does the same), *Pump 1 (feed)* and *Pump 2 (waste)*
+  (Forward, Reverse, Stop).
+* **Pumps 3 & 4**, and **LEDs** (white (virtual), LED A to I), each with
+  a level field that is written when you press Enter or leave the field.
 * **Measure**: *Temperatures*, *Measure OD* (shows the raw reading, not
   an OD), *Measure spectrum* (gain and steps), *Measure FP* (fluorescence:
   LED, up to three bands, gain; shows the counts of each band; the LED is on
@@ -522,11 +523,12 @@ by hand (`--session ID` on `set` lets several commands share a session).
 | `export [--experiment FOLDER] [--device DEV ...]` | Write the CSV files (section 5). Default: the current experiment, else the newest. With `--offline`: without the running system | `chibioctl export` |
 | `db query SQL [--param JSON ...] [--experiment FOLDER]` | Run SQL on an experiment's database as given (read-write, no safeguards: for experts; a long query delays the datalogger's commits) | `chibioctl db query "select count(*) from records"` |
 
-**Hardware diagnostics** (`hal ...`, talk to the HAL directly)
+**Hardware diagnostics** (`hal ...`, passed on to the HAL by the manager)
 
 | Command | Does |
 |---|---|
 | `hal devices` / `hal health` / `hal scan` | Devices with state, leases and outputs; HAL health as the supervisor publishes it; a scan |
+| `hal hal-info` | Backend, version, start time and safety limits of the HAL |
 | `hal info DEV` / `hal temps DEV` | A device's information; its three temperatures |
 | `hal reprobe SLOT` | Probe one slot again |
 | `hal all-off DEV` | Switch every output of a device off |
@@ -537,7 +539,7 @@ by hand (`--session ID` on `set` lets several commands share a session).
 ```sh
 export CHIBIO_SOCKET_DIR=/run/chibio
 chibioctl exp create "Growth curve"
-chibioctl reactor M0 join                  # thermostat, chemostat, od, turbidostat
+chibioctl reactor M0 join                  # the standard set (section 3.2)
 chibioctl reactor M0 set thermostat.target 35
 chibioctl reactor M0 activate thermostat
 chibioctl reactor M0 activate chemostat
@@ -788,11 +790,13 @@ separated, decimal point, `\n` line ends, text in quotes where needed.
 **Epochs.** With NTP, or if you confirm the time after every reboot of the
 controller (any time before the next reboot), everything is in epoch 0. If
 the time was not confirmed after a reboot, the rows recorded until the next
-reboot are an epoch of their own. Within an epoch, time differences are
-right. But a later epoch floats: how much time passed between it and the rows
-before and after it is unknown. Its exported times assume that the controller
-was not down at all before it, so they are the earliest possible. The newest
-epoch joins epoch 0 once the time is confirmed; export again then.
+reboot are an epoch of their own: their wall-clock times (`time_utc`,
+`t_wall_ms`) are those of the unconfirmed device clock. Within an epoch,
+time differences are right. But a later epoch floats: how much time passed
+between it and the rows before and after it is unknown. The newest epoch
+joins epoch 0 once the time is confirmed (its wall-clock times are then
+corrected); export again then. Experiment time is never corrected: see
+section 6 for when it leaves out a downtime.
 
 ### 5.3 Copying data off the device
 
@@ -821,8 +825,9 @@ sqlite3 -readonly experiment.sqlite \
   "SELECT * FROM samples WHERE variable = 'od.value' ORDER BY device_id, seq;"
 ```
 
-`samples` is a view with one row per recorded value; like the CSV export it
-applies the clock corrections and has the column `epoch`. Never write to
+`samples` is a view with one row per change of a recorded value (fill
+forward, as the CSV export does; a NULL value means the variable was
+removed); like the CSV export it has the column `epoch`. Never write to
 the file: the datalogger and the manager rely on its contents (`chibioctl
 db query` can write, without any safeguard: for experts only). The saved controller state is
 compressed inside the database; `chibioctl experiment state` prints it readable.
@@ -853,18 +858,22 @@ clock: a running experiment continues through a power cut and a reboot even
 while the clock is unconfirmed.
 
 **Provisional times and their correction.** *Experiment time* counts from
-the start of the experiment. After a reboot with an untrusted clock the
-software cannot know how long it was down, so it assumes no gap and marks
-the new data *tentative* (an `epoch` of its own in the CSV export, and the
-Dashboard banner). When
-the clock becomes trusted, it computes the real gap and stores a correction;
-the original timestamps are never rewritten, and the CSV export and the
-charts apply the correction when they read the data. Experiment time then
-includes the time the device was down. (If only the software restarts, the
-controller still knows how much time passed, so the gap is always known.)
-If the controller rebooted more than once before the clock was trusted, only
-the sum of the gaps is known, so the data between the reboots cannot be
-placed: it stays an `epoch` of its own (section 5.2).
+the start of the experiment. While the clock is not trusted, the data's
+wall-clock times are *tentative* (an `epoch` of its own in the CSV export,
+and the Dashboard banner). When the clock becomes trusted, the datalogger
+rewrites the tentative wall-clock times of the current boot in the
+database from the trusted clock, and they are no longer tentative. Data of
+an earlier boot (the controller rebooted again before the clock was
+trusted) cannot be placed: it stays tentative, an `epoch` of its own
+(section 5.2).
+
+Experiment time is never corrected. If only the software restarts, the
+controller still knows how much time passed, so experiment time includes
+the downtime. After a reboot of the controller, the downtime is added only
+if the clock is already trusted when the reactor resumes (and the last data
+before the reboot had a trusted time); otherwise it counts as zero, and the
+experiment time of everything after the reboot is smaller by that
+downtime. The wall-clock times of epoch 0 are right either way.
 
 If NTP later corrects a user-confirmed clock by more than 2 seconds, the
 step is logged; data is not changed.
@@ -985,7 +994,8 @@ control unit stops its children in order (the manager, then the reactors
 write a final checkpoint, the datalogger writes what still arrives, then
 the HAL switches everything off); allow up to two minutes. Software is
 updated only between experiments. Their settings (web port, data directory,
-system script directory) are in section 8.4.
+system script directory, commit interval, real-time priorities) are in
+section 8.4.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
@@ -1037,6 +1047,7 @@ it leaves out, the defaults in the unit files apply:
 | `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
 | `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
 | `CHIBIO_COMMIT_INTERVAL` | `60` | the datalogger: seconds between commits of the experiment database (what arrived since the last commit is lost in a power cut or a crash of the datalogger) |
+| `CHIBIO_RT` | `on` | the supervisor, the HAL and the reactors: real-time priorities; `off` runs them at normal priority, for diagnosis only |
 
 For example, to serve the web interface on port 80:
 
@@ -1082,9 +1093,6 @@ does not read this file; its commands that read the data directory directly
 Known limitations (the full list is in [openissues.md](openissues.md)):
 
 * The Overview shows the default (OD 0.000) before the first OD value.
-* `chibioctl --json reactor DEV vars --prefix` ignores the prefix, and
-  `chibioctl reactors` shows a reactor as joined for a few seconds after the
-  experiment ended.
 * The external temperature says nothing about the room or a reactor: it
   comes from one sensor on the control board, which all reactors share, and
   reads about 40 C.
