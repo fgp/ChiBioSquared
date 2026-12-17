@@ -197,12 +197,15 @@ and 8.6) is built in two stages:
    everything that does not depend on the package's version, made from the
    2021 Chi.Bio OS image (`ChiBio-OS-2021-06-18.img.xz`, BeagleBoard.org
    Debian 10 IoT, kernel 4.19.94-ti-r61, an eMMC flasher; from the Chi.Bio
-   project's Dropbox; sha256 in the script). apt from archive.debian.org
+   project's Dropbox, link and sha256 in the script). apt from archive.debian.org
    (BeagleBoard's repository off), kernel/boot/firmware packages held and
    every kernel package pinned out, the legacy software, web servers, IDE,
-   Node.js, Python, compilers and rsyslog purged, `apt-get full-upgrade`
-   within buster, `sshfs`, host name `chibio`, the journal on flash with a
-   cap (usermanual 8.3), then secrets and logs cleaned. Built rarely, when
+   Node.js, Python, compilers, rsyslog, Wi-Fi and Bluetooth, the BeagleBone
+   AI's firmware and unused libraries and tools purged, files no package
+   owns that nobody needs deleted, `apt-get full-upgrade` within buster,
+   `sshfs`, host name `chibio`, the journal on flash with a cap
+   (usermanual 8.3), `/etc/network/interfaces` only `lo` (enforced), then
+   secrets and logs cleaned. Built rarely, when
    the script changes; `BASE_VERSION` (N) in the script is bumped then.
    Each base is published once as a release asset (release `base-<N>`) and
    recorded in `deploy/base-image.txt` (name, sha256, URL).
@@ -220,7 +223,7 @@ headers of the scripts list every step.
 
 ```sh
 # The base (rarely; needs the network):
-deploy/build-base.sh --docker --from ChiBio-OS-2021-06-18.img.xz --out dist
+deploy/build-base.sh --docker --out dist   # downloads the 2021 original (Dropbox; or --from FILE)
 deploy/check-image.sh --docker --base dist/chibiosq-base-<N>.img.xz
 # The image (downloads the base of deploy/base-image.txt into the work dir):
 deploy/build-deb.sh --out dist
@@ -232,7 +235,8 @@ deploy/check-image.sh --docker dist/chibiosq-os-<version>.img.xz
   or `--docker` (runs them in a privileged `debian:bookworm` container; needs
   the docker group). `CHIBIO_IMAGE_DOCKER_ARGS` passes options to `docker
   run` (on the build machine: `"--cpuset-cpus 2-7,10-15 --memory 8g"`).
-  Shared code: `deploy/image-lib.sh`.
+  Both scripts are self-contained (no shared library): the tag `base-<N>`
+  holds only the `build-base.sh` that made base N.
 * `build-image.sh --base FILE` uses a local copy of the base (its sha256
   must match `deploy/base-image.txt`; `--unrecorded-base` accepts another,
   to test a new base before publishing it).
@@ -245,8 +249,13 @@ deploy/check-image.sh --docker dist/chibiosq-os-<version>.img.xz
 * Decided with the user (2026-12-18): from the lab's device only the capped
   persistent journal is taken over, not its time zone (UTC stays) or its
   `joe` editor; the default passwords of the 2021 image stay
-  (usermanual 8.5); `os-image-proposals` in the coordinator's notes has the
-  full comparison.
+  (usermanual 8.5). Removed: Wi-Fi and Bluetooth, the BeagleBone AI/DRA7
+  packages, the libraries and tools listed in `PURGE_RE`, the boot scripts'
+  git history, a cape's test video, the old kernel's initrd. Kept on
+  purpose: `bind9-host` (avahi-daemon needs it, and it pulls in libicu),
+  `perl` (i2c-tools), `gnupg` (apt keys), `screen`, `tmux`, `moreutils`,
+  man pages and documentation. Compression: `xz -9e` (bzip2 -9 was 35 %
+  bigger, gzip -9 48 %, zstd -19 --long about as big as xz -6).
 * Times and sizes on the build machine: SIZES.
 
 Test without hardware: `deploy/check-image.sh [--docker] [--base] IMAGE`
@@ -259,14 +268,18 @@ answering); one line per check, exit status 1 if one failed. Booting the
 image needs a spare BeagleBone: it flashes the eMMC of the board it boots
 on.
 
-**Publishing a base** (by hand, once per N; the 2021 image's files, among
-them the kernel, become public with it):
+**Publishing a base** (by hand, once per N; the original's files, among them
+the kernel, become public with it). The tag `base-<N>` points at a commit
+without parents whose tree holds only the `build-base.sh` that made the base;
+the release `base-<N>` holds the base:
 
 ```sh
-git tag base-<N> <commit> && git push origin base-<N>
-gh release create base-<N> --verify-tag --prerelease \
-  --title "OS image base <N>" \
-  --notes "chibiosq-base-<N>.img.xz: the base of deploy/build-image.sh (deploy/build-base.sh at this tag)." \
+blob=$(git hash-object -w deploy/build-base.sh)
+commit=$(printf '100755 blob %s\tbuild-base.sh\n' "$blob" | git mktree \
+  | xargs git commit-tree -m "build-base.sh of OS image base <N>")
+git tag -a base-<N> -m "OS image base <N>" "$commit" && git push origin base-<N>
+gh release create base-<N> --verify-tag --prerelease --latest=false \
+  --title "OS image base <N>" --notes-file <notes> \
   dist/chibiosq-base-<N>.img.xz dist/chibiosq-base-<N>.img.xz.sha256 dist/chibiosq-base-<N>.manifest.txt
 ```
 Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.

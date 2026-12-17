@@ -57,7 +57,7 @@ fi
 [ -e /proc/sys/fs/binfmt_misc/status ] || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
 
 KERNEL=4.19.94-ti-r61
-KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8  # the Chi.Bio build (image-lib.sh)
+KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8  # the Chi.Bio build (build-base.sh)
 tmp="$(mktemp -d)"
 R="$tmp/root"
 loop=""
@@ -94,7 +94,7 @@ unit_exists() { [ -e "$R/lib/systemd/system/$1" ] || [ -e "$R/etc/systemd/system
 echo "== units"
 pkg_units=(chibiosq.service chibiosq-web.service); [ "$base" = 0 ] || pkg_units=()
 for u in "${pkg_units[@]}" connman.service avahi-daemon.service ssh.service \
-         generic-board-startup.service systemd-timesyncd.service wpa_supplicant.service; do
+         generic-board-startup.service systemd-timesyncd.service; do
     check "$u enabled" enabled "$u"
 done
 for u in nginx.service bonescript.service bonescript-autorun.service bonescript.socket cloud9.service \
@@ -113,12 +113,13 @@ else
     check "chibiosq not installed (a base)" eval "! has_pkg chibiosq"
 fi
 for p in systemd udev connman bb-usb-gadgets bb-customizations bb-cape-overlays dnsmasq openssh-server \
-         avahi-daemon sudo apt i2c-tools curl wget less nano sshfs fake-hwclock; do
+         avahi-daemon bind9-host sudo apt gnupg i2c-tools curl wget less nano vim sshfs fake-hwclock \
+         screen tmux htop moreutils perl; do
     check "$p installed" has_pkg "$p"
 done
 for re in '^python' '^libpython' '^node' '^nodejs' '^npm$' '^nginx' '^bonescript' '^bone101' '^c9-core' \
           '^bb-node-red' '^gcc(-8)?$' '^g\+\+' '^cpp' '^binutils' '^build-essential' '^make$' '.*-dev$' \
-          '^rsyslog' '^git$' '^ti-pru-cgt'; do
+          '^rsyslog' '^git$' '^ti-pru-cgt' '^firmware-' '^wpasupplicant$' '^hostapd$' '^bluez' '^bluealsa$' '^bb-wl18xx-firmware$' '^bb-bbai-firmware$' '^ipumm-' '^vpdma-' '^alsa-utils$' '^v4l-utils$' '^isc-dhcp-client$' '^btrfs-progs$' '^libgd3$' '^liblapack3$'; do
     check "no packages matching $re" eval "! grep -qE '$re' <<<\"\$pkgs\""
 done
 check "dpkg --audit clean" eval "[ -z \"\$(ch dpkg --audit)\" ]"
@@ -130,8 +131,12 @@ check "kernel pin (/etc/apt/preferences.d/chibiosq-kernel)" grep -q 'Pin-Priorit
 # The pin's package patterns (/regex/) must match these names (apt itself is
 # tested by build-image.sh while the image still has its package lists).
 pin_match() {
-    sed -n 's/^Package: *//p' "$R/etc/apt/preferences.d/chibiosq-kernel" | tr ' ' '\n' \
-        | sed -n 's|^/\(.*\)/$|\1|p' | while read -r re; do grep -qE "$re" <<<"$1" && echo y; done | grep -q y
+    local re
+    for re in $(sed -n 's/^Package: *//p' "$R/etc/apt/preferences.d/chibiosq-kernel"); do
+        re="${re#/}"; re="${re%/}"
+        [[ "$1" =~ $re ]] && return 0
+    done
+    return 1
 }
 for p in linux-image-armmp "linux-image-$KERNEL"; do
     check "kernel pin covers $p" pin_match "$p"
@@ -144,6 +149,7 @@ echo "== kernel and boot"
 check "vmlinuz-$KERNEL is the Chi.Bio build (sha256)" eval "[ \"\$(sha256sum <$R/boot/vmlinuz-$KERNEL | cut -d' ' -f1)\" = $KERNEL_SHA256 ]"
 check "only $KERNEL in /lib/modules" eval "[ \"\$(ls $R/lib/modules)\" = $KERNEL ]"
 check "only $KERNEL's vmlinuz in /boot" eval "[ \"\$(cd $R/boot && ls vmlinuz-*)\" = vmlinuz-$KERNEL ]"
+check "/boot: only $KERNEL's initrd" eval "[ \"\$(cd $R/boot && ls initrd.img-*)\" = initrd.img-$KERNEL ]"
 check "/boot/dtbs: only $KERNEL" eval "[ \"\$(ls $R/boot/dtbs)\" = $KERNEL ]"
 check "uEnv.txt: uname_r=$KERNEL" grep -qx "uname_r=$KERNEL" "$R/boot/uEnv.txt"
 check "uEnv.txt: eMMC flasher on" grep -qx 'cmdline=init=/opt/scripts/tools/eMMC/init-eMMC-flasher-v3.sh' "$R/boot/uEnv.txt"
@@ -167,6 +173,7 @@ check "resolv.conf from connman" eval "[ \"\$(readlink $R/etc/resolv.conf)\" = /
 check "USB gadget network configured (bb-boot)" grep -q '^USB0_ADDRESS=192.168.7.2' "$R/etc/default/bb-boot"
 check "no legacy software" eval "[ ! -e $R/root/chibio ] && ! ls $R/home/debian | grep -qE '^(app.py|static|templates|cb.sh|setup.sh|Adafruit_BBIO)'"
 check "no IDE/web server leftovers" eval "[ ! -e $R/opt/cloud9 ] && [ ! -e $R/opt/node-red ] && [ ! -e $R/var/lib/cloud9 ] && [ ! -e $R/usr/local/lib/node_modules ] && [ ! -e $R/etc/nginx ]"
+check "no boot-scripts git history, no cape test video" eval "[ ! -e $R/opt/scripts/.git ] && [ ! -e $R/opt/scripts/device/bone/capes/DLPDLCR2000/nhd_test.mp4 ]"
 check "no pip packages in /usr/local" eval "[ ! -e $R/usr/local/lib/python3.7 ] && [ ! -e $R/usr/local/lib/python2.7 ]"
 check "no policy-rc.d / qemu left from the build" eval "[ ! -e $R/usr/sbin/policy-rc.d ] && [ ! -e $R/usr/bin/qemu-arm-static ]"
 check "journal on flash, capped (journald.conf.d/chibio.conf, /var/log/journal)" eval "grep -qx 'Storage=persistent' $R/etc/systemd/journald.conf.d/chibio.conf && grep -qx 'SystemMaxUse=32M' $R/etc/systemd/journald.conf.d/chibio.conf && [ -d $R/var/log/journal ]"
@@ -180,6 +187,7 @@ check "no shell histories" eval "! find $R/root $R/home -name '.*_history' | gre
 check "no log contents" eval "! find $R/var/log -type f -size +0 | grep -q ."
 check "no apt lists or package files" eval "[ -z \"\$(ls -A $R/var/lib/apt/lists | grep -v -x -e lock -e partial -e auxfiles)\" ] && [ -z \"\$(find $R/var/cache/apt -name '*.deb' -o -name '*.bin')\" ]"
 check "no connman Wi-Fi/ethernet services (credentials, MACs)" eval "! find $R/var/lib/connman -name settings -path '*_*/*' | grep -q ."
+check "no Wi-Fi firmware in /lib/firmware (brcm, ti-connectivity)" eval "[ ! -e $R/lib/firmware/brcm ] && [ ! -e $R/lib/firmware/ti-connectivity ]"
 check "/tmp and /var/tmp empty" eval "[ -z \"\$(find $R/tmp $R/var/tmp -mindepth 1)\" ]"
 check "no random seed" test ! -e "$R/var/lib/systemd/random-seed"
 

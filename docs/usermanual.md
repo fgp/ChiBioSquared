@@ -1173,6 +1173,8 @@ kernel 4.19.94-ti-r61) with these changes:
   tree overlays, the eMMC flasher and BeagleBoard's start-up scripts,
   networking, SSH, the journal, apt, and some tools (`i2c-tools`, `curl`,
   `nano`, `vim`, `sshfs`);
+* no Wi-Fi or Bluetooth (neither firmware nor tools): the controller is
+  connected by Ethernet or USB (section 8.6);
 * Debian 10 updated to its last release (2024, from archive.debian.org),
   except the kernel (below);
 * no rsyslog: the logs are in the journal (`journalctl`), kept on the flash
