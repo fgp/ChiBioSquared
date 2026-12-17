@@ -156,11 +156,7 @@ check "no legacy software" eval "[ ! -e $R/root/chibio ] && ! ls $R/home/debian 
 check "no IDE/web server leftovers" eval "[ ! -e $R/opt/cloud9 ] && [ ! -e $R/opt/node-red ] && [ ! -e $R/var/lib/cloud9 ] && [ ! -e $R/usr/local/lib/node_modules ] && [ ! -e $R/etc/nginx ]"
 check "no pip packages in /usr/local" eval "[ ! -e $R/usr/local/lib/python3.7 ] && [ ! -e $R/usr/local/lib/python2.7 ]"
 check "no policy-rc.d / qemu left from the build" eval "[ ! -e $R/usr/sbin/policy-rc.d ] && [ ! -e $R/usr/bin/qemu-arm-static ]"
-if [ -e "$R/etc/systemd/journald.conf.d/chibio.conf" ]; then
-    check "device setting journald: drop-in and /var/log/journal" test -d "$R/var/log/journal"
-else
-    ok "journald: base defaults (device setting journald not applied)"
-fi
+check "journal on flash, capped (journald.conf.d/chibio.conf, /var/log/journal)" eval "grep -qx 'Storage=persistent' $R/etc/systemd/journald.conf.d/chibio.conf && grep -qx 'SystemMaxUse=32M' $R/etc/systemd/journald.conf.d/chibio.conf && [ -d $R/var/log/journal ]"
 
 echo "== secrets and leftovers"
 check "no SSH host keys" eval "! ls $R/etc/ssh/ssh_host_* 2>/dev/null | grep -q ."

@@ -1175,10 +1175,9 @@ kernel 4.19.94-ti-r61) with these changes:
   `nano`, `vim`, `sshfs`);
 * Debian 10 updated to its last release (2024, from archive.debian.org),
   except the kernel (below);
-* no rsyslog: the logs are in the journal (`journalctl`). The image keeps
-  journald's defaults, which hold the journal in RAM only: the logs are lost
-  at a reboot. To keep them on the flash with a size cap, apply section 8.3
-  (steps 1 to 3; rsyslog is already gone);
+* no rsyslog: the logs are in the journal (`journalctl`), kept on the flash
+  with a size cap as in section 8.3 (`/etc/systemd/journald.conf.d/chibio.conf`:
+  at most 32 MB, at least 200 MB left free);
 * host name `chibio` (section 8.6).
 
 *The image erases the controller.* It is an eMMC flasher: booted from an

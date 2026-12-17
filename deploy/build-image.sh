@@ -48,8 +48,9 @@
 #      (/etc/avahi/services/chibiosq.service).
 #   6. Device settings: settings of the lab's device that the image takes
 #      over, each a function device_<NAME> below, applied only when switched
-#      on with --device-setting NAME (or listed in DEVICE_SETTINGS once the
-#      user has confirmed it). Available: journald.
+#      on with --device-setting NAME or listed in DEVICE_SETTINGS once the
+#      user has confirmed it. Available and confirmed: journald (the journal
+#      on flash, capped: without it logs would live only in RAM).
 #   7. Clean-up for publishing: SSH host keys removed (regenerated at first
 #      boot: /etc/ssh/ssh.regenerate, BeagleBoard's generic-board-startup),
 #      /etc/machine-id emptied, logs, apt lists and caches, shell histories,
@@ -88,8 +89,8 @@ REQUIRED=(systemd udev connman bb-usb-gadgets bb-customizations bb-cape-overlays
     wpasupplicant openssh-server avahi-daemon sudo apt i2c-tools curl wget less nano sshfs chibiosq)
 # Settings taken over from the lab's device that the user has confirmed (each
 # a function device_<name> below; --device-setting adds one for a build).
-# None confirmed yet.
-DEVICE_SETTINGS=()
+# journald: confirmed 2026-12-18.
+DEVICE_SETTINGS=(journald)
 
 die() { echo "build-image: $*" >&2; exit 1; }
 log() { echo "== $*" >&2; }
@@ -116,6 +117,7 @@ done
 for s in "${DEVICE_SETTINGS[@]}"; do
     case "$s" in journald) ;; *) die "unknown device setting: $s" ;; esac
 done
+mapfile -t DEVICE_SETTINGS < <(printf '%s\n' "${DEVICE_SETTINGS[@]}" | sort -u)
 [[ "$hostname" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "bad host name: $hostname"
 out="$(realpath -m "${out:-dist}")"
 work="$(realpath -m "${work:-$out/work}")"

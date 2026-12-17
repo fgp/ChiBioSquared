@@ -90,14 +90,15 @@ jobs:
           gh release upload "$TAG" "$DEB" --clobber
 
   # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
-  # the 2021 Chi.Bio OS image with the package. The base image is not in the
-  # repository: the job runs only when the repository variable
-  # CHIBIO_BASE_IMAGE_URL is set to a direct download link of
-  # ChiBio-OS-2021-06-18.img.xz (the script checks its sha256). About 250 MB
-  # (GitHub's limit per release asset: 2 GiB).
+  # the 2021 Chi.Bio OS image with the package. The base image
+  # ChiBio-OS-2021-06-18.img.xz (622 MB, too big for the repository) is an
+  # asset of this repository's release base-os-2021-06-18 (uploaded once by
+  # hand; docs/DEVELOPMENT.md, "OS image"); the repository variable
+  # CHIBIO_BASE_IMAGE_URL, when set, is a direct link used instead. The
+  # script checks its sha256. The image is about 250 MB (GitHub's limit per
+  # release asset: 2 GiB).
   image:
     needs: deb
-    if: vars.CHIBIO_BASE_IMAGE_URL != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -114,9 +115,16 @@ jobs:
         id: image
         env:
           BASE_URL: ${{ vars.CHIBIO_BASE_IMAGE_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           deb=$(ls dist/chibiosq_*_armhf.deb)
-          img=$(sudo deploy/build-image.sh --deb "$deb" --base-url "$BASE_URL" --out dist --work "$RUNNER_TEMP/image")
+          if [ -n "$BASE_URL" ]; then
+            base=(--base-url "$BASE_URL")
+          else
+            gh release download base-os-2021-06-18 -p ChiBio-OS-2021-06-18.img.xz -D "$RUNNER_TEMP"
+            base=(--base "$RUNNER_TEMP/ChiBio-OS-2021-06-18.img.xz")
+          fi
+          img=$(sudo deploy/build-image.sh --deb "$deb" "${base[@]}" --out dist --work "$RUNNER_TEMP/image")
           echo "path=$img" >> "$GITHUB_OUTPUT"
           cat "${img%.img.xz}.manifest.txt"
       - uses: actions/upload-artifact@v4
@@ -141,5 +149,5 @@ jobs:
           case "$body" in *"OS image"*) ;; *)
             gh release edit "$TAG" --notes "$body
 
-          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 of the 2021 Chi.Bio OS image (a Chi.Bio rebuild of https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 with a shorter I2C timeout); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
+          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 of the 2021 Chi.Bio OS image (a Chi.Bio rebuild of https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 with a shorter I2C timeout, unchanged from that image; the Chi.Bio project has not published its changed source); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
           esac

@@ -230,9 +230,11 @@ deploy/build-image.sh --docker --deb ... --base ... --out dist
 * Output: the `.img.xz`, its `.sha256`, and `.manifest.txt` (the held,
   purged, upgraded and installed packages, the used space before and after).
 * Settings of the lab's device that the image may take over are functions
-  `device_<name>`, applied only with `--device-setting <name>` (repeatable)
-  or once listed in `DEVICE_SETTINGS` after the user confirmed them.
-  Available: `journald` (the capped persistent journal of usermanual 8.3).
+  `device_<name>`, applied with `--device-setting <name>` (repeatable) or
+  always once listed in `DEVICE_SETTINGS` after the user confirmed them.
+  Available and confirmed (so always on): `journald` (the capped persistent
+  journal of usermanual 8.3). Not taken over (user, 2026-12-18): the
+  device's time zone (the image stays on UTC), its `joe` editor.
 * Takes about 15 minutes on the build machine (qemu emulates the armhf
   package scripts); the `.xz` is about 250 MB, 670 MB used of the 2.3 GB
   root file system (the base: 1.9 GB).
@@ -247,11 +249,24 @@ if one failed. Booting the image needs a spare BeagleBone: it flashes the
 eMMC of the board it boots on.
 
 **Release workflow**: the job `image` in `.github/workflows/release.yml` builds
-the image from the job `deb`'s package and attaches it to the release. It
-runs only when the repository variable `CHIBIO_BASE_IMAGE_URL` (a direct
-download link of the base `.img.xz`) is set, since the base is not in the
-repository. The image (about 250 MB) is within GitHub's 2 GiB limit per
-release asset.
+the image from the job `deb`'s package and attaches it to the release, with
+a note on the kernel's source in the release text. The base
+`ChiBio-OS-2021-06-18.img.xz` (622 MB, over GitHub's 100 MB limit per file
+in a repository) is an asset of the release `base-os-2021-06-18`, uploaded
+once by hand:
+
+```sh
+git tag base-os-2021-06-18 <commit> && git push origin base-os-2021-06-18
+gh release create base-os-2021-06-18 --verify-tag --prerelease \
+  --title "Base image for the OS image build" \
+  --notes "ChiBio-OS-2021-06-18.img.xz, the base of deploy/build-image.sh (sha256 checked there)." \
+  ChiBio-OS-2021-06-18.img.xz
+```
+
+The job downloads it from there with `gh release download`; the repository
+variable `CHIBIO_BASE_IMAGE_URL` (a direct download link), when set, is used
+instead. The image (about 250 MB) is within GitHub's 2 GiB limit per release
+asset.
 
 ## Running tests on the device
 
