@@ -27,7 +27,7 @@ use chibio_api::vars::{Value, VarType};
 use serde::Serialize;
 
 use crate::observe::{ObsRecord, Observation, derived_events};
-use crate::scenario::{Action, Allow, Bound, CheckConfig, Process, Sig};
+use crate::scenario::{Action, Allow, Allowed, Bound, CheckConfig, Process, Sig};
 
 /// An invariant of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -57,7 +57,7 @@ impl Inv {
             Inv::V4 => "stirrer 0 during every spectrum shot",
             Inv::V5 => "no optical output other than the commanded illumination during a shot",
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
-            Inv::V7 => "no script_error (a failed run), error log or involuntary deactivation unless allowed",
+            Inv::V7 => "no failed script run or script error log (in the log), nor involuntary deactivation, unless allowed",
             Inv::V8 => "exported values finite and inside their declared ranges",
             Inv::V9 => "records: seq contiguous; experiment time monotonic within a segment, segments never back",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
@@ -623,8 +623,8 @@ impl Invariant for V6 {
 
 struct V7;
 
-fn allowed(allows: &[Allow], event: &str, data: &str) -> bool {
-    allows.iter().any(|a| a.event.as_deref().is_none_or(|e| e == event) && a.contains.as_deref().is_none_or(|c| data.contains(c)))
+fn allowed(allows: &[Allow], kind: &Allowed, text: &str) -> bool {
+    allows.iter().any(|a| a.covers(kind, text))
 }
 
 impl Invariant for V7 {
@@ -632,21 +632,30 @@ impl Invariant for V7 {
         Inv::V7
     }
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
+        // Failed runs and `log_error` lines: in the log only (no records).
+        for l in &cx.obs.new_logs {
+            let kind = if l.is_script_failure() {
+                Allowed::ScriptFailure
+            } else if l.is_script_error_log() {
+                Allowed::ErrorLog
+            } else {
+                continue;
+            };
+            let text = format!("script={} {}", l.script().unwrap_or("?"), l.message);
+            if !allowed(cx.allows, &kind, &text) {
+                let what = if kind == Allowed::ScriptFailure { "failed run" } else { "error log" };
+                out.push(viol(Inv::V7, l.reactor, l.t, format!("{what}: {text}")));
+            }
+        }
         for o in &cx.obs.new_records {
             let RecordBody::Event { event, data } = &o.record.body else { continue };
-            let bad = match event.as_str() {
-                "script_error" => true,
-                // Scripts stay active through failures: only the user, the
-                // script itself and the end of the experiment switch one off.
-                "script_deactivated" => !matches!(
-                    data.get("by").and_then(|b| b.as_str()),
-                    Some("user" | "self" | "experiment_end")
-                ),
-                "script_log" => data.get("level").and_then(|l| l.as_str()) == Some("error"),
-                _ => false,
-            };
-            if bad && !allowed(cx.allows, event, &data.to_string()) {
-                out.push(viol(Inv::V7, Some(o.reactor), o.t, format!("{event}: {data}")));
+            // Scripts stay active through failures: only the user, the
+            // script itself and the end of the experiment switch one off.
+            let bad = event == "script_deactivated"
+                && !matches!(data.get("by").and_then(|b| b.as_str()), Some("user" | "self" | "experiment_end"));
+            let text = format!("{event}: {data}");
+            if bad && !allowed(cx.allows, &Allowed::Event(event.clone()), &text) {
+                out.push(viol(Inv::V7, Some(o.reactor), o.t, text));
             }
         }
     }
@@ -1001,7 +1010,7 @@ mod tests {
         let (safety, cfg, faults) = (SafetyConfig::default(), CheckConfig::default(), FaultLog::default());
         let mut out = Vec::new();
         for &(seq, t_exp, segment) in records {
-            let obs = Observation { t: seq as f64, reactors: Vec::new(), new_records: vec![rec(seq, t_exp, segment)], shots: Vec::new(), hal: None, process: None };
+            let obs = Observation { t: seq as f64, reactors: Vec::new(), new_records: vec![rec(seq, t_exp, segment)], shots: Vec::new(), hal: None, process: None, new_logs: Vec::new() };
             let cx = Ctx { obs: &obs, safety: &safety, cfg: &cfg, faults: &faults, allows: &[], bounds: &[], log: &[] };
             v.check(&cx, &mut out);
         }

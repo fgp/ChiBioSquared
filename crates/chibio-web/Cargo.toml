@@ -17,13 +17,14 @@ path = "src/main.rs"
 [dependencies]
 chibio-api = { workspace = true }
 chibio-manager = { workspace = true }
+# The stack's logging (`logging::init`: the journal, else text lines).
+chibio-cq = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
 flate2 = { workspace = true }

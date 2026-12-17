@@ -306,11 +306,11 @@ the documented safe state. A second signal during shutdown exits at once
 (`_exit(1)`). A panic in any thread named `hal-*` aborts the process, so a
 HAL that no longer enforces TTLs or leases never keeps running; panics in
 request handlers are caught per request. The panic hook aborts before any
-write that can block: it logs the panic from a thread of its own
-(records go to journald without blocking; the text fallback on stderr
-may block, but not the panicking thread), gives it 100 ms, and aborts; a
-stalled journald can't hold a panicking `hal-safety` in its hook while
-the watchdog keeps toggling. A
+write that can block: it logs the panic through `tracing`, which sends
+it to journald without blocking (one datagram, `MSG_DONTWAIT`; dropped
+if journald's queue is full), gives it 100 ms, and aborts; a stalled
+journald can't hold a panicking `hal-safety` in its hook while the
+watchdog keeps toggling. A
 `hal-safety` that stops running without a panic (blocked, starved) is
 caught by its heartbeat (section 8) and aborts the HAL the same way.
 

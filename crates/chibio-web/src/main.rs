@@ -24,12 +24,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // A log line that cannot be written is lost, not reported with `eprintln!`
-    // (which panics when stderr fails too).
-    tracing_subscriber::fmt()
-        .log_internal_errors(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    // Like the stack's processes: to the journal (`SYSLOG_IDENTIFIER=chibio-web`)
+    // without blocking, else text lines on stderr; filter in `RUST_LOG`.
+    chibio_cq::logging::init("info", &[]);
     let args = Args::parse();
     let socket_dir = chibio_manager::socket_dir(args.socket_dir.as_deref());
     let cfg = chibio_web::Config { web_root: args.web_root.clone(), ..chibio_web::Config::in_dir(&socket_dir) };

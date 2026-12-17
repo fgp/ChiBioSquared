@@ -41,7 +41,9 @@ watchdog behave as the simulator assumes.
 
 Observation in every case: the exported variables (`H::get` / `ReactorClient`
 vars), records and events (`MemoryRecorder` / `records`), script status
-(`status`, `script_error`), and the simulator's ground truth
+(`status`, `last_error`), the log (scripts' failed runs and `log_warn` /
+`log_error` lines: captured in-process, the processes' log output in a
+stack), and the simulator's ground truth
 (`SimBackend::snapshot`, `output_level`, `pump_drive`, `op_count`). "Legacy"
 = `app.py` on `legacy` (line numbers of `git show legacy:app.py`).
 `[new]` = a case this plan adds; the others had tests before and are only
@@ -559,7 +561,7 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | V4 | stirrer 0 during every OD/FP spectrum shot of the cycle and calibration | T1/T2 |
 | V5 | no optical output other than the commanded illumination during a shot (the restoration afterwards is **not checked**) | T1/T2 |
 | V6 | after deactivate / `all-off` / end: the script's outputs are 0 within 2 s (clean) or lease/TTL (crash) | all |
-| V7 | no `script_error`, error log or involuntary `script_deactivated` (anything but `user`, `self`, `experiment_end`) unless the scenario allows it | all |
+| V7 | no failed script run (log target `script_failure`) or script `log_error` line in the log (in-process: the captured log; process stacks, also on the device: the processes' log output), and no involuntary `script_deactivated` record (anything but `user`, `self`, `experiment_end`), unless the scenario allows it (`log_errors`, `script_failures`, `script_errors`, `allow_event`) | all |
 | V8 | exported values finite and inside their declared ranges; `chemostat.pump1_rate` ∈ [0, 5] ml/min in turbidostat | all |
 | V9 | records: every `seq` is the previous one + 1, with no exception for restarts (the datalogger numbers what it stores, continues above the highest committed `seq` after its own restart, and items lost before they were stored get no `seq`: the `records_lost` event that marks them takes the next one); experiment time never goes back within a segment, and segments never go back. Experiment time may go back only where a new segment starts: a resume after a reboot (on the simulator's virtual clock, after any reactor restart) continues at the last state commit's time, which can be older than the records committed after it (design.md 8.1). Records without a run context (`t_exp` and `segment` NULL) are not timed. Until 2026-12-17 any `seq` was accepted after a reactor restart, which hid the resume gap of 67f2e82 (P3) | all |
 | V10 | after the last fault clears: run `Joined`, cycle period back to 60 s within 3 periods, `thermalized` again within 15 min, lease count back to baseline | all |

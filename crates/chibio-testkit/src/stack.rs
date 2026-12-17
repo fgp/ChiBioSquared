@@ -589,6 +589,9 @@ impl StackRig {
         let mut cmd = Command::new(bin_dir().join("chibio-supervisor"));
         cmd.args(self.supervisor_args())
             .env("RUST_LOG", "info")
+            // Text lines into the log file, never the journal (the file is
+            // not the journal's stream anyway).
+            .env_remove("JOURNAL_STREAM")
             // The rig reads the records from the database: commit often
             // (inherited by the supervisor's datalogger child).
             .env("CHIBIO_COMMIT_INTERVAL", "1")

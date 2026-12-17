@@ -2767,8 +2767,8 @@ There is no log-writer thread: every thread sends its own records.
   and its failed runs (target `script_failure`, at warn, with `script`,
   `handler`, `error`, `line`, `column`) go to the log only; no
   records (docs/controlscripts.md).
-* The HAL's panic hook logs a HAL thread's panic from a thread of its own
-  and aborts after 100 ms (docs/hal.md 1.4).
+* The HAL's panic hook logs a HAL thread's panic like any record (to the
+  journal it cannot block) and aborts after 100 ms (docs/hal.md 1.4).
 ---
 
 ## 12. Testing

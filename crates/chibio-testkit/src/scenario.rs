@@ -479,32 +479,61 @@ impl From<Check> for Step {
 // Allowances
 // ---------------------------------------------------------------------------
 
-/// Waives V7 for matching events: a `script_log` error, or `script_error` event whose name equals `event` (if set) and whose data
-/// contains `contains` (if set).
+/// What V7 finds: in the log, a script's failed run or its `log_error`
+/// line; in the records, an involuntary `script_deactivated`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// A failed handler run (target `script_failure`).
+    ScriptFailure,
+    /// A script's `log_error` line.
+    ErrorLog,
+    /// An event record of this name.
+    Event(String),
+}
+
+/// Waives V7 for what matches: of kind `kind` (any kind if `None`), and
+/// whose text contains `contains` (if set). The text of a log line is
+/// `script=<name> <message>` (the failure's message says "handler failed:
+/// …"), of an event its name and data.
 #[derive(Clone, Debug, Default)]
 pub struct Allow {
-    pub event: Option<String>,
+    pub kind: Option<Allowed>,
     pub contains: Option<String>,
 }
 
-/// Error logs of scripts whose message contains `text` are expected.
+impl Allow {
+    /// Whether this allowance covers a finding of `kind` with `text`.
+    pub fn covers(&self, kind: &Allowed, text: &str) -> bool {
+        self.kind.as_ref().is_none_or(|k| k == kind) && self.contains.as_deref().is_none_or(|c| text.contains(c))
+    }
+}
+
+/// Error logs (`log_error`) of scripts whose message contains `text` are expected.
 pub fn log_errors(text: &str) -> Allow {
     Allow {
-        event: Some("script_log".into()),
+        kind: Some(Allowed::ErrorLog),
         contains: Some(text.to_string()),
     }
 }
-/// Handler errors / script failures containing `text` are expected.
+/// Failed runs whose message contains `text` are expected.
+pub fn script_failures(text: &str) -> Allow {
+    Allow {
+        kind: Some(Allowed::ScriptFailure),
+        contains: Some(text.to_string()),
+    }
+}
+/// Anything V7 finds (failed runs, error logs, involuntary deactivations)
+/// containing `text` is expected.
 pub fn script_errors(text: &str) -> Allow {
     Allow {
-        event: None,
+        kind: None,
         contains: Some(text.to_string()),
     }
 }
 /// An event of this name is expected, whatever its data.
 pub fn allow_event(name: &str) -> Allow {
     Allow {
-        event: Some(name.to_string()),
+        kind: Some(Allowed::Event(name.to_string())),
         contains: None,
     }
 }

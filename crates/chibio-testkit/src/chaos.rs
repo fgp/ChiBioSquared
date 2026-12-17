@@ -482,7 +482,7 @@ pub fn scenario(cfg: &ChaosConfig) -> Scenario {
         .active(&CULTURE)
         .run_for(Duration::from_secs_f64(cfg.hours * 3600.0))
         .allow(log_errors(""))
-        .allow(allow_event("script_error"))
+        .allow(script_failures(""))
         // V13: faults on one slot legitimately disturb its neighbours on the
         // shared bus (the controlled power cycle, docs/hal.md 7.5).
         .waive(Inv::V13)
