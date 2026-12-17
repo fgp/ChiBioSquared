@@ -88,8 +88,8 @@ impl Controller for HalClient {
     fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         domain(self.client.scan(None))
     }
-    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
-        domain(self.client.health(from, None))
+    fn health(&self) -> HalResult<HalHealth> {
+        domain(self.client.health(None))
     }
     fn hal_info(&self) -> HalResult<HalInfo> {
         domain(self.client.hal_info(None))
@@ -234,7 +234,7 @@ impl Ops for SyncHal {
         answer_sync(call, reply, |_| self.controller.scan())
     }
     fn health(&self, call: Call<health::Request>, reply: R<HalHealth>) {
-        answer_sync(call, reply, |a| self.controller.health(a.from))
+        answer_sync(call, reply, |_| self.controller.health())
     }
     fn hal_info(&self, call: Call<hal_info::Request>, reply: R<HalInfo>) {
         answer_sync(call, reply, |_| self.controller.hal_info())

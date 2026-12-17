@@ -318,27 +318,20 @@ fn refusal_body(reason: RefuseReason, detail: &str) -> Vec<u8> {
 
 /// Sends a reply. On a full buffer (`EAGAIN`, `ENOBUFS`, `ENOMEM`) the
 /// connection is shut down: the client's waiter sees end of file
-/// ("outcome unknown") and reconnects. A closed connection drops it.
+/// ("outcome unknown") and reconnects. A closed connection drops it. A
+/// reply larger than [`MAX_MESSAGE`] (it should never happen) shuts the
+/// connection down too, logged: the caller sees a lost connection.
 fn send_reply(conn: &Conn, kind: MsgKind, status: Status, command: u16, request_id: u64, body: &[u8]) {
-    let mut status = status;
-    let refused;
-    let body = if REPLY_HEADER + body.len() > MAX_MESSAGE {
-        tracing::warn!(command, len = body.len(), "reply larger than the maximum; refused instead");
-        refused = refusal_body(RefuseReason::TooLarge, &format!("reply of {} bytes", body.len()));
-        status = Status::Refused;
-        &refused[..]
-    } else {
-        body
-    };
+    if REPLY_HEADER + body.len() > MAX_MESSAGE {
+        tracing::error!(conn = conn.id, command, len = body.len(), "reply larger than the maximum; closing the connection");
+        conn.shut_down();
+        return;
+    }
     let h = ReplyHeader { kind, status, command, sender: conn.pid, request_id };
     match conn.send(&wire::encode_reply(&h, body)) {
         Ok(()) => {}
         Err(SendError::PeerGone) => {
             tracing::debug!(conn = conn.id, command, "reply to a closed connection dropped");
-        }
-        Err(SendError::TooLarge) if status != Status::Refused => {
-            // The socket's send buffer is smaller than this message.
-            send_reply(conn, kind, Status::Refused, command, request_id, &refusal_body(RefuseReason::TooLarge, "reply larger than the send buffer"));
         }
         Err(e) => {
             tracing::warn!(conn = conn.id, command, "cannot send reply ({e}); closing the connection");

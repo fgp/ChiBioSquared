@@ -283,8 +283,6 @@ pub enum RefuseReason {
     Expired,
     /// The server is overloaded (for handlers that bound their queues).
     Busy,
-    /// The request or the reply is larger than [`MAX_MESSAGE`].
-    TooLarge,
     /// The service has no such command.
     UnknownCommand,
     /// Malformed message, wrong message kind for the command, or a hello

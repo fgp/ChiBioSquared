@@ -240,7 +240,7 @@ fn hal_every_method() {
 
     assert_eq!(client.devices().unwrap(), device_summaries());
     assert_eq!(client.scan().unwrap(), device_summaries());
-    assert_eq!(Controller::health(&client, Some(Slot::M2)).unwrap(), hal_health());
+    assert_eq!(Controller::health(&client).unwrap(), hal_health());
     assert_eq!(client.hal_info().unwrap(), hal_info());
 
     let r = client.reactor(&id);
@@ -281,7 +281,7 @@ fn hal_every_method() {
     let expect = vec![
         "devices".to_string(),
         "scan".into(),
-        "health Some(M2)".into(),
+        "health".into(),
         "hal_info".into(),
         format!("info {id}"),
         format!("acquire {id} m0/thermostat {res:?} 30.25s"),

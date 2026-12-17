@@ -61,7 +61,7 @@ pub mod prelude {
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{VarName, VarSnapshot, Value};
     pub use chibio_api::stream::{
-        DataloggerLiveness, EventBatch, FlushReport, ListenRequest, PlainValue, StreamItem, ValueBatch,
+        DataloggerLiveness, EventBatch, ListenRequest, PlainValue, StreamItem, ValueBatch,
     };
 
     pub use crate::service::deadlines::*;
@@ -97,9 +97,8 @@ macro_rules! hal_methods {
             1 devices() -> Vec<DeviceSummary> [Inline, read, DEFAULT];
             /// A full scan of the slots; the devices in a slot after it.
             2 scan() -> Vec<DeviceSummary> [Deferred(hal_maint), mutate, SCAN];
-            /// The HAL's health, one page: slots from `from` on (the
-            /// first page, `from` = None, with bus and watchdog).
-            3 health(from: Option<Slot>) -> HalHealth [Inline, read, LIVENESS];
+            /// The HAL's health.
+            3 health() -> HalHealth [Inline, read, LIVENESS];
             /// What the HAL is: backend, version, start time, safety limits.
             4 hal_info() -> HalInfo [Inline, read, DEFAULT];
             // Reactor (the device as first argument)
@@ -291,7 +290,7 @@ macro_rules! datalogger_methods {
             13 close_experiment(folder: String) -> () [Lane(store), always, LONG];
             /// Manager: a barrier; answers once everything received before
             /// it is committed.
-            14 flush() -> FlushReport [Deferred(cq-dispatch, committer), always, LONG];
+            14 flush() -> () [Deferred(cq-dispatch, committer), always, LONG];
             /// Manager: a subscription (`Reset`, `Start`, the state, the
             /// backlog, then live items).
             20 listen(request: ListenRequest) -> StreamItem [Listen, read, DEFAULT];

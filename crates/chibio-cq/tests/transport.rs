@@ -84,13 +84,15 @@ fn maximum_size_messages_and_too_large() {
     let big = vec![0x5a; MAX_REQUEST_BODY];
     assert_eq!(c.call(cmd::ECHO, &big, soon()).unwrap(), big);
     assert_eq!(c.call(cmd::BIG_REPLY, &ms(MAX_REPLY_BODY as u32), soon()).unwrap().len(), MAX_REPLY_BODY);
-    // One byte more: the request isn't sent, the reply is refused.
+    // One byte more: the request isn't sent; the reply drops the
+    // connection (the next call reconnects).
     let too_big = vec![0; MAX_REQUEST_BODY + 1];
     assert!(matches!(c.call(cmd::ECHO, &too_big, soon()), Err(CqError::NotDelivered(NotDelivered::TooLarge))));
     assert!(matches!(c.send_oneway(cmd::RECORD, &too_big), Err(CqError::NotDelivered(NotDelivered::TooLarge))));
-    assert_eq!(refused(c.call(cmd::BIG_REPLY, &ms(MAX_REPLY_BODY as u32 + 1), soon())), RefuseReason::TooLarge);
-    assert_eq!(c.call(cmd::ECHO, b"ok", soon()).unwrap(), b"ok");
     assert_eq!(h.server().stats().accepted, 1);
+    assert!(matches!(c.call(cmd::BIG_REPLY, &ms(MAX_REPLY_BODY as u32 + 1), soon()), Err(CqError::Unavailable(_))));
+    assert_eq!(c.call(cmd::ECHO, b"ok", soon()).unwrap(), b"ok");
+    assert_eq!(h.server().stats().accepted, 2);
 }
 
 #[test]

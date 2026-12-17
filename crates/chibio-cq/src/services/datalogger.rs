@@ -195,13 +195,26 @@ fn now_wall() -> chibio_api::clock::EpochMs {
 }
 
 /// The messages of a batch: values (in slices), events, the checkpoint.
+/// An entry or event too large for a message on its own is dropped here,
+/// with a warning (it has a message of its own, see
+/// [`split_into`](crate::batch::split_into)).
 pub fn batch_messages(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<CheckpointArgs>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for b in crate::batch::value_batches(entries).expect("entries encode") {
-        out.push(encode_msg(value::ID, &value::Request { batch: b }));
+        let m = encode_msg(value::ID, &value::Request { batch: b });
+        if m.len() > wire::MAX_MESSAGE {
+            tracing::warn!(len = m.len(), "data stream: an entry too large for a message; dropped");
+            continue;
+        }
+        out.push(m);
     }
     for b in crate::batch::event_batches(events).expect("events encode") {
-        out.push(encode_msg(event::ID, &event::Request { batch: b }));
+        let m = encode_msg(event::ID, &event::Request { batch: b });
+        if m.len() > wire::MAX_MESSAGE {
+            tracing::warn!(len = m.len(), "data stream: an event too large for a message; dropped");
+            continue;
+        }
+        out.push(m);
     }
     if let Some(c) = checkpoint {
         out.push(encode_msg(checkpoint::ID, &checkpoint::Request { commit: c.commit, sync: c.sync }));
@@ -416,7 +429,7 @@ impl DataloggerClient {
     }
 
     /// `flush`: answers once everything received before it is committed.
-    pub fn flush(&self) -> ControlResult<FlushReport> {
+    pub fn flush(&self) -> ControlResult<()> {
         domain(self.client.flush(None))
     }
 
@@ -500,6 +513,10 @@ mod tests {
         let events = vec![EventRecord { source: "s".into(), event: "e".into(), data: serde_json::json!({}) }];
         let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false }));
         assert!(msgs.len() >= 4);
+        // An entry too large for a message is dropped, the rest stay.
+        let big = Entry::set("var/s.big", PlainValue::String("x".repeat(5000)));
+        let small = Entry::set("var/s.small", 1i64);
+        assert_eq!(batch_messages(vec![big, small], Vec::new(), None).len(), 1);
         for m in &msgs {
             assert!(m.len() <= chibio_api::limits::MAX_MESSAGE);
         }
