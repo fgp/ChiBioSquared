@@ -421,8 +421,8 @@ fn snapshots_are_consistent_and_versioned() {
         .find(|e| e.meta.name.as_str() == "hw.heater.duty")
         .unwrap();
     assert_eq!(e.meta.owner, Owner::Manual(sess()));
-    assert_eq!(s.get_entry("hw.heater.duty").unwrap().1, true);
-    assert_eq!(s.get_entry("hw.stir.level").unwrap().1, false);
+    assert!(s.get_entry("hw.heater.duty").unwrap().1);
+    assert!(!s.get_entry("hw.stir.level").unwrap().1);
     assert_eq!(s.get_many(&["hw.heater.duty", "hw.stir.level"]).unwrap().len(), 2);
     assert!(s.get_many(&["hw.heater.duty", "nope.x"]).is_err());
 }

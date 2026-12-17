@@ -197,12 +197,14 @@ fn a_hold_expires_during_a_pause() {
 #[test]
 fn a_restart_loses_holds_and_conditions() {
     let a = holder(9.0);
-    let h = run(&[("o", OWNER), ("a", &a)]);
+    // (Its sequence starts once per switch-on, not again at the resume.)
+    let owner = OWNER.replace("lifecycle(started)", "lifecycle(enabled)");
+    let h = run(&[("o", &owner), ("a", &a)]);
     h.adv(4.0);
     let snap = h.host.snapshot();
     drop(h);
     let h = harness();
-    h.load(&[("o", OWNER), ("a", &a)]).unwrap();
+    h.load(&[("o", &owner), ("a", &a)]).unwrap();
     h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap), paused: false }).unwrap();
     activate_all(&h.host);
     h.adv(100.0);
