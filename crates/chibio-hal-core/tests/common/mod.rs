@@ -1,7 +1,7 @@
 //! A scripted mock backend with fault injection, and test helpers.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use chibio_api::backend::{
 };
 use chibio_api::hal::{BackendKind, BusHealth, HalConfig, LedVersion, WatchdogConfig};
 use chibio_api::safety::SafetyConfig;
-use chibio_api::{Band, DeviceId, Output, PumpId, Slot};
+use chibio_api::{Band, DeviceId, Output, PumpId, Resource, Slot};
 use chibio_clock::{Clock, MonoTime, SystemClock};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 
@@ -62,6 +62,9 @@ pub struct MockReactor {
     pub emergency_ok: bool,
     pub outputs: BTreeMap<Output, f64>,
     pub pumps: BTreeMap<PumpId, PumpDrive>,
+    /// Writes of these resources to off (0 / `Off`) fail with `Bus`; every
+    /// other operation succeeds.
+    pub refuse_off: BTreeSet<Resource>,
 }
 
 impl MockReactor {
@@ -90,6 +93,7 @@ impl MockReactor {
             emergency_ok: false,
             outputs: BTreeMap::new(),
             pumps: BTreeMap::new(),
+            refuse_off: BTreeSet::new(),
         }
     }
 
@@ -337,11 +341,17 @@ impl SlotBackend for MockSlot {
                 detail: format!("{level}"),
             });
         }
+        if level <= 0.0 && self.with(|r| r.refuse_off.contains(&Resource::Output(output))) {
+            return Err(BackendError::Bus { detail: "injected: off-write refused".into() });
+        }
         self.with(|r| r.outputs.insert(output, level));
         Ok(())
     }
     fn set_pump(&mut self, pump: PumpId, drive: PumpDrive) -> Result<(), BackendError> {
         self.enter(Call::SetPump(pump, drive), Kind::Normal)?;
+        if drive == PumpDrive::Off && self.with(|r| r.refuse_off.contains(&Resource::Pump(pump))) {
+            return Err(BackendError::Bus { detail: "injected: off-write refused".into() });
+        }
         self.with(|r| r.pumps.insert(pump, drive));
         Ok(())
     }

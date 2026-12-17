@@ -374,11 +374,15 @@ impl<B: Backend> ReactorHandle<B> {
                     }
                     // The write that replaced / stopped the pulse returned.
                     if let Some(t) = p.written_at {
+                        d.write_ok(Resource::Output(p.output));
                         d.complete_pending(Some(Resource::Output(p.output)), t);
                     }
                 }
-                if err.is_some() {
+                if let Some(e) = &err {
                     d.dirty.insert(Resource::Output(levels[applied].output));
+                    if levels[applied].level <= 0.0 && !stops_slot_use(e) {
+                        d.off_write_failed(Resource::Output(levels[applied].output));
+                    }
                     // A switch-off is never dropped: every off item that was
                     // not applied (the failed write, and those after it)
                     // becomes off in the bookkeeping, so the safety pass
@@ -462,11 +466,14 @@ impl<B: Backend> ReactorHandle<B> {
                 started: t_on,
             });
             let bookable = d.is_ready() && !paused && d.live_lease(lease, now).is_ok();
-            if r.is_err() && duration.is_zero() && bookable {
+            if let (Err(e), true, true) = (&r, duration.is_zero(), bookable) {
                 // A switch-off is never dropped: the run ends in the
                 // bookkeeping although the write failed, so the safety pass
                 // (dirty below) retries the off instead of the old drive.
                 d.retire_pump(pump, CompletionReason::Stopped);
+                if !stops_slot_use(e) {
+                    d.off_write_failed(Resource::Pump(pump));
+                }
             }
             if r.is_ok() && bookable {
                 if duration.is_zero() {
@@ -485,6 +492,7 @@ impl<B: Backend> ReactorHandle<B> {
                     inner.wake.raise();
                 }
                 // The write that stopped / replaced the old run returned.
+                d.write_ok(Resource::Pump(pump));
                 d.complete_pending(Some(Resource::Pump(pump)), t_on);
             } else {
                 if r.is_ok() && !duration.is_zero() {
@@ -564,6 +572,7 @@ impl<B: Backend> ReactorHandle<B> {
                     },
                 );
                 // The write that replaced the old pulse returned.
+                d.write_ok(Resource::Output(output));
                 d.complete_pending(Some(Resource::Output(output)), t_on);
                 tracing::debug!(device = %id, %output, level, ?duration, "pulse on");
                 inner.wake.raise();
@@ -671,10 +680,14 @@ impl<B: Backend> ReactorHandle<B> {
                         continue;
                     }
                     if r.is_ok() {
+                        d.write_ok(Resource::Pump(p));
                         d.complete_pending(Some(Resource::Pump(p)), inner.now());
                     }
                     if let Err(e) = r {
                         d.dirty.insert(Resource::Pump(p));
+                        if !stops_slot_use(&e) {
+                            d.off_write_failed(Resource::Pump(p));
+                        }
                         if stops_slot_use(&e) {
                             // A jam outranks an earlier ordinary error: it
                             // must reach `on_jam`.
@@ -1000,9 +1013,9 @@ impl<B: Backend> Inner<B> {
                     };
                     (r, v)
                 };
-                let res = match next {
-                    (Resource::Output(o), Ok(v)) => sb.set_output(o, v),
-                    (Resource::Pump(p), Err(dr)) => sb.set_pump(p, dr),
+                let (res, off) = match next {
+                    (Resource::Output(o), Ok(v)) => (sb.set_output(o, v), v <= 0.0),
+                    (Resource::Pump(p), Err(dr)) => (sb.set_pump(p, dr), dr == PumpDrive::Off),
                     _ => unreachable!("value kind matches resource kind"),
                 };
                 if let Err(e) = res {
@@ -1013,6 +1026,11 @@ impl<B: Backend> Inner<B> {
                     if !st.paused {
                         if let Some(d) = st.devices.get_mut(id) {
                             d.dirty.insert(next.0);
+                            // An unconfirmed switch-off counts on its own
+                            // towards the fault (`Inner::backend_failure`).
+                            if off && !stops_slot_use(&e) {
+                                d.off_write_failed(next.0);
+                            }
                         }
                     }
                     return Err(e.into());
@@ -1021,6 +1039,7 @@ impl<B: Backend> Inner<B> {
                 {
                     let t = self.now();
                     if let Some(d) = self.lock().devices.get_mut(id) {
+                        d.write_ok(next.0);
                         d.complete_pending(Some(next.0), t);
                     }
                 }

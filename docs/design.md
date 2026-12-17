@@ -210,9 +210,11 @@ The supervisor passes its directory to its children.
 
 Each serving process of the stack has two listeners: `<name>.sock` for
 the stack's own processes, and `<name>.ext.sock` for the manager, served
-by a second dispatcher thread. The stack's dispatcher can therefore run
-real time, and the manager's requests are handled at normal priority,
-never in front of a reactor's.
+by a second dispatcher thread. Both dispatchers run at the process's
+priority (real time in the HAL, the supervisor and the reactors; see
+"Real-time priorities"): the handlers take the same locks either way, and
+a normal-priority dispatcher preempted while it holds one would make the
+process's real-time threads wait.
 
 A server creates the directory (mode 0700) if it is missing and binds the
 socket with mode 0600. If a socket file exists, the server first tries to
@@ -2306,7 +2308,7 @@ it knows about the experiment.
 | # | Layer | Where | What it guarantees |
 |---|---|---|---|
 | 1 | Hardware watchdog | the reactors' power supply | Reactors are powered only while the HAL toggles the watchdog pin. A dead or stuck HAL means all outputs off within about 2 s, except a heater or UV LED whose transistor has failed short: their 12 V is not switched ([hal.md](hal.md), section 1.2) |
-| 2 | HAL: watchdog gating | `chibio-hal` | The HAL stops toggling when it cannot do its job: an executor stuck in a bus call, or (for 3 s at a time) an unusable bus. A panic in a HAL thread aborts the process |
+| 2 | HAL: watchdog gating | `chibio-hal` | The HAL stops toggling when it cannot do its job: an executor stuck in a bus call, or (for 3 s at a time) an unusable bus. A panic in a HAL thread aborts the process, and so does a `hal-safety` that has not run for 1.25 s (its heartbeat). Every HAL start power-cycles the reactors (watchdog low for 3 s), so a respawned HAL never inherits outputs |
 | 3 | HAL: interlock and envelope | `chibio-hal` | Heater off and locked when the vial is too hot; hard caps on duty, levels and the length of pump runs and pulses; the legacy sequences (stirrer spin-up, PWM frequencies) |
 | 4 | HAL: leases and TTLs | `chibio-hal` | Every output belongs to a lease that must be renewed (30 s); heater and UV additionally carry a TTL (at most 120 s); pump runs and pulses are timed by the HAL. An output whose client disappears switches off by itself |
 | 5 | HAL: fault isolation | `chibio-hal` | A reactor that misbehaves on the bus becomes `Faulted` and is switched off; the others continue |
@@ -2614,8 +2616,8 @@ How they fit together:
 | A script hangs | its outputs go off when the monitor finds it wedged (30 s stall, then the lease and TTL) | other scripts continue | the reactor process sends a commit checkpoint and restarts itself; the manager joins and resumes it from the stored state |
 | A reactor process crashes | its outputs go off: at the latest by lease (30 s) and heater TTL, in practice at the respawn about 1 s later (`force_release`); HAL-timed pump runs end on time | only each thread's updates after its last checkpoint are lost (about 1 s; the datalogger commits the last consistent state when the connections end); other reactors are not affected; manual sessions end | the supervisor respawns it and sends a presence notice; the manager flushes, joins and resumes it from the stored state with a new time segment, and the reactor re-applies the outputs |
 | A reactor process hangs | outputs stay as long as its adapter thread still renews them; otherwise off by lease and TTL | — | the supervisor's ping fails 6 times: SIGTERM, then SIGKILL, then as above |
-| `chibio-hal` crashes or is killed | the watchdog stops: every reactor loses power | every reactor process pauses at its next poll; scripts keep their state | the supervisor respawns the HAL (back-off 1 s to 60 s); it boots, scans and initialises the chips; the reactor processes see a new HAL instance, take new leases, re-apply all outputs and continue |
-| `chibio-hal` hangs | the HAL stops its own watchdog when an executor is stuck for 5 s, and cuts the power for 3 s at a time while the bus is unusable for more than 10 s; if the whole process is stuck the watchdog thread stops with it | reactor processes pause after three failed polls | the supervisor's `health` poll fails 6 times: SIGTERM, then SIGKILL, then as above |
+| `chibio-hal` crashes or is killed | the watchdog stops: every reactor loses power | every reactor process pauses at its next poll; scripts keep their state | the supervisor respawns the HAL (back-off 1 s to 60 s); it power-cycles the reactors (watchdog low for 3 s), boots, scans and initialises the chips; the reactor processes see a new HAL instance, take new leases, re-apply all outputs and continue |
+| `chibio-hal` hangs | the HAL stops its own watchdog when an executor is stuck for 5 s, and cuts the power for 3 s at a time while the bus is unusable for more than 10 s; a stalled `hal-safety` aborts the HAL (then as above); if the whole process is stuck the watchdog thread stops with it | reactor processes pause after three failed polls | the supervisor's `health` poll fails 6 times: SIGTERM, then SIGKILL, then as above |
 | One reactor faults on the bus, or is unplugged | the HAL switches it off (`Faulted` / `Absent`); the others continue | that reactor's run pauses | resumes by itself when the device is Ready again, in any slot |
 | `chibio-web` dies | none, except that manual outputs go off after 10 s | none | systemd restarts it; browsers reconnect by themselves and get a new manual session |
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |
@@ -2645,15 +2647,21 @@ guards the hardware.
   cannot be starved by a reactor, nor the supervisor's monitoring by a
   reactor. Within a process the threads share the priority; the limit
   below bounds how long one can keep the CPU. The HAL's `cq-dispatch`,
-  `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint` and main
-  thread (its shutdown: all-off), the supervisor's `cq-dispatch` and
-  monitoring threads (`sup-hal`, `sup-datalogger`, `sup-manager`,
-  `sup-scan`, `sup-presence`, `sup-r-*`) and all of a reactor's
-  threads (dispatcher, lanes but `lifecycle`, `adapters`, `coordinator`,
-  script, measurement and monitor threads) are real time. Every
-  `cq-dispatch-ext`, the supervisor's `api` lane, a reactor's
-  `lifecycle` lane, `sup-publish`, `sup-time`, the log writer and the
-  pipe watcher are
+  `cq-dispatch-ext`, `hal-safety`, `hal-watchdog`, `hal-exec-*`,
+  `hal-maint` and main thread (its shutdown: all-off), the supervisor's
+  `cq-dispatch`, `cq-dispatch-ext` and monitoring threads (`sup-hal`,
+  `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`,
+  `sup-r-*`) and all of a reactor's threads (both dispatchers, lanes
+  but `lifecycle`, `adapters`, `coordinator`, script, measurement and
+  monitor threads) are real time. The outside dispatcher
+  (`cq-dispatch-ext`, the manager's requests) runs at the process's
+  priority like the stack's: its handlers take the locks the real-time
+  threads take, and at normal priority a holder preempted by the
+  reactors' real-time threads would make the HAL's watchdog or safety
+  thread wait (an outside request may so be handled in front of a
+  reactor's; the handlers are short and wait for nothing). The
+  supervisor's `api` lane, a reactor's `lifecycle` lane, `sup-publish`,
+  `sup-time`, the log writer and the pipe watcher are
   `SCHED_OTHER`, nice 0; the datalogger and the manager are
   `SCHED_OTHER` in sessions (autogroups) of their own. Real-time threads
   use `SCHED_RESET_ON_FORK`, so nothing inherits a real-time priority.

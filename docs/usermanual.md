@@ -946,7 +946,9 @@ fault** on the System page (or `chibioctl hal reset-fault DEV`). If a reactor
 jams the bus while its heater is on, the HAL switches the heater off at once
 and, if that does not work, briefly power-cycles all reactors. If the bus as
 a whole stops working, the HAL power-cycles all reactors until it works
-again. Experiments continue afterwards.
+again. Every start of the HAL (also after a crash) power-cycles all
+reactors for a few seconds, so nothing stays switched on from before.
+Experiments continue afterwards.
 Details: [hal.md](hal.md), "Faults and recovery".
 
 ## 8. System setup notes
