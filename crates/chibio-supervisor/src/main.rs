@@ -106,8 +106,10 @@ struct Args {
     /// Seconds a new HAL gets to become ready.
     #[arg(long, default_value_t = 120.0)]
     hal_ready_timeout: f64,
-    /// Seconds a new reactor process gets to answer (joining a long
-    /// experiment reads its records first).
+    /// Seconds a new reactor process gets to answer. It starts idle and
+    /// reads no records (a join comes later, from the manager), so this
+    /// only bounds a hang at start; the value is a leftover of the old
+    /// design, when a start read the experiment's records (docs/todos.md).
     #[arg(long, default_value_t = 600.0)]
     reactor_ready_timeout: f64,
     /// Upper bound of the respawn back-off, seconds.

@@ -378,6 +378,14 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
   removed: the trait is a `chibio-api` contract.
 (WP14b, 2026-12-16.)
 
+### Supervisor: the reactor's ready timeout has no reason any more
+`--reactor-ready-timeout` is 600 s (`crates/chibio-supervisor/src/main.rs`,
+design.md, the supervisor's reactions): from when a reactor's start read the experiment's
+records. A reactor now starts idle and reads nothing, so a reactor hung at
+start goes unnoticed for 10 minutes. Lower it (about the HAL's 120 s or
+less) after measuring the start time on the device. (Final review B3,
+2026-12-17.)
+
 ## Simplifications and clean-up
 
 ### Backend simplifications
