@@ -611,9 +611,16 @@ impl<B: Backend> ReactorHandle<B> {
                         if events.is_empty() && !max_wait.is_zero() {
                             // Under the state lock, where completions are
                             // recorded: none is missed.
-                            i.hub.register(self.id.clone(), after_seq, now + max_wait, done);
-                            drop(st);
-                            i.wake.raise();
+                            match i.hub.register(self.id.clone(), after_seq, now + max_wait, done) {
+                                Ok(()) => {
+                                    drop(st);
+                                    i.wake.raise();
+                                }
+                                Err(done) => {
+                                    drop(st);
+                                    done(Err(crate::queue_full("the event polls of this device", crate::MAX_EVENT_WAITERS)));
+                                }
+                            }
                             return;
                         }
                         Ok((events, truncated))
