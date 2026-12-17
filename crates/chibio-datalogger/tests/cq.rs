@@ -335,6 +335,27 @@ fn eagain_closes_the_threads_connection_and_the_next_send_reconnects_with_its_fu
 }
 
 #[test]
+fn a_failed_connect_keeps_the_removals_for_the_next_full_state() {
+    let raw = Raw::new();
+    let mut o = DataStreamOptions::new(&raw.path, format!("reactor-{DEV}"), true);
+    o.connect_interval = Duration::ZERO;
+    let s = DataStream::new(o);
+    let full = || vec![Entry::set("var/s.k", 1i64).at(1)];
+    // The datalogger can't be reached: the removal waits.
+    let away = raw.path.with_extension("away");
+    std::fs::rename(&raw.path, &away).unwrap();
+    let b = Batch { entries: vec![Entry::remove("var/s.gone").at(2)], ..Batch::default() };
+    assert_eq!(s.send("t1", b, &mut full.clone()), Sent::NotConnected);
+    std::fs::rename(&away, &raw.path).unwrap();
+    assert_eq!(s.send("t1", Batch::default(), &mut full.clone()), Sent::Reconnected);
+    let c = raw.accept();
+    drop(s);
+    let m = read_all(&c);
+    let Msg::Values(es) = &m[1] else { panic!("{m:?}") };
+    assert!(es.iter().any(|e| e.key == "var/s.gone" && e.value.is_none() && e.version == 2), "{es:?}");
+}
+
+#[test]
 fn events_dropped_beyond_the_cap_are_reported_with_their_count() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
@@ -573,4 +594,92 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     // SAFETY: as above.
     unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) };
     assert!(wait_exit(&mut proc).success());
+}
+
+/// The stop under load (proposal 13, WP13a/WP13b1): eight reactors keep
+/// sending while the binary gets SIGTERM; each ends with a commit
+/// checkpoint during the drain, which the shutdown writer writes (the
+/// periodic commit is an hour away), then its connection ends. Nothing is
+/// lost, and the binary exits soon after the last stream ended, with the
+/// clean-stop mark.
+#[test]
+fn a_stop_under_load_from_eight_reactors_loses_nothing_and_ends_in_time() {
+    const N: u64 = 100;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    let sock_dir = tmp.path().join("sock");
+    let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
+    wait_until("the binary to serve", || client.health().is_ok());
+    let devices: Vec<String> = (0..8).map(|i| format!("4916362302172915{i:04}")).collect();
+    let stored = |d: &str| -> BTreeMap<String, PlainValue> {
+        DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+    };
+    let halfway = Arc::new(std::sync::Barrier::new(devices.len() + 1));
+    let committed = Arc::new(std::sync::Barrier::new(devices.len() + 1));
+    let done = Arc::new(std::sync::Barrier::new(devices.len() + 1));
+    let threads: Vec<_> = devices
+        .iter()
+        .map(|d| {
+            let (d, path) = (d.clone(), socket_path(&sock_dir));
+            let (halfway, committed, done) = (halfway.clone(), committed.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut o = DataStreamOptions::new(path, format!("reactor-{d}"), true);
+                o.connect_interval = Duration::ZERO;
+                let s = DataStream::new(o);
+                let full = || run_keys(1);
+                let b = Batch { checkpoint: commit(), ..Batch::default() };
+                assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Reconnected);
+                for i in 0..N {
+                    if i == N / 2 {
+                        halfway.wait();
+                    }
+                    let b = Batch {
+                        entries: vec![Entry::set("var/s.i", i as i64).at(10 + i)],
+                        events: vec![event(&format!("e{i}"))],
+                        checkpoint: Some(CheckpointArgs::default()),
+                    };
+                    assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Live, "{d} at {i}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let b = Batch { events: vec![event("stop")], checkpoint: commit(), ..Batch::default() };
+                assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Live);
+                committed.wait();
+                // Ends when the main thread has seen the commit written.
+                done.wait();
+                s.disconnect();
+            })
+        })
+        .collect();
+    halfway.wait();
+    // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    committed.wait();
+    for d in &devices {
+        wait_until("the drain's commit checkpoint written by the shutdown writer", || {
+            stored(d).get("var/s.i") == Some(&PlainValue::Int(N as i64 - 1))
+        });
+    }
+    done.wait();
+    let t0 = Instant::now();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(wait_exit(&mut proc).success());
+    assert!(t0.elapsed() < Duration::from_secs(10), "exited {:?} after the streams ended", t0.elapsed());
+    let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
+    let marks: i64 = c.query_row("SELECT count(*) FROM clean_stop", [], |r| r.get(0)).unwrap();
+    assert_eq!(marks, 1, "every stream ended: the clean-stop mark");
+    for d in &devices {
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM records r JOIN devices v ON v.dev = r.dev
+                 WHERE v.device_id = ?1 AND r.kind = 1 AND (r.event GLOB 'e[0-9]*' OR r.event = 'stop')",
+                [d],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, N as i64 + 1, "{d}: every event stored");
+    }
 }

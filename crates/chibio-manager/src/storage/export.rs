@@ -6,8 +6,7 @@
 //! for rows whose time is known; the rows of each segment whose times are
 //! provisional are an epoch of their own. The exporter
 //! only reads (a read-only connection to the experiment database, one short
-//! read per device, safe while the reactors write), so the supervisor can
-//! run it.
+//! read per device, safe while the datalogger writes); the manager runs it.
 //!
 //! `export/notes.txt` holds the experiment's notes (docs/design.md, "CSV export").
 //!

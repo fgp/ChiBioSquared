@@ -577,11 +577,22 @@ impl Datalogger {
     pub fn spawn_shutdown_writer(self: &Arc<Self>, done: Arc<Signal>) -> std::io::Result<JoinHandle<()>> {
         let me = Arc::clone(self);
         std::thread::Builder::new().name("ds-shutdown-writer".into()).spawn(move || {
+            // Warned once per run of failures, not every interval.
+            let mut failing = false;
             loop {
                 let stop = me.clock.wait_until(Some(me.clock.now() + SHUTDOWN_WRITE_INTERVAL), Some(&*done))
                     == chibio_clock::WaitOutcome::Signalled;
-                if let Err(e) = me.commit_now() {
-                    tracing::warn!("stop: writing what arrived failed: {e}");
+                match me.commit_now() {
+                    Err(e) if !failing => {
+                        failing = true;
+                        tracing::warn!("stop: writing what arrived failed: {e}");
+                    }
+                    Err(_) => {}
+                    Ok(_) if failing => {
+                        failing = false;
+                        tracing::info!("stop: writing works again");
+                    }
+                    Ok(_) => {}
                 }
                 if stop {
                     return;

@@ -21,7 +21,7 @@ use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_api::data::Record;
 use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
-use chibio_control::storage::{ExperimentStore, Io, Layout};
+use chibio_manager::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{ReactorConfig, ReactorKey, SimBackend, SimBuilder};
 
@@ -237,7 +237,7 @@ impl InProcRig {
                 std::fs::create_dir_all(&udir).expect("data dir");
                 let exps = ExperimentStore::new(Layout::new(&udir), Io::new(), c.clone());
                 let e = exps
-                    .create_experiment(&chibio_control::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[&library], &chibio_script::library::undescribed)
+                    .create_experiment(&chibio_manager::storage::NewExperiment::named("test run", T0, ClockTrust::Synced), &[&library], &chibio_script::library::undescribed)
                     .expect("experiment");
                 exps.set_current(&e.folder, T0).expect("current experiment");
                 let ds = Datalogger::new(c.clone(), DataloggerConfig::new(&udir));
@@ -333,7 +333,7 @@ impl InProcRig {
     /// stack does it.
     fn resume(&self, i: usize, c: &Coordinator) {
         let u = &self.units[i];
-        let state: BTreeMap<String, chibio_api::stream::PlainValue> = chibio_control::storage::db::DbReader::open(&u.db)
+        let state: BTreeMap<String, chibio_api::stream::PlainValue> = chibio_manager::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.state(&u.id))
             .expect("reading the stored state")
             .into_iter()
@@ -354,7 +354,7 @@ impl InProcRig {
         DataloggerClient::new(ext_socket_path(&u.sock), "testkit")
             .flush()
             .unwrap_or_else(|e| panic!("flushing the records of reactor {reactor}: {e}"));
-        chibio_control::storage::db::DbReader::open(&u.db)
+        chibio_manager::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.records(&u.id, after, None))
             .expect("reading the records")
     }
@@ -362,7 +362,7 @@ impl InProcRig {
     fn join(&mut self, i: usize) {
         let c = self.new_coordinator(i);
         let u = &self.units[i];
-        let hashes = chibio_control::storage::db::DbReader::open(&u.db)
+        let hashes = chibio_manager::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.experiment_script_hashes())
             .expect("the experiment's script hashes");
         let scripts = self
@@ -371,7 +371,7 @@ impl InProcRig {
             .iter()
             .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: hashes[&s.path].clone() })
             .collect();
-        let generation = chibio_control::coordinator::random_generation();
+        let generation = chibio_manager::random_generation();
         c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, activate: Vec::new() })
             .expect("join the run");
         c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
@@ -743,7 +743,7 @@ fn resume_stored(
         })
         .collect();
     let folder = experiment.folder.clone();
-    let generation = chibio_control::coordinator::random_generation();
+    let generation = chibio_manager::random_generation();
     ReactorControl::join(c, JoinRequest { experiment, generation, scripts, activate: Vec::new() })?;
     let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
     let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, usize::MAX)

@@ -105,7 +105,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DbCmd,
     },
-    /// HAL-level diagnostics (direct to the HAL).
+    /// HAL-level diagnostics (through the manager, which forwards them to
+    /// the HAL).
     Hal {
         #[command(subcommand)]
         cmd: HalCmd,
@@ -115,7 +116,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: FaultCmd,
     },
-    /// Simulator control (direct to the HAL; fails against real hardware).
+    /// Simulator control (through the manager to the HAL; the real HAL
+    /// refuses it).
     Sim {
         #[command(subcommand)]
         cmd: SimCmd,
@@ -291,7 +293,8 @@ enum ReactorCmd {
     /// Add the reactor to the current experiment with its scripts (all
     /// inactive afterwards; the manager joins it).
     Join {
-        /// The standard scripts (thermostat, chemostat, od, turbidostat).
+        /// The standard scripts (thermostat, chemostat, od, turbidostat,
+        /// zigzag, fluorescence; the default without --script or --config).
         #[arg(long)]
         std: bool,
         /// A script: NAME=PATH, PATH as the library lists it (`std/od.rhai`),

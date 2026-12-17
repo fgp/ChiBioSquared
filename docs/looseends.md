@@ -165,14 +165,6 @@ shared bus lock held, which is why jobs stop using a slot after the first
 jam.
 (Timing review, method notes and T11, 2026-12-09.)
 
-### Watchdog thread and logging under the state lock
-HAL threads log with `tracing` to stderr while holding the state lock, and
-the watchdog's `gate()` takes that lock every cycle. If journald ever
-blocked the pipe for more than a second, the watchdog would stall and the
-reactors would lose power (the safe direction). Inferred, never observed;
-the soak shows no sign of it.
-(Timing review T1, 2026-12-09.)
-
 ### A hung HAL lives about a minute before it is replaced
 Six failed `health` polls (30-90 s) plus the 30 s SIGTERM grace pass before
 SIGKILL. In that time the outputs are bounded inside the HAL: leases (the

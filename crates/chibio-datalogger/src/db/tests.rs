@@ -220,3 +220,19 @@ fn notes_are_set_and_replaced() {
     s.set_notes("").unwrap();
     assert_eq!(s.experiment().unwrap().notes, "");
 }
+
+/// A sync commit runs under `synchronous=FULL` (the WAL synced at the
+/// commit), the others under NORMAL (proposal 13, WP13b1).
+#[test]
+fn a_sync_commit_runs_with_synchronous_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, _s) = new_db(tmp.path());
+    let mut w = ExperimentDb::open(&p).unwrap();
+    let row = |seq| DeviceWrite { device: dev(DEV_A), replace_all: false, upserts: vec![], deletes: vec![], rows: vec![hist(seq, &[("x.v", Some(Value::Int(1)))])], commit: None };
+    w.commit(&[row(1)], now(), false).unwrap();
+    assert_eq!(w.synchronous_at_commit, 1, "NORMAL");
+    w.commit(&[row(2)], now(), true).unwrap();
+    assert_eq!(w.synchronous_at_commit, 2, "FULL");
+    w.commit(&[row(3)], now(), false).unwrap();
+    assert_eq!(w.synchronous_at_commit, 1, "NORMAL again");
+}

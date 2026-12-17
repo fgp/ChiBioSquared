@@ -19,7 +19,8 @@ pub fn socket_path(socket_dir: &Path, device: &DeviceId) -> PathBuf {
 }
 
 /// The external socket of `device`'s reactor process in `socket_dir`
-/// (`reactor-<id>.ext.sock`: the outside clients, later the manager).
+/// (`reactor-<id>.ext.sock`: the manager, with its own lifecycle calls and
+/// the outside clients' calls it forwards).
 pub fn ext_socket_path(socket_dir: &Path, device: &DeviceId) -> PathBuf {
     socket_dir.join(format!("reactor-{device}.ext.sock"))
 }

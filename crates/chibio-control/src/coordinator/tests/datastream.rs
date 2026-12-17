@@ -170,3 +170,33 @@ fn closing_its_own_connection_is_no_hang_up_of_the_next() {
     server.shutdown();
     rig.crash(c);
 }
+
+/// Only `every` timers are keyed (`run/timer/<script>/<handler>`; a
+/// runtime `after` is not). The key goes when its script is switched off:
+/// on the datalogger's board and, after the next commit, in the stored
+/// state (proposal 13, WP13b1, "a timer's key is removed").
+#[test]
+fn a_timers_key_is_removed_with_its_script() {
+    const ONCE: &str = r#"
+on(every(60.0), "tick");
+fn tick(info) { on(after(30.0), "fire"); }
+fn fire(info) { }
+"#;
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    rig.start(&c, &[("once", ONCE)]);
+    rig.flush();
+    rig.run_for(5.0);
+    let timers = |st: &BTreeMap<String, PlainValue>| -> Vec<String> {
+        st.keys().filter(|k| k.starts_with("run/timer/once/")).cloned().collect()
+    };
+    c.send_view();
+    assert_eq!(timers(&live_state(&rig)), ["run/timer/once/tick"], "the after() is not keyed");
+    assert_eq!(timers(&db_state(&rig)), ["run/timer/once/tick"]);
+    rig.run_for(30.0);
+    rig.drive(|| c.deactivate_script("once").unwrap());
+    rig.run_for(1.0);
+    c.send_view();
+    assert_eq!(timers(&live_state(&rig)), Vec::<String>::new());
+    assert_eq!(timers(&db_state(&rig)), Vec::<String>::new());
+}

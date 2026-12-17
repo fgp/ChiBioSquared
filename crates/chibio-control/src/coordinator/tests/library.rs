@@ -77,7 +77,7 @@ fn join_reads_the_experiment_copy_and_refuses_an_altered_or_missing_file() {
     let m = |k: &str| PlainValue::from(k);
     let PlainValue::Map(rc) = &st["run/config/thermostat"] else { panic!("{st:?}") };
     assert_eq!(rc["path"], m("std/thermostat.rhai"));
-    assert_eq!(rc["sha256"], m(&crate::storage::sha256_hex(&thermostat)));
+    assert_eq!(rc["sha256"], m(&chibio_store_read::sha256_hex(&thermostat)));
 }
 
 /// Scripts never travel over the command queue (user, 2026-12-15): the
@@ -111,7 +111,7 @@ fn no_command_queue_message_carries_script_text() {
     }
     rig.shutdown(c);
     // The run configuration did travel: by path and hash.
-    let sha = crate::storage::sha256_hex(source.as_bytes());
+    let sha = chibio_store_read::sha256_hex(source.as_bytes());
     let has = |b: &[u8], s: &str| b.windows(s.len()).any(|w| w == s.as_bytes());
     assert!(bytes.iter().any(|(k, b)| k == "stream" && has(b, &sha) && has(b, "lab/v.rhai")));
     for (k, b) in bytes.iter() {

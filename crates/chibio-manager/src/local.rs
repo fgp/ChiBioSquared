@@ -333,7 +333,7 @@ impl Local {
                             spec.path
                         ))
                     })?;
-                    let source = chibio_store_read::read_script(&dir, &spec.path, sha256).map_err(fail)?;
+                    let source = chibio_script::library::read_script(&dir, &spec.path, sha256).map_err(fail)?;
                     Ok(((), source))
                 },
                 |name, src, others| inspector.inspect(name, src, others),

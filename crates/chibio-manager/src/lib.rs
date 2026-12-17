@@ -31,6 +31,7 @@
 //! | [`client`] | the reconnecting tarpc link of the clients |
 //! | [`facade`] | blocking facades implementing `ControlService`, `ReactorControl`, `Controller` … |
 //! | [`runtime`], [`sock`] | the tokio runtime; binding sockets |
+//! | [`storage`] | experiment folders and metadata, the current-experiment pointer, the CSV export, a device's stored state |
 
 pub mod api;
 pub mod client;
@@ -44,10 +45,20 @@ pub mod reads;
 pub mod runtime;
 pub mod server;
 pub mod sock;
+pub mod storage;
 
 use std::path::{Path, PathBuf};
 
 pub use chibio_cq::service::deadlines;
+
+/// A random join generation or live-stream epoch (proposal 8: never repeats
+/// across restarts).
+pub fn random_generation() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.finish()
+}
 
 /// Resolves the socket directory: `explicit` (a `--socket-dir` argument) if
 /// given, else `$CHIBIO_SOCKET_DIR`, else [`DEV_SOCKET_DIR`].

@@ -252,10 +252,10 @@ impl Rig {
         drop(self.manager.take());
     }
 
-    fn store(&self) -> chibio_control::storage::ExperimentStore {
-        chibio_control::storage::ExperimentStore::new(
-            chibio_control::storage::Layout::new(self.h.data.path()),
-            chibio_control::storage::Io::new(),
+    fn store(&self) -> chibio_manager::storage::ExperimentStore {
+        chibio_manager::storage::ExperimentStore::new(
+            chibio_manager::storage::Layout::new(self.h.data.path()),
+            chibio_manager::storage::Io::new(),
             SystemClock::shared(),
         )
     }
@@ -561,7 +561,7 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     let lib = chibio_script::library::ScriptLibrary::new(rig.h.data.path().join("scripts"));
     let now = SystemClock.wall();
     let new = |name: &str| {
-        let mut n = chibio_control::storage::NewExperiment::named(name, now, ClockTrust::Synced);
+        let mut n = chibio_manager::storage::NewExperiment::named(name, now, ClockTrust::Synced);
         n.members = vec![member(&m0())];
         n
     };
@@ -686,5 +686,80 @@ fn the_end_stops_members_that_are_not_present() {
     rig.c().end_experiment().unwrap();
     assert_eq!(r2.st().stops, 1);
     assert_eq!(r2.phase(), LifecyclePhase::Idle);
+    rig.stop_manager();
+}
+
+/// A member whose reactor isn't there at the create joins, as a first
+/// start, when its reactor appears (proposal 13, WP13b3).
+#[test]
+fn a_late_member_joins_as_a_first_start_when_its_reactor_appears() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let (r0, r2) = (rig.r(&m0()).clone(), rig.r(&m2()).clone());
+    rig.present(&m0());
+    rig.create(&[m0(), m2()]);
+    wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
+    assert_eq!(r2.phase(), LifecyclePhase::Idle, "not there yet");
+    rig.present(&m2());
+    wait_for("M2's first start", || r2.phase() == LifecyclePhase::Running);
+    {
+        let s = r2.st();
+        assert_eq!(s.joins.len(), 1);
+        assert_eq!(s.runs.len(), 1);
+        assert_eq!(s.runs[0].chunks, 0, "a first start");
+    }
+    rig.stop_manager();
+}
+
+/// The manager killed in a create after the pointer was set, before the
+/// datalogger opened the experiment: its next start opens it there, and
+/// the members join (proposal 13, WP13b3).
+#[test]
+fn a_create_cut_before_open_experiment_is_completed_at_the_next_start() {
+    let mut rig = Rig::new();
+    let store = rig.store();
+    let lib = chibio_script::library::ScriptLibrary::new(rig.h.data.path().join("scripts"));
+    let mut n = chibio_manager::storage::NewExperiment::named("cut", SystemClock.wall(), ClockTrust::Synced);
+    n.members = vec![member(&m0())];
+    let e = store.create_experiment(&n, lib.roots(), &|r, p| lib.describe(r, p)).unwrap();
+    store.set_current(&e.folder, SystemClock.wall()).unwrap();
+    let open = |rig: &Rig| rig.dl.as_ref().unwrap().0.inspect(|b| b.open().map(str::to_string));
+    assert_eq!(open(&rig), None, "the datalogger started before the pointer was set");
+    rig.start_manager(None);
+    wait_for("the datalogger to open it", || open(&rig).as_deref() == Some(e.folder.as_str()));
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
+    assert_eq!(r0.st().runs[0].chunks, 0);
+    assert_eq!(rig.c().current_experiment().unwrap().unwrap().file.folder, e.folder);
+    rig.stop_manager();
+}
+
+/// The manager killed in an end after the ending mark, its reactors still
+/// running: at its next start nothing joins or stops them; ending again
+/// stops them and ends it (proposal 13, WP13b3).
+#[test]
+fn an_end_cut_after_the_ending_mark_with_reactors_running_is_finished_by_ending_again() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    let folder = rig.create(&[m0()]).file.folder;
+    wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
+    rig.stop_manager();
+    rig.store().set_ending(&folder, SystemClock.wall()).unwrap();
+    rig.start_manager(None);
+    rig.present(&m0());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r0.phase(), LifecyclePhase::Running, "left for the end to stop");
+    assert_eq!(r0.st().stops, 0);
+    assert_eq!(r0.st().joins.len(), 1, "no join into a half-ended experiment");
+    let cond = |f: &str| rig.c().experiments().unwrap().into_iter().find(|x| x.info.file.folder == f).map(|x| x.condition);
+    assert_eq!(cond(&folder), Some(ExperimentCondition::HalfEnded));
+    rig.c().end_experiment().unwrap();
+    assert_eq!(r0.phase(), LifecyclePhase::Idle);
+    assert_eq!(r0.st().stops, 1);
+    assert_eq!(cond(&folder), Some(ExperimentCondition::Complete));
+    assert!(rig.c().current_experiment().unwrap().is_none());
     rig.stop_manager();
 }

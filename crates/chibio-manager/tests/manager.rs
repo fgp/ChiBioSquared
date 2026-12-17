@@ -83,14 +83,14 @@ fn script_calls_against_the_library_and_an_experiment() {
 
     // An experiment in place, current (as the lifecycle makes one).
     let lib = chibio_script::library::ScriptLibrary::new(h.data.path().join("scripts"));
-    let store = chibio_control::storage::ExperimentStore::new(
-        chibio_control::storage::Layout::new(h.data.path()),
-        chibio_control::storage::Io::new(),
+    let store = chibio_manager::storage::ExperimentStore::new(
+        chibio_manager::storage::Layout::new(h.data.path()),
+        chibio_manager::storage::Io::new(),
         chibio_clock::SystemClock::shared(),
     );
     let file = store
         .create_experiment(
-            &chibio_control::storage::NewExperiment::named(
+            &chibio_manager::storage::NewExperiment::named(
                 "manager test",
                 chibio_api::EpochMs(1_796_743_800_000),
                 chibio_api::time::ClockTrust::Synced,
@@ -100,7 +100,7 @@ fn script_calls_against_the_library_and_an_experiment() {
         )
         .unwrap();
     store.set_current(&file.folder, chibio_api::EpochMs(1_796_743_800_000)).unwrap();
-    let path = chibio_control::storage::Layout::new(h.data.path()).experiment_dir(&file.folder);
+    let path = chibio_manager::storage::Layout::new(h.data.path()).experiment_dir(&file.folder);
     let cfg = c.experiment_config(None).unwrap();
     assert_eq!(cfg.folder, path.display().to_string());
     assert_eq!(cfg.scripts_dir, path.join("scripts").display().to_string());

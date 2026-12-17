@@ -1,7 +1,9 @@
 //! Persistent storage layer (docs/design.md, "Experiments and data").
 //!
-//! A pure library: no scripts, no runtime, no threads. The coordinator
-//! decides *what* is stored and *when*; this module knows *how*.
+//! The manager's (it lived in the reactor's crate before the datalogger
+//! took over the database writes). A pure library: no scripts, no runtime,
+//! no threads. The manager's lifecycle decides *what* is stored and *when*;
+//! this module knows *how*.
 //!
 //! | Module | Content |
 //! |---|---|

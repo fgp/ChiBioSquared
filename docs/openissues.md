@@ -153,7 +153,7 @@ lease expiry (<= 30 s) instead of at once.
 ### CSV export holds a whole run in memory, inside the manager
 `export_csv` reads every record of a device into a `Vec`, renders the CSV
 into one `String` and then writes it
-(`crates/chibio-control/src/storage/export.rs`, `export_csv` and `render`).
+(`crates/chibio-manager/src/storage/export.rs`, `export_csv` and `render`).
 It runs in the manager (`crates/chibio-manager/src/lifecycle.rs`,
 `export`), and every download re-runs it. A multi-week run has of the
 order of a million history rows per reactor (estimate, see "Sample rows"
@@ -297,13 +297,6 @@ blocks the `sup-time` thread for good (clock trust is no longer updated);
 nothing else waits for that lock. Only when the flag file is absent.
 (Concurrency review C17 / timing review T33, 2026-12-09.)
 
-### Supervisor: reactor thread names can collide
-The monitoring thread of a reactor is named `sup-r-<last 6 digits of the
-device ID>` (`crates/chibio-supervisor/src/supervisor.rs`). Two reactors
-whose IDs end in the same six digits get the same name: only logs and
-`top` are affected.
-(Hardware rerun after the real-time change, 2026-12-16.)
-
 ### Supervisor: the newest commit time comes from file times
 The clock trust compares the wall clock with the newest commit of all
 experiments, which the supervisor reads from the database files'
@@ -347,13 +340,6 @@ and leaves the result empty, so "Add" stays disabled until the selection
 changes. (Documentation clean-up, 2026-12-10.)
 
 ## Command queue and process stack
-
-### `chibioctl` has no `cq-decode`
-Captures of the command queue are binary (a header and MessagePack).
-docs/proposal-rpc-redesign.md 4.3 and 9.2 promise `chibioctl cq-decode` to
-turn a capture into JSON; it does not exist (`crates/chibioctl`). A capture
-has to be decoded by hand with the types of `chibio-cq`.
-(Documentation review, 2026-12-16.)
 
 ### A whole-process stop makes the wedged-script monitor fire
 After a `SIGSTOP` of a reactor for 30 s or more, the script monitor sees

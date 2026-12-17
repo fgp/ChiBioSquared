@@ -83,27 +83,6 @@ pub fn scripts_dir(experiment_dir: &Path) -> PathBuf {
     experiment_dir.join("scripts")
 }
 
-/// Reads a script of the experiment's copy (`path` under `scripts_dir`) and
-/// checks it against the SHA-256 recorded at the copy. A path that leaves
-/// the folder, a missing file or another hash is an error: the copy is never
-/// changed after the experiment was created, so any of these means it was
-/// tampered with or damaged, and nothing may run from it.
-pub fn read_script(scripts_dir: &Path, path: &str, sha256: &str) -> std::result::Result<String, String> {
-    let rel = Path::new(path);
-    if path.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
-        return Err(format!("script path {path:?} must be relative, without '..'"));
-    }
-    let full = scripts_dir.join(rel);
-    let source = std::fs::read_to_string(&full).map_err(|e| format!("reading {}: {e}", full.display()))?;
-    let found = crate::sha256_hex(source.as_bytes());
-    if found != sha256 {
-        return Err(format!(
-            "{} is not the file copied when the experiment was created (SHA-256 {found}, recorded {sha256})",
-            full.display()
-        ));
-    }
-    Ok(source)
-}
 
 
 /// `dev` of a device, if it has a row.

@@ -636,9 +636,10 @@ one counter. The reactor process does (its adapters, serialised per
 device; one `HalClient`, whose clones share the counters);
 `chibio-hal-client` sends one call at a time. The manager's ordinary and
 urgent connections are not ordered against each other, so it forwards
-outside clients' output requests (`chibioctl hal` among them) with
-`seq` 0: for those the HAL checks nothing, and the user documentation
-says so.
+outside clients' output requests (`set_outputs`, `run_pump`, `pulse`,
+`stop_pumps` on `hal.json.sock`) with `seq` 0: for those the HAL checks
+nothing. `chibioctl hal` sends none of them (its only output command,
+`all-off`, carries no number).
 
 ---
 
