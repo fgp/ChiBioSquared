@@ -133,10 +133,15 @@ fn presence_notices_and_ping() {
     let p = c.ping(None).unwrap();
     assert_eq!(p.pid, std::process::id());
     assert_eq!(p.device_id, None);
-    h.notify(&m0(), Presence::Present);
-    h.notify(&m2(), Presence::Present);
-    h.notify(&m2(), Presence::Gone);
-    wait_for("the notices", Duration::from_secs(5), || m.presence().snapshot().len() == 2);
+    // One connection, as the supervisor sends them: notices on separate
+    // connections are not ordered against each other.
+    for (d, p) in [(m0(), Presence::Present), (m2(), Presence::Present), (m2(), Presence::Gone)] {
+        c.reactor_presence(PresenceNotice { device: d, presence: p }).unwrap();
+    }
+    wait_for("the notices", Duration::from_secs(5), || {
+        let s = m.presence().snapshot();
+        s.get(&m0()) == Some(&Presence::Present) && s.get(&m2()) == Some(&Presence::Gone)
+    });
     let s = m.presence().snapshot();
     assert_eq!(s[&m0()], Presence::Present);
     assert_eq!(s[&m2()], Presence::Gone);
