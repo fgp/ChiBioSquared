@@ -1,6 +1,6 @@
 //! [`CqMux`]: one connection with many calls in flight, on tokio (feature
 //! `tokio`). For the RPC service, the one client that multiplexes
-//! (proposal 5.3).
+//! (design.md 3.2).
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};

@@ -2,7 +2,7 @@
 //! [`datalogger_methods!`](crate::datalogger_methods!), the data-stream
 //! sender and the clients of its other callers:
 //!
-//! * [`DataStream`]: the senders' side of the data stream (proposal 5.1):
+//! * [`DataStream`]: the senders' side of the data stream (design.md 6.10):
 //!   `event`, `value` and `checkpoint` on one connection per sending
 //!   thread, live sends non-blocking from the producing thread, the full
 //!   state sent blocking after a (re)connect;
@@ -168,7 +168,7 @@ thread_local! {
     static STREAMS: RefCell<HashMap<u64, ThreadStream>> = RefCell::new(HashMap::new());
 }
 
-/// The senders' side of the data stream (proposal 5.1, "Full buffers").
+/// The senders' side of the data stream (design.md 6.10).
 ///
 /// Every thread that sends has its own connection, made at its first send
 /// (thread-local, keyed by this stream's id, closed when the thread
@@ -451,7 +451,7 @@ impl DataloggerClient {
     }
 }
 
-/// A subscription to the datalogger (proposal 5.2): `Reset`, `Start`, one
+/// A subscription to the datalogger (design.md 7.7): `Reset`, `Start`, one
 /// `DeviceStart` per device, the state snapshot, the backlog, then live
 /// items, until the datalogger closes it (this listener was too slow, or
 /// the datalogger stopped). Then [`connect`](Self::connect) again with the

@@ -1,5 +1,5 @@
 //! The manager's tarpc services and their async clients, expanded from the
-//! command queue's method tables (proposal 4.7), so every list of methods
+//! command queue's method tables (design.md 3.2), so every list of methods
 //! exists once.
 //!
 //! * [`HalApi`] (`hal.json.sock`): every row of the HAL's table but
@@ -229,7 +229,7 @@ macro_rules! client_deadline {
 pub(crate) use client_deadline;
 
 /// A row's cq request: its arguments, and `seq` 0 where the row has a
-/// per-lease number (proposal 4.8: the manager's two lanes are not ordered
+/// per-lease number (hal.md 2.10: the manager's two lanes are not ordered
 /// against each other).
 macro_rules! fwd_request {
     ($w:ident :: $name:ident; [$($a:ident),*]; [$c:ident $(($($cn:tt)*))?, $k:ident $(($($ks:tt)*))?, $g:ident $(+ $g2:ident)?, seq($s:ident)]) => {
@@ -280,12 +280,12 @@ chibio_cq::supervisor_methods!(
     [supervisor] { trait ControlApi, ControlApiClient; client AsyncControlClient; blocking ControlClient; error ControlError; }
     [
         local {
-            /// Creates an experiment (proposal 6.2) with its members; their
+            /// Creates an experiment (design.md 7.12) with its members; their
             /// joins run in the background.
             create_experiment(request: CreateExperiment) -> ExperimentInfo [Local, always, LONG]
         }
         local {
-            /// Ends the current experiment (6.2).
+            /// Ends the current experiment (design.md 7.12).
             end_experiment() -> ExperimentInfo [Local, always, LONG]
         }
         local {
@@ -353,11 +353,11 @@ chibio_cq::supervisor_methods!(
         }
         local {
             /// A consistent snapshot of a device's live state under
-            /// `prefix` (`None`: the system state); proposal 6.6.
+            /// `prefix` (`None`: the system state); design.md 7.8.
             state(device: Option<DeviceId>, prefix: String) -> Vec<Entry> [Local, read, DEFAULT]
         }
         local {
-            /// The items after `cursor` under `filter` (6.6), waiting up to
+            /// The items after `cursor` under `filter` (design.md 7.8), waiting up to
             /// `max_wait` (at most 10 s) for one.
             watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply
                 [Local, read, max_wait + EVENT_WAIT_MARGIN]
@@ -380,7 +380,7 @@ chibio_cq::supervisor_methods!(
                 [Local, read, DEFAULT]
         }
         local {
-            /// SQL on the experiment database as given (6.5).
+            /// SQL on the experiment database as given (design.md 7.11).
             query(experiment: Option<String>, sql: String, params: Vec<serde_json::Value>) -> QueryResult
                 [Local, always, LONG]
         }

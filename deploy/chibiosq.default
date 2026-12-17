@@ -42,6 +42,6 @@
 #CHIBIO_REACTOR_MEMORY_MAX=32
 
 # Real-time priorities of the supervisor, the HAL and the reactors
-# (docs/proposal-rpc-redesign.md, section 10). "off" runs them at normal
+# (docs/design.md 11.6). "off" runs them at normal
 # priority; for diagnosis only.
 #CHIBIO_RT=on

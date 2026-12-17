@@ -1,4 +1,4 @@
-//! The manager's live state and `watch_next` (proposal 6.6; WP13c): the
+//! The manager's live state and `watch_next` (design.md 7.8): the
 //! real datalogger in this process, reactors and the supervisor as data
 //! streams.
 

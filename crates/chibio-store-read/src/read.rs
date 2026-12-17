@@ -24,7 +24,7 @@ pub struct ExperimentMeta {
     pub name: String,
     pub created: EpochMs,
     pub created_clock: ClockTrust,
-    /// The "ending" mark (proposal 6.2).
+    /// The "ending" mark (design.md 7.12).
     pub ending: Option<EpochMs>,
     pub ended: Option<EpochMs>,
     /// Free-text notes.
@@ -381,7 +381,7 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     })
 }
 
-/// A `members` row (proposal 6.2): a device chosen for the experiment
+/// A `members` row (design.md 7.4): a device chosen for the experiment
 /// with the scripts of its first start.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {

@@ -10,7 +10,7 @@
 //! The range is found with the index `records_t_exp (dev, t_exp)`.
 //!
 //! **Filling forward.** History rows hold only the record variables a
-//! checkpoint changed (proposal-rpc-redesign 5.1), so a variable keeps its
+//! checkpoint changed (design.md 6.10), so a variable keeps its
 //! value until its next row: the value before the range starts the series,
 //! and every bucket up to the device's newest record without a value of
 //! its own gets the carried one (`n = 0`). A NULL value (the key was
@@ -482,7 +482,7 @@ pub fn numeric(v: &Value) -> Option<f64> {
     }
 }
 
-/// One page of the manager's paged `history` (proposal 6.6): the buckets
+/// One page of the manager's paged `history` (design.md 7.8): the buckets
 /// `[cursor.bucket, …)` of the query's grid, at most `page_points` points
 /// summed over the series, from the database (rows up to the grid's
 /// `last_seq`) and `recent`, the history rows held in memory that may not

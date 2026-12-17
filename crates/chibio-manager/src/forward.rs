@@ -1,4 +1,4 @@
-//! Forwarding over the command queue (proposal 6.1): one generic function
+//! Forwarding over the command queue (design.md 3.2): one generic function
 //! for every forwarded call, [`Forwarder::call`].
 //!
 //! * **Targets.** The HAL (`hal.ext.sock`), the supervisor
@@ -15,7 +15,7 @@
 //!   bypass the limit and use their own connection per target, so they
 //!   never wait behind a full ordinary one. Ordinary and urgent calls are
 //!   therefore not ordered against each other, and HAL output requests go
-//!   out with `seq` 0 (proposal 4.8).
+//!   out with `seq` 0 (hal.md 2.10).
 //! * **The deadline** is the caller's absolute one, unchanged. A `read` or
 //!   `mutate` request whose deadline has passed when it reaches the
 //!   manager (e.g. after it sat in the socket of a stopped manager) is not

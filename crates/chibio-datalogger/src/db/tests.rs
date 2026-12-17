@@ -223,7 +223,7 @@ fn notes_are_set_and_replaced() {
 }
 
 /// A sync commit runs under `synchronous=FULL` (the WAL synced at the
-/// commit), the others under NORMAL (proposal 13, WP13b1).
+/// commit), the others under NORMAL (design.md 7.3).
 #[test]
 fn a_sync_commit_runs_with_synchronous_full() {
     let tmp = tempfile::tempdir().unwrap();

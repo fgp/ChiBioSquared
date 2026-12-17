@@ -1,5 +1,5 @@
 //! `chibio-supervisor` — the main process of `chibiosq.service`
-//! (proposal 7; docs/design.md, "Supervisor"). It does no hardware work
+//! (docs/design.md 5). It does no hardware work
 //! itself.
 //!
 //! Start-up: clock trust, the parent pipe → serve its method table on the
@@ -174,7 +174,7 @@ fn main() -> anyhow::Result<()> {
     install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the supervision.
     chibio_cq::logging::init("info", &[]);
-    // Real time with the budget (proposal 10), before any thread goes real
+    // Real time with the budget (design.md 11.6), before any thread goes real
     // time.
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
     let args = Args::parse();

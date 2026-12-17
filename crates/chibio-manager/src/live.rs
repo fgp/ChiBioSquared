@@ -1,4 +1,4 @@
-//! The live state and the window (proposal 6.6): the manager is the
+//! The live state and the window (design.md 7.8): the manager is the
 //! datalogger's one subscriber.
 //!
 //! * **The subscription.** One thread (`manager-live`) listens on
@@ -58,7 +58,7 @@ pub fn name_key(device: &DeviceId) -> String {
     format!("{MANAGER}name/{device}")
 }
 
-/// `manager/join/<device>`: a device's join status (6.4).
+/// `manager/join/<device>`: a device's join status (design.md 7.10).
 pub fn join_key(device: &DeviceId) -> String {
     format!("{MANAGER}join/{device}")
 }
@@ -611,7 +611,7 @@ impl Live {
         (recs, rows)
     }
 
-    /// `watch_next` (6.6): the items after `cursor` under `filter`,
+    /// `watch_next` (design.md 7.8): the items after `cursor` under `filter`,
     /// waiting up to `max_wait` (at most [`MAX_WATCH_WAIT`]) and never past
     /// `deadline` for one.
     pub async fn watch_next(

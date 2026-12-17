@@ -768,7 +768,7 @@ fn boot_time(db: &std::path::Path) -> (f64, u32) {
     (row.offset(), row.segment)
 }
 
-/// The manager's resume sequence (proposal 6.4) against a coordinator in
+/// The manager's resume sequence (design.md 7.10) against a coordinator in
 /// this process: `join` with the stored scripts, the state in `resume`
 /// chunks, `run`.
 fn resume_stored(

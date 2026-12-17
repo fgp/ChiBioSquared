@@ -1,6 +1,6 @@
 //! The checks of a reactor's set of scripts (docs/controlscripts.md,
-//! "describe, needs and the script library"; docs/proposal-rpc-redesign.md
-//! 6.3, `validate_config`): pure script analysis. They load scripts' top
+//! "describe, needs and the script library"; docs/design.md
+//! 7.4, `validate_config`): pure script analysis. They load scripts' top
 //! levels only (no side effects): nothing is attached, no hardware is
 //! touched. Where the sources come from (the library, an experiment's copy
 //! checked against its hashes) is the caller's.

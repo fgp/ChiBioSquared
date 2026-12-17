@@ -5,7 +5,7 @@
 //!   unreachable the run pauses with its state kept and resumes when it is
 //!   back, re-applying outputs after a `boot_epoch` change).
 //! * Starts `idle`: the manager joins it
-//!   to an experiment and resumes a run (proposal 8).
+//!   to an experiment and resumes a run (design.md 6.3).
 //! * Serves its method table on the command queue:
 //!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and
 //!   `reactor-<device-id>.ext.sock` (outside clients), with the lanes
@@ -64,7 +64,7 @@ struct Args {
     /// Datalogger socket (default: <socket-dir>/datalogger.sock).
     #[arg(long)]
     datalogger_socket: Option<PathBuf>,
-    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// The read end of the supervisor's pipe (design.md 5; the supervisor
     /// passes 3): at its end of file the process shuts down as on SIGTERM.
     #[arg(long)]
     parent_pipe: Option<i32>,
@@ -115,7 +115,7 @@ fn main() -> anyhow::Result<()> {
     // Non-blocking: a stalled log reader must not stop the control loops.
     // Every record carries the reactor (`journalctl DEVICE=M0`).
     chibio_cq::logging::init("info", &[("device", &args.device)]);
-    // Real time (proposal 10): the budget before any thread goes real time
+    // Real time (design.md 11.6): the budget before any thread goes real time
     // (`SIGXCPU`'s default action would kill the process at the soft limit).
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::THROTTLE);
     let device =

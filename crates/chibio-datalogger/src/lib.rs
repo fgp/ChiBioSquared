@@ -1,4 +1,4 @@
-//! The datalogger (docs/proposal-rpc-redesign.md, 5.1–5.3), without its
+//! The datalogger (docs/design.md 6.10, 7.7), without its
 //! transport.
 //!
 //! The senders (each thread of a reactor, the supervisor) send `value`,
@@ -72,10 +72,10 @@ pub use items::{Delivery, Item, Subscriber};
 /// with `--data-root`.
 pub const DEFAULT_DATA_ROOT: &str = "/var/lib/chibiosq";
 
-/// Default commit interval (proposal-data-collector 3.5).
+/// Default commit interval (design.md 7.3).
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long the datalogger waits at its stop for every reactor's
-/// connection to end (proposal 5.3).
+/// connection to end (design.md 7.7).
 pub const STOP_WAIT: Duration = Duration::from_secs(30);
 /// The shutdown writer's interval.
 pub const SHUTDOWN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
@@ -636,7 +636,7 @@ impl Datalogger {
         }
     }
 
-    // ---- the stop sequence (proposal 5.3) -------------------------------------------
+    // ---- the stop sequence (design.md 7.7) -------------------------------------------
 
     /// Step 1: stops the committer and commits everything held.
     pub fn begin_stop(&self) {

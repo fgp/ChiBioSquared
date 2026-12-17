@@ -1,4 +1,4 @@
-//! Connections to the manager (docs/proposal-rpc-redesign.md 6): its
+//! Connections to the manager (docs/design.md 2.1): its
 //! `control.json.sock` (the supervisor's calls and the manager's own) and
 //! its `reactors.json.sock` (every reactor, the device as first argument).
 //!

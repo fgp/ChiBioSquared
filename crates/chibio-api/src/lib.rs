@@ -20,8 +20,8 @@
 //! | [`time`] | `ClockTrust`, `TimeStatus`, folder timestamps | docs/design.md, "Time" |
 //! | [`limits`] | the message size (`MAX_MESSAGE`), text cut, buffer bounds | docs/design.md, "Limits" |
 //! | [`logs`] | the stack's journal for clients: `LogQuery`, `LogEntry`, `LogPage` | docs/rpc-methods.md, "Manager", `logs` |
-//! | [`watch`] | the manager's live data for clients: `WatchCursor`, `WatchFilter`, `WatchItem`, `WatchReply` | docs/proposal-rpc-redesign.md 6.6 |
-//! | [`stream`] | phase B data stream: `Entry`, `Meta`, keys, batches, stored `Record`, stream items | docs/proposal-rpc-redesign.md 5.1–5.2; docs/rpc-methods.md, "Datalogger" |
+//! | [`watch`] | the manager's live data for clients: `WatchCursor`, `WatchFilter`, `WatchItem`, `WatchReply` | docs/design.md 7.8 |
+//! | [`stream`] | phase B data stream: `Entry`, `Meta`, keys, batches, stored `Record`, stream items | docs/design.md 6.10, 7.7; docs/rpc-methods.md, "Datalogger" |
 //!
 //! Time values come from [`chibio_clock`] (re-exported as [`clock`]).
 //!

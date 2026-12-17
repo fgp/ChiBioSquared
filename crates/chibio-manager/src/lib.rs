@@ -1,4 +1,4 @@
-//! # chibio-manager — the manager (docs/proposal-rpc-redesign.md 6)
+//! # chibio-manager — the manager (docs/design.md 2.1)
 //!
 //! The one door between the outside clients (the web, `chibioctl`) and the
 //! stack. It serves generated tarpc services (JSON over Unix sockets) on its
@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 
 pub use chibio_cq::service::deadlines;
 
-/// A random join generation or live-stream epoch (proposal 8: never repeats
+/// A random join generation or live-stream epoch (design.md 6.3: never repeats
 /// across restarts).
 pub fn random_generation() -> u64 {
     use std::hash::{BuildHasher, Hasher};

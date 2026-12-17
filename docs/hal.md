@@ -1490,9 +1490,7 @@ Each slot has one executor: a thread with a job queue.
   could overtake an older switch-on of the same client still in the queue
   (with sequence number 0, as the manager forwards, nothing would then
   refuse the switch-on), and the output would stay on. A switch-off is
-  never dropped, so it waits at most for the jobs before it. (The proposal,
-  4.5, put every `safety` job at the front; the user decided on 2026-12-17
-  to keep client switch-offs in order.)
+  never dropped, so it waits at most for the jobs before it.
 * **Bounded queues.** A request with a deadline (`read`, `mutate`) that is
   not a switch-off is refused `Unavailable` without running when its
   slot's queue already holds `MAX_EXEC_QUEUE` (64) jobs. Switch-offs,

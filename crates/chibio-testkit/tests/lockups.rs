@@ -570,7 +570,7 @@ fn supervisor_stop_45s_runs_are_unaffected() {
 #[test]
 #[ignore = "T2: real-time stack scenario (minutes); run with --ignored"]
 fn supervisor_kill_restarts_the_stack() {
-    // Since WP13a a supervisor death restarts the whole stack (proposal 7):
+    // Since WP13a a supervisor death restarts the whole stack (design.md 5):
     // the children exit through the parent pipe, the new supervisor starts
     // them afresh (V11's "pids unchanged" no longer holds for this case).
     let mut run = go(Case::new("supervisor-kill", Process::Supervisor, 100.0, None).waive(&[Inv::V11]));
@@ -857,7 +857,7 @@ fn datalogger_stop_20s_reactors_append_web_streams() {
     run.finish();
 }
 
-/// 45 s: below the non-RT liveness timeout (60 s, proposal 7): the
+/// 45 s: below the non-RT liveness timeout (60 s, design.md 5): the
 /// supervisor's polls fail, but it neither stops nor replaces the
 /// datalogger (V11 strict). Control is unaffected, any gap is marked, the
 /// web's stream continues.
@@ -960,7 +960,7 @@ fn datalogger_kill_during_commit() {
 
 
 // ---------------------------------------------------------------------------
-// WP9b (docs/proposal-rpc-redesign.md 12, 13): full buffers, connection
+// Full buffers, connection
 // counts, a stop behind a long manual measurement, the non-RT children
 // under load
 // ---------------------------------------------------------------------------
@@ -1102,7 +1102,7 @@ fn flood_hal(path: std::path::PathBuf, deadline: std::time::Duration, watch: std
 /// The HAL stopped for 5 s while foreign connections fill its request
 /// buffers (they send without reading). After SIGCONT the HAL works through
 /// the backlog: expired requests are dropped, a reply that finds a full
-/// buffer closes that connection (proposal 4.5); the HAL is not restarted
+/// buffer closes that connection (design.md 3.2); the HAL is not restarted
 /// (V11 strict), answers again at once and the reactor recovers as after
 /// any 5 s stop.
 #[test]
@@ -1201,7 +1201,7 @@ fn stack_invariants_name(p: Process) -> String {
 /// A long manual measurement (OD, 16 readings, every bus operation 300 ms
 /// slower) is running on the reactor's `measure` lane when the experiment's
 /// `stop` arrives on the `lifecycle` lane: the stop doesn't wait for the
-/// measurement (proposal 4.5, "Lanes"), the outputs are off long before the
+/// measurement (design.md 3.2), the outputs are off long before the
 /// measurement ends (after its current bus operation),
 /// the measurement ends within its deadline, the laser is off afterwards and
 /// the reactor process is not replaced.

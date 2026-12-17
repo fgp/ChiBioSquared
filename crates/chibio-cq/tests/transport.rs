@@ -1,4 +1,4 @@
-//! The transport over real sockets (proposal section 11, WP1 tests).
+//! The transport over real sockets.
 
 mod common;
 

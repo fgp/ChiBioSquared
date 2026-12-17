@@ -20,7 +20,7 @@ CREATE TABLE experiment (
   name TEXT NOT NULL,
   created INTEGER NOT NULL,
   created_clock TEXT NOT NULL,
-  -- The "ending" mark (proposal 6.2), written first by end_experiment.
+  -- The "ending" mark (design.md 7.12), written first by end_experiment.
   ending INTEGER,
   ended INTEGER,
   -- Free text.
@@ -40,7 +40,7 @@ CREATE TABLE devices (
   joined_at INTEGER
 ) STRICT;
 
--- The members (proposal 6.2): per chosen device, the scripts of its first
+-- The members (design.md 7.4): per chosen device, the scripts of its first
 -- start (JSON [ScriptRow {name, path, sha256}]) and which to activate (JSON
 -- [name]); written by the manager. No leave: a member stays one until the
 -- end. In the order added (rowid).
@@ -83,7 +83,7 @@ CREATE TABLE time_base (
   boot_id TEXT NOT NULL UNIQUE
 ) STRICT;
 
--- The data stream (proposal-rpc-redesign 5.1): numbered per device by the
+-- The data stream (design.md 6.10): numbered per device by the
 -- datalogger. kind: 0 a history row (its values in sample_values), 1 an
 -- event. The only time is the experiment time when the datalogger read it
 -- (NULL without a run context); real time comes from time_base.
@@ -122,7 +122,7 @@ CREATE TABLE sample_values (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX sample_values_var ON sample_values(dev, var, seq);
 
--- A device's consistent state as of its last commit (proposal 5.1): one row
+-- A device's consistent state as of its last commit (design.md 6.10): one row
 -- per key. Scalars as SQLite values, arrays and maps as JSON text; meta the
 -- key's metadata as JSON. All rows of a device are replaced at the first
 -- write after its run/generation changed.
@@ -142,7 +142,7 @@ CREATE TABLE state_commits (
   t_exp REAL
 ) STRICT;
 
--- The datalogger's clean-stop mark (proposal 5.3): written when it stopped
+-- The datalogger's clean-stop mark (design.md 7.7): written when it stopped
 -- after every reactor's last messages were written; removed when it opens
 -- the experiment again. Without it at an open, uncommitted records of the
 -- last run may have been lost.

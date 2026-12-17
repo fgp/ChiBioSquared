@@ -1,4 +1,4 @@
-//! Real-time priorities (docs/proposal-rpc-redesign.md, section 10).
+//! Real-time priorities (docs/design.md 11.6).
 //!
 //! The supervisor, the HAL and the reactors run their control-path threads
 //! `SCHED_FIFO`, one priority per process ([`prio`]); the datalogger, the
@@ -62,7 +62,7 @@ pub enum Sched {
 /// `SCHED_OTHER`, nice 0.
 pub const NORMAL: Sched = Sched::Other { nice: 0 };
 
-/// The stack's priorities (proposal 10), one per process: every
+/// The stack's priorities (design.md 11.6), one per process: every
 /// real-time thread of a process runs at its process's priority. All below
 /// the kernel's interrupt threads (50, the I2C controller's among them);
 /// the HAL above the supervisor above the reactors, so a reactor can't
@@ -258,7 +258,7 @@ pub fn set_current(who: &str, s: Sched) -> bool {
 // ---------------------------------------------------------------------
 // The limit
 
-/// The `RLIMIT_RTTIME` setting of a real-time process (section 10).
+/// The `RLIMIT_RTTIME` setting of a real-time process (design.md 11.6).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// The soft limit: `SIGXCPU`.

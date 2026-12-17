@@ -215,7 +215,7 @@ impl<'a> CondCtx<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// A reactor's keyed state (the manager's `state`, proposal 6.6) as the
+// A reactor's keyed state (the manager's `state`, design.md 7.8) as the
 // status and variables the observations carry
 // ---------------------------------------------------------------------------
 

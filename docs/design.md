@@ -280,7 +280,14 @@ stack side) the transport is `chibio-cq`:
   queue's level: a request fails with `Unavailable` and was not delivered;
   a reply or a stream item that finds the buffer full closes the
   connection; a data-stream thread loses that live send and closes its
-  connection.
+  connection. Send buffers are 256 KiB on call connections and 1 MiB on
+  multiplexed connections, subscriptions and data streams, set with
+  `SO_SNDBUFFORCE` (without `CAP_NET_ADMIN` the kernel caps them at
+  `net.core.wmem_max`; a warning is logged).
+* **Closing drops no request.** A server reads and dispatches everything
+  queued on a connection before it closes it, so the requests of a client
+  that sent and then gave up or exited (a switch-off) are still carried
+  out.
 * **Client side.** One connection per (client, thread), made at the first
   call, so no call waits for another thread's. A call sends its request
   right behind the hello and waits for the reply until its deadline plus
@@ -1296,6 +1303,11 @@ sends its full state, the one blocking send, in which only that thread
 waits. Every thread's full state is the whole keyed view as last seen (not
 only the keys it writes): the versions make the overlap harmless, and a
 change that another thread has read but not sent yet is in it too. A
+view shows no removals, so each thread also keeps the removals it made
+since its connection's last checkpoint, or while it was not connected,
+and sends them with its next full state; the datalogger keeps a removed
+key's version until every connection the device had then has
+checkpointed or ended, so a late older value can't bring the key back. A
 thread's connection is named `reactor-<device>/<thread>-<n>` (the
 coordinator's `reactor-<device>/coordinator`), so "the same name
 reconnects" holds for one OS thread. A handler run that sent a
@@ -1475,7 +1487,10 @@ the removed ones, the events and history rows numbered so far (all of
 them, also those after its last checkpoint), and its `state_commits` row.
 A device's rows are written only while its state names the open
 experiment (`run/experiment`); at the first write after its
-`run/generation` changed all its `state` rows are replaced. A process
+`run/generation` changed all its `state` rows are replaced. After a
+device's state starts over (the datalogger's start, a restarted reactor)
+nothing of it is written before the coordinator's first checkpoint, which
+carries the whole keyed view, so a partial state is never stored. A process
 killed inside a transaction leaves nothing of it.
 
 **A failed commit is never tried again.** It is rolled back; its events
@@ -1649,8 +1664,7 @@ types, or is a non-finite float (refused where values are set; only a
 faulty sender sends one), gets no value in the row (an error is logged).
 Scripts cannot write rows of their own.
 
-**Events** are sent by the reactor (and by the supervisor for source
-`system`) without number or time:
+**Events** are sent by the reactor without number or time:
 
 | `event` | `source` | Meaning |
 |---|---|---|
@@ -1678,8 +1692,7 @@ times (not those of its reading: an immediate event read in between may
 already have a later number, and a device's times grow with `seq`); a
 connection that ends
 without a checkpoint drops it like its keys. The datalogger never guesses
-from the source. The system (the supervisor) has no checkpoints: its
-events are always taken as immediate.
+from the source.
 
 Events are kept only while the device's state names the open experiment;
 those of an idle reactor are relayed to the subscriber and dropped. For
@@ -1754,6 +1767,11 @@ stream; the reactors serve none of them.
 | `state(device, prefix)` | a consistent snapshot of the device's keys under `prefix` with their metadata; with no device, the system state (`hal/`, `system/`, `datalogger/`, `manager/`) | |
 | `watch_next(cursor, filter, max_wait)` | the next items, or `reload` | `max_wait` at most 10 s |
 | `logs(LogQuery, max_wait)` | a page of the journal (the stack's units or all), filtered, with cursors back and forward; going forward a long poll | `limit` 1 to 1000; `max_wait` at most 10 s; docs/rpc-methods.md |
+
+The manager's own keys in the system state: `manager/experiment` (the
+current experiment; absent without one), `manager/name/<device>` (a
+reactor's readable name in it) and `manager/join/<device>` (its join
+status: runs, failures, back-off, last failure, last action, generation).
 
 **`history`** reads the committed rows from the database and adds the rows
 the manager holds in its window above the database's highest `seq`. All
@@ -1834,7 +1852,9 @@ start (6.2):
 
 1. The manager asks the reactor's `lifecycle_state`. For `idle` and a
    device that is a member of the current experiment (which has no
-   "ending" mark) it goes on; `loaded` is first sent `stop`; a reactor
+   "ending" mark) it goes on; `loaded` is first sent `stop`, and so is a
+   reactor `running` another experiment, unless that one is half-ended
+   (its reactors go on until the user ends it); a reactor
    `running` the current experiment is left alone once this manager has
    confirmed its join (after a restart of the manager it confirms it
    first: `flush`, then `run/joined` in the stored state; a flush that

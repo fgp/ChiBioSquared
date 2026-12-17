@@ -1,4 +1,4 @@
-//! The reactor's side of the data stream (proposal 5.1, 8): its keyed view
+//! The reactor's side of the data stream (design.md 6.10, 6.3): its keyed view
 //! reaches the datalogger with checkpoints, history comes from the `record`
 //! variables, an idle reactor's state is relayed and never written, a
 //! restarted datalogger gets the whole view from the woken coordinator.
@@ -174,7 +174,7 @@ fn closing_its_own_connection_is_no_hang_up_of_the_next() {
 /// Only `every` timers are keyed (`run/timer/<script>/<handler>`; a
 /// runtime `after` is not). The key goes when its script is switched off:
 /// on the datalogger's board and, after the next commit, in the stored
-/// state (proposal 13, WP13b1, "a timer's key is removed").
+/// state.
 #[test]
 fn a_timers_key_is_removed_with_its_script() {
     const ONCE: &str = r#"

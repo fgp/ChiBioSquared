@@ -1,9 +1,9 @@
-//! The `service!` macro (proposal 5.6). Lives in its own file because
+//! The `service!` macro (design.md 3.2). Lives in its own file because
 //! `#[macro_export]` macros are exported at the crate root anyway; the
 //! run-time pieces are in [`crate::service`].
 
 /// Generates the command-queue wire layer of one service from its method
-/// table (proposal 5.6, docs/rpc-methods.md).
+/// table (design.md 3.2, docs/rpc-methods.md).
 ///
 /// Expand it inside a module of its own: everything it generates is
 /// placed there, under fixed names.
@@ -39,7 +39,7 @@
 ///   (the argument's value plus the group, for long polls). A caller's
 ///   override replaces the group, not the argument.
 /// * **`seq(<arg>)`:** the request carries `seq: u64`, the per-lease
-///   sequence number (proposal 12.1). The client takes it from its
+///   sequence number (hal.md 2.10). The client takes it from its
 ///   [`SeqCounters`](crate::service::SeqCounters), keyed by `<arg>`
 ///   ([`SeqKey`](crate::service::SeqKey)); the caller never passes it.
 ///
@@ -481,7 +481,7 @@ macro_rules! __cq_request_struct {
     };
     ([$seqarg:ident] $($arg:ident : $ty:ty),*) => {
         /// The method's arguments, as they travel, with the per-lease
-        /// sequence number (proposal 12.1).
+        /// sequence number (hal.md 2.10).
         #[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize)]
         #[allow(missing_docs)]
         pub struct Request {

@@ -2,7 +2,7 @@
 //! initialisation and the admin operations.
 //!
 //! Every operation that runs a job has a completion form (`…_then`,
-//! proposal 4.6): it validates, queues the job and returns at once; whoever
+//! hal.md 9.2): it validates, queues the job and returns at once; whoever
 //! finishes the job (an executor, the event hub, `hal-safety`, `hal-maint`)
 //! calls `done`. The blocking [`Reactor`] and `HalAdmin` methods call the
 //! completion form and wait for `done` through the `Clock`, so the
@@ -67,7 +67,7 @@ struct Planned {
 }
 
 /// Whether `set_outputs` with these levels only switches off (all 0, or
-/// none): `safety`, never refused as stale (proposal 4.8).
+/// none): `safety`, never refused as stale (hal.md 2.10).
 pub fn levels_off(levels: &[OutputLevel]) -> bool {
     levels.iter().all(|l| l.level == 0.0)
 }

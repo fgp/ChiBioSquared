@@ -1,5 +1,5 @@
-//! The phase B data stream's wire types (docs/proposal-rpc-redesign.md
-//! 5.1–5.2; docs/rpc-methods.md, "Datalogger" and "Key types"):
+//! The phase B data stream's wire types (docs/design.md
+//! 6.10, 7.7; docs/rpc-methods.md, "Datalogger" and "Key types"):
 //!
 //! * what the senders send: keyed [`Entry`]s in a [`ValueBatch`] (method
 //!   `value`), [`EventRecord`]s in an [`EventBatch`] (method `event`) and
@@ -39,10 +39,10 @@ use crate::vars::{Owner, Value, VarKind, VarName, VarRole, VarType};
 // ---------------------------------------------------------------------------
 
 /// The key namespaces of a reactor's state and of the system state
-/// (proposal 5.1). Keys are plain strings; these build and classify them.
+/// (design.md 6.10). Keys are plain strings; these build and classify them.
 /// The exact `run/` sub-keys' ids (timer and pending ids) and the `status/`,
 /// `hal/`, `system/` and `datalogger/` parts are chosen by the packages that
-/// write them (proposal 14).
+/// write them (rpc-methods.md, "Key types").
 pub mod keys {
     use super::*;
 
@@ -157,14 +157,14 @@ pub mod keys {
 // ---------------------------------------------------------------------------
 
 /// A value of the keyed state: plain data, a scalar, an array or a map
-/// (proposal 5.1). Serialised untagged, so MessagePack and JSON carry it as
+/// (design.md 6.10). Serialised untagged, so MessagePack and JSON carry it as
 /// the plain value; there is no null (an [`Entry`] without a value removes
 /// its key).
 ///
 /// MessagePack carries non-finite floats; JSON doesn't (`serde_json`
 /// writes them as `null`). On its tarpc side the manager refuses them with
 /// an error: in a reply `Internal`, in a request `InvalidArgument` (its
-/// generated clients check before sending; proposal 4.7).
+/// generated clients check before sending; design.md 3.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlainValue {
@@ -339,7 +339,7 @@ impl fmt::Display for PlainValue {
 // Entries and metadata
 // ---------------------------------------------------------------------------
 
-/// What a key is, for the semantics the reactor applies (proposal 5.1:
+/// What a key is, for the semantics the reactor applies (design.md 6.10:
 /// deactivation resets, resume).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,7 +367,7 @@ pub enum KeyKind {
     Status,
 }
 
-/// A key's metadata (proposal 5.1): sent in the first set after a new
+/// A key's metadata (design.md 6.10): sent in the first set after a new
 /// connection and when it changes; other entries carry only the value. It
 /// holds no value of its own (no current value, no default).
 ///
@@ -519,8 +519,8 @@ pub fn next_version() -> u64 {
     WRITE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
-/// One keyed entry of a reactor's state or of the system state (proposal
-/// 5.1). Without a value it removes the key.
+/// One keyed entry of a reactor's state or of the system state (design.md
+/// 6.10). Without a value it removes the key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// The key ([`keys`]).
@@ -768,7 +768,7 @@ pub struct HistoryItem {
     pub value: Option<Value>,
 }
 
-/// What a subscription receives, in order (proposal 5.2): `Reset`, `Start`,
+/// What a subscription receives, in order (design.md 7.7): `Reset`, `Start`,
 /// one `DeviceStart` per device, the state snapshot (`Values`,
 /// `Checkpoint`), the backlog (`Events`, `History`), then live items. Every
 /// item is below `MAX_MESSAGE`.

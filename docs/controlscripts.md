@@ -879,7 +879,7 @@ outputs, recorded exports) has one. There is no recording call.
 
 * The runtime marks a consistent state after the effects of one or more
   handler runs, at the latest about a second after a change (a
-  checkpoint, [proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1).
+  checkpoint, [design.md](design.md) 6.10).
 * At each checkpoint the recorded variables that changed since the
   previous one get one history row, with that checkpoint's time: one
   value per variable and checkpoint. A variable that changed twice
@@ -953,7 +953,7 @@ sequence from its beginning.
 ### 6.2 Checkpoints
 
 The runtime keeps a reactor's state as entries, a key with one value
-each ([proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1):
+each ([design.md](design.md) 6.10):
 
 * the set of active scripts;
 * each field of each script's committed `persist` and `state`;

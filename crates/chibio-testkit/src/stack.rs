@@ -235,7 +235,7 @@ pub struct StackRig {
     /// deadline.
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
-    /// The manager's `state` (status and variables; proposal 6.6), short
+    /// The manager's `state` (status and variables; design.md 7.8), short
     /// deadline.
     manager_obs: chibio_manager::api::ControlClient,
     caches: Vec<Cache>,

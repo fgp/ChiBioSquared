@@ -1,4 +1,4 @@
-//! The datalogger over the command queue (proposal 5.1–5.3): the senders'
+//! The datalogger over the command queue (design.md 6.10, 7.7): the senders'
 //! [`DataStream`], `serve`, the subscriptions, and the `chibio-datalogger`
 //! binary.
 
@@ -193,7 +193,7 @@ fn values_events_and_a_commit_checkpoint_from_two_threads_land_in_the_database()
     let st = rig.stored();
     assert_eq!(st["var/s.x"], PlainValue::Int(2), "{st:?}");
     // Both events are in, in either order: between connections there is
-    // no order (proposal-rpc-redesign.md 5.1). "stop" precedes the
+    // no order (design.md 6.10). "stop" precedes the
     // coordinator's checkpoint on its connection, and the checkpoint's
     // read of the other connections comes after it, so "ran" may be read
     // after "stop".
@@ -501,8 +501,8 @@ fn a_datalogger_restart_in_the_middle_of_a_full_set_never_stores_a_partial_set()
     assert!(st.contains_key("var/s.x") && st.contains_key("var/c.y"), "{st:?}");
 }
 
-/// `flush` after a datalogger restart (rpc-methods.md, `flush`; proposal
-/// 11): it doesn't wait for a device whose coordinator has not
+/// `flush` after a datalogger restart (rpc-methods.md, `flush`):
+/// it doesn't wait for a device whose coordinator has not
 /// checkpointed since the datalogger's start.
 #[test]
 fn flush_after_a_datalogger_restart_never_waits_for_the_coordinators_checkpoint() {
@@ -603,7 +603,7 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     assert!(wait_exit(&mut proc).success());
 }
 
-/// The stop under load (proposal 13, WP13a/WP13b1): eight reactors keep
+/// The stop under load: eight reactors keep
 /// sending while the binary gets SIGTERM; each ends with a commit
 /// checkpoint during the drain, which the shutdown writer writes (the
 /// periodic commit is an hour away), then its connection ends. Nothing is

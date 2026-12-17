@@ -112,8 +112,7 @@ to the records (`crates/chibio-control/src/runtime/host.rs`), so
 a lost or late completion cannot be seen there. (Documentation clean-up, 2026-12-10.)
 Later, as a debugging and monitoring aid: send script events (emits,
 completions, one-shots run) to the data stream as `event` records, so
-they show in the log and the live view. Not for phase B (user,
-2026-12-16).
+they show in the log and the live view. (User, 2026-12-16.)
 
 ## Web UI and web service
 
@@ -355,7 +354,7 @@ clock must set `scan_confirm_probes: 0` or drive the clock, else they hang.
 2026-12-10.)
 
 ### Real time: what WP14b left (allocator, allocations)
-Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
+Left deliberately by WP14b (design.md 11.6):
 * C code still calls the libc allocator of the Zig build (the spinning
   `SmpAllocator`): SQLite in the datalogger and the manager. Both run
   `SCHED_OTHER`, so a busy slot costs time slices, not a livelock. Routing
@@ -372,6 +371,18 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
   last bus error string: one allocation per tick after a bus error. Not
   removed: the trait is a `chibio-api` contract.
 (WP14b, 2026-12-16.)
+
+### Real-time limit: check the values on the device
+The script throttle (50 ms soft limit, 1 s pause) and the 1 s kill limit
+(`chibio-cq/src/rt.rs`, design.md 11.6) were chosen on the host. On the
+device, check that a looping script gets about 5 % of the CPU and that no
+healthy real-time thread comes near 1 s without blocking (a join of the
+largest script, a scan, a full state after a reconnect). (2026-12-17.)
+
+### `history` page size not measured on the device
+`HISTORY_PAGE_POINTS` (5000) is an estimate. Measure the time and CPU of a
+`history` page and of `watch_next` with one browser on the device, and
+adjust it. (2026-12-17.)
 
 ### Supervisor: the reactor's ready timeout has no reason any more
 `--reactor-ready-timeout` is 600 s (`crates/chibio-supervisor/src/main.rs`,

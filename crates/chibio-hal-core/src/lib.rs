@@ -123,14 +123,14 @@ use crate::state::{EventHub, State};
 pub use crate::ops::{ReactorHandle, levels_off};
 pub use crate::state::Stale;
 
-/// The answer of a completion form (`…_then`, proposal 4.6): called once,
+/// The answer of a completion form (`…_then`, hal.md 9.2): called once,
 /// by whoever finishes the operation. Dropped without a call (an executor
 /// stopped, a panic), the caller sees `Unavailable` (the blocking wrappers)
 /// or `refused: dropped` (the command queue).
 pub type Done<T> = Box<dyn FnOnce(HalResult<T>) + Send + 'static>;
 
 /// The answer of an output request with a per-lease sequence number
-/// (proposal 4.8): [`Stale`] if it was refused without being applied.
+/// (hal.md 2.10): [`Stale`] if it was refused without being applied.
 pub type SeqDone<T> = Box<dyn FnOnce(Result<HalResult<T>, Stale>) + Send + 'static>;
 
 /// A request's deadline: a job that would start after it doesn't run
@@ -181,8 +181,8 @@ pub(crate) struct SeqCheck {
     pub off: bool,
 }
 
-/// The join counter of an operation that needs several jobs (proposal
-/// 4.5): each part answers once (a part dropped unanswered counts as
+/// The join counter of an operation that needs several jobs (design.md
+/// 3.2): each part answers once (a part dropped unanswered counts as
 /// `Unavailable`); the last runs `finish` with the first error, if any.
 pub(crate) struct Join {
     state: Mutex<(usize, HalResult<()>, Option<Done<()>>)>,
@@ -245,7 +245,7 @@ impl Drop for JoinPart {
 /// A job for `hal-maint`.
 pub(crate) type MaintJob<B> = Box<dyn FnOnce(&Arc<Inner<B>>) + Send + 'static>;
 
-/// Work queued for `hal-maint` (proposal 4.6: scans, re-probes, fault
+/// Work queued for `hal-maint` (hal.md 9.2: scans, re-probes, fault
 /// injection).
 pub(crate) enum MaintItem<B: Backend> {
     /// Requested scans not started yet: joined into one.
@@ -295,7 +295,7 @@ pub struct HalCoreOptions {
     pub version: String,
     /// Run by each core thread (`hal-watchdog`, `hal-exec-<slot>`,
     /// `hal-safety`, `hal-maint`) when it starts, with its name: the HAL
-    /// binary sets the thread's real-time priority there (proposal 10).
+    /// binary sets the thread's real-time priority there (design.md 11.6).
     /// Default: nothing.
     pub thread_start: ThreadHook,
 }

@@ -1,4 +1,4 @@
-//! The supervisor proper (proposal 7; docs/design.md, "Supervisor"): it
+//! The supervisor proper (docs/design.md 5): it
 //! starts, stops and watches the processes and keeps the clock trust. Its
 //! process management holds no experiment state: it starts a reactor
 //! process for every present device; the experiments are the manager's.
@@ -14,7 +14,7 @@
 //!   and on request: `scan`, then one reactor process per present device;
 //!   every `ping_interval` it refreshes the HAL's device list.
 //! * **sup-manager** — once the datalogger was started and the first
-//!   scan started the reactors, spawns `chibio-manager` (proposal 7: HAL,
+//!   scan started the reactors, spawns `chibio-manager` (design.md 5: HAL,
 //!   datalogger, reactors, manager), watches it like the datalogger (its
 //!   exit, or no answer to `ping` on `manager.sock` for
 //!   `nonrt_liveness_timeout`), respawns it with back-off.
@@ -149,7 +149,7 @@ pub struct Config {
     pub max_poll_failures: u32,
     /// A non-real-time child (the datalogger; the manager from WP7) is
     /// stopped when its liveness call has not answered for this long
-    /// (proposal 14: 60 s to start).
+    /// (design.md 5.2).
     pub nonrt_liveness_timeout: Duration,
     /// Time a new HAL / reactor process gets to answer.
     pub hal_ready_timeout: Duration,
@@ -356,7 +356,7 @@ pub struct Supervisor {
     manager: chibio_cq::services::manager::Client,
     /// A scan has started the reactors (the manager starts after them).
     reactors_started: AtomicBool,
-    /// Start order (proposal 7): the datalogger after the HAL, the
+    /// Start order (design.md 5): the datalogger after the HAL, the
     /// reactors after the datalogger.
     hal_started: AtomicBool,
     ds_started: AtomicBool,
@@ -1060,7 +1060,7 @@ impl Supervisor {
     // Shutdown
     // -----------------------------------------------------------------
 
-    /// SIGTERM path, in the reverse start order (proposal 7): the manager
+    /// SIGTERM path, in the reverse start order (design.md 5): the manager
     /// (no new outside calls), the reactors (each sends its final records
     /// and a commit), the datalogger (it writes what still arrives, then
     /// exits), the HAL (all-off, watchdog low).
@@ -1141,7 +1141,7 @@ impl Supervisor {
         reactors.iter().map(|r| self.reactor_entry(r)).collect()
     }
 
-    /// The system state as keys (proposal 5.1): `system/process/<name>`,
+    /// The system state as keys (design.md 6.10): `system/process/<name>`,
     /// `system/reactor/<device>`, `system/time`, and the HAL's `hal/…`.
     fn system_keys(&self) -> BTreeMap<String, chibio_cq::keyed::KeyValue> {
         use crate::publish::{kv, plain};
@@ -1247,7 +1247,7 @@ fn sleep_tick() {
 }
 
 /// Spawns a supervisor thread. The monitoring threads run real time
-/// (proposal 10: below the HAL's dispatcher, above the reactors);
+/// (design.md 11.6: below the HAL's dispatcher, above the reactors);
 /// `sup-publish` (the system state for the datalogger) and `sup-time` (it
 /// runs `timedatectl`) at normal priority.
 fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {

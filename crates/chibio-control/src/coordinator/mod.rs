@@ -1,5 +1,5 @@
 //! The reactor coordinator: one reactor's lifecycle in an experiment
-//! (proposal 8) — join, resume chunks, run, stop — and the in-process
+//! (design.md 6.3) — join, resume chunks, run, stop — and the in-process
 //! [`ReactorControl`] implementation.
 //!
 //! # Pieces
@@ -32,7 +32,7 @@
 //! * No API call waits for a script thread, except `stop` (which shuts
 //!   them down, as its order requires) and the shutdown.
 //!
-//! # Lifecycle (proposal 8)
+//! # Lifecycle (design.md 6.3)
 //! ```text
 //! idle ──join──► loaded ──resume × 0..n──► loaded ──run──► running ⇄ paused
 //!  ▲                │                                         │
@@ -758,7 +758,7 @@ impl Inner {
     }
 
     // -----------------------------------------------------------------------
-    // The lifecycle (proposal 8)
+    // The lifecycle (design.md 6.3)
     // -----------------------------------------------------------------------
 
     /// The joined experiment if `experiment` and `generation` name it
@@ -1120,7 +1120,7 @@ impl Inner {
     // The keyed view
     // -----------------------------------------------------------------------
 
-    /// The current values of `scope`'s keys (proposal 5.1).
+    /// The current values of `scope`'s keys (design.md 6.10).
     fn collect(&self, scope: &Scope) -> keyed::Collected {
         use chibio_api::stream::{KeyKind, Meta};
         use keyed::Source;
@@ -1248,7 +1248,7 @@ impl Inner {
     }
 }
 
-/// What a resume restores from the keyed map of its chunks (proposal 8):
+/// What a resume restores from the keyed map of its chunks (design.md 6.3):
 /// the active scripts, their fields, `every` timers and last runs, the
 /// variables. `status/` and unknown keys are ignored.
 fn restored(entries: impl Iterator<Item = Entry>) -> RestoreData {

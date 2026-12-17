@@ -6,7 +6,7 @@
 //! first, then the datalogger, then the HAL). Every child gets the read end
 //! of the supervisor's pipe on fd 3 (`--parent-pipe 3`,
 //! `chibio_cq::parent_pipe`): if the supervisor dies, each child sees end
-//! of file there and shuts down as on SIGTERM (proposal 7). Nothing is
+//! of file there and shuts down as on SIGTERM (design.md 5). Nothing is
 //! adopted: a new supervisor ends what an earlier one left
 //! ([`end_leftover`]) and starts every process afresh.
 
@@ -27,7 +27,7 @@ use sys::proc_stat;
 fn describe(status: ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(c), _) => format!("exit code {c}"),
-        // The kernel's real-time limit (proposal 10) kills with these.
+        // The kernel's real-time limit (design.md 11.6) kills with these.
         (None, Some(s @ (libc::SIGKILL | libc::SIGXCPU))) => {
             format!("killed by signal {s}; may be the real-time limit: 1 s without blocking")
         }
@@ -45,7 +45,7 @@ impl Proc {
     /// manager) it runs in a session of its own (`setsid`, also a process
     /// group of its own): the kernel gives it an autogroup of its own, so
     /// the stack's ordinary threads don't share one CFS weight with it
-    /// (proposal 3.2, 10; collector proposal 3.7). With `cgroup` (a
+    /// (design.md 2.1, 11.6). With `cgroup` (a
     /// `cgroup.procs` file, [`ReactorCgroups::prepare`](crate::cgroup::ReactorCgroups::prepare))
     /// it moves into that cgroup before exec.
     pub fn spawn(
@@ -161,7 +161,7 @@ fn wait_gone(pid: u32, start: Option<u64>, timeout: Duration) -> bool {
 }
 
 /// Ends a process an earlier supervisor left behind (`what` for the log),
-/// before this one starts its own (proposal 7, outside systemd). One
+/// before this one starts its own (design.md 5, outside systemd). One
 /// started with a parent pipe has seen its end of file and is shutting
 /// down: it gets `wait` to finish by itself (a second SIGTERM would hurry
 /// it). Then, or at once for one started by hand, SIGTERM, `grace`,

@@ -1,5 +1,5 @@
 //! Stream items as the board hands them to subscribers: shared and encoded
-//! at most once (proposal 5.2). The splitting below the message limit is
+//! at most once (design.md 7.7). The splitting below the message limit is
 //! `chibio_cq::batch` (`values_items`, `events_items`).
 
 use std::sync::{Arc, OnceLock};
@@ -65,7 +65,7 @@ pub enum Delivery {
 pub trait Subscriber: Send {
     fn deliver(&mut self, item: &Arc<Item>) -> Delivery;
 
-    /// An item of the start: may wait (proposal 5.2: on `EAGAIN` sleep
+    /// An item of the start: may wait (design.md 7.7: on `EAGAIN` sleep
     /// 10 ms and send again, give up after 5 s without progress), but not
     /// past `deadline`, the end of the whole start's time.
     fn deliver_start(&mut self, item: &Arc<Item>, deadline: std::time::Instant) -> Delivery {

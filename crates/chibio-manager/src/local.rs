@@ -1,8 +1,8 @@
-//! The manager's own calls on `control.json.sock` (proposal 6.3): the
+//! The manager's own calls on `control.json.sock` (design.md 7.4): the
 //! script calls (`sysconfig`, `scripts`, `experiment_config`,
 //! `experiment_scripts`, `validate_config`), parsed with `chibio-script`
 //! and read with `chibio-store-read`; the live state and the reads
-//! (`state`, `watch_next`, `history`, `records`, `query`; 6.5, 6.6); the
+//! (`state`, `watch_next`, `history`, `records`, `query`; design.md 7.11, 7.8); the
 //! journal (`logs`, [`crate::journal`]).
 //!
 //! The experiment lifecycle and its queries are in [`crate::lifecycle`];
@@ -73,7 +73,7 @@ impl LocalConfig {
 }
 
 /// The presence of the reactor processes, as the supervisor's notices
-/// told it (proposal 7): the newest presence per device.
+/// told it (design.md 5): the newest presence per device.
 #[derive(Default)]
 pub struct PresenceRecord {
     state: Mutex<BTreeMap<DeviceId, Presence>>,
@@ -356,7 +356,7 @@ impl Local {
     }
 
     // -----------------------------------------------------------------
-    // Live data and reads (6.6)
+    // Live data and reads (design.md 7.8)
 
     pub async fn state(&self, _d: MonoNs, device: Option<DeviceId>, prefix: String) -> ControlResult<Vec<Entry>> {
         self.live.state(device.as_ref(), &prefix)

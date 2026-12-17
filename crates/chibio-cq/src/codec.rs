@@ -1,5 +1,4 @@
-//! The body codec: MessagePack with named fields (proposal 5.2, decision
-//! Q4). Named fields, because today's types use internally tagged enums,
+//! The body codec: MessagePack with named fields (design.md 3.2). Named fields, because today's types use internally tagged enums,
 //! `flatten` and untagged values, which need a self-describing format; and
 //! MessagePack carries floats exactly.
 

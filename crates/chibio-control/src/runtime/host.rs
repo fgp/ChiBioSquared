@@ -62,7 +62,7 @@ pub struct RestoreData {
     /// Committed `state` per script.
     pub states: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     /// The `every` timers per script (experiment time). Pending one-shots
-    /// and queued events are memory only (proposal 8): saved ones are
+    /// and queued events are memory only (design.md 6.3): saved ones are
     /// ignored.
     pub timers: BTreeMap<String, Vec<TimerState>>,
     /// The active set: re-activated by `start` without `lifecycle(check)`
@@ -131,7 +131,7 @@ pub(super) struct Slot {
     compiled: Mutex<Option<Compiled>>,
     /// The running thread; it hands the script back to `compiled` when it ends (`op`).
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// The script thread's throttle record (proposal 10): its pauses,
+    /// The script thread's throttle record (design.md 11.6): its pauses,
     /// shown in the status.
     rt: Arc<chibio_cq::rt::Throttle>,
 }
@@ -989,7 +989,7 @@ impl ScriptHost {
             })
     }
 
-    /// `set_value` on a script's key (proposal 8): a committed field
+    /// `set_value` on a script's key (design.md 6.3): a committed field
     /// (`script/<script>/<field>`), the next due time of an `every` timer
     /// (`run/timer/<script>/<handler>`, a map with `next_due_exp_s`), or a
     /// handler's last run (`run/last_run/<script>/<handler>`). The script's
@@ -1063,7 +1063,7 @@ impl ScriptHost {
     }
 }
 
-/// One script's part of the reactor's keyed view (proposal 5.1): its
+/// One script's part of the reactor's keyed view (design.md 6.10): its
 /// committed fields, its periodic timers, its handlers' last runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptKeys {
@@ -1077,7 +1077,7 @@ pub struct ScriptKeys {
     /// (taken under the slot's timers lock).
     pub timers_version: u64,
     /// The `every` timers (pending one-shots and queued events are memory
-    /// only, proposal 8).
+    /// only, design.md 6.3).
     pub timers: Vec<TimerState>,
     pub last_runs: BTreeMap<String, f64>,
 }
@@ -1139,7 +1139,7 @@ fn exports_of(d: &Declarations) -> Vec<VarName> {
 
 /// A script's timers at its activation: the saved `every` timers keep
 /// their schedule (a resume), the others are due at once (pending
-/// one-shots are memory only, proposal 8; there are no top-level ones).
+/// one-shots are memory only, design.md 6.3; there are no top-level ones).
 /// Saved last runs are kept.
 fn build_timers(c: &Compiled, saved: Option<&Vec<TimerState>>, now: f64) -> Timers {
     let mut t = Timers::default();
@@ -1230,7 +1230,7 @@ fn reset_memory(env: &Env, slot: &Slot) {
 /// record: a failed run changes no state. The script stays active; nothing
 /// is released or reset.
 fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
-    // Texts are cut where they are made (proposal 4.2).
+    // Texts are cut where they are made (design.md 3.2).
     let mut message = e.message.clone();
     chibio_api::limits::cut_text(&mut message, chibio_api::limits::MAX_EVENT_TEXT / 2);
     let e = &ScriptError { message: message.clone(), ..e.clone() };

@@ -1,4 +1,4 @@
-//! Subscriptions: a `listen` command, then stream items (proposal 6.1).
+//! Subscriptions: a `listen` command, then stream items (design.md 3.7).
 
 mod common;
 

@@ -1,5 +1,5 @@
 //! The script library: the manager's `scripts()` (each script's path and
-//! declarations, parsed on the call; docs/proposal-rpc-redesign.md 6.3).
+//! declarations, parsed on the call; docs/design.md 7.4).
 //! The web answers `GET /reactors/{id}/library` in the shape the set-up
 //! page has always read.
 

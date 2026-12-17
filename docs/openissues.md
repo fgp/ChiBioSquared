@@ -17,8 +17,8 @@ Failure cases that we know and accept are in the last section.
 ### An owned variable's "go back" value is lost at a reactor crash
 docs/controlscripts.md 4.3 says a variable that another script owns goes
 back to its value from before the ownership when the owner is switched
-off, "also after a restart of the reactor process in between". Phase B's
-keyed state (proposal 8) has no key for that value (the store's `saved`),
+off, "also after a restart of the reactor process in between". The
+keyed state (design.md 6.10) has no key for that value (the store's `saved`),
 so a resume restores only the current value: after a crash the owner,
 switched off later, leaves the variable at its own last value. A clean
 stop is not affected (the stop switches the owners off before the final
@@ -207,7 +207,7 @@ before: the next request of the lease's holder supersedes it, and the
 lease and the TTL bound it in time. Closing the gap needs one counter for
 all of the manager's connections.
 (Concurrency review C4, interleaving B, 2026-12-09; narrowed by the
-per-lease number, proposal 4.8.)
+per-lease number, hal.md 2.10.)
 
 ### Scan results can overwrite a slot that jammed during the confirmation delay
 `do_scan` writes the routing table from probe results that are up to

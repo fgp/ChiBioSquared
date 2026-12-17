@@ -1,8 +1,8 @@
 //! # chibio-script
 //!
 //! The Rhai engine of Chi.Bio's control scripts and the loader of a
-//! script's top level (docs/controlscripts.md; docs/proposal-rpc-redesign.md
-//! 6.3), without the reactor's runtime, adapters or HAL. The reactor
+//! script's top level (docs/controlscripts.md; docs/design.md
+//! 7.4), without the reactor's runtime, adapters or HAL. The reactor
 //! (`chibio-control`) runs scripts with it: it builds each script's engine
 //! here and runs the handlers, timers and threads itself. A non-RT process
 //! (the manager) parses scripts with it: declarations, configuration
@@ -118,7 +118,7 @@ pub struct ScriptEnv {
     /// Called with the script's name at every Rhai operation (the progress
     /// callback, between two operations, with no lock held): the reactor
     /// pauses a script thread there that used up its real-time budget
-    /// (docs/proposal-rpc-redesign.md, section 10). It must be cheap.
+    /// (docs/design.md 11.6). It must be cheap.
     pub throttle: Option<fn(&str)>,
 }
 

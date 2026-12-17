@@ -62,8 +62,8 @@ scripts/ci/             smoke test on the simulator, run by CI (.github/workflow
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
                         openissues, todos, looseends, legacy-architecture,
-                        FAULT-TEST-PLAN, debugging/; records: proposal-*,
-                        rpc-redesign.txt, measurements/, research/
+                        FAULT-TEST-PLAN, debugging/, measurements/,
+                        research/
 ```
 
 ## Toolchain
@@ -107,8 +107,7 @@ deploy/build.sh -p chibioctl    # one package
 Output: `$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release/<bin>`
 (default `target/`); the script prints the sizes of the binaries
 `deploy.sh` copies (`CHIBIO_STACK_BINS` in `deploy/env.sh`: the stack, the
-web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB, the
-sizes are in docs/proposal-rpc-redesign.md, section 12).
+web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB).
 `chibio-script-test` is not deployed: `chibioctl script test` is for the
 development machine. `chibioctl --offline` runs `chibio-manager` next to
 `chibioctl`, so both are deployed. Release

@@ -544,7 +544,7 @@ pub(super) fn boot_time(experiment: &chibio_api::control::ExperimentRef) -> (f64
     (row.offset(), row.segment)
 }
 
-/// The manager's resume of a restarted reactor (proposal 6.4), as the
+/// The manager's resume of a restarted reactor (design.md 7.10), as the
 /// rigs need it: `join` with the scripts of the stored `run/config/` keys,
 /// the state in `resume` chunks, `run`. Returns the generation.
 pub(super) fn resume_stored(

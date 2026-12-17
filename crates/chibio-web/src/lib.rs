@@ -10,7 +10,7 @@
 //! * [`library`]: the script library (the manager's `scripts`).
 //!
 //! The service keeps no experiment data and talks to nothing but the
-//! manager (proposal 9.1).
+//! manager (design.md 9.2).
 
 pub mod api;
 mod archive;

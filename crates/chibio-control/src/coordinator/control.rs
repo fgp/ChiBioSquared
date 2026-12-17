@@ -21,7 +21,7 @@ use crate::runtime::ScriptKey;
 use crate::store::Writer;
 
 /// In-process reads (tests, `chibio-script-test`): no longer calls of the
-/// reactor's table (proposal 6.6: clients read the manager's `state`).
+/// reactor's table (design.md 7.8: clients read the manager's `state`).
 impl Coordinator {
     /// The status as the `status/…` keys publish it, as one struct.
     pub fn status(&self) -> ControlResult<ReactorStatus> {
@@ -126,7 +126,7 @@ impl ReactorControl for Coordinator {
 }
 
 impl super::Inner {
-    /// `set_value(key, value)` (proposal 8): any key, ignoring direction
+    /// `set_value(key, value)` (design.md 6.3): any key, ignoring direction
     /// and owner, but the actuator variables (`InvalidArgument`: use
     /// `manual_set`) and keys no writer stands behind (`status/…`:
     /// `NotFound`). The run's identity and time (`run/experiment`, …,

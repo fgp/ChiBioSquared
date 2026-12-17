@@ -53,7 +53,7 @@ futures = "0.3.34"
 # --- serialisation ---
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
-# The command queue's body codec (docs/proposal-rpc-redesign.md 5.2), named-field mode.
+# The command queue's body codec (docs/design.md 3.2), named-field mode.
 rmp-serde = "1.3"
 toml = "1.2"
 
@@ -69,8 +69,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 # --- system ---
 libc = "0.2.191"
-# The global allocator of every binary (docs/proposal-rpc-redesign.md 10,
-# "Allocator"), set in `chibio-cq`. Without transparent huge pages: with
+# The global allocator of every binary (docs/design.md 11.6),
+# set in `chibio-cq`. Without transparent huge pages: with
 # them (a host with THP on `madvise`) every process's RSS grows by MBs.
 mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 clap = { version = "4.6", features = ["derive"] }
