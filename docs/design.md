@@ -232,7 +232,7 @@ Who calls whom:
 | reactor | datalogger | `value`, `event`, `checkpoint`, one-way, one connection per sending thread |
 | supervisor | HAL | `hal_info` and `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
 | supervisor | reactors, datalogger, manager | `ping` or `health` (liveness) |
-| supervisor | datalogger | `value`, `event` for the system state, one-way |
+| supervisor | datalogger | `value` for the system state, one-way (no events) |
 | supervisor | manager | presence notices, one-way |
 | manager | supervisor | `presence_ping` (one-way); `time_status`, `confirm_time`, `rescan`, `restart_reactor`, `reset_*`: its own and forwarded |
 | manager | reactors | `join`, `resume`, `run`, `stop`, `lifecycle_state`; forwarded: `set_value`, manual control, script activation, `manual_measure` |
