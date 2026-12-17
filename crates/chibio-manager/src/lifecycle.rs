@@ -33,14 +33,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chibio_api::control::{
-    CleanupAction, ConfigCheck, ConfigIssue, ControlError, ControlResult, CreateExperiment, ExperimentCondition,
+    CleanupAction, ControlError, ControlResult, CreateExperiment, ExperimentCondition,
     ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest, ExportResult, JoinRequest,
     LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow,
 };
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
-use chibio_api::limits::MAX_SCRIPTS_PER_REACTOR;
-use chibio_api::stream::{Entry, FlushReport, PlainValue, keys};
+use chibio_api::stream::{Entry, PlainValue, keys};
 use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_clock::Clock;
 #[cfg(test)]
@@ -148,10 +147,9 @@ fn invalid_state(message: impl Into<String>) -> ControlError {
     ControlError::InvalidState { message: message.into() }
 }
 
-fn validate_name(name: &str, max: usize, what: &str) -> ControlResult<()> {
-    let n = name.chars().count();
-    if n == 0 || n > max || name.trim().is_empty() || name.chars().any(char::is_control) {
-        return Err(ControlError::InvalidArgument { message: format!("{what} must be 1-{max} printable characters") });
+fn validate_name(name: &str, what: &str) -> ControlResult<()> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(ControlError::InvalidArgument { message: format!("{what} must be printable characters, not only spaces") });
     }
     Ok(())
 }
@@ -160,11 +158,6 @@ fn validate_name(name: &str, max: usize, what: &str) -> ControlResult<()> {
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResult<T> + Send + 'static) -> ControlResult<T> {
     tokio::task::spawn_blocking(f).await.map_err(internal)?
 }
-
-/// The longest experiment name (`validate_name`).
-const MAX_EXPERIMENT_NAME: usize = 200;
-/// The longest reactor name.
-const MAX_REACTOR_NAME: usize = 40;
 
 /// The condition of an experiment (6.2), `current` naming the pointer's
 /// folder.
@@ -176,42 +169,6 @@ pub fn condition(e: &ExperimentFile, current: Option<&str>) -> ExperimentConditi
         (false, _, true) => ExperimentCondition::Complete,
         (false, true, false) => ExperimentCondition::HalfEnded,
         (false, false, false) => ExperimentCondition::HalfCreated,
-    }
-}
-
-/// The checks of a set of scripts that are the manager's (6.3): at most
-/// [`MAX_SCRIPTS_PER_REACTOR`], and `join` with them encodes into one
-/// message (with `experiment` as the join's). Appended to `check.errors`.
-pub fn check_size(check: &mut ConfigCheck, config: &RunConfig, activate: &[String], experiment: &ExperimentRef) {
-    if config.scripts.len() > MAX_SCRIPTS_PER_REACTOR {
-        check.errors.push(ConfigIssue {
-            script: None,
-            message: format!(
-                "{} scripts; a reactor takes at most {MAX_SCRIPTS_PER_REACTOR}",
-                config.scripts.len()
-            ),
-        });
-    }
-    let req = JoinRequest {
-        experiment: experiment.clone(),
-        generation: u64::MAX,
-        scripts: config
-            .scripts
-            .iter()
-            // The hash as the copy records it: 64 hex digits.
-            .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: "0".repeat(64) })
-            .collect(),
-        activate: activate.to_vec(),
-    };
-    if !chibio_cq::batch::join_fits(&req) {
-        let n = chibio_cq::batch::join_size(&req).unwrap_or(usize::MAX);
-        check.errors.push(ConfigIssue {
-            script: None,
-            message: format!(
-                "the scripts' names and paths are too long together ({n} bytes encoded, at most {})",
-                chibio_cq::batch::REQUEST_BUDGET
-            ),
-        });
     }
 }
 
@@ -346,7 +303,7 @@ impl Lifecycle {
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
     }
 
-    async fn flush(&self, d: Duration) -> ControlResult<FlushReport> {
+    async fn flush(&self, d: Duration) -> ControlResult<()> {
         use dl_wire::flush as m;
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request {}, Self::deadline(d)).await
     }
@@ -512,35 +469,6 @@ impl Lifecycle {
         .await
     }
 
-    /// `validate_config`'s checks of the manager: count and encoded size,
-    /// with the join's experiment `experiment` (`None`: a nominal one, the
-    /// longest name).
-    pub async fn size_check(&self, check: &mut ConfigCheck, config: &RunConfig, experiment: Option<String>) {
-        let r = match experiment {
-            Some(f) => match self.experiment_info(Some(f)).await {
-                Ok(i) => self.exp_ref(&i.file),
-                Err(_) => return,
-            },
-            None => {
-                let name = "n".repeat(MAX_EXPERIMENT_NAME);
-                let folder = chibio_api::data::experiment_folder_name(self.clock.wall(), &name);
-                self.exp_ref(&ExperimentFile {
-                    name,
-                    folder,
-                    created: self.clock.wall(),
-                    created_clock: ClockTrust::Unconfirmed,
-                    devices: Vec::new(),
-                    reactor_names: BTreeMap::new(),
-                    ending: None,
-                    ended: None,
-                    notes: String::new(),
-                    default_config: None,
-                })
-            }
-        };
-        check_size(check, config, &[], &r);
-    }
-
     // -----------------------------------------------------------------
     // The lifecycle
 
@@ -562,14 +490,12 @@ impl Lifecycle {
         .map_err(internal)?
     }
 
-    /// Checks a member's scripts against the library and the manager's
-    /// bounds; `InvalidArgument` with every error.
-    async fn check_member(&self, m: &MemberSpec, experiment: &ExperimentRef) -> ControlResult<()> {
+    /// Checks a member's scripts against the library; `InvalidArgument`
+    /// with every error.
+    async fn check_member(&self, m: &MemberSpec) -> ControlResult<()> {
         let config = RunConfig { scripts: m.scripts.clone() };
         let lib = self.library.clone();
-        let c2 = config.clone();
-        let mut check = blocking(move || Ok(lib.check_config(&c2).check)).await?;
-        check_size(&mut check, &config, &m.activate, experiment);
+        let check = blocking(move || Ok(lib.check_config(&config).check)).await?;
         if check.errors.is_empty() {
             Ok(())
         } else {
@@ -580,7 +506,7 @@ impl Lifecycle {
 
     /// `create_experiment` (see the module docs).
     pub async fn create(self: &Arc<Self>, request: CreateExperiment) -> ControlResult<ExperimentInfo> {
-        validate_name(&request.name, MAX_EXPERIMENT_NAME, "an experiment name")?;
+        validate_name(&request.name, "an experiment name")?;
         let mut seen = std::collections::BTreeSet::new();
         for m in &request.members {
             if !seen.insert(m.device.clone()) {
@@ -600,20 +526,8 @@ impl Lifecycle {
                 return Err(ControlError::ClockUnconfirmed);
             }
             let created = me.clock.wall();
-            let nominal = me.exp_ref(&ExperimentFile {
-                name: request.name.clone(),
-                folder: format!("{}-99", chibio_api::data::experiment_folder_name(created, &request.name)),
-                created,
-                created_clock: trust,
-                devices: Vec::new(),
-                reactor_names: BTreeMap::new(),
-                ending: None,
-                ended: None,
-                notes: String::new(),
-                default_config: None,
-            });
             for m in &request.members {
-                me.check_member(m, &nominal).await?;
+                me.check_member(m).await?;
             }
             let new = NewExperiment {
                 name: request.name.clone(),
@@ -658,7 +572,7 @@ impl Lifecycle {
             if members.iter().any(|m| m.device == member.device) {
                 return Err(invalid_state(format!("{} is a member already", member.device)));
             }
-            me.check_member(&member, &me.exp_ref(&c)).await?;
+            me.check_member(&member).await?;
             let store = me.store.clone();
             let folder = c.folder.clone();
             let at = me.clock.wall();
@@ -850,7 +764,7 @@ impl Lifecycle {
     /// `set_name`: a reactor's readable name in the current experiment.
     pub async fn set_name(&self, device: DeviceId, name: Option<String>) -> ControlResult<()> {
         if let Some(n) = &name {
-            validate_name(n, MAX_REACTOR_NAME, "a reactor name")?;
+            validate_name(n, "a reactor name")?;
         }
         let c = self.current_file().await?.ok_or(ControlError::NoExperiment)?;
         let store = self.store.clone();
@@ -1114,21 +1028,5 @@ mod tests {
         assert_eq!(condition(&file("a", false, false), None), HalfCreated);
         assert_eq!(condition(&file("a", true, false), None), HalfEnded);
         assert_eq!(condition(&file("a", true, true), None), Complete);
-    }
-
-    #[test]
-    fn size_checks() {
-        let r = ExperimentRef { folder: "f".repeat(60), path: format!("/var/lib/chibiosq/experiments/{}", "f".repeat(60)), name: "n".repeat(200) };
-        let spec = |i: usize| chibio_api::control::ScriptSpec { name: format!("script_{i:02}"), path: format!("lab/script_{i:02}.rhai") };
-        let mut ok = ConfigCheck::default();
-        check_size(&mut ok, &RunConfig { scripts: (0..16).map(spec).collect() }, &[], &r);
-        assert!(ok.errors.is_empty(), "{ok:?}");
-        let mut many = ConfigCheck::default();
-        check_size(&mut many, &RunConfig { scripts: (0..17).map(spec).collect() }, &[], &r);
-        assert_eq!(many.errors.len(), 1, "{many:?}");
-        let long = |i: usize| chibio_api::control::ScriptSpec { name: format!("s{i}"), path: format!("{}/{i}.rhai", "d".repeat(300)) };
-        let mut big = ConfigCheck::default();
-        check_size(&mut big, &RunConfig { scripts: (0..16).map(long).collect() }, &[], &r);
-        assert!(big.errors.iter().any(|e| e.message.contains("too long")), "{big:?}");
     }
 }

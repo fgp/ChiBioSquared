@@ -604,26 +604,3 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     rig.stop_manager();
 }
 
-/// `validate_config` and the creation refuse a set of scripts that can't
-/// be joined: more than 16 scripts.
-#[test]
-fn too_many_scripts_are_refused() {
-    let mut rig = Rig::new();
-    rig.start_manager(None);
-    let scripts: Vec<ScriptSpec> =
-        (0..17).map(|i| ScriptSpec { name: format!("t{i}"), path: "std/thermostat.rhai".into() }).collect();
-    let check = rig.c().validate_config(None, RunConfig { scripts: scripts.clone() }).unwrap();
-    assert!(check.errors.iter().any(|e| e.message.contains("16")), "{:?}", check.errors);
-    let err = rig
-        .c()
-        .create_experiment(CreateExperiment {
-            name: "too many".into(),
-            confirm_time: None,
-            default_config: None,
-            members: vec![MemberSpec { device: m0(), scripts, activate: vec![] }],
-        })
-        .unwrap_err();
-    assert!(matches!(err, ControlError::InvalidArgument { .. }), "{err:?}");
-    assert!(rig.c().current_experiment().unwrap().is_none());
-    rig.stop_manager();
-}

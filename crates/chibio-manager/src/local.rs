@@ -308,9 +308,7 @@ impl Local {
         experiment: Option<String>,
         config: RunConfig,
     ) -> ControlResult<ConfigCheck> {
-        let mut check = self.check_scripts(deadline, experiment.clone(), config.clone()).await?;
-        self.lifecycle.size_check(&mut check, &config, experiment).await;
-        Ok(check)
+        self.check_scripts(deadline, experiment, config).await
     }
 
     async fn check_scripts(
