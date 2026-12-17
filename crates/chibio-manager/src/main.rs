@@ -58,6 +58,10 @@ struct Args {
     /// passes 3): at its end of file the manager stops as on SIGTERM.
     #[arg(long)]
     parent_pipe: Option<i32>,
+    /// The `journalctl` program `logs` runs (a fake one for development
+    /// without a journal).
+    #[arg(long, env = "CHIBIO_JOURNALCTL", default_value = "journalctl")]
+    journalctl: PathBuf,
     /// Offline mode: one command and its arguments as a JSON object.
     #[arg(long, num_args = 1..=2, value_names = ["COMMAND", "JSON_ARGS"])]
     offline: Option<Vec<String>>,
@@ -139,9 +143,11 @@ fn run(args: &Args) -> Result<(), String> {
         let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
         format!("another chibio-manager runs ({holder}): {}: {e}", lock_path.display())
     })?;
+    let mut local = LocalConfig::new(args.data_root.clone(), script_dir, args.system_script_dir.clone());
+    local.log_source = std::sync::Arc::new(chibio_manager::journal::JournalCtl { program: args.journalctl.clone() });
     let cfg = ManagerConfig {
         socket_dir: dir.clone(),
-        local: LocalConfig::new(args.data_root.clone(), script_dir, args.system_script_dir.clone()),
+        local,
         workers: args.workers,
     };
     let manager = Manager::start(cfg).map_err(|e| format!("serving in {}: {e}", dir.display()))?;

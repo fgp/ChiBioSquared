@@ -29,6 +29,7 @@
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
 //! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
+//! | `GET  /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | manager `logs` (a `LogQuery`; `wait_ms` its `max_wait`, then on a connection of its own) |
 //!
 //! `{folder}` may be `current`. Errors: see [`crate::error`].
 
@@ -73,6 +74,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/reactors/{id}/restart", post(restart))
         .route("/reactors/{id}/reset_fault", post(reset_fault))
         .route("/reactors/{id}/reset_heater_lock", post(reset_heater_lock))
+        .route("/logs", get(logs))
         .route("/time", get(time_status))
         .route("/time/confirm", post(confirm_time))
         .route("/experiments", get(list_experiments).post(create_experiment))
@@ -94,6 +96,51 @@ pub fn device_id(s: &str) -> ApiResult<DeviceId> {
 
 fn ok() -> Json<Json_> {
     Json(json!({"ok": true}))
+}
+
+// --- logs -----------------------------------------------------------------
+
+/// `GET /logs`: a `LogQuery` as query parameters, and `wait_ms`.
+#[derive(Deserialize)]
+struct LogParams {
+    #[serde(default)]
+    scope: chibio_api::logs::LogScope,
+    process: Option<String>,
+    device: Option<String>,
+    script: Option<String>,
+    max_priority: Option<u8>,
+    text: Option<String>,
+    cursor: Option<String>,
+    since_us: Option<i64>,
+    #[serde(default)]
+    direction: chibio_api::logs::LogDirection,
+    limit: Option<u32>,
+    /// The long poll's `max_wait` (going newer), milliseconds.
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+async fn logs(State(s): S, Query(p): Query<LogParams>) -> ApiResult<Json<chibio_api::logs::LogPage>> {
+    let q = chibio_api::logs::LogQuery {
+        scope: p.scope,
+        device: p.device,
+        script: p.script,
+        process: p.process,
+        max_priority: p.max_priority,
+        text: p.text,
+        cursor: p.cursor,
+        since_us: p.since_us,
+        direction: p.direction,
+        limit: p.limit,
+    };
+    let wait = std::time::Duration::from_millis(p.wait_ms).min(chibio_api::logs::MAX_LOG_WAIT);
+    if wait.is_zero() {
+        return Ok(Json(s.backend.sup().await?.logs(q, wait).await?));
+    }
+    // A long poll holds its connection's slot for the wait: a connection
+    // of its own, as the live stream's (crate::live).
+    let c = chibio_manager::api::AsyncControlClient::new(&s.control_socket);
+    Ok(Json(c.logs(q, wait).await?))
 }
 
 // --- supervisor -----------------------------------------------------------
