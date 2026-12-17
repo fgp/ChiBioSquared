@@ -1,5 +1,5 @@
-# Release: the Debian package for the device (docs/DEVELOPMENT.md, "Debian
-# package").
+# Release: the Debian package for the device and the OS image
+# (docs/DEVELOPMENT.md, "Debian package", "OS image").
 #
 # * A pushed tag v<version> (the [workspace.package] version of Cargo.toml,
 #   e.g. v0.9.0-alpha.1): builds chibiosq_<debian version>_armhf.deb, runs
@@ -7,6 +7,8 @@
 #   if missing; a pre-release when the version has a pre-release part).
 # * workflow_dispatch: the same build and lintian on the chosen branch, the
 #   .deb as a workflow artifact only (no release).
+# * Job image: the OS image from the .deb (only when the repository variable
+#   CHIBIO_BASE_IMAGE_URL is set; see the job).
 #
 # The tests run in ci.yml (also on the tag push); this workflow only builds.
 name: Release
@@ -86,3 +88,58 @@ jobs:
               --notes "Debian package for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)."
           fi
           gh release upload "$TAG" "$DEB" --clobber
+
+  # The OS image (deploy/build-image.sh; docs/DEVELOPMENT.md, "OS image"):
+  # the 2021 Chi.Bio OS image with the package. The base image is not in the
+  # repository: the job runs only when the repository variable
+  # CHIBIO_BASE_IMAGE_URL is set to a direct download link of
+  # ChiBio-OS-2021-06-18.img.xz (the script checks its sha256). About 250 MB
+  # (GitHub's limit per release asset: 2 GiB).
+  image:
+    needs: deb
+    if: vars.CHIBIO_BASE_IMAGE_URL != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+      - uses: actions/download-artifact@v4
+        with:
+          name: chibiosq-deb
+          path: dist
+      - name: Build the image
+        id: image
+        env:
+          BASE_URL: ${{ vars.CHIBIO_BASE_IMAGE_URL }}
+        run: |
+          deb=$(ls dist/chibiosq_*_armhf.deb)
+          img=$(sudo deploy/build-image.sh --deb "$deb" --base-url "$BASE_URL" --out dist --work "$RUNNER_TEMP/image")
+          echo "path=$img" >> "$GITHUB_OUTPUT"
+          cat "${img%.img.xz}.manifest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chibiosq-os-image
+          path: |
+            ${{ steps.image.outputs.path }}
+            ${{ steps.image.outputs.path }}.sha256
+          compression-level: 0
+          if-no-files-found: error
+      - name: Attach to the GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMG: ${{ steps.image.outputs.path }}
+        run: |
+          # The deb job created the release.
+          gh release upload "$TAG" "$IMG" "$IMG.sha256" --clobber
+          # The image's sources (GPL): a note in the release text, once.
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"OS image"*) ;; *)
+            gh release edit "$TAG" --notes "$body
+
+          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61, source: https://github.com/beagleboard/linux/tree/4.19.94-ti-r61; the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
+          esac

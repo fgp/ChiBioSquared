@@ -32,7 +32,7 @@ the web interface:
 
 The old (legacy) Python software and this software must never run at the
 same time; the two systemd units conflict on purpose, so starting one stops
-the other.
+the other. The OS image (section 8.5) contains no legacy software.
 
 ### 1.2 Concepts
 
@@ -1156,6 +1156,109 @@ the current experiment there and does not find the old one. `chibioctl`
 does not read this file; its commands that read the data directory directly
 (`--data-dir`) take `CHIBIO_DATA_DIR` from the environment
 (`export CHIBIO_DATA_DIR=...`).
+
+### 8.5 Installing from the OS image
+
+Each release also has a complete system image for the controller,
+`chibiosq-os-<version>.img.xz` (about 250 MB; a SHA-256 checksum file next to
+it). It is the Chi.Bio OS image of 2021 (BeagleBoard.org Debian 10 IoT,
+kernel 4.19.94-ti-r61) with these changes:
+
+* the Chi.Bio software installed (the package of section 8.2), starting at
+  boot, with the web interface on port 80 (`http://chibio.local/`);
+* no legacy software: neither its files nor a service for it;
+* none of the base image's other web servers and development tools: no
+  nginx, Cloud9 IDE, Node-RED, BoneScript or Node.js, no Python, no
+  compilers. What remains: the boot loader, the kernel and its device
+  tree overlays, the eMMC flasher and BeagleBoard's start-up scripts,
+  networking, SSH, the journal, apt, and some tools (`i2c-tools`, `curl`,
+  `nano`, `vim`, `sshfs`);
+* Debian 10 updated to its last release (2024, from archive.debian.org),
+  except the kernel (below);
+* no rsyslog: the logs are in the journal (`journalctl`). The image keeps
+  journald's defaults, which hold the journal in RAM only: the logs are lost
+  at a reboot. To keep them on the flash with a size cap, apply section 8.3
+  (steps 1 to 3; rsyslog is already gone);
+* host name `chibio` (section 8.6).
+
+*The image erases the controller.* It is an eMMC flasher: booted from an
+SD card, it copies itself to the BeagleBone's built-in flash (eMMC),
+replacing whatever system and data are there, then switches the board off.
+Copy your experiments off first (section 5.3).
+
+1. Write the image to a microSD card (4 GB or more), for example with
+   balenaEtcher (it reads the `.xz` directly) or
+   `xzcat chibiosq-os-<version>.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync`
+   (`/dev/sdX`: the card; check twice).
+2. Switch the controller off, insert the card, hold the boot button (S2,
+   next to the SD slot) and switch it on; release the button when the
+   LEDs start to flash.
+3. Flashing takes about 10 minutes; the four user LEDs light in a running
+   pattern. When it is done the board switches itself off (all LEDs off).
+4. Remove the card and switch the controller on. It boots from the eMMC.
+
+*First boot.* The first start takes a minute or two longer: the board
+creates new SSH host keys and a machine ID (the image contains neither, so
+each controller has its own). SSH clients that knew the controller before
+warn about the changed host key; remove the old entry
+(`ssh-keygen -R chibio.local`). The clock is right once the controller has
+reached an NTP server (section 6).
+
+*Logging in.* The image keeps the passwords of the 2021 Chi.Bio OS image:
+user `debian`, password `temppwd` (it may use `sudo`), and `root` with the
+password `root`; SSH accepts both. Change them at the first login (`passwd`;
+`sudo passwd root`), or better, put your SSH key into `~/.ssh/authorized_keys`
+and switch password logins off. Keep the controller on a trusted network
+in any case (section 2.1).
+
+*The kernel is held.* The controller needs its kernel, 4.19.94-ti-r61
+(BeagleBoard's kernel; source: <https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>):
+it carries I2C fixes that Debian 10's own kernels lack. The image therefore
+holds the kernel, boot and firmware packages (`apt-mark showhold` lists
+them), forbids installing any other kernel
+(`/etc/apt/preferences.d/chibiosq-kernel`), and has BeagleBoard's package
+repository (repos.rcn-ee.com, which offers newer kernels) switched off in
+`/etc/apt/sources.list`. `apt update && apt upgrade` is safe: it upgrades
+Debian 10 packages only. Don't remove the holds, don't switch the
+BeagleBoard repository on, and don't run BeagleBoard's
+`/opt/scripts/tools/update_kernel.sh`.
+
+*Sources.* The image contains free software under several licenses (the
+kernel and U-Boot under GPL-2.0, Debian's packages, the Chi.Bio software
+under GPL-3.0). `/usr/share/doc/chibiosq-os/SOURCES` on the controller says
+where the source of each part is; the license of each package is in
+`/usr/share/doc/<package>/copyright`.
+
+### 8.6 Networking
+
+The controller has two network connections; the image sets them up as
+follows (BeagleBoard's defaults):
+
+* *Ethernet (RJ45, `eth0`)*: a DHCP client. The network's DHCP server
+  assigns the address (a fixed address for the controller is set up
+  there, by its MAC address). eth0 is managed by connman, and only by
+  it (`/etc/network/interfaces` configures only the loopback interface). A
+  fixed address instead of DHCP:
+  `connmanctl services` (shows the service name, `ethernet_<mac>_cable`),
+  then `connmanctl config ethernet_<mac>_cable --ipv4 manual <address>
+  <netmask> <gateway> --nameservers <dns>`; back to DHCP with
+  `--ipv4 dhcp`.
+* *USB (the mini-USB port, to a PC)*: the board appears as a network
+  adapter and gives the PC an address by DHCP. The controller is
+  `192.168.7.2` (the PC gets 192.168.7.1; the RNDIS adapter, for Windows)
+  and `192.168.6.2` (the PC gets 192.168.6.1; the second adapter, for Linux
+  and macOS). BeagleBoard's start-up script sets it up, dnsmasq serves the
+  addresses; the settings are in `/etc/default/bb-boot`. connman leaves the
+  USB interfaces alone.
+
+*Finding the controller.* It announces itself by mDNS (Avahi) on all
+interfaces: `http://chibio.local/` opens the web interface, `ssh
+debian@chibio.local` logs in, and the web interface shows up as "Chi.Bio
+(chibio)" in DNS-SD/Bonjour browsers. With several controllers on one
+network, rename them (`sudo hostnamectl set-hostname chibio-2`, and the
+same name in `/etc/hosts`, then reboot); otherwise Avahi renames the second
+one to `chibio-2.local` by itself, and which one gets which name depends on
+the order they start in. Over USB, `http://192.168.7.2/` always works.
 
 ## 9. Troubleshooting
 
