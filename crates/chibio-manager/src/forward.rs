@@ -16,9 +16,15 @@
 //!   never wait behind a full ordinary one. Ordinary and urgent calls are
 //!   therefore not ordered against each other, and HAL output requests go
 //!   out with `seq` 0 (proposal 4.8).
-//! * **The deadline** is the caller's absolute one, unchanged; a request
-//!   whose deadline has passed when it reaches the manager (e.g. after it
-//!   sat in the socket of a stopped manager) is not forwarded.
+//! * **The deadline** is the caller's absolute one, unchanged. A `read` or
+//!   `mutate` request whose deadline has passed when it reaches the
+//!   manager (e.g. after it sat in the socket of a stopped manager) is not
+//!   forwarded. An `always` or `safety` request (a switch-off) is never
+//!   dropped for its deadline (rpc-methods.md, "Kind"): it is forwarded
+//!   late, its waits for a slot and for the connection lasting at least
+//!   [`LATE_SEND`], on a task of its own, so a caller that gives up and
+//!   cancels its tarpc request does not cancel it: the caller has given up
+//!   on the answer, not on the effect.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -35,6 +41,10 @@ use tokio::sync::Semaphore;
 
 /// Most ordinary requests in flight per target.
 pub const MAX_IN_FLIGHT_PER_TARGET: usize = 30;
+
+/// How long the manager tries to send an `always` or `safety` request
+/// (waiting for a slot, connecting) at least, even past its deadline.
+pub const LATE_SEND: std::time::Duration = chibio_cq::client::CONNECT_TIMEOUT;
 
 /// The reactor's calls that take the urgent lane (rpc-methods.md,
 /// "Manager", forwarded): session releases and stops.
@@ -105,6 +115,16 @@ impl Target {
     }
 }
 
+/// Why a request did not get an answer from the target.
+enum Fail {
+    /// No slot on the ordinary connection until the send-by time.
+    NoSlot,
+    /// No connection until the send-by time.
+    ConnectTimeout,
+    /// From the command queue (connecting, sending or the reply).
+    Cq(CqError),
+}
+
 /// A lazily connected, reconnecting [`CqMux`] connection. A connection
 /// that ended is replaced at the next call; a call is never repeated.
 struct CqLink {
@@ -120,49 +140,28 @@ impl CqLink {
         CqLink { path, hello, conn: tokio::sync::Mutex::new(None) }
     }
 
-    /// The connection, (re)established if there is none or it ended.
-    /// Waiting for it counts against the call's deadline.
-    async fn mux<E: TransportError>(&self, method: &'static str, deadline: MonoNs) -> Result<Arc<CqMux>, E> {
-        let until = tokio::time::Instant::now() + deadline.remaining();
-        let timeout = || E::timeout(format!("{method}: connecting to {} timed out", self.path.display()));
-        let mut conn = tokio::time::timeout_at(until, self.conn.lock()).await.map_err(|_| timeout())?;
+    /// The connection, (re)established if there is none or it ended,
+    /// waiting until `send_by` at most.
+    async fn mux(&self, send_by: MonoNs) -> Result<Arc<CqMux>, Fail> {
+        let until = tokio::time::Instant::now() + send_by.remaining();
+        let mut conn = tokio::time::timeout_at(until, self.conn.lock()).await.map_err(|_| Fail::ConnectTimeout)?;
         if let Some(m) = conn.as_ref().filter(|m| !m.is_closed()) {
             return Ok(m.clone());
         }
         *conn = None;
         let m = tokio::time::timeout_at(until, CqMux::connect(&self.path, &self.hello))
             .await
-            .map_err(|_| timeout())?
-            .map_err(|error| CqCallError::<E>::Transport { method, error }.into_domain())?;
+            .map_err(|_| Fail::ConnectTimeout)?
+            .map_err(Fail::Cq)?;
         let m = Arc::new(m);
         *conn = Some(m.clone());
         Ok(m)
     }
 
-    async fn call<Req, T, E>(&self, method: &'static str, command: u16, req: &Req, deadline: MonoNs) -> Result<T, E>
-    where
-        Req: serde::Serialize,
-        T: serde::de::DeserializeOwned,
-        E: TransportError + ArgumentError + serde::de::DeserializeOwned,
-    {
-        let body =
-            chibio_cq::encode(req).map_err(|e| CqCallError::<E>::Codec { method, detail: e.to_string() }.into_domain())?;
-        if body.len() > chibio_cq::MAX_REQUEST_BODY {
-            return Err(E::invalid_argument(format!(
-                "{method}: the request is too large ({} bytes encoded, at most {})",
-                body.len(),
-                chibio_cq::MAX_REQUEST_BODY
-            )));
-        }
-        let mux = self.mux::<E>(method, deadline).await?;
-        match mux.call(command, &body, deadline).await {
-            Ok(b) => chibio_cq::decode(&b)
-                .map_err(|e| CqCallError::<E>::Codec { method, detail: format!("reply: {e}") }.into_domain()),
-            Err(CqError::Domain(b)) => Err(chibio_cq::decode::<E>(&b).unwrap_or_else(|e| {
-                CqCallError::<E>::Codec { method, detail: format!("domain error: {e}") }.into_domain()
-            })),
-            Err(error) => Err(CqCallError::<E>::Transport { method, error }.into_domain()),
-        }
+    /// One call carrying `deadline`; connecting may take until `send_by`.
+    async fn call(&self, command: u16, body: &[u8], deadline: MonoNs, send_by: MonoNs) -> Result<Vec<u8>, Fail> {
+        let mux = self.mux(send_by).await?;
+        mux.call(command, body, deadline).await.map_err(Fail::Cq)
     }
 }
 
@@ -171,6 +170,22 @@ struct Links {
     ordinary: CqLink,
     urgent: CqLink,
     limit: Arc<Semaphore>,
+}
+
+impl Links {
+    /// Sends `body` on the lane and waits for the answer.
+    async fn send(&self, urgent: bool, command: u16, body: &[u8], deadline: MonoNs, send_by: MonoNs) -> Result<Vec<u8>, Fail> {
+        if urgent {
+            return self.urgent.call(command, body, deadline, send_by).await;
+        }
+        let permit = match tokio::time::timeout(send_by.remaining(), self.limit.clone().acquire_owned()).await {
+            Ok(p) => p.expect("the semaphore is never closed"),
+            Err(_) => return Err(Fail::NoSlot),
+        };
+        let r = self.ordinary.call(command, body, deadline, send_by).await;
+        drop(permit);
+        r
+    }
 }
 
 /// The cq side of the manager: every forwarded call goes through
@@ -206,7 +221,9 @@ impl Forwarder {
     }
 
     /// Forwards one call (command `id`, request `req`) to `target`, on the
-    /// urgent lane if `urgent`, with the absolute `deadline`.
+    /// urgent lane if `urgent`, with the absolute `deadline`, as a request
+    /// that expires (`read`, `mutate`). The manager's own calls, whose
+    /// deadlines it has just set, go through here.
     pub async fn call<Req, T, E>(
         &self,
         target: Target,
@@ -221,23 +238,62 @@ impl Forwarder {
         T: serde::de::DeserializeOwned,
         E: TransportError + ArgumentError + serde::de::DeserializeOwned,
     {
-        if deadline.has_passed() {
+        self.call_kind(target, method, id, MethodKind::Mutate, urgent, req, deadline).await
+    }
+
+    /// Like [`Forwarder::call`], for a request of `kind`. An `always` or
+    /// `safety` request is forwarded even when its deadline has passed, and
+    /// on a task of its own: a caller that gives up (tarpc cancels the
+    /// served request) does not cancel it (see the module documentation).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_kind<Req, T, E>(
+        &self,
+        target: Target,
+        method: &'static str,
+        id: u16,
+        kind: MethodKind,
+        urgent: bool,
+        req: &Req,
+        deadline: MonoNs,
+    ) -> Result<T, E>
+    where
+        Req: serde::Serialize,
+        T: serde::de::DeserializeOwned,
+        E: TransportError + ArgumentError + serde::de::DeserializeOwned,
+    {
+        let expires = matches!(kind, MethodKind::Read | MethodKind::Mutate);
+        if expires && deadline.has_passed() {
             return Err(E::timeout(format!("{method}: the deadline passed before the manager could forward it")));
         }
-        let links = self.links(&target);
-        if urgent {
-            return links.urgent.call(method, id, req, deadline).await;
+        let body =
+            chibio_cq::encode(req).map_err(|e| CqCallError::<E>::Codec { method, detail: e.to_string() }.into_domain())?;
+        if body.len() > chibio_cq::MAX_REQUEST_BODY {
+            return Err(E::invalid_argument(format!(
+                "{method}: the request is too large ({} bytes encoded, at most {})",
+                body.len(),
+                chibio_cq::MAX_REQUEST_BODY
+            )));
         }
-        let permit = match tokio::time::timeout(deadline.remaining(), links.limit.clone().acquire_owned()).await {
-            Ok(p) => p.expect("the semaphore is never closed"),
-            Err(_) => {
-                return Err(E::timeout(format!(
-                    "{method}: {MAX_IN_FLIGHT_PER_TARGET} requests to {target} in flight until the deadline"
-                )));
-            }
+        let links = self.links(&target);
+        let answer = if expires {
+            links.send(urgent, id, &body, deadline, deadline).await
+        } else {
+            // Until when the manager tries to get the request out.
+            let send_by = deadline.max(MonoNs::after(LATE_SEND));
+            let task = tokio::spawn(async move { links.send(urgent, id, &body, deadline, send_by).await });
+            task.await.unwrap_or_else(|e| Err(Fail::Cq(CqError::Unavailable(format!("the forwarding task failed: {e}")))))
         };
-        let r = links.ordinary.call(method, id, req, deadline).await;
-        drop(permit);
-        r
+        match answer {
+            Ok(b) => chibio_cq::decode(&b)
+                .map_err(|e| CqCallError::<E>::Codec { method, detail: format!("reply: {e}") }.into_domain()),
+            Err(Fail::Cq(CqError::Domain(b))) => Err(chibio_cq::decode::<E>(&b).unwrap_or_else(|e| {
+                CqCallError::<E>::Codec { method, detail: format!("domain error: {e}") }.into_domain()
+            })),
+            Err(Fail::Cq(error)) => Err(CqCallError::<E>::Transport { method, error }.into_domain()),
+            Err(Fail::NoSlot) => Err(E::timeout(format!(
+                "{method}: {MAX_IN_FLIGHT_PER_TARGET} requests to {target} in flight until the deadline"
+            ))),
+            Err(Fail::ConnectTimeout) => Err(E::timeout(format!("{method}: connecting to {target} timed out"))),
+        }
     }
 }

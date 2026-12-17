@@ -300,7 +300,12 @@ requests per tarpc connection are in flight (the excess is rejected at
 once); the manager sends at most 30 ordinary requests per target on to the
 command queue (a request waits for its turn until its deadline), and
 switch-offs and the reactor's session releases and stops use a connection
-of their own, so they never wait behind a full one. The services are only
+of their own, so they never wait behind a full one. The manager applies
+the kinds below too: it does not forward a `read` or `mutate` request
+whose deadline has passed (e.g. one that sat in a stopped manager's
+socket), but forwards `always` and `safety` requests even late (trying
+for at least 1 s to get them out, and on a task of its own, so a caller
+that gives up does not cancel them). The services are only
 callable from Rust; debugging and scripting from a shell go through
 `chibioctl` (`--json` for machine-readable output).
 

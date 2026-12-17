@@ -368,7 +368,9 @@ experiment. A method that needs a current experiment and finds none
 answers `NoExperiment`.
 
 **Forwarded** (one generic function per service, tarpc to cq;
-switch-offs and the reactor's stops on the urgent lane, 6.1):
+switch-offs and the reactor's stops on the urgent lane, 6.1; a `read` or
+`mutate` request whose deadline has passed is not forwarded, `always` and
+`safety` requests are forwarded even late):
 
 * `hal.json.sock`: every HAL method but `health` (the supervisor's
   only), signatures and deadlines as in the HAL table; `hal_info`

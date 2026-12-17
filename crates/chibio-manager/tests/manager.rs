@@ -171,21 +171,22 @@ fn in_flight_limit_and_the_urgent_lane() {
     assert_eq!(client.manual_keepalive(m0(), ManualSession::new("s").unwrap()).unwrap(), vec!["heater".to_string()]);
     assert!(t.elapsed() < Duration::from_secs(1), "urgent call took {:?}", t.elapsed());
 
-    // An ordinary call that cannot get a slot before its deadline times out.
+    // An ordinary `mutate` call that cannot get a slot before its deadline
+    // times out, and is never sent.
     let short = client.with_deadline(Duration::from_millis(300));
-    let r = short.set_value(m0(), "var/expired".into(), PlainValue::Int(2));
+    let r = short.manual_set(m0(), ManualSession::new("expired").unwrap(), vn("hw.heater.duty"), Value::Float(0.2));
     assert!(matches!(r, Err(ControlError::Timeout { .. })), "{r:?}");
 
     for c in calls {
         c.join().unwrap().unwrap();
     }
     assert_eq!(m.forwarder().in_flight(&target), 0);
-    assert!(!rc.beh.calls().iter().any(|c| c.contains("var/expired")), "the expired call never reached the reactor");
+    assert!(!rc.beh.calls().iter().any(|c| c.starts_with("manual_set")), "the expired call never reached the reactor");
 }
 
 /// The manager stopped (`SIGSTOP`) with a `manual_set` in its socket: the
 /// request expires there and never reaches the reactor once the manager
-/// runs again.
+/// runs again. Switch-offs and `always` calls are forwarded late instead.
 #[test]
 fn a_request_expires_in_a_stopped_manager() {
     let h = Harness::new();
@@ -230,7 +231,39 @@ fn a_request_expires_in_a_stopped_manager() {
     assert!(!rc.beh.calls().iter().any(|c| c.starts_with("manual_set")), "{:?}", rc.beh.calls());
 
     // The manager serves again.
-    assert_eq!(client.manual_set(m0(), sess, vn("hw.heater.duty"), Value::Float(0.3)).unwrap(), Value::Float(0.3));
+    assert_eq!(client.manual_set(m0(), sess.clone(), vn("hw.heater.duty"), Value::Float(0.3)).unwrap(), Value::Float(0.3));
+
+    // A switch-off (`release_manual`, urgent lane) and an `always` call
+    // (`set_value`, ordinary lane) that expire in the stopped manager are
+    // forwarded all the same once it runs again: they are never dropped.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    wait_for("the manager stopped", Duration::from_secs(10), || all_threads_stopped(pid));
+    let late: Vec<_> = [0, 1]
+        .into_iter()
+        .map(|i| {
+            let c = client.with_deadline(Duration::from_millis(300));
+            let s = sess.clone();
+            std::thread::spawn(move || {
+                if i == 0 {
+                    c.release_manual(m0(), s, "heater".into()).map(|_| ())
+                } else {
+                    c.set_value(m0(), "var/late".into(), PlainValue::Int(1)).map(|_| ())
+                }
+            })
+        })
+        .collect();
+    // Past the callers' own give-up time (deadline + tarpc's grace): they
+    // have cancelled their requests by now.
+    std::thread::sleep(Duration::from_millis(1500));
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    for t in late {
+        let r = t.join().unwrap();
+        assert!(matches!(r, Err(ControlError::Timeout { .. })), "the caller gave up: {r:?}");
+    }
+    wait_for("the late calls at the reactor", Duration::from_secs(5), || {
+        let calls = rc.beh.calls();
+        calls.iter().any(|c| c == "release_manual s heater") && calls.iter().any(|c| c.contains("var/late"))
+    });
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let status = child.0.wait().unwrap();
     assert!(status.success(), "{status:?}");

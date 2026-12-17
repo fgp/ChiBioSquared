@@ -229,18 +229,21 @@ pub(crate) use fwd_request;
 macro_rules! fwd_body {
     (hal; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {{
         let req = $crate::api::fwd_request!(hal_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(hal_wire::$name::kind(&req), hal_wire::$name::NAME, &[]);
-        $s.fwd.call(Target::Hal, hal_wire::$name::NAME, hal_wire::$name::ID, urgent, &req, $d).await
+        let kind = hal_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, hal_wire::$name::NAME, &[]);
+        $s.fwd.call_kind(Target::Hal, hal_wire::$name::NAME, hal_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (supervisor; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {{
         let req = $crate::api::fwd_request!(supervisor_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(supervisor_wire::$name::kind(&req), supervisor_wire::$name::NAME, &[]);
-        $s.fwd.call(Target::Supervisor, supervisor_wire::$name::NAME, supervisor_wire::$name::ID, urgent, &req, $d).await
+        let kind = supervisor_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, supervisor_wire::$name::NAME, &[]);
+        $s.fwd.call_kind(Target::Supervisor, supervisor_wire::$name::NAME, supervisor_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (reactor; $s:ident, $d:ident, $name:ident, [$dev:ident $(, $a:ident)*], $at:tt) => {{
         let req = $crate::api::fwd_request!(reactor_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(reactor_wire::$name::kind(&req), reactor_wire::$name::NAME, REACTOR_URGENT);
-        $s.fwd.call(Target::Reactor($dev), reactor_wire::$name::NAME, reactor_wire::$name::ID, urgent, &req, $d).await
+        let kind = reactor_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, reactor_wire::$name::NAME, REACTOR_URGENT);
+        $s.fwd.call_kind(Target::Reactor($dev), reactor_wire::$name::NAME, reactor_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (local; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {
         $s.local.$name($d, $($a),*).await
