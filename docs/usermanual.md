@@ -1099,6 +1099,3 @@ Known limitations (the full list is in [openissues.md](openissues.md)):
 * The IR sensor of some reactors is noisy (about 1 C jumps); the thermostat
   is built to cope with that.
 * The web interface cannot set `hw.led_v.scale`.
-* After a new experiment starts while the status of a reactor could not be
-  read at that moment, the charts of that reactor may show the old
-  experiment's last values for a short while.

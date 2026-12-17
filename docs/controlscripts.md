@@ -1879,5 +1879,5 @@ run for its sequence.
 **On the device.** Only after the script behaves on the simulator, and
 only within the rules for the lab hardware: targets of at most 37 °C, stirring at 0.5, pumps for a few seconds with
 the tubing unconnected ([DEVELOPMENT.md](DEVELOPMENT.md), "Running tests
-on the device"). `chibioctl` enforces these limits for the commands that
-drive outputs.
+on the device"). Nothing in the software enforces these limits: they are
+the tester's job.
