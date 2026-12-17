@@ -1324,7 +1324,9 @@ there is no leave.
 4. join the chosen devices whose reactors are present (6.4); the others
    join when their reactor appears.
 
-`create_experiment` answers after step 3; the joins run in the
+`create_experiment` answers after step 3; if `open_experiment` fails,
+the create fails and the pointer is cleared again (the folder is left
+half-created, for the user to delete). The joins run in the
 background, their errors in each reactor's status and the device's join
 status (6.4).
 
@@ -1336,10 +1338,12 @@ stopped only at the end.
 **End**, in this order:
 1. write an "ending" mark into the database; from now on no reactor is
    joined to this experiment;
-2. `stop` the reactor of every device (each sends its final values and a
-   commit checkpoint with `sync`). A device whose `stop` fails gets
-   `restart_reactor` (the supervisor's), which brings it back `idle`;
-   the end goes on;
+2. `stop` the reactor of every member, and of every other device present
+   (each sends its final values and a commit checkpoint with `sync`). A
+   device whose `stop` fails gets `restart_reactor` (the supervisor's),
+   which brings it back `idle`; if that fails too, or the reactor can't
+   be reached, it is logged and its next join sequence stops it (it runs
+   an experiment that is no longer current). The end goes on;
 3. `flush` at the datalogger, so those final states are committed. A
    `flush` answered `Unavailable` (database busy, datalogger down or
    stopping) is sent again each second until the call's deadline; if it
@@ -1359,16 +1363,14 @@ lists experiments:
 * *half-ended:* an experiment with the "ending" mark and no end, or with
   an end that is still current.
 
-`experiments()` marks them, and the UI offers `cleanup(experiment, finish
-| discard)`:
-* *finish* completes the cut-off operation: steps 2–4 of create (refused
-  while another experiment is current), or the remaining steps of end,
-  all repeatable;
-* *discard* deletes a half-created experiment. A half-ended one holds
-  data, so it can only be finished, then deleted normally.
+`experiments()` marks them, and the user decides:
+* a half-created experiment is deleted (`delete_experiment`);
+* a half-ended one is still current: `end_experiment` again runs the
+  remaining steps of the end, all repeatable. It holds data, so it can
+  only be ended, then deleted normally.
 
 Nothing is repaired automatically. Reactors still running a half-ended
-experiment go on until the user finishes it.
+experiment go on until the user ends it.
 
 ### 6.3 Scripts
 
@@ -1514,7 +1516,7 @@ doesn't use it. Its help text and the docs say so.
 
 The client calls are listed in rpc-methods.md (manager, "Its tarpc API
 to clients"): lifecycle (`create_experiment`, `end_experiment`,
-`add_device`, `cleanup`, `delete_experiment`,
+`add_device`, `delete_experiment`,
 `set_notes`, `set_name`), queries (`sysconfig`, `scripts`,
 `experiment_scripts`, `experiment_config`, `validate_config`,
 `experiments`, `experiment`, `current_experiment`, `experiment_state`,
@@ -1963,7 +1965,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 | a reactor dies while `loaded` or mid-resume | — | restarted `idle`; joined and resumed afresh |
 | the HAL dies or hangs | outputs off through the watchdog and lease expiry | the supervisor restarts it; the reactors recover as for any HAL restart |
 | the supervisor dies | every child shuts down through the pipe; the HAL switches off and the reactors lose power (accepted, 7) | the whole stack restarts; the manager's ping brings the presence; every member reactor resumes from its stored state |
-| the manager dies or hangs | outside cut off; no create, end or resume; running reactors go on | the supervisor restarts it (non-RT: by exit or the long timeout of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
+| the manager dies or hangs | outside cut off; no create, end or resume; running reactors go on | the supervisor restarts it (non-RT: by exit or the long timeout of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
 | a reactor restarts while the manager is down | it stays `idle` (accepted) | the notice is retried each second; joined after the manager's start |
 | the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes and ends wait (`flush` retried); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; each reactor's coordinator (and the supervisor's process watcher) is woken by `cq-dispatch` on its connection's `EPOLLRDHUP`, reconnects (about once a second while the datalogger is down) and re-sends the whole keyed view blocking, then a checkpoint; other threads reconnect with their own keys at their next send; the manager's live state for a device is rebuilt from its checkpoints; nothing stored for a device before its coordinator's first checkpoint, `flush` reports it and the manager resumes from what is stored |
 | a reactor's live send hits `EAGAIN` (the datalogger far behind), or the datalogger is down | the send is lost and that thread's connection closed; values not queued (the next full state carries them), events kept up to their cap, new ones beyond it dropped and counted | that thread's next send reconnects (at most about once a second; a failed connect is a quick error) and sends a `records_lost` event with the count if it dropped any, its full state with its kept removals (blocking), its own update, its kept events, then a checkpoint; the reactor's other threads go on sending on their own connections |
@@ -2442,7 +2444,7 @@ and WP7.
   with the header is at most `MAX_MESSAGE`; slices and chunks with the
   largest entry; relayed items from the largest incoming messages; the
   table in 4.2 is updated with the measured sizes.
-* Half-created and half-ended detection; `cleanup(finish | discard)`.
+* Half-created and half-ended detection (deleted, or ended again, by the user).
 * The supervisor loses SQLite, Rhai and its lifecycle code; measure its
   binary size and RSS before and after.
 * Tests:
@@ -2456,13 +2458,13 @@ and WP7.
     alone;
   - the manager killed after each step of create and of end: the next
     start finds and marks the experiment, joins nothing for a half-ended
-    one, and both clean-up actions work;
+    one; a half-created one can be deleted, a half-ended one ended again;
   - an end whose `stop` fails for one device: `restart_reactor`, the
     device comes back `idle`, the end completes;
   - `add_device` of a device that is already a member is refused;
   - the datalogger busy at an end's `flush`: retried each second, the
     end completes once it answers; still failing at the deadline: the
-    experiment is half-ended and `cleanup(finish)` completes it;
+    experiment is half-ended and `end_experiment` again completes it;
   - presence lost while the manager is down: a reactor restarted
     meanwhile is joined after the manager's start ping;
   - a late device: joined as a first start when its reactor appears;

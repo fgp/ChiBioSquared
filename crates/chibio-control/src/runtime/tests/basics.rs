@@ -129,10 +129,12 @@ fn write_checks_become_script_errors() {
     let src: String = cases
         .iter()
         .enumerate()
-        .map(|(i, (code, _))| format!("fn h{i}(info) {{ {code} }}\non(after({i}.0), \"h{i}\");\n"))
+        .map(|(i, (code, _))| format!("fn h{i}(info) {{ {code} }}\n"))
         .collect();
+    let go: String = (0..cases.len()).map(|i| format!("on(after({i}.0), \"h{i}\"); ")).collect();
     let src = format!(
-        "own([\"heater\"]);\nexport(\"mode\", #{{ direction: \"input\", default: \"a\" }});\nstate.n = 0;\nstate.f = 0;\n{src}"
+        "own([\"heater\"]);\nexport(\"mode\", #{{ direction: \"input\", default: \"a\" }});\nstate.n = 0;\nstate.f = 0;\n\
+         on(lifecycle(started), \"kickoff\");\nfn kickoff(info) {{ {go} }}\n{src}"
     );
     let h2 = harness();
     h2.set_api("hw.stir.level", 0.5);
@@ -324,11 +326,12 @@ fn a_long_run_blocks_only_its_own_script() {
 }
 
 #[test]
-fn after_one_shots_top_level_and_chained() {
+fn after_one_shots_chained() {
     let h = harness();
     h.run(&[(
         "c",
-        r#"on(after(5.0), "step1");
+        r#"on(lifecycle(started), "kickoff");
+           fn kickoff(info) { on(after(5.0), "step1"); }
            state.t = [];
            fn step1(info) { state.t.push(now()); on(after(3.0), "step2"); }
            fn step2(info) { state.t.push(now()); if state.t.len() < 4 { on(after(1.0), "step2"); } }"#,
@@ -338,8 +341,12 @@ fn after_one_shots_top_level_and_chained() {
     assert!(h.status("c").timers.is_empty());
     // on(every) inside a handler is an error.
     let h = harness();
-    h.run(&[("c", r#"on(after(0.0), "x"); fn x(info) { on(every(5.0), "x"); }"#)]);
+    h.run(&[("c", r#"on(lifecycle(started), "x"); fn x(info) { on(every(5.0), "x"); }"#)]);
     assert!(h.errors("c")[0].contains("only allowed at the top level"));
+    // A one-shot at the top level is an error (it would be re-armed or lost
+    // at a restart).
+    let e = harness().load(&[("c", r#"on(after(5.0), "x"); fn x(info) {}"#)]).unwrap_err();
+    assert!(e.to_string().contains("not allowed at the top level"), "{e}");
 }
 
 #[test]

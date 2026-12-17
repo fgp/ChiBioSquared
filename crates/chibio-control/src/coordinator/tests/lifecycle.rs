@@ -202,6 +202,42 @@ fn bad_scripts_are_refused_without_side_effects() {
     assert!(!live_state(&rig).contains_key("status/join_error"));
 }
 
+/// A first start switches the join's scripts on (check, enabled) before
+/// the join's commit, which carries `run/joined`; a refusal (here: an
+/// error in `enabled`) fails the `run`, the reactor goes back to `Idle`
+/// with the error, and nothing is committed as joined.
+#[test]
+fn a_first_start_counts_once_its_switch_ons_ran_and_it_is_committed() {
+    const EN: &str = r#"
+export("fail", #{ direction: "input", default: true });
+persist.n = 0;
+on(lifecycle(enabled), "en");
+fn en(info) { persist.n += 1; if en.fail { throw "not now"; } }
+"#;
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    let req = rig.join_request(rig.scripts(&[("en", EN)]), &["en"]);
+    let generation = req.generation;
+    c.join(req).unwrap();
+    let r = c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0 });
+    assert!(matches!(&r, Err(ControlError::Script { message, .. }) if message.contains("not now")), "{r:?}");
+    assert_eq!(phase(&c), LifecyclePhase::Idle);
+    let st = live_state(&rig);
+    assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("not now")), "{st:?}");
+    assert!(!db_state(&rig).contains_key(chibio_api::stream::keys::RUN_JOINED));
+    assert!(events(&db_records(&rig), "joined").is_empty());
+
+    // The script fixed (its default changed): the join goes through.
+    let fixed = EN.replace("default: true", "default: false");
+    rig.join_and_run(&c, rig.scripts(&[("en", &fixed)]), &["en"]);
+    assert_eq!(phase(&c), LifecyclePhase::Running);
+    let st = db_state(&rig);
+    assert!(st.contains_key(chibio_api::stream::keys::RUN_JOINED), "{st:?}");
+    assert!(st.contains_key("run/active/en"), "{st:?}");
+    assert!(matches!(st.get("script/en/n"), Some(PlainValue::Int(1)) | Some(PlainValue::Float(1.0))), "{st:?}");
+    assert_eq!(events(&db_records(&rig), "joined").len(), 1);
+}
+
 /// Activation is refused when a resource has another owner; the owner is
 /// named. `manual` yields.
 #[test]

@@ -30,7 +30,7 @@
 //!   `create_experiment` refused without / accepted with a confirmation, the
 //!   confirmation survives a supervisor restart, NTP takes over; a deleted
 //!   `current_experiment.json` leaves the experiment half-created, which
-//!   `cleanup(finish)` makes current again.
+//!   the user deletes.
 //!
 //! The binaries of other packages are built on demand (`cargo build`).
 //! Records are read from the experiment database, as the web does; the
@@ -43,7 +43,7 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    CleanupAction, ControlError, ControlService, CreateExperiment, ExperimentCondition, ExportRequest, LifecyclePhase,
+    ControlError, ControlService, CreateExperiment, ExperimentCondition, ExportRequest, LifecyclePhase,
     MemberSpec, ReactorControl, RunConfig, ScriptSpec,
 };
 use chibio_api::stream::PlainValue;
@@ -1004,8 +1004,8 @@ fn clock_trust_and_a_lost_pointer() {
     ));
 
     // The confirmation survives a supervisor restart (same boot). A deleted
-    // pointer isn't repaired: the experiment is half-created, and
-    // cleanup(finish) makes it current again.
+    // pointer isn't repaired: the experiment is half-created; delete covers
+    // it.
     st.stop();
     std::fs::remove_file(st.data.join("state/current_experiment.json")).unwrap();
     st.start();
@@ -1015,10 +1015,11 @@ fn clock_trust_and_a_lost_pointer() {
     let ctl = wait_for("the manager", Duration::from_secs(20), || ctl.experiments().ok().map(|_| ctl.clone()));
     assert!(ctl.current_experiment().unwrap().is_none());
     assert_eq!(ctl.experiments().unwrap()[0].condition, ExperimentCondition::HalfCreated);
-    let cur = st.control_long().cleanup(e.file.folder.clone(), CleanupAction::Finish).unwrap();
+    assert_eq!(ctl.experiments().unwrap()[0].info.file.notes, "first notes");
+    ctl.delete_experiment(e.file.folder.clone()).unwrap();
+    assert!(ctl.experiments().unwrap().is_empty());
+    let cur = st.control_long().create_experiment(create("clock test 2", None)).unwrap();
     assert!(cur.current);
-    assert_eq!(cur.file.notes, "first notes");
-    assert_eq!(cur.file.default_config, Some(chibio_api::control::RunConfig::standard()));
     assert!(st.data.join("state/current_experiment.json").is_file());
 
     // NTP takes over.

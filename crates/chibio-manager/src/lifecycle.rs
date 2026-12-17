@@ -4,17 +4,21 @@
 //! * **Create** builds the experiment in a temporary folder (database,
 //!   copy of the library, members), renames it into place, sets the
 //!   pointer, opens it in the datalogger and answers; the joins run in the
-//!   background, per device.
-//! * **End**: the "ending" mark; `stop` to every reactor in the experiment
-//!   (a failing one is restarted by the supervisor and comes back idle);
-//!   `flush`, again each second while the datalogger is unavailable, up to
-//!   the caller's deadline; the end written; `close_experiment` (its own
-//!   deadline, `LONG`: a large database on slow flash); the pointer
-//!   cleared. A step that fails leaves the experiment half-ended;
-//!   `cleanup(finish)` runs the same steps again (each is idempotent).
+//!   background, per device. If the datalogger can't open it, the create
+//!   fails and the pointer is cleared again (the folder stays,
+//!   `half_created`: delete it).
+//! * **End**: the "ending" mark; `stop` to every member and every other
+//!   reactor present (a failing one is restarted by the supervisor and
+//!   comes back idle; one that can't be reached is stopped by its next join
+//!   sequence); `flush`, again each second while the datalogger is
+//!   unavailable, up to the caller's deadline; the end written;
+//!   `close_experiment` (its own deadline, `LONG`: a large database on
+//!   slow flash); the pointer cleared. A step that fails leaves the
+//!   experiment half-ended (still current); ending it again runs the same
+//!   steps (each is idempotent).
 //! * **Nothing is repaired automatically.** [`Lifecycle::experiments`]
 //!   marks every experiment `complete`, `current`, `half_created` or
-//!   `half_ended`; the user decides with `cleanup`.
+//!   `half_ended`; the user ends or deletes it.
 //! * **Joins** ([`Lifecycle::kick`]): one task per device runs the
 //!   sequence of 6.4 at each presence notice, one sequence per device at a
 //!   time; a notice meanwhile asks again afterwards. A failure is retried
@@ -22,6 +26,16 @@
 //!   notice; unlimited); a script error waits for the next notice; a gone
 //!   reactor stops the work on its device. The join status is kept per
 //!   device ([`Lifecycle::join_status`]).
+//! * **A join counts once it is committed** (docs/controlscripts.md,
+//!   "Lifecycle events"): the reactor's first start switches its scripts on
+//!   and commits the join with `run/joined`, one-way. The manager confirms
+//!   it with a `flush`: a failed flush fails the join (the reactor is
+//!   restarted, it comes back idle; the next sequence starts it afresh
+//!   unless the join was committed after all). A stored state without
+//!   `run/joined` is no join: the reactor starts afresh, running
+//!   `lifecycle(check)` and `lifecycle(enabled)` again. A reactor found
+//!   running whose join this manager has not confirmed yet (after a
+//!   restart of the manager) is confirmed the same way.
 //!
 //! Lifecycle operations are serialised (`op`) and each runs in a task of
 //! its own: a caller that gives up (its deadline, a closed connection)
@@ -33,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chibio_api::control::{
-    CleanupAction, ConfigCheck, ConfigIssue, ControlError, ControlResult, CreateExperiment, ExperimentCondition,
+    ConfigCheck, ConfigIssue, ControlError, ControlResult, CreateExperiment, ExperimentCondition,
     ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest, ExportResult, JoinRequest,
     LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow,
 };
@@ -109,6 +123,8 @@ struct DeviceJoin {
     /// Held while a sequence runs; the end takes it to wait for one.
     seq: tokio::sync::Mutex<()>,
     status: Mutex<JoinStatus>,
+    /// The generation whose join this manager confirmed (committed).
+    confirmed: Mutex<Option<u64>>,
 }
 
 /// How a join sequence failed.
@@ -226,7 +242,7 @@ pub struct Lifecycle {
     /// `run/continue_exp`).
     boot_id: String,
     timing: Timing,
-    /// Serialises create, end, `add_device`, cleanup and delete.
+    /// Serialises create, end, `add_device` and delete.
     op: tokio::sync::Mutex<()>,
     devices: Mutex<BTreeMap<DeviceId, Arc<DeviceJoin>>>,
     /// The manager's keys (`manager/…`) go there.
@@ -632,11 +648,23 @@ impl Lifecycle {
                 Ok(e)
             })
             .await?;
-            tracing::info!(folder = %exp.folder, name = %exp.name, members = exp.devices.len(), "experiment created");
             if let Err(e) = me.open_in_datalogger(&exp.folder).await {
-                // The datalogger opens the pointer's experiment at its start.
-                tracing::warn!(folder = %exp.folder, "open_experiment: {e}");
+                // Without the datalogger nothing of the experiment would be
+                // recorded: the create fails, the pointer goes (the folder
+                // stays, half-created, for the user to delete).
+                tracing::warn!(folder = %exp.folder, "open_experiment: {e}; the create fails");
+                let store = me.store.clone();
+                if let Err(c) = blocking(move || store.clear_current().map_err(io_err)).await {
+                    tracing::error!(folder = %exp.folder, "clearing the pointer after a failed create: {c}");
+                }
+                return Err(ControlError::Unavailable {
+                    message: format!(
+                        "the datalogger could not open the experiment ({e}); it is left half-created in {}: delete it and create it again",
+                        exp.folder
+                    ),
+                });
             }
+            tracing::info!(folder = %exp.folder, name = %exp.name, members = exp.devices.len(), "experiment created");
             for d in &exp.devices {
                 me.kick(d);
             }
@@ -680,27 +708,30 @@ impl Lifecycle {
         .await
     }
 
-    /// The steps of the end, each idempotent (the end and
-    /// `cleanup(finish)` of a half-ended experiment).
+    /// The steps of the end, each idempotent (the end of a half-ended
+    /// experiment runs them again).
     async fn finish_end(self: &Arc<Self>, folder: &str, deadline: MonoNs) -> ControlResult<ExperimentInfo> {
         tracing::info!(%folder, "ending the experiment");
         // 1. The ending mark: no join from now on.
         let (store, f, at) = (self.store.clone(), folder.to_string(), self.clock.wall());
         blocking(move || store.set_ending(&f, at).map_err(io_err)).await?;
-        // 2. Stop every reactor in the experiment.
-        let present: Vec<DeviceId> =
-            self.presence.snapshot().into_iter().filter(|(_, p)| *p == Presence::Present).map(|(d, _)| d).collect();
-        let stops = present.iter().map(|d| self.stop_for_end(d, folder));
-        let failed: Vec<String> = futures::future::join_all(stops)
-            .await
-            .into_iter()
-            .zip(&present)
-            .filter_map(|(r, d)| r.err().map(|e| format!("{d}: {e}")))
-            .collect();
-        if !failed.is_empty() {
-            return Err(ControlError::Unavailable {
-                message: format!("stopping the reactors failed ({}); the experiment is half-ended", failed.join("; ")),
-            });
+        // 2. Stop every member, and every other reactor present (a device
+        // not yet marked present, e.g. right after a restart of the manager,
+        // is asked all the same). The end goes on whatever fails: a reactor
+        // that can't be stopped nor restarted now is stopped by its next
+        // join sequence (it runs in an experiment that is not current).
+        let (store, f) = (self.store.clone(), folder.to_string());
+        let mut devices: std::collections::BTreeSet<DeviceId> =
+            blocking(move || store.read_experiment(&f).map_err(io_err)).await?.devices.into_iter().collect();
+        devices.extend(
+            self.presence.snapshot().into_iter().filter(|(_, p)| *p == Presence::Present).map(|(d, _)| d),
+        );
+        let devices: Vec<DeviceId> = devices.into_iter().collect();
+        let stops = devices.iter().map(|d| self.stop_for_end(d, folder));
+        for (r, d) in futures::future::join_all(stops).await.into_iter().zip(&devices) {
+            if let Err(e) = r {
+                tracing::warn!(device = %d, %folder, "not stopped at the end: {e} (its next join sequence stops it)");
+            }
         }
         // 3. Everything the reactors sent is committed.
         loop {
@@ -759,6 +790,8 @@ impl Lifecycle {
                 (Some(e), Some(g)) if e == folder => self.stop(device, &e, g).await,
                 _ => return Ok(()),
             },
+            // Not here: nothing to restart.
+            Err(e) if !self.present(device) => return Err(e),
             Err(e) => Err(e),
         };
         let Err(e) = r else {
@@ -768,57 +801,6 @@ impl Lifecycle {
         tracing::warn!(%device, "stop at the end failed ({e}): restarting the reactor");
         use supervisor_wire::restart_reactor as m;
         self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await
-    }
-
-    /// `cleanup` (6.2).
-    pub async fn cleanup(
-        self: &Arc<Self>,
-        experiment: String,
-        action: CleanupAction,
-        deadline: MonoNs,
-    ) -> ControlResult<ExperimentInfo> {
-        self.operation(move |me| async move {
-            let entry = me
-                .experiments()
-                .await?
-                .into_iter()
-                .find(|e| e.info.file.folder == experiment)
-                .ok_or_else(|| ControlError::NotFound { what: format!("experiment {experiment}") })?;
-            let temporary = experiment.ends_with(chibio_control::storage::experiment::TMP_SUFFIX);
-            match (entry.condition, action) {
-                (ExperimentCondition::HalfCreated, CleanupAction::Discard) => {
-                    let store = me.store.clone();
-                    let f = experiment.clone();
-                    blocking(move || store.delete_experiment(&f).map_err(io_err)).await?;
-                    tracing::info!(folder = %experiment, "half-created experiment discarded");
-                    Ok(entry.info)
-                }
-                (ExperimentCondition::HalfCreated, CleanupAction::Finish) if temporary => Err(invalid_state(
-                    "an interrupted creation of the folder can't be finished: discard it",
-                )),
-                (ExperimentCondition::HalfCreated, CleanupAction::Finish) => {
-                    if let Some(c) = me.current_file().await? {
-                        return Err(ControlError::ExperimentActive { folder: c.folder });
-                    }
-                    let (store, f, at) = (me.store.clone(), experiment.clone(), me.clock.wall());
-                    blocking(move || store.set_current(&f, at).map_err(io_err)).await?;
-                    if let Err(e) = me.open_in_datalogger(&experiment).await {
-                        tracing::warn!(folder = %experiment, "open_experiment: {e}");
-                    }
-                    for d in &entry.info.file.devices {
-                        me.kick(d);
-                    }
-                    tracing::info!(folder = %experiment, "half-created experiment finished: current");
-                    me.experiment_info(Some(experiment)).await
-                }
-                (ExperimentCondition::HalfEnded, CleanupAction::Finish) => me.finish_end(&experiment, deadline).await,
-                (ExperimentCondition::HalfEnded, CleanupAction::Discard) => {
-                    Err(invalid_state("a half-ended experiment can't be discarded: finish it"))
-                }
-                (c, _) => Err(invalid_state(format!("experiment {experiment} is {c:?}, not half-created or half-ended"))),
-            }
-        })
-        .await
     }
 
     /// `delete_experiment`: any experiment but the current one.
@@ -976,8 +958,14 @@ impl Lifecycle {
         let cur = self.current_file().await?;
         let cur_folder = cur.as_ref().map(|c| c.folder.clone());
         match (st.phase, st.experiment, st.generation) {
-            (LifecyclePhase::Running, Some(e), Some(_)) if cur_folder.as_deref() == Some(e.as_str()) => {
-                return Ok("nothing".into());
+            (LifecyclePhase::Running, Some(e), Some(g)) if cur_folder.as_deref() == Some(e.as_str()) => {
+                if *lock(&dj.confirmed) == Some(g) {
+                    return Ok("nothing".into());
+                }
+                // Running, but its join is not confirmed by this manager
+                // (its own restart, or a failed flush before).
+                self.confirm(device, &e, g, dj, false).await?;
+                return Ok(format!("confirmed the join in {e}"));
             }
             (LifecyclePhase::Running, Some(e), Some(_)) if self.half_ended(&e, cur_folder.as_deref()).await => {
                 return Ok("nothing".into());
@@ -999,19 +987,14 @@ impl Lifecycle {
         };
         // The stored state, after everything received is committed.
         self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
-        let store = self.store.clone();
-        let (folder, dev) = (c.folder.clone(), device.clone());
-        let (rows, commit) = blocking(move || {
-            let r = chibio_store_read::DbReader::open(&store.db_path(&folder)).map_err(internal)?;
-            Ok((r.state(&dev).map_err(internal)?, r.state_commit(&dev).map_err(internal)?))
-        })
-        .await?;
-        let state: BTreeMap<String, PlainValue> =
-            rows.into_iter().filter(|e| !e.key.starts_with("status/")).map(|e| (e.key, e.value)).collect();
+        let (state, commit) = self.stored_state(&c.folder, device).await?;
         let experiment = self.exp_ref(&c);
         let generation = chibio_control::coordinator::random_generation();
         lock(&dj.status).generation = Some(generation);
-        if state.is_empty() {
+        if !state.contains_key(keys::RUN_JOINED) {
+            // No join was committed (none yet, or one that failed before its
+            // commit): a first start, with `lifecycle(check)` and
+            // `lifecycle(enabled)` of the scripts switched on at the start.
             use reactor_wire::{join, run};
             let req = JoinRequest { experiment, generation, scripts: member.scripts, activate: member.activate };
             self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
@@ -1019,6 +1002,7 @@ impl Lifecycle {
             let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
             self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE)
                 .await?;
+            self.confirm(device, &c.folder, generation, dj, true).await?;
             return Ok(format!("first start in {}", c.folder));
         }
         let mut state = state;
@@ -1047,7 +1031,55 @@ impl Lifecycle {
         }
         let req = RunRequest { experiment: c.folder.clone(), generation, chunks: n };
         self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE).await?;
+        // (A resume restores a committed join: nothing to confirm.)
+        *lock(&dj.confirmed) = Some(generation);
         Ok(format!("resumed in {} ({n} chunks)", c.folder))
+    }
+
+    /// `device`'s stored state in `folder` (without `status/`) and its
+    /// last commit.
+    async fn stored_state(
+        &self,
+        folder: &str,
+        device: &DeviceId,
+    ) -> ControlResult<(BTreeMap<String, PlainValue>, Option<chibio_store_read::StoredCommit>)> {
+        let store = self.store.clone();
+        let (folder, dev) = (folder.to_string(), device.clone());
+        let (rows, commit) = blocking(move || {
+            let r = chibio_store_read::DbReader::open(&store.db_path(&folder)).map_err(internal)?;
+            Ok((r.state(&dev).map_err(internal)?, r.state_commit(&dev).map_err(internal)?))
+        })
+        .await?;
+        let state = rows.into_iter().filter(|e| !e.key.starts_with("status/")).map(|e| (e.key, e.value)).collect();
+        Ok((state, commit))
+    }
+
+    /// Confirms that the join of `device` (generation `generation` in
+    /// `folder`) is committed: a `flush`, then `run/joined` in the stored
+    /// state. Not committed: the reactor is restarted (it comes back idle,
+    /// the next sequence starts it afresh) and the sequence is retried.
+    /// `fresh`: the join was made just now, so a failed flush fails it
+    /// too; for one found running (made before) a failed flush is only
+    /// retried, since its commit may be long done.
+    async fn confirm(&self, device: &DeviceId, folder: &str, generation: u64, dj: &DeviceJoin, fresh: bool) -> Result<(), Fail> {
+        let committed = match self.flush(self.timing.call).await {
+            Ok(_) => self.stored_state(folder, device).await?.0.contains_key(keys::RUN_JOINED),
+            Err(e) if !fresh => return Err(Fail::Retry(format!("confirming the join: flush: {e}"))),
+            Err(e) => {
+                tracing::warn!(%device, %folder, "the join is not confirmed (flush: {e}): restarting the reactor");
+                false
+            }
+        };
+        if committed {
+            *lock(&dj.confirmed) = Some(generation);
+            return Ok(());
+        }
+        use supervisor_wire::restart_reactor as m;
+        let r: ControlResult<()> = self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await;
+        if let Err(e) = r {
+            tracing::warn!(%device, "restarting the reactor after an unconfirmed join: {e}");
+        }
+        Err(Fail::Retry(format!("the join in {folder} was not committed; the reactor was restarted")))
     }
 }
 

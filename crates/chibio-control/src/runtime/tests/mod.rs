@@ -77,7 +77,7 @@ pub(super) fn harness_full(
     let clock = VirtualClock::new(EpochMs(1_800_000_000_000));
     clock.set_quiesce_timeout(Duration::from_secs(20));
     let c: Arc<dyn Clock> = clock.clone();
-    let store = Store::new(c.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,

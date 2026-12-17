@@ -29,7 +29,7 @@
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
 use chibio_api::control::{
-    CleanupAction, ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
+    ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
     HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
 };
 use chibio_api::stream::Entry;
@@ -272,10 +272,6 @@ chibio_cq::supervisor_methods!(
             /// Adds a device to the current experiment, then joins it; a
             /// member already is refused (`InvalidState`).
             add_device(member: MemberSpec) -> () [Local, always, DEFAULT]
-        }
-        local {
-            /// Finishes or discards a half-created or half-ended experiment.
-            cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo [Local, always, LONG]
         }
         local {
             /// Deletes an experiment's folder; not the current one.

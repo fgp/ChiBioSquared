@@ -339,7 +339,7 @@ unless the caller overrides it.
 | `MEASURE` | 60 s | reactor `manual_measure` |
 | `SCAN` | 60 s | HAL `scan`, `reset_fault`, `reprobe_slot`; supervisor `rescan`, `reset_fault` |
 | `STOP` | 120 s | reactor `deactivate_script`, `deactivate_all`, `run`, `stop` |
-| `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `cleanup`, `export`, `query`; datalogger `close_experiment`, `flush` |
+| `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `export`, `query`; datalogger `close_experiment`, `flush` |
 | long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events`; manager `watch_next` |
 | `LIVENESS` | 10 s | the supervisor's polls of its children |
 
@@ -781,7 +781,8 @@ holds nothing. The supervisor tells the manager that it is present; the
 manager asks its `lifecycle_state` and, for a member of the current
 experiment, flushes the datalogger, reads the device's stored state and
 sends `join`, the state as resume chunks and `run` (section 7.10). `run`
-starts the scripts that were active (without their activation checks),
+starts the scripts that were active (only their `lifecycle(started)`
+runs, not `check` and `enabled`),
 restores their memory, timers and variables, and sends `resume`. A resume
 never waits for the clock; how the gap is accounted for is described in
 "Time". If a script of the experiment's copy is missing or altered, the
@@ -825,16 +826,32 @@ refused, staying `loaded`, unless every resume chunk from 0 to
 * With `chunks = 0` it is a **first start**: experiment time starts at 0
   now, segment 0. The reactor sends its keyed view with the run context
   (`run/experiment`, `run/generation`, `run/config/<script>`,
-  `run/time_base`, ...), a `joined` event (script names and hashes), and a
-  commit checkpoint with `sync`; then it activates the scripts the join
-  named.
+  `run/time_base`, ...), then switches on the scripts the join named
+  (each `lifecycle(check)` and `lifecycle(enabled)`, while handlers are
+  still held back), then sends a `joined` event (script names and hashes)
+  and a commit checkpoint with `sync` whose view carries `run/joined`.
+  Only then do handlers start (`lifecycle(started)` first). A refusal of
+  one of the scripts (its check throws, its `enabled` fails, its
+  resources are taken) fails the `run` (`Script`): everything stops as at
+  `stop`, nothing is committed as joined, and the reactor is `idle` with
+  the error in `status/join_error`. **The join counts once it is
+  committed** (docs/controlscripts.md, "Lifecycle events"): the reactor
+  cannot see the commit, so the manager confirms it with a `flush` after
+  `run` and checks `run/joined` in the stored state; a failed flush fails
+  the join (the manager restarts the reactor, 7.10). A stored state
+  without `run/joined` (periodic commits during the switch-ons, a crash
+  before the join's commit) is no join: the next join is a first start
+  again, and `check` and `enabled` run again. So exactly-once holds for
+  recorded effects; a hardware action in `enabled` may repeat when a join
+  is retried.
 * Otherwise it is a **resume**: it sends the run keys first (the
   datalogger stores a device's records only while its state names the
   open experiment, and the restored scripts take their resources at once,
   with `ownership_changed` events); then it restores the variables, the
   scripts' fields, the timers and last runs, the active set and the time
   base from the chunks, starts the scripts that were active, and sends its
-  view, a `resume` event and a commit checkpoint.
+  view, a `resume` event and a commit checkpoint. Handlers start after it,
+  each script with its `lifecycle(started)`.
   The state before the crash is the datalogger's last commit, so a script
   may repeat what it did after it (for example a dilution step).
 
@@ -869,12 +886,19 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
 | `state` memory, outputs with `persist: false` | at their defaults | live |
 
 * **Activation** (`activate_script`; only while running and not paused):
-  first the script's activation check runs, if it declares one
-  (`on(activate, ...)`): a read-only handler that may refuse by throwing;
-  the caller gets the script's message (`ControlError::Script`). Then the
-  script takes its resources: `ResourceBusy` if another active script
-  holds one; a manual session yields. Then its timers start, with every
-  `every` handler due at once.
+  first the script's `lifecycle(check)` runs, if it declares one: a
+  read-only handler that may refuse by throwing; the caller gets the
+  script's message (`ControlError::Script`). Then the script takes its
+  resources: `ResourceBusy` if another active script holds one; a manual
+  session yields. Then its thread starts and runs `lifecycle(enabled)`,
+  which the call waits for: an error refuses the activation (`Script`),
+  the run's effects are discarded and the resources released. Then
+  `lifecycle(started)` runs and the timers start, with every `every`
+  handler due at once. The keyed view shows the script active
+  (`run/active/<script>`) only once `enabled` has run, so a crash before
+  the next commit brings it back off (docs/controlscripts.md, "Lifecycle
+  events"). The check and `enabled` run without the host's lock, which
+  the real-time threads read.
 * **Deactivation** (`deactivate_script`, `deactivate_all`, or the script's
   own `deactivate()`): the stop flag ends a running handler at its next
   runtime call, pending one-shots and queued events are dropped, the
@@ -1054,7 +1078,8 @@ The script author's view (the API, the rules, examples) is in
 * **Events.** A handler runs because a timer fired (`every(period)`,
   `after(delay)`), because a named event of this reactor occurred (emitted
   by a script, or the completion of a HAL-timed action), because a
-  measurement it started has ended, or as the activation check. An event or
+  measurement it started has ended, or as a lifecycle event of the script
+  (`check`, `enabled`, `started`). An event or
   one-shot can carry arguments (plain data), which live with it in memory. A script can
   declare an event as a *condition*: subscribers can hold it, each up to a
   deadline, and the owner is told when nobody holds it any more
@@ -1095,6 +1120,9 @@ The script author's view (the API, the rules, examples) is in
   queued events exist only in the process: they are not keys, so a
   restart of the reactor process, and so every resume, loses them. The
   timers of `every` handlers and the last runs are keys and are resumed.
+  One-shots are scheduled only by handlers (a top-level `on(after(..))`
+  is an error); a script restarts its chains in `lifecycle(started)`,
+  which runs first at every resume.
   A script that would hold more than `MAX_PENDING_PER_SCRIPT` (100) of
   them gets a script error from the call that exceeds it; sizes of values
   and the number of keys per script are bounded as well (`MAX_VALUE_BYTES`,
@@ -1176,7 +1204,8 @@ Ctrl-C.
 The reactor keeps its last 20 alerts in memory and publishes them as a
 `status/` key for the user interface. An alert is raised when the heater
 becomes locked by the interlock, when the run is paused, when a script run
-fails and when a script named by the first start cannot be activated. The
+fails and when the run is refused because a script named by the first
+start cannot be activated. The
 heater-lock alert disappears when the heater unlocks; the others stay until
 newer ones push them out. Alerts are a convenience for display; the
 authoritative trace of the same events is in the event records
@@ -1209,7 +1238,7 @@ is a **key** with a value, sent to the datalogger as it changes:
 |---|---|
 | `var/<name>` | a declared variable, with its metadata (type, owner, unit, `record`, ...) |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
+| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
 | `status/...` | the reactor's status, one key per part (HAL state, boot epoch, alerts, the join error, one key per script); shown, never resumed |
 
 Values are plain data (scalar, array, map) of at most `MAX_VALUE_BYTES`
@@ -1307,7 +1336,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
   copy of the scripts, the database with its metadata, members and
   declarations), synced, and renamed into place. A `.tmp` folder, or a
   folder without `experiment.sqlite`, is a half-created experiment: it is
-  listed as such and cleaned up by the user (7.12), never used and never
+  listed as such and deleted by the user (7.12), never used and never
   deleted automatically.
 * Devices are identified by their device ID everywhere. Readable reactor
   names are used for display and for CSV file names only. The slot is not
@@ -1722,13 +1751,22 @@ start (6.2):
 1. The manager asks the reactor's `lifecycle_state`. For `idle` and a
    device that is a member of the current experiment (which has no
    "ending" mark) it goes on; `loaded` is first sent `stop`; a reactor
-   `running` the current experiment is left alone.
+   `running` the current experiment is left alone once this manager has
+   confirmed its join (after a restart of the manager it confirms it
+   first: `flush`, then `run/joined` in the stored state; a flush that
+   fails is retried; no `run/joined` after a good flush: the join was lost,
+   the reactor is restarted through the supervisor).
 2. It sends the datalogger `flush`, which also commits what the crashed
    process's connections last checkpointed, and reads the device's rows of
-   the `state` table and its `state_commits` row. Without stored state it
-   is a first start (`join` with the member's scripts, `run` with no
-   chunks). A `flush` that fails (datalogger down or busy) is retried with
-   back-off; the reactor stays `idle` meanwhile.
+   the `state` table and its `state_commits` row. Without `run/joined` in
+   the stored state it is a first start (`join` with the member's scripts
+   and the ones to switch on, `run` with no chunks), then the join is
+   confirmed: a `flush`, and `run/joined` in the stored state. A failed
+   confirmation fails the join: the manager restarts the reactor through
+   the supervisor (it comes back `idle`, nothing more is sent) and
+   retries; the next sequence starts afresh unless the join was committed
+   after all. A `flush` that fails before the join (datalogger down or
+   busy) is retried with back-off; the reactor stays `idle` meanwhile.
 3. After a reboot (the stored `run/time_base` names another boot than the
    current one) it adds the key `run/continue_exp`: the experiment time of
    the last commit, plus the wall-clock time since its wall time if the
@@ -1739,7 +1777,7 @@ start (6.2):
    between keys), and `run` with the number of chunks.
 5. `run` sets the time base (8.1) and sends the run keys, restores the
    variables, script fields, timers, last runs and active set, starts the
-   scripts that were active without their activation checks, and sends the
+   scripts that were active (only `lifecycle(started)` runs), and sends the
    state, a `resume` event and a commit checkpoint. If the device is not Ready the run is paused at
    once and continues when it is (6.2); nothing waits for the clock.
 
@@ -1822,12 +1860,14 @@ is not complete is shown for the user to decide.
 | State found | Shown as |
 |---|---|
 | the pointer names an experiment with no end and no "ending" mark | current |
-| an experiment with the "ending" mark and no end, or with an end that the pointer still names | half-ended: `cleanup(finish)` repeats the remaining steps of the end (all repeatable) |
-| a `.tmp` folder, or an experiment with no end that the pointer does not name | half-created: `cleanup(finish)` repeats the steps after the rename (refused while another experiment is current); `cleanup(discard)` deletes it |
+| an experiment with the "ending" mark and no end, or with an end that the pointer still names | half-ended: `end_experiment` again repeats the remaining steps of the end (all repeatable) |
+| a `.tmp` folder, or an experiment with no end that the pointer does not name | half-created: `delete_experiment` deletes it |
 
 A half-ended experiment holds data, so it can only be finished, then
 deleted like any other. Reactors still running a half-ended experiment go
-on until the user finishes it. The manager at its start re-opens the
+on until the user ends it. A create whose `open_experiment` fails at the
+datalogger fails, and the manager clears the pointer again: the folder is
+left half-created, for the user to delete. The manager at its start re-opens the
 current experiment at the datalogger (`open_experiment`, idempotent), and
 the datalogger itself reads the pointer at its start.
 
@@ -2084,7 +2124,7 @@ result as JSON.
 | `GET /stream`, `GET /state` | the live stream and its snapshot, see below |
 
 `{folder}` may be `current`; `{id}` is a device ID. There is no route for
-`cleanup` or `query` (`chibioctl` has them). Errors are JSON,
+`query` (`chibioctl` has it). Errors are JSON,
 `{"error": {"kind", "message", ...}}`, with the fields of the
 `ControlError` and its display text as `message`. HTTP status: 400 for
 invalid values, 403 read-only, 404 unknown, 409 for conflicts with the
@@ -2354,7 +2394,7 @@ senders' input and the subscriptions never wait for the flash.
 
 **Manager**: std mutexes are held only in synchronous sections, never
 across an `await`. `Lifecycle.op` (async; serialises create, end,
-`add_device`, cleanup and delete) < a device's join sequence lock <
+`add_device` and delete) < a device's join sequence lock <
 its join status; the live state's lock is a leaf.
 
 **HAL**: state < executor queue; the bus lock covers one
@@ -2499,7 +2539,7 @@ How they fit together:
 | `chibio-web` dies | none, except that manual outputs go off after 10 s | none | systemd restarts it; browsers reconnect by themselves and get a new manual session |
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |
 | `chibio-supervisor` dies | every child shuts down through its parent pipe: the HAL switches off first and the reactors lose power (accepted) | every running reactor pauses with its stored state | systemd restarts the whole stack; the new supervisor starts every process afresh; the manager's ping brings the presence of the reactors and it resumes every member from its stored state |
-| `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
+| `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
 | The database cannot be written (full, I/O error, busy for long) | none | the datalogger retries the commit and raises `datalogger/alert/commit`; its queue grows up to `MAX_HELD_BYTES`, then it stops reading, the senders' live sends close at `EAGAIN` and events beyond their cap are dropped and counted; the stack keeps running and that time's data are lost | reading resumes once a commit makes room |
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, giving each the experiment time to continue from (a downtime of 0 while the clock is untrusted), with timestamps marked tentative until the clock is confirmed (see "Time") |
@@ -2539,8 +2579,9 @@ guards the hardware.
 * **User code runs in two places only:** a script thread (real time,
   throttled) or a reactor's `lifecycle` lane (normal priority: `join` and
   `load` compile the scripts and run their top levels, `activate_script`
-  runs the activation check; also `resume`, `run`, `stop` and the
-  deactivations). The lane is the one exception to one priority per
+  runs `lifecycle(check)`; also `resume`, `run`, `stop` and the
+  deactivations; `lifecycle(enabled)` and every other handler run on the
+  script's thread). The lane is the one exception to one priority per
   process: nothing in it is time-critical, safety rests on the HAL's
   leases and TTLs, and legacy ran everything at normal priority. Every
   other real-time thread runs our own code.
@@ -2618,7 +2659,7 @@ convergence, the device test and the fault campaign. What is not tested yet is l
 | Reactor runtime | scripts → store → adapters → HAL core → simulator: lifecycle (join, resume, run, stop), activation, failures, resume after a crash, manual sessions, the data stream the reactor sends | in-process, virtual clock; a dropped `Coordinator` behaves like a crash | `chibio-control/src/coordinator/tests/`, `runtime/tests/` |
 | Command queue | round trips, deadlines, error mapping, `EAGAIN` on each side, hello mismatches, reconnects, message sizes (every message type below 4 KiB), latency, a soak; the allocator livelock on one CPU (device only) | fake services over real sockets | `crates/chibio-cq/tests/` |
 | Datalogger | the data stream (versions, checkpoints, `Reset`, `flush`), commits and crashes in the middle of them, the subscription | the real datalogger over the command queue, with senders in the test | `crates/chibio-datalogger/src/tests.rs`, `tests/cq.rs` |
-| Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, `cleanup`), joins and resumes from presence notices, the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
+| Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, delete), joins and resumes from presence notices, the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
 | Web | every route, the stream protocol, manual sessions, the lanes | the web service in front of the real manager and datalogger, with fake reactors and a fake supervisor | `crates/chibio-web/tests/` |
 | Full stack | the real binaries (supervisor, HAL on the simulator, datalogger, manager, reactors) as processes: kill −9 of a reactor process, the HAL and the supervisor (the children exit through the parent pipe, the stack comes back and the runs resume); the manager learning the reactors from presence notices; clean restart; end and export; clock trust; pointer repair | `chibio-supervisor --backend sim` | `crates/chibio-supervisor/tests/full_stack.rs` |
 | Corner cases and faults | the standard scripts in corner cases; bus, sensor and actuator faults, stopped and killed processes, random mixes of them ([FAULT-TEST-PLAN.md](FAULT-TEST-PLAN.md)) | scenarios with continuously checked invariants, in-process on the simulator or with the real binaries | `crates/chibio-testkit/tests/` |
@@ -2687,7 +2728,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | CSV only as an export | The stored form keeps types, events and the tentative marks of wall times; CSV is derived on demand |
 | After a restart with an untrusted clock: resume at once, assume a zero gap, mark timestamps tentative, correct them later | A culture must not wait for a network time server. Control uses monotonic time; only the timestamps need the wall clock, and they can be corrected when it is known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
-| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, activation checks) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
+| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |
 | A thermal interlock and an actuator envelope in the HAL | Protection of the hardware and the cultures must not depend on any script being right. |
 | Control loops and device handling stay close to the legacy program, including its quirks | The quirks very often fix a real hardware issue. Suspected improvements are collected ([todos.md](todos.md)) rather than applied silently |

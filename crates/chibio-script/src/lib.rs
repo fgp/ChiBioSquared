@@ -37,9 +37,9 @@ use std::time::Duration;
 
 use chibio_api::control::ControlResult;
 use chibio_api::vars::{Owner, Value};
-use chibio_clock::{Clock, EpochMs};
+use chibio_clock::Clock;
 
-pub use engine::{Declarations, EventSpec};
+pub use engine::{Declarations, EventSpec, Lifecycle};
 pub use inspect::{Inspector, ScriptInfo};
 
 /// Limits and deadlines (docs/controlscripts.md, "Limits, deadlines and failures").
@@ -83,10 +83,10 @@ impl Default for Limits {
 /// `thermostat.target`): the reactor's store, or the defaults of the
 /// standard variables when a script is only inspected.
 pub trait Vars: Send + Sync {
-    /// The value of `name` and when it was last written (`None`: never
+    /// The value of `name` and whether it was written (`false`: never
     /// written, e.g. a sensor before its first sample).
     /// `UnknownVariable` if there is no such variable.
-    fn get_entry(&self, name: &str) -> ControlResult<(Value, Option<EpochMs>)>;
+    fn get_entry(&self, name: &str) -> ControlResult<(Value, bool)>;
     /// The value of `name`.
     fn get(&self, name: &str) -> ControlResult<Value> {
         self.get_entry(name).map(|(v, _)| v)

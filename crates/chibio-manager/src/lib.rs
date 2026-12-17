@@ -22,7 +22,7 @@
 //! |---|---|
 //! | [`api`] | the tarpc services and clients, expanded from the command queue's tables |
 //! | [`forward`] | the cq side: one `CqMux` per target, the in-flight limit, the urgent lane |
-//! | [`lifecycle`] | the experiment lifecycle (create, end, cleanup, …) and the reactors' joins |
+//! | [`lifecycle`] | the experiment lifecycle (create, end, delete, …) and the reactors' joins |
 //! | [`live`] | the datalogger subscription: live state, window, `watch_next` |
 //! | [`local`] | the manager's own calls (the lifecycle's rows, `sysconfig`, `scripts`, `state`, `history`, …) |
 //! | [`reads`] | `history` pages, `records`, `query` on an experiment database |

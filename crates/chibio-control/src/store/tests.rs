@@ -6,7 +6,6 @@ use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{Owner, Value, VarKind, VarMeta, VarName, VarRole, VarType};
 
 use super::*;
-use crate::adapters::testutil::TestClock;
 use crate::adapters::vars::{DeviceFacts, declare_standard};
 
 fn facts() -> DeviceFacts {
@@ -19,7 +18,7 @@ fn facts() -> DeviceFacts {
 }
 
 fn std_store() -> Arc<Store> {
-    let s = Store::new(TestClock::new());
+    let s = Store::new();
     declare_standard(&s, &SafetyConfig::default(), &facts()).unwrap();
     s
 }
@@ -422,15 +421,8 @@ fn snapshots_are_consistent_and_versioned() {
         .find(|e| e.meta.name.as_str() == "hw.heater.duty")
         .unwrap();
     assert_eq!(e.meta.owner, Owner::Manual(sess()));
-    assert!(e.updated.is_some());
-    assert!(
-        v0.vars
-            .iter()
-            .find(|e| e.meta.name.as_str() == "hw.heater.duty")
-            .unwrap()
-            .updated
-            .is_none()
-    );
+    assert_eq!(s.get_entry("hw.heater.duty").unwrap().1, true);
+    assert_eq!(s.get_entry("hw.stir.level").unwrap().1, false);
     assert_eq!(s.get_many(&["hw.heater.duty", "hw.stir.level"]).unwrap().len(), 2);
     assert!(s.get_many(&["hw.heater.duty", "nope.x"]).is_err());
 }

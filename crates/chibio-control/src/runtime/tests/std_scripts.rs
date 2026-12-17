@@ -392,7 +392,7 @@ fn sim(physics: PhysicsParams, initial_od: f64, seed: u64) -> Sim {
     let reactor = hal.reactor(&id);
     let info = reactor.info().unwrap();
     let safety = hal.hal_info().unwrap().safety;
-    let store = Store::new(c.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,
@@ -555,7 +555,7 @@ fn timed_actions_report_their_end() {
         own(["led_d", "uv", "pump3"]);
         declare_event("lit"); declare_event("dosed"); declare_event("bad");
         export("log", #{ default: "" });
-        on(after(1.0), "handle_tick");   // after the adapters took the lease
+        on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }   // after the adapters took the lease
         on(event("t.lit"), "handle_lit");
         on(event("t.dosed"), "handle_dosed");
         on(event("t.bad"), "handle_bad");
@@ -626,7 +626,7 @@ fn a_timed_action_ending_early_warns() {
         own(["led_d"]);
         declare_event("lit");
         export("n", #{ default: 0 });
-        on(after(1.0), "handle_tick");
+        on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }
         on(event("t.lit"), "handle_lit");
         fn handle_tick(info) { pulse("led_d", 0.2, 10.0, #{ done: "lit" }); }
         fn handle_lit(info)  { t.n += 1; }
