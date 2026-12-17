@@ -1,5 +1,8 @@
 # Device fault-test campaign, 2026-12-11
 
+> **Historical record** of a measurement on 2026-12-11, against the code of that
+> day; names, paths and commands in it may no longer exist.
+
 Build: `master` at c2a0fad. Reactors M0, M3 and M4 on the real device.
 All 99 hardware scenarios (`device-h0`, `device-h2`, `device-h1`) and all 20
 simulator scenarios (`device-sim`, run on the BeagleBone) passed.

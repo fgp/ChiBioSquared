@@ -252,10 +252,11 @@ Who calls the HAL:
 
 | Caller | Uses |
 |---|---|
-| reactor process | `Reactor` for its own device; `Controller::health` for the safety configuration |
+| reactor process | `Reactor` for its own device; `Controller::hal_info` for the safety configuration and the HAL's start time (a HAL restart) |
 | supervisor | `Controller` (`scan` every 60 s by default, `health` as liveness poll), `HalAdmin` |
 | manager | the outside clients' HAL calls, forwarded on `hal.ext.sock` (section 2.10 for the sequence numbers) |
-| `chibioctl`, `chibio-hal-client` | everything, for diagnostics |
+| `chibio-hal-client` | diagnostics and tests, on `hal.ext.sock` directly |
+| `chibioctl` | everything but `health`, for diagnostics, through the manager (`hal.json.sock`) |
 
 The web service never talks to the HAL.
 
@@ -275,8 +276,8 @@ Start-up with the real backend:
    watchdog thread, wait `watchdog.boot_wait` (2 s), start the executors and
    the safety and maintenance threads, run the initial scan;
 6. bind `<socket-dir>/hal.sock` (the reactors and the supervisor) and
-   `<socket-dir>/hal.ext.sock` (the manager's forwarding,
-   `chibio-hal-client`, `chibioctl hal`) and serve them on the command
+   `<socket-dir>/hal.ext.sock` (the manager's forwarding, which carries
+   `chibioctl hal`, and `chibio-hal-client`) and serve them on the command
    queue.
 
 **The I2C controller is kept awake** by writing `on` to its
@@ -437,7 +438,7 @@ read).
 
 ### 2.5 `HalAdmin`: privileged operations
 
-For the supervisor and `chibioctl`. Reactor processes and scripts never
+For the supervisor and `chibioctl` (through the manager). Reactor processes and scripts never
 call these.
 
 | Operation | Effect | Errors |
@@ -616,10 +617,11 @@ switch-off sent on another connection.
 holder of a lease sends its output requests from serialised senders with
 one counter. The reactor process does (its adapters, serialised per
 device; one `HalClient`, whose clones share the counters);
-`chibio-hal-client` and `chibioctl hal` send one call at a time. The
-manager's ordinary and urgent connections are not ordered against each
-other, so it forwards outside clients' output requests with `seq` 0: for
-those the HAL checks nothing, and the user documentation says so.
+`chibio-hal-client` sends one call at a time. The manager's ordinary and
+urgent connections are not ordered against each other, so it forwards
+outside clients' output requests (`chibioctl hal` among them) with
+`seq` 0: for those the HAL checks nothing, and the user documentation
+says so.
 
 ---
 
@@ -723,7 +725,7 @@ Add up to 250 ms for the safety tick plus the executor latency of section
 * A configuration can only be tighter than the hard limits. The HAL
   validates it at start-up and **refuses to start** with an invalid one.
 * The HAL logs the configuration at start-up and reports it in
-  `HalHealth::safety`.
+  `HalInfo::safety`.
 
 The other top-level keys of the configuration file (`HalConfig`; durations
 in seconds):
@@ -1394,7 +1396,7 @@ switching everything off.
 | `hal-maint` | requested scans (joined), `reset_fault`, `reprobe_slot` and fault injection as they come; every 250 ms: bus recovery (at most once per second), the controlled power cycle, re-initialisation after the watchdog resumed, re-probes of quarantined slots, optional auto-scan |
 | `hal-watchdog` | evaluates the gate and toggles the pin |
 | `cq-dispatch` | the dispatcher of `hal.sock`: reads requests, answers the `Inline` ones (`info`, `acquire`, `devices`, `health`, …) from memory, and starts the others in their completion form; never waits for a reactor |
-| `cq-dispatch-ext` | the same for `hal.ext.sock` (the manager, `chibioctl`), at normal priority, so outside requests are never handled in front of a reactor's |
+| `cq-dispatch-ext` | the same for `hal.ext.sock` (the manager's forwarding, `chibio-hal-client`), at normal priority, so outside requests are never handled in front of a reactor's |
 | pipe watcher | shuts the HAL down as on SIGTERM when the supervisor's pipe closes (the supervisor died) |
 | main | waits for a signal |
 
@@ -1523,7 +1525,7 @@ core validates every argument before calling a backend.
 
 | Method | Purpose |
 |---|---|
-| `kind()` | `real` or `sim`, for `HalHealth` |
+| `kind()` | `real` or `sim`, for `HalInfo` |
 | `slots()` | the slots served (the real backend: all 8) |
 | `open_slot(slot)` | the per-slot handle; called once per slot at start-up, no bus traffic |
 | `set_watchdog_pin(high)` | drives the watchdog pin; the core's watchdog thread does the timing |
@@ -1713,19 +1715,21 @@ The server. `--backend real|sim` (default `real`), `--config <hal.toml>`
 `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`), `--log-level`. Simulator
 options: `--sim-reactors M0,M2` (optionally `M0=<device-id>`),
 `--sim-seed`, `--sim-initial-temp`, `--sim-initial-od`,
-`--sim-nominal-latency`, `--sim-watchdog-powers-reactors`. In normal
-operation the supervisor starts it.
+`--sim-doubling-time`, `--sim-nominal-latency`,
+`--sim-watchdog-powers-reactors`. `--parent-pipe <fd>`: an end of file
+on that fd (the supervisor died) shuts the HAL down as on SIGTERM. In
+normal operation the supervisor starts it.
 
 ### 11.2 `chibioctl hal` and `chibioctl sim`
 
-Diagnostics straight to the HAL's external socket (`hal.ext.sock`). A
-device is given as a slot name
-(`M0`) or a device ID (the HAL knows no readable names).
+Diagnostics through the manager (`hal.json.sock`), which forwards them to
+the HAL's external socket (`hal.ext.sock`). A device is given as a slot
+name (`M0`) or a device ID (the HAL knows no readable names).
 
 | Command | HAL operation |
 |---|---|
 | `chibioctl hal devices` | `devices` (table) |
-| `chibioctl hal health` | `health`, every page (JSON) |
+| `chibioctl hal health` | the HAL's health as the supervisor publishes it (the `hal/` keys of the manager's `state`; the HAL's `health` is the supervisor's only) |
 | `chibioctl hal hal-info` | `hal_info` (JSON) |
 | `chibioctl hal scan` | `scan` |
 | `chibioctl hal info <device>` | `info` |
@@ -1752,8 +1756,8 @@ fail [failure]|scale F|dark`, `power-cycle`, `unpowered`, `unplugged`,
 `--duration`, `--burst ON/OFF`, `--probability`, `--count`. `chibioctl
 fault inject --help` lists everything. `--json` prints the result as JSON.
 
-The other `chibioctl` commands go through the supervisor and the reactor
-processes ([usermanual.md](usermanual.md), "chibioctl").
+The other `chibioctl` commands also go to the manager
+([usermanual.md](usermanual.md), "chibioctl").
 
 ### 11.3 `chibio-hal-client`
 

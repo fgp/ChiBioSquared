@@ -82,7 +82,7 @@ Not needed so far. (UI backend B1, 2026-12-09.)
 
 ### Events in the records
 Named events between scripts and timed-action completions are not written
-to the records (`crates/chibio-control/src/runtime/host.rs:1254-1264`), so
+to the records (`crates/chibio-control/src/runtime/host.rs`), so
 a lost or late completion cannot be seen there. (Documentation clean-up, 2026-12-10.)
 Later, as a debugging and monitoring aid: send script events (emits,
 completions, one-shots run) to the data stream as `event` records, so
@@ -95,9 +95,9 @@ they show in the log and the live view. Not for phase B (user,
 The web UI has no events tab: the UI holds no business logic and does not
 read records or event logs (CLAUDE.md, "Design assumptions"). A log view of
 a reactor's non-sample records (events, script logs, warnings) is wanted
-later. The reactor's `records` call already filters by kind, event name and
+later. The manager's `records` call already filters by kind, event name and
 source and pages backwards (`RecordQuery.before_seq`, `RecordFilter`,
-`crates/chibio-api/src/control.rs:451-475`); `chibioctl` uses it. Missing
+`crates/chibio-api/src/control.rs`); `chibioctl` uses it. Missing
 for a display API: an HTTP route in `chibio-web`, a live tail, and the list
 of distinct names and sources per experiment, so that the UI only displays
 what it gets. (User, 2026-12-09; reworded 2026-12-10.)
@@ -115,8 +115,6 @@ show "no data for N s" and set the connection to lost after a few seconds
 
 ### Web UI: features planned and not built
 From the feature list of the UI redesign, checked against `web/app/`:
-* download of all data of an experiment as one zip file (User,
-  2026-12-10);
 * bulk actions on several reactor cards (add, switch a controller,
   calibrate, all off, set a value), including calibrating several reactors
   at once;
@@ -193,7 +191,7 @@ TypeScript declarations generated from the Rust API types for a
 2026-12-09.)
 
 ### Web: the urgent lane has one guard per connection
-`URGENT_GUARDS` = 1 (`crates/chibio-web/src/backend.rs:37`): while one
+`URGENT_GUARDS` = 1 (`crates/chibio-web/src/backend.rs`): while one
 `deactivate_all` / `release_manual` is in flight on a reactor, a second
 urgent request waits and fails with `unavailable` after 5 s
 (`ACQUIRE_TIMEOUT`). Deactivation no longer waits for script threads, so
@@ -232,14 +230,14 @@ someone notices is no option: cultures spoil quickly. (User, 2026-12-10.)
 ### `ScriptStatus.active` from the backend
 `web/app/states.js:16-20` derives "switched on" as "state is neither
 inactive nor loaded"; any new state would count as on. Add `active: bool` to
-`ScriptStatus` (`crates/chibio-api/src/control.rs:189`). (Post-merge
+`ScriptStatus` (`crates/chibio-api/src/control.rs`). (Post-merge
 review, 2026-12-10.)
 
 ### Release all manual outputs in one call
-`web/app/reactor/manual.js:123-139` loops one release per namespace and
+`web/app/reactor/manual.js` ("All off") loops one release per namespace and
 builds the list from variable owners. Add `release_manual_all(session)` to
-the control API. The same file hard-codes the manual stir level 0.5
-(`:68`), the LED, band, gain and step lists and "about 10 s" (`:222`):
+the control API. The same file hard-codes the default manual stir level 0.5,
+the LED, band, gain and step lists and "about 10 s":
 serve them (measurement options, session TTL) from the backend.
 (Post-merge review, 2026-12-10.)
 
@@ -252,9 +250,8 @@ show the stored value ("manual (this page) 0.50") as if the hardware had it.
 Reproduced on the simulator by holding STIR with `chibio-hal-client set`
 while switching the stirrer on from the web UI: the store said 0.73 and the
 HAL kept the other holder's level until its lease ended. Export the per-output
-errors in `ReactorStatus` (a `chibio-api` contract change: needs sign-off)
-and show them next to the output in the web UI. Best done in or after the
-RPC redesign (WP8), which rewrites the web's backend connection.
+errors as `status/` keys (the reactor's status is exported as keys since
+WP13c) and show them next to the output in the web UI.
 (fix-webui, 2026-12-15.)
 
 ### Overall health from the backend
@@ -282,7 +279,7 @@ from the coordinator). Export them if an invariant needs them. (WP13c,
 
 ### Readable owner in `ResourceBusy` for manual sessions
 The message reads "pump2 is controlled by manual:web-14eeb8-…"
-(`crates/chibio-api/src/control.rs:46`). A wording for people ("another
+(`ControlError::ResourceBusy`, `crates/chibio-api/src/control.rs`). A wording for people ("another
 browser page (manual control)") would be better for display; keep `owner`
 as it is. (Web session, 2026-12-10.)
 
@@ -302,7 +299,7 @@ manual doses are needed, add a manual call that uses the HAL's timed
 
 ### Clock discrepancy in the data
 When NTP corrects a user-confirmed time, the supervisor only logs it
-(`crates/chibio-supervisor/src/supervisor.rs:953-960`); the planned
+(`clock_discrepancy` in `crates/chibio-supervisor/src/supervisor.rs`); the planned
 `clock_discrepancy` event record in the reactors' data streams is not
 written, because no RPC carries it to the reactors. Timestamps recorded
 between the confirmation and the correction stay off by the logged delta,
@@ -316,42 +313,21 @@ script or a tripped heater lock unless the web page is open (banners,
 path, with short timeouts, was recommended from the fork's experience.
 (Fork robustness research §6, 2026-12-09.)
 
-### Lifecycle calls should use the request's real deadline
-`Served` computes the time after which a queued `join` /
-`join_experiment` does nothing from the default deadline of the method
-group, counted from when the handler starts
-(`crates/chibio-control/src/coordinator/served.rs:55-57, 94, 124`), not
-from the caller's deadline. The supervisor calls `join_experiment` with
-10 s (`crates/chibio-supervisor/src/supervisor.rs:1319`), the reactor
-honours 120 s, so a join the supervisor gave up on can still run (the
-reconcile poll repairs the result). The handler could take the caller's
-deadline explicitly (`Call::deadline_instant`), as the HAL's completion
-forms do.
-(Concurrency fix review, C14, 2026-12-09.)
-
 ### Rescan coalescing does not share errors
 `Coalescer::run` stores only successful results
-(`crates/chibio-supervisor/src/supervisor.rs:79-91`): N callers queued
+(`crates/chibio-supervisor/src/supervisor.rs`): N callers queued
 behind a failing scan each run their own failing scan (up to 60 s each).
 (Concurrency fix review, C17 rescan row, 2026-12-09.)
 
-### Safety RPC requests: fall back to the blocking pool when no thread can be spawned
-`blocking()` returns `Unavailable` when the dedicated safety thread cannot
-be spawned (`crates/chibio-rpc/src/server.rs:105-107`); above the cap of 64
-it already falls back to the blocking pool. A failed spawn should do the
-same, so `release`, `all_off` and zero-writes are never refused for lack of
-a thread.
-(Concurrency fix review, nice to have for C4, 2026-12-09.)
-
 ### Stuck-executor message prints the wrong duration
 `gate()` reports "executor ... stuck in ... for N s" with `busy_for` (the
-length of the job, `crates/chibio-hal-core/src/lib.rs:604-610`), but the
+length of the job, `HalCore::gate` in `crates/chibio-hal-core/src/lib.rs`), but the
 rule is now "no heartbeat for `executor_stuck_after`". Print the quiet time.
 (Timing fix review N4, 2026-12-09.)
 
 ### Scan confirmation sleep ignores the stop signal
 `do_scan` sleeps `scan_confirm_delay` with `clock.sleep`
-(`crates/chibio-hal-core/src/scan.rs:179`) and checks `shutting_down` only
+(`crates/chibio-hal-core/src/scan.rs`) and checks `shutting_down` only
 afterwards: up to 0.3 s per confirmation at shutdown. Use the interruptible
 wait. Tests that call `scan()` from the thread that advances a virtual
 clock must set `scan_confirm_probes: 0` or drive the clock, else they hang.
@@ -387,62 +363,42 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
 From the review of the UI backend changes ("Simplification candidates")
 or found since; none changes behaviour. Paths are under `crates/chibio-control/src/`
 unless a crate is named. (Post-merge review, 2026-12-10.)
-* `open_existing` reads every record of the run to keep the last 1000
-  (`coordinator/mod.rs:1068-1088`): read the last `TAIL_LEN` directly
-  (`DbReader::tail`, today used by one test only).
-* A join compiles every script three times (`coordinator/library.rs:201`,
-  `coordinator/mod.rs:1420`, `runtime/host.rs:371`).
 * The current-experiment pointer file is a cache of "newest experiment
   without `ended`" with its own repair path
-  (`storage/experiment.rs:270-339`); with it gone, the crash-injection `Io`
+  (`storage/experiment.rs`); with it gone, the crash-injection `Io`
   layer (`storage/io.rs`, 249 lines) wraps almost nothing.
-* `guarded()` (`chibio-store-read/src/history.rs:56`) spawns a watchdog
+* `guarded()` (`chibio-store-read/src/history.rs`) spawns a watchdog
   thread per statement.
-* `coordinator/served.rs` runs API calls on an extra thread for a case the
-  RPC client now handles itself (`chibio-rpc/src/client.rs:368-395`).
-* `Reactor::stop_pumps` (`chibio-api/src/hal.rs:785`) is called by the dev
+* `Reactor::stop_pumps` (`chibio-api/src/hal.rs`) is called by the dev
   client only; `chibio-hal-client` overlaps `chibioctl hal`. Contract
   change.
-* Civil-date arithmetic twice (`storage/export.rs:163-180`,
-  `chibio-api/src/time.rs:74`); timesync flag probe twice
-  (`coordinator/trust.rs:55-78`, `chibio-supervisor/src/trust.rs:35-50`).
-* `RuntimeEnv` and `Env` carry the same seven fields
-  (`runtime/mod.rs:158-268`); `flush_due_at` / `next_flush` compute the same time
-  (`coordinator/sink.rs:469-479`); `manual_renew` / `manual_keepalive`
+* Civil-date arithmetic three times (`storage/export.rs`,
+  `chibio-api/src/time.rs`, `chibioctl/src/fmt.rs`).
+* `RuntimeEnv` and `Env` carry largely the same fields
+  (`runtime/mod.rs`); `manual_renew` / `manual_keepalive`
   compute the same deadline (`coordinator/manual.rs`).
 * Test-only accessors in production code: `Store::declare`, `contains`; `ScriptHost::is_running`, `active_scripts`;
-  `MemoryRecorder`; `DbReader::{segments, run_config, last_seq}`.
+  `MemoryRecorder`; `DbReader::{tail, run_config, last_seq}`.
 
 ### One experiment-time clock instead of two
 Experiment time is kept twice and held in step by hand: the runtime's
-`Timeline` (`crates/chibio-control/src/runtime/mod.rs:208-236`) and the
-sink's `Stream` (`crates/chibio-control/src/coordinator/sink.rs:59-68`);
-a clock confirmation shifts both (`coordinator/mod.rs:899-905`). One
+`Timeline` (`crates/chibio-control/src/runtime/mod.rs`) and the
+sink's `TimeBase` (`run/time_base`, `crates/chibio-control/src/coordinator/sink.rs`);
+the runtime's is set from the sink's at each start (`host.rs`). One
 shared timeline would remove a class of drift bugs.
 (Independent review S8, 2026-12-09.)
 
-### RPC: generate the blocking facades
-Every RPC method is written out several times: the `chibio-api` trait,
-`chibio-rpc/src/service.rs`, the server impl, the `async_client!` list
-and a hand-written blocking facade method
-(`crates/chibio-rpc/src/client.rs:459` onwards, about 80 methods). Generate
-the facades from the `async_client!` list (≈ −200 lines, no behaviour
-change). (Independent review S4, 2026-12-09.)
-
 ### Configuration nobody sets
-The runtime `Limits` (`crates/chibio-control/src/runtime/mod.rs:63-98`),
+The script `Limits` (`chibio_script::Limits`, in `RuntimeEnv`),
 the supervisor's interval and time-out flags
-(`crates/chibio-supervisor/src/main.rs:74-96`; set only by tests) and the
-reactor's `--no-supervisor` / `--hal-socket`
-(`crates/chibio-control/src/main.rs:57-64`) could be constants or
+(`crates/chibio-supervisor/src/main.rs`; set only by tests) and the
+reactor's `--hal-socket` / `--datalogger-socket`
+(`crates/chibio-control/src/main.rs`) could be constants or
 test-only overrides. Low priority. (Independent review S14, 2026-12-09.)
 
 ### Small clean-ups in the code
 None affects behaviour.
-* `record_dropped` is a string literal
-  (`crates/chibio-control/src/coordinator/sink.rs:379`) without a constant
-  in `chibio_api::data::events`; `WAL_LIMIT_BYTES` is used by a test only;
-  `legacy_running()` (`crates/chibio-hal/src/hwlock.rs:17-28`) matches any
+* `legacy_running()` (`crates/chibio-hal/src/hwlock.rs`) matches any
   process with "gunicorn" in argv[0] or an argument ending in `app.py`.
 (Documentation clean-up, 2026-12-10.)
 
@@ -456,7 +412,7 @@ plan §7, 2026-12-09.)
 The safety specification asked for a test of every lease, interlock,
 envelope and fault rule "on `FakeBus` and on the simulator". The rules are
 tested in `crates/chibio-hal-core/tests/` against a mock backend
-(`tests/common/mod.rs:136`), a subset on the simulator
+(`tests/common/mod.rs`), a subset on the simulator
 (`sim_virtual.rs`), and the real drivers under the core in one test
 (`crates/chibio-hal/tests/core_integration.rs`). Decide whether that is
 enough or whether the interlock and jam-escalation tests should also run
@@ -505,7 +461,7 @@ Recommended by the reviews and not present:
 `crates/chibio-hal-core/tests/{leases_envelope,interlock_spectrum,
 jam_escalation,faults_scan,unconfirmed_off,concurrency_fixes,timing_hal}.rs`
 run the core on `SystemClock` with thresholds scaled down (`fast_config`,
-`tests/common/mod.rs:413-`: watchdog 10/30 ms, stuck and bus-fault
+`tests/common/mod.rs`: watchdog 10/30 ms, stuck and bus-fault
 thresholds of a few hundred ms). A scheduler stall of 0.4-0.6 s changes the
 scenario. `HalCore` and the mock already take a `Clock`
 (`sim_virtual.rs`, `precise_timing.rs`, `completions.rs` show the pattern):
@@ -518,7 +474,7 @@ times and run in milliseconds. Calls from the test thread need a `Hold` or
 - Negative assertions on real time ("no power cycle within 800 ms",
   `chibio-hal-core/tests`) pass vacuously on a slow machine; keep them only
   on the virtual clock.
-- `chibio-supervisor/tests/full_stack.rs:187-194`: real processes with
+- `chibio-supervisor/tests/full_stack.rs` (the supervisor's arguments): real processes with
   `--ping-interval 1 --max-poll-failures 5` and direct `.unwrap()` on RPCs;
   use the defaults (or 2 s / 15), wrap calls in `wait_for`, and run this
   binary apart from the parallel suite.
@@ -527,14 +483,14 @@ Rules: assert order and lower bounds, not durations; wait for the effect
 (Timing review section 5, 2026-12-09.)
 
 ### Test suite: shared fakes, slow and brittle tests
-* Two hand-written fakes each of `ReactorControl` and `ControlService`
-  (`crates/chibio-rpc/tests/common/mod.rs`, 907 lines;
-  `crates/chibio-web/tests/common/mod.rs`, 1021 lines): one shared
-  test-support module would save about 400 lines and stop them drifting
-  from the real reactor (that drift hid the stream-restart bug).
+* Several hand-written fakes of `ReactorControl` and the control service
+  (`crates/chibio-cq/tests/svc/mod.rs`, `crates/chibio-manager/tests/common/mod.rs`,
+  `crates/chibio-web/tests/common/mod.rs`, `crates/chibioctl/src/manual_tests.rs`):
+  one shared test-support module would save lines and stop them drifting
+  from the real reactor (such drift once hid the stream-restart bug).
 * `crates/chibio-hal/src/fake.rs` (717 lines) is a public module of the
   library, so it is compiled into the device binaries
-  (`crates/chibio-hal/src/lib.rs:17`): gate it behind a feature.
+  (`crates/chibio-hal/src/lib.rs`): gate it behind a feature.
 * `crates/chibio-supervisor/tests/full_stack.rs` (real processes, real
   time) is the first to fail on a loaded machine; the `chibio-control`
   tests take about 4 min, most of which could run on the virtual clock.
@@ -554,7 +510,7 @@ prose.
 
 ### `chibioctl script test`: hardware latencies and long runs
 `script test` runs the simulator with zero operation latency; the HAL has
-`--sim-nominal-latency` (`crates/chibio-hal/src/main.rs:59`), `script
+`--sim-nominal-latency` (`crates/chibio-hal/src/main.rs`), `script
 test` has no such flag (`crates/chibio-testkit/src/bin/chibio-script-test.rs`). Add
 `--latency`, and host tests over 48 h of simulated time for turbidostat and
 chemostat, FP on and off, that check: no script failure, the stirrer never

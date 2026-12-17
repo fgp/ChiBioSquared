@@ -173,8 +173,9 @@ The standard scripts give every export a `label` and a `group`.
   set, so `chemostat.pump1_rate` is an error without it. `needs` does
   not order or activate anything.
 
-**The library** is every `*.rhai` file under the supervisor's two script
-directories, the system script directory (the shipped scripts; optional,
+**The library** is every `*.rhai` file under two script directories (the
+supervisor's options, passed on to the manager, which lists the library
+and copies it into each new experiment): the system script directory (the shipped scripts; optional,
 `--system-script-dir` or `CHIBIO_SYSTEM_SCRIPT_DIR`) and the user's
 (`--script-dir`, default `<data-dir>/scripts`), up to three directory
 levels, hidden files skipped. A library path is looked up in the system
@@ -952,6 +953,7 @@ the software is not upgraded during an experiment.
 | Arguments of an event or one-shot | 4; with its name and due time 2 KiB serialised |
 | Duration of a handler run | 10 s |
 | Script thread without progress | 30 s |
+| Script thread at real-time priority without a pause | 50 ms of CPU time, then paused for 1 s |
 
 **A failed run.** Any error in a handler (a Rhai error, a `throw`, a
 rejected write) and a run over its limit of time or operations end that run
@@ -1004,6 +1006,16 @@ released because of it. A panic in the runtime itself (outside the native
 functions, whose panics are script errors) ends the run, not the thread: it
 is a failed run.
 
+**A script that hogs the processor.** Script threads run at real-time
+priority (on the device; `CHIBIO_RT=off` turns it off). A script thread
+that computes for 50 ms of CPU time without blocking (a long loop, without
+a wait for the HAL or the end of its run) is paused for 1 s at its next
+Rhai operation, and then may run 50 ms again, so a script stuck in a loop
+gets about 5 % of the processor and cannot starve the rest of the reactor.
+The pause is not an error: the run goes on afterwards, and the pause counts
+towards the run's 10 s. Each pause is logged, and the script's status
+counts them (`rt_throttles` in the key `status/script/<script>`).
+
 **What cannot be caught.** A stop (deactivation) and the limits of time and
 operations terminate the run; `try`/`catch` does not catch them (the run
 then counts as failed, except after a deactivation).
@@ -1054,8 +1066,8 @@ state but an indication next to it (`last_error`, set by a failed run,
 cleared by the next successful one or by an activation).
 
 1. **Join.** Once per experiment and reactor: the configuration is
-   validated, the sources are stored with the experiment, each top level
-   runs, the exports are declared in the store. Every script
+   validated, the scripts are loaded from the experiment's copy of the
+   library (section 2.2), each top level runs, the exports are declared in the store. Every script
    is inactive. Experiment time runs from here.
 2. **Settings.** Inputs and bidirectional variables can be written at any
    time from the join on, also while the script is inactive. A script
@@ -1815,6 +1827,7 @@ chibioctl script test my_ctrl.rhai --sim 6h --lib std/thermostat.rhai \
 | `--temp <°C>` | initial temperature of the simulated culture (default 25) |
 | `--seed <n>` | seed of the simulator's noise |
 | `--records <n>` | print only the last `n` records (default 40; 0 = all) |
+| `--json` | print the result as one JSON document |
 
 It runs the complete reactor runtime (variable store, adapters, script
 host, coordinator, storage in a temporary directory) on the simulator
@@ -1822,8 +1835,10 @@ backend of the HAL with its default safety limits and a trusted clock. It joins 
 activates **every** attached script in the order library scripts, then
 the script under test, runs for the given time and prints the records, the
 state of each script with its last error, the script's exported variables
-and the alerts. With the global `--json` flag the result is one JSON
-document. The exit code is 1 if any run failed (`script_error`), if a script's last
+and the alerts. The options come after the file name; `chibioctl script
+test` passes them on to `chibio-script-test`, installed next to
+`chibioctl` (its `--help` lists them; the global `chibioctl --json` is not
+passed on). The exit code is 1 if any run failed (`script_error`), if a script's last
 run was still failed at the end, or if the simulation stalled.
 
 Every script is activated at the start, and the vial is blank. With the
@@ -1837,8 +1852,8 @@ then driven exactly as on the device: create an experiment, join with
 library scripts (`--script NAME=PATH`; put your own script into the
 library before you create the experiment), set inputs, run the
 calibration, activate, and watch with `chibioctl reactor <dev> status`,
-`records --follow`, `vars` and `script-state <script>` (the committed
-`persist` and `state`) or in the web UI. `chibioctl sim inoculate` sets
+`records --follow`, `vars` and `chibioctl state <dev> --prefix
+script/<script>/` (the committed `persist` and `state`) or in the web UI. `chibioctl sim inoculate` sets
 the simulated culture's density.
 
 **Rust tests.** The standard scripts are tested in

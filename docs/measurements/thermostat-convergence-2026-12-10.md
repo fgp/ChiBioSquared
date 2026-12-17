@@ -1,5 +1,8 @@
 # Thermostat convergence on the device, cold start to 35 °C (2026-12-10)
 
+> **Historical record** of a measurement on 2026-12-10, against the code of that
+> day; names, paths and commands in it may no longer exist.
+
 Standard `std/thermostat.rhai` with the legacy PI gains on M0 and M2,
 heating from room temperature to 35 °C.
 

@@ -61,9 +61,10 @@ deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, 
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 tools/validation/       scripts for on-device measurements
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
-docs/                   design, hal, controlscripts, usermanual, openissues,
-                        todos, looseends, legacy-architecture, FAULT-TEST-PLAN,
-                        debugging/, measurements/, research/
+docs/                   design, hal, controlscripts, rpc-methods, usermanual,
+                        openissues, todos, looseends, legacy-architecture,
+                        FAULT-TEST-PLAN, debugging/; records: proposal-*,
+                        rpc-redesign.txt, measurements/, research/
 ```
 
 ## Toolchain
@@ -131,7 +132,7 @@ armv7 release builds.
 
 ```sh
 deploy/device-test.sh -p chibio-api                 # cross-build test binaries, copy, run
-deploy/device-test.sh -p chibio-hal -- fake_bus     # pass a filter to the test binaries
+deploy/device-test.sh -p chibio-hal -- misrouted     # pass a filter to the test binaries
 deploy/device-test.sh -p chibio-hal --test hw_driver_reload -- --ignored   # a hardware test
 ```
 Test binaries go to `/root/chibio/dev/<branch>/tests/` without debug symbols,
@@ -193,7 +194,7 @@ Options: `--backend real|sim` (default `real`), `--config <hal.toml>` (a
 refuse to start), `--socket-dir` (else `$CHIBIO_SOCKET_DIR`, else
 `/tmp/chibio`), `--log-level` / `RUST_LOG`. Sim only: `--sim-reactors
 M0,M2` (optionally `M0=<device-id>`), `--sim-seed`, `--sim-initial-temp`,
-`--sim-initial-od` (default 0), `--sim-nominal-latency`,
+`--sim-initial-od` (default 0), `--sim-doubling-time`, `--sim-nominal-latency`,
 `--sim-watchdog-powers-reactors`. Logs go to stderr
 (journald); the active safety limits are logged at start. The socket
 `<dir>/hal.sock` appears only once the HAL is ready (watchdog running, boot
@@ -211,7 +212,7 @@ wait done, initial scan done).
 
 `chibio-hal-client` (a test client; the real CLI is `chibioctl`, see
 [hal.md](hal.md), "Tools"):
-`devices | health | scan | info M0 | temps M0 | spectrum M0 --light
+`devices | health | info-hal | scan | info M0 | temps M0 | spectrum M0 --light
 LASER650=0.5 | set M0 LEDA=0.1 --hold 2 | set M0 HEAT=0.3 --ttl 1 --hold 3 |
 pump M0 P1 forward 1.5 | all-off M0 | all-off-everywhere | reprobe M2 |
 reset-fault M0 | stress --secs 300 M0 M2`.
@@ -246,7 +247,9 @@ D=/root/chibio/dev/<branch>
 $D/bin/chibio-supervisor --backend real --socket-dir /tmp/chibio \
     --data-dir $D/data --script-dir $D/scripts
 ```
-Options: `--backend real|sim`, `--hal-config <hal.toml>`, `--socket-dir`, `--data-dir` (env `CHIBIO_DATA_DIR`),
+Options: `--backend real|sim`, `--hal-config <hal.toml>`, `--socket-dir`
+(else `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`), `--data-dir` (env
+`CHIBIO_DATA_DIR`, default `/var/lib/chibiosq`),
 `--bin-dir`, `--script-dir` (the user's script library, listed and copied
 into each new experiment; default `<data-dir>/scripts`), `--system-script-dir`
 (env `CHIBIO_SYSTEM_SCRIPT_DIR`; the shipped scripts, searched first, copied
@@ -332,20 +335,22 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
 default `/run/chibio`; `--json`):
 
 ```
-chibioctl status | reactors | health | rescan
+chibioctl status | rescan
+chibioctl state [<dev>] [--prefix P] | watch [<dev>...] [--prefix P] [--once]   # watch = a loop of watch_next
 chibioctl time status | time confirm <epoch-ms|YYYY-MM-DDTHH:MM:SSZ>
-chibioctl experiment create <name> [--confirm-time T] | current | list | end
-chibioctl experiment notes [TEXT | --file F | --clear] [--experiment F] | history ...
+chibioctl experiment create <name> [--confirm-time T] | current | list | end | state [--experiment F]
+chibioctl experiment notes [TEXT | --file F | --clear] [--experiment F]
+chibioctl experiment history <dev> --names A,B [--from S] [--to S] [--max-points N] [--experiment F]
 chibioctl experiment name <dev> <name> | name <dev> --clear
 chibioctl reactor <dev> status | vars [--all] [--prefix P] | set <var> <value> [--hold] [--session ID] | release <session> <res>
-chibioctl reactor <dev> join [--std] [--script NAME=lib:std/x.rhai|NAME=file.rhai]... [--config run.json]
+chibioctl reactor <dev> join [--std] [--script NAME=std/x.rhai]... [--config run.json]
 chibioctl reactor <dev> activate <script> | deactivate <script> | all-off
-chibioctl reactor <dev> records [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]... | history
+chibioctl reactor <dev> records [--experiment F] [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]...
+chibioctl reactor <dev> history --names A,B [--from S] [--to S] [--max-points N] [--experiment F]
 chibioctl reactor <dev> measure temps|od [N] | restart
-chibioctl state [<dev>] [--prefix P] | watch [<dev>...] [--prefix P] [--once]   # watch = a loop of watch_next
-chibioctl export [--experiment F] [--device D]... | db query <sql> [--param JSON]... [--experiment F] | exp state
+chibioctl export [--experiment F] [--device D]... | db query <sql> [--param JSON]... [--experiment F]
 chibioctl --offline [--data-dir ROOT] export | db query | exp list | exp state | exp history | reactor <id> records|history
-chibioctl hal devices | health | scan | info <dev> | temps <dev> | reprobe <slot> | all-off <dev>
+chibioctl hal devices | health | hal-info | scan | info <dev> | temps <dev> | reprobe <slot> | all-off <dev>
 chibioctl hal reset-fault <dev> | reset-heater-lock <dev>
 chibioctl sim inoculate <dev> <od> | sim snapshot <dev>                  # simulator HAL only
 chibioctl fault inject <bus|M0|device:ID> <kind...> [--start-after D] [--duration D] [--burst ON/OFF] [--probability P] [--count N]
@@ -374,7 +379,8 @@ A complete example run (standard scripts, calibration, export) is in
 
 Tests: `cargo test -p chibio-supervisor --test full_stack` runs the real
 binaries on the simulator (kill -9 of a reactor, the HAL and the supervisor;
-clean restart; end and CSV export; clock trust and pointer repair). The
+a restart without a gap in the records; the manager restarted; end and CSV
+export; clock trust and pointer repair; a spinning script throttled). The
 command queue's own tests are in `crates/chibio-cq/tests`; the stack tests
 with fault injection in `crates/chibio-testkit/tests` (the long ones are
 `#[ignore]`).
@@ -416,8 +422,9 @@ malformed; Debian 10's Python has 3.27). Two rules:
 ```sh
 sqlite3 -readonly experiments/<folder>/experiment.sqlite \
   "SELECT dev, device_id, name, joined_at FROM devices;"
-# The `samples` view: one row per value, readable reactor name, clock
-# corrections applied, `epoch` (as in the CSV export):
+# The `samples` view: one row per value change, readable reactor name,
+# `epoch` (0 if the time is known, else the number of the provisional
+# segment; as in the CSV export):
 sqlite3 -readonly -header -csv experiments/<folder>/experiment.sqlite \
   "SELECT * FROM samples WHERE variable = 'od.value' ORDER BY device_id, seq;" > od.csv
 # Events:
@@ -444,8 +451,8 @@ while it runs.
 | `/tmp/chibio/` | development socket directory (`CHIBIO_SOCKET_DIR`) |
 | `/tmp/chibio-hw.lock` | the hardware lock |
 | `/root/chibio/bin/` | the binaries of the systemd units |
-| `/root/chibio/data/` | the units' data directory (`CHIBIO_DATA_DIR`) |
-| `/root/chibio/scripts/std/` | the units' system script library (`CHIBIO_SYSTEM_SCRIPT_DIR`) |
+| `/root/chibio/data/` | the units' data directory on this device (`CHIBIO_DATA_DIR`; unit default `/var/lib/chibiosq`) |
+| `/root/chibio/scripts/` (with `std/`) | the units' system script library on this device (`CHIBIO_SYSTEM_SCRIPT_DIR`; unit default `/usr/lib/chibiosq/scripts`) |
 | `/etc/default/chibiosq` | the units' configuration on this device (user manual, section 8.4) |
 
 ## Branching

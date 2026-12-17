@@ -199,19 +199,19 @@ Reactor process: `adapters.st -> view` (leaf, what `status()` reads);
 `host.op -> host.inner`; `host.inner -> Store`
 in `stop` and `start`; `Slot.timers -> ctx.state` (a handler's commit and
 its `after` timers, and `snapshot`, are one critical section). Supervisor: `Coalescer.last`
-replaces `scan_op` at the same rank; `end_experiment` holds `current`
-across its two file writes. HAL: `Exec.state -> heart` (heartbeat), and the
+replaces `scan_op` at the same rank (experiments moved to the manager). HAL: `Exec.state -> heart` (heartbeat), and the
 clock is read under the state lock in the paused-write path. The adapter
 thread still holds `adapters.st` across its HAL calls by design; nothing a
 status or script path needs waits for it.
 (Concurrency fix review section 2; timing fix review, 2026-12-09.)
 
 ### Virtual clock: deadline waits in the HAL use real time
-`OneShot::wait_take_until` (`crates/chibio-hal-core/src/oneshot.rs:48-66`)
-computes the time left from `Instant::now()` and waits on the injected
-clock: request deadlines are real-time even on a `VirtualClock`. Production
+A request's `Deadline` is an `Instant` (`crates/chibio-hal-core/src/lib.rs`,
+`expired`), checked against `Instant::now()` when the job starts, not
+against the injected clock: request deadlines are real-time even on a
+`VirtualClock`. Production
 is unaffected; tests that combine request deadlines with virtual time must
-know it. Likewise work handed over by a non-participant thread (an RPC
+know it. Likewise work handed over by a non-participant thread (a cq
 thread pushing a job) is not synchronised with virtual time unless the
 caller holds a `Hold`.
 (Concurrency fix review, C4 row; concurrency review section 4.7,
@@ -220,7 +220,8 @@ caller holds a `Hold`.
 ### `all_off` fails during a watchdog pause
 While the HAL is paused (watchdog stopped, reactors being powered down)
 `all_off` and `all_off_everywhere` return `Unavailable` instead of claiming
-success; nothing can be written then. Only `chibioctl` calls them; the HAL's
+success; nothing can be written then. Only `chibioctl` (through the
+manager) calls them; the HAL's
 own shutdown just logs the error.
 (Concurrency fix review, C11 row, 2026-12-09.)
 
@@ -242,7 +243,9 @@ The volume is per commit and per page, not per byte: each reactor commit
 touches about 13 pages of 4 KiB (`sample_values` 5.1, `records` 4.0, its
 index 2.5, `checkpoints` 1.0, page 1 0.9), and every change of the WAL
 makes ext4 commit its journal within 5 s whether we fsync or not. Decisions
-that follow from it (user, 2026-12-09):
+that followed from it (user, 2026-12-09; the first one applied to the
+reactor-written database before the datalogger, whose checkpoints are the
+keyed state, design.md 7):
 * one checkpoint row per device, zlib-compressed and overwritten in place:
   it fits in one page, so a checkpoint in every commit costs +1 page (+8 %);
 * the WAL is checkpointed into the database every 15 min instead of every
@@ -269,9 +272,9 @@ The floor for an append that changes the file size is ≈ 28 KB per
 fdatasync (ext4 journal). SQLite was chosen over the file log for its
 maturity and standard tooling; redb and fjall have opaque formats and no
 advantage; sled 1.0-alpha does not build for armv7 (64-bit `usize`
-assumed). Binary cost of bundled SQLite: +1.2 MB. Crash safety is tested by
-killing several writer processes at random
-(`crates/chibio-control/src/storage/db/crash_tests.rs`); power loss is left
+assumed). Binary cost of bundled SQLite: +1.2 MB. Crash safety was tested
+by killing several writer processes at random (a test of the reactor-written
+storage, removed with it); power loss is left
 to SQLite and was not tested on the device. The benchmark program and
 script used for these numbers (`sqlite_bench`, `sqlite-s0.sh`) are not in
 the repository. Device results: docs/measurements/validation-2026-12-09.md,
@@ -290,25 +293,6 @@ compact JSON alone would have saved under 10 %. Going below about
 0.1 GB/day per reactor has little value next to the idle volume.
 (Independent review §5, 2026-12-09; figures not re-measured.)
 
-### RPC cost on the device
-`crates/chibio-rpc/tests/latency.rs` (release build, blocking facade, JSON
-over a Unix socket, one caller; on the device:
-`deploy/device-test.sh -p chibio-rpc --release -- --nocapture`):
-
-| Call | Host median / p99 | BeagleBone median / p99 |
-|---|---|---|
-| unit-returning (`release`, `ping`) | 43 / 69 µs | 1.6 / 1.9 ms |
-| `variables` (4) / `records` (4) | 66 / 93 µs | 2.3 / 2.6 ms |
-| `devices` (8 reactors) | 126 / 177 µs | 3.5 / 4.0 ms |
-| `status` (4 scripts) | 139 / 200 µs | 3.8 / 4.1 ms |
-| throughput, 4 callers, one connection | ≈ 56 000 /s | ≈ 790 /s |
-
-Most of the 1.6 ms is CPU time on the single 1 GHz core (client thread, two
-runtime threads, blocking pool, JSON). A `chibioctl` call costs 155–175 ms,
-mostly process start-up. A hand-rolled JSON RPC was planned as a fallback
-in case tarpc did not work on armv7/musl; it was not needed. (RPC
-specification §9–10, 2026-12-09.)
-
 ### What the device validation showed
 Full results: docs/measurements/validation-2026-12-09.md. Points worth
 knowing without reading it:
@@ -325,8 +309,6 @@ knowing without reading it:
 * `systemd-timesyncd` saves the last known time
   (`/var/lib/systemd/timesync/clock`), so a time the user confirmed also
   improves the clock at the next boot without network.
-* A script event for "the clock was confirmed, experiment time jumped by
-  `gap`" was considered and not built; scripts see only the shifted time.
 * Tests that set the device's clock must restore NTP afterwards
   (`timedatectl set-ntp true`).
 (Refactoring plan §5.5, 2026-12-09.)
@@ -342,7 +324,7 @@ knowing without reading it:
 * **No operating-system upgrade.** The device stays on Debian 10. One
   consequence: the experiment databases use `STRICT` tables, which need
   SQLite ≥ 3.37; the device's own `sqlite3` and Python (3.27) cannot read
-  them. Use `chibioctl` (export, `checkpoint <device>`) on the device, or
+  them. Use `chibioctl` (`export`, `db query`) on the device, or
   copy the database to a newer machine.
 * **Control algorithms are ported, not improved**; suspected improvements
   are todos (CLAUDE.md, "Keep legacy quirks").
@@ -363,9 +345,9 @@ knowing without reading it:
   its effects were not applied, but its measurements were taken, and a run
   that finished after the last checkpoint is forgotten. The standard scripts are written so that repeating a cycle is
   harmless; custom scripts must be too.
-* **Records of the last flush interval are lost at a crash** (≤ 60 s), and
-  their `seq` numbers are used again after the resume (seen in the device
-  kill test). After a power cut the database may fall back to the last WAL
+* **Records of the last commit interval are lost at a crash of the
+  datalogger** (≤ 60 s); it marks the gap with a `records_lost` record when
+  it opens the experiment again (design.md 7.6). After a power cut the database may fall back to the last WAL
   checkpoint (up to 15 min: commits are not fsynced one by one); records
   and controller state stay consistent with each other.
 (Refactoring plan §10 D9 and §11, SQLite storage plan §16, 2026-12-09.)
