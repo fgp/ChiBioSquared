@@ -210,8 +210,11 @@ the leases and TTLs expire and `hal-safety` switches the outputs off.
 * `<name>.sock` for the stack's own processes;
 * `<name>.ext.sock` for the manager, served by a second dispatcher.
 
-So the stack's dispatcher can run real time, and outside requests are
-handled at normal priority, never in front of a reactor's.
+Both dispatchers run at the process's priority (section 10; changed
+2026-12-17, final review item 12): an outside dispatcher at normal
+priority takes the locks the real-time threads take, and preempted while
+it holds one it makes them wait. So an outside request may be handled in
+front of a reactor's; the handlers are short and wait for nothing.
 
 ### 3.5 Threads
 
@@ -1826,8 +1829,8 @@ the manager, the web and `chibioctl` don't. The details follow the
 priorities report (§6, §8), coordinated with its owner. Rules:
 * **one priority per process** (since WP14b): every RT thread of the HAL
   at the HAL's priority, the supervisor's below it, the reactors' below
-  that; `cq-dispatch-ext` and the other helper threads at normal
-  priority. So the HAL (its intake, `hal-safety`, the watchdog) can't be
+  that; `cq-dispatch-ext` at the process's priority too (3.4), the other
+  helper threads at normal priority. So the HAL (its intake, `hal-safety`, the watchdog) can't be
   starved by a reactor, nor the supervisor's monitoring by a reactor.
   Within a process the threads share the priority: under `SCHED_FIFO` a
   thread that runs keeps the CPU until it blocks. Our threads block
@@ -1927,16 +1930,15 @@ priorities report (§6, §8), coordinated with its owner. Rules:
 
 | process | priority | its RT threads |
 |---|---|---|
-| HAL | 40 | `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint`, `cq-dispatch`, main (shutdown: all-off) |
-| supervisor | 35 | `cq-dispatch`, `sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`, `sup-r-*` |
-| reactor | 30 | `cq-dispatch`, `adapters`, `coordinator`, lanes `api`, `measure`, `measure:*`, `script-completions`, `script-monitor`, `script:*`, `shutdown`, `release` |
+| HAL | 40 | `hal-safety`, `hal-watchdog`, `hal-exec-*`, `hal-maint`, `cq-dispatch`, `cq-dispatch-ext`, main (shutdown: all-off) |
+| supervisor | 35 | `cq-dispatch`, `cq-dispatch-ext`, `sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`, `sup-r-*` |
+| reactor | 30 | `cq-dispatch`, `cq-dispatch-ext`, `adapters`, `coordinator`, lanes `api`, `measure`, `measure:*`, `script-completions`, `script-monitor`, `script:*`, `shutdown`, `release` |
 
 All below the kernel's interrupt threads (50). The limit in all three
 (`rt::init_realtime`, early in `main`): `rt::Budget::KILL` (soft = hard
 = 1 s, no handler) in the HAL and the supervisor, `rt::Budget::THROTTLE`
-(soft 50 ms with the throttle handler, hard 1 s) in a reactor. Every
-`cq-dispatch-ext`, the supervisor's `api` lane, a reactor's `lifecycle`
-lane, `sup-publish`, `sup-time`, the log writer and the pipe watcher
+(soft 50 ms with the throttle handler, hard 1 s) in a reactor. The
+supervisor's `api` lane, a reactor's `lifecycle` lane, `sup-publish`, `sup-time`, the log writer and the pipe watcher
 run `SCHED_OTHER` nice 0; the datalogger
 and the manager are `SCHED_OTHER` nice 0 in sessions (autogroups) of
 their own. Real-time threads use `SCHED_RESET_ON_FORK`, so nothing
@@ -2053,7 +2055,8 @@ What it gains: no tokio or JSON on the control path; at most one thread
 hand-off per side (dispatcher to executor; three or four with tarpc, 2);
 deadlines that can't become fresh; no in-flight limit inside the stack;
 no polling of the reactors; no history load in the control processes;
-outside load never in front of the stack's own requests; a small
+outside load on its own listener (since 2026-12-17 handled at the
+same priority as the stack's own requests, 3.4); a small
 supervisor; one job per process. Code is a little larger; runtime
 behaviour is simpler (fewer threads, two entry points per process, no
 hidden async, every method's class written down); the system as a whole

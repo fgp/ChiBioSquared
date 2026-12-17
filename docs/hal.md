@@ -273,8 +273,11 @@ Start-up with the real backend:
    multiplexer (the pins' functions: section 1.2);
 4. refuse if another HAL already answers on either socket;
 5. start the core: validate the configuration, open the slots, start the
-   watchdog thread, wait `watchdog.boot_wait` (2 s), start the executors and
-   the safety and maintenance threads, run the initial scan;
+   watchdog thread, which first holds the pin low for
+   `safety.powercycle_off_s` (3 s: a power cycle of every reactor, section
+   8), then toggles it; wait `watchdog.boot_wait` (2 s) after that, start
+   the executors and the safety and maintenance threads, run the initial
+   scan;
 6. bind `<socket-dir>/hal.sock` (the reactors and the supervisor) and
    `<socket-dir>/hal.ext.sock` (the manager's forwarding, which carries
    `chibioctl hal`, and `chibio-hal-client`) and serve them on the command
@@ -305,7 +308,9 @@ HAL that no longer enforces TTLs or leases never keeps running; panics in
 request handlers are caught per request. The panic hook aborts before any
 write that can block: it logs the panic through the non-blocking log
 writer, gives it 100 ms, and aborts; a stalled journald can't hold a
-panicking `hal-safety` in its hook while the watchdog keeps toggling.
+panicking `hal-safety` in its hook while the watchdog keeps toggling. A
+`hal-safety` that stops running without a panic (blocked, starved) is
+caught by its heartbeat (section 8) and aborts the HAL the same way.
 
 ---
 
@@ -842,9 +847,12 @@ and lease.
 
 ### 5.1 Monitoring
 
-While a reactor's `HEAT` level is above 0, the safety thread has the
+While a reactor's `HEAT` level is above 0, or its switch-off is not
+confirmed yet (the 0 is still to be written, e.g. after a failed write),
+the safety thread has the
 reactor's executor read the IR thermometer whenever the last read attempt
-is at least `interlock_read_interval` (2 s) old. Reads made by
+is at least `interlock_read_interval` (2 s) old. So the reads, and a trip,
+go on until the heater's off is confirmed. Reads made by
 `read_temperatures` count too. Every read attempt is classified:
 
 | Result | Classification |
@@ -1011,6 +1019,19 @@ The core reacts by class:
 | `InvalidArgument`, `Unsupported` | call | a core bug | `Internal` |
 
 Any successful operation on a reactor resets its failure counter.
+
+**Unconfirmed switch-offs count on their own.** A failed write of HEAT, UV
+or a pump to its safe value (0, off) leaves the off pending (its safe
+value is rewritten by every safety pass) and counts against that output:
+a count per output, reset only by a successful write of that output (or
+when the reactor's output bookkeeping is dropped: a fault, an
+initialisation, a power cut). The reactor's count for
+`fault_after_failures` is the higher of its failure counter and its
+longest such count, so an off that keeps failing faults the reactor (all-off,
+else the controlled power cycle of 7.8) after 5 attempts, even while other
+operations on it succeed. Jams and multiplexer errors have their own paths
+and don't count. `ReactorInfo::consecutive_failures` reports that higher
+count.
 
 ### 7.2 Reactor state machine
 
@@ -1338,13 +1359,14 @@ escalates, or states which path is responsible.
 | Client alive but heating too much | heater | interlock: 3 good reads above the cut-off, 4–6 s; the setpoint cap above the HAL |
 | IR sensor dead, missing or glitching | heater at the duty the script chooses | nothing in the HAL (deliberate, 5.2); the thermostat script decays its duty to 0 |
 | IR sensor plausible but wrong | heater up to full duty | nothing; the same as in legacy |
-| Off write fails (bus errors on one reactor) | that output | retried every 250 ms; 5 failures fault the reactor, which tries an all-off; if that fails, a power cycle at once (7.8) |
+| Off write fails (bus errors on one reactor) | that output | retried every 250 ms; 5 failures of that off (counted on their own, 7.1) fault the reactor, which tries an all-off; if that fails, a power cycle at once (7.8). A heater keeps its IR reads and interlock until the off is confirmed (5.1) |
 | Slot jams with heater or UV on | heater, UV | emergency off at once; else power cycle when the TTL runs out |
 | Slot jams with a pump running | pump | power cycle when the run would have ended, unless a re-probe and initialisation succeed first |
 | Scan loses a powered reactor | anything | all-off attempt; else power cycle after the remaining TTL or run (7.8) |
 | An executor hangs in a bus call | everything on that slot | no progress for 5 s: watchdog stops, power lost about 2 s later |
 | Bus unusable | everything | 10 s: watchdog stops for 3 s, again and again (7.6) |
-| HAL process dies, is killed, or a HAL thread panics | everything | the watchdog stops with the process: power lost about 2 s later |
+| HAL process dies, is killed, or a HAL thread panics | everything | the watchdog stops with the process: power lost about 2 s later; the respawned HAL power-cycles at its start (8) |
+| `hal-safety` stops running (blocked, starved) | everything | its heartbeat: the HAL aborts after 1.25 s (8), as above |
 | HAL shut down cleanly | nothing | all-off, then the watchdog stops |
 | The transistor of the heater or the UV LED has failed short | heater, UV | **none**: a power loss does not cut their 12 V (1.2). Unplug the reactor's 12 V supply |
 | Watchdog disabled by configuration | a jammed reactor's heater | **none** beyond the emergency off: no power cycle is possible |
@@ -1364,8 +1386,25 @@ switching everything off.
 
 * **Timing** (legacy, `[watchdog]`): high 50 ms, low 150 ms, on the thread
   `hal-watchdog`.
-* **Start-up.** The watchdog thread starts first; the core waits
-  `boot_wait` (2 s, legacy) before any bus traffic.
+* **Start-up: a power cycle.** The watchdog thread starts first and holds
+  the pin low for `safety.powercycle_off_s` (3 s, longer than the
+  drop-out), so every reactor loses power whatever a previous HAL process
+  left on: a HAL respawned after a crash a second ago, or a slot whose
+  reactor probes unidentified and so is never initialised. Then it
+  toggles, and the core waits `boot_wait` (2 s, legacy) before any bus
+  traffic. A HAL start therefore cuts every reactor's power for about
+  5 s.
+* **`hal-safety`'s heartbeat.** The safety thread counts a beat each
+  round of its loop (at least every `safety_tick`). The watchdog thread
+  checks it every toggle: if it hasn't moved for 1 s plus `safety_tick`
+  (1.25 s by default; counted in the watchdog thread's own rounds, so a
+  stop of the whole process doesn't count), the HAL aborts as on a panic
+  in a HAL thread (section 1.4: a non-blocking log line, then abort). No
+  TTL, lease or pump stop is enforced without `hal-safety`; the
+  supervisor respawns the HAL at once, and the new HAL power-cycles at its
+  start. (Only stopping the toggling would leave the reactors unpowered
+  until the supervisor's health polls fail, or for ever while `health`
+  still answers.)
 * **Gate.** The pin toggles only while the HAL is healthy
   (`HalHealth::healthy`), except that during a bus fault it also toggles for
   the attempts to recover the bus (7.6):
@@ -1408,13 +1447,14 @@ switching everything off.
 | `hal-maint` | requested scans (joined), `reset_fault`, `reprobe_slot` and fault injection as they come; every 250 ms: bus recovery (at most once per second), the controlled power cycle, re-initialisation after the watchdog resumed, re-probes of quarantined slots, optional auto-scan |
 | `hal-watchdog` | evaluates the gate and toggles the pin |
 | `cq-dispatch` | the dispatcher of `hal.sock`: reads requests, answers the `Inline` ones (`info`, `acquire`, `devices`, `health`, …) from memory, and starts the others in their completion form; never waits for a reactor |
-| `cq-dispatch-ext` | the same for `hal.ext.sock` (the manager's forwarding, `chibio-hal-client`), at normal priority, so outside requests are never handled in front of a reactor's |
+| `cq-dispatch-ext` | the same for `hal.ext.sock` (the manager's forwarding, `chibio-hal-client`), at the HAL's priority like `cq-dispatch`: its handlers take the locks the real-time threads take, so at normal priority a preempted holder could make `hal-watchdog` or `hal-safety` wait |
 | pipe watcher | shuts the HAL down as on SIGTERM when the supervisor's pipe closes (the supervisor died) |
 | main | waits for a signal |
 
 **Scheduling.** The HAL runs real time (`SCHED_FIFO`, priority 40, above the
 supervisor's 35 and the reactors' 30): `hal-safety`, `hal-watchdog`, the
-executors, `hal-maint`, `cq-dispatch` and, at shutdown, the main thread.
+executors, `hal-maint`, `cq-dispatch`, `cq-dispatch-ext` and, at
+shutdown, the main thread.
 All of them sit at the one priority; the other threads run at normal
 priority. Early in `main` the process sets `RLIMIT_RTTIME` (soft = hard =
 1 s, no `SIGXCPU` handler): a real-time thread that runs 1 s without
