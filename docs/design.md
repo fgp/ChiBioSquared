@@ -145,14 +145,14 @@ the clients.
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
-| `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, clock corrections, downsampled history | api, clock |
+| `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, the scripts' copies, downsampled history | api, clock |
 | `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
 | `chibio-datalogger` | lib + bin | The datalogger: the board (per-device consistent state, held items), the committer, the subscription, the write side of the experiment database (`db`) | api, clock, cq, store-read |
 | `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads), `coordinator` (lifecycle, the keyed state sent to the datalogger, `ReactorControl`), `storage` (experiment folders and metadata, the pointer, CSV export; the manager uses it) | api, clock, cq, datalogger, store-read, script |
 | `chibio-supervisor` | bin | Child processes, presence notices, the system state, `ControlService`, clock trust | api, clock, cq |
 | `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, manager |
 | `chibioctl` | bin | CLI | api, manager, clock |
-| `chibio-testkit` | lib + bins, for tests only | Scenarios with fault injection, in process or against the real binaries, and invariant checks; the device fault campaign (`chibio-fault-campaign`); `chibio-script-test` (the script test on the simulator, not deployed) | control, datalogger, hal-core, manager, cq, sim |
+| `chibio-testkit` | lib + bins, for tests only | Scenarios with fault injection, in process or against the real binaries, and invariant checks; the device fault campaign (`chibio-fault-campaign`); `chibio-script-test` (the script test on the simulator, not deployed) | api, clock, control, datalogger, hal-core, manager, cq, script, sim |
 
 Outside `crates/`: `scripts/std/` (the standard control scripts),
 `web/` (the browser app), `deploy/` (build and deploy scripts, systemd
@@ -279,6 +279,14 @@ stack side) the transport is `chibio-cq`:
   right behind the hello and waits for the reply until its deadline plus
   250 ms. A multiplexed client (`CqMux`, used by the manager) shares one
   connection among its callers.
+* **Order only within a connection.** One connection's messages are
+  processed in the order they were sent. Between connections there is no
+  order: the messages of two threads (two connections) may be read in
+  either order, whatever the order in which they were sent. Threads that
+  don't synchronise are unordered anyway; where order across threads
+  matters, the design does not rely on the transport (the versions of
+  6.10, the run keys sent before any script starts, 6.3, and the drains
+  of 7.7).
 * Messages are the serde forms of the `chibio-api` types in MessagePack
   with named fields. The same service tables also generate the tarpc
   services of the manager.
@@ -1233,7 +1241,7 @@ idle reactor's state reaches a restarted datalogger.
 A reactor that crashes loses only what each thread sent after its last
 checkpoint: the end of a connection counts as a commit checkpoint for what
 that connection last checkpointed. What the datalogger does with all this
-is in 7.3 to 7.6, and the transport in docs/proposal-rpc-redesign.md.
+is in 7.3 to 7.6, and the transport in 3.2.
 
 ---
 
@@ -1257,10 +1265,12 @@ Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
 
 ### 7.1 Storage layout on disk
 
-The data root is `/var/lib/chibiosq` by default (`DEFAULT_DATA_DIR`, and
-the systemd unit's default); the manager, the datalogger and the
-supervisor take `--data-dir`, else `CHIBIO_DATA_DIR`, and `chibioctl
---offline` hands its own to the manager. The unit reads `CHIBIO_DATA_DIR`
+The data root is `/var/lib/chibiosq` by default (in the supervisor, the
+manager, the datalogger and `chibioctl --offline` alike, and the systemd
+unit's default); the supervisor takes `--data-dir`, the manager and the
+datalogger `--data-root` (the supervisor passes its own), each else
+`CHIBIO_DATA_DIR`, and `chibioctl --offline` hands its own to the
+manager. The unit reads `CHIBIO_DATA_DIR`
 and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
 `/usr/lib/chibiosq/scripts`) from the optional `/etc/default/chibiosq`
 (user manual, section 8.4).
@@ -1571,10 +1581,19 @@ own.
 | `device_unavailable`, `device_ready` | runtime | the run paused or continued (8.2) |
 | `slot_changed`, `outputs_reapplied` | runtime | the device moved, or its outputs were re-applied after a HAL or device restart |
 | `heater_locked`, `heater_unlocked` | hal | the thermal interlock (docs/hal.md, "Thermal interlock") |
-| `records_lost` | reactor, datalogger | events were dropped or a commit interval was lost; `data`: the count and the time range, if known. The datalogger writes one per device when it starts after an unclean stop |
+| `records_lost` | reactor, datalogger | events were dropped or a commit interval was lost; `data`: the count and the time range, if known. The datalogger writes one per device when it opens the experiment after an unclean stop (`from`: the last commit, `to`: now), with the experiment time and segment of the device's newest stored record |
 
 Events are kept only while the device's state names the open experiment;
-those of an idle reactor are relayed to the subscriber and dropped.
+those of an idle reactor are relayed to the subscriber and dropped. The
+test is made when the datalogger reads the event, against the device's
+state as it stands then (the run keys read so far on any of its
+connections). As there is no order between connections (3.2), a script
+thread's event read before the coordinator's run keys is dropped the same
+way, although the script ran inside the experiment. This is why the
+reactor sends the run keys before it starts any script, at a first start
+and at a resume (6.3). After a datalogger restart, a script's events read
+before the coordinator has sent its whole view again are dropped too,
+without a mark.
 
 ### 7.7 The board and the commit
 
@@ -1591,7 +1610,12 @@ for the flash.
 
 At a **commit checkpoint** the datalogger first reads the device's other
 connections to their current end, so that the last values of the threads
-that were shut down before it are in; it commits that device's consistent
+that were shut down before it are in. Such a read (a *drain* of the
+command queue, also done for `flush` and a reconnecting sender) first
+accepts the connections still waiting on the listener and reads those
+that haven't passed their hello yet: a sender's `connect` returns before
+the datalogger has seen the connection, and its messages follow at once.
+Then it commits that device's consistent
 state at once; until the transaction is done it reads, but holds back and
 does not apply, whatever the device sends after it, so a commit holds
 exactly that state and never a later update. `flush` is a barrier: it
@@ -1664,8 +1688,8 @@ publishes the items as its stream's events (section 9).
 
 ### 7.9 CSV export
 
-`export` (the manager; `chibioctl export`, and the web service's download
-routes) writes, into the experiment's `export/` folder:
+`export` (the manager; `chibioctl export`, and the web service's
+`data.zip`) writes, into the experiment's `export/` folder:
 
 * one file per device that joined, `<label>.csv`, where the label is the
   sanitised readable name or the device ID (`-<device id>` is appended if
@@ -2581,13 +2605,13 @@ How to run everything is in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 Results of runs on the device are kept in [measurements/](measurements/):
 the on-device validation (soak, flash writes, kill tests, watchdog timing,
-load; the scripts are in `tools/validation/`), the thermostat's
+load; the remaining scripts are in `tools/validation/`, the load generators were removed), the thermostat's
 convergence, the device test and the fault campaign. What is not tested yet is listed in [todos.md](todos.md),
 "Tests and tooling" and "Before production use".
 
 | Level | What is tested | With | Where |
 |---|---|---|---|
-| Unit | types and their JSON forms, the store, the adapters, timers, the database writer and readers (including crashes in the middle of commits), clock corrections, CSV export | plain `cargo test` | `#[cfg(test)]` modules and `tests/` of each crate |
+| Unit | types and their JSON forms, the store, the adapters, timers, the database writer and readers (including crashes in the middle of commits), the datalogger's correction of tentative wall times, CSV export | plain `cargo test` | `#[cfg(test)]` modules and `tests/` of each crate |
 | Golden traces | the chip drivers produce the same I2C register sequences and decoded values as the legacy program | a fake bus (`chibio-hal/src/fake.rs`) replaying traces recorded from the unmodified legacy `app.py` | `crates/chibio-hal/tests/golden.rs`, `tests/fixtures/golden/` |
 | Characterisation | the control math of the standard scripts (thermostat, OD regulation, zigzag) gives the same outputs as the legacy functions | vectors exported from the legacy program | `chibio-control/src/runtime/tests/std_scripts.rs`, `tests/fixtures/vectors/` |
 | HAL core | leases, TTLs, interlock, envelope, fault model, scan, power-cycle escalation, timing of pump stops, concurrency | a mock backend, and the simulator on a virtual clock; the real drivers on the fake bus | `crates/chibio-hal-core/tests/`, `crates/chibio-hal/tests/` |
@@ -2660,7 +2684,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | One SQLite database per experiment, in WAL mode, with a WAL checkpoint by the datalogger every 15 min | Events, history and the stored state commit atomically in one transaction; far fewer flash writes than files synced every minute; data readable with standard tools during a run. A crash of any process loses nothing committed; only a power loss can cost the minutes since the last sync, which is acceptable for a controller that falls back to a slightly older state |
 | The datalogger commits every 60 s and at commit checkpoints (`run`, `stop`, the end of a connection) | The time scale of the experiments is minutes; extra commits cost flash writes without changing what a resume can do |
 | No sample records and no script `record(map)`: history rows are the changed `record: true` variables at each checkpoint, filled forward by readers | One mechanism for what is shown and what is stored; an unchanged variable costs nothing. Accepted: one value per variable and checkpoint |
-| CSV only as an export | The stored form keeps types, events and time corrections; CSV is derived on demand |
+| CSV only as an export | The stored form keeps types, events and the tentative marks of wall times; CSV is derived on demand |
 | After a restart with an untrusted clock: resume at once, assume a zero gap, mark timestamps tentative, correct them later | A culture must not wait for a network time server. Control uses monotonic time; only the timestamps need the wall clock, and they can be corrected when it is known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
 | One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, activation checks) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
