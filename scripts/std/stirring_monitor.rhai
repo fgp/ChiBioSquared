@@ -71,8 +71,8 @@ const FLOOR0 = #{ o: 0.003, c: 0.005 };  // the least SD of a still reading (log
 // pulse trains (through `chemostat.stir_override`) of about `wiggle` seconds; the effort grows
 // with the belief, up to SHAKE_MAX from P_STUCK on, and stays there (every
 // cycle) while the bar is believed stuck. A turning bar keeps the belief near 1e-7.
-// (A stuck mode that spent whole stirring phases on pulse sweeps freed no more
-// bars than the wiggles: docs/measurements/stuck-stirrer, runs 17-23.)
+// (A stuck mode that spent whole stirring phases on pulse sweeps was dropped:
+// docs/stirring_monitor.md, "Believed stuck".)
 const P_SHAKE = 0.0005;                  // wiggle from this belief on (one still-looking cycle)
 const P_STUCK = 0.9;                     // believed stuck: wiggle at SHAKE_MAX every cycle, warn
 const SHAKE_MIN = 1.0;                   // s: the first attempt
