@@ -72,8 +72,8 @@ every desired output again and restarts the run of a pump that is on
 
 ### A deactivation can lose the race against a handler that is finishing
 `run_handler` checks the stop flag and then applies the run's writes
-(`crates/chibio-control/src/runtime/host.rs:1431-1459`). If the whole
-`deactivate_slot`, including `reset_memory` (`host.rs:1061-1104`), runs
+(`crates/chibio-control/src/runtime/host.rs`, `run_handler`). If the whole
+`deactivate_slot`, including `reset_memory` (`deactivate_slot`), runs
 between the check and `write_many`, export-only writes land after the
 reset: a `persist: false` export (e.g. `od.status =
 "measuring"`) stays set on an inactive script. Runs that also write a raw
@@ -84,29 +84,29 @@ takes, or reset after the script thread has ended.
 
 ### Raw values of a manual session are checkpointed and restored unowned
 Raw variables are `persist: true`, so `Store::persisted_values`
-(`crates/chibio-control/src/store/mod.rs:791-798`), used by the periodic
-snapshot and at shutdown (`coordinator/mod.rs:1620`), includes e.g.
+(`crates/chibio-control/src/store/mod.rs`), used by the checkpoints
+(`RuntimeHost::snapshot`), includes e.g.
 `hw.pump1.dir = 1` set by a manual session. After a resume
-`store.restore` (`runtime/host.rs:505`) writes that value back with no
+`store.restore` (`runtime/host.rs`) writes that value back with no
 owner. Not unsafe: the adapters drive owned resources only, and the next
 claim resets the value. But the UI shows an output as on that is off.
 (UI backend review, minor 8, 2026-12-10; re-checked 2026-12-10.)
 
 ### A checkpoint is not atomic with a commit that emits events
 A handler's commit that emits locks every script's timers
-(`crates/chibio-control/src/runtime/host.rs:1460-1505`); `snapshot` locks
-one script at a time (`host.rs:942-967`). A checkpoint taken across such a
+(`crates/chibio-control/src/runtime/host.rs`); `snapshot` locks
+one script at a time. A checkpoint taken across such a
 commit can hold the emitter's new state without the event queued for a
 subscriber that was read before (lost on resume), or the reverse. The
 store's values are read before the states, so variables and `state` can be
 one run apart as well. Window: microseconds; effect only after a crash at
-that checkpoint. Fix: take all timers locks in `snapshot`, as
-`shift_exp_time` does, and read `persisted_values()` inside.
+that checkpoint. Fix: take all timers locks in `snapshot` and read
+`persisted_values()` inside.
 (Events review, minor 1, 2026-12-09; re-checked by reading 2026-12-10.)
 
 ### An interrupted handler run consumes its one-shot or event
 `Timers::fire` removes a one-shot or a queued event when the handler
-starts (`crates/chibio-control/src/runtime/timers.rs:185-215`). A run that
+starts (`crates/chibio-control/src/runtime/timers.rs`). A run that
 is interrupted by shutdown has no effects, and the final checkpoint then
 holds neither the timer nor the effects; the same holds for a periodic
 checkpoint taken while the handler runs, if the process dies before the
@@ -119,22 +119,22 @@ aborted run or document it.
 ### Timed-action completions around a restart
 Three small gaps in the completion path, all bounded by a few seconds:
 * Action tags start at 1 in every reactor process
-  (`crates/chibio-control/src/runtime/mod.rs:128-133`), and the HAL's ring
+  (`Actions::next_tag`, `crates/chibio-control/src/runtime/mod.rs`), and the HAL's ring
   buffer still holds the previous process's completions with the same
   tags. Only timing (the first poll returns before the first action is
   registered) prevents a false `done`. Fix: start at a random 64-bit value.
 * After a HAL restart every pending action is ended as `hal_restart`
-  (`runtime/host.rs:1365-1372`), including one issued on the new HAL
+  (`runtime/host.rs`), including one issued on the new HAL
   instance before the poller noticed; its real completion is then ignored.
 * `wait_events` with `after_seq` above the HAL's last seq (the case right
   after a HAL restart) blocks for the full `max_wait`
-  (`crates/chibio-hal-core/src/ops.rs:520-556`) instead of returning at
+  (`crates/chibio-hal-core/src/ops.rs`, `wait_events_then`) instead of returning at
   once, which delays the detection above by up to 2 s.
 (Events review, minors 3–5, 2026-12-09; re-checked 2026-12-10.)
 
 ### A stop that never succeeded reports its original reason
 `Device::fault` completes the pending tagged actions with the reason they
-were queued with (`crates/chibio-hal-core/src/state.rs:440-447`,
+were queued with (`crates/chibio-hal-core/src/state.rs`,
 `complete_pending`), so a pump whose off-write kept failing until the
 device faulted is reported as `completed`, not `fault`.
 (Events review, minor 15, 2026-12-09; re-checked 2026-12-10.)
@@ -180,7 +180,7 @@ a read-back mismatch triggers a defensive all-off on the other slots.
 ### A pump stop can be up to one shot late during a single-shot measurement
 Pump stops and spin-up steps fire within milliseconds and are serviced
 between the shots of a multi-shot spectrum
-(`crates/chibio-hal-core/src/ops.rs:702-705`, `service_urgent`), but not
+(`crates/chibio-hal-core/src/executor.rs`, `service_urgent`), but not
 inside one shot: a stop that falls into the integration wait of an OD or FP
 reading is late by up to the rest of the shot (about 0.9 s at 255 steps).
 Realistic chemostat doses are 0.03-1.3 s, so this is a relevant over-dose.
@@ -212,7 +212,7 @@ per-lease number, proposal 4.8.)
 ### Scan results can overwrite a slot that jammed during the confirmation delay
 `do_scan` writes the routing table from probe results that are up to
 `scan_confirm_probes` x `scan_confirm_delay` (2 x 300 ms) plus probe time
-old (`crates/chibio-hal-core/src/scan.rs:150-235`). A slot that was
+old (`crates/chibio-hal-core/src/scan.rs`, `do_scan`). A slot that was
 quarantined in that window is overwritten (`Probe::Empty` -> `Empty`,
 `Probe::Id` -> `Device` with an `init` queued on a quarantined slot). "May
 be hot" survives in the list of unconfirmed slots, so this costs bus time and
@@ -223,25 +223,25 @@ of slots that became `Jammed` since they were probed.
 ### An all-off on a quarantined slot reports success when nothing hazardous was recorded
 `submit_all_off` returns `Ok(())` without touching the bus when the slot
 jammed before the job ran and no hazardous output was recorded
-(`crates/chibio-hal-core/src/ops.rs:1056-1072`). With a hazard it now
+(`crates/chibio-hal-core/src/ops.rs`, `submit_all_off`). With a hazard it now
 escalates and returns an error. An operator "all off" should not claim
 success for a slot it did not write to (stirrer, LEDs may be on); return an
 error naming the quarantine instead.
 (Concurrency fix review, nice to have for C16, 2026-12-09.)
 
 ### Thermal interlock: loose details
-* `overtemp_reads` has no upper limit (`crates/chibio-api/src/safety.rs:211`
+* `overtemp_reads` has no upper limit (`crates/chibio-api/src/safety.rs`
   checks only `>= 1`); a large value in `hal.toml` disables the trip.
 * The internal-thermometer fault rule runs only when a client calls
-  `read_temperatures` (`crates/chibio-hal-core/src/ops.rs:656-660`), not on
+  `read_temperatures` (`crates/chibio-hal-core/src/ops.rs`), not on
   the HAL's own interlock reads.
 * `high_reads` also counts while the heater is off and has no age
-  (`crates/chibio-hal-core/src/interlock.rs:80-93`), so one high read after
+  (`crates/chibio-hal-core/src/interlock.rs`), so one high read after
   heating starts can trip. Conservative; the pre-heat check relies on it.
 (Events review, minors 14 and 16, 2026-12-09; re-checked 2026-12-10.)
 
 ### A watchdog pin that cannot be driven is not reported
-`crates/chibio-hal-core/src/threads.rs:352-373`: a failing
+`crates/chibio-hal-core/src/threads.rs`: a failing
 `set_watchdog_pin` is only logged; `WatchdogStatus.kicking` stays true, so
 `health` reports a toggling watchdog while the pin is not driven (and the
 reactors lose power). (Documentation clean-up, 2026-12-10.)
@@ -389,7 +389,7 @@ sim-experiment test) must show that it stops.
 
 ### Simulator heater is 2.5–3× weaker than the device
 The simulator's thermal model has `heater_max_rise_c: 25.0` and
-`thermal_tau_s: 300.0` (`crates/chibio-sim/src/physics.rs:110-111`): a duty
+`thermal_tau_s: 300.0` (`crates/chibio-sim/src/physics.rs`): a duty
 of 0.4 holds 35 °C at 25 °C ambient. The device needs about 0.13 (fitted
 plant ≈ 70 °C per unit duty, τ ≈ 2300 s;
 docs/measurements/thermostat-convergence-2026-12-10.md). So the simulated
@@ -399,14 +399,14 @@ gain should be about 65–75 °C per unit duty, with a matching time constant.
 (Thermostat convergence test, 2026-12-10; constants re-checked 2026-12-10.)
 
 ### Simulator ignores `bus_fault_after`
-`crates/chibio-sim/src/sim.rs:21` hard-codes `BUS_FAULT_AFTER = 10 s`, and
+`crates/chibio-sim/src/sim.rs` hard-codes `BUS_FAULT_AFTER = 10 s`, and
 its bus stays `Degraded` for 5 s where the real backend uses 60 s
 (`BusConfig::degraded_for`). (Documentation clean-up, 2026-12-10.)
 
 ## Other
 
 ### Small things
-* `chibio-web` handles only SIGINT (`crates/chibio-web/src/main.rs:44-46`);
+* `chibio-web` handles only SIGINT (`crates/chibio-web/src/main.rs`, `tokio::signal::ctrl_c`);
   systemd's SIGTERM ends it without the graceful shutdown.
 * `emit` checks only the number of emits against the limit of 100,
   `pump_run` / `pulse` check emits + actions, `measure` all three
