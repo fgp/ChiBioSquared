@@ -19,9 +19,9 @@
 # Data directory (the supervisor, the datalogger and the manager): the current
 # experiment (state/), the experiment databases (experiments/) and the
 # user's script library (scripts/). Change it only when no experiment is
-# current. chibioctl, run by hand, does not read this file: for its commands
-# that read the data directory directly, export CHIBIO_DATA_DIR or pass
-# --data-dir.
+# current. chibioctl, run by hand, does not read this file: for its
+# --offline commands, which read the data directory directly, export
+# CHIBIO_DATA_DIR or pass --data-dir.
 #CHIBIO_DATA_DIR=/var/lib/chibiosq
 
 # System script library: the scripts shipped with the software (std/...).

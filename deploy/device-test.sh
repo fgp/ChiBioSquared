@@ -3,7 +3,7 @@
 #
 #   deploy/device-test.sh [cargo args...] [-- test-binary args...]
 #   e.g.  deploy/device-test.sh -p chibio-api
-#         deploy/device-test.sh -p chibio-hal -- --test-threads=1 fake_bus
+#         deploy/device-test.sh -p chibio-hal -- --test-threads=1 misrouted
 #
 # Binaries go to $CHIBIO_DEVICE_DIR/tests/ (default
 # /root/chibio/dev/<branch>/tests/). Tests that touch I2C/GPIO must take the
