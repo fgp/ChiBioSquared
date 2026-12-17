@@ -211,8 +211,8 @@ impl Checker {
 // The watchdog pin
 // ---------------------------------------------------------------------------
 
-/// Polls the watchdog pin every millisecond in a thread (as
-/// `tools/validation/wdjitter.py`) and records its edges.
+/// Polls the watchdog pin every millisecond in a thread and records its
+/// edges.
 struct GpioSampler {
     stop: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<(Vec<(f64, bool)>, f64)>,

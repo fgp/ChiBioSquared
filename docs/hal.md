@@ -1174,9 +1174,11 @@ write pending):
 1. **Emergency off, once, at once.** The executor calls
    `SlotBackend::emergency_off`: one select–write–deselect burst that sets
    the HEAT, UV and all-LED registers of the reactor PWM chip to 0, a
-   single attempt with no read-back and no retries. Then the multiplexer is
-   reset, whatever the outcome. If the writes were acknowledged, the slot
-   is quarantined as usual.
+   single attempt with no read-back and no retries. The executor does no
+   bus recovery itself: if the bus stays blocked, the maintenance thread
+   recovers it (below, including a driver reload), while the watchdog keeps
+   toggling. If the writes were acknowledged, the slot is quarantined as
+   usual.
 2. **Controlled power cycle** if the emergency off failed. Once the slot's
    deadline has passed (the earliest remaining TTL or pump run of its
    hazardous outputs, 7.8; immediately if one already has run out or the

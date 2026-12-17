@@ -156,7 +156,7 @@ the clients.
 
 Outside `crates/`: `scripts/std/` (the standard control scripts),
 `web/` (the browser app), `deploy/` (build and deploy scripts, systemd
-units), `tools/validation/` (measurements on the device), `tests/fixtures/`
+units), `tests/fixtures/`
 (reference data recorded from the legacy program).
 
 `chibio-api` is the contract between the components. The HAL traits have
@@ -2743,7 +2743,7 @@ How to run everything is in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 Results of runs on the device are kept in [measurements/](measurements/):
 the on-device validation (soak, flash writes, kill tests, watchdog timing,
-load; the remaining scripts are in `tools/validation/`, the load generators were removed), the thermostat's
+load; the scripts used are removed), the thermostat's
 convergence, the device test and the fault campaign. What is not tested yet is listed in [todos.md](todos.md),
 "Tests and tooling" and "Before production use".
 

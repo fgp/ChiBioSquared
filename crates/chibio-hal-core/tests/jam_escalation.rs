@@ -62,7 +62,6 @@ fn jam_without_hot_outputs_makes_no_emergency_attempt() {
 fn jam_with_uv_on_emergency_off_succeeds_no_power_cycle() {
     let r = two();
     heat_on(&r, Output::Uv, Duration::from_secs(10));
-    let rc = r.w().recover_calls;
     {
         let mut w = r.w();
         let m = w.r(Slot::M0);
@@ -80,10 +79,6 @@ fn jam_with_uv_on_emergency_off_succeeds_no_power_cycle() {
             .filter(|c| **c == Call::EmergencyOff)
             .count(),
         1
-    );
-    assert!(
-        r.w().recover_calls > rc,
-        "mux reset after the emergency burst"
     );
     assert_eq!(r.w().r(Slot::M0).out(Output::Uv), 0.0);
     let ReactorState::Faulted {

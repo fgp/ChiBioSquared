@@ -268,7 +268,7 @@ stay in T1.
   the reactors lose power. A safe failure, but it ends the scenario.
 * ptrace overhead on the single core applies to the traced executor only;
   to be measured first (scenario HW-S0: attach without `inject` for 5 min
-  under a running stack; compare watchdog jitter with `wdjitter.py`,
+  under a running stack; compare watchdog jitter (the testkit's GPIO sampler),
   transfer latency, CPU of `strace`). Abort criterion: watchdog period p99
   outside 150–260 ms.
 
@@ -344,8 +344,7 @@ skill already allows.
 | Script regulation + blind decay | reactor process | nothing but itself |
 | Heater TTL (30 s from a reactor process), lease 30 s, interlock (3 good reads > 70 °C), envelope | HAL process (`hal-safety` thread + slot executors) | reactor / supervisor / web death or stop. **Not** a stopped or dead HAL; the interlock needs good IR reads; the off-write needs a working bus |
 | **Hardware watchdog**: reactors are powered only while P8_11 toggles; power drops ≈ 1.5–1.9 s after the last toggle (measured), PWM chips reset to all-off | hardware; the toggling thread is `hal-watchdog` inside the HAL | HAL SIGSTOP, SIGKILL, panic (abort), clean exit: toggling stops with the process. This is the only protection against a locked-up HAL, and it is sufficient: **a frozen HAL cannot keep the heater on for more than ≈ 2 s** (a heater whose MOSFET has failed short stays on: its 12 V is not switched, hal.md 1.2) |
-| Watchdog gate (`HalCore::gate`): stops toggling when an executor is stuck > 5 s, for 3 s at a time during a bus fault (bus unusable > 10 s), or for a controlled power cycle | HAL | a wedged bus or driver. It does **not** watch the `hal-safety` thread itself (§9 W4) |
-| Independent monitor (`tools/validation/monitor.py`) | separate process; reads through the HAL | regulation errors; not HAL lock-ups (it then sees no data and stops the stack) |
+| Watchdog gate (`HalCore::gate`): stops toggling when an executor is stuck > 5 s, for 3 s at a time during a bus fault (bus unusable > 10 s), or for a controlled power cycle | HAL | a wedged bus or driver. It also checks the `hal-safety` heartbeat: a loop that has not run for about 1 s plus its tick aborts the HAL |
 
 There is no other external watchdog. Consequences for the design:
 
@@ -413,7 +412,7 @@ scenario expects), HEAT at the script's duty or 0.
 STIR 0.5 and one LED at 0.1 on every reactor, heater off; SIGSTOP the HAL for
 5 s; after SIGCONT assert `power_lost` handling (`boot_epoch` + 1 on all,
 outputs re-applied by the reactor processes) and, during the stop, that
-`gpio45` does not change (read-only sysfs, as `wdjitter.py`). Repeat with
+`gpio45` does not change (read-only sysfs, as the testkit's GPIO sampler). Repeat with
 SIGKILL. Until HW-0 has passed in the same campaign run, no scenario
 combines a HAL lock-up with a heater that may be on.
 
@@ -511,7 +510,7 @@ stirrer and an LED on first, then in H1.
 |---|---|---|
 | RR1 | **Hold time of the watchdog circuit:** up to ≈ 2 s of heater at its duty after the stop. Repeated stops shorter than the hold time (stop 1 s, run 0.3 s, …) keep the reactors powered while the HAL is mostly frozen; TTL and interlock then run only in the gaps, but on monotonic time, so the heater still goes off ≤ TTL + one stop | scenario "stutter" (1 s stop / 0.3 s run for 2 min) in H0 with an LED under a 5 s TTL: off at ≈ 5–6 s; then in H1 |
 | RR2 | **Resume without `boot_wait`** (resolved, see right): the first transfers after SIGCONT hit chips that are just powering up. Outcomes: retries absorb it; or failures count towards `Faulted`; or a timeout after the select is classified as a **slot jam** → 30 s quarantine (and, with HEAT desired > 0, emergency off / controlled power cycle of all reactors). Safe in each branch, but a 3 s stop should not cost a much longer outage. Candidate fix: the watchdog loop notices it was late by more than the trip time and treats it as a watchdog pause (bookkeeping reset, `boot_wait`, forced re-init) | recovery time asserted per stop length; W10 **Resolved (user decision 2026-12-10, branch `rust-wp-fix-rejoin`): a toggle gap > 1.5 s is handled as a watchdog stop (pause, `boot_wait`, forced re-init that also probes quarantined slots); a jam while paused / stopped / within the drop-out time of the last toggle is not a slot fault (docs/hal.md 7.5, 7.7).** |
-| RR3 | **Only non-watchdog threads lock up** (the pin keeps toggling). Covered: a slot executor stuck in a backend call > 5 s, and a bus unusable > 10 s, stop the watchdog (the latter for 3 s at a time). **Not covered:** the `hal-safety` thread (lease expiry, TTLs, pump stops, interlock reads): `gate()` does not look at it. A panic there aborts the process (covered); a deadlock or livelock does not (W4). `gate()` takes the state lock, so a thread stuck *holding that lock* blocks the watchdog loop too (covered, by accident). The RPC threads do not matter for safety. So the 5 s executor gate is necessary but not sufficient: add a safety-tick heartbeat to the gate (older than ≈ 2 s → stop toggling) | hal-core test with a stall hook; cannot be produced with signals (SIGSTOP is per process) |
+| RR3 | **Only non-watchdog threads lock up** (the pin keeps toggling). Covered: a slot executor stuck in a backend call > 5 s, and a bus unusable > 10 s, stop the watchdog (the latter for 3 s at a time). Also covered (W4, fixed in rpc-fix-f-hal): the `hal-safety` thread (lease expiry, TTLs, pump stops, interlock reads): the watchdog thread checks its heartbeat, and one that has not moved for 1 s plus its tick drives the pin low and aborts the HAL (a panic there aborts it too). `gate()` takes the state lock, so a thread stuck *holding that lock* blocks the watchdog loop too (covered, by accident). The RPC threads do not matter for safety | hal tests `panic_hook.rs` (stalled hal-safety → SIGABRT) |
 | RR4 | Covered lock-ups still take 5 s (stuck gate) + ≈ 2 s (hold) to cut power: up to ≈ 7 s of heater beyond its TTL | acceptable at any duty the regulator uses; stated for completeness |
 | RR5 | Pump board power: assumed to drop with the reactor; unproven | HW-0b (F6) before any HAL lock-up with a pump running |
 | RR6 | Pin level while stopped (high or low): assumed irrelevant (the circuit wants edges) | HW-0 stops the HAL at random phases, ≥ 20 repetitions: both levels occur |
@@ -675,7 +674,7 @@ These are hypotheses; each has a scenario above. None was changed.
 | W1 | A stuck or low-reading IR sensor makes the thermostat heat fully; the HAL interlock only trips on good reads above the cut-off. Same in legacy. **Dropped (user, 2026-12-10): accepted as a known limitation; no new checks, since they add failure cases.** | — |
 | W2 | **Resolved.** When the whole temperature measurement fails, `thermostat.rhai` makes a blind run: the duty decays, and regulation resumes once the reads return | TH6, P2 15 s/45 s |
 | W3 | A process stopped (SIGSTOP, or CPU-starved) while a handler runs may exceed the run's 10 s on SIGCONT and fail that run (only that run: the script stays active). Handlers only compute, so the window is milliseconds; a measurement in progress is on a thread of its own without a time limit | P1 15 s during a handler run; P6 |
-| W4 | The watchdog gate checks executors and bus health, not the `hal-safety` thread. If that thread stalls (deadlock, not panic) TTLs and leases stop being enforced while the watchdog keeps the reactors powered. A heartbeat of the safety tick in `gate()` would close it | T1: needs a test hook to stall the safety thread (hal-core test only) |
+| W4 | (Fixed in rpc-fix-f-hal.) A stalled `hal-safety` thread (deadlock, not panic) would stop TTLs and leases while the watchdog keeps the reactors powered; the watchdog thread now checks its heartbeat and aborts the HAL after about 1 s plus its tick | covered: hal `tests/panic_hook.rs` (start hook stalls hal-safety → SIGABRT) |
 | W5 | Unflushed record backlog is unbounded while the DB cannot be written; alerts flood (openissues) | D1 |
 | W6 | Supervisor detection of a **stopped** HAL takes 30–90 s, and its SIGTERM stays pending on a stopped process (30 s more until SIGKILL); meanwhile every run is paused. Acceptable? A stopped HAL is already a power cut on hardware | P2 120 s |
 | W7 | kill −9 of a reactor within 60 s after an activation loses the active set (checkpoint every 60 s). **Dropped (user, 2026-12-10): crashes are rare and recovery matters for long-running experiments; no extra checkpoint writes.** (Moot since the RPC redesign: the reactor sends its changes at once and checkpoints within a second; `full_stack::a_reactor_killed_after_a_checkpoint_resumes_its_state`.) | — |

@@ -59,7 +59,6 @@ web/                    browser app (index.html, app/, vendor/), embedded
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
                         systemd units chibiosq.service, chibiosq-web.service
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
-tools/validation/       scripts for on-device measurements
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
                         openissues, todos, looseends, legacy-architecture,
