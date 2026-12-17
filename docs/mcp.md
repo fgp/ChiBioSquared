@@ -1,7 +1,7 @@
 # Proposal: an MCP server for Chi.Bio
 
 **Status: design agreed, not built.** The user has decided where it runs and
-what the first version does (MCP over HTTP in its own process; everything
+what the first version does (MCP over HTTP in its own process, reached through the web UI's address; everything
 the web interface can do except manual control; editing scripts as a
 main goal; a safeguard for deleting experiments). Section 7 lists
 what is still open. It assumes the manager's client API as it
@@ -39,8 +39,20 @@ unattended belongs in a script, which the agent can write.
 A binary `chibio-mcp`, run as its own systemd unit `chibiosq-mcp.service`
 next to `chibiosq-web.service`, and like it outside the supervisor:
 
-* It speaks MCP's **streamable HTTP** transport on its own port (say
-  `--listen 0.0.0.0:5001`, a choice for the user).
+* It speaks MCP's **streamable HTTP** transport on a Unix socket,
+  `<socket dir>/mcp.sock` (`/run/chibio/mcp.sock` on the device), not on
+  a network port. Clients reach it **through `chibio-web`**, at
+  `http://<device>/mcp` (user, 2026-12-17): the web forwards every request
+  under `/mcp` to the socket and the answer back, as bytes. One address
+  for the web UI and agents, and later one place for authentication
+  (5.4). `chibio-web` gains no business logic by it: it forwards without
+  looking into the requests.
+* The forwarding streams: MCP's streamable HTTP keeps responses open as
+  server-sent events, so the web passes them through unbuffered, and
+  passes the request and response headers through unchanged (MCP's
+  `Mcp-Session-Id`, `Origin`, later `Authorization`). If `chibio-mcp` is
+  not running, `/mcp` answers 503. The proxy uses hyper, which axum
+  already brings; an estimated hundred lines in `chibio-web`.
 * Toward the stack it is a client of the manager like `chibio-web` and
   `chibioctl`: the generated tarpc clients (`AsyncControlClient`,
   `AsyncReactorsClient`) on `control.json.sock` and `reactors.json.sock`.
@@ -50,7 +62,8 @@ next to `chibiosq-web.service`, and like it outside the supervisor:
   manager does not offer becomes a manager extension (section 4).
 * It can be restarted, stopped or left out at any time without
   affecting experiments or the web UI. It holds no state besides the MCP
-  sessions of the connected clients.
+  sessions of the connected clients. Agents depend on `chibio-web` in
+  turn: while it restarts, they cannot reach the MCP server.
 
 Cost on the device: one more process, permanently: tokio on one or two
 threads, an estimated 3–6 MB RSS (to be measured). The binary is
@@ -240,10 +253,13 @@ None in the first version, like the web UI (design.md 1.3: a trusted
 network). Authentication comes later for the web UI and the MCP server
 at the same time (user, 2026-12-17): the web UI will let the user copy a
 token, which is pasted into the agent's MCP configuration and sent with
-every request (`Authorization: Bearer …`).
+every request (`Authorization: Bearer …`). Since every MCP request comes
+through `chibio-web` (section 2) and `chibio-mcp` listens on no network
+port, the web checks the token for both; `chibio-mcp` needs no
+authentication of its own.
 
-Independent of that, the MCP server checks the `Origin` header from the
-start (the MCP specification requires it for HTTP servers, against DNS
+Independent of that, `chibio-mcp` checks the `Origin` header (forwarded
+by the web) from the start (the MCP specification requires it for HTTP servers, against DNS
 rebinding from a browser). Remote MCP connectors (claude.ai) would need
 a public address and OAuth; out of scope.
 
@@ -268,16 +284,22 @@ the two apart.
 * **Crate:** `crates/chibio-mcp` (bin), depending on `chibio-api` and
   `chibio-manager` (its clients) only. The unit
   `deploy/chibiosq-mcp.service`; the binary in `CHIBIO_STACK_BINS`.
+* **Web:** the `/mcp` forwarding in `chibio-web`, and its row in
+  design.md 9.2.
 * **Tests:** on the host against the manager on the simulated stack (as
   `chibioctl`'s tests do): every tool's answer shape, errors passed
   through, the `Origin` check, the deletion refused without
-  elicitation and with a wrong name.
+  elicitation and with a wrong name; in `chibio-web`, a session through
+  the forwarding (streamed events arrive unbuffered, headers pass, 503
+  without `chibio-mcp`).
 * **Effort:** the server with the tools of section 3 and the resources:
-  about three days; the script test on the device: one to two days with
+  about three days; the forwarding in the web: half a day; the script test on the device: one to two days with
   the measurements; the script-editing tools, once the manager has them:
   a day.
 * **Work-package plan:** one package, `chibio-mcp` (a new crate, the
-  workspace `Cargo.toml`, `deploy/`), after the current fix batch; its
+  forwarding in `chibio-web`, the workspace `Cargo.toml`, `deploy/`),
+  after the current fix batch; the forwarding is coordinated with
+  whoever works on `chibio-web` then; its
   script-editing tools follow the manager's script editing in a later
   package.
 
