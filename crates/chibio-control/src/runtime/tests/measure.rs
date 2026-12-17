@@ -160,7 +160,7 @@ fn other_handlers_run_meanwhile() {
     let h = harness();
     h.run(&[(
         "m",
-        r#"on(every(1.0), "tick"); on(after(0.5), "run"); state.log = [];
+        r#"on(every(1.0), "tick"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(0.5), "run"); } state.log = [];
            fn tick(info) { state.log.push("tick"); }
            fn run(info) { measure(#{ od: 9 }, "done"); state.log.push("run"); }
            fn done(info, result) { state.log.push("done"); }"#,
@@ -179,7 +179,7 @@ fn a_new_request_replaces_the_one_for_the_same_handler() {
     let h = harness();
     h.run(&[(
         "m",
-        r#"on(after(0.0), "first"); on(after(0.5), "second"); state.log = [];
+        r#"on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(0.0), "first"); on(after(0.5), "second"); } state.log = [];
            fn first(info) { measure(#{ od: 5 }, "a"); measure(#{ od: 4 }, "b"); }
            fn second(info) { measure(#{ od: 3 }, "a"); }
            fn a(info, result) { state.log.push(["a", now(), result.od.len()]); }
@@ -196,7 +196,7 @@ fn a_new_request_replaces_a_result_not_yet_handled() {
     let h = harness();
     h.run(&[(
         "m",
-        r#"on(after(0.0), "first"); on(after(0.1), "second"); state.log = [];
+        r#"on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(0.0), "first"); on(after(0.1), "second"); } state.log = [];
            fn first(info) { measure(#{ od: 5 }, "done"); }
            fn second(info) { test_block(5.0); measure(#{ od: 2 }, "done"); }
            fn done(info, result) { state.log.push(result.od.len()); }"#,
@@ -265,7 +265,7 @@ fn a_restart_loses_the_result() {
     drop(h);
     let h = harness();
     h.load(&[("m", ONE)]).unwrap();
-    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap) }).unwrap();
+    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap), paused: false }).unwrap();
     h.adv(90.0);
     assert!(log(&h).is_empty());
     h.adv(10.0); // the timer, at 100 s

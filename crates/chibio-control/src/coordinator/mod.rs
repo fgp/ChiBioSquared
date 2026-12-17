@@ -212,6 +212,10 @@ pub(crate) struct Inner {
     /// lifecycle operation acts, so none can run after the final checkpoint.
     shutting_down: AtomicBool,
     started: MonoTime,
+    /// The run's join is complete (`run/joined` in the keyed view): set
+    /// for the commit of a first start once its scripts are switched on,
+    /// at once for a resume; cleared at `stop`.
+    joined: AtomicBool,
 }
 
 /// One reactor's coordinator. See the module docs.
@@ -244,7 +248,7 @@ impl Coordinator {
         let hal_started = hal_info0.as_ref().map(|h| h.started_at);
         let safety = hal_info0.map(|h| h.safety).unwrap_or_default();
         let info = reactor.info().ok();
-        let store = Store::new(clock.clone());
+        let store = Store::new();
         declare_standard(
             &store,
             &safety,
@@ -326,6 +330,7 @@ impl Coordinator {
             stop: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             started: clock.now(),
+            joined: AtomicBool::new(false),
             cfg,
         });
         let _ = wedge_cell.set(Arc::downgrade(&inner));
@@ -863,38 +868,53 @@ impl Inner {
         self.sink.set_time(Some(time));
         let t_exp = self.sink.t_exp().unwrap_or(0.0);
         if !first {
+            // A stored state with `run/joined` (the manager resumes only
+            // such a one).
+            self.joined.store(true, Ordering::SeqCst);
             // The run keys before the restored scripts start: they take
             // their resources at once (`ownership_changed`), and the
             // datalogger keeps a device's records only while its state
             // names the open experiment.
             self.sink.send_run_keys();
         }
-        if let Err(e) = self.host.start(StartOptions { t_exp, restore }) {
+        // Paused until the join (or the resume) is committed: no handler
+        // runs before, but the switch-ons' `lifecycle(enabled)`.
+        if let Err(e) = self.host.start(StartOptions { t_exp, restore, paused: true }) {
+            self.joined.store(false, Ordering::SeqCst);
             self.sink.set_run(None);
             return Err(e);
         }
         j.running = true;
         let experiment = j.experiment.folder.clone();
         let activate = std::mem::take(&mut j.activate);
+        let scripts: BTreeMap<String, String> =
+            j.scripts.iter().map(|r| (r.name.clone(), r.sha256.clone())).collect();
         if first {
-            let scripts: BTreeMap<String, String> =
-                j.scripts.iter().map(|r| (r.name.clone(), r.sha256.clone())).collect();
             // The run keys first (the datalogger keeps a device's rows
-            // only while its state names the open experiment), the event,
-            // then the run configuration and the first state committed and
-            // synced (one-way: the reactor doesn't wait).
+            // only while its state names the open experiment), then the
+            // switch-ons: `lifecycle(check)` and `lifecycle(enabled)` of
+            // each script. A refusal or an error fails the join: nothing is
+            // committed as joined, the next join starts afresh.
             self.sink.send(Scope::all(), None, true);
+            for name in &activate {
+                if let Err(e) = self.host.activate(name) {
+                    tracing::warn!(script = %name, "join refused: switching {name} on failed: {e}");
+                    let e = match e {
+                        ControlError::Script { .. } | ControlError::Internal { .. } => e,
+                        e => ControlError::Script { script: name.clone(), message: e.to_string() },
+                    };
+                    self.refuse_first_start(&mut life, &e);
+                    return Err(e);
+                }
+            }
+            // The join is complete: the event, then the run configuration
+            // and the first state committed with `run/joined` and synced
+            // (one-way: the manager confirms it with a flush).
+            self.joined.store(true, Ordering::SeqCst);
             // (Only names and hashes: the scripts' declarations are in the
             // experiment's `scripts` table, and the event must fit a message.)
             self.sink.event("runtime", events::JOINED, json!({"scripts": scripts}));
             self.sink.commit(true);
-            for name in &activate {
-                if let Err(e) = self.host.activate(name) {
-                    tracing::warn!(script = %name, "activation at the first start failed: {e}");
-                    self.sink.alert(format!("script {name} not activated: {e}"));
-                }
-            }
-            self.sink.send(Scope::all(), None, false);
         } else {
             self.sink.send(Scope::all(), None, true);
             self.sink.event("runtime", events::RESUME, json!({"segment": segment}));
@@ -902,10 +922,30 @@ impl Inner {
         }
         tracing::info!(%experiment, first, segment, "running");
         self.publish_phase(&life, RunState::Running);
-        if !self.device_ready() {
+        if self.device_ready() {
+            self.host.resume();
+        } else {
             self.pause();
         }
         Ok(())
+    }
+
+    /// A first start whose switch-on failed: everything stops as at `stop`,
+    /// but nothing is committed; `idle`, the error published as
+    /// `status/join_error`.
+    fn refuse_first_start(&self, life: &mut Life, e: &ControlError) {
+        self.host.deactivate_all("join_refused");
+        self.host.stop();
+        self.end_manual_sessions();
+        self.sink.set_run(None);
+        self.host.unload();
+        self.joined.store(false, Ordering::SeqCst);
+        life.joined = None;
+        let mut msg = e.to_string();
+        chibio_api::limits::cut_text(&mut msg, chibio_api::limits::MAX_EVENT_TEXT);
+        self.status.write().unwrap_or_else(|e| e.into_inner()).join_error = Some(msg);
+        self.publish_phase(life, RunState::Idle);
+        self.sink.send(Scope::all(), None, false);
     }
 
     /// `stop`, from any phase: script threads shut down, manual sessions
@@ -934,6 +974,7 @@ impl Inner {
         }
         // The run keys go after the last commit (relayed, never written).
         self.sink.set_run(None);
+        self.joined.store(false, Ordering::SeqCst);
         self.host.unload();
         life.joined = None;
         self.publish_phase(&life, RunState::Idle);
@@ -1006,7 +1047,12 @@ impl Inner {
         tracing::error!("{what}: saving, then restarting the process");
         let me = self.clone();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // Both helpers at the reactor's real-time priority, as every reactor
+        // thread but the lifecycle lane (docs/design.md, priorities): under
+        // the other reactors' real-time load a normal-priority save could
+        // miss its bound.
         let spawned = std::thread::Builder::new().name("wedge-save".into()).spawn(move || {
+            chibio_cq::rt::set_current("wedge-save", chibio_cq::rt::prio::REACTOR);
             me.shutting_down.store(true, Ordering::SeqCst);
             let t0 = Instant::now();
             loop {
@@ -1031,6 +1077,7 @@ impl Inner {
         let me = self.clone();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let _ = std::thread::Builder::new().name("release".into()).spawn(move || {
+            chibio_cq::rt::set_current("release", chibio_cq::rt::prio::REACTOR);
             me.adapters.shutdown();
             let _ = tx.send(());
         });
@@ -1134,6 +1181,10 @@ impl Inner {
         if scope.all {
             let (run, v) = self.sink.run_keys();
             c.keys.extend(run);
+            if self.joined.load(Ordering::SeqCst) {
+                let meta = Meta::new(KeyKind::Run);
+                c.keys.insert(keys::RUN_JOINED.into(), KeyValue { value: PlainValue::Bool(true), meta, version: v });
+            }
             c.read_at.insert((Source::Run, None), v);
             let (status, v) = self.status_keys();
             c.keys.extend(status);

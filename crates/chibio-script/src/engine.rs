@@ -68,10 +68,34 @@ pub enum EventSpec {
     /// A named event of this reactor, by full name `<source>.<name>`
     /// (docs/controlscripts.md, "Event sources").
     Event(String),
-    /// `on(activate, "handler")`: the activation check (docs/design.md,
-    /// "Lifecycle of experiments and scripts"). Not an event: the handler runs synchronously at each
-    /// activation and may refuse it by throwing.
-    Activate,
+    /// `on(lifecycle(..), "handler")`: a step of the script's switch-on or
+    /// start (docs/controlscripts.md, "Lifecycle events"). At most one
+    /// handler per kind.
+    Lifecycle(Lifecycle),
+}
+
+/// The lifecycle events of a script (docs/controlscripts.md, "Lifecycle
+/// events"), in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// At a switch-on only: a read-only run that may refuse it by throwing.
+    Check,
+    /// Once per switch-on, after `Check`: a normal run; an error refuses
+    /// the switch-on.
+    Enabled,
+    /// Every time the script starts running: after `Enabled` at a
+    /// switch-on, alone at a resume after a restart of the reactor.
+    Started,
+}
+
+impl Lifecycle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lifecycle::Check => "check",
+            Lifecycle::Enabled => "enabled",
+            Lifecycle::Started => "started",
+        }
+    }
 }
 
 /// The internal name of the event "condition `full` is released".
@@ -211,7 +235,7 @@ pub struct ScriptCtx {
     pub stop_sig: Signal,
     /// Wakes the idle thread (stop, resume, new timers, time shift).
     pub wake: Signal,
-    /// An activation check is running: the script may only read (no
+    /// A `lifecycle(check)` run: the script may only read (no
     /// hardware, no writes, no events, no `state` changes).
     check_mode: AtomicBool,
     pub run: Mutex<RunInfo>,
@@ -288,12 +312,12 @@ impl ScriptCtx {
         self.check_mode.load(Ordering::SeqCst)
     }
 
-    /// The handler of `on(activate, ..)`, if declared.
-    pub fn activation_handler(&self) -> Option<String> {
+    /// The handler of `on(lifecycle(kind), ..)`, if declared.
+    pub fn lifecycle_handler(&self, kind: Lifecycle) -> Option<String> {
         lock(&self.decl)
             .events
             .iter()
-            .find(|(e, _)| *e == EventSpec::Activate)
+            .find(|(e, _)| *e == EventSpec::Lifecycle(kind))
             .map(|(_, h)| h.clone())
     }
 
@@ -402,7 +426,7 @@ impl ScriptCtx {
         self.check_stop()?;
         if self.in_check() && what != "now" {
             return Err(rt(format!(
-                "{what}() is not allowed in the activation check (it may only read variables)"
+                "{what}() is not allowed in lifecycle(check) (it may only read variables)"
             )));
         }
         if self.is_loading() {
@@ -493,13 +517,13 @@ fn ns_get(h: &mut NsHandle, key: &str) -> RResult<Dynamic> {
     if let Some(v) = pending_write(&h.ctx, &full) {
         return Ok(value_to_dynamic(&v));
     }
-    let (v, updated) = h
+    let (v, written) = h
         .ctx
         .env
         .vars
         .get_entry(&full)
         .map_err(|e| rt(var_error(&e)))?;
-    if h.ns == "hw.temp" && SAMPLED.contains(&key) && updated.is_none() {
+    if h.ns == "hw.temp" && SAMPLED.contains(&key) && !written {
         return Err(rt(format!(
             "'{full}' has no value yet (no successful sample)"
         )));
@@ -516,7 +540,7 @@ fn ns_set(h: &mut NsHandle, key: &str, value: Dynamic) -> RResult<()> {
     }
     if h.ctx.in_check() {
         return Err(rt(format!(
-            "writing '{full}' is not allowed in the activation check (it may only read variables)"
+            "writing '{full}' is not allowed in lifecycle(check) (it may only read variables)"
         )));
     }
     if h.ctx.is_loading() {
@@ -563,7 +587,7 @@ fn state_get(h: &mut StateHandle, key: &str) -> RResult<Dynamic> {
 fn state_set(h: &mut StateHandle, key: &str, value: Dynamic) -> RResult<()> {
     h.0.check_stop()?;
     if h.0.in_check() {
-        return Err(rt("state and persist cannot be changed in the activation check"));
+        return Err(rt("state and persist cannot be changed in lifecycle(check)"));
     }
     lock(&h.0.state).set(h.1, key, value).map_err(rt)
 }
@@ -992,6 +1016,8 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             _ => Err(rt(format!("after(d): d must be a number ≥ 0, got {d}"))),
         }
     });
+    engine.register_type_with_name::<Lifecycle>("Lifecycle");
+    engine.register_fn("lifecycle", |k: Lifecycle| -> EventSpec { EventSpec::Lifecycle(k) });
     let c = ctx.clone();
     engine.register_fn("event", move |full: &str| -> RResult<EventSpec> {
         c.check_stop()?;
@@ -1279,18 +1305,28 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             if !args.is_empty() {
                 return Err(rt("on(..) with arguments is only allowed in a handler"));
             }
+            if let EventSpec::After(_) = ev {
+                // A one-shot at the top level would be re-armed or lost at
+                // a restart: a sequence starts in `lifecycle(started)`.
+                return Err(rt(format!(
+                    "on(after(..), \"{handler}\") is not allowed at the top level (only in a handler): \
+                     start a sequence in on(lifecycle(started), ..)"
+                )));
+            }
             let mut d = lock(&c.decl);
-            if ev == EventSpec::Activate && d.events.iter().any(|(e, _)| *e == EventSpec::Activate) {
-                return Err(rt("on(activate, ..) is declared twice"));
+            if let EventSpec::Lifecycle(k) = ev {
+                if d.events.iter().any(|(e, _)| *e == ev) {
+                    return Err(rt(format!("on(lifecycle({}), ..) is declared twice", k.name())));
+                }
             }
             d.events.push((ev, handler.to_string()));
             return Ok(());
         }
         if c.in_check() {
-            return Err(rt("on(..) is not allowed in the activation check"));
+            return Err(rt("on(..) is not allowed in lifecycle(check)"));
         }
         match ev {
-            EventSpec::Activate => Err(rt("on(activate, ..) is only allowed at the top level")),
+            EventSpec::Lifecycle(_) => Err(rt("on(lifecycle(..), ..) is only allowed at the top level")),
             EventSpec::Every { .. } => Err(rt("on(every(..)) is only allowed at the top level")),
             EventSpec::Event(_) => Err(rt("on(event(..)) is only allowed at the top level")),
             EventSpec::After(d) => {
@@ -1398,7 +1434,7 @@ fn check_keys(name: &str, decl: &Declarations, state: &crate::state::StateStore)
                 timers += 1;
             }
             EventSpec::After(_) => {}
-            EventSpec::Event(_) | EventSpec::Activate => continue,
+            EventSpec::Event(_) | EventSpec::Lifecycle(_) => continue,
         }
         keys::check(&keys::run_last_run(name, h)).map_err(|e| fail(e, &format!("handler {h}")))?;
         handlers.insert(h.as_str());
@@ -1452,9 +1488,12 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     if let Some(extend) = ctx.env.extend {
         extend(&mut engine, ctx);
     }
-    // `on(activate, "handler")`: the bare word `activate`.
+    // `on(lifecycle(check), "handler")`: the bare words `check`, `enabled`
+    // and `started`.
     let mut m = Module::new();
-    m.set_var("activate", EventSpec::Activate);
+    for k in [Lifecycle::Check, Lifecycle::Enabled, Lifecycle::Started] {
+        m.set_var(k.name(), k);
+    }
     engine.register_global_module(m.into());
     engine
 }

@@ -75,6 +75,12 @@ pub mod keys {
     pub const RUN_TIME_BASE: &str = "run/time_base";
     /// Only in resume chunks (proposal 6.4).
     pub const RUN_CONTINUE_EXP: &str = "run/continue_exp";
+    /// The join is complete (`true`): set in the commit of a first start,
+    /// after the scripts switched on at the start ran `lifecycle(check)`
+    /// and `lifecycle(enabled)`. A stored state without it is not a join:
+    /// the manager starts the reactor afresh (docs/controlscripts.md,
+    /// "Lifecycle events").
+    pub const RUN_JOINED: &str = "run/joined";
 
     /// `var/<name>`.
     pub fn var(name: &VarName) -> String {

@@ -176,7 +176,9 @@ pub struct JoinRequest {
     /// Random per join: never repeats across manager restarts.
     pub generation: u64,
     pub scripts: Vec<ScriptRow>,
-    /// Used only at a first start (`run` with `chunks = 0`).
+    /// Used only at a first start (`run` with `chunks = 0`): switched on
+    /// (`lifecycle(check)`, `lifecycle(enabled)`) before the join is
+    /// committed; a refusal fails the `run`.
     pub activate: Vec<String>,
 }
 
@@ -205,7 +207,8 @@ pub struct RunRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandlerRun {
     pub handler: String,
-    pub started: EpochMs,
+    /// Experiment time of the start (s): the reactor has no wall clock.
+    pub started_exp_s: f64,
     pub duration_s: f64,
     pub ok: bool,
 }
@@ -218,7 +221,8 @@ pub struct ScriptErrorInfo {
     /// 1-based source position, if known.
     pub line: Option<u32>,
     pub column: Option<u32>,
-    pub at: EpochMs,
+    /// Experiment time of the failure (s).
+    pub at_exp_s: f64,
 }
 
 /// Script health (docs/design.md, "The script runtime").
@@ -234,7 +238,8 @@ pub enum ScriptState {
     /// Active and waiting for its next event.
     Idle,
     /// Running a handler (possibly inside a measurement).
-    InHandler { handler: String, since: EpochMs },
+    /// `since_exp_s`: experiment time of the run's start.
+    InHandler { handler: String, since_exp_s: f64 },
 }
 
 /// One timer of a script.
@@ -752,7 +757,12 @@ pub trait ReactorControl: Send + Sync {
 
     /// `Loaded` → `Running` (proposal 8): a first start (`chunks = 0`) or a
     /// resume from chunks `0..chunks`, each received exactly once (else
-    /// `InvalidState`, staying `Loaded`). Ends with a commit checkpoint.
+    /// `InvalidState`, staying `Loaded`). A first start switches the join's
+    /// `activate` scripts on; a refusal of one (`lifecycle(check)`,
+    /// `lifecycle(enabled)`, resources) fails it (`Script`) and the reactor
+    /// goes back to `Idle` without a commit. Ends with a commit checkpoint
+    /// (a first start's carries `run/joined`); then handlers start, each
+    /// script with its `lifecycle(started)`.
     fn run(&self, request: RunRequest) -> ControlResult<()>;
 
     /// From any phase to `Idle` (proposal 8): scripts stopped, manual
@@ -763,11 +773,15 @@ pub trait ReactorControl: Send + Sync {
 
     /// Switches a script on. Only while running and not paused
     /// (`InvalidState`); unknown name → `NotFound`. Runs the script's
-    /// activation check (`on(activate, ..)`; a refusal is
-    /// `ControlError::Script` with the script's message), then takes its
-    /// resources (`ResourceBusy` naming the owner if another active script
-    /// holds one; `manual` yields), then starts it: `every` handlers are due
-    /// at once. Clears a failure. Idempotent for an active script.
+    /// `lifecycle(check)` (a refusal is `ControlError::Script` with the
+    /// script's message), then takes its resources (`ResourceBusy` naming
+    /// the owner if another active script holds one; `manual` yields), then
+    /// starts it and runs its `lifecycle(enabled)` (an error refuses the
+    /// switch-on: `ControlError::Script`, nothing kept but what its
+    /// hardware did); then `lifecycle(started)`, and `every` handlers are
+    /// due at once. The switch-on counts once it is committed: a crash of
+    /// the reactor before brings the script back off. Clears a failure.
+    /// Idempotent for an active script.
     fn activate_script(&self, name: &str) -> ControlResult<()>;
 
     /// Switches a script off: its handler is interrupted, one-shots
@@ -923,17 +937,6 @@ pub struct MemberSpec {
     pub activate: Vec<String>,
 }
 
-/// `cleanup(experiment, action)` of a half-created or half-ended
-/// experiment (proposal 6.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CleanupAction {
-    /// Completes the cut-off operation (create's steps 2–4, or the rest of
-    /// the end).
-    Finish,
-    /// Deletes a half-created experiment (refused for a half-ended one).
-    Discard,
-}
 
 /// How an experiment stands (`experiments()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

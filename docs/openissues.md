@@ -399,14 +399,6 @@ turn a capture into JSON; it does not exist (`crates/chibioctl`). A capture
 has to be decoded by hand with the types of `chibio-cq`.
 (Documentation review, 2026-12-16.)
 
-### A killed reactor loses its one-shot timers
-Pending one-shots and queued events are memory only. After a crash of the
-reactor process they are gone; the standard scripts recover at their next
-tick, `legacy_control` restarts its chain after `LOST_S` = 120 s of silence
-(`scripts/std/legacy_control.rhai`). That is documented script behaviour,
-but a pump step or a measurement that was due in that time is skipped.
-(Hardware rerun after the real-time change, 2026-12-16.)
-
 ### A whole-process stop makes the wedged-script monitor fire
 After a `SIGSTOP` of a reactor for 30 s or more, the script monitor sees
 every script as wedged at the `SIGCONT` and ends the process (exit 70,

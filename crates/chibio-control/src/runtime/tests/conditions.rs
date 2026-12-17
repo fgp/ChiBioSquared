@@ -7,7 +7,7 @@ use super::*;
 const OWNER: &str = r#"
 declare_condition("go");
 declare_event("again");
-on(after(1.0), "handle_go");
+on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_go"); }
 on(event("o.again"), "handle_go");
 on(released("go"), "handle_released");
 state.log = [];
@@ -166,7 +166,7 @@ fn emitting_a_held_condition_is_an_error() {
 
 #[test]
 fn a_condition_can_be_emitted_with_a_delay() {
-    let o = r#"declare_condition("go"); on(after(1.0), "start"); on(released("go"), "end"); state.log = [];
+    let o = r#"declare_condition("go"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "start"); } on(released("go"), "end"); state.log = [];
                fn start(info) { emit_after(5.0, "go", 1); }
                fn end(info) { state.log.push(now()); }"#;
     let h = run(&[("o", o)]);
@@ -197,13 +197,15 @@ fn a_hold_expires_during_a_pause() {
 #[test]
 fn a_restart_loses_holds_and_conditions() {
     let a = holder(9.0);
-    let h = run(&[("o", OWNER), ("a", &a)]);
+    // (Its sequence starts once per switch-on, not again at the resume.)
+    let owner = OWNER.replace("lifecycle(started)", "lifecycle(enabled)");
+    let h = run(&[("o", &owner), ("a", &a)]);
     h.adv(4.0);
     let snap = h.host.snapshot();
     drop(h);
     let h = harness();
-    h.load(&[("o", OWNER), ("a", &a)]).unwrap();
-    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap) }).unwrap();
+    h.load(&[("o", &owner), ("a", &a)]).unwrap();
+    h.host.start(StartOptions { t_exp: 5.0, restore: Some(snap), paused: false }).unwrap();
     activate_all(&h.host);
     h.adv(100.0);
     assert!(log(&h).is_empty());
@@ -224,7 +226,7 @@ fn misuse_is_refused() {
         let e = h.load(&[("t", src)]).unwrap_err().to_string();
         assert!(e.contains(want), "{src}: {e}");
     }
-    let owner = r#"declare_condition("x"); declare_event("plain"); own(["pump1"]); on(released("x"), "h"); on(after(1.0), "h"); on(event("t.plain"), "p");
+    let owner = r#"declare_condition("x"); declare_event("plain"); own(["pump1"]); on(released("x"), "h"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "h"); } on(event("t.plain"), "p");
                    fn h(info) { CALL } fn p(info) { hold("t.plain", 1.0); }"#;
     for (call, want) in [
         (r#"hold("t.x", 1.0)"#, "only possible in a handler"),
@@ -292,7 +294,7 @@ fn a_clearing_tick_drops_what_is_older() {
     drop(h);
     let h = harness();
     h.load(&[("a", a), ("o", O)]).unwrap();
-    h.host.start(StartOptions { t_exp: 600.0, restore: Some(snap) }).unwrap();
+    h.host.start(StartOptions { t_exp: 600.0, restore: Some(snap), paused: false }).unwrap();
     h.adv(2.0);
     assert_eq!(h.state("o")["old"], 0);
     h.adv(5.0);

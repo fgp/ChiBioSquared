@@ -283,9 +283,8 @@ pub fn vars_from_keys(entries: &[chibio_api::stream::Entry]) -> VarSnapshot {
                 overview: m.overview,
             },
             value,
-            updated: None,
         });
     }
     vars.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-    VarSnapshot { version: 0, taken_at: chibio_api::clock::EpochMs(0), vars }
+    VarSnapshot { version: 0, vars }
 }

@@ -53,7 +53,6 @@ use chibio_api::vars::{
     DEVICE_NAMESPACE,
     Owner, Value, VarEntry, VarKind, VarMeta, VarName, VarRole, VarSnapshot, VarType,
 };
-use chibio_clock::{Clock, EpochMs};
 
 /// Who is writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +93,9 @@ pub type Hook = Arc<dyn Fn(&StoreEvent) + Send + Sync>;
 struct Slot {
     meta: VarMeta,
     value: Value,
-    updated: Option<EpochMs>,
+    /// Written since it was declared (a sensor has no value before its
+    /// first sample). The reactor keeps no wall-clock times.
+    written: bool,
     /// The value from before the claim, while `meta.controlled_by` is set.
     saved: Option<Value>,
     /// The scripts that have claimed the variable so far. They may write it
@@ -112,7 +113,6 @@ struct Inner {
 pub struct Store {
     inner: RwLock<Inner>,
     hooks: Mutex<Vec<Hook>>,
-    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Store {
@@ -203,14 +203,13 @@ fn validate(meta: &VarMeta, value: Value) -> ControlResult<Value> {
 
 impl Store {
     /// A new, empty store.
-    pub fn new(clock: Arc<dyn Clock>) -> Arc<Store> {
+    pub fn new() -> Arc<Store> {
         Arc::new(Store {
             inner: RwLock::new(Inner {
                 vars: BTreeMap::new(),
                 version: 0,
             }),
             hooks: Mutex::new(Vec::new()),
-            clock,
         })
     }
 
@@ -288,7 +287,7 @@ impl Store {
             }
             let mut slot = Slot {
                 value: meta.default.clone(),
-                updated: None,
+                written: false,
                 saved: None,
                 claimed: Vec::new(),
                 meta,
@@ -361,14 +360,14 @@ impl Store {
             .ok_or_else(|| Self::unknown(name))
     }
 
-    /// The value of `name` and when it was last written (`None`: never
+    /// The value of `name` and whether it was written (`false`: never
     /// written since it was declared, e.g. a sensor before its first sample).
-    pub fn get_entry(&self, name: &str) -> ControlResult<(Value, Option<EpochMs>)> {
+    pub fn get_entry(&self, name: &str) -> ControlResult<(Value, bool)> {
         let n = Self::parse(name)?;
         self.read()
             .vars
             .get(&n)
-            .map(|s| (s.value.clone(), s.updated))
+            .map(|s| (s.value.clone(), s.written))
             .ok_or_else(|| Self::unknown(name))
     }
 
@@ -439,14 +438,12 @@ impl Store {
         let g = self.read();
         VarSnapshot {
             version: g.version,
-            taken_at: self.clock.wall(),
             vars: g
                 .vars
                 .values()
                 .map(|s| VarEntry {
                     meta: s.meta.clone(),
                     value: s.value.clone(),
-                    updated: s.updated,
                 })
                 .collect(),
         }
@@ -502,11 +499,10 @@ impl Store {
                 };
                 self.claim_locked(&mut g, &claims, &Owner::Manual(s.clone()), &mut events, true)?;
             }
-            let now = self.clock.wall();
             for (n, v) in checked {
                 let slot = g.vars.get_mut(&n).expect("checked above");
                 let old = std::mem::replace(&mut slot.value, v.clone());
-                slot.updated = Some(now);
+                slot.written = true;
                 events.push(StoreEvent::Value {
                     name: n,
                     old,
@@ -720,10 +716,9 @@ impl Store {
                 _ => {}
             }
         }
-        let now = self.clock.wall();
         for ns in set {
             if owner_in(g, &ns).as_ref() != Some(owner) {
-                self.set_owner_locked(g, &ns, owner.clone(), now, events);
+                self.set_owner_locked(g, &ns, owner.clone(), events);
             }
         }
         if let Owner::Script(s) = owner {
@@ -749,7 +744,6 @@ impl Store {
         g: &mut Inner,
         ns: &str,
         owner: Owner,
-        now: EpochMs,
         events: &mut Vec<StoreEvent>,
     ) {
         for slot in g
@@ -760,7 +754,7 @@ impl Store {
             slot.meta.owner = owner.clone();
             if slot.meta.kind == VarKind::Raw && slot.value != slot.meta.default {
                 let old = std::mem::replace(&mut slot.value, slot.meta.default.clone());
-                slot.updated = Some(now);
+                slot.written = true;
                 events.push(StoreEvent::Value {
                     name: slot.meta.name.clone(),
                     old,
@@ -784,8 +778,7 @@ impl Store {
             let mut g = self.lock();
             done = raw_namespace(ns) && owner_in(&g, ns).as_ref() == Some(owner);
             if done {
-                let now = self.clock.wall();
-                self.set_owner_locked(&mut g, ns, Owner::None, now, &mut events);
+                self.set_owner_locked(&mut g, ns, Owner::None, &mut events);
             }
         }
         self.emit(events);
@@ -816,7 +809,6 @@ impl Store {
         let mut released = Vec::new();
         {
             let mut g = self.lock();
-            let now = self.clock.wall();
             for slot in g.vars.values_mut() {
                 if slot.meta.controlled_by.as_deref() != Some(script) {
                     continue;
@@ -825,7 +817,7 @@ impl Store {
                 let saved = slot.saved.take().and_then(|v| validate(&slot.meta, v).ok());
                 if let Some(v) = saved.filter(|v| *v != slot.value) {
                     let old = std::mem::replace(&mut slot.value, v.clone());
-                    slot.updated = Some(now);
+                    slot.written = true;
                     events.push(StoreEvent::Value { name: slot.meta.name.clone(), old, new: v });
                 }
                 let namespace = slot.meta.name.to_string();
@@ -900,7 +892,7 @@ fn owner_in(g: &Inner, ns: &str) -> Option<Owner> {
 
 /// The store is what scripts read and write.
 impl chibio_script::Vars for Store {
-    fn get_entry(&self, name: &str) -> ControlResult<(Value, Option<EpochMs>)> {
+    fn get_entry(&self, name: &str) -> ControlResult<(Value, bool)> {
         Store::get_entry(self, name)
     }
 

@@ -70,6 +70,9 @@ pub use ids::{Band, DeviceId, Direction, LeaseId, Led, ManualSession, Output, Pu
 pub const RESERVED_NAMESPACES: &[&str] = &[
     vars::DEVICE_NAMESPACE, "state", "persist", "info", "manual", "runtime", "hal",
     "global", "experiment",
+    // The sources of the records the stack itself writes (a script of
+    // that name would make a record's source ambiguous).
+    "system", "datalogger",
 ];
 
 /// Raw resources that scripts can `own` (their variables are

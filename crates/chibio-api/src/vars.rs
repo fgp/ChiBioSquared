@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ParseError;
@@ -398,8 +397,6 @@ impl VarType {
 pub struct VarEntry {
     pub meta: VarMeta,
     pub value: Value,
-    /// Last write (reactor wall clock); `None` = still the default.
-    pub updated: Option<EpochMs>,
 }
 
 /// A consistent snapshot of the whole store, taken under one short lock.
@@ -409,7 +406,6 @@ pub struct VarSnapshot {
     /// [`crate::stream::next_version`]); lets pollers skip unchanged
     /// snapshots.
     pub version: u64,
-    pub taken_at: EpochMs,
     /// Sorted by name.
     pub vars: Vec<VarEntry>,
 }

@@ -200,8 +200,12 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
 * **`set_value(key, value)`** sets any key, ignoring direction and owner
   (a debugging aid), except the actuator variables (`Raw`, `RawConfig`,
   `hw.*`: `InvalidArgument`, use `manual_set`, with session and dead-man
-  switch; the heater is refused there) and keys no writer stands behind
-  (`status/…`: `NotFound`).
+  switch; the heater is refused there), keys no writer stands behind
+  (`status/…`: `NotFound`), and the `run/` keys other than
+  `run/timer/<script>/<handler>` and `run/last_run/<script>/<handler>`
+  (`InvalidArgument`): the run context, the time base, `run/joined` and
+  the active set are the reactor's own and change only through the
+  lifecycle (`run`, `stop`, `activate_script`, …).
 * **Bounds** (4.2): `set_value` and `manual_set` refuse a value over
   `MAX_VALUE_BYTES` (`InvalidArgument`); a script that exceeds a bound
   gets a script error (a load error for declared keys).
@@ -397,11 +401,10 @@ limit: a reactor's status and variables are read from the manager's
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
-| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member (a failing one gets `restart_reactor` and comes back `idle`); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
+| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
-| `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (6.2); `discard` of a half-ended one is refused (`InvalidState`) |
-| `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder; refused for the current one |
+| `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |
 
@@ -545,7 +548,6 @@ limit: a reactor's status and variables are read from the manager's
   Vec<MemberSpec {device, scripts: Vec<ScriptSpec>, activate:
   Vec<String>}>}`: the manager adds the hashes from the experiment's
   `scripts` table.
-* `CleanupAction`: `Finish | Discard`.
 * `ExperimentEntry {info: ExperimentInfo, condition: Complete | Current
   | HalfCreated | HalfEnded}`.
 * `HistoryCursor {from_t_exp, to_t_exp, max_points, last_seq: u64,

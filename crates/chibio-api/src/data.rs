@@ -247,6 +247,14 @@ mod tests {
     use crate::ids::Slot;
 
     #[test]
+    fn the_stack_s_record_sources_are_no_script_names() {
+        assert!(is_valid_script_name("thermostat"));
+        for n in ["system", "datalogger", "hw", "manual", "runtime"] {
+            assert!(!is_valid_script_name(n), "{n}");
+        }
+    }
+
+    #[test]
     fn record_json_shape() {
         let r = Record {
             seq: 18342,
