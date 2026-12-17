@@ -53,11 +53,13 @@ async fn the_state_then_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "flaky on CI (2026-12-16): no `reset` within 15 s after the manager restart; passes locally; possibly a lost reload, under investigation in the final review"]
 async fn the_manager_down_then_back() {
     let s = Stack::new();
     let mut sse = Sse::open(&s, "/api/v2/stream").await;
-    sse.next_named("items", WAIT).await;
+    // Until the manager's datalogger subscription is up: before, the
+    // manager's next epoch (when it comes up) would send a `reset` of its
+    // own, which `next_named("down")` below would skip.
+    item(&mut sse, |i| i["kind"] == "datalogger" && i["up"] == true).await;
     s.stop_manager();
     let d = sse.next_named("down", WAIT).await;
     assert!(d["error"]["kind"].is_string(), "{d}");

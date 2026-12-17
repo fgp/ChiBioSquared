@@ -1671,9 +1671,11 @@ the datalogger is down `state` answers `Unavailable` and clients see no
 current values.
 
 **`watch_next`** is a long poll. The manager keeps a window of its last
-20 000 items (event records, history rows, committed marks, `state` items
-with the entries a checkpoint changed, system state, presence notices and
-whether its subscription is up) and nothing per client.
+items, at most 20 000 and 4 MiB (their MessagePack size; one item can
+carry many records or rows): event records, history rows, committed
+marks, `state` items with the entries a checkpoint changed, system
+state, presence notices and whether its subscription is up. It keeps
+nothing per client.
 
 * *The filter* is a set of (device, key prefix); empty means everything.
   `state` items are cut to the keys under a prefix of their device.
@@ -2078,7 +2080,7 @@ result as JSON.
 | `POST /experiments`, `POST /experiments/current/end` | `create_experiment`, `end_experiment` |
 | `DELETE /experiments/{folder}` | `delete_experiment` |
 | `PUT /experiments/{folder}/notes` | `set_notes` |
-| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined |
+| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined; `points` 1 to 10 000 (else 400) |
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |

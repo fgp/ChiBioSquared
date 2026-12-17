@@ -245,7 +245,14 @@ async fn history_range(
     if folder.is_empty() || folder.contains(['/', '\\']) || folder.starts_with('.') {
         return Err(ApiError::bad_request("experiment: a folder name"));
     }
-    let query = HistoryQuery { names, from_t_exp: q.from, to_t_exp: q.to, max_points: q.points.unwrap_or(500) };
+    let max_points = q.points.unwrap_or(500);
+    if !(1..=chibio_api::control::HISTORY_MAX_POINTS).contains(&max_points) {
+        return Err(ApiError::bad_request(format!(
+            "points: 1 to {} per series",
+            chibio_api::control::HISTORY_MAX_POINTS
+        )));
+    }
+    let query = HistoryQuery { names, from_t_exp: q.from, to_t_exp: q.to, max_points };
     let which = (folder != "current").then_some(folder);
     let sup = s.backend.sup().await?;
     let mut page = sup.history(device.clone(), which.clone(), query.clone(), None).await?;
