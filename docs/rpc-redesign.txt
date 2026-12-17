@@ -1,3 +1,6 @@
+[Historical record: the user's original request that led to
+proposal-rpc-redesign.md (implemented). Not maintained.]
+
 I would like to consider reorganising the RPC architecture to remove JSON and tokyo from
 the hot paths of device communication. Instead, I would like to have a simple command queue
 system. HAL, reactors and datastore each have a command buffer (see below for implementation

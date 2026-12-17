@@ -1,5 +1,10 @@
 # A command queue between the stack's processes
 
+> **Historical record.** This proposal is implemented (phase B, 2026-12-17)
+> and no longer maintained. The current design is in
+> [design.md](design.md), [hal.md](hal.md) and the method tables in
+> [rpc-methods.md](rpc-methods.md); where they differ, they win.
+
 Status: **signed off by the user** (decisions in section 15). This
 document describes the stack as it will be after phase B. Phase A is
 merged; phase B follows section 13. It changes shared contracts

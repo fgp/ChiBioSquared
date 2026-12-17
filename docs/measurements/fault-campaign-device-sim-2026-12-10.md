@@ -1,5 +1,8 @@
 # Fault-test report
 
+> **Historical record** of a measurement on 2026-12-10, against the code of that
+> day; names, paths and commands in it may no longer exist.
+
 | scenario | tier | seed | result | first failure | virtual s | wall s |
 |---|---|---|---|---|---|---|
 | sim-stop-hal-500ms | T2-device | 0 | Pass |  | 129 | 128.5 |

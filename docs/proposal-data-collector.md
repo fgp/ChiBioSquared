@@ -1,5 +1,8 @@
 # Proposal: a data collector process between the reactors and the database
 
+> **Historical record**, not maintained. The datalogger as built is
+> described in [design.md](design.md) and [rpc-methods.md](rpc-methods.md).
+
 > **Superseded in part.** This proposal was copied unchanged from the
 > branch `claude/stream-to-db-design-7a97b1` (commit 3038475) as the
 > specification of the datastore. Where it differs from

@@ -1,5 +1,8 @@
 # On-device test of the whole stack (2026-12-10)
 
+> **Historical record** of a measurement on 2026-12-10, against the code of that
+> day; names, paths and commands in it may no longer exist.
+
 An end-to-end test of the Rust stack on the real device, used as a user
 would (web API, `chibioctl`), plus robustness tests. Branch
 `rust-wp-device-test` from `rust` at e03024c (new web UI and post-merge

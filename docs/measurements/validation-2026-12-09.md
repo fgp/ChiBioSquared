@@ -1,5 +1,8 @@
 # Chi.Bio OS — on-device validation
 
+> **Historical record** of a measurement on 2026-12-09, against the code of that
+> day; names, paths and commands in it may no longer exist.
+
 Results of running the Rust stack on the real device (BeagleBone Black,
 reactors M0 `49163623021729157794` and M2 `12296622731729157794`). Tools are in
 `tools/validation/` (they run on the device; see each script's header).
