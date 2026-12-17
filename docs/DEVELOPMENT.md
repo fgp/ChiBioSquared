@@ -296,8 +296,10 @@ Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.
 after the job `deb`, only for a final release (a tag `v<version>` without
 `-alpha`, `-beta` or `-rc`): `build-image.sh` on the job's package
 (downloading the recorded base), the image attached to the release with a
-note on the kernel's source in the release text. Pre-releases get the `.deb`
-only. The image (about 150 MB) is within GitHub's 2 GiB limit per
+note on the kernel's source in the release text. Then it deletes the image
+from every other `v*` release (their `.deb` stays; their text gets a line
+saying so): only the newest final release carries an image. Pre-releases get
+the `.deb` only. The image (about 150 MB) is within GitHub's 2 GiB limit per
 release asset.
 
 ## Running tests on the device
