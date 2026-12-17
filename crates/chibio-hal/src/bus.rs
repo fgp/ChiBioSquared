@@ -1,7 +1,6 @@
 //! The shared I2C bus behind the multiplexer (TCA9548A-style at `0x74`):
 //! bursts, retries, jam detection and multiplexer reset
-//! (docs/hal.md, "Executor" and "Faults and recovery"; research
-//! docs/research/FORK-ROBUSTNESS.md §6).
+//! (docs/hal.md, "Executor" and "Faults and recovery").
 //!
 //! # Bursts
 //! All reactor traffic runs in **bursts** ([`Bus::burst`]): take the bus lock,

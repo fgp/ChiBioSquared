@@ -123,6 +123,10 @@ use in [hal.md 8](hal.md#8-watchdog). Additions:
     **[inferred]**.
   * To the software this looks exactly like a watchdog power cut of that
     one reactor **[inferred]**.
+  * Per the Chi.Bio maintainer (upstream issue #16), most bus jams come
+    from the top liquid-level ring firing under humidity or with a badly
+    sealed lid. Remedies: rubber o-rings on the lids, disconnecting the top
+    ring's wires, lower humidity.
 
 ## 3. The I2C bus
 

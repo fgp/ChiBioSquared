@@ -61,9 +61,8 @@ deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, 
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
-                        openissues, todos, looseends, legacy-architecture,
-                        FAULT-TEST-PLAN, debugging/, measurements/,
-                        research/
+                        openissues, todos, legacy-architecture,
+                        FAULT-TEST-PLAN, debugging/, measurements/
 ```
 
 ## Toolchain

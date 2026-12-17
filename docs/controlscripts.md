@@ -656,7 +656,7 @@ of the reactor board.
 
 "Recorded" means `record: true`: the variable gets a history (section
 5.4, "Recording"). The differences between this table and what legacy logged are
-listed in [looseends.md](looseends.md), "Control deviations from legacy".
+listed in [todos.md](todos.md), "Compare legacy and rewrite side by side before cutover".
 
 ### 4.3 Ownership
 
@@ -1409,7 +1409,7 @@ of the hardware or the biology that is not written down anywhere.
   with its reason.
 * An idea for *improving* legacy logic goes to [todos.md](todos.md), not
   into the script. A difference found later goes to
-  [looseends.md](looseends.md) until it is decided.
+  [todos.md](todos.md) until it is decided.
 
 ### 9.8 Other practical rules
 

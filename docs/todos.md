@@ -24,8 +24,7 @@ but set-points above 37 °C have not been exercised. They need the user
 present.
 
 ### Device tests that need the user
-Still open from the on-device validation
-(docs/measurements/validation-2026-12-09.md, "Not yet done"):
+Still open:
 * a short real run with water or medium, pumps connected (optionally with a
   pull-the-plug test of the database);
 * supervised unplug tests (power, cable, both) of one reactor while the
@@ -44,20 +43,37 @@ The plan's mitigation against a drifting turbidostat was "characterisation
 vectors, and a side-by-side simulated comparison before cutover". The
 vectors exist (`regulate_od`, `regulate_od_random`, `zigzag`, `thermostat`);
 a comparison of whole runs (legacy `app.py` in the harness against the
-scripts on the simulator, same culture) does not. The known differences in
-control output are listed in docs/looseends.md, "Control deviations from
-legacy"; each needs a decision before cutover. (Refactoring plan §11,
-2026-12-09.)
+scripts on the simulator, same culture) does not. Known differences in
+control output and records without a documented reason (the ones with a
+reason are in controlscripts.md, "The standard scripts"); each needs a
+decision:
+* Legacy's CSV logged every cycle the set-points of all LEDs, the laser
+  and UV, `zigzag_target`, `media_vol` and `od_zero_setpoint`. Ours:
+  `led_*.level`, `hw.laser.level` and `hw.uv.level` have `record: false`;
+  the zigzag target, the volume and the OD zero are exports without
+  `record`. An analysis that needs the light levels over time can't get
+  them from the history.
+* Legacy features without a counterpart: `CharacteriseDevice` (spectra of
+  every LED at 20 power levels, to a file; could be a script), OD from
+  `LEDF`/`LEDA` instead of the laser (reachable in legacy only by editing
+  the code), pumps 3 and 4 (raw variables exist, no script uses them).
+(Refactoring plan §11 and post-merge review, 2026-12-09/10.)
+
+### Pump flow not measured on the lab's reactors
+The flow default is 4 ml/s (usermanual.md). Measure each pump's flow with
+tubing connected (e.g. 30 s into a measuring cylinder) and the dilution
+rates actually used. (Pump dosing notes, 2026-12-10.)
 
 ### Flash write volume is above the goal
-Measured ≈ 174 MB/day per reactor (goal ≤ 100; the 24 h soak was ended
-after 37 min), and not re-measured after the last change of the storage
-layout (checkpoint in every commit, WAL checkpoint every 15 min), which
+Measured ≈ 174 MB/day per reactor (goal ≤ 100; 2026-12-09, a database
+writer per reactor, 2 reactors, commits every 60 s, 37 min of a planned
+24 h soak, idle baseline subtracted), and not re-measured after the last
+change of the storage layout (checkpoint in every commit, WAL checkpoint every 15 min), which
 saves 35 % of the page writes on the host. To do: a 24 h soak measuring the
 flash writes (`/proc/diskstats`), then decide on the levers: commit records less
-often than every 60 s (the datalogger's commit interval), one writer per experiment,
+often than every 60 s (the datalogger's commit interval)
 or ext4 mount options (`commit=`, `lazytime`; outside `/root/chibio`, needs
-permission). See docs/looseends.md, "Flash writes: what was measured and why the design is as it is". (SQLite storage plan
+permission). (SQLite storage plan
 §15–16, 2026-12-09.)
 
 ## Control scripts

@@ -3,8 +3,7 @@
 Suspected problems or bugs in the current code that are not fixed. Each
 entry was checked against the code on 2026-12-10 (the later ones on the
 date they carry) unless it says "not re-verified"; most were found by reading and are not reproduced. Future
-enhancements and simplifications are in [todos.md](todos.md); background
-that is neither is in [looseends.md](looseends.md).
+enhancements and simplifications are in [todos.md](todos.md).
 
 The provenance in brackets names the review or session that found the
 issue (the review documents themselves are no longer in the tree; see the
@@ -383,6 +382,10 @@ its bus stays `Degraded` for 5 s where the real backend uses 60 s
   (`crates/chibio-script/src/engine.rs`).
 (Independent review, nits, and events review, minor 7, 2026-12-09;
 re-checked 2026-12-10.)
+* A malformed JSON body is rejected by axum's `Json` extractor as plain
+  text (e.g. 422 "Failed to deserialize the JSON body…"), not in the API's
+  `{"error": {kind, message}}` shape (`crates/chibio-web/src/api.rs`). The
+  UI falls back to the text. (Device test, 2026-12-10.)
 
 ## Found in the device test (2026-12-10)
 
@@ -390,8 +393,7 @@ re-checked 2026-12-10.)
 While stirring between readings the raw readings varied by ± 4 % on the
 device (noise of ± 3 % between measurements). The `od` script wants 20
 readings, a minute apart and 5 s after the stirrer stopped, with an error of
-at most 0.01 OD and a drift of at most 0.0005 OD/min. Not tried on the device yet
-(docs/measurements/device-test-2026-12-10.md problem 2).
+at most 0.01 OD and a drift of at most 0.0005 OD/min. Not tried on the device yet.
 
 ## Accepted failure cases
 

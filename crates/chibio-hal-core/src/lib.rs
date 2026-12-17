@@ -42,7 +42,7 @@
 //! # Decisions not fixed by the spec (documented here)
 //! * **Bus jam: no general all-off, but an emergency off when hot.** A
 //!   jammed slot is never selected except by the backed-off re-probe
-//!   (docs/hal.md, "Jammed slot"; FORK-ROBUSTNESS §6.1), so the best-effort all-off
+//!   (docs/hal.md, "Jammed slot"), so the best-effort all-off
 //!   on fault entry is skipped for `BusJam`. **Exception** (docs/hal.md,
 //!   "Jammed slot"): if HEAT or UV may be on, the executor makes ONE
 //!   [`SlotBackend::emergency_off`] burst right away (a bus that stays
@@ -1258,7 +1258,7 @@ impl<B: Backend> HalCore<B> {
     }
 
     /// `HalAdmin::reprobe_slot` on `hal-maint` ("re-probe now",
-    /// research/FORK-ROBUSTNESS.md §6.5): runs the scan steps for `slot`
+    /// docs/hal.md, "Jammed slot"): runs the scan steps for `slot`
     /// even if it is quarantined and its back-off has not elapsed (or it is
     /// manual-re-admission only).
     pub fn reprobe_slot_then(&self, slot: Slot, deadline: Deadline, done: Done<SlotStatus>) {

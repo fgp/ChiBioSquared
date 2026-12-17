@@ -19,8 +19,6 @@ Related documents:
 | [FAULT-TEST-PLAN.md](FAULT-TEST-PLAN.md) | the corner-case and fault-injection tests |
 | [debugging/](debugging/README.md) | tracing the I2C bus on the device |
 | [openissues.md](openissues.md), [todos.md](todos.md) | known problems, planned work |
-| [looseends.md](looseends.md) | background from the development that fits nowhere else |
-| [research/FORK-ROBUSTNESS.md](research/FORK-ROBUSTNESS.md) | how forks of the legacy software handled failing reactors |
 
 ---
 
@@ -1552,10 +1550,9 @@ WAL back on its own within seconds.
 volume is dominated by the number of commits and syncs and by page
 granularity, not by the amount of data (a reactor produces a few KB per
 minute); this is the reason for the cadence above: one commit per minute
-for all reactors and one WAL checkpoint every 15 minutes. The numbers in
-docs/measurements/validation-2026-12-09.md are of the earlier design (a
-writer per reactor); the datalogger's cadence has not been measured on the
-device's eMMC. A further reduction is possible outside the software, by
+for all reactors and one WAL checkpoint every 15 minutes. The
+datalogger's cadence has not been measured on the device's eMMC (todos.md,
+"Flash write volume is above the goal"). A further reduction is possible outside the software, by
 raising the ext4 commit interval and the dirty page expiry
 (docs/usermanual.md, "System setup notes").
 
@@ -2087,7 +2084,9 @@ stateDiagram-v2
   `/run/systemd/timesync/synchronized`; if it is absent it asks
   `timedatectl show -p NTPSynchronized` (at most every 30 s). Both are
   read-only. Nothing else is checked: the stored data holds no wall times
-  to compare the clock with.
+  to compare the clock with. systemd-timesyncd saves the last known time
+  (`/var/lib/systemd/timesync/clock`), so a time the user confirmed also
+  improves the clock at the next boot without network.
 * **Sticky.** Once trusted, the state stays trusted for the life of the
   supervisor process. A later NTP correction is a clock step, not a loss
   of trust.
@@ -2556,6 +2555,10 @@ an `await`; the semaphores of the two lanes are never nested.
     clean.
 14. **Virtual clock**: a participant never blocks on something that only
     the passing of virtual time can release, except through the clock.
+    Request deadlines (`Deadline`) are real `Instant`s, not virtual time,
+    and work handed over by a thread that is not a participant (a cq
+    thread queueing a job) is not synchronised with virtual time unless
+    the caller holds a `Hold`; tests must allow for both.
 
 ### 11.4 Timing constants
 
@@ -2816,9 +2819,8 @@ behind `Clock`, the clock trust behind a trait, storage behind a path.
 How to run everything is in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 Results of runs on the device are kept in [measurements/](measurements/):
-the on-device validation (soak, flash writes, kill tests, watchdog timing,
-load; the scripts used are removed), the thermostat's
-convergence, the device test and the fault campaign. What is not tested yet is listed in [todos.md](todos.md),
+the heater regulation soak, the thermostat's convergence, the stuck
+stirrer and the fault campaign. What is not tested yet is listed in [todos.md](todos.md),
 "Tests and tooling" and "Before production use".
 
 | Level | What is tested | With | Where |
