@@ -12,12 +12,14 @@ import { Dashboard } from '../reactor/dashboard.js';
 import { Manual, ManualTabs } from '../reactor/manual.js';
 import { Setup } from '../reactor/setup.js';
 import { Controllers, ControllerTabs } from '../reactor/controllers.js';
+import { LogView } from './logs.js';
 
 const TABS = [
   ['dashboard', 'Dashboard'],
   ['controllers', 'Controllers'],
   ['manual', 'Manual'],
   ['setup', 'Setup'],
+  ['log', 'Log'],
 ];
 
 function renameDialog(r) {
@@ -77,6 +79,7 @@ function ReactorPage({ id, tab, sub }) {
     case 'dashboard': body = html`<${Dashboard} r=${r} />`; break;
     case 'manual': body = html`<${Manual} r=${r} selected=${sub} />`; break;
     case 'controllers': body = html`<${Controllers} r=${r} selected=${sub} />`; break;
+    case 'log': body = html`<${LogView} device=${id} />`; break;
     default: body = html`<${Setup} r=${r} />`;
   }
   return html`<div class="rp">

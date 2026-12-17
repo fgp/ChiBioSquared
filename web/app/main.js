@@ -10,6 +10,7 @@ import { System } from './pages/system.js';
 import { Reactors } from './pages/reactor.js';
 import { Experiments, newExperimentDialog, endExperiment } from './pages/experiments.js';
 import { ExperimentPage } from './pages/experiment.js';
+import { Logs } from './pages/logs.js';
 
 // --- routing (#/path/parts) --------------------------------------------------
 
@@ -100,7 +101,7 @@ function TopBar() {
   const nav = (key, label) => html`<a class=${'nav ' + (r[0] === key || (!r[0] && key === '') ? 'active' : '')} href=${href(key)}>${label}</a>`;
   return html`<header class="topbar">
     <a class="brand" href="#/"><img src="app/icon.svg" alt="" />Chi.Bio</a>
-    <nav>${nav('', 'Overview')}${nav('reactor', 'Reactors')}${nav('experiments', 'Experiments')}${nav('system', 'System')}</nav>
+    <nav>${nav('', 'Overview')}${nav('reactor', 'Reactors')}${nav('experiments', 'Experiments')}${nav('logs', 'Log')}${nav('system', 'System')}</nav>
     <div class="topbar-exp"><${ExperimentState} /></div>
     <div class="topbar-state"><${Connection} /><${ClockState} /><${SystemState} /></div>
   </header>`;
@@ -113,6 +114,7 @@ function Page() {
   switch (p) {
     case undefined: case '': return html`<${Overview} />`;
     case 'system': return html`<${System} />`;
+    case 'logs': return html`<${Logs} />`;
     case 'experiments': return rest[0] ? html`<${ExperimentPage} folder=${rest[0]} />` : html`<${Experiments} />`;
     case 'reactor': return html`<${Reactors} id=${rest[0]} tab=${rest[1]} sub=${rest[2]} />`;
     default: return html`<p>Unknown page. <a href="#/">Overview</a></p>`;
