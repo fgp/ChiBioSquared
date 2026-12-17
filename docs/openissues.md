@@ -174,7 +174,7 @@ writes have no read-back at all. Legacy `setPWM` has the same limitation
 `crates/chibio-hal/tests/fakebus_faults.rs`,
 `stray_heater_write_on_the_wrong_reactor_is_cleared` (`#[ignore]`). Option:
 a read-back mismatch triggers a defensive all-off on the other slots.
-(FT-2, 2026-12-10.)
+(FakeBus fault tests, 2026-12-10.)
 
 ### A pump stop can be up to one shot late during a single-shot measurement
 Pump stops and spin-up steps fire within milliseconds and are serviced
@@ -355,6 +355,14 @@ sim-experiment test) must show that it stops.
 (Device-sim soak, 2026-12-16; to watch.)
 
 ## Simulator and tests
+
+### A re-plugged reactor stays `Faulted` with outputs on in the in-process rig
+After an unplug and re-plug (or 5 failed bus operations that then stop) in
+`InProcRig`, the HAL keeps the reactor `Faulted` for ever, and heater
+(19 %), UV and pump 2 stay on without a lease or TTL, though hal.md says a
+re-initialisation leaves every output off. Probably the rig's HAL lacks
+the auto-scan. Test: `scripts_misc::in4_experiment_end_while_the_device_is_absent`
+(`#[ignore]`). Not re-verified. (Fault tests, 2026-12-10.)
 
 ### Simulator heater is 2.5–3× weaker than the device
 The simulator's thermal model has `heater_max_rise_c: 25.0` and

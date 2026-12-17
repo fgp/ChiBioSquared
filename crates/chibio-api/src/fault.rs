@@ -1,5 +1,5 @@
 //! Fault injection into the **simulated** hardware (docs/FAULT-TEST-PLAN.md
-//! §4.1, §8), and the ground truth of the simulation.
+//! §4.1), and the ground truth of the simulation.
 //!
 //! Everything here is *simulator only*: `HalAdmin::fault_inject` and friends
 //! (and the `Backend` counterparts) fail on the real backend, which keeps the

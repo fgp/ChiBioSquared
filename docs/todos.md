@@ -469,6 +469,13 @@ tested in `crates/chibio-hal-core/tests/` against a mock backend
 enough or whether the interlock and jam-escalation tests should also run
 over `FakeBus`. (Safety specification §10, 2026-12-09.)
 
+### Run the device fault campaign with the current V9
+The device sets (`device-h0`, `device-h2`, `device-h1`, `device-sim`)
+last ran on 2026-12-11, before V9 became strict (each `seq` the previous
++ 1, no waiver after a reactor restart or kill). `h1-outage-etimedout-60s`
+has never run on hardware: under it the heater can stay on for the whole
+60 s outage. (Fault campaign, 2026-12-11.)
+
 ### Missing tests
 Not covered by a test as far as checked (only the first four were
 re-checked against the test names): the join of a long record stream

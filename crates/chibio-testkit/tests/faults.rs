@@ -1,4 +1,4 @@
-//! FT-6: the T1 fault matrix of docs/FAULT-TEST-PLAN.md §3.1-§3.4 (bus and
+//! The T1 fault matrix of docs/FAULT-TEST-PLAN.md §3.1-§3.4 (bus and
 //! multiplexer B*, reactor R*, sensors S*, actuator writes A*) against the
 //! standard set running (thermostat holding 30 C, the calibrated
 //! turbidostat on a culture above its target), plus the targeted

@@ -1,5 +1,5 @@
 //! `chibio-ioctl-probe`: a test process for the `strace` driver (host tests;
-//! docs/FAULT-TEST-PLAN.md FT-8). It mimics the HAL's thread layout: threads
+//! docs/FAULT-TEST-PLAN.md §4.2). It mimics the HAL's thread layout: threads
 //! named `hal-exec-M0`, `hal-exec-M1` and `hal-watchdog`, each doing
 //! `ioctl`s on one regular file (standing in for `/dev/i2c-2`). Plain
 //! `ioctl`s on a regular file fail with `ENOTTY`; an `strace` injection

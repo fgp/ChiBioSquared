@@ -316,7 +316,7 @@ fn fault_injection_and_snapshot_over_rpc() {
     assert!(jam > id);
     let bad = FaultSpec::new(FaultTarget::Bus, FaultKind::Jam).with_schedule(Schedule::with_probability(2.0));
     assert!(matches!(client.fault_inject(bad), Err(HalError::InvalidArgument { .. })));
-    // Schedules are supported by the sim's fault engine (FT-1).
+    // Schedules are supported by the sim's fault engine (FAULT-TEST-PLAN.md §4.1).
     let scheduled = FaultSpec::new(FaultTarget::Bus, FaultKind::Jam).with_schedule(Schedule::for_duration(Duration::from_secs(1)));
     client.fault_inject(scheduled).unwrap();
     let unknown = FaultSpec::new(

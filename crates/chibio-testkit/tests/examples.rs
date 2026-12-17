@@ -1,6 +1,6 @@
 //! Example scenarios: they prove the rig end to end on virtual time (set-up,
 //! timeline, continuous invariants, expectations, faults, report) and show
-//! how FT-5/FT-6 write theirs. Each runs in seconds of wall time.
+//! how the scenario tests write theirs. Each runs in seconds of wall time.
 
 use chibio_testkit::*;
 

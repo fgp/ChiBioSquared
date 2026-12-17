@@ -1,6 +1,6 @@
 [package]
 name = "chibio-testkit"
-description = "Dev-only test harness: scenarios, the Rig abstraction, the in-process rig on virtual time, continuous invariant checks and the fault-test report (docs/FAULT-TEST-PLAN.md, FT-3)"
+description = "Dev-only test harness: scenarios, the Rig abstraction, the in-process rig on virtual time, continuous invariant checks and the fault-test report (docs/FAULT-TEST-PLAN.md §6)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

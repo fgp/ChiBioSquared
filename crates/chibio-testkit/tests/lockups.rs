@@ -1,4 +1,4 @@
-//! `lockups` (docs/FAULT-TEST-PLAN.md §3.5, §4.3, §5.3, §6.3; FT-7): SIGSTOP /
+//! `lockups` (docs/FAULT-TEST-PLAN.md §3.5, §4.3, §5.3, §6.3): SIGSTOP /
 //! SIGCONT / SIGKILL of each process of the stack at defined phases of the
 //! cycle, on the real binaries and the simulator with the watchdog power
 //! model, in real time.

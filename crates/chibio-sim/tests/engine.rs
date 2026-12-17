@@ -1,5 +1,5 @@
 //! The fault engine behind `Backend::fault_inject`: schedules, accounting,
-//! the kinds added by FT-1, targets, composition and pump on-time totals.
+//! the kinds of FAULT-TEST-PLAN.md §4.1, targets, composition and pump on-time totals.
 //! All on a virtual clock.
 
 use std::sync::Arc;

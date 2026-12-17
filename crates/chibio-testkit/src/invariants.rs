@@ -61,8 +61,8 @@ impl Inv {
             Inv::V8 => "exported values finite and inside their declared ranges",
             Inv::V9 => "records: seq contiguous; experiment time never goes back",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
-            Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3, FT-7)",
-            Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3, FT-7)",
+            Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3)",
+            Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3)",
             Inv::V13 => "a fault on one reactor leaves the others' state and cycle timing alone",
             Inv::V14 => "a simulated vial never overflows",
         }

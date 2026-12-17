@@ -1,4 +1,4 @@
-//! # chibio-testkit (FT-3): scenarios, rigs, invariants, reports
+//! # chibio-testkit: scenarios, rigs, invariants, reports
 //!
 //! Dev-only test harness of docs/FAULT-TEST-PLAN.md §6.
 //!
@@ -6,11 +6,11 @@
 //!   waivers) for every tier.
 //! * [`Rig`]: the system a scenario drives. [`InProcRig`] (T1): simulator +
 //!   HAL core + coordinators in this process on a `VirtualClock`
-//!   (accelerated time, deterministic per seed). `StackRig` (T2/T3, FT-7)
+//!   (accelerated time, deterministic per seed). `StackRig` (T2/T3)
 //!   implements the same trait over the real binaries: add `src/stack.rs`
 //!   and export it here; nothing else changes.
 //! * [`invariants`]: V1–V10 and V13 checked continuously, every scenario,
-//!   unless waived. V11/V12 need processes (FT-7).
+//!   unless waived. V11/V12 need processes.
 //! * [`report`]: JSON lines and markdown.
 //!
 //! ```ignore

@@ -1,4 +1,4 @@
-//! FT-2 (docs/FAULT-TEST-PLAN.md §3.1 B5, §3.4 A1/A2/A4, §4.2): faults only
+//! Host fault tests (docs/FAULT-TEST-PLAN.md §3.1 B5, §3.4 A1/A2/A4, §4.2): faults only
 //! `FakeBus` can produce — a wrong channel answering (`Misroute`) and writes
 //! that take effect although the call fails (`AppliedButFail`, "fail after N
 //! of 4 register writes") — against the real backend's bus layer, and (second
@@ -416,7 +416,7 @@ fn faulted_reason_is_reported_for_a_jam_with_heater_on() {
 }
 
 #[test]
-#[ignore = "BUG (FT-2 finding): a write misrouted to another reactor leaves a stray heater duty there; nothing in the core clears it (no owner, no TTL, no bookkeeping)"]
+#[ignore = "BUG (openissues.md): a write misrouted to another reactor leaves a stray heater duty there; nothing in the core clears it (no owner, no TTL, no bookkeeping)"]
 fn stray_heater_write_on_the_wrong_reactor_is_cleared() {
     // B5: M0's first write attempt lands on M2 (read-back mismatch, the retry
     // fixes M0). M2's heater is now on with no owner, no TTL and no

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Device fault campaign (docs/FAULT-TEST-PLAN.md §6.3, FT-8/FT-9): cross-builds,
+# Device fault campaign (docs/FAULT-TEST-PLAN.md §6.3): cross-builds,
 # deploys to /root/chibio/dev/<branch>/, makes sure `strace` is available
 # (the one-time install of §4.2, only with --install-strace), checks the
 # device is free, runs the chosen set(s) with chibio-fault-campaign (which

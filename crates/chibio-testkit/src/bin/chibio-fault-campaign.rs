@@ -12,7 +12,7 @@
 //!
 //! With `--execute` every scenario runs on its own stack, started and stopped
 //! by the runner (`chibio_testkit::device_stack::StackDeviceRig` over
-//! FT-7's `StackRig`): nothing else may drive the bus meanwhile. The binaries
+//! `StackRig`): nothing else may drive the bus meanwhile. The binaries
 //! are taken from `--bin-dir` (default: the directory of this executable),
 //! the script library from `--script-dir`. A dry run plans against a HAL
 //! that is already running (`--socket-dir`; every hook unwired).
@@ -25,7 +25,7 @@ use chibio_testkit::strace::{self, Tools};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(about = "Device fault campaign runner (docs/FAULT-TEST-PLAN.md, FT-8)")]
+#[command(about = "Device fault campaign runner (docs/FAULT-TEST-PLAN.md §6.3)")]
 struct Cli {
     /// Sets to run: device-sim, device-h0, device-h2, device-h1 (comma separated;
     /// run in that order, H2 before H1).
