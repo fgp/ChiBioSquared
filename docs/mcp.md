@@ -182,6 +182,21 @@ decision (7.3):
 * **Not on the device**: the agent runs `chibioctl script test` on the
   user's computer. Needs the binaries there; nothing on the device.
 
+`chibio-script-test` is not the whole stack: it runs one reactor's
+runtime (store, adapters, script host, coordinator) on the simulated HAL
+in one process, with a temporary store instead of the datalogger and no
+supervisor, manager or web. That is what a script needs to be tried: its
+handlers, timers, measurements, pumping and exports against the
+simulated culture, in virtual time. What it does not cover is the
+interplay with the rest of the stack (joining an experiment, resume
+after a reactor restart, the web UI's view of the exports). That needs
+the full stack on the simulator (DEVELOPMENT.md, "Running the full
+stack"), which should not run on the device next to a live
+experiment: it would start a second set of real-time processes on the
+one core and need a large part of the RAM. If agents need it, it belongs
+on another machine (the user's computer or the build machine), as a
+separate step after this proposal.
+
 ### 4.4 Using a new script in a running experiment
 
 Not possible, by design: an experiment runs the copies made at its
