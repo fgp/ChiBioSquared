@@ -535,16 +535,25 @@ fn stuck_executor_stops_watchdog_until_it_progresses() {
 
 #[test]
 fn concurrent_scans_are_coalesced() {
+    // Scan requests queue on `hal-maint`; the ones waiting together get
+    // one scan, a request made while a scan runs gets a new one. So a first
+    // (slow) scan keeps `hal-maint` busy while the two requests queue up:
+    // started together on an idle HAL, a busy CI runner may queue the
+    // second only after the first was taken, and then it rightly scans
+    // again.
     let r = rig(vec![(Slot::M0, MockReactor::new(ID0))]);
-    r.w().r(Slot::M0).slow = Some(ms(100));
+    r.w().r(Slot::M0).slow = Some(ms(300));
     let p0 = probes(&r, Slot::M0);
     let hal = &r.hal;
     std::thread::scope(|s| {
+        let first = s.spawn(|| hal.scan().unwrap());
+        assert!(eventually(ms(2000), || probes(&r, Slot::M0) > p0), "first scan probing");
         let a = s.spawn(|| hal.scan().unwrap());
         let b = s.spawn(|| hal.scan().unwrap());
+        first.join().unwrap();
         assert_eq!(a.join().unwrap(), b.join().unwrap());
     });
-    assert_eq!(probes(&r, Slot::M0), p0 + 1);
+    assert_eq!(probes(&r, Slot::M0), p0 + 2, "{:?}", r.w().calls(Slot::M0));
 }
 
 #[test]
