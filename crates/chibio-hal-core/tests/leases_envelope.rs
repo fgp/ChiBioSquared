@@ -455,18 +455,21 @@ fn stir_spinup_to_high_target_has_three_steps() {
         .unwrap();
     rx.set_outputs(g.lease, &[lv(Output::Stir, 0.9)], None)
         .unwrap();
+    let levels = || -> Vec<f64> {
+        r.w()
+            .calls(Slot::M0)
+            .into_iter()
+            .filter_map(|c| {
+                if let common::Call::SetOutput(Output::Stir, v) = c {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
     assert!(eventually(ms(4500), || !rx.info().unwrap().outputs[0].spinning_up));
-    let levels: Vec<f64> = r
-        .w()
-        .calls(Slot::M0)
-        .into_iter()
-        .filter_map(|c| {
-            if let common::Call::SetOutput(Output::Stir, v) = c {
-                Some(v)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(levels, vec![1.0, 0.5, 0.7, 0.9]);
+    // The flag clears when the last step is due; its write follows.
+    assert!(eventually(ms(1000), || levels().len() >= 4));
+    assert_eq!(levels(), vec![1.0, 0.5, 0.7, 0.9]);
 }
