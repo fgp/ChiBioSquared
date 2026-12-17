@@ -1,9 +1,25 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: ChiBioSquared
+Upstream-Contact: Florian G. Pflug <florian.pflug@oist.jp>
 Source: https://github.com/fgp/ChiBioSquared
+Comment: The control scripts and device handling follow the behaviour of the
+ legacy Chi.Bio software by Harrison Steel (https://chi.bio). The binaries
+ are statically linked and include Rust crates under their own licenses
+ (mostly MIT or Apache-2.0); Cargo.lock of the source lists them.
 
 Files: *
 Copyright: 2026 Florian G. Pflug
-License: not-yet-decided
- The license of ChiBioSquared has not been decided yet. Parts follow the
- legacy Chi.Bio software by Harrison Steel (https://chi.bio).
+License: GPL-3.0-only
+
+License: GPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, version 3.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in "/usr/share/common-licenses/GPL-3".
