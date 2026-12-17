@@ -371,7 +371,7 @@ For the activation check, `info` has the timer fields with `dt` 0 and
   neither are the results of measurements.
 * **No count limit:** pending one-shots and queued events are not
   counted. A script that piles them up without bound fills the memory of
-  its reactor process: over its limit (64 MiB by default, set by the
+  its reactor process: over its limit (32 MiB by default, set by the
   supervisor) the process is killed and restarted, which loses them all
   (and a script that does it again restarts again).
 
@@ -948,7 +948,7 @@ the software is not upgraded during an experiment.
 | One `persist` or `state` field, a variable's value | recorded and resumed only if it fits one 4 KiB message with its key (else a warning, not recorded) |
 | `persist` + `state`, serialised | 256 KiB |
 | Arguments of an event or one-shot | 4 |
-| Memory of the reactor process (all its scripts) | 64 MiB by default (the supervisor's `--reactor-memory-max`); over it the process is killed and restarted |
+| Memory of the reactor process (all its scripts) | 32 MiB by default (the supervisor's `--reactor-memory-max`); over it the process is killed and restarted |
 | Duration of a handler run | 10 s |
 | Script thread without progress | 30 s |
 | Script thread at real-time priority without a pause | 50 ms of CPU time, then paused for 1 s |

@@ -39,7 +39,7 @@
 # Memory limit of each reactor process (all its scripts), MiB; 0: none.
 # Over it the kernel kills the process and the supervisor restarts it (a
 # runaway script). Needs Delegate=memory in chibiosq.service.
-#CHIBIO_REACTOR_MEMORY_MAX=64
+#CHIBIO_REACTOR_MEMORY_MAX=32
 
 # Real-time priorities of the supervisor, the HAL and the reactors
 # (docs/proposal-rpc-redesign.md, section 10). "off" runs them at normal

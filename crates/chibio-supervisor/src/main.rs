@@ -142,8 +142,14 @@ struct Args {
     sim_watchdog_powers_reactors: bool,
 }
 
-/// The default memory limit of a reactor process, MiB.
-const REACTOR_MEMORY_MAX_MIB: u64 = 64;
+/// The default memory limit of a reactor process, MiB. Measured
+/// (2026-12-17, x86_64 release build, simulator, 8 reactors with the six
+/// standard scripts, thermostat and od active, 4 min): cgroup
+/// `memory.peak` about 6 MiB per reactor (4 MiB anonymous, VmRSS 12 MB
+/// with the shared binary pages). 32 MiB leaves five times that for
+/// larger scripts; 8 reactors at the limit take 256 MiB, half the
+/// BeagleBone's RAM.
+const REACTOR_MEMORY_MAX_MIB: u64 = 32;
 
 /// SIGTERM and SIGINT received so far.
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
