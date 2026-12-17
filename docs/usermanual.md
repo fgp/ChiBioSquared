@@ -1022,8 +1022,28 @@ about 35 MB of disk (the file itself about 8 MB). Copy it to the device and, as 
 apt install ./chibiosq_0.9.0~alpha.1_armhf.deb
 ```
 
-(the `./` makes apt read the file rather than look the name up). What goes
-where:
+(the `./` makes apt read the file rather than look the name up).
+
+*From the apt repository.* The packages of all releases are also in an apt
+repository, `https://fgp.github.io/ChiBioSquared/debian/`, signed with its
+own key. Suite `stable` has the final releases, `testing` also the alpha,
+beta and rc releases. The OS image (section 8.5) is set up for `stable`; on
+another installation, as root:
+
+```sh
+curl -fsSL -o /usr/share/keyrings/chibiosq-archive-keyring.gpg \
+  https://fgp.github.io/ChiBioSquared/debian/chibiosq-archive-keyring.gpg
+echo 'deb [arch=armhf signed-by=/usr/share/keyrings/chibiosq-archive-keyring.gpg] https://fgp.github.io/ChiBioSquared/debian stable main' \
+  > /etc/apt/sources.list.d/chibiosq.list
+apt update && apt install chibiosq
+```
+
+(the key's fingerprint: `D6FA 6D0C C194 AC94 16BE  39D1 0AF8 02CC D3A7 6978`).
+For pre-releases, write `testing` instead of `stable`. Then `apt upgrade`
+also upgrades the Chi.Bio software, so run it only between experiments
+(see *Upgrading* below).
+
+What goes where:
 
 | Path | Contents |
 |---|---|
@@ -1058,7 +1078,7 @@ real-time priorities) are in section 8.4.
 
 *Upgrading.* Upgrade only between experiments (no experiment current, or
 at least none you mind interrupting): `apt install ./chibiosq_<new>_armhf.deb`
-stops both services, replaces the programs and starts the services again.
+(or, from the apt repository, `apt update && apt upgrade`) stops both services, replaces the programs and starts the services again.
 An experiment in progress does not survive a version change, and while the
 software is young, a new version may not read the experiments of an older
 one: export what you need first (section 5.2). Your changes to

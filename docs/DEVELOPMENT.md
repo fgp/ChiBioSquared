@@ -191,6 +191,33 @@ the release (a pre-release for a version with a pre-release part), e.g.
 `gh release create v<version> --verify-tag [--prerelease] --notes "..."`, or
 in the web interface.
 
+## apt repository
+
+`https://fgp.github.io/ChiBioSquared/debian/` (GitHub Pages, source "GitHub
+Actions": no `gh-pages` branch; each deployment replaces the whole site).
+The job `apt` of `.github/workflows/release.yml` rebuilds it after the job
+`deb` of every published `v*` release (and when the workflow is run by
+hand): it downloads the `.deb` of every published `v*` release and runs
+`deploy/build-apt-repo.sh` (`apt-ftparchive`), which writes the suites
+`stable` (versions without `~alpha`, `~beta`, `~rc`) and `testing` (all),
+component `main`, architecture `armhf`, signed (`InRelease`, `Release.gpg`).
+Deleting a release and running the workflow by hand removes its package.
+
+* **The key**: ed25519, no expiry, fingerprint
+  `D6FA6D0CC194AC9416BE39D10AF802CCD3A76978`. The public key is
+  `deploy/apt/chibiosq-archive-keyring.gpg` (and `.asc`); the image installs
+  it in `/usr/share/keyrings/` and `/etc/apt/sources.list.d/chibiosq.list`
+  (suite `stable`). The secret key is only in the repository secret
+  `APT_SIGNING_KEY` (armored, no passphrase); the job fails if the secret
+  does not belong to the committed public key. A new key means a new public
+  key in `deploy/apt/`, the secret replaced, and every installed device
+  given the new keyring.
+* **Settings**: Pages with build type "GitHub Actions"; the environment
+  `github-pages` must allow deployments from tags `v*` (besides `master`).
+* **Locally** (unsigned without a secret key in `GNUPGHOME`):
+  `deploy/build-apt-repo.sh <dir with .debs> <out>`, needs `apt-utils` and
+  `gpg` (e.g. in a `debian:bookworm` container).
+
 ## OS image
 
 The OS image `chibiosq-os-<version>.img.xz` (an SD card image that flashes

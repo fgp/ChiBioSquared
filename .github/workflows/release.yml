@@ -9,6 +9,10 @@
 #   Releases with other tags (e.g. base-<N>, docs/DEVELOPMENT.md) are ignored.
 # * workflow_dispatch: the same build and lintian on the chosen branch, the
 #   .deb as a workflow artifact only (no release).
+# * Job apt, after the job deb (also when run by hand): the apt repository on
+#   GitHub Pages (https://fgp.github.io/ChiBioSquared/debian/), rebuilt from
+#   the .deb of every published v* release and signed (secret
+#   APT_SIGNING_KEY).
 # * Job image, after the job deb, only for a final release (a tag without
 #   -alpha, -beta or -rc) that is the highest final version (job newest):
 #   the OS image, the base of deploy/base-image.txt plus the .deb, attached
@@ -96,6 +100,57 @@ jobs:
 
           Debian package $(basename "$DEB") for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)." ;;
           esac
+
+  # The apt repository on GitHub Pages (deploy/build-apt-repo.sh;
+  # https://fgp.github.io/ChiBioSquared/debian/, suites stable and testing):
+  # rebuilt from the .deb of every published v* release, signed with the
+  # secret APT_SIGNING_KEY, deployed after the job deb has attached this
+  # release's package. Also when run by hand (e.g. after a release was
+  # deleted). The Pages environment must allow tags v* to deploy.
+  apt:
+    needs: deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}debian/
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the packages of all releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/debs"
+          gh release list --limit 1000 --exclude-drafts --json tagName -q '.[].tagName' | grep -E '^v[0-9]' | while read -r t; do
+            gh release download "$t" -p 'chibiosq_*_armhf.deb' -D "$RUNNER_TEMP/debs" --clobber </dev/null || echo "$t: no package"
+          done
+          ls -l "$RUNNER_TEMP/debs"
+      - name: Build and sign the repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          [ -n "$APT_SIGNING_KEY" ] || { echo "::error::secret APT_SIGNING_KEY missing"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          # The secret key must be the one whose public key the image carries.
+          want=$(gpg --show-keys --with-colons deploy/apt/chibiosq-archive-keyring.gpg | awk -F: '/^fpr/ {print $10; exit}')
+          gpg --list-secret-keys --with-colons | grep -q "^fpr:::::::::$want:" || { echo "::error::APT_SIGNING_KEY is not the key of deploy/apt/chibiosq-archive-keyring.gpg ($want)"; exit 1; }
+          deploy/build-apt-repo.sh "$RUNNER_TEMP/debs" site
+          rm -rf "$GNUPGHOME"
+          gpgv --keyring "$PWD/deploy/apt/chibiosq-archive-keyring.gpg" site/debian/dists/stable/InRelease
+          gpgv --keyring "$PWD/deploy/apt/chibiosq-archive-keyring.gpg" site/debian/dists/testing/InRelease
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
 
   # Whether the release gets an OS image: only a final release (no -alpha,
   # -beta or -rc in the tag, e.g. not v0.9.0-alpha.1) that is the highest

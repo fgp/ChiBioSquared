@@ -26,7 +26,9 @@
 #   2. The web interface on port 80 (CHIBIO_LISTEN in /etc/default/chibiosq)
 #      and a DNS-SD announcement of it (/etc/avahi/services/chibiosq.service).
 #   3. /usr/share/doc/chibiosq-os/SOURCES: where the sources of the image's
-#      software are.
+#      software are; the apt repository of the Chi.Bio software
+#      (/etc/apt/sources.list.d/chibiosq.list, suite stable; its key from
+#      deploy/apt/ in /usr/share/keyrings/).
 #   4. Checks (kernel and boot unchanged, units, dpkg), the clean-up for
 #      publishing (as in build-base.sh), free space trimmed (--no-zero skips
 #      it), fsck, xz -9e.
@@ -336,6 +338,18 @@ Sources of the software in this image:
 * chibiosq (GPL-3.0-only): https://github.com/fgp/ChiBioSquared, tag
   v$cargo_version.
 The copyright files of all packages are in /usr/share/doc/<package>/copyright.
+EOF
+
+# --- the apt repository of the Chi.Bio software ----------------------------------------
+# apt update && apt upgrade then also updates chibiosq (suite stable: final
+# releases; testing: alpha, beta and rc too). docs/usermanual.md, 8.2.
+log "apt repository https://fgp.github.io/ChiBioSquared/debian (stable)"
+install -D -m 0644 "$deploy_dir/apt/chibiosq-archive-keyring.gpg" "$R/usr/share/keyrings/chibiosq-archive-keyring.gpg"
+cat >"$R/etc/apt/sources.list.d/chibiosq.list" <<'EOF'
+# chibiosq OS image: the apt repository of the Chi.Bio software (ChiBioSquared).
+# Suites: stable (final releases), testing (also alpha, beta and rc releases).
+# docs/usermanual.md, 8.2.
+deb [arch=armhf signed-by=/usr/share/keyrings/chibiosq-archive-keyring.gpg] https://fgp.github.io/ChiBioSquared/debian stable main
 EOF
 
 # --- 4. checks, clean-up, compression --------------------------------------------------

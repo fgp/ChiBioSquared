@@ -163,6 +163,7 @@ if [ "$base" = 0 ]; then
 check "/etc/default/chibiosq: CHIBIO_LISTEN=0.0.0.0:80" grep -qx 'CHIBIO_LISTEN=0.0.0.0:80' "$R/etc/default/chibiosq"
 check "/etc/default/chibiosq: data and script dirs default (FHS)" eval "! grep -qE '^CHIBIO_(DATA_DIR|SYSTEM_SCRIPT_DIR)=' $R/etc/default/chibiosq"
 check "DNS-SD record _http._tcp port 80" eval "grep -q '<type>_http._tcp</type>' $R/etc/avahi/services/chibiosq.service && grep -q '<port>80</port>' $R/etc/avahi/services/chibiosq.service"
+check "apt repository of chibiosq (stable, signed-by its keyring)" eval "grep -qx 'deb \[arch=armhf signed-by=/usr/share/keyrings/chibiosq-archive-keyring.gpg\] https://fgp.github.io/ChiBioSquared/debian stable main' $R/etc/apt/sources.list.d/chibiosq.list && [ -s $R/usr/share/keyrings/chibiosq-archive-keyring.gpg ]"
 check "SOURCES (where the sources are)" grep -q 'beagleboard/linux/tree/' "$R/usr/share/doc/chibiosq-os/SOURCES"
 fi
 check "avahi on all interfaces" eval "! grep -qE '^(allow|deny)-interfaces' $R/etc/avahi/avahi-daemon.conf"
