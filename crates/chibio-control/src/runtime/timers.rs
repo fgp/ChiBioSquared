@@ -230,13 +230,6 @@ impl Timers {
         }
     }
 
-    /// Pending one-shots and queued events (named events, released
-    /// conditions): bounded by `MAX_PENDING_PER_SCRIPT`, memory only
-    /// (proposal 8).
-    pub fn pending(&self) -> usize {
-        self.timers.iter().filter(|t| t.period.is_none() && t.measured.is_none()).count()
-    }
-
     /// The timers as saved (tests; the keyed view keeps only the `every`
     /// timers, [`ScriptHost::script_keys`](super::ScriptHost::script_keys)). `last_run_exp_s` is the start of the handler's
     /// previous run. (The run history of a handler without a pending timer,

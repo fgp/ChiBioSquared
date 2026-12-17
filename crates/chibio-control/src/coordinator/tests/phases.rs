@@ -256,7 +256,7 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     // A variable, ignoring the direction (an output of its script).
     assert_eq!(c.set_value("var/probe.n", PlainValue::Int(7)).unwrap(), PlainValue::Int(7));
     assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(7));
-    // Refused: actuators, status, the lifecycle's keys, unknown keys, too large values, wrong types.
+    // Refused: actuators, status, the lifecycle's keys, unknown keys, wrong types.
     let err = |k: &str, v: PlainValue| c.set_value(k, v).unwrap_err();
     assert!(matches!(err("var/hw.stir.level", PlainValue::Float(0.5)), ControlError::InvalidArgument { .. }));
     assert!(matches!(err("var/hw.heater.duty", PlainValue::Float(0.5)), ControlError::InvalidArgument { .. }));
@@ -264,8 +264,6 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     assert!(matches!(err("run/experiment", PlainValue::from("x")), ControlError::InvalidArgument { .. }));
     assert!(matches!(err("script/probe/nope", PlainValue::Int(1)), ControlError::NotFound { .. }));
     assert!(matches!(err("script/probe/n", PlainValue::from("text")), ControlError::InvalidArgument { .. }));
-    let big = PlainValue::String("x".repeat(chibio_api::limits::MAX_VALUE_BYTES));
-    assert!(matches!(err("script/probe/n", big), ControlError::InvalidArgument { .. }));
     rig.leave(&c);
     // `loaded`: refused; `idle`: variables only.
     let g = rig.join_request(rig.scripts(&[("probe", PROBE)]), &[]);

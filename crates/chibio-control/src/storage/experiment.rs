@@ -416,9 +416,8 @@ impl ExperimentStore {
         self.read_experiment(folder)
     }
 
-    /// Replaces the experiment's free-text notes (at most
-    /// [`MAX_NOTES_BYTES`](super::db::schema::MAX_NOTES_BYTES); `Invalid`
-    /// beyond). Works for the current experiment and for ended ones.
+    /// Replaces the experiment's free-text notes. Works for the current
+    /// experiment and for ended ones.
     pub fn set_notes(&self, folder: &str, notes: &str) -> Result<ExperimentFile> {
         self.with_db(folder, |db| db.set_notes(notes))?;
         self.read_experiment(folder)

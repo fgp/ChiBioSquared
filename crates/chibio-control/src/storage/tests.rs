@@ -500,11 +500,7 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     assert_eq!(n.notes, "strain A\nOD target 0.4 \u{fc}");
     assert_eq!(s.read_experiment(&e.folder).unwrap().notes, n.notes);
     assert_eq!(s.current_experiment().unwrap().unwrap().experiment.notes, n.notes);
-    // The limit (bytes) and unknown folders.
-    let max = "x".repeat(db::schema::MAX_NOTES_BYTES);
-    s.set_notes(&e.folder, &max).unwrap();
-    assert!(matches!(s.set_notes(&e.folder, &format!("{max}!")), Err(StorageError::Invalid(_))));
-    assert_eq!(s.read_experiment(&e.folder).unwrap().notes.len(), max.len());
+    // Unknown folders.
     assert!(matches!(s.set_notes("nope", "x"), Err(StorageError::NotFound(_))));
     s.set_notes(&e.folder, "final, with \"quotes\"").unwrap();
 

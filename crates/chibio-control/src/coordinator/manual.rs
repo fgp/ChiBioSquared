@@ -80,9 +80,6 @@ impl Inner {
                 message: "the reactor is loaded (joined, not running): no manual control".into(),
             });
         }
-        chibio_api::stream::PlainValue::from(value.clone()).check().map_err(|e| {
-            chibio_api::control::ControlError::InvalidArgument { message: format!("{name}: {e}") }
-        })?;
         // Renew first, so the session is not about to expire when it claims.
         self.manual_renew(session);
         let old = self.store.get(name.as_str()).ok();
