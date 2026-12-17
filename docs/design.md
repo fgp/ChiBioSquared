@@ -2050,8 +2050,6 @@ result as JSON.
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |
-| `POST /experiments/export`, `GET /experiments/{folder}/export.csv`, `GET /experiments/{folder}/export/{file}` | `export`; the `GET` forms then send the file the manager named |
-| `GET /reactors/{id}/state?prefix=` | `state(device, prefix)`: the reactor's keys under the prefix (`status/`, `var/`, …) |
 | `PUT /reactors/{id}/variables/{name}` | `set_value` |
 | `PUT /reactors/{id}/manual/{name}`, `POST /reactors/{id}/release/{resource}` | `manual_set`, `release_manual` |
 | `GET /reactors/{id}/library`, `POST /reactors/{id}/validate`, `POST /reactors/{id}/join` | `scripts`, `validate_config`, `add_device` (an empty body means the standard set of scripts) |

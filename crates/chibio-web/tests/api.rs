@@ -10,27 +10,12 @@ use common::*;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn errors_and_the_reactor_state() {
+async fn errors() {
     let s = Stack::new();
     let (st, e) = s.get("/api/v2/nope").await;
     assert_eq!((st, e["error"]["kind"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
-    let (st, e) = s.get("/api/v2/reactors/bad%20id/state").await;
+    let (st, e) = s.put("/api/v2/reactors/bad%20id/variables/thermostat.target", json!({"value": 30.0})).await;
     assert_eq!((st, e["error"]["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_argument")));
-
-    // A reactor's keys come from the manager's live state.
-    let a = s.stream(A);
-    send_state(&a, &[("status/slot", "M0".into()), ("var/od.target", 0.5.into())], 1);
-    s.flush();
-    let mut keys = json!(null);
-    for _ in 0..200 {
-        let (st, k) = s.get(&format!("/api/v2/reactors/{A}/state?prefix=var/")).await;
-        if st == StatusCode::OK && k.as_array().is_some_and(|a| !a.is_empty()) {
-            keys = k;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(keys, json!([{"key": "var/od.target", "value": 0.5, "version": 2}]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

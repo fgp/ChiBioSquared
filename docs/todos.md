@@ -179,13 +179,11 @@ browser across its tabs (BroadcastChannel; note that a manual session is
 tied to a stream connection). Needs a decision. (Web session, 2026-12-10.)
 
 ### chibio-web: unused routes
-`/time`, `/experiments/current`, `/experiments/export`,
-`/reactors/{id}/state` and `/export/{file}` in
+`GET /time` and `GET /experiments/current` in
 `crates/chibio-web/src/api.rs` are not used by the UI (`chibioctl` uses
-the manager directly; WP13c removed `/health`, `/reactors`, `GET
-/variables` and the script routes). Remove them or document them as the
-HTTP API. (Post-merge review,
-2026-12-10.)
+the manager directly). Remove them or keep them as documented HTTP API.
+(Post-merge review, 2026-12-10; the other unused routes were removed
+2026-12-17.)
 
 ### chibio-web: asset caching and typed API
 Planned for the frontend and not built: precompressed assets and ETags for
