@@ -38,7 +38,7 @@ pub use convert::{
     value_from,
 };
 pub use state::{StoredCommit, StoredEntry, read_state, read_state_commit};
-pub use scripts::{ScriptText, experiment_script_texts, hash_mismatch_header, script_text};
+pub use scripts::{ScriptText, hash_mismatch_header, script_text};
 pub use history::{
     Buckets, HistoryRange, RangePoint, RangeSeries, ReadLimits, history_buckets, history_page, history_range, history_with,
     last_sample_t_exp,

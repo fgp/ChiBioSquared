@@ -378,6 +378,42 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
   removed: the trait is a `chibio-api` contract.
 (WP14b, 2026-12-16.)
 
+### HAL: priority inversion through the normal-priority dispatcher
+`cq-dispatch-ext` (the dispatcher of `hal.ext.sock`, `SCHED_OTHER` on
+purpose: outside requests never in front of a reactor's) takes locks that
+the HAL's real-time threads also take: the state lock (`info`, `acquire`,
+`devices`, `health`), the executor queue locks (`health` → `status()`,
+which the watchdog gate takes too), the maintenance queue, the event
+hub's waiters, and the bus `track` lock (`health` → `bus_health`, taken by
+every burst). If it is preempted while it holds one, by the reactors'
+real-time threads (priority 30) on the single core, `hal-watchdog`,
+`hal-safety` or an executor waits until those threads leave it the CPU.
+Past about 1.5 s every reactor loses power and is re-initialised: safe,
+but it disrupts every experiment. Also, `EventHub::notify` answers
+`wait_events` polls under the state lock (`state.rs`, `complete_pending`);
+a full socket there makes the reply call `conn.shut_down()`, which takes
+the ext dispatcher's `waker.shut` mutex: a real-time thread holding the
+state lock then waits on a lock a normal thread may hold.
+Not fixed in the final-review batch because no fix is local:
+* run the HAL's `cq-dispatch-ext` at the HAL's priority (a
+  `chibio-cq` builder option; it gives up "outside requests never in
+  front of a reactor's" for the HAL, whose ext handlers are short);
+* or put the ext methods on a `chibio-cq` lane at the HAL's priority
+  (the dispatcher only reads; one real-time thread runs the handlers);
+* or priority-inheriting mutexes (`PTHREAD_PRIO_INHERIT`, a wrapper
+  type: std's `Mutex` has none) for these locks;
+* and in any case: collect the answers of `notify` under the state lock
+  and call them after it is released.
+(Final correctness review, item 12, 2026-12-17.)
+
+### Supervisor: the reactor's ready timeout has no reason any more
+`--reactor-ready-timeout` is 600 s (`crates/chibio-supervisor/src/main.rs`,
+design.md, the supervisor's reactions): from when a reactor's start read the experiment's
+records. A reactor now starts idle and reads nothing, so a reactor hung at
+start goes unnoticed for 10 minutes. Lower it (about the HAL's 120 s or
+less) after measuring the start time on the device. (Final review B3,
+2026-12-17.)
+
 ## Simplifications and clean-up
 
 ### Backend simplifications

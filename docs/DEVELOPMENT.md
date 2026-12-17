@@ -318,7 +318,7 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
   then the control socket is removed; exit 0.
 * **Experiments** are the manager's: `create_experiment` (with its
-  members), `add_device`, `end_experiment`, `cleanup`, `experiments`, … on
+  members), `add_device`, `end_experiment`, `delete_experiment`, `experiments`, … on
   its control service; the manager joins, resumes and stops the reactors.
   The supervisor keeps the clock trust and the processes; the datalogger
   writes the data and runs the periodic WAL checkpoint (every 15 min).

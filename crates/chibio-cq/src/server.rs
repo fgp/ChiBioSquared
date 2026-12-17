@@ -40,9 +40,6 @@ pub const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// The most messages a [`Drain`] reads from one connection: what is queued
 /// on it, bounded, so a sender that keeps sending can't hold the drain.
 pub const DRAIN_LIMIT: usize = 4096;
-/// How long the dispatcher sleeps between rounds while the service is
-/// [`paused`](Service::paused) (it doesn't read the paused connections).
-pub const PAUSE_TICK: Duration = Duration::from_millis(10);
 
 /// Work a service asks of its dispatcher before it reads on (the
 /// datalogger's commit checkpoints, a reconnecting sender, `flush`): first
@@ -54,8 +51,15 @@ pub const PAUSE_TICK: Duration = Duration::from_millis(10);
 /// in `conns` to its current end (what is queued on it, at most
 /// [`DRAIN_LIMIT`] messages), dispatching every message as usual; with
 /// `close`, then close it ([`Service::connection_closed`]); then run
-/// `then`, on the dispatcher. A connection already being drained (a drain
-/// asked for while draining) is skipped.
+/// `then`, on the dispatcher.
+///
+/// A connection that is being read already (the drain was asked for by
+/// one of its own messages, or by a drain inside such a read) is skipped:
+/// it is never read past the message being dispatched. In a drain with
+/// `close` such a connection is closed once its read in progress is done,
+/// and `then` waits until it is closed; if the drain came from a hello,
+/// that new connection is not read before `then` ran. So a restarted
+/// sender's new state never comes before the end of its old one.
 pub struct Drain {
     /// The connections to read.
     pub conns: Vec<ConnId>,
@@ -179,13 +183,6 @@ pub trait Service: Send + Sync + 'static {
     fn connection_opened(&self, conn: ConnId, client: &str, instance_id: u64) -> Option<Drain> {
         let _ = (conn, client, instance_id);
         None
-    }
-
-    /// While `true` the dispatcher doesn't read the connections that have
-    /// sent a one-way message (the datalogger's full queue: the senders'
-    /// sends then fail with `EAGAIN`). Asked once per round; must be quick.
-    fn paused(&self) -> bool {
-        false
     }
 
     /// Starts a subscription (`Listen`), on the dispatcher. Keep the sink
@@ -604,9 +601,6 @@ struct ConnState {
     /// The client's name, once its hello was accepted.
     client: Option<Arc<str>>,
     peer_pid: Option<u32>,
-    /// It has sent a one-way message (not read while the service is
-    /// paused).
-    oneway: bool,
 }
 
 struct Dispatcher {
@@ -620,10 +614,28 @@ struct Dispatcher {
     buf: Vec<u8>,
     /// Hang-up watches ([`Job::Watch`]) by token.
     watches: HashMap<u64, (OwnedFd, OnHangup)>,
-    /// Connections being drained now (nested drains skip them).
-    draining: Vec<ConnId>,
+    /// Connections being read now, outermost first (nested drains skip
+    /// them).
+    reading: Vec<ConnId>,
+    /// Connections closed once their read in progress is done (skipped by a
+    /// closing drain).
+    close_after_read: Vec<ConnId>,
+    /// New connections not read until their hello's drain is done.
+    blocked: Vec<ConnId>,
+    /// Closing drains waiting for skipped connections to be closed.
+    deferred: Vec<Deferred>,
     /// Slow handlers not yet logged.
     slow: std::cell::RefCell<SlowLog>,
+}
+
+/// The rest of a closing [`Drain`] whose connections were being read.
+struct Deferred {
+    /// Not closed yet.
+    waiting: Vec<ConnId>,
+    then: Option<Box<dyn FnOnce() + Send>>,
+    /// The connection whose hello asked for the drain: read again after
+    /// `then`.
+    origin: Option<ConnId>,
 }
 
 /// Slow handlers on one dispatcher, summarised per method.
@@ -671,7 +683,10 @@ impl Dispatcher {
             conns: HashMap::new(),
             buf: vec![0; MAX_MESSAGE + 1],
             watches: HashMap::new(),
-            draining: Vec::new(),
+            reading: Vec::new(),
+            close_after_read: Vec::new(),
+            blocked: Vec::new(),
+            deferred: Vec::new(),
             slow: Default::default(),
         })
     }
@@ -679,8 +694,6 @@ impl Dispatcher {
     fn run(mut self) {
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 64];
         loop {
-            let paused = self.shared.service.paused();
-            let mut skipped = false;
             self.log_slow(false);
             // SAFETY: epoll_wait into a live buffer of `events.len()` entries.
             let n = unsafe { libc::epoll_wait(self.epfd.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
@@ -724,14 +737,8 @@ impl Dispatcher {
                             tracing::error!(dispatcher = self.label, "hang-up watch panicked");
                         }
                     }
-                    id if paused && self.conns.get(&id).is_some_and(|c| c.oneway) => skipped = true,
                     id => self.read_conn(id),
                 }
-            }
-            if skipped {
-                // Level-triggered: the skipped connections are reported again
-                // at once. Don't spin on them.
-                std::thread::sleep(PAUSE_TICK);
             }
         }
     }
@@ -742,7 +749,7 @@ impl Dispatcher {
                 // The waiting and the fresh connections are read by the
                 // drain itself.
                 let conns: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_some()).map(|(&id, _)| id).collect();
-                self.run_drain(Drain { conns, close: false, then: Some(then) });
+                self.run_drain(Drain { conns, close: false, then: Some(then) }, None);
             }
             Job::Watch(fd, f) => {
                 let token = self.shared.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -762,34 +769,50 @@ impl Dispatcher {
     /// Does a [`Drain`]: accepts the waiting connections and reads the
     /// ones without a hello, then reads each connection of `conns` to its
     /// current end (at most [`DRAIN_LIMIT`] messages), closes it if asked,
-    /// then runs `then`.
-    fn run_drain(&mut self, d: Drain) {
+    /// then runs `then`. `origin`: the connection whose hello asked for it.
+    fn run_drain(&mut self, d: Drain, origin: Option<ConnId>) {
         self.accept_all();
         let fresh: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_none()).map(|(&id, _)| id).collect();
         for id in fresh {
             self.drain_one(id);
         }
+        let mut skipped = Vec::new();
         for id in d.conns {
-            if self.drain_one(id) && d.close {
-                self.remove(id);
+            if self.drain_one(id) {
+                if d.close {
+                    self.remove(id);
+                }
+            } else if d.close && self.conns.contains_key(&id) {
+                // Being read further out: closed when that read is done.
+                self.close_after_read.push(id);
+                skipped.push(id);
             }
         }
-        if let Some(f) = d.then {
+        if skipped.is_empty() {
+            self.run_then(d.then);
+        } else {
+            if let Some(o) = origin {
+                self.blocked.push(o);
+            }
+            self.deferred.push(Deferred { waiting: skipped, then: d.then, origin });
+        }
+    }
+
+    fn run_then(&self, then: Option<Box<dyn FnOnce() + Send>>) {
+        if let Some(f) = then {
             if catch_unwind(AssertUnwindSafe(f)).is_err() {
                 tracing::error!(dispatcher = self.label, "a drain's continuation panicked");
             }
         }
     }
 
-    /// Reads `id` to its current end, unless it is being drained already
-    /// (then `false`).
+    /// Reads `id` to its current end, unless it is being read already or
+    /// waits for its hello's drain (then `false`).
     fn drain_one(&mut self, id: ConnId) -> bool {
-        if self.draining.contains(&id) {
+        if self.reading.contains(&id) || self.blocked.contains(&id) {
             return false;
         }
-        self.draining.push(id);
         self.read_some(id, DRAIN_LIMIT);
-        self.draining.retain(|&x| x != id);
         true
     }
 
@@ -814,7 +837,7 @@ impl Dispatcher {
                         shut: AtomicBool::new(false),
                         waker: self.waker.clone(),
                     });
-                    self.conns.insert(id, ConnState { conn, client: None, peer_pid, oneway: false });
+                    self.conns.insert(id, ConnState { conn, client: None, peer_pid });
                     self.shared.connections.fetch_add(1, Ordering::Relaxed);
                     self.shared.accepted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -845,11 +868,30 @@ impl Dispatcher {
         // SAFETY: EPOLL_CTL_DEL of an fd we still hold.
         unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, st.conn.fd.as_raw_fd(), std::ptr::null_mut()) };
         self.shared.connections.fetch_sub(1, Ordering::Relaxed);
+        self.close_after_read.retain(|&x| x != id);
+        self.blocked.retain(|&x| x != id);
         if st.client.is_some() {
             let service = &*self.shared.service;
             if catch_unwind(AssertUnwindSafe(|| service.connection_closed(id))).is_err() {
                 tracing::error!(dispatcher = self.label, conn = id, "Service::connection_closed panicked");
             }
+        }
+        // Closing drains that waited for it.
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.deferred.len() {
+            self.deferred[i].waiting.retain(|&x| x != id);
+            if self.deferred[i].waiting.is_empty() {
+                ready.push(self.deferred.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for d in ready {
+            if let Some(o) = d.origin {
+                self.blocked.retain(|&x| x != o);
+            }
+            self.run_then(d.then);
         }
     }
 
@@ -869,9 +911,33 @@ impl Dispatcher {
     }
 
     /// Reads up to `max` messages from `id`, until nothing is queued; at end
-    /// of file the connection is removed.
+    /// of file the connection is removed. Not while it waits for its
+    /// hello's drain; closed afterwards if a closing drain skipped it.
     fn read_some(&mut self, id: u64, max: usize) {
+        if self.blocked.contains(&id) {
+            return;
+        }
+        self.reading.push(id);
+        self.read_some_inner(id, max);
+        let close = self.close_after_read.contains(&id);
+        if close {
+            // A closing drain skipped it: to its current end, then closed.
+            self.read_some_inner(id, DRAIN_LIMIT);
+        }
+        if let Some(i) = self.reading.iter().rposition(|&x| x == id) {
+            self.reading.remove(i);
+        }
+        if close {
+            self.remove(id);
+        }
+    }
+
+    fn read_some_inner(&mut self, id: u64, max: usize) {
         for _ in 0..max {
+            if self.blocked.contains(&id) {
+                // Its hello's drain waits for an older connection.
+                return;
+            }
             let Some(st) = self.conns.get(&id) else { return };
             if st.conn.is_shut() {
                 self.remove(id);
@@ -960,7 +1026,7 @@ impl Dispatcher {
         let service = shared.service.clone();
         let opened = catch_unwind(AssertUnwindSafe(|| service.connection_opened(id, &hello.client, hello.instance_id)));
         match opened {
-            Ok(Some(d)) => self.run_drain(d),
+            Ok(Some(d)) => self.run_drain(d, Some(id)),
             Ok(None) => {}
             Err(_) => tracing::error!(dispatcher = self.label, "Service::connection_opened panicked"),
         }
@@ -1025,12 +1091,9 @@ impl Dispatcher {
                 }
             },
             Class::OneWay => {
-                if let Some(st) = self.conns.get_mut(&conn.id) {
-                    st.oneway = true;
-                }
                 self.timed(h.command, || service.handle_oneway(req));
                 if let Some(d) = service.after_oneway() {
-                    self.run_drain(d);
+                    self.run_drain(d, None);
                 }
             }
             Class::Listen => {

@@ -228,3 +228,117 @@ fn c16_no_operation_starts_while_the_all_off_of_a_shutdown_runs() {
         sd.join().unwrap();
     });
 }
+
+// ---------------------------------------------------------------------------
+// Bounded queues
+// ---------------------------------------------------------------------------
+
+/// A slot's executor queue takes at most `MAX_EXEC_QUEUE` requests with a
+/// deadline; the next is refused `Unavailable` at once. A switch-off and a
+/// request without a deadline are queued all the same.
+#[test]
+fn a_full_executor_queue_refuses_requests_with_a_deadline_but_not_switch_offs() {
+    use chibio_hal_core::MAX_EXEC_QUEUE;
+    let r = one();
+    let rx = r.hal.reactor(&id(ID0));
+    let g = rx.acquire("dev/a", &[Resource::Output(Output::Stir)], Duration::from_secs(30)).unwrap();
+    rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None).unwrap();
+    let h = r.hal.handle(&id(ID0));
+    // 3 reads x 150 ms keep the executor busy (below the stuck threshold).
+    r.w().r(Slot::M0).slow = Some(ms(150));
+    let (btx, brx) = std::sync::mpsc::channel();
+    h.read_temperatures_then(None, Box::new(move |x| { let _ = btx.send(x.is_ok()); }));
+    assert!(eventually(Duration::from_secs(3), || n_calls(&r, 0, |c| matches!(c, Call::ReadTemp(_))) > 0));
+    // Queued behind it; they expire in the queue and then don't run.
+    let (tx, rxq) = std::sync::mpsc::channel();
+    for _ in 0..MAX_EXEC_QUEUE {
+        let tx = tx.clone();
+        h.read_temperatures_then(Some(Instant::now() + ms(100)), Box::new(move |x| drop(tx.send(x))));
+    }
+    assert!(rxq.try_recv().is_err(), "all queued");
+    // One more with a deadline: refused at once.
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    h.read_temperatures_then(Some(Instant::now() + ms(5000)), Box::new(move |x| drop(tx1.send(x))));
+    let refused = rx1.try_recv().expect("answered at once");
+    assert!(matches!(refused, Err(HalError::Unavailable { .. })), "{refused:?}");
+    // A switch-off with a deadline and a request without one are queued.
+    let (toff, roff) = std::sync::mpsc::channel();
+    h.set_outputs_then(
+        g.lease,
+        vec![OutputLevel::new(Output::Stir, 0.0)],
+        None,
+        0,
+        Some(Instant::now() + ms(5000)),
+        Box::new(move |x| drop(toff.send(x))),
+    );
+    let (tnd, rnd) = std::sync::mpsc::channel();
+    h.read_temperatures_then(None, Box::new(move |x| { let _ = tnd.send(x.is_ok()); }));
+    assert!(roff.try_recv().is_err() && rnd.try_recv().is_err(), "not refused");
+    r.w().r(Slot::M0).slow = None;
+    assert!(brx.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(matches!(roff.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Ok(()))));
+    assert!(rnd.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(r.w().r(Slot::M0).out(Output::Stir), 0.0);
+}
+
+/// At most `MAX_EVENT_WAITERS` `wait_events` polls wait on one device; the
+/// next is refused `Unavailable` at once.
+#[test]
+fn too_many_event_polls_on_one_device_are_refused() {
+    use chibio_hal_core::MAX_EVENT_WAITERS;
+    let r = one();
+    let h = r.hal.handle(&id(ID0));
+    let (tx, rxq) = std::sync::mpsc::channel();
+    for _ in 0..MAX_EVENT_WAITERS {
+        let tx = tx.clone();
+        h.wait_events_then(0, Duration::from_secs(20), Box::new(move |x| drop(tx.send(x))));
+    }
+    assert!(rxq.try_recv().is_err(), "all waiting");
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    h.wait_events_then(0, Duration::from_secs(20), Box::new(move |x| drop(tx1.send(x))));
+    let refused = rx1.try_recv().expect("answered at once");
+    assert!(matches!(refused, Err(HalError::Unavailable { .. })), "{refused:?}");
+    r.hal.shutdown();
+    for _ in 0..MAX_EVENT_WAITERS {
+        assert!(rxq.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+}
+
+/// `hal-maint` queues at most `MAX_MAINT_QUEUE` jobs; the next admin
+/// request is refused `Unavailable` at once.
+#[test]
+fn a_full_maintenance_queue_refuses_admin_requests() {
+    use chibio_hal_core::MAX_MAINT_QUEUE;
+    let r = one();
+    // A re-probe keeps `hal-maint` busy for a while.
+    r.w().r(Slot::M0).slow = Some(ms(150));
+    let (btx, brx) = std::sync::mpsc::channel();
+    let before = log_len(&r);
+    r.hal.reprobe_slot_then(Slot::M0, None, Box::new(move |x| { let _ = btx.send(x.is_ok()); }));
+    assert!(eventually(Duration::from_secs(3), || log_len(&r) > before));
+    let (tx, rxq) = std::sync::mpsc::channel();
+    let mut queued = 0;
+    let refused = loop {
+        let tx = tx.clone();
+        let (t1, r1) = std::sync::mpsc::channel();
+        r.hal.fault_clear_then(
+            None,
+            Some(Instant::now() + ms(100)),
+            Box::new(move |x| {
+                let _ = t1.send(());
+                drop(tx.send(x));
+            }),
+        );
+        if r1.try_recv().is_ok() {
+            break rxq.try_recv().unwrap();
+        }
+        queued += 1;
+        assert!(queued <= MAX_MAINT_QUEUE, "never refused");
+    };
+    // (The re-probe may still be queued if another scan step logged the
+    // call: then one fewer fits.)
+    assert!(queued + 1 >= MAX_MAINT_QUEUE, "{queued}");
+    assert!(matches!(refused, Err(HalError::Unavailable { .. })), "{refused:?}");
+    r.w().r(Slot::M0).slow = None;
+    assert!(brx.recv_timeout(Duration::from_secs(10)).is_ok());
+}

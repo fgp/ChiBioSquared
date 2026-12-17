@@ -103,7 +103,7 @@ fn failing_script_stays_active_and_recovers_with_its_next_good_run() {
     assert!(snap.active.contains(&"f".to_string()));
     h.host.stop();
     h.host
-        .start(StartOptions { t_exp: h.host.t_exp(), restore: Some(snap) })
+        .start(StartOptions { t_exp: h.host.t_exp(), restore: Some(snap), paused: false })
         .unwrap();
     h.settle();
     assert!(h.active("f"));
@@ -171,7 +171,7 @@ fn wedged_native_call_is_reported_then_the_process_restarts() {
     use chibio_clock::SystemClock;
     let clock = SystemClock::shared();
     let safety = SafetyConfig::default();
-    let store = Store::new(clock.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,
@@ -227,7 +227,7 @@ fn a_timed_action_that_fails_to_start_stops_the_later_ones_of_its_run() {
     h.reactor.fail_next("run_pump", HalError::invalid("rejected for the test"));
     h.run(&[(
         "c",
-        r#"own(["pump1", "pump2"]); declare_event("waste"); declare_event("medium"); on(after(1.0), "start_pumps"); on(event("c.waste"), "waste"); on(event("c.medium"), "medium");
+        r#"own(["pump1", "pump2"]); declare_event("waste"); declare_event("medium"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "start_pumps"); } on(event("c.waste"), "waste"); on(event("c.medium"), "medium");
            state.waste = 0; state.medium = 0;
            fn start_pumps(info) { pump_run("pump2", 5.0, #{ done: "waste" }); pump_run("pump1", 1.0, #{ done: "medium" }); }
            fn waste(info) { state.waste += 1; }
@@ -266,7 +266,7 @@ fn a_run_waiting_for_the_hal_to_start_a_pump_is_not_wedged() {
     h.reactor.set_pump_delay(Duration::from_secs(45));
     h.run(&[(
         "c",
-        r#"own(["pump2"]); declare_event("waste"); on(after(1.0), "start"); on(event("c.waste"), "waste");
+        r#"own(["pump2"]); declare_event("waste"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "start"); } on(event("c.waste"), "waste");
            state.waste = 0;
            fn start(info) { pump_run("pump2", 5.0, #{ done: "waste" }); }
            fn waste(info) { state.waste += 1; }"#,

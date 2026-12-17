@@ -24,7 +24,7 @@ struct H {
 fn harness() -> H {
     let clock = TestClock::new();
     let safety = SafetyConfig::default();
-    let store = Store::new(clock.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,
@@ -263,6 +263,32 @@ fn uv_has_ttl_and_leds_are_direct() {
         outs(&h.step()),
         vec![(vec![(Output::Uv, 0.5)], Some(30 * SEC))]
     );
+}
+
+/// A switch-off never shares a call with a switch-on: an all-zero call is
+/// a `safety` request in the HAL (no deadline, never stale), a mixed one
+/// is not.
+#[test]
+fn switch_offs_go_in_a_call_of_their_own() {
+    let h = harness();
+    let o = h.script("all", &["heater", "stir", "led_a"]);
+    h.set("hw.heater.duty", 0.3, &o);
+    h.set("hw.led_a.level", 0.1, &o);
+    assert_eq!(outs(&h.step()).len(), 2);
+    h.set("hw.heater.duty", 0.0, &o);
+    h.set("hw.led_a.level", 0.0, &o);
+    h.set("hw.stir.level", 0.5, &o);
+    let v = outs(&h.step());
+    assert_eq!(v.len(), 2, "{v:?}");
+    let mut offs = v[0].0.clone();
+    offs.sort_by_key(|(o, _)| format!("{o:?}"));
+    assert_eq!(
+        offs,
+        vec![(Output::Heat, 0.0), (Output::Led(Led::A), 0.0)],
+        "the switch-offs first, together"
+    );
+    assert_eq!(v[0].1, None);
+    assert_eq!(v[1], (vec![(Output::Stir, 0.5)], None));
 }
 
 #[test]
@@ -586,7 +612,7 @@ fn adapter_thread_applies_and_releases_on_stop() {
     // Real clock, real thread.
     let clock = SystemClock::shared();
     let safety = SafetyConfig::default();
-    let store = Store::new(clock.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,
@@ -753,7 +779,7 @@ fn measure_fp() {
 fn an_expired_manual_session_is_not_kept_alive_without_a_reaper() {
     let clock = TestClock::new();
     let safety = SafetyConfig::default();
-    let store = Store::new(clock.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,

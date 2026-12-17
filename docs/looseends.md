@@ -117,7 +117,7 @@ the ones that exist today:
 | Jam back-off | 30, 60, 300 s | arbitrary | none |
 | Power cycle | 3 s off; no rate limit (re-probe back-off 30/60/300 s) | 3 s against the measured 1.5-1.9 s drop-out (1.1 s margin; 0.8 s against the watchdog chip's datasheet maximum of 2.24 s) | ~6 s global outage |
 | Liveness poll | every 5 s, 6 failures, `ping` with 10 s | patience for a hung child | SIGTERM, then SIGKILL after 30 s |
-| Ready timeouts | HAL 120 s, reactor 600 s | joining a long experiment reads its records first | kill + respawn |
+| Ready timeouts | HAL 120 s, reactor 600 s | HAL: arbitrary; reactor: none any more (it starts idle and reads no records; the 600 s date from when a start read the experiment's records) | kill + respawn |
 | Respawn back-off | 1 s ... 60 s, reset after 60 s uptime | crash loops; all reactors are unpowered while the HAL is down | up to 60 s without the HAL |
 
 These fail cheaply or are dictated by the hardware; the review recommends

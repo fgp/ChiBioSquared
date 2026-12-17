@@ -163,6 +163,10 @@ impl super::Inner {
             self.host.set_script_key(&s, ScriptKey::LastRun(&h, at))?;
             (s, "last run")
         } else if key.starts_with("run/") {
+            // The run context, the time base, `run/joined` and the active
+            // set are the reactor's own: they change only through the
+            // lifecycle, which keeps them consistent with the running
+            // scripts (docs/rpc-methods.md, `set_value`).
             return Err(bad(format!("{key} is set by the lifecycle (join, run, activate_script)")));
         } else {
             return Err(not_found());

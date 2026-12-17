@@ -13,7 +13,6 @@
 //! every case the watchdog then stops toggling and the reactors lose power
 //! (the documented safe state).
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -98,29 +97,6 @@ fn install_signal_handlers() {
     }
 }
 
-/// A panic in a HAL thread (safety, executors, maintenance, watchdog) must
-/// not leave a process running that no longer enforces TTLs or leases: abort,
-/// which stops the watchdog toggling and so removes power from the reactors.
-/// Panics in RPC handlers are caught per request by the RPC layer and are
-/// not affected (those threads are not named `hal-*`).
-fn install_panic_hook() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("<unnamed>").to_string();
-        tracing::error!(thread = %name, "panic: {info}");
-        default(info);
-        if name.starts_with("hal-") {
-            // (Not `eprintln!`, which panics if stderr cannot be written.)
-            let _ = writeln!(
-                std::io::stderr(),
-                "chibio-hal: panic in HAL thread {name}: aborting (the watchdog stops, reactors lose power)"
-            );
-            std::process::abort();
-        }
-    }));
-}
-
 /// Blocks until SIGTERM/SIGINT. The main thread then runs the shutdown
 /// (all-off) at the HAL's real-time priority.
 fn wait_for_signal() {
@@ -175,7 +151,7 @@ fn main() -> std::process::ExitCode {
     // Real time with the budget (proposal 10), before any thread goes real
     // time.
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
-    install_panic_hook();
+    chibio_hal::panic::install_hook();
     install_signal_handlers();
     let code = match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,

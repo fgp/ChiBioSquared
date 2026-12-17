@@ -14,7 +14,9 @@
 //!   are reported removed). A `gone` presence notice drops it. The system
 //!   state (device-less `values`) applies as it arrives; the manager's own
 //!   keys (`manager/…`, [`Live::set_key`]) are part of it.
-//! * **The window**: the last [`WINDOW_ITEMS`] items, each with a counter;
+//! * **The window**: the last items, each with a counter: at most
+//!   [`WINDOW_ITEMS`] of them and [`WINDOW_BYTES`] (their MessagePack
+//!   size: an item can carry many records or rows);
 //!   a `reset` drops its uncommitted records and history rows and starts a
 //!   new epoch, so every client reloads. `watch_next` reads it
 //!   ([`Live::watch_next`]); nothing is held per client.
@@ -32,8 +34,11 @@ use chibio_api::watch::{MAX_WATCH_ITEMS, MAX_WATCH_WAIT, StateItem, WatchCursor,
 use chibio_cq::MonoNs;
 use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
 
-/// Items the window holds.
+/// Items the window holds at most.
 pub const WINDOW_ITEMS: usize = 20_000;
+/// Bytes (encoded as MessagePack) the window's items hold at most; the
+/// newest item stays even if it alone is larger.
+pub const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 /// The wait before listening again.
 pub const RELISTEN: Duration = Duration::from_secs(1);
 /// The manager's own keys in the system state.
@@ -71,7 +76,10 @@ struct Inner {
     epoch: u64,
     /// The last counter given.
     counter: u64,
-    window: VecDeque<(u64, WatchItem)>,
+    /// Counter, item, its encoded size.
+    window: VecDeque<(u64, WatchItem, usize)>,
+    /// The sum of the window's sizes.
+    window_bytes: usize,
     devices: BTreeMap<DeviceId, Dev>,
     /// The datalogger's system state.
     system: BTreeMap<String, Entry>,
@@ -103,6 +111,11 @@ fn t_exp_at(base: Option<&Entry>, t_mono: i64) -> Option<f64> {
     };
     let PlainValue::Int(mono) = m.get("mono_ns")? else { return None };
     Some(exp + (t_mono - mono) as f64 / 1e9)
+}
+
+/// An item's size in the window: its MessagePack encoding.
+fn item_size(item: &WatchItem) -> usize {
+    chibio_cq::encode(item).map_or(0, |b| b.len())
 }
 
 /// The highest `seq` an item carries for its device.
@@ -150,9 +163,12 @@ fn under<'a>(m: &'a BTreeMap<String, Entry>, prefix: &'a str) -> impl Iterator<I
 impl Inner {
     fn push(&mut self, item: WatchItem) {
         self.counter += 1;
-        self.window.push_back((self.counter, item));
-        while self.window.len() > WINDOW_ITEMS {
-            let Some((_, old)) = self.window.pop_front() else { break };
+        let size = item_size(&item);
+        self.window.push_back((self.counter, item, size));
+        self.window_bytes += size;
+        while self.window.len() > WINDOW_ITEMS || (self.window_bytes > WINDOW_BYTES && self.window.len() > 1) {
+            let Some((_, old, size)) = self.window.pop_front() else { break };
+            self.window_bytes -= size;
             if let (Some(d), Some(s)) = (old.device().cloned(), item_seq(&old))
                 && matches!(old, WatchItem::Records { .. } | WatchItem::History { .. })
             {
@@ -164,7 +180,7 @@ impl Inner {
 
     /// The counter of the oldest item held (`counter + 1` if none).
     fn first(&self) -> u64 {
-        self.window.front().map_or(self.counter + 1, |(c, _)| *c)
+        self.window.front().map_or(self.counter + 1, |(c, _, _)| *c)
     }
 
     fn set_down(&mut self) {
@@ -177,12 +193,13 @@ impl Inner {
     /// A new stream: the uncommitted window goes, a new epoch.
     fn reset(&mut self) {
         let committed = self.committed.clone();
-        self.window.retain(|(_, it)| match it {
+        self.window.retain(|(_, it, _)| match it {
             WatchItem::Records { device: Some(d), .. } | WatchItem::History { device: d, .. } => {
                 item_seq(it).is_some_and(|s| s <= committed.get(d).copied().unwrap_or(0))
             }
             _ => false,
         });
+        self.window_bytes = self.window.iter().map(|(_, _, size)| size).sum();
         self.epoch = new_epoch();
         self.system.clear();
         for d in self.devices.values_mut() {
@@ -310,7 +327,7 @@ impl Inner {
             if self.dropped.get(dev).is_some_and(|d| d > after) {
                 return WatchReply::Reload { committed: self.committed.clone() };
             }
-            for (_, it) in &self.window {
+            for (_, it, _) in &self.window {
                 if it.device() == Some(dev)
                     && matches!(it, WatchItem::Records { .. } | WatchItem::History { .. })
                     && item_seq(it).is_some_and(|s| s > *after)
@@ -334,8 +351,8 @@ impl Inner {
         }
         let mut next = cursor.clone();
         let mut items = Vec::new();
-        let start = self.window.partition_point(|(c, _)| *c <= cursor.counter);
-        for (c, it) in self.window.iter().skip(start) {
+        let start = self.window.partition_point(|(c, _, _)| *c <= cursor.counter);
+        for (c, it, _) in self.window.iter().skip(start) {
             if items.len() >= MAX_WATCH_ITEMS {
                 break;
             }
@@ -372,6 +389,7 @@ impl Live {
                 epoch: new_epoch(),
                 counter: 0,
                 window: VecDeque::new(),
+                window_bytes: 0,
                 devices: BTreeMap::new(),
                 system: BTreeMap::new(),
                 own: BTreeMap::new(),
@@ -524,7 +542,7 @@ impl Live {
     pub fn recent(&self, device: &DeviceId) -> (Vec<Record>, Vec<HistoryItem>) {
         let i = self.lock();
         let (mut recs, mut rows) = (Vec::new(), Vec::new());
-        for (_, it) in &i.window {
+        for (_, it, _) in &i.window {
             match it {
                 WatchItem::Records { device: Some(d), records } if d == device => recs.extend(records.iter().cloned()),
                 WatchItem::History { device: d, rows: r } if d == device => rows.extend(r.iter().cloned()),
@@ -574,5 +592,50 @@ impl Live {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chibio_api::clock::EpochMs;
+    use chibio_api::vars::{Value, VarName};
+
+    use super::*;
+
+    fn rows(device: &DeviceId, from: u64, n: u64) -> WatchItem {
+        let row = |seq| HistoryItem {
+            device: device.clone(),
+            seq,
+            t_wall: EpochMs(0),
+            t_exp: Some(seq as f64),
+            t_tentative: false,
+            segment: None,
+            slot: None,
+            var: VarName::new("od.value").unwrap(),
+            value: Some(Value::String("x".repeat(200))),
+        };
+        WatchItem::History { device: device.clone(), rows: (from..from + n).map(row).collect() }
+    }
+
+    /// Items with many rows are bounded by bytes, not only by count; the
+    /// dropped rows are noted so an old cursor reloads.
+    #[test]
+    fn the_window_is_bounded_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        let d: DeviceId = "49163623021729157794".parse().unwrap();
+        let mut i = live.lock();
+        for k in 0..200 {
+            i.push(rows(&d, k * 1000 + 1, 1000));
+        }
+        let size = item_size(&rows(&d, 1, 1000));
+        assert!(size > 200_000, "{size}");
+        assert!(i.window_bytes <= WINDOW_BYTES, "{}", i.window_bytes);
+        assert_eq!(i.window_bytes, i.window.iter().map(|(_, _, s)| s).sum::<usize>());
+        assert!(i.window.len() < 200 && i.window.len() >= WINDOW_BYTES / size - 1, "{}", i.window.len());
+        assert!(i.dropped.get(&d).is_some_and(|s| *s >= 1000));
+        // One item larger than the bound stays, alone.
+        i.push(rows(&d, 1_000_000, 30_000));
+        assert_eq!(i.window.len(), 1);
     }
 }

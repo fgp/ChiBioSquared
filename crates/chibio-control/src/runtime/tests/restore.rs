@@ -27,6 +27,7 @@ fn resume(snap: RestoreData, t_exp: f64, src: &str) -> H {
         .start(StartOptions {
             t_exp,
             restore: Some(snap),
+            paused: false,
         })
         .unwrap();
     h.settle();
@@ -101,6 +102,7 @@ fn stop_and_start_continue_state_and_timers() {
         .start(StartOptions {
             t_exp: 170.0,
             restore: Some(snap),
+            paused: false,
         })
         .unwrap();
     h.settle();
@@ -117,7 +119,7 @@ fn stop_and_start_continue_state_and_timers() {
 #[test]
 fn pending_items_are_lost_and_every_timers_keep_their_schedule() {
     let src = r#"declare_event("e");
-                 on(every(60.0), "tick"); on(after(0.0), "a"); on(event("cycle.e"), "ev");
+                 on(every(60.0), "tick"); on(lifecycle(enabled), "a"); on(event("cycle.e"), "ev");
                  state.t = []; state.b = 0; state.ev = 0;
                  fn tick(info) { state.t.push(now()); }
                  fn a(info) { on(after(100.0), "b"); emit_after(100.0, "e"); }

@@ -13,7 +13,9 @@
 // returns, so every `time.sleep` ends a handler, which names its successor with
 // `on(after(..), "handle_..")` (`go_on`).
 //
-//   activation -> handle_start            (ExperimentStartStop, app.py:2107)
+//   started -> handle_start               (ExperimentStartStop, app.py:2107): at the
+//                                         switch-on, and at once when the reactor
+//                                         process starts again after a restart
 //     -> handle_thermostat  (at once)     Thermostat, app.py:839: reads the temperature
 //          -> handle_temperatures         when it has been read: control step
 //          -> handle_thermostat           30 s later
@@ -29,7 +31,7 @@
 //   a control of the UI is operated -> handle_switch, handle_stir_level, handle_light_level:
 //                                         act at once (SetOutput, SetLightActuation, ..)
 //   every 30 s -> handle_tick             not legacy: restarts a chain that lost a link (a
-//                                         failed run, a restart)
+//                                         failed run)
 //
 // Legacy's `threadCount`: each one-shot carries the number of its chain as an argument, so
 // that a superseded one is recognised.
@@ -94,7 +96,7 @@ const THERMOSTAT_S = 30.0;    // Thermostat.cycleTime
 // DEVIATION: legacy has nothing like it; its threads lose no steps.
 const LOST_S = 120.0;         // a step this late is lost: the tick restarts the chain
 
-on(after(0.0), "handle_start");
+on(lifecycle(started), "handle_start");
 // DEVIATION: not in legacy, see `handle_tick`.
 on(every(30.0), "handle_tick");
 for name in ["thermostat_on", "od_on", "zigzag_on", "light_on", "calibrate_od"] {
@@ -375,8 +377,8 @@ fn handle_light_level(info) {
     if state.light != "" { set_light(state.light, legacy_control.light_level); }
 }
 
-// DEVIATION: not in legacy. Restarts a chain that lost a link: a handler run that failed, or a
-// measurement lost in a restart of the reactor process.
+// DEVIATION: not in legacy. Restarts a chain that lost a link: a handler run that failed. (A
+// restart of the reactor process restarts both chains at once: `handle_start`.)
 fn handle_tick(info) {
     if legacy_control.thermostat_on && now() > state.thermostat_due + THERMOSTAT_S { run_thermostat(); }
     if now() > state.due + LOST_S { start_cycle(); }
@@ -443,7 +445,8 @@ fn set_light(led, level) {
 // The experiment cycle: legacy `runExperiment`, app.py:2152-2307
 // ---------------------------------------------------------------------------
 
-// Experiment start: thermostat and cycle, app.py:2132-2135.
+// Experiment start: thermostat and cycle, app.py:2132-2135. Also after a restart of the
+// reactor process (its pending steps are lost): both chains start again at once.
 // Legacy starts by switching everything off (`turnEverythingOff`); the runtime does that at the
 // activation. DEVIATION: in legacy that also starts a second thermostat thread, which may do one
 // extra control step at once (a race).

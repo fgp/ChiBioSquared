@@ -82,7 +82,7 @@ fn sim() -> Sim {
     let reactor = hal.reactor(&id);
     let info = reactor.info().unwrap();
     let safety = hal.hal_info().unwrap().safety;
-    let store = Store::new(c.clone());
+    let store = Store::new();
     declare_standard(
         &store,
         &safety,

@@ -79,6 +79,7 @@ fn big_event() -> EventRecord {
             "handler": "h".repeat(32),
             "error": "e".repeat(MAX_EVENT_TEXT),
         }),
+        transactional: true,
     }
 }
 
@@ -175,7 +176,7 @@ fn round_trips() {
     round_trip(&EventBatch {
         records: vec![
             big_event(),
-            EventRecord { source: "x".into(), event: "y".into(), data: serde_json::Value::Null },
+            EventRecord::immediate("x", "y", serde_json::Value::Null),
         ],
     });
     round_trip(&CheckpointArgs { commit: true, sync: false });
@@ -402,6 +403,15 @@ fn normal_messages_fit() {
     for c in &chunks {
         check("resume chunk", REQUEST_HEADER + encode(&reactor::resume::Request { chunk: c.clone() }).unwrap().len());
     }
+    // The reactor's `joined` event: the scripts' names and hashes.
+    let scripts: BTreeMap<String, String> = (0..8).map(|i| (format!("script{i}"), "f".repeat(64))).collect();
+    let joined = EventBatch {
+        records: vec![EventRecord::immediate("runtime", "joined", serde_json::json!({ "scripts": scripts }))],
+    };
+    check("joined event (8 scripts)", request_size(&joined));
+    let st = LifecycleState { phase: LifecyclePhase::Running, experiment: Some(folder.clone()), generation: Some(u64::MAX) };
+    round_trip(&st);
+    check("lifecycle_state reply", reply_size(&st));
     // A listen request for 8 devices.
     let after: BTreeMap<DeviceId, u64> = (0..8).map(|i| (device(i), u64::MAX)).collect();
     check("listen (8 devices)", request_size(ListenRequest { devices: Some(after.keys().cloned().collect()), after }));

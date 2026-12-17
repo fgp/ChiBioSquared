@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chibio_api::control::{ControlError, ControlResult};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{Owner, Value, VarMeta};
-use chibio_clock::{EpochMs, SystemClock};
+use chibio_clock::SystemClock;
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Declarations, load, namespaces};
@@ -71,10 +71,10 @@ impl MetaVars {
 }
 
 impl Vars for MetaVars {
-    fn get_entry(&self, name: &str) -> ControlResult<(Value, Option<EpochMs>)> {
+    fn get_entry(&self, name: &str) -> ControlResult<(Value, bool)> {
         self.0
             .get(name)
-            .map(|m| (m.default.clone(), None))
+            .map(|m| (m.default.clone(), false))
             .ok_or_else(|| ControlError::UnknownVariable { name: name.to_string() })
     }
 

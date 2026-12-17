@@ -257,20 +257,17 @@ pub fn var_snapshot() -> VarSnapshot {
     };
     VarSnapshot {
         version: 77,
-        taken_at: EpochMs(1_796_743_800_999),
         vars: vec![
             VarEntry {
                 meta: meta("thermostat.target", VarKind::Input, VarType::Float, Value::Float(30.0), Owner::Script("thermostat".into())),
                 value: Value::Float(0.1 + 0.2),
-                updated: Some(EpochMs(9)),
             },
             VarEntry {
                 meta: VarMeta { unit: None, min: None, max: None, role: None, description: None, label: None, group: None, advanced: false, step: None, precision: None, plot: None, overview: false, choices: vec![Value::Int(0), Value::Int(1)], ..meta("cycle.count", VarKind::Output, VarType::Int, Value::Int(0), Owner::Runtime) },
                 value: Value::Int(-5),
-                updated: None,
             },
-            VarEntry { meta: meta("hw.heater.on", VarKind::Raw, VarType::Bool, Value::Bool(false), Owner::Manual(ManualSession::new("s1").unwrap())), value: Value::Bool(true), updated: None },
-            VarEntry { meta: meta("device.name", VarKind::Info, VarType::String, Value::String(String::new()), Owner::None), value: Value::String("röttgen \"x\"".into()), updated: None },
+            VarEntry { meta: meta("hw.heater.on", VarKind::Raw, VarType::Bool, Value::Bool(false), Owner::Manual(ManualSession::new("s1").unwrap())), value: Value::Bool(true) },
+            VarEntry { meta: meta("device.name", VarKind::Info, VarType::String, Value::String(String::new()), Owner::None), value: Value::String("röttgen \"x\"".into()) },
         ],
     }
 }
@@ -349,17 +346,17 @@ pub fn script_statuses() -> Vec<ScriptStatus> {
             TimerStatus { handler: "on_timer".into(), period_s: Some(2.5), next_due_exp_s: 10.0 },
             TimerStatus { handler: "once".into(), period_s: None, next_due_exp_s: 11.5 },
         ],
-        last_run: Some(HandlerRun { handler: "on_timer".into(), started: EpochMs(3), duration_s: 0.012, ok: true }),
+        last_run: Some(HandlerRun { handler: "on_timer".into(), started_exp_s: 3.0, duration_s: 0.012, ok: true }),
         last_error: None,
         rt_throttles: 0,
     };
     let mut failed = base("c", ScriptState::Idle);
     failed.last_run = None;
-    failed.last_error = Some(ScriptErrorInfo { message: "boom".into(), handler: Some("on_timer".into()), line: Some(3), column: Some(14), at: EpochMs(8) });
+    failed.last_error = Some(ScriptErrorInfo { message: "boom".into(), handler: Some("on_timer".into()), line: Some(3), column: Some(14), at_exp_s: 8.0 });
     vec![
         base("a", ScriptState::Loaded),
         base("b", ScriptState::Idle),
-        base("d", ScriptState::InHandler { handler: "on_start".into(), since: EpochMs(4) }),
+        base("d", ScriptState::InHandler { handler: "on_start".into(), since_exp_s: 4.0 }),
         failed,
     ]
 }
@@ -742,6 +739,10 @@ impl ReactorControl for FakeReactorControl {
     }
     fn set_value(&self, key: &str, value: chibio_api::stream::PlainValue) -> ControlResult<chibio_api::stream::PlainValue> {
         self.beh.enter(format!("set_value {key} {value:?}"))?;
+        // A reply JSON cannot carry (the round-trip tests' NaN case).
+        if key == "var/answers_nan" {
+            return Ok(chibio_api::stream::PlainValue::Float(f64::NAN));
+        }
         Ok(value)
     }
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {

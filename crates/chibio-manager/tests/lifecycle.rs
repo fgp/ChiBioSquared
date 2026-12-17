@@ -56,6 +56,9 @@ struct St {
     chunks: Vec<ResumeChunk>,
     runs: Vec<RunRequest>,
     stops: u32,
+    /// Where a first start commits its state (the datalogger's sockets)
+    /// and the device; `None`: the commit is lost (a crash before it).
+    commit_to: Option<(std::path::PathBuf, DeviceId)>,
     fail_stop: bool,
 }
 
@@ -127,6 +130,14 @@ impl ReactorControl for LcReactor {
             return Err(ControlError::InvalidState { message: "not loaded".into() });
         }
         s.phase = Some(LifecyclePhase::Running);
+        // A first start commits the run keys with `run/joined`, as the
+        // reactor does once the scripts' check and enabled ran.
+        if request.chunks == 0 {
+            if let Some((dir, d)) = s.commit_to.clone() {
+                let j = s.joins.last().unwrap().clone();
+                send_state(&dir, &d, &request.experiment, request.generation, config_entries(&j));
+            }
+        }
         s.runs.push(request);
         Ok(())
     }
@@ -191,6 +202,7 @@ impl Rig {
         let mut srvs = Vec::new();
         for d in [m0(), m2()] {
             let r = LcReactor::default();
+            r.st().commit_to = Some((h.dir.path().to_path_buf(), d.clone()));
             let b = reactor_wire::server_builder().ext_listener(reactor_wire::ext_socket_path(h.dir.path(), &d));
             srvs.push(reactor_wire::serve(b, Arc::new(reactor_wire::SyncReactor::new(Arc::new(r.clone())))).unwrap());
             reactors.insert(d, r);
@@ -282,28 +294,36 @@ impl Rig {
     }
 
     fn reactor_sent(&self, d: &DeviceId, folder: &str, generation: u64, entries: Vec<Entry>) {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.h.dir.path()), format!("reactor-{d}"), true);
-        o.connect_interval = Duration::ZERO;
-        let s = DataStream::new(o);
-        let clock = SystemClock;
-        let tb = PlainValue::Map(
-            [
-                ("exp".to_string(), PlainValue::Float(100.0)),
-                ("mono_ns".to_string(), PlainValue::Int(clock.mono_ns())),
-                ("boot_id".to_string(), PlainValue::from(chibio_clock::boot_id())),
-            ]
-            .into(),
-        );
-        let mut full = vec![
-            Entry::set(keys::RUN_EXPERIMENT, folder.to_string()).at(1),
-            Entry::set(keys::RUN_GENERATION, generation as i64).at(2),
-            Entry::set(keys::RUN_TIME_BASE, tb).at(3),
-        ];
-        full.extend(entries.into_iter().enumerate().map(|(i, e)| e.at(10 + i as u64)));
-        let b = Batch { checkpoint: Some(CheckpointArgs { commit: true, sync: false }), ..Batch::default() };
-        s.send("coordinator", b, &mut || full.clone());
-        DataloggerClient::new(dl_wire::ext_socket_path(self.h.dir.path()), "test").flush().unwrap();
+        send_state(self.h.dir.path(), d, folder, generation, entries);
     }
+}
+
+/// What a reactor in `folder` sends: its run keys (with `run/joined`: it
+/// joined), `entries`, and a commit checkpoint; then its connection ends.
+fn send_state(dir: &Path, d: &DeviceId, folder: &str, generation: u64, entries: Vec<Entry>) {
+    let mut o = DataStreamOptions::new(dl_wire::socket_path(dir), format!("reactor-{d}"), true);
+    o.connect_interval = Duration::ZERO;
+    let s = DataStream::new(o);
+    let clock = SystemClock;
+    let tb = PlainValue::Map(
+        [
+            ("exp".to_string(), PlainValue::Float(100.0)),
+            ("mono_ns".to_string(), PlainValue::Int(clock.mono_ns())),
+            ("boot_id".to_string(), PlainValue::from(chibio_clock::boot_id())),
+        ]
+        .into(),
+    );
+    let mut full = vec![
+        Entry::set(keys::RUN_EXPERIMENT, folder.to_string()).at(1),
+        Entry::set(keys::RUN_GENERATION, generation as i64).at(2),
+        Entry::set(keys::RUN_TIME_BASE, tb).at(3),
+        Entry::set(keys::RUN_JOINED, true).at(4),
+    ];
+    full.extend(entries.into_iter().enumerate().map(|(i, e)| e.at(10 + i as u64)));
+    let b = Batch { checkpoint: Some(CheckpointArgs { commit: true, sync: false }), ..Batch::default() };
+    s.send("coordinator", b, &mut || full.clone());
+    // The datalogger may be down (a test stops it): then nothing is stored.
+    let _ = DataloggerClient::new(dl_wire::ext_socket_path(dir), "test").flush();
 }
 
 fn member(d: &DeviceId) -> MemberSpec {
@@ -476,7 +496,7 @@ fn a_resume_after_a_reboot_continues_the_experiment_time() {
 /// The datalogger down: the join's flush is retried with back-off (shown
 /// in the join status) and the reactor stays idle; the end retries its
 /// flush and, still failing at its deadline, leaves the experiment
-/// half-ended, which `cleanup(finish)` completes. `run` and `stop` work
+/// half-ended, which ending it again completes. `run` and `stop` work
 /// without the datalogger.
 #[test]
 fn the_datalogger_down_at_a_join_and_at_the_end() {
@@ -516,14 +536,11 @@ fn the_datalogger_down_at_a_join_and_at_the_end() {
     rig.present(&m0());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(r0.phase(), LifecyclePhase::Idle);
-    assert!(matches!(
-        rig.c().cleanup(folder.clone(), CleanupAction::Discard),
-        Err(ControlError::InvalidState { .. })
-    ));
+    // Still current: it can't be deleted.
+    assert!(matches!(rig.c().delete_experiment(folder.clone()), Err(ControlError::InvalidState { .. })));
     // The datalogger back after a while: the flush is retried each interval.
     let c = rig.c();
-    let f2 = folder.clone();
-    let t = std::thread::spawn(move || c.cleanup(f2, CleanupAction::Finish));
+    let t = std::thread::spawn(move || c.end_experiment());
     std::thread::sleep(Duration::from_millis(300));
     rig.start_datalogger();
     let done = t.join().unwrap().unwrap();
@@ -535,7 +552,8 @@ fn the_datalogger_down_at_a_join_and_at_the_end() {
 
 /// The manager killed after each step of the creation and of the end: the
 /// next start finds the experiment's condition and joins nothing into a
-/// half-ended one; both cleanup actions work.
+/// half-ended one; delete removes a half-created one, ending again
+/// completes a half-ended one.
 #[test]
 fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     let mut rig = Rig::new();
@@ -561,29 +579,27 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     assert!(rig.c().current_experiment().unwrap().is_none());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(r0.phase(), LifecyclePhase::Idle, "nothing joined");
-    // The temporary folder can only be discarded.
-    assert!(matches!(
-        rig.c().cleanup("2026-01-01T00-00-00_t.tmp".into(), CleanupAction::Finish),
-        Err(ControlError::InvalidState { .. })
-    ));
-    rig.c().cleanup("2026-01-01T00-00-00_t.tmp".into(), CleanupAction::Discard).unwrap();
-    // Finish: current, the members join.
-    let cur = rig.c().cleanup(half.folder.clone(), CleanupAction::Finish).unwrap();
-    assert!(cur.current);
-    wait_for("M0 joined the finished creation", || r0.phase() == LifecyclePhase::Running);
+    // Both are deleted.
+    rig.c().delete_experiment("2026-01-01T00-00-00_t.tmp".into()).unwrap();
+    rig.c().delete_experiment(half.folder.clone()).unwrap();
+    let list = rig.c().experiments().unwrap();
+    assert!(cond(&list, &half.folder).is_none() && cond(&list, "2026-01-01T00-00-00_t.tmp").is_none(), "{list:?}");
+    let e = rig.create(&[m0()]);
+    let folder = e.file.folder.clone();
+    wait_for("M0 joined", || r0.phase() == LifecyclePhase::Running);
 
     // Killed after the ending mark (the stop already done): half-ended at
     // the next start; nothing joins.
     rig.stop_manager();
-    store.set_ending(&half.folder, SystemClock.wall()).unwrap();
+    store.set_ending(&folder, SystemClock.wall()).unwrap();
     r0.restart();
     rig.start_manager(None);
     rig.present(&m0());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(r0.phase(), LifecyclePhase::Idle, "no join into a half-ended experiment");
     let list = rig.c().experiments().unwrap();
-    assert_eq!(cond(&list, &half.folder), Some(ExperimentCondition::HalfEnded));
-    rig.c().cleanup(half.folder.clone(), CleanupAction::Finish).unwrap();
+    assert_eq!(cond(&list, &folder), Some(ExperimentCondition::HalfEnded));
+    rig.c().end_experiment().unwrap();
     assert!(rig.c().current_experiment().unwrap().is_none());
 
     // Killed after `end` was written, before the pointer was cleared:
@@ -596,7 +612,7 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     rig.start_manager(None);
     let list = rig.c().experiments().unwrap();
     assert_eq!(cond(&list, &e2.folder), Some(ExperimentCondition::HalfEnded));
-    rig.c().cleanup(e2.folder.clone(), CleanupAction::Finish).unwrap();
+    rig.c().end_experiment().unwrap();
     assert_eq!(cond(&rig.c().experiments().unwrap(), &e2.folder), Some(ExperimentCondition::Complete));
     // Deleting: any but the current one.
     rig.c().delete_experiment(e2.folder.clone()).unwrap();
@@ -604,3 +620,71 @@ fn interrupted_creation_and_end_are_found_and_cleaned_up() {
     rig.stop_manager();
 }
 
+/// A first start counts once it is committed: a reactor whose join's
+/// commit is lost (it crashed before it) is restarted through the
+/// supervisor and joined again as a first start.
+#[test]
+fn a_join_whose_commit_is_lost_is_made_again() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    let commit_to = r0.st().commit_to.take();
+    rig.present(&m0());
+    rig.create(&[m0()]);
+    let restarted = format!("restart_reactor {}", m0());
+    wait_for("the reactor restarted", || rig.sup.beh.calls().contains(&restarted));
+    r0.st().commit_to = commit_to;
+    wait_for("joined again", || r0.phase() == LifecyclePhase::Running && rig.r(&m0()).st().runs.len() >= 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let s = r0.st();
+    assert_eq!(s.phase, Some(LifecyclePhase::Running));
+    assert!(s.runs.iter().all(|r| r.chunks == 0), "every join is a first start");
+    assert!(s.joins.iter().all(|j| j.activate == vec!["thermostat".to_string()]));
+    drop(s);
+    let lc = rig.manager.as_ref().unwrap().lifecycle().clone();
+    assert_eq!(lc.join_status()[&m0()].failures, 0);
+    rig.stop_manager();
+}
+
+/// The datalogger down at a create: the create fails and leaves no current
+/// experiment, only a half-created folder to delete.
+#[test]
+fn a_create_fails_when_the_datalogger_cannot_open_the_experiment() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    rig.stop_datalogger();
+    let err = rig
+        .c()
+        .create_experiment(CreateExperiment { name: "x".into(), confirm_time: None, default_config: None, members: vec![member(&m0())] })
+        .unwrap_err();
+    assert!(matches!(err, ControlError::Unavailable { .. }), "{err:?}");
+    assert!(rig.c().current_experiment().unwrap().is_none());
+    assert!(rig.store().current_folder().unwrap().is_none(), "the pointer is cleared");
+    let list = rig.c().experiments().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].condition, ExperimentCondition::HalfCreated);
+    rig.c().delete_experiment(list[0].info.file.folder.clone()).unwrap();
+    rig.start_datalogger();
+    rig.create(&[]);
+    rig.stop_manager();
+}
+
+/// The end stops every member, also one the manager doesn't see as present
+/// (it still runs the experiment).
+#[test]
+fn the_end_stops_members_that_are_not_present() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r2 = rig.r(&m2()).clone();
+    let e = rig.create(&[m0(), m2()]);
+    {
+        let mut s = r2.st();
+        s.phase = Some(LifecyclePhase::Running);
+        s.experiment = Some(e.file.folder.clone());
+        s.generation = Some(5);
+    }
+    rig.c().end_experiment().unwrap();
+    assert_eq!(r2.st().stops, 1);
+    assert_eq!(r2.phase(), LifecyclePhase::Idle);
+    rig.stop_manager();
+}

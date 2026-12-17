@@ -268,7 +268,8 @@ version that the records don't.
 * A failing commit is kept and retried at the next interval, with an alert
   (in the collector's health, which the supervisor's `health` includes), as
   `DataSink` does today. Its records stay in the collector's memory
-  meanwhile.
+  meanwhile. (Superseded 2026-12-17: a failed commit is never tried again;
+  its records are lost and marked by `records_lost`, docs/design.md 7.3.)
 
 ### 3.6 The web: database plus collector
 

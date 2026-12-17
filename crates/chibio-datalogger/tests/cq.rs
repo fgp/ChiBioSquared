@@ -152,7 +152,7 @@ fn run_keys(v0: u64) -> Vec<Entry> {
 }
 
 fn event(name: &str) -> EventRecord {
-    EventRecord { source: "test".into(), event: name.into(), data: serde_json::json!({}) }
+    EventRecord::immediate("test", name, serde_json::json!({}))
 }
 
 fn commit() -> Option<CheckpointArgs> {

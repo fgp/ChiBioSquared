@@ -66,8 +66,10 @@ pub trait Subscriber: Send {
     fn deliver(&mut self, item: &Arc<Item>) -> Delivery;
 
     /// An item of the start: may wait (proposal 5.2: on `EAGAIN` sleep
-    /// 10 ms and send again, give up after 5 s without progress).
-    fn deliver_start(&mut self, item: &Arc<Item>) -> Delivery {
+    /// 10 ms and send again, give up after 5 s without progress), but not
+    /// past `deadline`, the end of the whole start's time.
+    fn deliver_start(&mut self, item: &Arc<Item>, deadline: std::time::Instant) -> Delivery {
+        let _ = deadline;
         self.deliver(item)
     }
 }

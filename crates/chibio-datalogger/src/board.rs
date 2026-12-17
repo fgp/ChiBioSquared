@@ -4,6 +4,15 @@
 //! held queue behind a commit checkpoint, the uncommitted rows (events and
 //! history rows) and a window of committed ones; the system state; the
 //! subscribers.
+//!
+//! # The byte bound
+//! The held items, the uncommitted rows and the transactional events
+//! waiting for their checkpoint count against [`MAX_HELD_BYTES`]. The
+//! board never stops taking input: beyond the bound new events and history
+//! rows are dropped and counted, held keyed values replace older held
+//! values of the same connection (and a checkpoint between them), and the
+//! keyed state is a map anyway. What was dropped is reported by a
+//! `records_lost` event at the device's next commit.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -12,7 +21,7 @@ use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::limits::MAX_HELD_BYTES;
 use chibio_api::stream::{
     CheckpointArgs, CheckpointItem, DeviceStart, Entry, EventRecord, HistoryItem, KeyKind,
-    ListenRequest, Meta, PlainValue, Record, SOURCE_DATALOGGER, StreamItem, keys,
+    ListenRequest, Meta, PlainValue, Record, RecordsLostData, SOURCE_DATALOGGER, StreamItem, keys,
 };
 use chibio_api::vars::{Value, VarName};
 use chibio_clock::EpochMs;
@@ -58,10 +67,14 @@ impl Input {
     fn bytes(&self) -> usize {
         match self {
             Input::Values(es) => es.iter().map(entry_bytes).sum(),
-            Input::Events(es) => es.iter().map(|e| e.source.len() + e.event.len() + e.data.to_string().len() + 16).sum(),
+            Input::Events(es) => es.iter().map(event_bytes).sum(),
             _ => 16,
         }
     }
+}
+
+fn event_bytes(e: &EventRecord) -> usize {
+    e.source.len() + e.event.len() + e.data.to_string().len() + 16
 }
 
 fn entry_bytes(e: &Entry) -> usize {
@@ -96,6 +109,32 @@ struct Conn {
     coordinator: bool,
     /// Updates since its last checkpoint, newest version per key.
     pending: BTreeMap<String, Entry>,
+    /// Transactional events since its last checkpoint, with their share of
+    /// the byte bound (they get the checkpoint's times).
+    events: Vec<(EventRecord, usize)>,
+}
+
+/// Records of a device that were lost (dropped beyond the byte bound, or
+/// in a failed commit) and not yet reported by a `records_lost` event.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Lost {
+    count: u64,
+    from: Option<EpochMs>,
+    to: Option<EpochMs>,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+}
+
+impl Lost {
+    fn add(&mut self, count: u64, wall: EpochMs, seq: Option<u64>) {
+        self.count += count;
+        self.from = Some(self.from.map_or(wall, |f| f.min(wall)));
+        self.to = Some(self.to.map_or(wall, |t| t.max(wall)));
+        if let Some(s) = seq {
+            self.first_seq = Some(self.first_seq.map_or(s, |f| f.min(s)));
+            self.last_seq = Some(self.last_seq.map_or(s, |l| l.max(s)));
+        }
+    }
 }
 
 /// A held item.
@@ -128,6 +167,11 @@ struct Dev {
     hist_prev: BTreeMap<String, Option<Value>>,
     hist_all: bool,
     hist_segment: Option<Option<u32>>,
+    /// History: the run (`run/experiment`, `run/generation`) of the last
+    /// history row; a new run starts with a full row.
+    hist_run: Option<(Option<PlainValue>, Option<PlainValue>)>,
+    /// Records lost since the last `records_lost` event.
+    lost: Lost,
     next_seq: u64,
     committed_seq: u64,
     uncommitted: Vec<(Row, usize)>,
@@ -273,8 +317,9 @@ impl Board {
         self.open.as_deref()
     }
 
-    /// The queue is full: the senders' connections aren't read.
-    pub fn paused(&self) -> bool {
+    /// The byte bound is reached: new events and history rows are dropped
+    /// (and counted).
+    pub fn full(&self) -> bool {
         self.bytes >= MAX_HELD_BYTES
     }
 
@@ -348,7 +393,7 @@ impl Board {
             .collect();
         d.instance = Some(instance);
         d.conns.insert(conn);
-        self.conns.insert(conn, Conn { dev, name: client.to_string(), coordinator, pending: BTreeMap::new() });
+        self.conns.insert(conn, Conn { dev, name: client.to_string(), coordinator, pending: BTreeMap::new(), events: Vec::new() });
         (old, start_over)
     }
 
@@ -380,14 +425,104 @@ impl Board {
     pub fn input(&mut self, conn: ConnId, input: Input, stamp: Stamp) {
         let Some(c) = self.conns.get(&conn) else { return };
         let key = c.dev.clone();
-        let d = self.devs.get_mut(&key).expect("a connection's device is on the board");
+        let d = self.devs.get(&key).expect("a connection's device is on the board");
         if d.hold.is_some() {
-            let bytes = input.bytes();
-            self.bytes += bytes;
-            d.held.push_back(Held { conn, input, stamp, bytes });
+            self.hold_item(&key, conn, input, stamp);
             return;
         }
         self.apply(&key, conn, input, stamp);
+    }
+
+    /// Holds an item behind the device's commit. Beyond the byte bound
+    /// events are dropped (counted), values replace the connection's last
+    /// held values, and a checkpoint between two held values of the
+    /// connection is merged with the next one.
+    fn hold_item(&mut self, key: &DevKey, conn: ConnId, input: Input, stamp: Stamp) {
+        if self.full() {
+            let names_open = self.names_open(key);
+            let d = self.devs.get_mut(key).expect("on the board");
+            // This connection's last three held items, newest first.
+            let mine: Vec<usize> = d.held.iter().enumerate().rev().filter(|(_, h)| h.conn == conn).map(|(i, _)| i).take(3).collect();
+            let is_values = |i: usize| matches!(d.held[i].input, Input::Values(_));
+            let is_light_checkpoint = |i: usize| matches!(d.held[i].input, Input::Checkpoint(c) if !c.commits());
+            match input {
+                Input::Events(events) => {
+                    if names_open {
+                        for _ in &events {
+                            d.lost.add(1, stamp.t_wall, None);
+                        }
+                    }
+                    return;
+                }
+                Input::Values(entries) => {
+                    if let Some(&last) = mine.first().filter(|&&i| is_values(i)) {
+                        self.merge_held(key, last, entries);
+                        return;
+                    }
+                    self.push_held(key, conn, Input::Values(entries), stamp);
+                    return;
+                }
+                Input::Checkpoint(args) if !args.commits() => match mine.as_slice() {
+                    // Nothing since the last one.
+                    [c, ..] if is_light_checkpoint(*c) => return,
+                    // values a, checkpoint, values b, now another checkpoint:
+                    // b goes into a, the first checkpoint stands for both.
+                    [b, c, a, ..] if is_values(*b) && is_light_checkpoint(*c) && is_values(*a) => {
+                        let (b, a) = (*b, *a);
+                        let h = d.held.remove(b).expect("an index of held");
+                        self.bytes -= h.bytes;
+                        let Input::Values(entries) = h.input else { unreachable!("checked") };
+                        self.merge_held(key, a, entries);
+                        return;
+                    }
+                    _ => {
+                        self.push_held(key, conn, Input::Checkpoint(args), stamp);
+                        return;
+                    }
+                },
+                other => {
+                    self.push_held(key, conn, other, stamp);
+                    return;
+                }
+            }
+        }
+        self.push_held(key, conn, input, stamp);
+    }
+
+    fn push_held(&mut self, key: &DevKey, conn: ConnId, input: Input, stamp: Stamp) {
+        let bytes = input.bytes();
+        self.bytes += bytes;
+        self.devs.get_mut(key).expect("on the board").held.push_back(Held { conn, input, stamp, bytes });
+    }
+
+    /// Merges `entries` into the held values at `i` (newest version per
+    /// key).
+    fn merge_held(&mut self, key: &DevKey, i: usize, entries: Vec<Entry>) {
+        let d = self.devs.get_mut(key).expect("on the board");
+        let h = &mut d.held[i];
+        let Input::Values(held) = &mut h.input else { return };
+        for mut e in entries {
+            match held.iter_mut().find(|x| x.key == e.key) {
+                Some(x) if x.version > e.version => {}
+                Some(x) => {
+                    if e.meta.is_none() {
+                        e.meta = x.meta.take();
+                    }
+                    *x = e;
+                }
+                None => held.push(e),
+            }
+        }
+        let bytes = h.input.bytes();
+        self.bytes = self.bytes - h.bytes + bytes;
+        h.bytes = bytes;
+    }
+
+    /// The device's state (pending updates included) names the open
+    /// experiment: its records are stored.
+    fn names_open(&self, key: &DevKey) -> bool {
+        let ctx = self.context(key);
+        ctx.experiment.is_some() && ctx.experiment == self.open
     }
 
     fn apply(&mut self, key: &DevKey, conn: ConnId, input: Input, stamp: Stamp) {
@@ -407,7 +542,27 @@ impl Board {
                     c.pending.insert(e.key.clone(), e);
                 }
             }
-            Input::Events(events) => self.events(key, conn, events, stamp),
+            Input::Events(events) => {
+                // The system has no checkpoints: its events are immediate.
+                let (tx, now): (Vec<EventRecord>, Vec<EventRecord>) =
+                    events.into_iter().partition(|e| e.transactional && key.is_some());
+                if !now.is_empty() {
+                    let ctx = self.context(key);
+                    self.events(key, now.into_iter().map(|e| (e, stamp)).collect(), &ctx);
+                }
+                for e in tx {
+                    if self.full() {
+                        if self.names_open(key) {
+                            self.devs.get_mut(key).expect("on the board").lost.add(1, stamp.t_wall, None);
+                        }
+                        continue;
+                    }
+                    let b = event_bytes(&e);
+                    let Some(c) = self.conns.get_mut(&conn) else { return };
+                    c.events.push((e, b));
+                    self.bytes += b;
+                }
+            }
             Input::Checkpoint(args) => {
                 if key.is_some() {
                     self.checkpoint(key, conn, args, stamp);
@@ -416,10 +571,13 @@ impl Board {
             Input::End => self.end(key, conn),
             Input::StartOver => self.start_over(key),
             Input::Barrier(id) => {
-                let ticket = self.request(false);
-                if let Some(w) = self.flushes.iter_mut().find(|w| w.id == id) {
-                    w.markers -= 1;
-                    w.ticket = w.ticket.max(ticket);
+                // (A flush that failed with a commit is gone.)
+                if self.flushes.iter().any(|w| w.id == id) {
+                    let ticket = self.request(false);
+                    if let Some(w) = self.flushes.iter_mut().find(|w| w.id == id) {
+                        w.markers -= 1;
+                        w.ticket = w.ticket.max(ticket);
+                    }
                 }
             }
         }
@@ -494,22 +652,29 @@ impl Board {
         }
     }
 
-    fn events(&mut self, key: &DevKey, _conn: ConnId, events: Vec<EventRecord>, stamp: Stamp) {
+    /// Numbers, relays and (if `ctx` names the open experiment) stores
+    /// events, each with when it was read. Beyond the byte bound a stored
+    /// event is dropped and counted instead.
+    fn events(&mut self, key: &DevKey, events: Vec<(EventRecord, Stamp)>, ctx: &Context) {
         if events.is_empty() {
             return;
         }
-        let ctx = self.context(key);
-        let times = self.times(&ctx, stamp);
         let store = ctx.experiment.is_some() && ctx.experiment == self.open;
-        let d = self.devs.get_mut(key).expect("on the board");
         let mut records = Vec::with_capacity(events.len());
-        for e in events {
-            let seq = d.next_seq;
+        for (e, stamp) in events {
+            let times = self.times(ctx, stamp);
+            let row = Row { seq: 0, times, body: RowBody::Event { source: e.source, event: e.event, data: e.data } };
+            let b = row_bytes(&row);
+            let full = store && self.full();
+            let d = self.devs.get_mut(key).expect("on the board");
+            if full {
+                d.lost.add(1, stamp.t_wall, None);
+                continue;
+            }
+            let row = Row { seq: d.next_seq, ..row };
             d.next_seq += 1;
-            let row = Row { seq, times: times.clone(), body: RowBody::Event { source: e.source, event: e.event, data: e.data } };
             records.push(record_of(&row));
             if store {
-                let b = row_bytes(&row);
                 self.bytes += b;
                 d.uncommitted.push((row, b));
             }
@@ -551,7 +716,9 @@ impl Board {
     fn checkpoint(&mut self, key: &DevKey, conn: ConnId, args: CheckpointArgs, stamp: Stamp) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         let pending = std::mem::take(&mut c.pending);
+        let tx_events = std::mem::take(&mut c.events);
         let coordinator = c.coordinator;
+        self.bytes -= tx_events.iter().map(|(_, b)| b).sum::<usize>();
         self.tick += 1;
         let tick = self.tick;
         let d = self.devs.get_mut(key).expect("on the board");
@@ -581,8 +748,12 @@ impl Board {
         for item in chibio_cq::batch::values_items(Some(device.clone()), changed.clone()).unwrap_or_default() {
             self.relay(item);
         }
-        // History.
+        // The connection's transactional events, in the run context of the
+        // state they belong to and with the checkpoint's times (so that
+        // times grow with `seq`: an immediate event read after them may
+        // already have a number); then history.
         let ctx = self.consistent_context(key);
+        self.events(key, tx_events.into_iter().map(|(e, _)| (e, stamp)).collect(), &ctx);
         let times = self.times(&ctx, stamp);
         if ctx.experiment.is_some() {
             self.history(key, &changed, &ctx, &times);
@@ -616,6 +787,16 @@ impl Board {
         let d = self.devs.get_mut(key).expect("on the board");
         let new_segment = d.hist_segment != Some(ctx.segment);
         d.hist_segment = Some(ctx.segment);
+        // A new experiment or join in the same incarnations: its first row
+        // is full, and nothing of the previous run counts as given.
+        let run = (d.value(keys::RUN_EXPERIMENT).cloned(), d.value(keys::RUN_GENERATION).cloned());
+        if d.hist_run.as_ref() != Some(&run) {
+            if d.hist_run.is_some() {
+                d.hist_all = true;
+                d.hist_prev.clear();
+            }
+            d.hist_run = Some(run);
+        }
         let all = d.hist_all || new_segment;
         d.hist_all = false;
         let is_record = |s: &KeyState| s.meta.as_ref().is_some_and(|m| m.record);
@@ -648,6 +829,11 @@ impl Board {
                 }
                 Some(v) => match v.as_scalar() {
                     None => tracing::error!(var = %name, "a record variable with a non-scalar value: no history row for it"),
+                    // Refused where values are set (the store); a sender
+                    // that sends one anyway gets no history value for it.
+                    Some(Value::Float(f)) if !f.is_finite() => {
+                        tracing::error!(var = %name, "a record variable with a non-finite value: no history value for it")
+                    }
                     Some(x) => {
                         if all || d.hist_prev.get(&name) != Some(&Some(x.clone())) {
                             d.hist_prev.insert(name.clone(), Some(x.clone()));
@@ -660,17 +846,60 @@ impl Board {
         if values.is_empty() {
             return;
         }
-        let seq = d.next_seq;
+        let row = Row { seq: 0, times: times.clone(), body: RowBody::History { values } };
+        let b = row_bytes(&row);
+        if store && self.full() {
+            // Dropped: the next row writes every record variable again.
+            let d = self.devs.get_mut(key).expect("on the board");
+            d.lost.add(1, times.t_wall, None);
+            d.hist_all = true;
+            return;
+        }
+        let d = self.devs.get_mut(key).expect("on the board");
+        let row = Row { seq: d.next_seq, ..row };
         d.next_seq += 1;
-        let row = Row { seq, times: times.clone(), body: RowBody::History { values } };
         let items = history_items(key.as_ref().expect("a reactor"), &row);
         if store {
-            let b = row_bytes(&row);
             self.bytes += b;
             d.uncommitted.push((row, b));
         }
         for i in items {
             self.relay(i);
+        }
+    }
+
+    /// A `records_lost` event (source `datalogger`) for every device that
+    /// lost records since its last one; it goes into the next commit.
+    pub fn report_lost(&mut self, stamp: Stamp) {
+        if self.open.is_none() {
+            for d in self.devs.values_mut() {
+                d.lost = Lost::default();
+            }
+            return;
+        }
+        let keys: Vec<DevKey> = self.devs.iter().filter(|(_, d)| d.lost.count > 0).map(|(k, _)| k.clone()).collect();
+        for key in keys {
+            let ctx = self.consistent_context(&key);
+            let times = self.times(&ctx, stamp);
+            let d = self.devs.get_mut(&key).expect("on the board");
+            let l = std::mem::take(&mut d.lost);
+            let data = RecordsLostData { count: Some(l.count), from: l.from, to: l.to, first_seq: l.first_seq, last_seq: l.last_seq };
+            let seq = d.next_seq;
+            d.next_seq += 1;
+            let row = Row {
+                seq,
+                times,
+                body: RowBody::Event {
+                    source: SOURCE_DATALOGGER.into(),
+                    event: crate::RECORDS_LOST.into(),
+                    data: serde_json::to_value(data).unwrap_or_default(),
+                },
+            };
+            let rec = record_of(&row);
+            let b = row_bytes(&row);
+            self.bytes += b;
+            d.uncommitted.push((row, b));
+            self.relay_records(&key, vec![rec]);
         }
     }
 
@@ -688,7 +917,9 @@ impl Board {
 
     fn end(&mut self, key: &DevKey, conn: ConnId) {
         let Some(c) = self.conns.remove(&conn) else { return };
+        // What it sent after its last checkpoint goes, events included.
         drop(c.pending);
+        self.bytes -= c.events.iter().map(|(_, b)| b).sum::<usize>();
         let d = self.devs.get_mut(key).expect("on the board");
         d.conns.remove(&conn);
         d.state.retain(|_, s| {
@@ -814,7 +1045,7 @@ impl Board {
         for (d, v) in devs {
             self.set_own(format!("{}device/{d}", keys::DATALOGGER), Some(v));
         }
-        let full = self.paused().then_some(PlainValue::Bool(true));
+        let full = self.full().then_some(PlainValue::Bool(true));
         self.set_own(format!("{}alert/queue_full", keys::DATALOGGER), full);
         let err = self.commit_error.clone().map(PlainValue::String);
         self.set_own(format!("{}alert/commit", keys::DATALOGGER), err);
@@ -847,6 +1078,9 @@ impl Board {
 
     pub fn close_experiment(&mut self) {
         self.open = None;
+        for d in self.devs.values_mut() {
+            d.lost = Lost::default();
+        }
     }
 
     // ---- commits ---------------------------------------------------------------
@@ -944,13 +1178,44 @@ impl Board {
         self.finish_flushes();
     }
 
-    /// A commit failed: flushes waiting for it fail.
-    pub fn commit_failed(&mut self, error: String) {
+    /// The plan's commit failed. It is never tried again: its events and
+    /// history rows are dropped (each device's next commit gets a
+    /// `records_lost` event for them, [`report_lost`](Self::report_lost));
+    /// the keyed state stays dirty, so the next commit (at the interval, a
+    /// commit checkpoint, a connection's end, a flush) writes it whole.
+    /// The flushes waiting for it fail, and the devices holding behind it
+    /// go on.
+    pub fn commit_failed(&mut self, plan: &Plan, error: String) {
         self.commit_error = Some(error.clone());
-        let done = self.requested;
+        for (key, top, _, _) in &plan.marks {
+            let Some(top) = *top else { continue };
+            let Some(d) = self.devs.get_mut(key) else { continue };
+            let n = d.uncommitted.iter().take_while(|(r, _)| r.seq <= top).count();
+            for (r, b) in d.uncommitted.drain(..n) {
+                self.bytes -= b;
+                if matches!(r.body, RowBody::History { .. }) {
+                    // The values after the gap need a full row.
+                    d.hist_all = true;
+                }
+                d.lost.add(1, r.times.t_wall, Some(r.seq));
+            }
+        }
+        self.done = self.done.max(plan.ticket);
+        // The flushes behind it: those whose commit it was, and those whose
+        // markers wait in a device's queue behind it.
+        let mut behind: BTreeSet<u64> = BTreeSet::new();
+        for d in self.devs.values() {
+            if d.hold.is_some_and(|t| t <= self.done) {
+                behind.extend(d.held.iter().filter_map(|h| match h.input {
+                    Input::Barrier(id) => Some(id),
+                    _ => None,
+                }));
+            }
+        }
+        let done = self.done;
         let mut keep = Vec::new();
         for mut w in std::mem::take(&mut self.flushes) {
-            if w.ticket <= done && w.markers == 0 {
+            if (w.markers == 0 && w.ticket <= done) || behind.contains(&w.id) {
                 if let Some(f) = w.done.take() {
                     f(Err(error.clone()));
                 }
@@ -959,6 +1224,7 @@ impl Board {
             }
         }
         self.flushes = keep;
+        self.release();
     }
 
     /// Applies the held items of the devices whose commit is done, until one

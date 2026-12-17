@@ -201,8 +201,12 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
 * **`set_value(key, value)`** sets any key, ignoring direction and owner
   (a debugging aid), except the actuator variables (`Raw`, `RawConfig`,
   `hw.*`: `InvalidArgument`, use `manual_set`, with session and dead-man
-  switch; the heater is refused there) and keys no writer stands behind
-  (`status/…`: `NotFound`).
+  switch; the heater is refused there), keys no writer stands behind
+  (`status/…`: `NotFound`), and the `run/` keys other than
+  `run/timer/<script>/<handler>` and `run/last_run/<script>/<handler>`
+  (`InvalidArgument`): the run context, the time base, `run/joined` and
+  the active set are the reactor's own and change only through the
+  lifecycle (`run`, `stop`, `activate_script`, …).
 * **Resume chunks** (the manager's split, 6.4): each `ResumeChunk`
   encodes below `MAX_MESSAGE` with its header and holds at least one
   entry. The chunks are plain slices of the device's `state` rows
@@ -237,14 +241,13 @@ with `SystemHealth`; `set_reactor_name` (7), `create_experiment` (10),
 * **`presence_ping`**: the supervisor re-sends the presence of every
   reactor it runs, once, with the usual retry.
 * **The system state.** The supervisor sends the datalogger
-  `value(ValueBatch)` and `event(EventBatch)` without a device and
-  without checkpoints, one-way and non-blocking, as keyed entries (5.1):
-  `hal/…` from its liveness poll of the HAL's `health`, `system/…` its
-  own (processes, reactors, clock trust, alerts). States are sent when
-  they change, counters (`hal/counters`) at most every 10 s, everything
-  after a new connection, in slices. Events worth keeping (a fault, an
-  alert, a reactor process restart) go as `event` with source `system`,
-  kept up to the byte cap per thread like a reactor's. Each publishing
+  `value(ValueBatch)` without a device and without checkpoints, one-way
+  and non-blocking, as keyed entries (5.1): `hal/…` from its liveness
+  poll of the HAL's `health`, `system/…` its own (processes, reactors,
+  clock trust). States are sent when they change, counters
+  (`hal/counters`) at most every 10 s, everything after a new
+  connection, in slices. It sends no events (a process death in the
+  experiment's records is a todo, docs/todos.md). Each publishing
   thread sends directly, non-blocking, on its own connection
   (`supervisor/<thread>`), every entry with its write version, with no
   lock; there is no sender or connect thread. When a thread's
@@ -263,7 +266,7 @@ the data stream are in 5.1–5.3.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records); supervisor (`system` events, no device; none so far) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each marked immediate or transactional: a script handler run's are transactional and wait for their connection's next checkpoint, design.md 7.6) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
@@ -280,7 +283,8 @@ table replaces phase A's in one step, together with every sender
 * **One connection per sending thread.** Each of a reactor's sending
   threads (scripts, coordinator, lanes `api` and `lifecycle`) has its
   own connection for its `event`, `value` and `checkpoint`, named in
-  the hello (`reactor-<device>/<thread>`, with the process's
+  the hello (`reactor-<device>/<thread>-<n>`, numbered per OS thread,
+  the coordinator's `reactor-<device>/coordinator`, with the process's
   `instance_id`); the three methods carry no device. The supervisor's
   connections (`supervisor/<thread>`) are the device-less system
   sender. Live sends are non-blocking, with no lock and no sender or
@@ -288,15 +292,18 @@ table replaces phase A's in one step, together with every sender
   reconnects and sends, blocking, its full state (its keys and kept
   removals; as built (WP13b1) every thread's is the whole keyed view
   as last seen, and `cq-dispatch` wakes the coordinator on
-  `EPOLLRDHUP`), then its own update, its
-  queued events and a checkpoint; a live send's `EAGAIN` loses the send
+  `EPOLLRDHUP`), then a `records_lost` event if it dropped events, its
+  own update, its queued events and a checkpoint; a live send's `EAGAIN` loses the send
   and closes that connection (proposal 5.1, "Full buffers"). Each
   connection's messages are processed in order, with no order between
   connections: the newest version wins per key, `checkpoint` covers
   its own connection, and a device's consistent state combines its
   connections' last checkpoints; a commit checkpoint first reads the
   device's other connections to their current end (those the
-  dispatcher hasn't accepted yet included). A batch splits
+  dispatcher hasn't accepted yet included; never a connection that is
+  being read already, which reaches its own checkpoint first). The
+  datalogger never stops reading its senders (a full queue drops and
+  counts events and history rows, design.md 7.3). A batch splits
   between any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
@@ -310,10 +317,12 @@ table replaces phase A's in one step, together with every sender
   each device's held queue as a marker and queues a commit. The answer
   comes when every item read before the barrier is applied and
   committed (for a device holding behind a commit checkpoint: after its
-  marker comes out of the held queue). It answers just OK. A device
-  without its coordinator's checkpoint since its state started over (the
-  datalogger's start, a restarted reactor) has nothing written; `flush`
-  never waits for a checkpoint.
+  marker comes out of the held queue). If that commit fails (a failed
+  commit is never tried again), the flush fails with `Unavailable`,
+  also when its marker waits behind the failed commit. It answers just
+  OK. A device without its coordinator's checkpoint since its state
+  started over (the datalogger's start, a restarted reactor) has nothing
+  written; `flush` never waits for a checkpoint.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>}`**. Every stream carries the state snapshot
   (5.2).
@@ -325,7 +334,8 @@ table replaces phase A's in one step, together with every sender
   - `Values`: a device (none for the system state) and a `ValueBatch`,
     split between entries; a device's are the entries a checkpoint
     changed in its consistent state, sent just before that checkpoint;
-  - `Events`: a device (none for `system` events) and stored `Record`s,
+  - `Events`: a device (none for the device-less `system` records:
+    today only the datalogger's own `records_lost`) and stored `Record`s,
     each with the datalogger's `seq`, times, segment and slot, split
     between events;
   - `Checkpoint {device, seq, t_wall, t_mono, commit, sync}`: `seq` the
@@ -364,7 +374,9 @@ experiment. A method that needs a current experiment and finds none
 answers `NoExperiment`.
 
 **Forwarded** (one generic function per service, tarpc to cq;
-switch-offs and the reactor's stops on the urgent lane, 6.1):
+switch-offs and the reactor's stops on the urgent lane, 6.1; a `read` or
+`mutate` request whose deadline has passed is not forwarded, `always` and
+`safety` requests are forwarded even late):
 
 * `hal.json.sock`: every HAL method but `health` (the supervisor's
   only), signatures and deadlines as in the HAL table; `hal_info`
@@ -391,11 +403,10 @@ limit: a reactor's status and variables are read from the manager's
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
-| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member (a failing one gets `restart_reactor` and comes back `idle`); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
+| `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
-| `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (6.2); `discard` of a half-ended one is refused (`InvalidState`) |
-| `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder; refused for the current one |
+| `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |
 
@@ -415,7 +426,7 @@ limit: a reactor's status and variables are read from the manager's
 | `state(device: Option<DeviceId>, prefix: String) -> Vec<Entry>` | DEFAULT | a consistent snapshot of the device's keys under `prefix` (`var/`, `script/<script>/`, `""` for all), metadata included; with `None` the system state, health included (`hal/`, `system/`, `datalogger/`); from the manager's live state (6.6); `Unavailable` while the datalogger is down |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and in the manager's window, at most 1000 |
-| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the `scripts/` folder) |
+| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the scripts that `experiment_scripts` hands out) |
 | `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
 | `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
@@ -464,8 +475,9 @@ limit: a reactor's status and variables are read from the manager's
   t_wall, t_mono, boot_id, t_exp, t_tentative, written_at)`** (5.1),
   replacing phase A's checkpoint blob; `records` gain `t_mono` and
   `boot_id`; an index on `sample_values (dev, var, seq)`.
-* **`system` records**: the supervisor's events (source `system`, no
-  reactor), committed while the experiment is open.
+* **`system` records**: device-less records (source `system`, no
+  reactor; today only the datalogger's own `records_lost`), committed
+  while the experiment is open.
 
 ### Key types, new or changed
 
@@ -484,16 +496,17 @@ limit: a reactor's status and variables are read from the manager's
   included; `MAX_EVENT_TEXT` 1 KiB (every free text, cut where made);
   the byte caps `MAX_UNSENT_EVENT_BYTES` (per sending thread, 256 KiB)
   and `MAX_HELD_BYTES` (the datalogger's whole queue of held and
-  uncommitted items, 4 MiB; when full it stops reading the senders,
-  5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
-  checkpoint (about 1 s). Messages are small by design; there are no
-  bounds per key, value or list and no worst-case sizes. What doesn't
-  fit 4 KiB fails where it is encoded: a call gets a local `TooLarge`
-  error (`NotDelivered`), a one-way message (a data-stream entry or
-  event) is dropped with a warning, and a reply that doesn't fit drops
-  the connection (logged; the caller sees a lost connection). Lists that
-  really exceed 4 KiB are split: a reactor's state to the datalogger,
-  resume chunks, `wait_events`, the manager's history and records pages.
+  uncommitted items, 4 MiB; when full it drops and counts new events
+  and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`,
+  the longest time from a change to its checkpoint (about 1 s). Messages
+  are small by design; there are no bounds per key, value or list and
+  no worst-case sizes. What doesn't fit 4 KiB fails where it is encoded:
+  a call gets a local `TooLarge` error (`NotDelivered`), a one-way
+  message (a data-stream entry or event) is dropped with a warning, and
+  a reply that doesn't fit drops the connection (logged; the caller sees
+  a lost connection). Lists that really exceed 4 KiB are split: a
+  reactor's state to the datalogger, resume chunks, `wait_events`, the
+  manager's history and records pages.
 * `Entry {key: String, value: Option<Value>, version: u64, meta:
   Option<Meta>}`: one kind of entry. `version` is the sender's store
   write version (one counter per process, removals included); the
@@ -537,7 +550,6 @@ limit: a reactor's status and variables are read from the manager's
   Vec<MemberSpec {device, scripts: Vec<ScriptSpec>, activate:
   Vec<String>}>}`: the manager adds the hashes from the experiment's
   `scripts` table.
-* `CleanupAction`: `Finish | Discard`.
 * `ExperimentEntry {info: ExperimentInfo, condition: Complete | Current
   | HalfCreated | HalfEnded}`.
 * `HistoryCursor {from_t_exp, to_t_exp, max_points, last_seq: u64,
@@ -554,7 +566,7 @@ limit: a reactor's status and variables are read from the manager's
   `State {device, seq, t_wall, t_mono, t_exp, full, entries}` (one per
   checkpoint; `full` for the whole state under the filter),
   `Records {device: Option<DeviceId>, records}` (event records; without
-  a device the `system` events), `History {device, rows}` (history
+  a device the device-less `system` records), `History {device, rows}` (history
   values), `Committed`, `Connection` (as the datalogger's stream items),
   `System {full, entries}` (the device-less `Values`: `hal/`, `system/`,
   `datalogger/` and the manager's own `manager/` keys), `Presence

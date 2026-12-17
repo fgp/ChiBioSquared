@@ -127,10 +127,18 @@ impl EventHub {
 
     /// Adds a waiter for completions of `device` after `after`, answered
     /// empty at `deadline`. Call under the state lock, after checking that
-    /// it has none yet: completions are recorded under that lock too, so
-    /// none is missed.
-    pub fn register(&self, device: DeviceId, after: u64, deadline: MonoTime, done: EventsDone) {
-        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).push(Waiter { device, after, deadline, done });
+    /// the device has no such completion yet: completions are recorded
+    /// under that lock too, so none is missed. With
+    /// [`MAX_EVENT_WAITERS`](crate::MAX_EVENT_WAITERS) already waiting on
+    /// the device it is not added: `done` comes back, for the caller to
+    /// refuse (outside the state lock).
+    pub fn register(&self, device: DeviceId, after: u64, deadline: MonoTime, done: EventsDone) -> Result<(), EventsDone> {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if w.iter().filter(|x| x.device == device).count() >= crate::MAX_EVENT_WAITERS {
+            return Err(done);
+        }
+        w.push(Waiter { device, after, deadline, done });
+        Ok(())
     }
 
     /// `device` has new completions: answers each of its waiters whose

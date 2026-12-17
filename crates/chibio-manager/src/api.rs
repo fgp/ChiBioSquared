@@ -17,6 +17,10 @@
 //! the generated clients ([`AsyncHalClient`], [`AsyncReactorsClient`],
 //! [`AsyncControlClient`]) fill it in from the row's deadline group.
 //!
+//! JSON cannot carry NaN or infinity ([`crate::finite`]): the served side
+//! refuses a reply holding one (`Internal`), the clients a request holding
+//! one (`InvalidArgument`), each with a clear error.
+//!
 //! The served side ([`Served`]) forwards a row with one generic function,
 //! [`Forwarder::call`](crate::forward::Forwarder::call): the row's request
 //! type of the cq wire layer (`seq` 0 where it has one), its kind (a
@@ -29,7 +33,7 @@
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
 use chibio_api::control::{
-    CleanupAction, ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
+    ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
     HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
 };
 use chibio_api::stream::Entry;
@@ -103,7 +107,14 @@ macro_rules! tarpc_service {
             $(
                 async fn $name(self, _ctx: ::tarpc::context::Context, deadline: i64, $($a: $t),*) -> Result<$out, $err> {
                     let deadline = ::chibio_cq::MonoNs::from_nanos(deadline);
-                    $crate::api::fwd_body!($kind; self, deadline, $name, [$($a),*], [$($at)*])
+                    let r: Result<$out, $err> = $crate::api::fwd_body!($kind; self, deadline, $name, [$($a),*], [$($at)*]);
+                    // JSON would carry a non-finite float as `null`.
+                    match r.as_ref().ok().and_then($crate::finite::non_finite) {
+                        Some(x) => Err(<$err as ::chibio_cq::service::TransportError>::internal(
+                            $crate::finite::message(stringify!($name), "reply", x),
+                        )),
+                        None => r,
+                    }
                 }
             )*
         }
@@ -143,6 +154,11 @@ macro_rules! tarpc_service {
             $(
                 $(#[$m])*
                 pub async fn $name(&self, $($a: $t),*) -> Result<$out, $err> {
+                    if let Some(x) = $crate::finite::non_finite(&($(&$a,)*)) {
+                        return Err(<$err as $crate::forward::ArgumentError>::invalid_argument(
+                            $crate::finite::message(stringify!($name), "request", x),
+                        ));
+                    }
                     let over = self.link.opts.override_for(stringify!($name));
                     let total = $crate::api::client_deadline!(over; [$($at)*]);
                     self.link
@@ -229,18 +245,21 @@ pub(crate) use fwd_request;
 macro_rules! fwd_body {
     (hal; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {{
         let req = $crate::api::fwd_request!(hal_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(hal_wire::$name::kind(&req), hal_wire::$name::NAME, &[]);
-        $s.fwd.call(Target::Hal, hal_wire::$name::NAME, hal_wire::$name::ID, urgent, &req, $d).await
+        let kind = hal_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, hal_wire::$name::NAME, &[]);
+        $s.fwd.call_kind(Target::Hal, hal_wire::$name::NAME, hal_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (supervisor; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {{
         let req = $crate::api::fwd_request!(supervisor_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(supervisor_wire::$name::kind(&req), supervisor_wire::$name::NAME, &[]);
-        $s.fwd.call(Target::Supervisor, supervisor_wire::$name::NAME, supervisor_wire::$name::ID, urgent, &req, $d).await
+        let kind = supervisor_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, supervisor_wire::$name::NAME, &[]);
+        $s.fwd.call_kind(Target::Supervisor, supervisor_wire::$name::NAME, supervisor_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (reactor; $s:ident, $d:ident, $name:ident, [$dev:ident $(, $a:ident)*], $at:tt) => {{
         let req = $crate::api::fwd_request!(reactor_wire::$name; [$($a),*]; $at);
-        let urgent = is_urgent(reactor_wire::$name::kind(&req), reactor_wire::$name::NAME, REACTOR_URGENT);
-        $s.fwd.call(Target::Reactor($dev), reactor_wire::$name::NAME, reactor_wire::$name::ID, urgent, &req, $d).await
+        let kind = reactor_wire::$name::kind(&req);
+        let urgent = is_urgent(kind, reactor_wire::$name::NAME, REACTOR_URGENT);
+        $s.fwd.call_kind(Target::Reactor($dev), reactor_wire::$name::NAME, reactor_wire::$name::ID, kind, urgent, &req, $d).await
     }};
     (local; $s:ident, $d:ident, $name:ident, [$($a:ident),*], $at:tt) => {
         $s.local.$name($d, $($a),*).await
@@ -272,10 +291,6 @@ chibio_cq::supervisor_methods!(
             /// Adds a device to the current experiment, then joins it; a
             /// member already is refused (`InvalidState`).
             add_device(member: MemberSpec) -> () [Local, always, DEFAULT]
-        }
-        local {
-            /// Finishes or discards a half-created or half-ended experiment.
-            cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo [Local, always, LONG]
         }
         local {
             /// Deletes an experiment's folder; not the current one.

@@ -29,8 +29,9 @@ pub const MAX_ACTIVE_FAULTS: usize = 16;
 pub const MAX_UNSENT_EVENT_BYTES: usize = 256 * 1024;
 
 /// The datalogger's one byte bound: its queue, every device's held items
-/// and everything not yet committed. When full it stops reading the
-/// senders.
+/// and everything not yet committed. When full it keeps reading the
+/// senders, drops new events and history rows and counts them
+/// (`records_lost`); a connection's held values replace each other.
 pub const MAX_HELD_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest time from a change of a reactor's state to the checkpoint

@@ -74,6 +74,12 @@ pub mod keys {
     pub const RUN_TIME_BASE: &str = "run/time_base";
     /// Only in resume chunks (proposal 6.4).
     pub const RUN_CONTINUE_EXP: &str = "run/continue_exp";
+    /// The join is complete (`true`): set in the commit of a first start,
+    /// after the scripts switched on at the start ran `lifecycle(check)`
+    /// and `lifecycle(enabled)`. A stored state without it is not a join:
+    /// the manager starts the reactor afresh (docs/controlscripts.md,
+    /// "Lifecycle events").
+    pub const RUN_JOINED: &str = "run/joined";
 
     /// `var/<name>`.
     pub fn var(name: &VarName) -> String {
@@ -162,8 +168,10 @@ pub mod keys {
 /// the plain value; there is no null (an [`Entry`] without a value removes
 /// its key).
 ///
-/// MessagePack carries non-finite floats; JSON doesn't (the manager refuses
-/// them, proposal 4.7).
+/// MessagePack carries non-finite floats; JSON doesn't (`serde_json`
+/// writes them as `null`). On its tarpc side the manager refuses them with
+/// an error: in a reply `Internal`, in a request `InvalidArgument` (its
+/// generated clients check before sending; proposal 4.7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlainValue {
@@ -598,6 +606,10 @@ pub const SOURCE_SYSTEM: &str = "system";
 /// cut where it is made
 /// ([`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT)). Event names are those of
 /// [`data::events`](crate::data::events).
+///
+/// The sender says how the datalogger treats it
+/// ([`transactional`](Self::transactional)); the datalogger never guesses
+/// from the source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     /// A script name, `"runtime"`, `"manual"`, `"hal"`, [`SOURCE_REACTOR`],
@@ -608,19 +620,45 @@ pub struct EventRecord {
     /// The event's fields.
     #[serde(default)]
     pub data: serde_json::Value,
+    /// `false` (immediate): numbered, relayed and stored as soon as the
+    /// datalogger reads it. `true` (transactional): it waits with its
+    /// connection's keys and is numbered, relayed and stored at that
+    /// connection's next checkpoint; a connection that ends without one
+    /// drops it, like its keys. A script handler run's events are
+    /// transactional (its run ends with a checkpoint), every other event
+    /// is immediate.
+    pub transactional: bool,
+}
+
+impl EventRecord {
+    /// An immediate event.
+    pub fn immediate(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
+        EventRecord { source: source.into(), event: event.into(), data, transactional: false }
+    }
+
+    /// A transactional event (one of a script handler run).
+    pub fn transactional(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
+        EventRecord { source: source.into(), event: event.into(), data, transactional: true }
+    }
 }
 
 /// The `data` of a `records_lost` event (source [`SOURCE_REACTOR`]
-/// or [`SOURCE_DATALOGGER`]): how many were lost, if known, and the time
-/// range, if known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// or [`SOURCE_DATALOGGER`]): how many were lost, if known, the time
+/// range, if known, and the range of `seq` numbers that were given to
+/// lost records (a gap in the device's numbers), if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordsLostData {
-    /// The number of events dropped (unknown after a datalogger restart).
+    /// The number of records dropped (unknown after a datalogger restart).
     pub count: Option<u64>,
-    /// Wall time of the first lost event, if known.
+    /// Wall time of the first lost record, if known.
     pub from: Option<EpochMs>,
-    /// Wall time of the last lost event, if known.
+    /// Wall time of the last lost record, if known.
     pub to: Option<EpochMs>,
+    /// The lowest `seq` given to a lost record (the datalogger's failed
+    /// commits); `None` if the lost records had no numbers yet.
+    pub first_seq: Option<u64>,
+    /// The highest `seq` given to a lost record.
+    pub last_seq: Option<u64>,
 }
 
 /// `event`: event records in the order made, split between events.
@@ -663,7 +701,7 @@ pub struct Record {
 impl Record {
     /// The event as its sender made it.
     pub fn event_record(&self) -> EventRecord {
-        EventRecord { source: self.source.clone(), event: self.event.clone(), data: self.data.clone() }
+        EventRecord::immediate(self.source.clone(), self.event.clone(), self.data.clone())
     }
 }
 

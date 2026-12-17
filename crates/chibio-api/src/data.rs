@@ -134,8 +134,9 @@ pub mod events {
     /// Stands in for a record the database cannot store (a non-finite
     /// number), with the same `seq` (`data`: error).
     pub const RECORD_DROPPED: &str = "record_dropped";
-    /// Events were dropped by their sender, or a datalogger that died lost
-    /// what it had not committed (`data`:
+    /// Records were lost: events dropped by their sender or by a full
+    /// datalogger queue, the events and history rows of a failed commit,
+    /// or what a datalogger that died had not committed (`data`:
     /// [`RecordsLostData`](crate::stream::RecordsLostData); `source`:
     /// [`SOURCE_REACTOR`](crate::stream::SOURCE_REACTOR) or
     /// [`SOURCE_DATALOGGER`](crate::stream::SOURCE_DATALOGGER)).
@@ -245,6 +246,14 @@ pub fn is_valid_script_name(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::ids::Slot;
+
+    #[test]
+    fn the_stack_s_record_sources_are_no_script_names() {
+        assert!(is_valid_script_name("thermostat"));
+        for n in ["system", "datalogger", "hw", "manual", "runtime"] {
+            assert!(!is_valid_script_name(n), "{n}");
+        }
+    }
 
     #[test]
     fn record_json_shape() {

@@ -89,6 +89,10 @@ async fn the_experiment_flow() {
     assert_eq!(h["series"].as_array().unwrap().len(), 2);
     let (st, e) = s.get(&format!("/api/v2/experiments/current/history?device={A}&names=")).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    for points in [0, 10_001, u32::MAX] {
+        let (st, e) = s.get(&format!("/api/v2/experiments/current/history?device={A}&names=a&points={points}")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    }
     // The archive.
     let (st, zip) = s.raw("GET", &format!("/api/v2/experiments/{folder}/data.zip"), None).await;
     assert_eq!(st, StatusCode::OK);

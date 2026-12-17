@@ -240,11 +240,6 @@ macro_rules! service {
                 let _ = (conn, client, instance_id);
                 ::std::option::Option::None
             }
-
-            /// See [`Service::paused`]($crate::Service::paused).
-            fn paused(&self) -> bool {
-                false
-            }
         }
 
         /// The [`Service`]($crate::Service) that decodes requests and
@@ -304,10 +299,6 @@ macro_rules! service {
 
             fn connection_opened(&self, conn: $crate::ConnId, client: &str, instance_id: u64) -> ::std::option::Option<$crate::Drain> {
                 self.ops.connection_opened(conn, client, instance_id)
-            }
-
-            fn paused(&self) -> bool {
-                self.ops.paused()
             }
         }
 

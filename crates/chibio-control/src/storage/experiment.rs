@@ -22,7 +22,7 @@
 //!   an experiment without an end that isn't current, one with the ending
 //!   mark and no end, or an ended one still named by the pointer are what
 //!   the manager reports as half-created or half-ended, and the user
-//!   decides (`cleanup`).
+//!   decides (delete a half-created one, end a half-ended one again).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -10,6 +10,7 @@
 //! | [`drivers`] | PCA9685, AS7341, MCP9808, MLX90614, DAC, LED detection |
 //! | [`backend`] | `RealBackend` / `RealSlot`: `chibio_api::backend` |
 //! | [`fake`] | `FakeBus` chip models, trace, fault injection |
+//! | [`panic`] | the panic hook: a HAL thread's panic aborts the process |
 //!
 //! Elsewhere than on Linux only the simulator is built: the server without the
 //! real backend.
@@ -28,6 +29,7 @@ pub mod hwlock;
 #[cfg(target_os = "linux")]
 pub mod i2c;
 pub mod ops;
+pub mod panic;
 pub mod server;
 
 #[cfg(target_os = "linux")]

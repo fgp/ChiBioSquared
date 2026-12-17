@@ -199,6 +199,11 @@ fn now_wall() -> chibio_api::clock::EpochMs {
 /// with a warning (it has a message of its own, see
 /// [`split_into`](crate::batch::split_into)).
 pub fn batch_messages(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<CheckpointArgs>) -> Vec<Vec<u8>> {
+    batch_parts(entries, events, checkpoint).into_iter().map(|(m, _)| m).collect()
+}
+
+/// [`batch_messages`], each message with the events it carries.
+fn batch_parts(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<CheckpointArgs>) -> Vec<(Vec<u8>, Vec<EventRecord>)> {
     let mut out = Vec::new();
     for b in crate::batch::value_batches(entries).expect("entries encode") {
         let m = encode_msg(value::ID, &value::Request { batch: b });
@@ -206,18 +211,19 @@ pub fn batch_messages(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint:
             tracing::warn!(len = m.len(), "data stream: an entry too large for a message; dropped");
             continue;
         }
-        out.push(m);
+        out.push((m, Vec::new()));
     }
     for b in crate::batch::event_batches(events).expect("events encode") {
+        let records = b.records.clone();
         let m = encode_msg(event::ID, &event::Request { batch: b });
         if m.len() > wire::MAX_MESSAGE {
             tracing::warn!(len = m.len(), "data stream: an event too large for a message; dropped");
             continue;
         }
-        out.push(m);
+        out.push((m, records));
     }
     if let Some(c) = checkpoint {
-        out.push(encode_msg(checkpoint::ID, &checkpoint::Request { commit: c.commit, sync: c.sync }));
+        out.push((encode_msg(checkpoint::ID, &checkpoint::Request { commit: c.commit, sync: c.sync }), Vec::new()));
     }
     out
 }
@@ -292,8 +298,10 @@ impl DataStream {
             return self.reconnect(ts, thread, batch, full_state);
         };
         let checkpointed = batch.checkpoint.is_some();
-        let msgs = batch_messages(batch.entries.clone(), batch.events.clone(), batch.checkpoint);
-        let failed = msgs.iter().find_map(|m| sock::send(fd.as_fd(), m).err());
+        let parts = batch_parts(batch.entries.clone(), batch.events.clone(), batch.checkpoint);
+        // A message is sent whole or not at all (`SOCK_SEQPACKET`): the
+        // events of the messages before the failed one are delivered.
+        let failed = parts.iter().enumerate().find_map(|(i, (m, _))| sock::send(fd.as_fd(), m).err().map(|e| (i, e)));
         match failed {
             None => {
                 if checkpointed || !self.opts.checkpoints {
@@ -301,18 +309,27 @@ impl DataStream {
                 }
                 Sent::Live
             }
-            Some(SendError::Busy | SendError::NoMemory | SendError::TooLarge) => {
-                tracing::debug!(thread, "data stream: send buffer full; the send is lost, the connection closed");
-                Self::close(ts);
-                self.keep_events(ts, batch.events);
-                Sent::Lost
-            }
-            Some(e) => {
-                // The datalogger is gone (it restarted): reconnect now.
-                tracing::debug!(thread, "data stream: {e}; reconnecting");
-                Self::close(ts);
-                ts.next_connect = None;
-                self.reconnect(ts, thread, batch, full_state)
+            Some((i, e)) => {
+                match e {
+                    SendError::PeerGone | SendError::Other(_) => {
+                        // The datalogger is gone (it restarted): reconnect
+                        // now. What it had read and not committed is gone
+                        // with it, so every event of the batch goes again.
+                        tracing::debug!(thread, "data stream: {e}; reconnecting");
+                        Self::close(ts);
+                        ts.next_connect = None;
+                        self.reconnect(ts, thread, batch, full_state)
+                    }
+                    _ => {
+                        // Only the events of the messages not sent are kept:
+                        // the others were delivered.
+                        let unsent: Vec<EventRecord> = parts.into_iter().skip(i).flat_map(|(_, ev)| ev).collect();
+                        tracing::debug!(thread, "data stream: send buffer full; the send is lost, the connection closed");
+                        Self::close(ts);
+                        self.keep_events(ts, unsent);
+                        Sent::Lost
+                    }
+                }
             }
         }
     }
@@ -325,6 +342,8 @@ impl DataStream {
         }
         let mut hello = crate::ClientOptions::new(SERVICE, format!("{}/{thread}", self.opts.base), crate::service::BUILD_VERSION);
         hello.connect_timeout = Duration::from_millis(100);
+        // A one-way stream: room for a full state and bursts.
+        hello.send_buffer = sock::STREAM_BUFFER;
         hello.instance_id = self.opts.instance_id;
         let fd = match crate::client::open(&self.opts.path, &hello, hello.connect_timeout) {
             Ok(fd) => fd,
@@ -349,13 +368,9 @@ impl DataStream {
         full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
         msgs.extend(batch_messages(full, Vec::new(), None));
         if ts.dropped > 0 {
-            let data = RecordsLostData { count: Some(ts.dropped), from: ts.dropped_from, to: ts.dropped_to };
+            let data = RecordsLostData { count: Some(ts.dropped), from: ts.dropped_from, to: ts.dropped_to, ..Default::default() };
             let source = if self.opts.checkpoints { SOURCE_REACTOR } else { SOURCE_SYSTEM };
-            let lost = EventRecord {
-                source: source.into(),
-                event: RECORDS_LOST.into(),
-                data: serde_json::to_value(data).unwrap_or_default(),
-            };
+            let lost = EventRecord::immediate(source, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default());
             msgs.extend(batch_messages(Vec::new(), vec![lost], None));
         }
         let mut events: Vec<EventRecord> = ts.unsent.iter().map(|(e, _)| e.clone()).collect();
@@ -510,7 +525,7 @@ mod tests {
         use chibio_api::stream::PlainValue;
         let entries: Vec<Entry> =
             (0..40).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(200))).at(i)).collect();
-        let events = vec![EventRecord { source: "s".into(), event: "e".into(), data: serde_json::json!({}) }];
+        let events = vec![EventRecord::immediate("s", "e", serde_json::json!({}))];
         let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false }));
         assert!(msgs.len() >= 4);
         // An entry too large for a message is dropped, the rest stay.

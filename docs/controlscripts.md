@@ -81,7 +81,7 @@ process.
 | `declare_event("name")` | an event `<script>.<name>` that this script emits, with `emit` / `emit_after` or as the `done` event of a timed action (section 3.1) |
 | `declare_condition("name")` | an event of this script that other scripts can hold (section 3.6) |
 | `on(event, "handler")` | registers a handler for a timer or an event (section 3) |
-| `on(activate, "handler")` | declares the activation check (section 8); at most once |
+| `on(lifecycle(check \| enabled \| started), "handler")` | a handler of a lifecycle event (section 3.8); at most one per kind |
 | `persist.x = default;` / `state.x = default;` | declares a field of the private memory (section 6) |
 | `const NAME = value;` | a constant, visible in all functions (also as `global::NAME`) |
 | `fn name(...) { ... }` | a function |
@@ -215,9 +215,13 @@ registered with `on(<event>, "<handler>")`.
 
 ```rhai
 on(every(60.0), "handle_tick");                  // top level: a repeating timer
-on(after(10.0), "handle_warmed_up");             // top level or in a handler: a one-shot
 on(event("chemostat.settled"), "handle_settled"); // top level: a named event
-on(activate, "check_calibrated");                // top level: the activation check
+on(lifecycle(check), "check_calibrated");        // top level: may refuse the switch-on
+on(lifecycle(started), "handle_started");        // top level: each time the script starts running
+
+fn handle_started(info) {
+    on(after(10.0), "handle_warmed_up");         // in a handler: a one-shot
+}
 ```
 
 By convention a handler is called `handle_<what has happened>`
@@ -230,13 +234,17 @@ stand out from helpers. The runtime does not enforce this.
 |---|---|---|
 | `on(every(p), h)` | top level only | `h` runs every `p` seconds, `p` ≥ 1.0. The first run is due at once when the script is activated; later runs are due at `t0 + k·p`, `t0` being the activation time |
 | `on(every(p), h, #{ clear_events: true })` | top level only | the same, but before each run whatever the script still has to do is dropped (section 3.7) |
-| `on(after(d), h)` | top level | a one-shot `d` seconds (`d` ≥ 0) after each activation |
 | `on(after(d), h)`, `on(after(d), h, args..)` | inside a handler | a one-shot `d` seconds after the start of the run, scheduled when the run returns. This is how a sequence continues after a wait |
 | `on(event("<script>.<name>"), h)` | top level only | `h` runs once for every occurrence of the named event. The full name is required. Any script of the reactor may subscribe to any script's events, including its own; subscribing to a script that is not attached is allowed (the handler never runs) |
 | `on(updated("<variable>"), h)` | top level only | `h(info, value)` runs after every write of the variable, whoever writes it (a script, the user, the runtime) and also if the value stays the same. The full name (`hw.temp.ir`, `od.value`; section 4) of an existing variable is expected. A script that writes several variables in one run causes one event each; a failed run causes none |
 | `on(released("<name>"), h)` | top level only | `h` runs when a condition of this script is released (section 3.6) |
 | `on(expired("<script>.<name>"), h)` | top level only | `h` runs when this script's hold of a condition runs out (section 3.6) |
-| `on(activate, h)` | top level only | not an event: `h` is the activation check (section 8) |
+| `on(lifecycle(check), h)`, `on(lifecycle(enabled), h)`, `on(lifecycle(started), h)` | top level only | the script's lifecycle events (section 3.8) |
+
+A one-shot is never declared at the top level (`on(after(..))` there is
+an error): it would be re-armed or lost when the reactor restarts. A
+sequence that starts when the script starts begins in
+`on(lifecycle(started), ..)`.
 
 Named events come from three places:
 
@@ -323,8 +331,8 @@ For a measurement (section 5.2; the result is the next argument):
 |---|---|---|
 | `info.error` | string or `()` | `()`, or what failed |
 
-For the activation check, `info` has the timer fields with `dt` 0 and
-`missed` 0.
+For the handlers of lifecycle events (section 3.8), `info` has the timer
+fields with `dt` 0 and `missed` 0.
 
 ### 3.3 Timing rules
 
@@ -351,7 +359,8 @@ For the activation check, `info` has the timer fields with `dt` 0 and
   script is dropped. At a deactivation the script's pending one-shots,
   queued events and measurements are dropped too, so a freshly activated script never sees
   anything stale.
-* **Re-activation.** Timers start afresh (`every` handlers due at once).
+* **Re-activation.** Timers start afresh (`every` handlers due at once,
+  after `lifecycle(started)`, section 3.8).
   `info.dt` covers the inactive time, `info.missed` is 0, and `info.first` is
   true only if the handler has never run in this experiment.
 * **Pause** (the device is faulted or absent, or the HAL is down): no new
@@ -362,8 +371,9 @@ For the activation check, `info` has the timer fields with `dt` 0 and
 * **Restart of the reactor process:** the timers of the active scripts
   are part of the checkpoint (section 6.2) and keep their schedule; a
   timer that became due in the meantime runs once. Pending one-shots
-  and queued events live only in the reactor's memory and are **lost**.
-  After a reboot or a crash of the datalogger the state rolls back to
+  and queued events live only in the reactor's memory and are **lost**;
+  `lifecycle(started)` runs first (section 3.8), so a script restarts
+  its chains there. After a reboot or a crash of the datalogger the state rolls back to
   the last commit anyway, so scripts must cope with lost links
   regardless (section 3.5).
   Completions of timed actions that were in flight are **not** delivered
@@ -530,6 +540,46 @@ steps run late as usual.
   The old sequence then continues when the condition is released.
 * Apart from that, a sequence must fit into the period: whatever is left of it is cut off.
 
+### 3.8 Lifecycle events
+
+```rhai
+on(lifecycle(check), "check_calibrated");   // may refuse the switch-on
+on(lifecycle(enabled), "handle_enabled");   // once per switch-on
+on(lifecycle(started), "handle_started");   // each time the script starts running
+```
+
+A script can handle three steps of its own life, each with at most one
+handler:
+
+| Event | When | What the handler may do |
+|---|---|---|
+| `check` | at a switch-on only (by the user, or of the scripts switched on when the reactor joins), first | only read: variables, `now()`. Hardware calls, writes, `emit`, `on` and changes to `persist` / `state` are errors. A throw refuses the switch-on with the thrown message, and nothing changes |
+| `enabled` | once per switch-on, after `check`, once the script owns its resources | everything a handler may do. An error refuses the switch-on like a refusing `check`: the run's effects are discarded, the resources released, the script stays off |
+| `started` | every time the script starts running: after `enabled` at a switch-on, and alone each time the reactor process resumes the script after a restart | everything a handler may do; an error is a failed run as any other (the script stays on) |
+
+The order is always `check` → `enabled` → `started`, and they run at once,
+before any timer, one-shot or event of the script (events that arrive
+meanwhile wait). `enabled` runs while the switch-on is in progress, also
+when the reactor is paused; a `started` that falls into a pause (the
+device is not ready) runs when the pause ends, before anything else.
+
+**When a switch-on counts.** A switch-on counts once `check` and `enabled`
+have run and the reactor's state with the script switched on is
+committed. If the reactor crashes before, the script comes back off.
+When a reactor joins an experiment, the scripts switched on at the start
+are switched on as part of the join, and the join counts only once their
+`check` and `enabled` have run and the join is committed (the manager
+confirms the commit; [design.md](design.md), "Lifecycle of experiments
+and scripts"). A join that fails before (a refusing `check`, an error in
+`enabled`, a crash, a commit that cannot be confirmed) is made again from
+the start, and `check` and `enabled` run again.
+
+So "exactly once" holds for what is recorded: the effects on `persist`,
+`state`, variables and events of `enabled` are kept once or not at all.
+**Hardware actions in `enabled`** (a pump run, a pulse) may happen again
+when a join is retried; an `enabled` handler must allow that (dose by
+setting levels and targets rather than by counting pulses).
+
 ## 4. Device variables
 
 A reactor has one store of typed variables named `<namespace>.<name>`;
@@ -558,7 +608,8 @@ before the local is declared.
 | `persist`, `state` | the running script's private memory (section 6) | the script |
 
 Reserved names, not usable as script names: `hw`, `persist`, `state`, `info`,
-`manual`, `runtime`, `hal`, `global`, `experiment`.
+`manual`, `runtime`, `hal`, `global`, `experiment`, and `system` and
+`datalogger` (sources of the stack's own records).
 
 Every script can **read** every variable of the reactor: the sensors, the
 raw outputs of other scripts (a script can see that the stirrer is on from `hw.stir.level`), and the
@@ -1066,24 +1117,25 @@ cleared by the next successful one or by an activation).
 1. **Join.** Once per experiment and reactor: the configuration is
    validated, the scripts are loaded from the experiment's copy of the
    library (section 2.2), each top level runs, the exports are declared in the store. Every script
-   is inactive. Experiment time runs from here.
+   is inactive. Experiment time runs from here. The scripts chosen to be
+   switched on at the start are then activated (item 3); the join counts
+   once that is done and committed (section 3.8).
 2. **Settings.** Inputs and bidirectional variables can be written at any
    time from the join on, also while the script is inactive. A script
    reads its inputs when it uses them, so a change takes effect at the
    next handler run.
-3. **Activation.**
-   * If the script declares `on(activate, "handler")`, that handler runs
-     first as the **activation check**. It may only read: variables,
-     `now()`. Hardware calls, writes,
-     `emit`, `on` and changes to `persist` / `state` are errors. If it
-     throws, the activation is refused with the thrown message and nothing
-     changes.
+3. **Activation** (switch-on).
+   * `lifecycle(check)` runs first, if declared (section 3.8): read-only;
+     if it throws, the activation is refused with the thrown message and
+     nothing changes.
    * Then ownership is taken (an error names the script that holds a
      resource; a manual session yields). The owned outputs start at their
      defaults.
-   * Then the timers start: every `every` handler is due at once,
-     top-level `after` one-shots after their delay. A
+   * Then `lifecycle(enabled)` runs; an error in it refuses the
+     activation (its effects are discarded, the resources released). A
      `script_activated` event is written.
+   * Then `lifecycle(started)` runs, and the timers start: every `every`
+     handler is due at once.
    * Activation is possible only while the reactor is joined and not
      paused. Activating an active script does nothing.
 4. **Running.** Handlers run as their timers and events become due.
@@ -1104,9 +1156,10 @@ cleared by the next successful one or by an activation).
 7. **Restart of the reactor process** (crash, update between experiments,
    reboot): the scripts are loaded again, memory and variables are
    restored from the checkpoint, and the scripts that were active are
-   activated again **without** the activation check. Their outputs are
-   re-applied, their timers continue (pending one-shots and queued
-   events are lost), and a timer that became due during the
+   activated again **without** `lifecycle(check)` and
+   `lifecycle(enabled)`: only `lifecycle(started)` runs, first. Their
+   outputs are re-applied, their timers continue (pending one-shots and
+   queued events are lost), and a timer that became due during the
    downtime runs once, with `info.dt` covering the downtime (counted as
    0 after a reboot with an untrusted clock). A script whose resources
    are meanwhile held by another script stays inactive.
@@ -1350,8 +1403,12 @@ of the hardware or the biology that is not written down anywhere.
   Decide which scripts are alternatives (`legacy_control` and the
   others). Better: one script owns the resource and lets the others
   control it through bidirectional variables (`chemostat.pump1_rate`).
-* A precondition for running belongs in an activation check with a
+* A precondition for running belongs in `lifecycle(check)` with a
   message the user can act on, not in a handler that fails later.
+* What must happen once when the script is switched on (e.g. a first
+  set-point, an initial dose) belongs in `lifecycle(enabled)`; what must
+  happen every time it starts running, also after a restart of the
+  reactor (e.g. starting a chain of one-shots), in `lifecycle(started)`.
 
 **Failing versus alerting**
 

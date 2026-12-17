@@ -259,7 +259,6 @@ pub struct Hello {
     /// The client process's own instance id (random per process start):
     /// the datalogger tells a restarted reactor from a reconnecting thread
     /// by it.
-    #[serde(default)]
     pub instance_id: u64,
 }
 

@@ -232,7 +232,7 @@ Who calls whom:
 | reactor | datalogger | `value`, `event`, `checkpoint`, one-way, one connection per sending thread |
 | supervisor | HAL | `hal_info` and `health` (liveness and the `hal/…` keys), `scan`, `devices`, `force_release`, `reset_fault`, `reset_heater_lock` |
 | supervisor | reactors, datalogger, manager | `ping` or `health` (liveness) |
-| supervisor | datalogger | `value`, `event` for the system state, one-way |
+| supervisor | datalogger | `value` for the system state, one-way (no events) |
 | supervisor | manager | presence notices, one-way |
 | manager | supervisor | `presence_ping` (one-way); `time_status`, `confirm_time`, `rescan`, `restart_reactor`, `reset_*`: its own and forwarded |
 | manager | reactors | `join`, `resume`, `run`, `stop`, `lifecycle_state`; forwarded: `set_value`, manual control, script activation, `manual_measure` |
@@ -299,13 +299,21 @@ stack side) the transport is `chibio-cq`:
 **Outside** (web, `chibioctl`) the manager serves
 [tarpc](https://crates.io/crates/tarpc) (version pinned) over Unix domain
 sockets, length-delimited frames, **JSON** codec, generated from the same
-tables. Durations inside data types are seconds as floats. Every method
+tables. Durations inside data types are seconds as floats. JSON cannot
+carry NaN or infinity: the manager refuses a reply holding one
+(`Internal`) and its clients a request holding one (`InvalidArgument`),
+instead of sending `null` (which in an entry would remove its key). Every method
 takes the caller's absolute deadline as an extra argument. At most 32
 requests per tarpc connection are in flight (the excess is rejected at
 once); the manager sends at most 30 ordinary requests per target on to the
 command queue (a request waits for its turn until its deadline), and
 switch-offs and the reactor's session releases and stops use a connection
-of their own, so they never wait behind a full one. The services are only
+of their own, so they never wait behind a full one. The manager applies
+the kinds below too: it does not forward a `read` or `mutate` request
+whose deadline has passed (e.g. one that sat in a stopped manager's
+socket), but forwards `always` and `safety` requests even late (trying
+for at least 1 s to get them out, and on a task of its own, so a caller
+that gives up does not cancel them). The services are only
 callable from Rust; debugging and scripting from a shell go through
 `chibioctl` (`--json` for machine-readable output).
 
@@ -317,7 +325,7 @@ its kind (given per method in rpc-methods.md):
 | `read` | not started once its deadline has passed: dropped by the dispatcher, by a lane when its turn comes | `ping`, `info`, `hal_info`, `health`, `lifecycle_state`, `wait_events` |
 | `mutate` | the same; the deadline is passed down so the HAL also drops it from an executor queue when the job starts. A request that timed out can therefore not act later | HAL `acquire`, `renew`, `set_outputs` with a non-zero level, `run_pump` with a duration, `pulse`, `scan`; reactor `manual_set` |
 | `always` | always executed | lifecycle operations (`join`, `resume`, `run`, `stop`, `deactivate_*`), `set_value`, `manual_keepalive`, `release_manual`, the datalogger's `flush` |
-| `safety` | always executed, at the front of the executor queue | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
+| `safety` | always executed, never refused; in order in the executor queue (only the HAL's own safety passes and all-offs go to the front: hal.md 9.2) | HAL `release`, `stop_pumps`, `set_outputs` with all levels 0, `run_pump` with duration 0, `all_off`, `all_off_everywhere`, `force_release` |
 
 The rule behind it: **an operation that switches something on must not run
 after its caller gave up; an operation that switches something off must
@@ -344,7 +352,7 @@ unless the caller overrides it.
 | `MEASURE` | 60 s | reactor `manual_measure` |
 | `SCAN` | 60 s | HAL `scan`, `reset_fault`, `reprobe_slot`; supervisor `rescan`, `reset_fault` |
 | `STOP` | 120 s | reactor `deactivate_script`, `deactivate_all`, `run`, `stop` |
-| `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `cleanup`, `export`, `query`; datalogger `close_experiment`, `flush` |
+| `LONG` | 120 s | manager `create_experiment`, `end_experiment`, `export`, `query`; datalogger `close_experiment`, `flush` |
 | long poll | `max_wait` + 10 s (`EVENT_WAIT_MARGIN`) | HAL `wait_events`; manager `watch_next` |
 | `LIVENESS` | 10 s | the supervisor's polls of its children |
 
@@ -787,7 +795,8 @@ holds nothing. The supervisor tells the manager that it is present; the
 manager asks its `lifecycle_state` and, for a member of the current
 experiment, flushes the datalogger, reads the device's stored state and
 sends `join`, the state as resume chunks and `run` (section 7.10). `run`
-starts the scripts that were active (without their activation checks),
+starts the scripts that were active (only their `lifecycle(started)`
+runs, not `check` and `enabled`),
 restores their memory, timers and variables, and sends `resume`. A resume
 never waits for the clock; how the gap is accounted for is described in
 "Time". If a script of the experiment's copy is missing or altered, the
@@ -831,16 +840,32 @@ refused, staying `loaded`, unless every resume chunk from 0 to
 * With `chunks = 0` it is a **first start**: experiment time starts at 0
   now, segment 0. The reactor sends its keyed view with the run context
   (`run/experiment`, `run/generation`, `run/config/<script>`,
-  `run/time_base`, ...), a `joined` event (script names and hashes), and a
-  commit checkpoint with `sync`; then it activates the scripts the join
-  named.
+  `run/time_base`, ...), then switches on the scripts the join named
+  (each `lifecycle(check)` and `lifecycle(enabled)`, while handlers are
+  still held back), then sends a `joined` event (script names and hashes)
+  and a commit checkpoint with `sync` whose view carries `run/joined`.
+  Only then do handlers start (`lifecycle(started)` first). A refusal of
+  one of the scripts (its check throws, its `enabled` fails, its
+  resources are taken) fails the `run` (`Script`): everything stops as at
+  `stop`, nothing is committed as joined, and the reactor is `idle` with
+  the error in `status/join_error`. **The join counts once it is
+  committed** (docs/controlscripts.md, "Lifecycle events"): the reactor
+  cannot see the commit, so the manager confirms it with a `flush` after
+  `run` and checks `run/joined` in the stored state; a failed flush fails
+  the join (the manager restarts the reactor, 7.10). A stored state
+  without `run/joined` (periodic commits during the switch-ons, a crash
+  before the join's commit) is no join: the next join is a first start
+  again, and `check` and `enabled` run again. So exactly-once holds for
+  recorded effects; a hardware action in `enabled` may repeat when a join
+  is retried.
 * Otherwise it is a **resume**: it sends the run keys first (the
   datalogger stores a device's records only while its state names the
   open experiment, and the restored scripts take their resources at once,
   with `ownership_changed` events); then it restores the variables, the
   scripts' fields, the timers and last runs, the active set and the time
   base from the chunks, starts the scripts that were active, and sends its
-  view, a `resume` event and a commit checkpoint.
+  view, a `resume` event and a commit checkpoint. Handlers start after it,
+  each script with its `lifecycle(started)`.
   The state before the crash is the datalogger's last commit, so a script
   may repeat what it did after it (for example a dilution step).
 
@@ -875,12 +900,19 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
 | `state` memory, outputs with `persist: false` | at their defaults | live |
 
 * **Activation** (`activate_script`; only while running and not paused):
-  first the script's activation check runs, if it declares one
-  (`on(activate, ...)`): a read-only handler that may refuse by throwing;
-  the caller gets the script's message (`ControlError::Script`). Then the
-  script takes its resources: `ResourceBusy` if another active script
-  holds one; a manual session yields. Then its timers start, with every
-  `every` handler due at once.
+  first the script's `lifecycle(check)` runs, if it declares one: a
+  read-only handler that may refuse by throwing; the caller gets the
+  script's message (`ControlError::Script`). Then the script takes its
+  resources: `ResourceBusy` if another active script holds one; a manual
+  session yields. Then its thread starts and runs `lifecycle(enabled)`,
+  which the call waits for: an error refuses the activation (`Script`),
+  the run's effects are discarded and the resources released. Then
+  `lifecycle(started)` runs and the timers start, with every `every`
+  handler due at once. The keyed view shows the script active
+  (`run/active/<script>`) only once `enabled` has run, so a crash before
+  the next commit brings it back off (docs/controlscripts.md, "Lifecycle
+  events"). The check and `enabled` run without the host's lock, which
+  the real-time threads read.
 * **Deactivation** (`deactivate_script`, `deactivate_all`, or the script's
   own `deactivate()`): the stop flag ends a running handler at its next
   runtime call, pending one-shots and queued events are dropped, the
@@ -1014,7 +1046,10 @@ the adapters issue it under the script's lease.
 apply non-zero outputs **only for a healthy owner**. A script is healthy
 while the runtime says so (section 6.6); a manual session is healthy until
 its own deadline. For an unhealthy owner the adapters do nothing, and the
-HAL's expiry switches the outputs off. Writing a zero is always applied.
+HAL's expiry switches the outputs off. Writing a zero is always applied,
+and the zeros of a lease go in a `set_outputs` call of their own (all
+levels 0: a `safety` request, never dropped or refused as stale), sent
+before that lease's switch-ons.
 
 **Errors** are never fatal. A failed call is noted in the adapter status
 and retried after 2 s. A call whose outcome is unknown (`Timeout`,
@@ -1060,7 +1095,8 @@ The script author's view (the API, the rules, examples) is in
 * **Events.** A handler runs because a timer fired (`every(period)`,
   `after(delay)`), because a named event of this reactor occurred (emitted
   by a script, or the completion of a HAL-timed action), because a
-  measurement it started has ended, or as the activation check. An event or
+  measurement it started has ended, or as a lifecycle event of the script
+  (`check`, `enabled`, `started`). An event or
   one-shot can carry arguments (plain data), which live with it in memory. A script can
   declare an event as a *condition*: subscribers can hold it, each up to a
   deadline, and the owner is told when nobody holds it any more
@@ -1101,6 +1137,9 @@ The script author's view (the API, the rules, examples) is in
   queued events exist only in the process: they are not keys, so a
   restart of the reactor process, and so every resume, loses them. The
   timers of `every` handlers and the last runs are keys and are resumed.
+  One-shots are scheduled only by handlers (a top-level `on(after(..))`
+  is an error); a script restarts its chains in `lifecycle(started)`,
+  which runs first at every resume.
   Their number is not limited: what bounds a runaway script is the
   memory limit of its reactor process (a cgroup `memory.max` the
   supervisor sets, 32 MiB by default): over it the process is killed and
@@ -1183,7 +1222,8 @@ Ctrl-C.
 The reactor keeps its last 20 alerts in memory and publishes them as a
 `status/` key for the user interface. An alert is raised when the heater
 becomes locked by the interlock, when the run is paused, when a script run
-fails and when a script named by the first start cannot be activated. The
+fails and when the run is refused because a script named by the first
+start cannot be activated. The
 heater-lock alert disappears when the heater unlocks; the others stay until
 newer ones push them out. Alerts are a convenience for display; the
 authoritative trace of the same events is in the event records
@@ -1216,7 +1256,7 @@ is a **key** with a value, sent to the datalogger as it changes:
 |---|---|
 | `var/<name>` | a declared variable, with its metadata (type, owner, unit, `record`, ...) |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
+| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/segment`, `run/time_base`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
 | `status/...` | the reactor's status, one key per part (HAL state, boot epoch, alerts, the join error, one key per script); shown, never resumed |
 
 Values are plain data (scalar, array, map); a value that is not scalar
@@ -1226,7 +1266,12 @@ value removes the key (a timer that fired, a script that left). Each entry
 carries the store's version of its write; the datalogger keeps the newest
 per key, so the order in which different threads' entries arrive does not
 matter. Events (`script_error`, `resume`, ...) travel separately, without
-number or time.
+number or time, each marked *immediate* or *transactional* by its sender.
+The events of a script handler run (`emit`, `log`, its `script_error`,
+sent on the script's thread) are transactional: they belong to the run's
+state, and the datalogger takes them at the connection's next checkpoint
+(7.6). All others (the coordinator's, manual, lifecycle and HAL events)
+are immediate.
 
 **Every thread sends for itself**, on its own connection to the datalogger
 (client name `reactor-<device>/<thread>`), one way and non-blocking, with
@@ -1239,16 +1284,23 @@ restart for a wedged script the checkpoint is a **commit checkpoint**
 (with `sync` at a first start and at `stop`), carrying the whole view. The
 reactor never waits for the datalogger. A send that finds the socket full
 is lost and closes that connection; the thread's next send reconnects and
-sends its keys again in full, the one blocking send, in which only that
-thread waits. Events a thread could not send are kept up to
+sends its full state, the one blocking send, in which only that thread
+waits. Every thread's full state is the whole keyed view as last seen (not
+only the keys it writes): the versions make the overlap harmless, and a
+change that another thread has read but not sent yet is in it too. A
+thread's connection is named `reactor-<device>/<thread>-<n>` (the
+coordinator's `reactor-<device>/coordinator`), so "the same name
+reconnects" holds for one OS thread. A handler run that sent a
+transactional event always ends with a checkpoint, even if it changed no
+key. Events a thread could not send are kept up to
 `MAX_UNSENT_EVENT_BYTES` per thread; the rest is dropped and reported as a
 `records_lost` event. The coordinator's connection is watched by
 `cq-dispatch`, which wakes it when the datalogger closes it, so that an
 idle reactor's state reaches a restarted datalogger.
 
 A reactor that crashes loses only what each thread sent after its last
-checkpoint: the end of a connection counts as a commit checkpoint for what
-that connection last checkpointed. What the datalogger does with all this
+checkpoint (keys and transactional events): the end of a connection counts
+as a commit checkpoint for what that connection last checkpointed. What the datalogger does with all this
 is in 7.3 to 7.6, and the transport in 3.2.
 
 ---
@@ -1315,7 +1367,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
   copy of the scripts, the database with its metadata, members and
   declarations), synced, and renamed into place. A `.tmp` folder, or a
   folder without `experiment.sqlite`, is a half-created experiment: it is
-  listed as such and cleaned up by the user (7.12), never used and never
+  listed as such and deleted by the user (7.12), never used and never
   deleted automatically.
 * Devices are identified by their device ID everywhere. Readable reactor
   names are used for display and for CSV file names only. The slot is not
@@ -1411,13 +1463,21 @@ flowchart TD
 
 **Transactions.** One commit is one `BEGIN IMMEDIATE` transaction for all
 devices: per device the changed keys of its consistent state (`state`) and
-the removed ones, the events and history rows received up to its last
-checkpoint, and its `state_commits` row. A device's rows are written only
-while its state names the open experiment (`run/experiment`); at the first
-write after its `run/generation` changed all its `state` rows are replaced.
-A failed commit is rolled back and leaves the board unchanged; the items
-stay there and the same commit is tried again. A process killed inside a
-transaction leaves nothing of it.
+the removed ones, the events and history rows numbered so far (all of
+them, also those after its last checkpoint), and its `state_commits` row.
+A device's rows are written only while its state names the open
+experiment (`run/experiment`); at the first write after its
+`run/generation` changed all its `state` rows are replaced. A process
+killed inside a transaction leaves nothing of it.
+
+**A failed commit is never tried again.** It is rolled back; its events
+and history rows are dropped, and the device's next commit carries a
+`records_lost` event (source `datalogger`) with their count, time range
+and `seq` range, so the gap in the numbers is explained. The keyed state
+stays marked as changed and accumulates, so the next commit, made by the
+next ordinary trigger (the interval, a commit checkpoint, the end of a
+connection, `flush`), writes a consistent state. The flushes waiting for
+the failed commit get its error, and a device holding behind it goes on.
 
 **Cadence.**
 
@@ -1429,17 +1489,21 @@ transaction leaves nothing of it.
 | WAL checkpoint (`PASSIVE`) | after the first periodic commit past each 15 min; at the end of the datalogger's stop | `DEFAULT_WAL_CHECKPOINT_INTERVAL` |
 | WAL checkpoint (`TRUNCATE`): empties the WAL file | `close_experiment` (the end of an experiment; a reader in the way is logged, not an error) | |
 | WAL alert (an error in the datalogger's log, once until it clears) | more than 64 MiB of WAL still in use after a checkpoint | `WAL_ALERT_BYTES` |
-| A failed commit is retried | after 1 s for a commit checkpoint; at the next interval otherwise | `COMMIT_RETRY` |
+| A failed commit | never tried again: its events and history rows are lost (a `records_lost` event in the device's next commit), its state goes with the next commit | |
 
 A commit appends the transaction to the WAL without an fsync.
 `wal_checkpoint(PASSIVE)` fsyncs the WAL, copies the committed pages into
 the database file and fsyncs it; it never waits for readers or writers.
 The size of the WAL *file* is no signal for unsynced data, because the file
 does not shrink when the WAL is reset; the alert counts the frames in use.
-The datalogger's memory is bounded: when its held and uncommitted items
-reach `MAX_HELD_BYTES` (4 MiB) it stops reading the senders, sets
-`datalogger/alert/queue_full`, and the senders drop what does not fit
-(6.10). A commit that cannot be made sets `datalogger/alert/commit`.
+The datalogger's memory is bounded, and it never stops reading its
+senders: the keyed state replaces values in place (one per key), and when
+its held items, uncommitted rows and waiting transactional events reach
+`MAX_HELD_BYTES` (4 MiB) it drops new events and history rows and counts
+them (a `records_lost` event per device at its next commit), held values
+of a connection replace its older held values, and
+`datalogger/alert/queue_full` is set. A commit that cannot be made sets
+`datalogger/alert/commit`.
 
 **What can be lost.**
 
@@ -1448,6 +1512,7 @@ reach `MAX_HELD_BYTES` (4 MiB) it stops reading the senders, sets
 | Clean shutdown or restart of the stack | nothing | the commit checkpoints and the end of every connection are written (the datalogger waits up to 30 s for the reactors' connections to end) |
 | Crash or kill of a reactor process | the updates each of its threads sent after its last checkpoint (normally at most about a second); the end of its connections commits the rest | the manager resumes it from the stored state |
 | Crash of the datalogger | what was not committed: at most one commit interval; a `records_lost` event per device marks it | the datalogger restarts, the reactors reconnect and send their whole keyed view; the stored state is the last commit |
+| A commit fails (disk full, I/O error, a lock held for longer than the busy timeout) | that commit's events and history rows; a `records_lost` event with their `seq` range marks them | the next commit writes the state as it stands then |
 | Crash of the supervisor, the manager or the HAL | nothing in the database | commits are in the WAL and in the page cache |
 | Power cut or kernel crash | at most the commits since the last WAL checkpoint (15 min) or `sync` commit, for all reactors | the database is consistent: only whole transactions are replayed from the WAL |
 
@@ -1471,8 +1536,9 @@ device's eMMC. A further reduction is possible outside the software, by
 raising the ext4 commit interval and the dirty page expiry
 (docs/usermanual.md, "System setup notes").
 
-A commit that keeps failing (disk full, lock timeout) is retried, logged,
-and shown as the `datalogger/alert/commit` key; the run is not paused. A
+A commit that keeps failing (disk full, lock timeout) is logged and shown
+as the `datalogger/alert/commit` key, and every later commit is tried as
+usual; the run is not paused. A
 log line that cannot be written is dropped; it never stops the process.
 
 ### 7.4 Run configuration
@@ -1521,8 +1587,10 @@ that thread writes. The datalogger keeps per connection the updates since
 its last checkpoint and merges them into the device's state at the
 checkpoint, the newest version per key. So a client, and a resume, see
 only complete handler runs; consistency across scripts is per script
-(accepted). The end of a connection counts as a commit checkpoint for what
-it last checkpointed.
+(accepted). A run's transactional events wait with the connection's keys
+and become records at the same checkpoint. The end of a connection counts
+as a commit checkpoint for what it last checkpointed: its keys and
+transactional events after that are dropped.
 
 `ControlService::experiment_state` returns the stored state of a past or
 current experiment: each device that joined, with its scripts (path in the
@@ -1540,7 +1608,7 @@ every record from what it receives and stores it:
 
 | Field | Content |
 |---|---|
-| `seq` | per device, from 1, given by the datalogger when it applies the item; continues from the highest stored in the open experiment. After a datalogger restart the numbers of items that were never committed are given again |
+| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); continues from the highest stored in the open experiment. After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event |
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
@@ -1564,13 +1632,17 @@ the previous checkpoint and writes one row for them, with the next `seq`
 and the checkpoint's times. A variable that changed several times within
 one checkpoint keeps only its last value. A checkpoint that changed no
 `record` variable makes no row. The first checkpoint after a device's
-state starts over (the datalogger's start, a restarted reactor) and the
-first of each segment write every `record` variable, so that readers always
-have a starting value. A `record` variable whose key was removed gets a
-row with a NULL value. Readers fill forward: a variable keeps its value
-until its next row. A variable whose value is not a scalar of the history's
-types gets no row (an error is logged). Scripts cannot write rows of their
-own.
+state starts over (the datalogger's start, a restarted reactor), the
+first of each segment, the first of a new run (`run/experiment` or
+`run/generation` changed, also within the same reactor process and
+datalogger) and the first after history rows were lost (a failed commit,
+a full queue) write every `record` variable, so that readers always have
+a starting value. A `record` variable whose key was removed gets a row
+with a NULL value. Readers fill forward: a variable keeps its value until
+its next row. A variable whose value is not a scalar of the history's
+types, or is a non-finite float (refused where values are set; only a
+faulty sender sends one), gets no value in the row (an error is logged).
+Scripts cannot write rows of their own.
 
 **Events** are sent by the reactor (and by the supervisor for source
 `system`) without number or time:
@@ -1589,19 +1661,34 @@ own.
 | `device_unavailable`, `device_ready` | runtime | the run paused or continued (8.2) |
 | `slot_changed`, `outputs_reapplied` | runtime | the device moved, or its outputs were re-applied after a HAL or device restart |
 | `heater_locked`, `heater_unlocked` | hal | the thermal interlock (docs/hal.md, "Thermal interlock") |
-| `records_lost` | reactor, datalogger | events were dropped or a commit interval was lost; `data`: the count and the time range, if known. The datalogger writes one per device when it opens the experiment after an unclean stop (`from`: the last commit, `to`: now), with the experiment time and segment of the device's newest stored record |
+| `records_lost` | reactor, datalogger | records were lost; `data` (`RecordsLostData`): the count, the time range and the range of `seq` numbers given to them, each if known. A reactor thread sends one at its reconnect when it dropped events beyond its cap (after its full state, so that a restarted datalogger knows the device's run when it numbers it). The datalogger writes one into a device's next commit for a failed commit's events and history rows (with their `seq` range) and for what it dropped beyond its byte bound, and one per device when it opens the experiment after an unclean stop (`from`: the last commit, `to`: now), with the experiment time and segment of the device's newest stored record |
+
+**Immediate and transactional events.** The sender marks every event.
+An *immediate* event is numbered, relayed and (if stored) queued for the
+next commit as soon as the datalogger reads it. A *transactional* event
+(a script handler run's) waits in its connection's buffer with the keys
+sent since the connection's last checkpoint; at the next checkpoint it is
+numbered, relayed and stored together with them, in the run context of
+the consistent state that checkpoint makes and with the checkpoint's
+times (not those of its reading: an immediate event read in between may
+already have a later number, and a device's times grow with `seq`); a
+connection that ends
+without a checkpoint drops it like its keys. The datalogger never guesses
+from the source. The system (the supervisor) has no checkpoints: its
+events are always taken as immediate.
 
 Events are kept only while the device's state names the open experiment;
-those of an idle reactor are relayed to the subscriber and dropped. The
-test is made when the datalogger reads the event, against the device's
-state as it stands then (the run keys read so far on any of its
-connections). As there is no order between connections (3.2), a script
-thread's event read before the coordinator's run keys is dropped the same
-way, although the script ran inside the experiment. This is why the
-reactor sends the run keys before it starts any script, at a first start
-and at a resume (6.3). After a datalogger restart, a script's events read
-before the coordinator has sent its whole view again are dropped too,
-without a mark.
+those of an idle reactor are relayed to the subscriber and dropped. For
+an immediate event the test is made when the datalogger reads it, against
+the device's state as it stands then (the run keys read so far on any of
+its connections); for a transactional one at its checkpoint, against the
+consistent state. As there is no order between connections (3.2), an
+immediate event read before the coordinator's run keys is dropped the
+same way, although it belongs to the experiment. This is why the reactor
+sends the run keys before it starts any script, at a first start and at
+a resume (6.3). After a datalogger restart, immediate events read before
+the coordinator has sent its whole view again are dropped too, without a
+mark.
 
 ### 7.7 The board and the commit
 
@@ -1626,16 +1713,27 @@ the datalogger has seen the connection, and its messages follow at once.
 Then it commits that device's consistent
 state at once; until the transaction is done it reads, but holds back and
 does not apply, whatever the device sends after it, so a commit holds
-exactly that state and never a later update. `flush` is a barrier: it
-answers when everything the datalogger had read before it is committed (a
-`flush` while the database is busy or the datalogger stopping is
-`Unavailable`). It is the only way to know that a state is stored; the
+exactly that state and never a later update. Such a read never reads a
+connection past the message being handled: a connection already being
+read (the one whose commit checkpoint started the read, or one further
+out) is skipped and reaches its own checkpoint first. When a reconnecting
+or restarted sender's hello finds its old connection being read that
+way, the old connection is closed once that read is done, and only then
+does the device's state start over and the new connection get read. A
+failed commit releases the devices holding behind it. `flush` is a
+barrier: it answers when everything the datalogger had read before it is
+committed; a flush whose commit fails, or whose barrier waits behind one
+that fails, gets the error (`Unavailable`), as does a `flush` while the
+datalogger stops. It is the only way to know that a state is stored; the
 manager uses it before it reads a resume state and after the `stop`s of an
 experiment's end.
 
 When it stops, the datalogger commits as much as it can: it waits up to
 30 s for the reactors' connections to end, writes what they sent as it
-arrives, runs a `PASSIVE` WAL checkpoint and writes the clean-stop mark.
+arrives (everything read so far in one transaction every 50 ms), runs a
+`PASSIVE` WAL checkpoint and writes the clean-stop mark. A second
+`SIGTERM` or `SIGINT` during the stop exits at once (exit code 1),
+without the mark.
 Without that mark at its next open it marks each device with a
 `records_lost` event: uncommitted items of the last run may be missing.
 
@@ -1671,9 +1769,11 @@ the datalogger is down `state` answers `Unavailable` and clients see no
 current values.
 
 **`watch_next`** is a long poll. The manager keeps a window of its last
-20 000 items (event records, history rows, committed marks, `state` items
-with the entries a checkpoint changed, system state, presence notices and
-whether its subscription is up) and nothing per client.
+items, at most 20 000 and 4 MiB (their MessagePack size; one item can
+carry many records or rows): event records, history rows, committed
+marks, `state` items with the entries a checkpoint changed, system
+state, presence notices and whether its subscription is up. It keeps
+nothing per client.
 
 * *The filter* is a set of (device, key prefix); empty means everything.
   `state` items are cut to the keys under a prefix of their device.
@@ -1730,13 +1830,22 @@ start (6.2):
 1. The manager asks the reactor's `lifecycle_state`. For `idle` and a
    device that is a member of the current experiment (which has no
    "ending" mark) it goes on; `loaded` is first sent `stop`; a reactor
-   `running` the current experiment is left alone.
+   `running` the current experiment is left alone once this manager has
+   confirmed its join (after a restart of the manager it confirms it
+   first: `flush`, then `run/joined` in the stored state; a flush that
+   fails is retried; no `run/joined` after a good flush: the join was lost,
+   the reactor is restarted through the supervisor).
 2. It sends the datalogger `flush`, which also commits what the crashed
    process's connections last checkpointed, and reads the device's rows of
-   the `state` table and its `state_commits` row. Without stored state it
-   is a first start (`join` with the member's scripts, `run` with no
-   chunks). A `flush` that fails (datalogger down or busy) is retried with
-   back-off; the reactor stays `idle` meanwhile.
+   the `state` table and its `state_commits` row. Without `run/joined` in
+   the stored state it is a first start (`join` with the member's scripts
+   and the ones to switch on, `run` with no chunks), then the join is
+   confirmed: a `flush`, and `run/joined` in the stored state. A failed
+   confirmation fails the join: the manager restarts the reactor through
+   the supervisor (it comes back `idle`, nothing more is sent) and
+   retries; the next sequence starts afresh unless the join was committed
+   after all. A `flush` that fails before the join (datalogger down or
+   busy) is retried with back-off; the reactor stays `idle` meanwhile.
 3. After a reboot (the stored `run/time_base` names another boot than the
    current one) it adds the key `run/continue_exp`: the experiment time of
    the last commit, plus the wall-clock time since its wall time if the
@@ -1747,7 +1856,7 @@ start (6.2):
    between keys), and `run` with the number of chunks.
 5. `run` sets the time base (8.1) and sends the run keys, restores the
    variables, script fields, timers, last runs and active set, starts the
-   scripts that were active without their activation checks, and sends the
+   scripts that were active (only `lifecycle(started)` runs), and sends the
    state, a `resume` event and a commit checkpoint. If the device is not Ready the run is paused at
    once and continues when it is (6.2); nothing waits for the clock.
 
@@ -1830,12 +1939,14 @@ is not complete is shown for the user to decide.
 | State found | Shown as |
 |---|---|
 | the pointer names an experiment with no end and no "ending" mark | current |
-| an experiment with the "ending" mark and no end, or with an end that the pointer still names | half-ended: `cleanup(finish)` repeats the remaining steps of the end (all repeatable) |
-| a `.tmp` folder, or an experiment with no end that the pointer does not name | half-created: `cleanup(finish)` repeats the steps after the rename (refused while another experiment is current); `cleanup(discard)` deletes it |
+| an experiment with the "ending" mark and no end, or with an end that the pointer still names | half-ended: `end_experiment` again repeats the remaining steps of the end (all repeatable) |
+| a `.tmp` folder, or an experiment with no end that the pointer does not name | half-created: `delete_experiment` deletes it |
 
 A half-ended experiment holds data, so it can only be finished, then
 deleted like any other. Reactors still running a half-ended experiment go
-on until the user finishes it. The manager at its start re-opens the
+on until the user ends it. A create whose `open_experiment` fails at the
+datalogger fails, and the manager clears the pointer again: the folder is
+left half-created, for the user to delete. The manager at its start re-opens the
 current experiment at the datalogger (`open_experiment`, idempotent), and
 the datalogger itself reads the pointer at its start.
 
@@ -2078,7 +2189,7 @@ result as JSON.
 | `POST /experiments`, `POST /experiments/current/end` | `create_experiment`, `end_experiment` |
 | `DELETE /experiments/{folder}` | `delete_experiment` |
 | `PUT /experiments/{folder}/notes` | `set_notes` |
-| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined |
+| `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined; `points` 1 to 10 000 (else 400) |
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |
@@ -2092,7 +2203,7 @@ result as JSON.
 | `GET /stream`, `GET /state` | the live stream and its snapshot, see below |
 
 `{folder}` may be `current`; `{id}` is a device ID. There is no route for
-`cleanup` or `query` (`chibioctl` has them). Errors are JSON,
+`query` (`chibioctl` has it). Errors are JSON,
 `{"error": {"kind", "message", ...}}`, with the fields of the
 `ControlError` and its display text as `message`. HTTP status: 400 for
 invalid values, 403 read-only, 404 unknown, 409 for conflicts with the
@@ -2362,7 +2473,7 @@ senders' input and the subscriptions never wait for the flash.
 
 **Manager**: std mutexes are held only in synchronous sections, never
 across an `await`. `Lifecycle.op` (async; serialises create, end,
-`add_device`, cleanup and delete) < a device's join sequence lock <
+`add_device` and delete) < a device's join sequence lock <
 its join status; the live state's lock is a leaf.
 
 **HAL**: state < executor queue; the bus lock covers one
@@ -2455,7 +2566,7 @@ configuration are the defaults unless noted.
 | `POLL_WAIT` | 2 s | `runtime/host.rs` | `max_wait` of the completion poller |
 | `commit_interval` | 60 s | `chibio-datalogger/src/lib.rs` | the datalogger's commit of all devices |
 | `wal_checkpoint_interval` | 900 s | same | `PASSIVE` WAL checkpoint after the first periodic commit past it |
-| `COMMIT_RETRY` | 1 s | same | retry of a failed commit and of a commit checkpoint |
+| `START_LIMIT` | 10 s | same | the longest a subscription's start may take on the datalogger's `cq-dispatch-ext` (each item at most 5 s without progress); a subscriber that takes longer is dropped and listens again |
 | `STOP_WAIT` | 30 s | same | the datalogger's wait for the reactors' last messages at its stop |
 | `SHUTDOWN_LIFE_WAIT` / `SHUTDOWN_BOUND` / `RELEASE_BOUND` | 10 / 25 / 5 s | `coordinator/mod.rs`, `chibio-control/src/main.rs` | bounded shutdown of a reactor process |
 | `--ping-interval` / `--max-poll-failures` | 5 s / 6 | `chibio-supervisor/src/main.rs` | liveness of the real-time children (HAL, reactors) |
@@ -2509,9 +2620,9 @@ How they fit together:
 | `chibio-web` dies | none, except that manual outputs go off after 10 s | none | systemd restarts it; browsers reconnect by themselves and get a new manual session |
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |
 | `chibio-supervisor` dies | every child shuts down through its parent pipe: the HAL switches off first and the reactors lose power (accepted) | every running reactor pauses with its stored state | systemd restarts the whole stack; the new supervisor starts every process afresh; the manager's ping brings the presence of the reactors and it resumes every member from its stored state |
-| `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
+| `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
-| The database cannot be written (full, I/O error, busy for long) | none | the datalogger retries the commit and raises `datalogger/alert/commit`; its queue grows up to `MAX_HELD_BYTES`, then it stops reading, the senders' live sends close at `EAGAIN` and events beyond their cap are dropped and counted; the stack keeps running and that time's data are lost | reading resumes once a commit makes room |
+| The database cannot be written (full, I/O error, busy for long) | none | each failed commit's events and history rows are lost and `datalogger/alert/commit` is raised; the datalogger never stops reading its senders: the keyed state stays current in memory, and beyond `MAX_HELD_BYTES` new events and history rows are dropped and counted; the stack keeps running and that time's records are lost, marked by `records_lost` events with their counts and `seq` ranges | the first commit that succeeds writes the current state and the `records_lost` events |
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, giving each the experiment time to continue from (a downtime of 0 while the clock is untrusted), with timestamps marked tentative until the clock is confirmed (see "Time") |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
@@ -2549,8 +2660,9 @@ guards the hardware.
 * **User code runs in two places only:** a script thread (real time,
   throttled) or a reactor's `lifecycle` lane (normal priority: `join` and
   `load` compile the scripts and run their top levels, `activate_script`
-  runs the activation check; also `resume`, `run`, `stop` and the
-  deactivations). The lane is the one exception to one priority per
+  runs `lifecycle(check)`; also `resume`, `run`, `stop` and the
+  deactivations; `lifecycle(enabled)` and every other handler run on the
+  script's thread). The lane is the one exception to one priority per
   process: nothing in it is time-critical, safety rests on the HAL's
   leases and TTLs, and legacy ran everything at normal priority. Every
   other real-time thread runs our own code.
@@ -2601,7 +2713,10 @@ guards the hardware.
   non-blocking, each thread on its own connection.
 * `CHIBIO_RT=off` turns all of it off; without the permission (an
   unprivileged process) the refusal is logged once and the process runs
-  at normal priority. The kernel's real-time throttle
+  at normal priority. The same if the limit cannot be installed: an error
+  is logged and the process runs without real-time priorities (the safe
+  direction). An existing hard limit lower than the one wanted is kept
+  (an unprivileged process can't raise it). The kernel's real-time throttle
   (`sched_rt_runtime_us`) stays, so sshd and the way out stay alive.
 
 ---
@@ -2628,7 +2743,7 @@ convergence, the device test and the fault campaign. What is not tested yet is l
 | Reactor runtime | scripts → store → adapters → HAL core → simulator: lifecycle (join, resume, run, stop), activation, failures, resume after a crash, manual sessions, the data stream the reactor sends | in-process, virtual clock; a dropped `Coordinator` behaves like a crash | `chibio-control/src/coordinator/tests/`, `runtime/tests/` |
 | Command queue | round trips, deadlines, error mapping, `EAGAIN` on each side, hello mismatches, reconnects, message sizes (normal messages below 4 KiB, list splitting, `wait_events` filling), latency, a soak; the allocator livelock on one CPU (device only) | fake services over real sockets | `crates/chibio-cq/tests/` |
 | Datalogger | the data stream (versions, checkpoints, `Reset`, `flush`), commits and crashes in the middle of them, the subscription | the real datalogger over the command queue, with senders in the test | `crates/chibio-datalogger/src/tests.rs`, `tests/cq.rs` |
-| Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, `cleanup`), joins and resumes from presence notices, the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
+| Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, delete), joins and resumes from presence notices, the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
 | Web | every route, the stream protocol, manual sessions, the lanes | the web service in front of the real manager and datalogger, with fake reactors and a fake supervisor | `crates/chibio-web/tests/` |
 | Full stack | the real binaries (supervisor, HAL on the simulator, datalogger, manager, reactors) as processes: kill −9 of a reactor process, the HAL and the supervisor (the children exit through the parent pipe, the stack comes back and the runs resume); the manager learning the reactors from presence notices; clean restart; end and export; clock trust; pointer repair | `chibio-supervisor --backend sim` | `crates/chibio-supervisor/tests/full_stack.rs` |
 | Corner cases and faults | the standard scripts in corner cases; bus, sensor and actuator faults, stopped and killed processes, random mixes of them ([FAULT-TEST-PLAN.md](FAULT-TEST-PLAN.md)) | scenarios with continuously checked invariants, in-process on the simulator or with the real binaries | `crates/chibio-testkit/tests/` |
@@ -2697,7 +2812,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | CSV only as an export | The stored form keeps types, events and the tentative marks of wall times; CSV is derived on demand |
 | After a restart with an untrusted clock: resume at once, assume a zero gap, mark timestamps tentative, correct them later | A culture must not wait for a network time server. Control uses monotonic time; only the timestamps need the wall clock, and they can be corrected when it is known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
-| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, activation checks) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
+| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |
 | A thermal interlock and an actuator envelope in the HAL | Protection of the hardware and the cultures must not depend on any script being right. |
 | Control loops and device handling stay close to the legacy program, including its quirks | The quirks very often fix a real hardware issue. Suspected improvements are collected ([todos.md](todos.md)) rather than applied silently |

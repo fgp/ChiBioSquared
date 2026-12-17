@@ -379,3 +379,26 @@ fn moves_and_duplicates_on_virtual_time() {
         SlotContent::Empty
     );
 }
+
+/// At most `MAX_ACTIVE_FAULTS` (16) injected faults at a time: the 17th is
+/// refused and nothing changes; after a clear there is room again.
+#[test]
+fn a_17th_fault_is_refused() {
+    use chibio_api::backend::TempSensor;
+    use chibio_api::fault::{FaultKind, FaultSpec, FaultTarget, SensorFault};
+    use chibio_api::limits::MAX_ACTIVE_FAULTS;
+    let r = VRig::new();
+    let spec = |v: f64| {
+        FaultSpec::new(
+            FaultTarget::Device { device: id(ID0) },
+            FaultKind::Sensor { sensor: TempSensor::Ir, fault: SensorFault::Fixed { value: v } },
+        )
+    };
+    assert_eq!(MAX_ACTIVE_FAULTS, 16);
+    let ids: Vec<_> = (0..MAX_ACTIVE_FAULTS).map(|i| r.hal.fault_inject(spec(30.0 + i as f64)).unwrap()).collect();
+    assert!(matches!(r.hal.fault_inject(spec(50.0)), Err(HalError::InvalidArgument { .. })));
+    assert_eq!(r.hal.fault_list().unwrap().len(), MAX_ACTIVE_FAULTS);
+    assert_eq!(r.hal.fault_clear(Some(ids[0])).unwrap(), 1);
+    r.hal.fault_inject(spec(50.0)).unwrap();
+    assert_eq!(r.hal.fault_list().unwrap().len(), MAX_ACTIVE_FAULTS);
+}

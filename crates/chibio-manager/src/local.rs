@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chibio_api::control::{
-    CleanupAction, ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
+    ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
     ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, HistoryCursor, HistoryPage,
     HistoryQuery, LibraryScript, MemberSpec, PingInfo, Presence, QueryResult, RecordPage, RecordQuery, RunConfig,
     ScriptHash, ScriptInfo, SysConfig,
@@ -189,10 +189,6 @@ impl Local {
 
     pub async fn add_device(&self, _d: MonoNs, member: MemberSpec) -> ControlResult<()> {
         self.lifecycle.add_device(member).await
-    }
-
-    pub async fn cleanup(&self, d: MonoNs, experiment: String, action: CleanupAction) -> ControlResult<ExperimentInfo> {
-        self.lifecycle.cleanup(experiment, action, d).await
     }
 
     pub async fn delete_experiment(&self, _d: MonoNs, experiment: String) -> ControlResult<()> {

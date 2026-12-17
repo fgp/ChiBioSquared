@@ -100,7 +100,7 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     }
     h.run(&[(
         "z",
-        r#"own(["led_d"]); on(every(100.0), "handle_tick"); on(after(50.0), "handle_pulse");
+        r#"own(["led_d"]); on(every(100.0), "handle_tick"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(50.0), "handle_pulse"); }
            fn handle_tick(info) { emit("undeclared"); }
            fn handle_pulse(info) { pulse("led_d", 0.1, 1.0, #{ done: "lit" }); }"#,
     )]);
@@ -108,7 +108,7 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     let e = h.errors("z");
     assert!(e.len() == 2 && e[0].contains("'undeclared' is not declared") && e[1].contains("'lit' is not declared"), "{e:?}");
     let h = harness();
-    h.run(&[("v", r#"on(after(1.0), "h"); fn h(info) { declare_event("x"); }"#)]);
+    h.run(&[("v", r#"on(lifecycle(started), "h"); fn h(info) { declare_event("x"); }"#)]);
     h.adv(2.0);
     assert!(h.errors("v")[0].contains("top level"), "{:?}", h.errors("v"));
 }
@@ -130,7 +130,7 @@ fn pending_events_are_lost_at_a_restart() {
     let h = harness();
     h.load(&[("src", SRC), ("sub", SUB)]).unwrap();
     h.host
-        .start(StartOptions { t_exp: 30.0, restore: Some(snap) })
+        .start(StartOptions { t_exp: 30.0, restore: Some(snap), paused: false })
         .unwrap();
     h.settle();
     h.adv(1.0);
@@ -147,7 +147,7 @@ const ARGS: &str = r#"
 declare_event("full");
 declare_event("empty");
 declare_event("late");
-on(after(0.0), "handle_start");
+on(lifecycle(started), "handle_start");
 on(event("src.full"), "handle_full");
 on(event("src.full"), "handle_plain");
 on(event("src.full"), "handle_one");
@@ -193,7 +193,7 @@ fn events_and_one_shots_carry_arguments() {
 fn event_arguments_reach_other_scripts() {
     let h = harness();
     h.load(&[
-        ("src", r#"declare_event("x"); on(after(1.0), "fire"); fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
+        ("src", r#"declare_event("x"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
         ("sub", r#"on(event("src.x"), "got"); state.od = 0.0; fn got(info, m) { state.od = m.od; }"#),
     ])
     .unwrap();
@@ -224,8 +224,8 @@ fn event_arguments_are_checked() {
     // At the top level there are no arguments, and a handler takes at most 4.
     for (src, want) in [
         (r#"on(after(1.0), "a", 5); fn a(info, d) {}"#, "only allowed in a handler"),
-        (r#"on(after(1.0), "a"); fn a(info, p, q, r, s, t) {}"#, "must take the parameter info"),
-        (r#"on(after(1.0), "a"); fn a() {}"#, "must take the parameter info"),
+        (r#"on(every(1.0), "a"); fn a(info, p, q, r, s, t) {}"#, "must take the parameter info"),
+        (r#"on(every(1.0), "a"); fn a() {}"#, "must take the parameter info"),
     ] {
         let e = harness().load(&[("t", src)]).unwrap_err();
         assert!(format!("{e:?}").contains(want), "{e:?}");
@@ -240,7 +240,7 @@ fn time_stands_still_during_a_run() {
     let h = harness_with(limits);
     h.run(&[(
         "t",
-        r#"declare_event("x"); on(after(1.0), "run"); on(event("t.x"), "x"); state.log = [];
+        r#"declare_event("x"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "run"); } on(event("t.x"), "x"); state.log = [];
            fn run(info) {
                let a = now();
                test_block(5.0);
@@ -277,8 +277,8 @@ fn a_write_of_a_variable_is_an_event() {
                export("x", #{ default: 0.0, direction: "bidirectional" });
                export("y", #{ default: 0.0 });
                export("o", #{ direction: "input", default: "a" });
-               on(after(1.0), "handle_one");
-               on(after(2.0), "handle_fail");
+               on(lifecycle(started), "kickoff");
+               fn kickoff(info) { on(after(1.0), "handle_one"); on(after(2.0), "handle_fail"); }
                fn handle_one(info)  { src.x = 2; src.y = 1.0; hw.stir.level = 0.5; }
                fn handle_fail(info) { src.x = 3.0; throw "x"; }"#,
         ),
@@ -324,7 +324,7 @@ fn a_measurement_updates_its_variables() {
     let h = harness();
     h.run(&[(
         "t",
-        r#"on(updated("hw.temp.ir"), "handle_ir"); on(after(1.0), "fire"); state.v = 0.0;
+        r#"on(updated("hw.temp.ir"), "handle_ir"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } state.v = 0.0;
            fn fire(info) { measure(#{ temperatures: true }, "handle_t"); }
            fn handle_t(info, result) {}
            fn handle_ir(info, value) { state.v = value; }"#,
