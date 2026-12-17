@@ -45,7 +45,7 @@ fn t11_long_job_with_steady_progress_is_not_stuck() {
         // Wait until the job is well past the threshold, then check.
         // (The health shows an executor's operation only while it is stuck.)
         std::thread::sleep(ms(1000));
-        let health = r.hal.health(None).unwrap();
+        let health = r.hal.health().unwrap();
         assert!(health.slots.iter().all(|s| s.stuck.is_none()), "{:?}", health.slots);
         assert!(health.watchdog.as_ref().unwrap().kicking);
         let res = h.join().unwrap();
@@ -64,7 +64,7 @@ fn t11_single_hung_call_is_still_stuck() {
     std::thread::scope(|s| {
         let h = s.spawn(|| rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None));
         assert!(
-            eventually(Duration::from_secs(5), || !r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking),
+            eventually(Duration::from_secs(5), || !r.hal.health().unwrap().watchdog.as_ref().unwrap().kicking),
             "a hung call must stop the watchdog"
         );
         let _ = h.join().unwrap();

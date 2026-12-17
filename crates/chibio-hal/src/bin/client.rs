@@ -152,17 +152,7 @@ fn main() -> Result<()> {
     let e = |e: chibio_api::hal::HalError| anyhow::anyhow!("{e}");
     match cli.cmd {
         Cmd::Devices => show(&client.devices().map_err(e)?),
-        Cmd::Health => {
-            let mut from = None;
-            loop {
-                let page = client.health(from).map_err(e)?;
-                show(&page)?;
-                match page.next {
-                    Some(s) => from = Some(s),
-                    None => return Ok(()),
-                }
-            }
-        }
+        Cmd::Health => show(&client.health().map_err(e)?),
         Cmd::InfoHal => show(&client.hal_info().map_err(e)?),
         Cmd::Scan => show(&client.scan().map_err(e)?),
         Cmd::Info { device } => show(&client.device(&resolve(&client, &device)?).info().map_err(e)?),

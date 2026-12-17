@@ -91,14 +91,10 @@ fn devices_scan_health_and_reads() {
     assert_eq!(m0.device_id.as_str(), "49163623021729157794");
     assert_eq!(ready(&client, Slot::M2).device_id.as_str(), "12296622731729157794");
 
-    let health = client.health(None).unwrap();
+    let health = client.health().unwrap();
     assert!(health.healthy);
     assert!(health.bus.is_some() && health.watchdog.is_some());
-    assert_eq!(health.slots.len(), 8, "all slots on the first page");
-    assert_eq!(health.next, None);
-    let page = client.health(Some(Slot::M5)).unwrap();
-    assert_eq!(page.slots.iter().map(|s| s.slot).collect::<Vec<_>>(), [Slot::M5, Slot::M6, Slot::M7]);
-    assert!(page.bus.is_none() && page.watchdog.is_none(), "bus and watchdog on the first page only");
+    assert_eq!(health.slots.len(), 8);
     let info = client.hal_info().unwrap();
     assert_eq!(info.backend, chibio_api::hal::BackendKind::Sim);
     assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
@@ -256,7 +252,7 @@ fn a_jammed_slot_is_quarantined_and_reprobed() {
     assert!(matches!(info.state, ReactorState::Faulted { reason: FaultReason::BusJam { .. } }), "{:?}", info.state);
     // M0 is not affected and the watchdog keeps running.
     assert!(client.device(&m0).read_temperatures().is_ok());
-    assert!(client.health(None).unwrap().watchdog.unwrap().kicking);
+    assert!(client.health().unwrap().watchdog.unwrap().kicking);
     // Unjam, re-probe by hand.
     sim.set_bus_jam(Slot::M2, false);
     let st = client.reprobe_slot(Slot::M2).unwrap();

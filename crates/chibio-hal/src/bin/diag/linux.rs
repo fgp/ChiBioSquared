@@ -507,7 +507,7 @@ fn core_test(be: Arc<RealBackend>, slot: Slot) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("HalCore::start: {e}"))?;
     println!("core started in {:.2} s", t0.elapsed().as_secs_f64());
     let res = (|| -> Result<()> {
-        let health = core.health(None).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let health = core.health().map_err(|e| anyhow::anyhow!("{e}"))?;
         println!("health: healthy={} bus={:?} watchdog={:?}", health.healthy, health.bus.map(|b| b.state), health.watchdog);
         let devices = core.devices().map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut target = None;
@@ -598,7 +598,7 @@ fn core_test(be: Arc<RealBackend>, slot: Slot) -> Result<()> {
             bail!("heater TTL not honoured in time: {off_seen:?}");
         }
         r.release(lease).map_err(e)?;
-        println!("health: {:?}", core.health(None).map(|h| (h.healthy, h.bus)));
+        println!("health: {:?}", core.health().map(|h| (h.healthy, h.bus)));
         Ok(())
     })();
     core.shutdown();

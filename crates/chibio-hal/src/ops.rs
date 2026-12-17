@@ -80,8 +80,8 @@ impl<B: Backend> Ops for HalServer<B> {
         let Ok((d, reply)) = deadline(&call, reply) else { return };
         self.core.scan_then(d, done(reply));
     }
-    fn health(&self, call: Call<health::Request>, reply: R<HalHealth>) {
-        send(reply, self.core.health(call.args.from));
+    fn health(&self, _call: Call<health::Request>, reply: R<HalHealth>) {
+        send(reply, self.core.health());
     }
     fn hal_info(&self, _call: Call<hal_info::Request>, reply: R<HalInfo>) {
         send(reply, self.core.hal_info());

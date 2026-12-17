@@ -372,7 +372,7 @@ fn mux_deaf_for_good_stops_the_watchdog() {
         })
     };
     assert!(stopped, "the watchdog kept toggling with an unusable bus");
-    assert!(!c.core.health(None).unwrap().healthy);
+    assert!(!c.core.health().unwrap().healthy);
     c.core.shutdown();
 }
 

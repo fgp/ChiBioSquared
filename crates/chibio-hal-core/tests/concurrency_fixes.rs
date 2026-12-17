@@ -20,7 +20,7 @@ fn one() -> Rig {
 }
 
 fn content(r: &Rig, s: Slot) -> SlotContent {
-    r.hal.health(None).unwrap().slots.into_iter().find(|x| x.slot == s).unwrap().content
+    r.hal.health().unwrap().slots.into_iter().find(|x| x.slot == s).unwrap().content
 }
 
 fn n_calls(r: &Rig, from: usize, f: impl Fn(&Call) -> bool) -> usize {
@@ -132,7 +132,7 @@ fn c11_write_completing_during_the_pause_is_not_recorded() {
     std::thread::scope(|s| {
         let h = s.spawn(|| rx.set_outputs(g.lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(Duration::from_secs(5))));
         assert!(
-            eventually(Duration::from_secs(5), || !r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking),
+            eventually(Duration::from_secs(5), || !r.hal.health().unwrap().watchdog.as_ref().unwrap().kicking),
             "the stuck executor should stop the watchdog"
         );
         let _ = h.join().unwrap();
@@ -156,7 +156,7 @@ fn c11_all_off_during_the_pause_does_not_claim_success() {
     r.w().r(Slot::M0).slow_heat_write = Some(SLOW_WRITE);
     std::thread::scope(|s| {
         let h = s.spawn(|| rx.set_outputs(g.lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(Duration::from_secs(5))));
-        assert!(eventually(Duration::from_secs(5), || !r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking));
+        assert!(eventually(Duration::from_secs(5), || !r.hal.health().unwrap().watchdog.as_ref().unwrap().kicking));
         let a = r.hal.all_off(&id(ID0));
         assert!(matches!(a, Err(HalError::Unavailable { .. })), "all_off: {a:?}");
         let e = r.hal.all_off_everywhere();
