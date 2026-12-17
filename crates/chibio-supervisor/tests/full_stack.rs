@@ -20,8 +20,9 @@
 //!   killed (`presence_ping` at its start) and after a reactor restart; a
 //!   hung manager (`SIGSTOP`) is found by its `ping` and replaced.
 //! * `a_restart_leaves_no_unmarked_gap_in_the_records`: after kill -9 of
-//!   the supervisor and after a clean restart, every gap in the stored
-//!   records is covered by a `records_lost` marker (invariant V9).
+//!   the supervisor and after a clean restart, the stored records have no
+//!   gap in `seq` (invariant V9; lost items are marked by `records_lost`
+//!   events, which have a `seq` of their own).
 //! * `a_reactor_killed_after_a_checkpoint_resumes_its_state`: with the
 //!   periodic commit long ago, a reactor killed right after a checkpoint
 //!   with a change resumes the changed state (soak finding, WP13b3).
@@ -841,8 +842,8 @@ fn kill_tests() {
 }
 
 /// Device finding (h0-kill-supervisor, invariant V9): after a restart of
-/// the stack, every gap in a device's stored records is covered by a
-/// `records_lost` marker. Checked after kill -9 of the supervisor (the
+/// the stack, a device's stored records have no gap in `seq` (the
+/// datalogger numbers them). Checked after kill -9 of the supervisor (the
 /// children stop through the parent pipe) and after a clean restart.
 #[test]
 fn a_restart_leaves_no_unmarked_gap_in_the_records() {
@@ -870,8 +871,7 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
     wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
     probe_advances(&r0, 3, "M0's probe");
 
-    // Every record follows the one before it, or a records_lost marker
-    // accounts for the gap.
+    // Every record follows the one before it.
     let check = |st: &Stack, what: &str, resumes: usize| {
         let recs = wait_for("the resume committed", Duration::from_secs(10), || {
             let r = all_records(st, &m0);
@@ -883,12 +883,12 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
                 let listing: Vec<String> = recs.iter().map(|r| format!("{} {:?}", r.seq, r.body)).collect();
                 assert!(
                     r.seq == p + 1,
-                    "{what}: record seq {} follows {p} without a records_lost marker:\n{}",
+                    "{what}: record seq {} follows {p}:\n{}",
                     r.seq,
                     listing.join("\n")
                 );
             }
-            prev = Some(chibio_api::data::RecordsLost::covered_by(r));
+            prev = Some(r.seq);
         }
     };
 

@@ -554,7 +554,7 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | V6 | after deactivate / `all-off` / end: the script's outputs are 0 within 2 s (clean) or lease/TTL (crash) | all |
 | V7 | no `script_error`, error log or involuntary `script_deactivated` (anything but `user`, `self`, `experiment_end`) unless the scenario allows it | all |
 | V8 | exported values finite and inside their declared ranges; `chemostat.pump1_rate` ∈ [0, 5] ml/min in turbidostat | all |
-| V9 | records: `seq` strictly increasing, gaps only after a `records_lost` marker that covers them, experiment time monotonic | all |
+| V9 | records: `seq` without gaps (the datalogger numbers what it stores; lost items are marked by `records_lost` events), experiment time monotonic | all |
 | V10 | after the last fault clears: run `Joined`, cycle period back to 60 s within 3 periods, `thermalized` again within 15 min, lease count back to baseline | all |
 | V11 | no process restarts, zombies or pid changes other than the scenario's; RSS growth < 5 MB over the scenario | T2/T3 |
 | V12 | healthy HAL ⇒ watchdog kicks advance ≈ 5/s; `healthy == false` ⇒ kicks stop | T2/T3 |

@@ -972,12 +972,6 @@ impl ScriptHost {
         Ok(())
     }
 
-    /// Every loaded script's committed `state` (the state publisher).
-    pub fn script_states(&self) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
-        let g = lock(&self.inner);
-        g.slots.iter().map(|s| (s.info.name.clone(), lock(&s.ctx.state).committed_json())).collect()
-    }
-
     /// What the keyed view holds of the runtime, as [`RestoreData`] (tests:
     /// a restart): committed states (never a working copy), the `every`
     /// timers of the active scripts, the last runs and the store's persisted

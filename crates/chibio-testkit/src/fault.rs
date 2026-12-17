@@ -140,22 +140,6 @@ impl Fault {
         Fault::engine(spec::FaultKind::AppliedButFailed { only })
     }
 
-    /// The thermometer reads the true value plus `delta` (S3).
-    pub fn sensor_offset(sensor: TempSensor, delta: f64) -> Fault {
-        Fault::engine(spec::FaultKind::Sensor {
-            sensor,
-            fault: spec::SensorFault::Offset { delta },
-        })
-    }
-
-    /// The thermometer reads the true value plus Gaussian noise (S3).
-    pub fn sensor_noise(sensor: TempSensor, sd: f64) -> Fault {
-        Fault::engine(spec::FaultKind::Sensor {
-            sensor,
-            fault: spec::SensorFault::Noise { sd },
-        })
-    }
-
     /// The spectrometer's counts are multiplied by `factor` (S6).
     pub fn spectrum_scale(factor: f64) -> Fault {
         Fault::engine(spec::FaultKind::Spectrum {

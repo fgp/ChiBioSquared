@@ -14,9 +14,9 @@
 //! into messages below `MAX_MESSAGE` is in `chibio-cq` (`batch`).
 //!
 //! Choices where the design leaves a field type open:
-//! * values are [`PlainValue`] (a new type: phase A's `vars::Value` holds
+//! * values are [`PlainValue`] (a type of its own: `vars::Value` holds
 //!   scalars only and is matched exhaustively by its callers);
-//! * event `data` is JSON (`serde_json::Value`), as in phase A's records;
+//! * event `data` is JSON (`serde_json::Value`), as in the stored records;
 //! * monotonic times (`t_mono`) are raw `CLOCK_MONOTONIC` nanoseconds
 //!   (`i64`, like the cq header's deadline); wall times are [`EpochMs`];
 //!   `boot_id` is the kernel's boot ID as a string;
@@ -393,7 +393,7 @@ pub struct Meta {
     /// `status/` keys (any plain data).
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub ty: Option<VarType>,
-    /// Who writes a variable: phase A's [`VarKind`] (`raw`, `raw_config`,
+    /// Who writes a variable: its [`VarKind`] (`raw`, `raw_config`,
     /// `sensor`, `info`, `input`, `output`, `bidirectional`, `event`).
     /// `set_value` refuses `raw` and `raw_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,7 +658,7 @@ impl EventRecord {
     }
 }
 
-/// The `data` of a phase B `records_lost` event (source [`SOURCE_REACTOR`]
+/// The `data` of a `records_lost` event (source [`SOURCE_REACTOR`]
 /// or [`SOURCE_DATALOGGER`]): how many were lost, if known, and the time
 /// range, if known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

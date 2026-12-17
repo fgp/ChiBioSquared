@@ -33,10 +33,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     /// Strictly increasing within the stream (per experiment and device),
-    /// starting at 1, never duplicated. It may have gaps: records that were
-    /// produced but lost on the way to the database. Every gap starts with a
-    /// [`events::RECORDS_LOST`] event whose own `seq` is the first missing one
-    /// ([`RecordsLost`]). Readers must not assume contiguity.
+    /// starting at 1, never duplicated; the datalogger numbers what it
+    /// stores. Items lost before they were stored (dropped by a sender, or
+    /// not committed by a datalogger that died) have no `seq`: an
+    /// [`events::RECORDS_LOST`] event says so.
     pub seq: u64,
     /// The kind and its payload; serialised flattened, with `"kind"` as tag.
     #[serde(flatten)]
@@ -134,76 +134,12 @@ pub mod events {
     /// Stands in for a record the database cannot store (a non-finite
     /// number), with the same `seq` (`data`: error).
     pub const RECORD_DROPPED: &str = "record_dropped";
-    /// Records were lost before they reached the database: a gap in `seq`
-    /// (`data`: [`RecordsLost`](super::RecordsLost); `source`:
-    /// [`SOURCE_DATALOGGER`](super::SOURCE_DATALOGGER)). Its own `seq` is the
-    /// first missing one.
+    /// Events were dropped by their sender, or a datalogger that died lost
+    /// what it had not committed (`data`:
+    /// [`RecordsLostData`](crate::stream::RecordsLostData); `source`:
+    /// [`SOURCE_REACTOR`](crate::stream::SOURCE_REACTOR) or
+    /// [`SOURCE_DATALOGGER`](crate::stream::SOURCE_DATALOGGER)).
     pub const RECORDS_LOST: &str = "records_lost";
-}
-
-/// `source` of the records the datalogger writes itself (the
-/// [`events::RECORDS_LOST`] markers).
-pub const SOURCE_DATALOGGER: &str = "datalogger";
-
-/// Why records were lost ([`RecordsLost::reason`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordsLostReason {
-    /// The datalogger restarted and lost what it had not committed yet: the
-    /// first gap of a device after the datalogger's start.
-    DataloggerRestart,
-    /// The datalogger was not reachable (or too slow) and the reactor dropped
-    /// records it could not send: a later gap while the datalogger runs.
-    DataloggerUnreachable,
-    /// Found by the database writer itself, without an explanation.
-    Unknown,
-}
-
-/// The `data` of a [`events::RECORDS_LOST`] event: the records `from..=to`
-/// (both inclusive) never reached the database. The event itself carries
-/// `seq = from`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordsLost {
-    pub from: u64,
-    pub to: u64,
-    pub reason: RecordsLostReason,
-}
-
-impl RecordsLost {
-    /// The marker record of this gap. It takes its times, segment and slot
-    /// from `next`, the record that revealed the gap (so experiment time
-    /// stays monotonic in the stream).
-    pub fn marker(&self, next: &Record) -> Record {
-        Record {
-            seq: self.from,
-            body: RecordBody::Event {
-                event: events::RECORDS_LOST.into(),
-                data: serde_json::to_value(self).unwrap_or(serde_json::Value::Null),
-            },
-            source: SOURCE_DATALOGGER.into(),
-            slot: next.slot,
-            t_wall: next.t_wall,
-            t_exp: next.t_exp,
-            t_tentative: next.t_tentative,
-            segment: next.segment,
-        }
-    }
-
-    /// The gap a record marks, if it is a `records_lost` marker.
-    pub fn of(r: &Record) -> Option<RecordsLost> {
-        match &r.body {
-            RecordBody::Event { event, data } if event == events::RECORDS_LOST => {
-                serde_json::from_value(data.clone()).ok()
-            }
-            _ => None,
-        }
-    }
-
-    /// The last `seq` a record accounts for: `to` of a marker, else its own
-    /// `seq`. The next record of the stream has a higher `seq`.
-    pub fn covered_by(r: &Record) -> u64 {
-        RecordsLost::of(r).map_or(r.seq, |g| g.to.max(r.seq))
-    }
 }
 
 /// A timer of a script, persisted so `info.dt` / `info.missed` survive restarts.
