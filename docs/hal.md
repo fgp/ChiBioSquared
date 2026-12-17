@@ -429,6 +429,11 @@ must be re-applied (section 7.4).
   (section 4.3); the call returns after the first step.
 * If a write fails part-way, the outputs written before it stay applied and
   the failed one is retried towards its desired value by the safety pass.
+  A switch-off is never dropped: every level-0 item that was not applied
+  (the failed one and those after it) becomes off in the bookkeeping
+  anyway, so the safety pass retries the 0 and never re-writes the old
+  level; the call still fails. The same holds for `run_pump` with
+  duration 0.
 
 `Temperatures`: `internal`, `external`, `ir` (each `None` if that sensor
 failed) and `ir_glitch`. An IR reading above 100 °C is discarded and the

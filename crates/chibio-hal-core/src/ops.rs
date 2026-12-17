@@ -338,7 +338,8 @@ impl<B: Backend> ReactorHandle<B> {
                 // then the heater write must not be recorded; safing it makes the next pass write 0.
                 let mut heat_blocked = None;
                 let mut spinning = false;
-                for mut p in plan.into_iter().take(applied) {
+                let unapplied = plan.split_off(applied);
+                for mut p in plan.into_iter() {
                     // A new spin-up: its first step starts when the kick
                     // write returned, not when the request arrived.
                     if let (Some(sp), Some(t), Some(_)) = (&mut p.spinup, p.written_at, p.write) {
@@ -378,6 +379,13 @@ impl<B: Backend> ReactorHandle<B> {
                 }
                 if err.is_some() {
                     d.dirty.insert(Resource::Output(levels[applied].output));
+                    // A switch-off is never dropped: every off item that was
+                    // not applied (the failed write, and those after it)
+                    // becomes off in the bookkeeping, so the safety pass
+                    // retries the 0 instead of re-writing the old level.
+                    for p in unapplied.iter().filter(|p| p.level <= 0.0) {
+                        d.safe_resource(Resource::Output(p.output), CompletionReason::Stopped);
+                    }
                 }
                 if spinning {
                     inner.wake.raise();
@@ -453,7 +461,14 @@ impl<B: Backend> ReactorHandle<B> {
                 requested: duration,
                 started: t_on,
             });
-            if r.is_ok() && d.is_ready() && !paused && d.live_lease(lease, now).is_ok() {
+            let bookable = d.is_ready() && !paused && d.live_lease(lease, now).is_ok();
+            if r.is_err() && duration.is_zero() && bookable {
+                // A switch-off is never dropped: the run ends in the
+                // bookkeeping although the write failed, so the safety pass
+                // (dirty below) retries the off instead of the old drive.
+                d.retire_pump(pump, CompletionReason::Stopped);
+            }
+            if r.is_ok() && bookable {
                 if duration.is_zero() {
                     d.retire_pump(pump, CompletionReason::Stopped);
                 } else {
