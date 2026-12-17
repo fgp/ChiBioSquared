@@ -312,7 +312,10 @@ resume should start at once with tentative times and settle the downtime,
 the experiment time and the segment's times when the clock becomes
 trusted, or at the latest before the next shutdown. Rethink the approach
 to time as a whole (with "Clock discrepancy in the data" and "One
-experiment-time clock instead of two"). (Final review D26, B4 and
+experiment-time clock instead of two"). The supervisor's decision whether to
+trust the clock belongs to the same rethink: it takes the newest commit
+time from file modification times, which may have been written under an
+untrusted clock (final review, correctness item 11). (Final review D26, B4 and
 correctness finding 8, 2026-12-17.)
 
 ### Clock discrepancy in the data
