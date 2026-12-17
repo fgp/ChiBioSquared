@@ -1,10 +1,12 @@
 # Release: the Debian package for the device (docs/DEVELOPMENT.md, "Debian
 # package").
 #
-# * A pushed tag v<version> (the [workspace.package] version of Cargo.toml,
-#   e.g. v0.9.0-alpha.1): builds chibiosq_<debian version>_armhf.deb, runs
-#   lintian, and attaches the .deb to the GitHub release of the tag (created
-#   if missing; a pre-release when the version has a pre-release part).
+# * A published GitHub release whose tag is v<version> (the
+#   [workspace.package] version of Cargo.toml, e.g. v0.9.0-alpha.1; created
+#   in the web interface or with gh release create, a pre-release too; a
+#   draft only once it is published): builds chibiosq_<debian version>_armhf.deb
+#   from the tag, runs lintian, and attaches the .deb to that release.
+#   Releases with other tags (e.g. base-<N>, docs/DEVELOPMENT.md) are ignored.
 # * workflow_dispatch: the same build and lintian on the chosen branch, the
 #   .deb as a workflow artifact only (no release).
 #
@@ -12,8 +14,8 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 env:
@@ -25,6 +27,7 @@ env:
 
 jobs:
   deb:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,11 +48,13 @@ jobs:
           echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
       - name: Version
         id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           cargo_version=$(awk '/^\[/ { p = ($0 == "[workspace.package]") } p && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }' Cargo.toml)
           echo "cargo=$cargo_version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$cargo_version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo_version (expected v$cargo_version)"
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$TAG" != "v$cargo_version" ]; then
+            echo "::error::tag $TAG does not match the workspace version $cargo_version (expected v$cargo_version)"
             exit 1
           fi
       - name: Build the package
@@ -72,17 +77,17 @@ jobs:
           path: ${{ steps.deb.outputs.path }}
           if-no-files-found: error
       - name: Attach to the GitHub release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.release.tag_name }}
           DEB: ${{ steps.deb.outputs.path }}
-          CARGO_VERSION: ${{ steps.version.outputs.cargo }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            pre=()
-            case "$CARGO_VERSION" in *-*) pre=(--prerelease) ;; esac
-            gh release create "$TAG" --verify-tag "${pre[@]}" --title "$TAG" \
-              --notes "Debian package for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)."
-          fi
           gh release upload "$TAG" "$DEB" --clobber
+          # How to install it: a note in the release text, once.
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"Debian package"*) ;; *)
+            gh release edit "$TAG" --notes "$body
+
+          Debian package $(basename "$DEB") for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)." ;;
+          esac
