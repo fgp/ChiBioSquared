@@ -61,7 +61,7 @@ deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, 
                         build-deb.sh and debian/ (the Debian package)
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 .github/workflows/      ci.yml (clippy, tests, smoke test), release.yml (the
-                        Debian package on a tag v*)
+                        Debian package for a published release v*)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
                         openissues, todos, legacy-architecture,
@@ -174,18 +174,22 @@ header; in short:
   commit).
 * About 8 MB as a .deb, 34 MB installed.
 
-**Releases** (`.github/workflows/release.yml`): pushing a tag `v<version>`
-(exactly the workspace version, e.g. `v0.9.0-alpha.1`; the workflow fails
-otherwise) builds the package on an Ubuntu runner (cargo-zigbuild and zig
-from PyPI, the versions pinned in the workflow), runs lintian (errors fail,
-warnings are shown) and attaches the `.deb` to the GitHub release of the tag,
-creating it if missing (as a pre-release when the version has a pre-release
-part). Run it by hand (Actions, "Release", "Run workflow") to get the
-package of a branch as a workflow artifact, without a release. The tests
-run in `ci.yml`, which also runs on the tag.
+**Releases** (`.github/workflows/release.yml`): publishing a GitHub release
+whose tag is `v<version>` (exactly the workspace version, e.g.
+`v0.9.0-alpha.1`; the workflow fails otherwise) builds the package from that
+tag on an Ubuntu runner (cargo-zigbuild and zig from PyPI, the versions
+pinned in the workflow), runs lintian (errors fail, warnings are shown) and
+attaches the `.deb` to the release, with an install note in its text.
+Releases with other tags (`base-<N>`) are ignored; a draft counts only once
+it is published. Run it by hand (Actions, "Release", "Run workflow") to get
+the package of a branch as a workflow artifact, without a release. The
+tests run in `ci.yml`.
 
-To release: bump the version in `Cargo.toml` on master, commit, then
-`git tag v<version> && git push origin v<version>`.
+To release: bump the version in `Cargo.toml` on master, commit, then create
+the release (a pre-release for a version with a pre-release part), e.g.
+`git tag v<version> && git push origin v<version>` and
+`gh release create v<version> --verify-tag [--prerelease] --notes "..."`, or
+in the web interface.
 
 ## OS image
 
@@ -289,9 +293,11 @@ gh release create base-<N> --verify-tag --prerelease --latest=false \
 Then record its name, sha256 and URL in `deploy/base-image.txt` and commit.
 
 **Release workflow**: the job `image` in `.github/workflows/release.yml` runs
-`build-image.sh` on the job `deb`'s package (downloading the recorded base)
-and attaches the image to the release, with a note on the kernel's source in
-the release text. The image (about 150 MB) is within GitHub's 2 GiB limit per
+after the job `deb`, only for a final release (a tag `v<version>` without
+`-alpha`, `-beta` or `-rc`): `build-image.sh` on the job's package
+(downloading the recorded base), the image attached to the release with a
+note on the kernel's source in the release text. Pre-releases get the `.deb`
+only. The image (about 150 MB) is within GitHub's 2 GiB limit per
 release asset.
 
 ## Running tests on the device
