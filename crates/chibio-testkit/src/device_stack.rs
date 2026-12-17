@@ -535,10 +535,11 @@ impl StackDeviceRig {
             history_s: keep_data.then_some(3600.0),
             ..StackOptions::default()
         };
-        // The killed reactor process loses its last records, and the memory baseline. And as
-        // in chaos.rs: while a reactor does not answer, outputs and pumps stay on for longer,
-        // and a power cycle affects all reactors. Failures are logged as errors.
-        self.start_stack(opts, &[Inv::V9, Inv::V11, Inv::V2, Inv::V3, Inv::V13, Inv::V7])?;
+        // The killed reactor process loses its memory baseline. And as in chaos.rs: while a
+        // reactor does not answer, outputs and pumps stay on for longer, and a power cycle
+        // affects all reactors. Failures are logged as errors. (Not V9: records stay
+        // numbered without gaps through every restart.)
+        self.start_stack(opts, &[Inv::V11, Inv::V2, Inv::V3, Inv::V13, Inv::V7])?;
         for r in 0..experiment::REACTORS {
             for a in [
                 crate::scenario::set("od.window", 3i64),
@@ -1304,8 +1305,8 @@ fn uses_web(sc: &DeviceScenario) -> bool {
 
 /// The invariants a scenario waives (as the T2 `lockups` tests do): V11
 /// when the supervisor is expected to replace a process (a kill, or a stop
-/// longer than its polling gives up after, 30-90 s); V9 when a reactor
-/// process is killed (its unflushed records are lost by design).
+/// longer than its polling gives up after, 30-90 s). Never V9: what a
+/// killed process had not sent or committed gets no `seq`.
 fn waivers(sc: &DeviceScenario) -> Vec<Inv> {
     let mut w = Vec::new();
     if sc.class == crate::strace::HeaterClass::H2 {
@@ -1313,12 +1314,9 @@ fn waivers(sc: &DeviceScenario) -> Vec<Inv> {
         w.push(Inv::V10);
     }
     for s in &sc.steps {
-        if let crate::device::Step::Signal { process, sig, hold } = s {
+        if let crate::device::Step::Signal { sig, hold, .. } = s {
             if *sig == Sig::Kill || *hold >= Duration::from_secs(30) {
                 w.push(Inv::V11);
-            }
-            if matches!(process, Process::Reactor(_)) && (*sig == Sig::Kill || *hold >= Duration::from_secs(30)) {
-                w.push(Inv::V9);
             }
         }
         if let crate::device::Step::Strace { pattern: crate::strace::Pattern::Delay { micros: 500_000.., .. }, .. } = s {
