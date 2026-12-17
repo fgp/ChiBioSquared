@@ -1348,7 +1348,7 @@ impl Rig for StackRig {
         // The HAL.
         let hal_up = !self.stopped.contains("hal");
         let manager_up = !self.stopped.contains("manager");
-        let health: Option<HalHealth> = if hal_up { self.hal.health(None).ok() } else { None };
+        let health: Option<HalHealth> = if hal_up { self.hal.health().ok() } else { None };
         let hal_reachable = health.is_some();
         let (kicks, healthy) = match (&health, self.hal_gap) {
             (Some(h), false) => (h.watchdog.as_ref().map(|w| w.kicks), Some(h.healthy)),
