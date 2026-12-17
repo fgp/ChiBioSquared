@@ -1,12 +1,17 @@
 # Method tables of the command queue
 
 This file has two parts:
-* **Phase B tables**: the contract of every service on the command
-  queue after phase B of [proposal-rpc-redesign.md](proposal-rpc-redesign.md),
-  signed off by the user. Section numbers in this file refer to the
+* **The current tables** (phase B of
+  [proposal-rpc-redesign.md](proposal-rpc-redesign.md), signed off by the
+  user and implemented): the contract of every service on the command
+  queue and of the manager's tarpc API. The tables in
+  `crates/chibio-cq/src/services/mod.rs` and
+  `crates/chibio-manager/src/api.rs` are generated from the same lists
+  and must agree with them. Section numbers in this file refer to the
   proposal.
-* **Phase A tables**: today's state (phase A, merged), the starting
-  point of phase B. Where the two differ, the phase B tables win.
+* **Phase A tables (historical)**: the state before phase B, kept as a
+  record of what phase B changed. Superseded and not maintained; nothing
+  in it describes the code as it is.
 
 ## Columns
 
@@ -37,10 +42,10 @@ This file has two parts:
 `Inline` handlers take only leaf locks, make no cq call and wait for
 nothing. The lock audit of the `Inline` methods is in the last section.
 
-## Phase B tables
+## Phase B tables (current)
 
-Ids not listed keep their phase A meaning; ids of removed methods stay
-free.
+Ids of removed methods stay free; the "Removed from phase A" lists name
+them.
 
 Refusals use the existing `ControlError` variants: a wrong phase, or an
 experiment or generation that doesn't match, is `InvalidState`; a script
@@ -50,10 +55,42 @@ caller as `Timeout`.
 
 ### HAL (`hal.sock`, `hal.ext.sock`)
 
-The phase A table, with the changes below. Callers: on `hal.sock` the
-reactors and the supervisor (`health` with `LIVENESS`, the `reset_*` it
-passes through); on `hal.ext.sock` the manager's forwarding (not
-`health`) and `chibio-hal-client`.
+There are no lanes: everything is `Inline` or `Deferred` (proposal 4.5,
+"The HAL has no lane"). Callers: on `hal.sock` the reactors and the
+supervisor (`health` with `LIVENESS`, the `reset_*` it passes through);
+on `hal.ext.sock` the manager's forwarding (not `health`) and
+`chibio-hal-client`.
+
+| Id | Method | Class | Kind | Deadline | Seq |
+|---|---|---|---|---|---|
+| 1 | `devices() -> Vec<DeviceSummary>` | Inline | read | DEFAULT | |
+| 2 | `scan() -> Vec<DeviceSummary>` | Deferred(hal-maint) | mutate | SCAN | |
+| 3 | `health(from) -> HalHealth` | Inline | read | LIVENESS | |
+| 4 | `hal_info() -> HalInfo` | Inline | read | DEFAULT | |
+| 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
+| 11 | `acquire(device, holder, resources, duration) -> LeaseGrant` | Inline | mutate | DEFAULT | |
+| 12 | `renew(device, lease, duration) -> LeaseGrant` | Deferred(executor) | mutate | DEFAULT | |
+| 13 | `release(device, lease) -> ()` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 14 | `set_outputs(device, lease, levels, ttl) -> ()` | Deferred(executor) | switch(all levels 0) | DEFAULT | yes |
+| 15 | `run_pump(device, lease, pump, direction, duration, tag) -> ()` | Deferred(executor) | switch(duration 0) | DEFAULT | yes |
+| 16 | `pulse(device, lease, output, level, duration, tag) -> ()` | Deferred(executor) | mutate | DEFAULT | yes |
+| 17 | `wait_events(device, after_seq, max_wait) -> ActionEvents` | Deferred(event hub; expiry on hal-safety) | read | `max_wait` + EVENT_WAIT_MARGIN | |
+| 18 | `stop_pumps(device, lease) -> ()` | Deferred(executor) | safety | DEFAULT | yes |
+| 19 | `read_temperatures(device) -> Temperatures` | Deferred(executor) | read | DEFAULT | |
+| 20 | `measure_spectrum(device, request) -> Spectrum` | Deferred(executor) | read | DEFAULT | |
+| 30 | `force_release(device, holder_prefix) -> u32` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 31 | `all_off(device) -> ()` | Deferred(executor, join counter) | safety | DEFAULT | |
+| 32 | `all_off_everywhere() -> ()` | Deferred(executors, join counter) | safety | DEFAULT | |
+| 33 | `reset_fault(device) -> ReactorInfo` | Deferred(hal-maint) | mutate | SCAN | |
+| 34 | `reset_heater_lock(device) -> ()` | Deferred(executor) | mutate | DEFAULT | |
+| 35 | `reprobe_slot(slot) -> SlotStatus` | Deferred(hal-maint) | mutate | SCAN | |
+| 40 | `sim_set_od(device, od) -> ()` | Inline (sim state only) | mutate | DEFAULT | |
+| 41 | `fault_inject(spec) -> FaultId` | Deferred(hal-maint) | mutate | DEFAULT | |
+| 42 | `fault_clear(id) -> u32` | Deferred(hal-maint) | mutate | DEFAULT | |
+| 43 | `fault_list() -> Vec<ActiveFault>` | Inline | read | DEFAULT | |
+| 44 | `sim_snapshot(device) -> SimSnapshot` | Inline | read | DEFAULT | |
+
+What phase B changed against phase A's HAL:
 
 * **`health(from: Option<Slot>) -> HalHealth`** (id 3, Inline, read,
   LIVENESS): the supervisor's only, its liveness poll of the HAL and the
@@ -92,10 +129,10 @@ passes through); on `hal.ext.sock` the manager's forwarding (not
 * **The lease-holder check** ([hal.md](hal.md) 2.10): every holder of a
   lease sends its output requests from serialised senders with one
   counter. The reactors' adapters do (`StepLock`; one `HalClient` per
-  process, whose clones share the counters); `chibio-hal-client` and
-  `chibioctl hal` send one call at a time. The manager's ordinary and
-  urgent connections are not ordered against each other (6.1), so it
-  forwards outside clients' output requests with `seq` 0 (never refused,
+  process, whose clones share the counters); `chibio-hal-client` sends
+  one call at a time. The manager's ordinary and urgent connections are
+  not ordered against each other (6.1), so it forwards outside clients'
+  output requests (`chibioctl hal` among them) with `seq` 0 (never refused,
   nothing checked); the user documentation says so.
 
 ### Reactor (`reactor-<id>.sock`, `reactor-<id>.ext.sock`)
@@ -119,14 +156,13 @@ runs, no output driven), `running`.
 | 27 | `resume(chunk: ResumeChunk) -> ()` | Lane(lifecycle) | always | DEFAULT | `loaded` | manager |
 | 28 | `run(request: RunRequest) -> ()` | Lane(lifecycle) | always | STOP | `loaded` | manager |
 | 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
-| 30 | `manual_measure(request) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
+| 30 | `measure(request: MeasureRequest) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
 Removed from phase A (ids free): `status` (2), `variables` (3) and
 `script_state` (14), replaced by the manager's `state(device, prefix)`;
 `validate_config` (21), now the manager's; `join_experiment` (25),
 `leave_experiment` (26) and phase A's `join(config)` (id 20 is the new
-`join`); `measure` (30) is `manual_measure`; `set_variable` (10) is
-`set_value`.
+`join`); `set_variable` (10) is `set_value`.
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
   carry the experiment (its folder name) and the join generation; `join`
@@ -261,15 +297,18 @@ table replaces phase A's in one step, together with every sender
   connections: the newest version wins per key, `checkpoint` covers
   its own connection, and a device's consistent state combines its
   connections' last checkpoints; a commit checkpoint first reads the
-  device's other connections to their current end. A batch splits
+  device's other connections to their current end (those the
+  dispatcher hasn't accepted yet included). A batch splits
   between any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
   its stream (`experiment`, `last_commit`, `alert/<kind>`,
   `device/<device>`).
 * **`flush`** is a barrier (5.1): the ext dispatcher posts it to
-  `cq-dispatch`, which reads each sender's connection to its current end
-  with a bounded amount of work per connection, puts the barrier into
+  `cq-dispatch`, which first accepts the connections waiting on the
+  listener, then reads each sender's connection (a just-connected one
+  too, before its hello has been seen) to its current end with a bounded
+  amount of work per connection, puts the barrier into
   each device's held queue as a marker and queues a commit. The answer
   comes when every item read before the barrier is applied and
   committed (for a device holding behind a commit checkpoint: after its
@@ -338,7 +377,7 @@ switch-offs and the reactor's stops on the urgent lane, 6.1):
   `set_value`, `manual_set`, `release_manual` (urgent),
   `manual_keepalive` (urgent), `activate_script`,
   `deactivate_script` (urgent), `deactivate_all` (urgent),
-  `manual_measure`. **Not exposed:** `join`, `resume`, `run`, `stop`,
+  `measure`. **Not exposed:** `join`, `resume`, `run`, `stop`,
   `lifecycle_state`; only the manager drives a reactor's lifecycle. The
   phase is not streamed; the manager knows it from driving the lifecycle
   and shows its join status (14).
@@ -356,7 +395,7 @@ limit: a reactor's status and variables are read from the manager's
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current, `ClockUnconfirmed` as in phase A |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment`; answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
 | `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member (a failing one gets `restart_reactor` and comes back `idle`); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
 | `cleanup(experiment: String, action: CleanupAction) -> ExperimentInfo` | LONG | finish or discard a half-created or half-ended experiment (6.2); `discard` of a half-ended one is refused (`InvalidState`) |
@@ -395,7 +434,8 @@ limit: a reactor's status and variables are read from the manager's
   {device, prefix}`, empty for everything: `State` items are cut to the
   entries under a prefix of their device; `Records`, `History`,
   `Committed` and `Connection` pass for a device in the filter;
-  `System`, `Presence` and `Datalogger` always pass. A fresh cursor
+  `System`, `Presence`, `Datalogger` and `Records` without a device
+  always pass. A fresh cursor
   first gets the consistent state under the filter, metadata included.
   `max_wait` is at most 10 s; an empty poll answers with no items and
   the same cursor before the deadline. A cursor whose counter is older
@@ -419,8 +459,11 @@ limit: a reactor's status and variables are read from the manager's
 * **`members`**: per chosen device, its first start's scripts (name,
   path, SHA-256) and which to activate. No leave: a member stays one
   until the end.
-* **The "ending" mark**: one row (or column of `experiment`), written
+* **The "ending" mark**: the column `ending` of `experiment`, written
   first by `end_experiment`.
+* **`clean_stop`**: the datalogger's clean-stop mark (5.3), written when
+  it stopped after every reactor's last messages were written, removed
+  when it opens the experiment again.
 * **`state (dev, key, value, meta)`** and **`state_commits (dev, seq,
   t_wall, t_mono, boot_id, t_exp, t_tentative, written_at)`** (5.1),
   replacing phase A's checkpoint blob; `records` gain `t_mono` and
@@ -450,7 +493,7 @@ limit: a reactor's status and variables are read from the manager's
   `MAX_SCRIPTS_PER_REACTOR` 16; `MAX_KEYS_PER_SCRIPT` 256;
   `MAX_PENDING_PER_SCRIPT` 100 (pending one-shots and queued events,
   in memory only); the byte caps `MAX_UNSENT_EVENT_BYTES`
-  (per sending thread, 64 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
+  (per sending thread, 256 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
   queue of held and uncommitted items, 4 MiB; when full it stops
   reading the senders, 5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
   checkpoint (about 1 s). Every message type is below `MAX_MESSAGE` by
@@ -502,8 +545,10 @@ limit: a reactor's status and variables are read from the manager's
 * `CleanupAction`: `Finish | Discard`.
 * `ExperimentEntry {info: ExperimentInfo, condition: Complete | Current
   | HalfCreated | HalfEnded}`.
-* `HistoryCursor {from_bucket: u32, last_seq: u64}` (opaque to clients;
-  `last_seq` the datalogger's number);
+* `HistoryCursor {from_t_exp, to_t_exp, max_points, last_seq: u64,
+  bucket: u32}` (opaque to clients: the first page's grid and
+  `last_seq`, the datalogger's number, and the next page's first
+  bucket);
   `HistoryPage {range: HistoryRange, next: Option<HistoryCursor>}`.
 * `WatchFilter {device: DeviceId, prefix: String}`.
 * `WatchCursor {epoch: u64, counter: u64, seqs: BTreeMap<DeviceId,
@@ -511,27 +556,33 @@ limit: a reactor's status and variables are read from the manager's
   `seq`s (the datalogger's numbers).
 * `WatchReply`: `Items {items: Vec<WatchItem>, cursor: WatchCursor}` or
   `Reload {committed: BTreeMap<DeviceId, u64>}`. `WatchItem` is
-  `Records` (event records), `History` (history values), `State {device,
-  seq, t_wall, entries}` (one per checkpoint), `Committed`, `Connection`
-  (as the datalogger's stream items), `System {entries, events}` (the
-  device-less `Values` and `Events`), `Presence {device, present}` (from
-  the notices) and `Datalogger {up}`.
+  `State {device, seq, t_wall, t_mono, t_exp, full, entries}` (one per
+  checkpoint; `full` for the whole state under the filter),
+  `Records {device: Option<DeviceId>, records}` (event records; without
+  a device the `system` events), `History {device, rows}` (history
+  values), `Committed`, `Connection` (as the datalogger's stream items),
+  `System {full, entries}` (the device-less `Values`: `hal/`, `system/`,
+  `datalogger/` and the manager's own `manager/` keys), `Presence
+  {device, presence: Present | Gone}` (from the notices) and
+  `Datalogger {up}`.
 * `QueryResult {columns: Vec<String>, rows: Vec<Vec<JSON>>}`.
 * Phase A's `AppendBatch`, `StatePublish`, `SystemPublish`,
   `SystemHealth`, `ForcedCommit`, `CommitReport`, `Loaded`,
   `VarSnapshot` and the stream items `State`, `System`, `Records` and
   `Gone` go.
 
-## Phase A tables (today's state)
+## Phase A tables (historical)
 
-Today's contract of every service on the command queue, as phase A
-(WP0–WP5) implements it. Phase B replaces it with the tables above; this
-part is the starting point those tables refer to. Columns as above.
+> **Historical record, not maintained.** The contract of every service
+> on the command queue as phase A (WP0–WP5) implemented it, the starting
+> point the phase B tables above refer to ("removed from phase A").
+> Phase B replaced all of it; types named here (`AppendBatch`,
+> `CheckpointData`, `SegmentInfo`, `SystemHealth`, …) and the file and
+> line references of the lock audit no longer exist. Columns as above.
 
 ### HAL (`hal.sock`, `hal.ext.sock`)
 
-Served on the command queue since WP3 (`chibio-hal`, `HalServer`), with
-the phase B changes above. There are no lanes: everything is `Inline` or
+Served on the command queue since WP3 (`chibio-hal`, `HalServer`). There are no lanes: everything is `Inline` or
 `Deferred` (proposal 4.5, "The HAL has no lane").
 
 | Id | Method | Class | Kind | Deadline | Seq |
