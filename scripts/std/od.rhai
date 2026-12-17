@@ -1,5 +1,7 @@
 // std/od.rhai: measures the OD.
 //
+// It measures every cycle, and publishes the raw readings (`raw`, `spread`) also
+// before it is calibrated; the OD (`value`) needs the calibration.
 // It must be calibrated first: with a known OD in the vial, usually the medium
 // before the inoculation, enter that OD and press Calibrate. Once the temperature
 // is right, it collects raw readings until they have settled; while it is not, it
@@ -23,6 +25,8 @@ export("raw",        #{ default: 0.0, record: true, label: "Raw reading", group:
                         description: "the mean of the last measurement's raw readings" });
 export("calibrated", #{ default: false, label: "Calibrated", group: "Calibration" });
 export("zero",       #{ default: 0.0, record: true, label: "Zero (raw reading at OD 0)", group: "Calibration", precision: 0 });
+export("spread",     #{ default: 0.0, persist: false, label: "Spread of the raw readings", group: "OD", advanced: true, precision: 0,
+                       description: "the standard deviation of the last measurement's raw readings" });
 export("status",     #{ default: "", persist: false, label: "OD status", group: "OD", overview: true });
 export("readings",   #{ default: 0, persist: false, label: "Readings", group: "Calibration" });
 export("error",      #{ default: 0.0, persist: false, unit: "OD", label: "Error", group: "Calibration", precision: 4 });
@@ -61,10 +65,6 @@ fn handle_calibrate(info) {
 fn handle_settled(info) {
     if !state.calibrating {
         od.calibrated = od.zero > 0.0;
-        if !od.calibrated {
-            od.status = "not calibrated: set the true OD and press Calibrate";
-            return;
-        }
     } else if !thermostat.thermalized {
         od.status = "calibration: waiting for the temperature (is the thermostat on?)";
         return;
@@ -86,11 +86,14 @@ fn handle_readings(info, result) {
     release("chemostat.settled");
     if result.od == () { failed(info.error); return; }
     od.raw = mean(result.od);
+    od.spread = sd(result.od);
     if state.calibrating {
         calibrate(result.od);
-    } else {
+    } else if od.calibrated {
         od.status = "measuring";
         od.value = od_of(result.od, od.zero);
+    } else {
+        od.status = "not calibrated: set the true OD and press Calibrate";
     }
 }
 
@@ -153,6 +156,16 @@ fn od_of(readings, zero) {
 fn zero_of(raw, value) {
     let h = CAL_B / (2.0 * CAL_A);
     raw * 10.0 ** ((value / CAL_A + h * h).sqrt() - h)
+}
+
+// The sample standard deviation of `xs` (0 for fewer than 2).
+fn sd(xs) {
+    let n = xs.len();
+    if n < 2 { return 0.0; }
+    let m = mean(xs);
+    let ss = 0.0;
+    for x in xs { ss += (x - m) * (x - m); }
+    (ss / (n - 1)).sqrt()
 }
 
 fn mean(xs) {

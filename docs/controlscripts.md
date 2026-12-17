@@ -525,6 +525,21 @@ steps run late as usual.
 * A handler that is running is not interrupted.
 * All events of the script are dropped, whoever caused them, also presses of a button
   (section 2.1). Don't use it in a script that must not lose them.
+* **The handler must not rely on anything it may have dropped.** Whatever
+  was waiting in the queue may be gone: one-shots, `released` and `updated`
+  events, named events, results of measurements. A flag that one of those
+  handlers would have cleared may still be set. So the handler decides from
+  the present state alone: `is_held(..)` for conditions, the current values
+  of variables instead of their `updated` events, and its own flags checked
+  against both. Example: a condition released just before the timer, whose
+  `released` event was still queued, is dropped; the handler sees that
+  nobody holds it any more (`std/chemostat.rhai`: `state.stop` and
+  `stirring`; the level from `stir_override`'s current value).
+  This works because the runtime drops before the handler's `is_held` sees
+  the conditions, and a release takes the condition out of `is_held` and
+  queues its `released` event in one step: a release whose event was
+  dropped is not held any more for the handler, and one that comes later
+  is handled after it.
 * Conditions and their holds are left alone: their release, if it has not
   happened yet, is still reported. If the sequence emits a condition, the
   handler must therefore check that it is not held any more, usually by
@@ -1504,6 +1519,7 @@ flowchart LR
 | `turbidostat` | | `chemostat`, `od` | `chemostat.settled`, updates of `od.value`; emits `turbidostat.od_updated` |
 | `zigzag` | | `od`, `turbidostat` | `turbidostat.od_updated` |
 | `fluorescence` | | `chemostat` | `chemostat.settled` |
+| `stirring_monitor` (not standard) | | `chemostat`, `od` | `chemostat.stirring`, `chemostat.settled`, updates of `od.spread` |
 
 A normal experiment: the user sets `thermostat.target`, fills the vial with
 medium, activates `thermostat`, `chemostat` and `od`, and presses `od`'s
@@ -1554,7 +1570,10 @@ and `thermalized` after about 12 to 13 minutes (the new rule applied to the reco
 
 ### 10.3 `chemostat`
 
-Moves the liquid. Every `cycle` minutes the stirrer stops; 5 s later the script emits
+Moves the liquid. 5 s after the stirrer started (again), when it stirs
+steadily, the script emits the condition `chemostat.stirring`; scripts that
+measure the stirred culture hold it, and the stirrer does not stop while it is
+held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
 pumps start: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
 for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
@@ -1564,9 +1583,11 @@ condition when the next cycle should begin, that begins a minute later.
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `stir_level` | input | 0.5 | the stirrer's level |
+| `stir_idle` | input, advanced | 0 | the level the stirrer slows to while the culture settles, is measured and is pumped, instead of stopping; it stays too slow for a vortex (0.17 for the stir bars of the 2026-12 tests, whose lowest turning level is 0.14), so the bar never starts from rest. 0: it stops, as in legacy. Going back up from it has no HAL spin-up (that starts only from 0) |
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
+| `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run **and somebody holds `stirring`**, it runs at this level instead of `stir_level`, at once; without a holder it is ignored, and the release of `stirring` returns to `stir_level`, so a value left behind cannot outlast the hold. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
 | `flow` | input | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it |
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after
@@ -1624,9 +1645,10 @@ one, then stays. A calibration can be repeated at any time.
 | `max_drift` | input | 0.0005 OD/min | the largest allowed `drift`, up or down |
 | `window` | input | 20 | how many readings are taken for the calibration |
 | `value` | output, recorded | 0 | the OD |
-| `raw` | output, recorded | 0 | the mean raw reading of the last measurement |
+| `raw` | output, recorded | 0 | the mean raw reading of the last measurement, every cycle, also before the calibration (while calibrating only once the temperature is right); other scripts, e.g. the stirring monitor, use it |
 | `calibrated`, `zero` | exports (`zero` recorded) | false, 0 | the result of the calibration |
 | `status` | output | | what it is doing, in words |
+| `spread` | output | 0 | the standard deviation of the last measurement's raw readings, with `raw` |
 | `readings`, `error`, `drift`, `drifting` | exports | | the progress of the calibration |
 
 `raw`, `zero` and `true_od` are recorded, so the raw readings and each
@@ -1704,6 +1726,68 @@ in the script; for other channels, copy and edit it.
 | `base` | output, recorded | the counts of the base band |
 | `emission` | output, recorded | the counts of the emission band, divided by those of the base band |
 
+### 10.7a `stirring_monitor`
+
+Watches for a stuck stir bar (not in the standard set yet). A stuck bar does
+not move at all, so while it should stir the culture is as still as after the
+stop. The monitor compares single readings taken while the chemostat stirs
+with the settled culture:
+
+* **Settled** (it holds `chemostat.settled`): one dark reading and one of
+  LED C (500 nm, at 0.1, band `CLEAR`, gain 9, minus the dark), and `od.raw`,
+  `od.spread` from `od`'s measurement. They are the reference for the next
+  stirring phase. LED C was chosen because it emits nothing below 460 nm.
+* **Stirring** (it holds `chemostat.stirring`, so the stirrer does not stop
+  meanwhile): single readings, one OD reading and one LED C reading in turn,
+  0.5 s apart. After each, the evidence stuck : turning of all the phase's
+  readings so far; once 4 readings (2 of each kind) are taken and they show
+  the stirred culture clearly (−4 nats), it stops measuring for this cycle,
+  else after 8 readings. A turning bar costs 4 readings (about 5 s), a stuck
+  one 8 (about 12 s; in a one-minute cycle within the normal stirring).
+
+It learns what stirred readings look like, because that depends on the
+medium, the volume and the stirring level: at many levels the vortex does not
+reach the optics, and a stuck bar cannot be told apart
+([measurements/stuck-stirrer/](measurements/stuck-stirrer/README.md); the
+design and the model in [stirring_monitor.md](stirring_monitor.md)). Per kind of
+reading (OD, LED C), with d = ln(reading) − ln(settled reference):
+
+* the readings of one phase share an error c of the phase and each has its
+  own scatter e: stuck d = c + e, c ~ N(0, C⁰), e ~ N(0, W⁰); turning
+  d = μ + c + e, c ~ N(0, C¹), e ~ N(0, W¹). The evidence of a phase is the
+  exact log-likelihood ratio of all its readings (from their count, sum and
+  sum of squares per kind), right for any number of readings and for stopping
+  early;
+* C⁰ is the change of the settled reference between cycles, W⁰ the scatter
+  of one settled OD reading (`od.spread`), both learned from the settled
+  readings;
+* μ, W¹, C¹ are learned from the first 4 readings of each stirring phase
+  (forgetting over 50 cycles), less the more the bar is believed stuck, and
+  not from a cycle that looks more still than stirred; the first 20 cycles
+  after an activation without a model, a change of the stirring level or a
+  press of Relearn only learn: the bar must turn then. A warm-up cycle counts
+  only if a reading lies more than 5 still SDs from the settled one: a bar
+  stuck from the start is not learned as normal (the status then says that
+  no vortex was seen);
+* a cycle's evidence is clipped at 4.7 nats, so it takes 3 still cycles in a
+  row to believe the bar stuck (one lifts the belief to about 10⁻³, two to
+  0.11, three to 0.93); the belief starts at 10⁻⁵; per cycle the bar
+  sticks with probability 10⁻⁵ and comes free with 0.01 (a two-state forward
+  filter).
+
+| Variable | Kind | Meaning |
+|---|---|---|
+| `stirring_stuck` | output, recorded | the belief that the bar is stuck, 0 to 1 |
+| (pulses through `chemostat.stir_override`) | | while it holds `stirring`: a **wiggle** at the start of the stirring phase, then the readings 4 s later. A wiggle is trains of at most 1 s, 0.5 s apart with the stirrer off (the pauses count into its length; a train needs at least 0.3 s of it: 4 s is 3 trains), each at 1.0 with on = off, one pulse time per train drawn log-uniformly from 0.05–0.1 s, whole pulses only. It follows a cycle that looked still with a belief from 5·10⁻⁴ (a turning bar keeps it near 10⁻⁷), and a warm-up cycle without a visible vortex. Its length grows from 1 s at 5·10⁻⁴ to 4 s at 0.9, linear in the log-odds (about 1.25 and 2.7 s after 1 and 2 still cycles). Above 0.9 (believed stuck) every stirring phase starts with a 4 s wiggle until the bar turns again; on entering that state it logs the warning `the stir bar is stuck: wiggling it every cycle`. After 10 wiggles in a row at 4 s (warm-up included) it gives up until a phase shows the vortex, with a warning (none in the warm-up) and the status `the stir bar is stuck: gave up wiggling (please check it)`. |
+| `armed` | output, recorded | the chance that a bar stuck from now on is believed stuck within 3 cycles, the least possible (each stuck cycle must give nearly the full 4.7 nats), 0 to 1; 0 while learning or where the vortex misses the optics |
+| `detectable` | output, advanced, not recorded | what a stuck phase of 8 readings tells on average, in nats (shown up to 99); below about 0.3 the monitor is nearly blind |
+| `status` | output | learning, watching, the bar is stuck, or that it cannot tell at this level |
+| `wiggles`, `wiggle_s`, `wiggle_on` | output, advanced, recorded | the wiggles given since the activation, the last one's length (s, pauses included) and its trains' pulse times |
+| `relearn` | event | forget the model and learn again (20 cycles); also drops a planned wiggle and the give-up count |
+
+The dark reading is taken with whatever light is on; with an LED kept on by
+another script the scatter is wrong.
+
 ### 10.8 `legacy_control`
 
 The legacy software in one script, replicating `app.py` as exactly as the
@@ -1772,7 +1856,7 @@ All of it rests on three things:
   and 2 (section 4.3), so while it is on neither another script nor the user
   can start them.
 * **One chain of steps.** Off, settle, measure, pump, stir: each step starts
-  the next one, and the chain starts at the tick, once per cycle (`chemostat.cycle`, normally a minute). The tick drops what is left of the
+  the next one, and the chain starts at the tick, once per cycle (`chemostat.cycle`, normally a minute); if somebody holds `stirring` then, the stop comes at its release. The tick drops what is left of the
   last chain (`clear_events`, section 3.7), so that two chains never mix.
 * **`chemostat.settled` is the permission to measure.** The scripts that
   measure do so only when they get this condition (section 3.6), and hold it meanwhile. The
@@ -1783,6 +1867,7 @@ All of it rests on three things:
 | **Nothing is measured before the culture has settled** | The tick switches the stirrer off, and `settled` is emitted 5 s later. `od` and `fluorescence` start their measurements in the handler of `settled` and nowhere else | `chemostat`: `handle_tick`, `handle_settled`; `od`, `fluorescence`: `handle_settled` |
 | **The culture is still until everybody has measured** | Everyone who measures holds `settled`. Only `stir()` switches the stirrer on, and it runs only after the release | `chemostat`: `on(released("settled"))` |
 | **A script that hangs cannot stop the stirring** | A hold ends after 10 s at the latest | `hold("chemostat.settled", 10.0)` |
+| **The stirrer stops in every cycle** | A holder of `stirring` (the stirring monitor, up to 38 s) only delays the stop until its release or the end of its hold; the tick remembers the stop (`state.stop`) | `chemostat`: `handle_tick`, `handle_stirred` |
 | **An OD that was measured too slowly is not used** | When `od`'s hold runs out, the chemostat may already be stirring. `od` then ignores the result | `od`: `on(expired(..))`, `state.measuring` |
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
 | **The pumps don't run while the culture is stirred** | They start only in `handle_measured`, when the stirrer is off. It is switched on when pump 2 is done (`pumped_out`), and pump 1 is done by then, because it runs for less than a quarter of the time (at most for as long, if both run all the time) | `chemostat`: `handle_measured`, `handle_pumped_out` |
@@ -1791,7 +1876,7 @@ All of it rests on three things:
 | **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
 | **Only the turbidostat sets the pump rates while it is on** | It owns them (section 4.3). When it is switched off, they go back to what they were before | `turbidostat`: `own` |
 | **A wrong OD cannot flood the vial** | The turbidostat pumps at most `dose_limit` ml of medium per cycle, which cannot be set above 5 ml | `turbidostat`: `dose_limit` |
-| **There is no OD without a calibration** | `od` measures only if it has a zero or is calibrating; `od.value` is not written during a calibration | `od`: `handle_settled` |
+| **There is no OD without a calibration** | `od` writes `od.value` only once it is calibrated, and not during a calibration (it measures every cycle all the same, for `raw`) | `od`: `handle_readings` |
 | **The calibration starts only once the temperature has reached the target** | While it calibrates, `od` measures only if `thermostat.thermalized` | `od`: `handle_settled` |
 | **A failed measurement changes nothing** | `od.value` is not updated, hence no pumping in this cycle. `od.status` says why | `od`: `failed` |
 | **The heater does not stay on without a temperature** | Without a usable reading its duty falls to 0 within 25 minutes | `thermostat`: `control` |
@@ -1824,7 +1909,8 @@ Limits of this:
 * With hand-set rates the chemostat pumps in every cycle, whatever the OD.
 * They cover only these scripts. A script of your own that measures must
   do it like `od`: in a handler of `chemostat.settled`, with `hold` and
-  `release`. Pumps 3 and 4 and measurements by hand (on the Manual tab) are possible at any time.
+  `release` (or, to measure the stirred culture, like the stirring monitor:
+  under `chemostat.stirring`). Pumps 3 and 4 and measurements by hand (on the Manual tab) are possible at any time.
 
 #### `legacy_control`
 

@@ -265,6 +265,9 @@ Switch the OD controller off to cancel a calibration. You can calibrate again
 at any time, with the true OD of what is in the vial then; the turbidostat
 does not pump meanwhile.
 
+Before the calibration the OD controller still measures every cycle: its
+*Raw reading* (advanced) is there from the start, only the OD is not.
+
 ### 2.7 Controllers tab: switching controllers on and setting options
 
 The Controllers tab lists the scripts on the left, below the reactors, each with its state badge;
@@ -675,7 +678,8 @@ then pump 1 (medium) and pump 2 (waste) start together. Stirring resumes when pu
 has finished. Pump 2 keeps running for a few seconds every cycle until 10 cycles after the last medium,
 and every fifth cycle for 15 seconds, to keep its tubes clear.
 
-So nothing is measured while the culture is stirred, and no medium is pumped in while it is
+So nothing is measured while the culture is stirred (except by the stirring
+monitor, which measures the stirred culture on purpose), and no medium is pumped in while it is
 being measured or stirred. How this is ensured is in
 [controlscripts.md](controlscripts.md), section 10.9.
 
@@ -685,11 +689,14 @@ being measured or stirred. How this is ensured is in
 | Medium pump rate, waste pump rate | How much pumps 1 and 2 pump, in ml/min. Set them yourself for a chemostat; while the turbidostat is on, it sets them. If the waste pump rate is too low for the medium pump rate, the chemostat raises it (to 4 × the medium pump rate + 4.2 s of pumping per cycle), so that the waste pump keeps up. The rates are not limited, but keep the waste pump below about 45 s per cycle (180 ml/min with the default settings; the medium pump below 40 ml/min): above that it does not finish in time, the culture is not stirred, and with a cycle of a minute the OD is measured while it pumps. |
 | Cycle time | How often to measure and pump, in whole minutes (default 1). With a longer cycle the pumps run less often, and for longer. |
 | Flow rate when pumping | What a pump delivers while it runs (default 4 ml/s). To measure it, run a pump from the Manual tab for a known time into a measuring cylinder. |
+| Idle stirring level (Advanced) | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
+| Stirring override (Advanced) | Used by the stirring monitor to pulse the stirrer; −1 (off) otherwise. It has an effect only while the monitor measures. |
 
 ### 4.4 OD
 
-Measures the OD every minute (the mean of 4 laser readings), once it is
-calibrated (button *Calibrate*, section 2.6). Needs the chemostat and the
+Measures the OD every minute (the mean of 4 laser readings); the OD is shown
+once it is calibrated (button *Calibrate*, section 2.6), the raw reading
+from the start. Needs the chemostat and the
 thermostat. Options: *True OD in the vial* (default 0), and in *Advanced*: *Maximal error* (0.01), *Maximal drift/min* (0.0005) and
 *Readings taken for calibration* (20). *Drifting* shows whether the readings
 change significantly (p < 0.01); calibration goes on while they do. The result of the calibration lives for the

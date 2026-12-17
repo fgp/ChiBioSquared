@@ -1,8 +1,18 @@
 // std/chemostat.rhai: moves the liquid: stirs it, and once per cycle pumps.
 //
-// Every cycle (`cycle` minutes) the stirrer stops. Once the culture has settled, other scripts
-// may measure (they hold `chemostat.settled`). Then waste is pumped out, the
+// 5 s after the stirrer started (again), when it stirs steadily, the script emits the
+// condition `chemostat.stirring`: other scripts may measure the stirred culture (they
+// hold it). Every cycle (`cycle` minutes) the stirrer stops, once nobody holds
+// `stirring` any more. Once the culture has settled, other scripts may measure (they
+// hold `chemostat.settled`). Then waste is pumped out, the
 // stirrer starts again, and medium is pumped in.
+// With `stir_idle` above 0 the stirrer does not stop but slows to that level
+// (too slow for a vortex), so the bar never has to start from rest.
+//
+// While `stir_override` is 0 or more and somebody holds `stirring` (e.g. the
+// stirring monitor freeing a stuck bar), the stirrer runs at that level instead
+// of `stir_level`; without a holder the override is ignored, so a value left
+// behind cannot outlast the hold.
 //
 // The pump rates may be set by the user or by another script. If the waste pump
 // would not keep up with the medium pump, its rate is raised.
@@ -16,33 +26,82 @@ export("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidi
 export("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 export("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+export("stir_idle", #{ direction: "input", default: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2, advanced: true,
+                       description: "the level the stirrer runs at while the culture settles and is pumped, instead of stopping (0: it stops, as in legacy)" });
+export("stir_override", #{ direction: "bidirectional", default: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
+                           description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
+declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
 declare_event("pumped_out");             // the waste pump is done (its `done` event)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
 const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
+const STEADY = 5.0;                      // s after a start: the spin-up (at most 3 s) is over
 
 state.minutes = 1000;                    // since the last cycle started
 state.cycles = 0;
+state.stirring = false;                  // the stirrer is meant to run
+state.stop = false;                      // the cycle wants to stop the stirrer, but `stirring` is held
+state.steady = false;                    // `stirring` is still to be emitted (STEADY after the start)
 state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
+on(released("stirring"), "handle_stirred");
+on(updated("chemostat.stir_override"), "handle_override");
 on(released("settled"), "handle_measured");
 on(event("chemostat.pumped_out"), "handle_pumped_out");
 
 fn handle_tick(info) {
     state.minutes += 1;
-    if is_held("settled") { return; }    // somebody is still measuring: skip this minute
+    if state.steady {
+        // The stirrer has just started: the tick dropped the pending one-shot.
+        // `stirring` comes STEADY from now, and if the cycle ends now, the
+        // stirrer stops once that measurement is done.
+        steady_later();
+        if state.minutes >= chemostat.cycle { state.minutes = 0; state.stop = true; }
+        return;
+    }
+    if state.stop && !is_held("stirring") {
+        // The release came, but this tick dropped it from the queue.
+        state.stop = false;
+        stop();
+        return;
+    }
+    if state.stop || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
         if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
         return;
     }
     state.minutes = 0;
-    hw.stir.level = 0.0;
+    if is_held("stirring") { state.stop = true; } else { stop(); }
+}
+
+// Nobody measures the stirred culture any more: stop now if the cycle wants to.
+fn handle_stirred(info) {
+    if state.stop { state.stop = false; stop(); return; }
+    if state.stirring && chemostat.stir_override >= 0.0 { hw.stir.level = chemostat.stir_level; }   // an override left set ends with the hold
+}
+
+// The override takes effect at once, but only while the stirrer is meant to run
+// (and somebody holds `stirring`).
+fn handle_override(info, value) {
+    if state.stirring { hw.stir.level = stir_level_actual(); }
+}
+
+// The level the stirrer should run at now: the override while somebody holds
+// `stirring`, else `stir_level`.
+fn stir_level_actual() {
+    if chemostat.stir_override >= 0.0 && is_held("stirring") { chemostat.stir_override } else { chemostat.stir_level }
+}
+
+fn stop() {
+    state.stirring = false;
+    state.steady = false;
+    hw.stir.level = chemostat.stir_idle;   // 0 unless an idle level is set
     on(after(5.0), "handle_settled");
 }
 fn handle_settled(info) { emit("settled"); }
@@ -75,4 +134,21 @@ fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chem
 
 fn handle_pumped_out(info) { stir(); }
 
-fn stir() { hw.stir.level = chemostat.stir_level; }
+fn stir() {
+    let start = !state.stirring && chemostat.stir_level > 0.0;
+    state.stirring = chemostat.stir_level > 0.0;
+    hw.stir.level = stir_level_actual();
+    if start { steady_later(); }         // `stirring` once it stirs steadily
+}
+
+fn steady_later() {
+    state.steady = true;
+    on(after(STEADY), "handle_steady");
+}
+
+fn handle_steady(info) {
+    if !state.steady { return; }         // a duplicate, or the stirrer stopped
+    state.steady = false;
+    if state.stirring { emit("stirring"); }
+}
+

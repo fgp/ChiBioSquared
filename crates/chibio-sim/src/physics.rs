@@ -82,7 +82,11 @@ pub struct PhysicsParams {
     /// Legacy calibration `LASERb` (linear term).
     pub laser_b: f64,
     /// Counts of a populated LED at level 1 in its main band (gain 1, 255
-    /// steps, blank).
+    /// steps, blank). The LEDs shine across the vial, at right angles to the
+    /// sensor, which sees only their scatter: on the device LED C at 0.1 and
+    /// gain index 10 gives 4000 to 8000 counts in CLEAR in water, LED G
+    /// about 8000 in nm583
+    /// (docs/measurements/stuck-stirrer/, run 4).
     pub led_full_scale_counts: f64,
     /// Fluorescence counts per OD unit at full excitation (gain 1, 255 steps).
     pub fluor_counts_per_od: f64,
@@ -92,6 +96,16 @@ pub struct PhysicsParams {
     pub count_noise_rel: f64,
     /// Absolute noise (σ, counts) of the spectrometer.
     pub count_noise_abs: f64,
+    // --- stirring as the optics see it ---
+    /// The stirring level from which the vortex reaches the optics, while
+    /// the bar turns (measured on the device with 20 ml of water: 0.7 to
+    /// 0.9, full vials 0.4; docs/measurements/stuck-stirrer/).
+    pub vortex_level: f64,
+    /// Relative noise (σ) the vortex adds to every spectrometer count.
+    pub vortex_noise_rel: f64,
+    /// How much more LED light the vortex scatters into the sensor (0.3:
+    /// 30 % more).
+    pub vortex_led_gain: f64,
 }
 
 impl Default for PhysicsParams {
@@ -120,11 +134,14 @@ impl Default for PhysicsParams {
             od0_counts: 40_000.0,
             laser_a: 0.226,
             laser_b: 1.833,
-            led_full_scale_counts: 30_000.0,
+            led_full_scale_counts: 150.0,
             fluor_counts_per_od: 800.0,
             dark_counts: 4.0,
             count_noise_rel: 0.003,
             count_noise_abs: 3.0,
+            vortex_level: 0.4,
+            vortex_noise_rel: 0.02,
+            vortex_led_gain: 0.3,
         }
     }
 }
@@ -219,6 +236,8 @@ pub struct ReactorState {
     pub overflow_ml: f64,
     /// What the logs call this reactor.
     pub name: String,
+    /// The stir bar is stuck: the stirrer runs, but the liquid stays still.
+    pub stir_stuck: bool,
     /// The volume of the overflow going on (`None`: none).
     spilling: Option<f64>,
     last_update: MonoTime,
@@ -240,6 +259,7 @@ impl ReactorState {
             pump_on_s: [0.0; 4],
             overflow_ml: 0.0,
             name: String::new(),
+            stir_stuck: false,
             spilling: None,
             last_update: now,
         }
@@ -253,6 +273,11 @@ impl ReactorState {
             Output::Laser650 => (raw / (0.303 * 4095.9)).min(1.0),
             _ => raw / 4096.0,
         }
+    }
+
+    /// The bar turns fast enough for its vortex to reach the optics.
+    pub fn vortex(&self, p: &PhysicsParams) -> bool {
+        !self.stir_stuck && self.level(Output::Stir) > 0.0 && self.level(Output::Stir) >= p.vortex_level
     }
 
     /// Everything off (outputs 0, pumps off); the physics continues.
@@ -356,7 +381,7 @@ impl ReactorState {
         let gain_factor = 2f64.powi(shot.gain as i32 - 1);
         let int_factor = (shot.steps as f64 + 1.0) / 256.0;
         let scale = gain_factor * int_factor;
-        let led_att = 10f64.powf(-0.8 * self.od);
+        let led_att = 10f64.powf(-0.8 * self.od) * if self.vortex(p) { 1.0 + p.vortex_led_gain } else { 1.0 };
         let laser_t = 10f64.powf(-p.laser_r(self.od));
 
         let mut bands = [0.0f64; 11]; // indexed like Band::ALL
@@ -503,6 +528,8 @@ mod tests {
         s.set_level(Output::Laser650, 1.0);
         let e = s.expected_counts(&p, LedVersion::V1, &shot);
         assert!((e[0] - p.od0_counts).abs() / p.od0_counts < 0.01, "{e:?}");
+        // The LEDs only by their scatter: much weaker, read at a high gain.
+        let shot = SpectrumShot { gain: 10, ..shot };
         s.switch_off();
         s.set_level(Output::Led(Led::G), 0.1);
         assert!(s.expected_counts(&p, LedVersion::V1, &shot)[1] > 1000.0);

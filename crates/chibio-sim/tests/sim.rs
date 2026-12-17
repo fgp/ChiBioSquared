@@ -230,11 +230,12 @@ fn spectrometer_gain_steps_saturation_and_darkness() {
     assert!(r.counts.iter().all(|c| *c < 40), "{:?}", r.counts);
     assert!(!r.saturated);
     s.set_output(Output::Led(Led::G), 0.1).unwrap();
-    let lo = s.read_spectrum(&SpectrumShot { bands: vec![Band::Nm583], gain: 1, steps: 100 }).unwrap().counts[0] as f64;
-    let hi = s.read_spectrum(&SpectrumShot { bands: vec![Band::Nm583], gain: 3, steps: 100 }).unwrap().counts[0] as f64;
-    assert!((hi / lo - 4.0).abs() < 0.3, "gain 1 -> 3 is x4: {lo} {hi}");
-    s.set_output(Output::Led(Led::G), 1.0).unwrap();
-    let sat = s.read_spectrum(&SpectrumShot { bands: vec![Band::Nm583], gain: 10, steps: 255 }).unwrap();
+    let lo = s.read_spectrum(&SpectrumShot { bands: vec![Band::Nm583], gain: 7, steps: 100 }).unwrap().counts[0] as f64;
+    let hi = s.read_spectrum(&SpectrumShot { bands: vec![Band::Nm583], gain: 9, steps: 100 }).unwrap().counts[0] as f64;
+    assert!((hi / lo - 4.0).abs() < 0.3, "gain 7 -> 9 is x4: {lo} {hi}");
+    s.set_output(Output::Led(Led::G), 0.0).unwrap();
+    s.set_output(Output::Laser650, 1.0).unwrap();
+    let sat = s.read_spectrum(&SpectrumShot { bands: vec![Band::Clear], gain: 10, steps: 255 }).unwrap();
     assert!(sat.saturated && sat.counts[0] == 65535);
 }
 
@@ -271,8 +272,8 @@ fn led_version_detection_matches_board() {
         s.set_output(Output::Led(Led::G), 0.1).unwrap();
         let g = s.read_spectrum(&shot).unwrap().counts[0];
         match version {
-            LedVersion::V1 => assert!(g > 500 && h < 50, "g={g} h={h}"),
-            LedVersion::V2 => assert!(h > 500 && g < 50, "g={g} h={h}"),
+            LedVersion::V1 => assert!(g > 150 && h < 50, "g={g} h={h}"),
+            LedVersion::V2 => assert!(h > 150 && g < 50, "g={g} h={h}"),
         }
     }
 }

@@ -550,6 +550,12 @@ impl SimBackend {
         self.with_reactor(slot, |r| r.state.od = od);
     }
 
+    /// Sticks or frees the stir bar: while stuck, the stirrer runs but the
+    /// liquid stays still, as the optics see it.
+    pub fn set_stir_stuck(&self, slot: Slot, stuck: bool) {
+        self.with_reactor(slot, |r| r.state.stir_stuck = stuck);
+    }
+
     /// Sets the true vial temperature (the board/external sensors follow).
     pub fn set_temp(&self, slot: Slot, temp_c: f64) {
         self.with_reactor(slot, |r| r.state.temp_c = temp_c);
@@ -1057,7 +1063,12 @@ impl SlotBackend for SimSlot {
                     (counts, saturated)
                 }
                 _ => {
-                    let expected = r.state.expected_counts(&r.params, r.led_version, &shot);
+                    let mut expected = r.state.expected_counts(&r.params, r.led_version, &shot);
+                    if r.state.vortex(&r.params) {
+                        for e in &mut expected {
+                            *e *= 1.0 + r.rng.noise(r.params.vortex_noise_rel);
+                        }
+                    }
                     ReactorState::noisy_counts(&r.params, &mut r.rng, &expected)
                 }
             };

@@ -90,9 +90,19 @@ impl Run {
 
     /// Ends the run; no script may have failed or logged a warning.
     fn finish(self) {
+        self.finish_expecting(&[]);
+    }
+
+    /// Ends the run; no script may have failed or logged a warning other than
+    /// one containing one of `expected`.
+    fn finish_expecting(self, expected: &[&str]) {
         self.rig.stop(&self.c);
         assert!(failures(&self.rig).is_empty(), "failed runs: {:?}", failures(&self.rig));
-        assert!(script_warnings(&self.rig).is_empty(), "warnings: {:?}", script_warnings(&self.rig));
+        let warnings: Vec<_> = script_warnings(&self.rig)
+            .into_iter()
+            .filter(|(_, m)| !expected.iter().any(|x| m.contains(x)))
+            .collect();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
     }
 }
 
@@ -302,7 +312,7 @@ fn nextgen_chemostat_no_medium_without_a_reading() {
 }
 
 /// The calibration, once the button is pressed: waits for the temperature, then for the readings to settle. Until then
-/// there is no OD and no pumping.
+/// there is no OD and no pumping, but the raw readings are published.
 #[test]
 fn nextgen_od_calibrates_first() {
     let r = Run::uncalibrated(CHEMOSTAT, 0.0, 4.0);
@@ -310,6 +320,9 @@ fn nextgen_od_calibrates_first() {
     let status = || r.c.store().get("od.status").unwrap().to_string();
     r.rig.run_for(120.0);
     assert!(status().contains("not calibrated"), "{}", status());
+    // The raw readings are published before the calibration; the OD is not.
+    assert!(r.var("od.raw") > 0.0 && r.var("od.spread") >= 0.0, "raw {}", r.var("od.raw"));
+    assert_eq!(r.var("od.value"), 0.0);
     r.calibrate();
     let mut minutes = 0;
     while !r.is("thermostat.thermalized") {
@@ -620,4 +633,285 @@ fn nextgen_od_ignores_slow_measurements() {
     assert!(r.c.store().get("od.status").unwrap().to_string().contains("measuring"));
     assert!(r.var("od.value") != before);
     r.rig.stop(&r.c);
+}
+
+/// `stirring_monitor` with the chemostat and `od`, no pumping.
+const MONITORED: Set = &[
+    ("thermostat", THERMOSTAT),
+    ("chemostat", include_str!("../../../../../scripts/std/chemostat.rhai")),
+    ("od", include_str!("../../../../../scripts/std/od.rhai")),
+    ("stirring_monitor", include_str!("../../../../../scripts/std/stirring_monitor.rhai")),
+];
+
+impl Run {
+    fn text(&self, name: &str) -> String {
+        match self.c.store().get(name).unwrap() {
+            Value::String(s) => s,
+            v => panic!("{name} = {v:?}"),
+        }
+    }
+
+    /// The stuck belief after each of so many minutes.
+    fn stuck_per_minute(&self, minutes: usize) -> Vec<f64> {
+        (0..minutes)
+            .map(|_| {
+                self.rig.run_for(60.0);
+                self.var("stirring_monitor.stirring_stuck")
+            })
+            .collect()
+    }
+}
+
+/// The monitor learns from a turning bar, believes a stuck one within a few
+/// cycles, and lets go when it is freed. The simulator's vortex reaches the
+/// optics from level 0.4; the chemostat stirs at 0.5.
+#[test]
+fn stirring_monitor_detects_a_stuck_bar() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    let turning = r.stuck_per_minute(40);
+    eprintln!("turning: {turning:.4?}");
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    assert!(r.var("stirring_monitor.detectable") > 1.0);
+    assert!(r.var("stirring_monitor.armed") > 0.9, "armed {}", r.var("stirring_monitor.armed"));
+
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(15);
+    eprintln!("stuck: {stuck:.4?}");
+    let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
+    assert!(first < 10, "believed stuck only after {} cycles", first + 1);
+    assert!(stuck[first..].iter().all(|p| *p > 0.9), "let go while stuck: {stuck:?}");
+    assert!(r.text("stirring_monitor.status").starts_with("the stir bar is stuck: "), "{}", r.text("stirring_monitor.status"));
+
+    r.rig.sim.set_stir_stuck(Slot::M0, false);
+    let freed = r.stuck_per_minute(10);
+    eprintln!("freed: {freed:.4?}");
+    assert!(*freed.last().unwrap() < 0.1, "still believed stuck: {freed:?}");
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// Where the vortex does not reach the optics, a stuck bar cannot be told
+/// from a turning one: no alarm, and the monitor says so.
+#[test]
+fn stirring_monitor_stays_quiet_when_it_cannot_tell() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.set("chemostat.stir_level", Value::Float(0.3)); // below the simulator's vortex
+    let turning = r.stuck_per_minute(30);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(30);
+    eprintln!("turning: {turning:.4?}\nstuck: {stuck:.4?}");
+    assert!(turning.iter().chain(&stuck).all(|p| *p < 0.05), "an alarm: {turning:?} {stuck:?}");
+    assert!(r.var("stirring_monitor.armed") < 0.1, "armed {}", r.var("stirring_monitor.armed"));
+    assert!(
+        r.text("stirring_monitor.status").starts_with("no vortex seen"),
+        "{}",
+        r.text("stirring_monitor.status")
+    );
+    r.finish();
+}
+
+/// A bar stuck from the start is not learned as the normal state: the warm-up
+/// waits for cycles that show a vortex. Once freed, the monitor learns, and
+/// then believes the bar stuck when it sticks again.
+#[test]
+fn stirring_monitor_does_not_learn_a_bar_stuck_from_the_start() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let early = r.stuck_per_minute(15);
+    assert!(early.iter().all(|p| *p < 0.05), "an alarm before anything was learned: {early:?}");
+    assert!(r.text("stirring_monitor.status").contains("without a visible vortex"), "{}", r.text("stirring_monitor.status"));
+    r.rig.sim.set_stir_stuck(Slot::M0, false);
+    let turning = r.stuck_per_minute(40);
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(15);
+    eprintln!("stuck again: {stuck:.4?}");
+    assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck: {stuck:?}");
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// The experiment time of the newest record.
+fn now_exp(rig: &Rig, c: &Coordinator) -> f64 {
+    all_records(rig, c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
+}
+
+/// The monitor's wiggles after `t0`, in order: (time, seconds, the pulse time
+/// of each train). A wiggle is a history row in which `wiggles` changed; its
+/// length and pulse times are the newest values up to that row (a value that
+/// did not change has no entry in the row).
+fn wiggle_records(recs: &[Record], t0: f64) -> Vec<(f64, f64, Vec<f64>)> {
+    let (mut s, mut on) = (0.0, String::new());
+    let mut out = Vec::new();
+    for r in samples(recs) {
+        let RecordBody::Sample { values } = &r.body else { continue };
+        if let Some(Value::Float(x)) = values.get("stirring_monitor.wiggle_s") {
+            s = *x;
+        }
+        if let Some(Value::String(x)) = values.get("stirring_monitor.wiggle_on") {
+            on = x.clone();
+        }
+        if values.contains_key("stirring_monitor.wiggles") && r.t_exp > t0 {
+            out.push((r.t_exp, s, on.split_whitespace().map(|x| x.parse().unwrap()).collect()));
+        }
+    }
+    out
+}
+
+/// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
+/// the first still cycle, at most 4 s in at most 3 trains, pulse times
+/// 0.05-0.1 s); once it is believed stuck, a 4 s wiggle every cycle. Once the
+/// bar is free, the belief falls and no wiggles follow. The override is back
+/// at -1 afterwards.
+#[test]
+fn stirring_monitor_wiggles_until_freed() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    let turning = r.stuck_per_minute(40);
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    let t_stuck = now_exp(&r.rig, &r.c);
+    let early = wiggle_records(&all_records(&r.rig, &r.c), 1200.0); // after the warm-up (20 cycles)
+    assert!(early.is_empty(), "wiggles while the bar turned: {early:?}");
+
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(8);
+    eprintln!("stuck: {stuck:.4?}");
+    let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
+    let wiggles = wiggle_records(&all_records(&r.rig, &r.c), t_stuck);
+    eprintln!("wiggles: {wiggles:?}");
+
+    // Growing, the first about 1 s, at most 4 s in at most 3 trains, short pulses.
+    assert!(wiggles.len() >= 4, "too few wiggles: {wiggles:?}");
+    assert!(wiggles[0].1 >= 1.0 && wiggles[0].1 < 2.0, "first wiggle {}", wiggles[0].1);
+    assert!(wiggles[1].1 > wiggles[0].1, "effort does not grow: {wiggles:?}");
+    assert!(wiggles.iter().all(|w| w.1 <= 4.0 && !w.2.is_empty() && w.2.len() <= 3), "{wiggles:?}");
+    assert!(wiggles.iter().flat_map(|w| w.2.iter()).all(|d| (0.0495..=0.1005).contains(d)), "on-times: {wiggles:?}");
+    // Believed stuck: 4 s (3 trains) every cycle from then on.
+    let sure: Vec<_> = wiggles.iter().filter(|w| w.0 > t_stuck + 60.0 * (first as f64 + 1.0) + 1.0).collect();
+    assert!(sure.len() >= 3 && sure.iter().all(|w| w.1 == 4.0 && w.2.len() == 3), "not 4 s (3 trains) every cycle: {wiggles:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
+
+    // Freed: the belief falls, the wiggles stop.
+    r.rig.sim.set_stir_stuck(Slot::M0, false);
+    let t_free = now_exp(&r.rig, &r.c);
+    let freed = r.stuck_per_minute(4);
+    eprintln!("freed: {freed:.4?}");
+    assert!(*freed.last().unwrap() < 0.01, "still believed stuck: {freed:?}");
+    let after = wiggle_records(&all_records(&r.rig, &r.c), t_free + 75.0);
+    assert!(after.is_empty(), "wiggles after the bar came free: {after:?}");
+    assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// A bar that never comes free: 10 wiggles in a row at full effort (4 s),
+/// then the monitor gives up with a warning; it still judges the cycles.
+#[test]
+fn stirring_monitor_gives_up_after_ten_full_wiggles() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.stuck_per_minute(40);
+    let t_stuck = now_exp(&r.rig, &r.c);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(20);
+    eprintln!("stuck: {stuck:.4?}");
+    assert!(*stuck.last().unwrap() > 0.9, "not believed stuck: {stuck:?}");
+    let wiggles = wiggle_records(&all_records(&r.rig, &r.c), t_stuck);
+    eprintln!("wiggles: {wiggles:?}");
+    let full = wiggles.iter().filter(|w| w.1 == 4.0).count();
+    assert_eq!(full, 10, "{wiggles:?}");
+    assert_eq!(wiggles.last().unwrap().1, 4.0, "a wiggle after giving up: {wiggles:?}");
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: gave up wiggling (please check it)");
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// Relearn forgets the model: the monitor learns again from scratch (20
+/// cycles) and then watches as before.
+#[test]
+fn stirring_monitor_relearns() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.stuck_per_minute(30);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    r.c.set_value("var/stirring_monitor.relearn", PlainValue::Bool(true)).unwrap();
+    r.rig.run_for(1.0);
+    assert_eq!(r.text("stirring_monitor.status"), "relearning");
+    assert_eq!(r.var("stirring_monitor.armed"), 0.0);
+    r.rig.run_for(5.0 * 60.0);
+    assert!(r.text("stirring_monitor.status").starts_with("learning: "), "{}", r.text("stirring_monitor.status"));
+    r.stuck_per_minute(20);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    assert!(r.var("stirring_monitor.armed") > 0.9, "armed {}", r.var("stirring_monitor.armed"));
+
+    // Pressed at all points of the cycle, also in the middle of a stirring
+    // phase: no handler fails, and it learns again.
+    for _ in 0..25 {
+        r.c.set_value("var/stirring_monitor.relearn", PlainValue::Bool(true)).unwrap();
+        r.rig.run_for(7.0);
+    }
+    r.stuck_per_minute(25);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    r.finish();
+}
+
+/// A restart of the reactor process (results in flight are lost) in the
+/// middle of a stirring phase: the monitor goes on measuring and still
+/// notices a stuck bar.
+#[test]
+fn stirring_monitor_survives_a_restart() {
+    let Run { rig, c } = Run::new(MONITORED, 0.3, 4.0);
+    rig.run_for(25.0 * 60.0 + 25.0);
+    rig.crash(c);
+    let c = rig.coordinator();
+    rig.resume(&c);
+    let r = Run { rig, c };
+    let turning = r.stuck_per_minute(10);
+    assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
+    assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    let stuck = r.stuck_per_minute(8);
+    assert!(stuck.iter().any(|p| *p > 0.9), "never believed stuck after the restart: {stuck:?}");
+    r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// Without anybody holding `stirring`, the override is ignored: a value left
+/// behind (say by a script whose run failed in the middle of a pulse train)
+/// cannot move the stirrer. While held, it applies (stirring_monitor_wiggles_until_freed).
+#[test]
+fn chemostat_ignores_the_stir_override_without_a_hold() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.c.deactivate_script("stirring_monitor").unwrap();
+    r.rig.run_for(65.0);
+    r.set("chemostat.stir_override", Value::Float(0.0));
+    let mut levels = Vec::new();
+    for _ in 0..180 {
+        r.rig.run_for(1.0);
+        levels.push(r.var("hw.stir.level"));
+    }
+    assert!(levels.contains(&0.5), "the override moved the stirrer: {levels:?}");
+    assert!(levels.iter().all(|l| *l == 0.5 || *l == 0.0), "{levels:?}");
+    r.finish();
+}
+
+/// Deactivating the monitor in the middle of a wiggle leaves no stirrer
+/// pulsing: the runtime sets the override back to -1.
+#[test]
+fn stirring_monitor_deactivated_while_wiggling_releases_the_override() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.stuck_per_minute(40);
+    r.rig.sim.set_stir_stuck(Slot::M0, true);
+    r.stuck_per_minute(6);
+    assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: wiggling it every cycle");
+    // Into a stirring phase, where the wiggle pulses.
+    for _ in 0..60 {
+        r.rig.run_for(1.0);
+        if r.var("chemostat.stir_override") >= 0.0 { break; }
+    }
+    assert!(r.var("chemostat.stir_override") >= 0.0, "no pulses to interrupt");
+    r.c.deactivate_script("stirring_monitor").unwrap();
+    r.rig.run_for(1.0);
+    assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    let mut levels = Vec::new();
+    for _ in 0..120 {
+        r.rig.run_for(1.0);
+        levels.push(r.var("hw.stir.level"));
+    }
+    assert!(levels.iter().all(|l| *l == 0.5 || *l == 0.0), "still pulsing: {levels:?}");
+    r.finish_expecting(&["the stir bar is stuck"]);
 }

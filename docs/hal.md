@@ -3,7 +3,9 @@
 This document describes the HAL of ChiBioSquared: what it is responsible
 for, its interface, the safety mechanisms it enforces and how it handles
 faults. The overall system is described in [design.md](design.md); how to
-build, deploy and run the binaries in [DEVELOPMENT.md](DEVELOPMENT.md).
+build, deploy and run the binaries in [DEVELOPMENT.md](DEVELOPMENT.md); the
+electronics (parts, driver stages, I2C structure) in
+[hardware.md](hardware.md).
 
 "Legacy" is the Python `app.py` (see
 [legacy-architecture.md](legacy-architecture.md)). Every hardware value in
