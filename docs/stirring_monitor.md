@@ -55,7 +55,7 @@ The user's priorities, in order:
 | `chemostat.stir_level` | `chemostat` | read at each settled phase; a new level starts a new model |
 | `od.raw`, `od.spread` | `od` | the mean and the SD of the 4 settled OD readings. `od` publishes them every cycle, also before and during its calibration (run 11 measured nothing for 20 minutes because `od` then only published calibrated values). The monitor reacts to `updated("od.spread")` |
 | LED C, band `CLEAR` | HAL (`measure`) | the monitor's own measurements: LED C at 0.1, gain index 9 (256×), 255 steps; minus a dark reading with the same settings |
-| exports `stirring_stuck`, `armed`, `detectable`, `status`, event `relearn` | monitor | section 4.8 and [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor) |
+| exports `stirring_stuck`, `armed`, `detectable`, `status`, `wiggles`, `wiggle_s`, `wiggle_on`, event `relearn` | monitor | section 4.8 and [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor) |
 
 **The ordering guarantee the chemostat relies on.** The chemostat's minute
 tick uses `clear_events`
@@ -419,8 +419,9 @@ better.
 A false wiggle costs a second or two of pulses. On the device M4 was freed
 by a single 1.65 s wiggle in 7 of 11 episodes (run 16).
 
-Each wiggle writes one record: `wiggle_s` (its length) and `wiggle_on`
-(the pulse time of each train, to the ms).
+Each wiggle updates three recorded exports: `wiggles` (a count since the
+activation, so that every wiggle has a history row), `wiggle_s` (its length)
+and `wiggle_on` (the pulse time of each train, to the ms).
 
 ### 5.2 Believed stuck
 

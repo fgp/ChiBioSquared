@@ -732,30 +732,30 @@ fn stirring_monitor_does_not_learn_a_bar_stuck_from_the_start() {
 }
 
 /// The experiment time of the newest record.
-fn now_exp(c: &Coordinator) -> f64 {
-    all_records(c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
+fn now_exp(rig: &Rig, c: &Coordinator) -> f64 {
+    all_records(rig, c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
 }
 
-/// The monitor's wiggle records (seconds, the pulse time of each train) after
-/// `t0`, in order.
+/// The monitor's wiggles after `t0`, in order: (time, seconds, the pulse time
+/// of each train). A wiggle is a history row in which `wiggles` changed; its
+/// length and pulse times are the newest values up to that row (a value that
+/// did not change has no entry in the row).
 fn wiggle_records(recs: &[Record], t0: f64) -> Vec<(f64, f64, Vec<f64>)> {
-    samples(recs, "stirring_monitor")
-        .into_iter()
-        .filter(|r| r.t_exp > t0)
-        .filter_map(|r| match &r.body {
-            RecordBody::Sample { values } => match values.get("stirring_monitor.wiggle_s") {
-                Some(Value::Float(s)) => {
-                    let trains = match values.get("stirring_monitor.wiggle_on") {
-                        Some(Value::String(t)) => t.split_whitespace().map(|x| x.parse().unwrap()).collect(),
-                        _ => vec![],
-                    };
-                    Some((r.t_exp, *s, trains))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
+    let (mut s, mut on) = (0.0, String::new());
+    let mut out = Vec::new();
+    for r in samples(recs) {
+        let RecordBody::Sample { values } = &r.body else { continue };
+        if let Some(Value::Float(x)) = values.get("stirring_monitor.wiggle_s") {
+            s = *x;
+        }
+        if let Some(Value::String(x)) = values.get("stirring_monitor.wiggle_on") {
+            on = x.clone();
+        }
+        if values.contains_key("stirring_monitor.wiggles") && r.t_exp > t0 {
+            out.push((r.t_exp, s, on.split_whitespace().map(|x| x.parse().unwrap()).collect()));
+        }
+    }
+    out
 }
 
 /// A bar that sticks after the warm-up: wiggles of growing effort (1 s after
@@ -768,15 +768,15 @@ fn stirring_monitor_wiggles_until_freed() {
     let r = Run::new(MONITORED, 0.3, 4.0);
     let turning = r.stuck_per_minute(40);
     assert!(turning.iter().all(|p| *p < 0.01), "a false alarm: {turning:?}");
-    let t_stuck = now_exp(&r.c);
-    let early = wiggle_records(&all_records(&r.c), 1200.0); // after the warm-up (20 cycles)
+    let t_stuck = now_exp(&r.rig, &r.c);
+    let early = wiggle_records(&all_records(&r.rig, &r.c), 1200.0); // after the warm-up (20 cycles)
     assert!(early.is_empty(), "wiggles while the bar turned: {early:?}");
 
     r.rig.sim.set_stir_stuck(Slot::M0, true);
     let stuck = r.stuck_per_minute(8);
     eprintln!("stuck: {stuck:.4?}");
     let first = stuck.iter().position(|p| *p > 0.9).expect("never believed stuck");
-    let wiggles = wiggle_records(&all_records(&r.c), t_stuck);
+    let wiggles = wiggle_records(&all_records(&r.rig, &r.c), t_stuck);
     eprintln!("wiggles: {wiggles:?}");
 
     // Growing, the first about 1 s, at most 4 s in at most 3 trains, short pulses.
@@ -792,11 +792,11 @@ fn stirring_monitor_wiggles_until_freed() {
 
     // Freed: the belief falls, the wiggles stop.
     r.rig.sim.set_stir_stuck(Slot::M0, false);
-    let t_free = now_exp(&r.c);
+    let t_free = now_exp(&r.rig, &r.c);
     let freed = r.stuck_per_minute(4);
     eprintln!("freed: {freed:.4?}");
     assert!(*freed.last().unwrap() < 0.01, "still believed stuck: {freed:?}");
-    let after = wiggle_records(&all_records(&r.c), t_free + 75.0);
+    let after = wiggle_records(&all_records(&r.rig, &r.c), t_free + 75.0);
     assert!(after.is_empty(), "wiggles after the bar came free: {after:?}");
     assert_eq!(r.var("chemostat.stir_override"), -1.0);
     r.finish_expecting(&["the stir bar is stuck"]);
@@ -808,18 +808,37 @@ fn stirring_monitor_wiggles_until_freed() {
 fn stirring_monitor_gives_up_after_ten_full_wiggles() {
     let r = Run::new(MONITORED, 0.3, 4.0);
     r.stuck_per_minute(40);
-    let t_stuck = now_exp(&r.c);
+    let t_stuck = now_exp(&r.rig, &r.c);
     r.rig.sim.set_stir_stuck(Slot::M0, true);
     let stuck = r.stuck_per_minute(20);
     eprintln!("stuck: {stuck:.4?}");
     assert!(*stuck.last().unwrap() > 0.9, "not believed stuck: {stuck:?}");
-    let wiggles = wiggle_records(&all_records(&r.c), t_stuck);
+    let wiggles = wiggle_records(&all_records(&r.rig, &r.c), t_stuck);
     eprintln!("wiggles: {wiggles:?}");
     let full = wiggles.iter().filter(|w| w.1 == 4.0).count();
     assert_eq!(full, 10, "{wiggles:?}");
     assert_eq!(wiggles.last().unwrap().1, 4.0, "a wiggle after giving up: {wiggles:?}");
     assert_eq!(r.text("stirring_monitor.status"), "the stir bar is stuck: gave up wiggling (please check it)");
     r.finish_expecting(&["the stir bar is stuck"]);
+}
+
+/// Relearn forgets the model: the monitor learns again from scratch (20
+/// cycles) and then watches as before.
+#[test]
+fn stirring_monitor_relearns() {
+    let r = Run::new(MONITORED, 0.3, 4.0);
+    r.stuck_per_minute(30);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    r.c.set_value("var/stirring_monitor.relearn", PlainValue::Bool(true)).unwrap();
+    r.rig.run_for(1.0);
+    assert_eq!(r.text("stirring_monitor.status"), "relearning");
+    assert_eq!(r.var("stirring_monitor.armed"), 0.0);
+    r.rig.run_for(5.0 * 60.0);
+    assert!(r.text("stirring_monitor.status").starts_with("learning: "), "{}", r.text("stirring_monitor.status"));
+    r.stuck_per_minute(20);
+    assert_eq!(r.text("stirring_monitor.status"), "watching");
+    assert!(r.var("stirring_monitor.armed") > 0.9, "armed {}", r.var("stirring_monitor.armed"));
+    r.finish();
 }
 
 /// Without anybody holding `stirring`, the override is ignored: a value left

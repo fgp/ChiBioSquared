@@ -36,6 +36,12 @@ export("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monit
                    overview: true, precision: 2,
                    description: "the chance that a bar stuck from now on is noticed within 3 cycles (0: learning, or blind at this level)" });
 export("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
+export("wiggles", #{ default: 0, record: true, label: "Wiggles", group: "Stirring monitor", advanced: true,
+                     description: "pulse trains given to free the bar (counted since the activation)" });
+export("wiggle_s", #{ default: 0.0, record: true, label: "Last wiggle", group: "Stirring monitor", advanced: true, unit: "s", precision: 2,
+                      description: "the length of the last wiggle, pauses included" });
+export("wiggle_on", #{ default: "", record: true, label: "Last wiggle's pulse times", group: "Stirring monitor", advanced: true,
+                       description: "the pulse time of each of its trains (s)" });
 export("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
                      description: "forget what was learned; the bar must turn for the next 20 cycles" });
 
@@ -163,10 +169,13 @@ fn train(len) {
     [d, max(1, (len / (2.0 * d)).to_int())]
 }
 
-// One record per wiggle: its length (s) and each train's pulse time (s, to the ms).
+// Each wiggle: the count, its length (s) and each train's pulse time (s, to the ms),
+// as recorded variables (the counter gives every wiggle a history row).
 fn pulse_trains(s, trains) {
     let ons = trains.map(|t| `${(t[0] * 1000.0).round() / 1000.0}`);
-    record(#{ wiggle_s: s, wiggle_on: ons.reduce(|acc, x| if acc == "" { x } else { acc + " " + x }, "") });
+    stirring_monitor.wiggles += 1;
+    stirring_monitor.wiggle_s = s;
+    stirring_monitor.wiggle_on = ons.reduce(|acc, x| if acc == "" { x } else { acc + " " + x }, "");
     state.trains = trains;
     next_train();
 }
@@ -317,6 +326,8 @@ fn handle_relearn(info) {
     stirring_monitor.detectable = 0.0;
     stirring_monitor.armed = 0.0;
     stirring_monitor.status = "relearning";
+    state.wiggle = 0.0;                  // nothing planned from the old model
+    state.full = 0;
 }
 
 fn new_model(level) {
