@@ -20,8 +20,9 @@
 //!   killed (`presence_ping` at its start) and after a reactor restart; a
 //!   hung manager (`SIGSTOP`) is found by its `ping` and replaced.
 //! * `a_restart_leaves_no_unmarked_gap_in_the_records`: after kill -9 of
-//!   the supervisor and after a clean restart, every gap in the stored
-//!   records is covered by a `records_lost` marker (invariant V9).
+//!   the supervisor and after a clean restart, the stored records have no
+//!   gap in `seq` (invariant V9; lost items are marked by `records_lost`
+//!   events, which have a `seq` of their own).
 //! * `a_reactor_killed_after_a_checkpoint_resumes_its_state`: with the
 //!   periodic commit long ago, a reactor killed right after a checkpoint
 //!   with a change resumes the changed state (soak finding, WP13b3).
@@ -460,8 +461,7 @@ fn run_config() -> RunConfig {
 }
 
 /// A reactor's client, and where its live values are: the datalogger's
-/// stream (the reactor's `variables` reply is phase A's and above
-/// `MAX_MESSAGE` with these scripts).
+/// stream.
 struct Rx {
     client: ReactorClient,
     sock: PathBuf,
@@ -737,7 +737,7 @@ fn kill_tests() {
     let hq = chibio_api::control::HistoryQuery { names: vec!["probe.n".into()], max_points: 50, ..Default::default() };
     let ctl = st.control();
     let db = PathBuf::from(ctl.current_experiment().unwrap().unwrap().db_path);
-    let live = chibio_store_read::history_with(&db, &m0, &hq, &[]).unwrap();
+    let live = chibio_store_read::history_with(&db, &m0, &hq).unwrap();
     let live_n: u32 = live.series[0].points.iter().map(|p| p.n).sum();
     assert!(live_n > 0, "{live:?}");
 
@@ -751,7 +751,7 @@ fn kill_tests() {
     // --- end the experiment ---
     let ended = st.control_long().end_experiment().unwrap();
     // The end committed everything the reactors sent.
-    let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq, &[]).unwrap();
+    let hist = chibio_store_read::history_with(Path::new(&ended.db_path), &m0, &hq).unwrap();
     let hist_n: u32 = hist.series[0].points.iter().map(|p| p.n).sum();
     assert!(hist_n >= live_n, "{hist_n} < {live_n}");
     assert!(hist.last_seq >= live.last_seq);
@@ -842,8 +842,8 @@ fn kill_tests() {
 }
 
 /// Device finding (h0-kill-supervisor, invariant V9): after a restart of
-/// the stack, every gap in a device's stored records is covered by a
-/// `records_lost` marker. Checked after kill -9 of the supervisor (the
+/// the stack, a device's stored records have no gap in `seq` (the
+/// datalogger numbers them). Checked after kill -9 of the supervisor (the
 /// children stop through the parent pipe) and after a clean restart.
 #[test]
 fn a_restart_leaves_no_unmarked_gap_in_the_records() {
@@ -871,8 +871,7 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
     wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
     probe_advances(&r0, 3, "M0's probe");
 
-    // Every record follows the one before it, or a records_lost marker
-    // accounts for the gap.
+    // Every record follows the one before it.
     let check = |st: &Stack, what: &str, resumes: usize| {
         let recs = wait_for("the resume committed", Duration::from_secs(10), || {
             let r = all_records(st, &m0);
@@ -884,12 +883,12 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
                 let listing: Vec<String> = recs.iter().map(|r| format!("{} {:?}", r.seq, r.body)).collect();
                 assert!(
                     r.seq == p + 1,
-                    "{what}: record seq {} follows {p} without a records_lost marker:\n{}",
+                    "{what}: record seq {} follows {p}:\n{}",
                     r.seq,
                     listing.join("\n")
                 );
             }
-            prev = Some(chibio_api::data::RecordsLost::covered_by(r));
+            prev = Some(r.seq);
         }
     };
 

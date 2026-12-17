@@ -25,7 +25,7 @@ impl ClockTrust {
     }
 }
 
-/// Who confirmed the time (the `source` of a `clock_confirmed` record).
+/// Who confirmed the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TimeSource {

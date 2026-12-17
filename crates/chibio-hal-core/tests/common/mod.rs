@@ -496,10 +496,6 @@ pub fn eventually(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     }
 }
 
-pub fn now_mono() -> MonoTime {
-    SystemClock.now()
-}
-
 /// Runs a completion form and waits (real time, 10 s at most) for its
 /// answer.
 pub fn answer<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> T {

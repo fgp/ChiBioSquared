@@ -1159,13 +1159,6 @@ impl ServerBuilder {
         self
     }
 
-    /// Send buffer of connections on the external listener (default
-    /// [`sock::STREAM_BUFFER`]: the RPC service multiplexes).
-    pub fn ext_reply_buffer(mut self, bytes: usize) -> Self {
-        self.ext_buffer = bytes;
-        self
-    }
-
     /// Send buffer of a connection once it subscribes (default
     /// [`sock::STREAM_BUFFER`]).
     pub fn stream_buffer(mut self, bytes: usize) -> Self {

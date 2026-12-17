@@ -14,7 +14,6 @@ use chibio_api::ids::DeviceId;
 use chibio_api::stream::keys;
 use chibio_api::vars::{Value, VarKind, VarMeta, VarName};
 
-use super::ClockCorrections;
 use super::db::DbReader;
 use chibio_store_read::DbError;
 
@@ -36,7 +35,6 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
     let db = DbReader::open(db_path).map_err(err)?;
     let scripts_dir = chibio_store_read::scripts_dir(db_path.parent().unwrap_or(Path::new(".")));
     let scripts = db.run_config(device).map_err(err)?.map(|c| c.scripts).unwrap_or_default();
-    let corrections = ClockCorrections::from_segments(&db.segments(device).map_err(err)?);
     let filter = RecordFilter {
         events: [events::JOINED, events::SCRIPT_ACTIVATED, events::SCRIPT_DEACTIVATED].map(String::from).to_vec(),
         ..Default::default()
@@ -75,7 +73,7 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
             ExperimentScript {
                 title: title.unwrap_or_else(|| s.name.clone()),
                 description: description.unwrap_or_default(),
-                runs: runs(&s.name, &records, &corrections),
+                runs: runs(&s.name, &records),
                 variables: take_variables(&s.name, metas, &mut values),
                 state: states.remove(&s.name).unwrap_or_default(),
                 file: scripts_dir.join(&s.path).display().to_string(),
@@ -117,15 +115,14 @@ fn event(r: &Record) -> Option<(&str, &serde_json::Value)> {
 
 /// When `script` was switched on and off. A switch-off that was not recorded
 /// (a crash right after it) leaves the run open until the next one.
-fn runs(script: &str, records: &[Record], corrections: &ClockCorrections) -> Vec<ScriptRun> {
+fn runs(script: &str, records: &[Record]) -> Vec<ScriptRun> {
     let mut out: Vec<ScriptRun> = Vec::new();
     for r in records {
         let Some((event, data)) = event(r) else { continue };
         if data["script"].as_str() != Some(script) {
             continue;
         }
-        let t = corrections.apply(r);
-        let at = ScriptTime { t_wall: t.t_wall, t_exp: t.t_exp, uncertain: t.state.is_tentative() };
+        let at = ScriptTime { t_wall: r.t_wall, t_exp: r.t_exp, uncertain: r.t_tentative };
         let open = out.last_mut().filter(|x| x.off.is_none());
         match (event, open) {
             (events::SCRIPT_ACTIVATED, None) => out.push(ScriptRun { on: at, off: None, off_by: None }),

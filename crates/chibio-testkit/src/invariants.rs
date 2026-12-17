@@ -59,7 +59,7 @@ impl Inv {
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
             Inv::V7 => "no script_error (a failed run), error log or involuntary deactivation unless allowed",
             Inv::V8 => "exported values finite and inside their declared ranges",
-            Inv::V9 => "records: seq increasing, gaps only with a records_lost marker, experiment time monotonic",
+            Inv::V9 => "records: seq contiguous, experiment time monotonic",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
             Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3, FT-7)",
             Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3, FT-7)",
@@ -701,8 +701,7 @@ impl Invariant for V8 {
 
 #[derive(Default)]
 struct V9 {
-    /// The last `seq` accounted for: a `records_lost` marker accounts for
-    /// its whole gap.
+    /// The last `seq` seen.
     last_seq: Vec<Option<u64>>,
     last_t_exp: Vec<f64>,
     /// After a crash restart the stream may restart below what was seen,
@@ -751,13 +750,13 @@ impl Invariant for V9 {
             let r = &o.record;
             if let Some(prev) = self.last_seq[i] {
                 if r.seq != prev + 1 && !self.reset[i] {
-                    out.push(viol(Inv::V9, Some(i), o.t, format!("record seq {} follows {prev} (no records_lost marker)", r.seq)));
+                    out.push(viol(Inv::V9, Some(i), o.t, format!("record seq {} follows {prev}", r.seq)));
                 }
             }
             if r.t_exp + 1e-6 < self.last_t_exp[i] && !self.reset[i] {
                 out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back: {:.3} after {:.3} (seq {})", r.t_exp, self.last_t_exp[i], r.seq)));
             }
-            self.last_seq[i] = Some(chibio_api::data::RecordsLost::covered_by(r));
+            self.last_seq[i] = Some(r.seq);
             self.last_t_exp[i] = r.t_exp;
         }
         for o in &cx.obs.new_records {

@@ -33,6 +33,9 @@ use crate::scenario::{Action, Restart, Scenario, Scripts};
 
 /// 2026-12-08T15:30:00Z (the same origin as the control crate's tests).
 const T0: EpochMs = EpochMs(1_796_743_800_000);
+/// The supervisor's periodic rescan (`rescan_interval`, docs/hal.md 7.2
+/// "Leaving Faulted"), emulated.
+const RESCAN_EVERY: Duration = Duration::from_secs(60);
 
 const THERMOSTAT: &str = include_str!("../../../scripts/std/thermostat.rhai");
 const CHEMOSTAT: &str = include_str!("../../../scripts/std/chemostat.rhai");
@@ -128,9 +131,8 @@ pub struct InProcRig {
     seed: u64,
     poll: Duration,
     safety: SafetyConfig,
-    /// The supervisor's periodic rescan (60 s in production; `None`: never).
-    /// A `Faulted` or `Absent` device is re-admitted only by a scan.
-    rescan_every: Option<Duration>,
+    /// When the emulated periodic rescan (the supervisor's, 60 s) runs
+    /// next. A `Faulted` or `Absent` device is re-admitted only by a scan.
     next_scan: Duration,
 }
 
@@ -285,17 +287,8 @@ impl InProcRig {
             seed,
             poll,
             safety,
-            rescan_every: Some(Duration::from_secs(60)),
-            next_scan: Duration::from_secs(60),
+            next_scan: RESCAN_EVERY,
         }
-    }
-
-    /// Emulates the supervisor's periodic rescan (default 60 s, as the
-    /// supervisor's `rescan_interval` and docs/hal.md 7.2 "Leaving Faulted");
-    /// `None` turns it off.
-    pub fn set_rescan_interval(&mut self, every: Option<Duration>) {
-        self.rescan_every = every;
-        self.next_scan = self.now() + every.unwrap_or_default();
     }
 
     /// The simulator, for tests that want to look at (or poke) the ground
@@ -495,13 +488,11 @@ impl Rig for InProcRig {
         if reached != t {
             return Err(RigError::Stalled(self.clock.describe()));
         }
-        if let Some(every) = self.rescan_every {
-            if self.now() >= self.next_scan {
-                self.next_scan = self.now() + every;
-                let hal = self.hal.clone();
-                let _ = self.drive(move || Controller::scan(&*hal));
-                self.settle();
-            }
+        if self.now() >= self.next_scan {
+            self.next_scan = self.now() + RESCAN_EVERY;
+            let hal = self.hal.clone();
+            let _ = self.drive(move || Controller::scan(&*hal));
+            self.settle();
         }
         Ok(())
     }

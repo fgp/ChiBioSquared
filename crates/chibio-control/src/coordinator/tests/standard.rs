@@ -67,7 +67,6 @@ fn standard_experiment_48h() {
         &rig.exps.db_path(&rig.exp.folder),
         &rig.id,
         &chibio_api::control::HistoryQuery { names: vec!["cycle.od".into()], max_points: 200, ..Default::default() },
-        &[],
     )
     .unwrap();
     assert!(!h.series[0].points.is_empty() && h.series[0].points.len() <= 200);

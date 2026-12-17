@@ -1,9 +1,9 @@
 //! Persisted data formats (docs/design.md, "Experiments and data"):
-//! data records, the controller checkpoint, experiment metadata and the
-//! current-experiment pointer.
+//! data records, timers, experiment metadata and the current-experiment
+//! pointer.
 //!
-//! The checkpoint parts and the pointer are UTF-8 JSON and carry `"schema"`;
-//! readers reject versions they do not know. Field order in the structs is
+//! The pointer is UTF-8 JSON and carries `"schema"`; readers reject
+//! versions they do not know. Field order in the structs is
 //! the serialised order.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::RunConfig;
 use crate::ids::{DeviceId, Slot};
 use crate::time::ClockTrust;
-use crate::vars::{VarName, Value, is_identifier};
+use crate::vars::{Value, is_identifier};
 
 /// Schema version of every file defined in this module.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -33,16 +33,15 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     /// Strictly increasing within the stream (per experiment and device),
-    /// starting at 1, never duplicated. It may have gaps: records that were
-    /// produced but lost on the way to the database. Every gap starts with a
-    /// [`events::RECORDS_LOST`] event whose own `seq` is the first missing one
-    /// ([`RecordsLost`]). Readers must not assume contiguity.
+    /// starting at 1, never duplicated; the datalogger numbers what it
+    /// stores. Items lost before they were stored (dropped by a sender, or
+    /// not committed by a datalogger that died) have no `seq`: an
+    /// [`events::RECORDS_LOST`] event says so.
     pub seq: u64,
     /// The kind and its payload; serialised flattened, with `"kind"` as tag.
     #[serde(flatten)]
     pub body: RecordBody,
-    /// Producer: a script name, `"runtime"`, `"manual"`, `"hal"`, or, for
-    /// `clock_confirmed`, the [`TimeSource`] (`"ntp"` / `"user"`).
+    /// Producer: a script name, `"runtime"`, `"manual"`, `"hal"`.
     pub source: String,
     /// Slot the reactor was plugged into when the record was produced; `None`
     /// if it was absent. The only place the slot is persisted (docs/design.md, "Reactor identity").
@@ -53,8 +52,7 @@ pub struct Record {
     /// Elapsed experiment time in seconds (accumulated across resumes; see
     /// docs/design.md, "Experiment time and segments").
     pub t_exp: f64,
-    /// `true` while the clock was unconfirmed: add the `gap_s` of the
-    /// `clock_confirmed` record of the same `segment` to `t_wall` and `t_exp`.
+    /// `true` while the clock was unconfirmed.
     pub t_tentative: bool,
     /// Resume counter of this reactor run: 0 for the first start in the
     /// experiment, +1 for every later start or resume (each opens a new
@@ -76,30 +74,14 @@ pub enum RecordBody {
         #[serde(default)]
         data: serde_json::Value,
     },
-    /// The clock became trusted. `segment` (of the record) is the segment the
-    /// correction applies to; `source` is `"ntp"` or `"user"`.
-    ClockConfirmed {
-        /// Correction in seconds to add to `t_wall`/`t_exp` of every tentative
-        /// record of that segment. May be negative.
-        gap_s: f64,
-        /// The true wall time at the last resume in the segment.
-        true_resume_wall: EpochMs,
-    },
-    /// An earlier segment whose gap can never be computed (several reboots
-    /// before the clock was confirmed). Its timestamps stay tentative;
-    /// the export makes it an epoch of its own. `segment` is that segment.
-    ClockUnresolved {},
 }
 
 impl Record {
-    /// The record's kind name (`"sample"`, `"event"`, `"clock_confirmed"`,
-    /// `"clock_unresolved"`).
+    /// The record's kind name (`"sample"`, `"event"`).
     pub fn kind(&self) -> &'static str {
         match self.body {
             RecordBody::Sample { .. } => "sample",
             RecordBody::Event { .. } => "event",
-            RecordBody::ClockConfirmed { .. } => "clock_confirmed",
-            RecordBody::ClockUnresolved {} => "clock_unresolved",
         }
     }
 }
@@ -152,76 +134,12 @@ pub mod events {
     /// Stands in for a record the database cannot store (a non-finite
     /// number), with the same `seq` (`data`: error).
     pub const RECORD_DROPPED: &str = "record_dropped";
-    /// Records were lost before they reached the database: a gap in `seq`
-    /// (`data`: [`RecordsLost`](super::RecordsLost); `source`:
-    /// [`SOURCE_DATALOGGER`](super::SOURCE_DATALOGGER)). Its own `seq` is the
-    /// first missing one.
+    /// Events were dropped by their sender, or a datalogger that died lost
+    /// what it had not committed (`data`:
+    /// [`RecordsLostData`](crate::stream::RecordsLostData); `source`:
+    /// [`SOURCE_REACTOR`](crate::stream::SOURCE_REACTOR) or
+    /// [`SOURCE_DATALOGGER`](crate::stream::SOURCE_DATALOGGER)).
     pub const RECORDS_LOST: &str = "records_lost";
-}
-
-/// `source` of the records the datalogger writes itself (the
-/// [`events::RECORDS_LOST`] markers).
-pub const SOURCE_DATALOGGER: &str = "datalogger";
-
-/// Why records were lost ([`RecordsLost::reason`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordsLostReason {
-    /// The datalogger restarted and lost what it had not committed yet: the
-    /// first gap of a device after the datalogger's start.
-    DataloggerRestart,
-    /// The datalogger was not reachable (or too slow) and the reactor dropped
-    /// records it could not send: a later gap while the datalogger runs.
-    DataloggerUnreachable,
-    /// Found by the database writer itself, without an explanation.
-    Unknown,
-}
-
-/// The `data` of a [`events::RECORDS_LOST`] event: the records `from..=to`
-/// (both inclusive) never reached the database. The event itself carries
-/// `seq = from`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordsLost {
-    pub from: u64,
-    pub to: u64,
-    pub reason: RecordsLostReason,
-}
-
-impl RecordsLost {
-    /// The marker record of this gap. It takes its times, segment and slot
-    /// from `next`, the record that revealed the gap (so experiment time
-    /// stays monotonic in the stream).
-    pub fn marker(&self, next: &Record) -> Record {
-        Record {
-            seq: self.from,
-            body: RecordBody::Event {
-                event: events::RECORDS_LOST.into(),
-                data: serde_json::to_value(self).unwrap_or(serde_json::Value::Null),
-            },
-            source: SOURCE_DATALOGGER.into(),
-            slot: next.slot,
-            t_wall: next.t_wall,
-            t_exp: next.t_exp,
-            t_tentative: next.t_tentative,
-            segment: next.segment,
-        }
-    }
-
-    /// The gap a record marks, if it is a `records_lost` marker.
-    pub fn of(r: &Record) -> Option<RecordsLost> {
-        match &r.body {
-            RecordBody::Event { event, data } if event == events::RECORDS_LOST => {
-                serde_json::from_value(data.clone()).ok()
-            }
-            _ => None,
-        }
-    }
-
-    /// The last `seq` a record accounts for: `to` of a marker, else its own
-    /// `seq`. The next record of the stream has a higher `seq`.
-    pub fn covered_by(r: &Record) -> u64 {
-        RecordsLost::of(r).map_or(r.seq, |g| g.to.max(r.seq))
-    }
 }
 
 /// A timer of a script, persisted so `info.dt` / `info.missed` survive restarts.
@@ -242,68 +160,6 @@ pub struct TimerState {
     /// The handler's arguments after `info`: what the one-shot or event carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<serde_json::Value>,
-}
-
-/// A time since the controller's boot. Two of them with the same `id` can be
-/// compared, whichever process took them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootTime {
-    /// The kernel's boot ID (changes at every boot).
-    pub id: String,
-    pub uptime_ms: u64,
-}
-
-/// The `run` part of a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunCheckpoint {
-    pub schema: u32,
-    /// The active scripts, restored without running their activation check
-    /// (a checkpoint exists only for a joined reactor).
-    pub active: Vec<String>,
-    /// Accumulated experiment time at `last_commit_wall`, seconds.
-    pub elapsed_s: f64,
-    /// Wall time of the commit (used for the gap and the clock sanity check).
-    pub last_commit_wall: EpochMs,
-    /// The time since boot at `last_commit_wall`, if known: gives the exact
-    /// gap when the process restarts without a reboot.
-    pub boot: Option<BootTime>,
-    /// Current segment and whether its timestamps are tentative.
-    pub segment: u32,
-    pub segment_tentative: bool,
-    /// Earlier tentative segments that can no longer be resolved.
-    pub unresolved_segments: Vec<u32>,
-    /// Highest data `seq` committed when the checkpoint was taken.
-    pub last_flushed_seq: u64,
-    /// Per script: timers.
-    pub timers: BTreeMap<String, Vec<TimerState>>,
-    /// Per script and handler: experiment time of its last run (also of
-    /// inactive scripts, so `info.first` / `info.dt` survive a re-activation).
-    pub last_runs: BTreeMap<String, BTreeMap<String, f64>>,
-}
-
-/// The committed `state` map of one script, in a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScriptStateFile {
-    pub schema: u32,
-    pub script: String,
-    /// Plain data only (numbers, bools, strings, arrays and maps of those).
-    pub state: serde_json::Map<String, serde_json::Value>,
-}
-
-/// The `vars` part of a checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VarsFile {
-    pub schema: u32,
-    /// What a resume restores: the `persist`-flagged variables, and the
-    /// scripts' outputs (those with `persist: false` only if the script was
-    /// active).
-    pub values: BTreeMap<VarName, Value>,
-    /// What the variables that a script owns go back to when it is switched off.
-    #[serde(default)]
-    pub saved: BTreeMap<VarName, Value>,
-    /// All others, for looking at the experiment later; never restored.
-    #[serde(default)]
-    pub other: BTreeMap<VarName, Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -416,11 +272,6 @@ mod tests {
         assert_eq!(j["kind"], "event");
         assert_eq!(j["event"], "script_error");
         assert_eq!(serde_json::from_value::<Record>(j).unwrap(), e);
-
-        let c = Record { body: RecordBody::ClockConfirmed { gap_s: -3.5, true_resume_wall: EpochMs(5) }, ..r };
-        let j = serde_json::to_value(&c).unwrap();
-        assert_eq!(j["kind"], "clock_confirmed");
-        assert_eq!(serde_json::from_value::<Record>(j).unwrap(), c);
     }
 
     #[test]

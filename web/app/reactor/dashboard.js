@@ -21,7 +21,7 @@ function buildRows(hist, updates, names, from, to) {
       let row = byT.get(p.t_exp);
       if (!row) byT.set(p.t_exp, (row = { t: p.t_exp / 3600, values: {}, tent: false }));
       row.values[s.name] = p.mean;
-      if (p.tentative || p.unresolved) row.tent = true;
+      if (p.tentative) row.tent = true;
     }
   }
   const rows = [...byT.values()].sort((x, y) => x.t - y.t);

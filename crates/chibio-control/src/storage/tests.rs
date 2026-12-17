@@ -1,5 +1,5 @@
 //! Tests of the storage layer above the database (experiments, the
-//! current-experiment pointer with crash injection, corrections, CSV export).
+//! current-experiment pointer with crash injection, CSV export).
 //! The database itself is tested in `db::tests` and `db::crash_tests`.
 
 use std::collections::BTreeMap;
@@ -47,6 +47,12 @@ fn library() -> &'static Path {
 /// with the run configuration and the experiment in the device's state
 /// (which joins the device).
 fn write_dev(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<Record>) {
+    write_dev_removing(s, folder, device, records, &[]);
+}
+
+/// [`write_dev`], plus a NULL history value (the variable was removed) for
+/// each `(index into records, variable)` of `removed`.
+fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<Record>, removed: &[(usize, &str)]) {
     use chibio_api::stream::{KeyKind, Meta, PlainValue};
     use super::db::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes};
     let mut db = ExperimentDb::open(&s.db_path(folder)).unwrap();
@@ -57,8 +63,13 @@ fn write_dev(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<
         .map(|(i, r)| {
             let body = match r.body {
                 RecordBody::Event { event, data } => RowBody::Event { source: r.source.clone(), event, data },
-                RecordBody::Sample { values } => RowBody::History { values: values.into_iter().map(|(k, v)| (k, Some(v))).collect() },
-                other => RowBody::Event { source: r.source.clone(), event: format!("{other:?}"), data: serde_json::json!({}) },
+                RecordBody::Sample { values } => RowBody::History {
+                    values: values
+                        .into_iter()
+                        .map(|(k, v)| (k, Some(v)))
+                        .chain(removed.iter().filter(|(j, _)| *j == i).map(|(_, k)| (k.to_string(), None)))
+                        .collect(),
+                },
             };
             Row {
                 seq: next + i as u64,
@@ -103,19 +114,6 @@ fn event(name: &str, t_exp: f64) -> Record {
         t_exp,
         t_tentative: false,
         segment: 0,
-    }
-}
-
-fn clock_unresolved(segment: u32, t_exp: f64) -> Record {
-    Record { body: RecordBody::ClockUnresolved {}, segment, t_tentative: true, t_exp, ..event("", 0.0) }
-}
-
-fn clock_confirmed(segment: u32, gap_s: f64, true_resume_wall: EpochMs, t_exp: f64) -> Record {
-    Record {
-        body: RecordBody::ClockConfirmed { gap_s, true_resume_wall },
-        segment,
-        t_exp,
-        ..event("", 0.0)
     }
 }
 
@@ -363,8 +361,6 @@ fn csv_export() {
             event("start", 0.0),
             sample_at(1, true, 7200.0, T0.0 + 1000, 0.6),
             sample_at(2, true, 9000.0, T0.0 + 2000, 0.7),
-            clock_unresolved(1, 9000.0),
-            clock_confirmed(2, 100.0, EpochMs(T0.0 + 50), 9100.0),
             Record {
                 seq: 0,
                 body: RecordBody::Sample {
@@ -406,10 +402,9 @@ fn csv_export() {
         lines[1],
         format!("\"Reactor, \"\"A\"\"\",D1,1,2026-12-08T15:30:00.000Z,{},3600,1,0,M2,reactor,0.5,37,,", T0.0)
     );
-    // seq 3 is in the unresolved segment 1: an epoch of its own, its time as stored.
+    // seq 3 is in the tentative segment 1: an epoch of its own.
     assert!(lines[2].contains(",D1,3,") && lines[2].contains(",7200,2,1,M2,"), "{}", lines[2]);
-    // seq 4 in segment 2: its time as stored (the phase B rows carry no
-    // clock corrections).
+    // seq 4 in the tentative segment 2: the next epoch.
     assert!(lines[3].starts_with(&format!("\"Reactor, \"\"A\"\"\",D1,4,2026-12-08T15:30:02.000Z,{},9000,", T0.0 + 2_000)), "{}", lines[3]);
     assert!(lines[3].contains(",2,M2,reactor,0.7,37,,"));
     // History rows fill forward.
@@ -423,6 +418,46 @@ fn csv_export() {
     s.end_experiment(&e.folder, T0).unwrap();
     s.clear_current().unwrap();
     assert!(export_csv(&s, &req).is_err());
+}
+
+/// The export reads the history rows (`records` kind 0 with their
+/// `sample_values`), fills each variable forward, and stops at the row that
+/// removed it (a NULL value), as the history does.
+#[test]
+fn csv_export_fills_forward_until_a_removal() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = vclock();
+    let s = estore(t.path(), &clock);
+    let e = s.create_experiment(&super::NewExperiment::named("exp", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
+    s.set_current(&e.folder, T0).unwrap();
+    let row = |t_exp: f64, values: &[(&str, f64)]| Record {
+        body: RecordBody::Sample { values: values.iter().map(|(k, v)| (k.to_string(), Value::Float(*v))).collect() },
+        ..sample_at(0, false, t_exp, T0.0, 0.0)
+    };
+    write_dev_removing(
+        &s,
+        &e.folder,
+        &dev("D1"),
+        vec![row(1.0, &[("a.x", 1.0), ("a.y", 10.0)]), row(2.0, &[("a.x", 2.0)]), row(3.0, &[("a.x", 3.0)]), row(4.0, &[("a.x", 4.0), ("a.y", 40.0)])],
+        &[(2, "a.y")],
+    );
+    let res = export_csv(&s, &ExportRequest { experiment: None, devices: None }).unwrap();
+    assert_eq!(res.rows, 4);
+    let csv = fs::read_to_string(&res.files[0]).unwrap();
+    let cells: Vec<(String, String)> = csv
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let c: Vec<&str> = l.rsplitn(3, ',').collect();
+            (c[1].to_string(), c[0].to_string())
+        })
+        .collect();
+    let want = [("1", "10"), ("2", "10"), ("3", ""), ("4", "40")];
+    assert_eq!(cells, want.map(|(a, b)| (a.to_string(), b.to_string())), "{csv}");
+    // A filtered records query reads the row with the removal too.
+    let filter = chibio_api::control::RecordFilter { kinds: vec!["sample".into()], ..Default::default() };
+    let recs = super::db::DbReader::open(&s.db_path(&e.folder)).unwrap().query_records(&dev("D1"), 0, None, &filter, 100).unwrap();
+    assert_eq!(recs.len(), 4);
 }
 
 #[test]

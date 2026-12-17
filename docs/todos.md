@@ -55,8 +55,7 @@ after 37 min), and not re-measured after the last change of the storage
 layout (checkpoint in every commit, WAL checkpoint every 15 min), which
 saves 35 % of the page writes on the host. To do: a 24 h soak with
 `tools/validation/stats.py`, then decide on the levers: commit records less
-often than every 60 s (`StorageConfig.flush_interval_s`,
-`crates/chibio-control/src/storage/mod.rs:61`), one writer per experiment,
+often than every 60 s (the datalogger's commit interval), one writer per experiment,
 or ext4 mount options (`commit=`, `lazytime`; outside `/root/chibio`, needs
 permission). See docs/looseends.md, "Flash writes: what was measured and why the design is as it is". (SQLite storage plan
 §15–16, 2026-12-09.)
@@ -180,14 +179,11 @@ browser across its tabs (BroadcastChannel; note that a manual session is
 tied to a stream connection). Needs a decision. (Web session, 2026-12-10.)
 
 ### chibio-web: unused routes
-`/time`, `/experiments/current`, `/experiments/export`,
-`/reactors/{id}/state` and `/export/{file}` in
+`GET /time` and `GET /experiments/current` in
 `crates/chibio-web/src/api.rs` are not used by the UI (`chibioctl` uses
-the manager directly; WP13c removed `/health`, `/reactors`, `GET
-/variables` and the script routes);
-`Guarded::serialise` and the `serial` mutexes in `backend.rs` are unused.
-Remove them or document them as the HTTP API. (Post-merge review,
-2026-12-10.)
+the manager directly). Remove them or keep them as documented HTTP API.
+(Post-merge review, 2026-12-10; the other unused routes were removed
+2026-12-17.)
 
 ### chibio-web: asset caching and typed API
 Planned for the frontend and not built: precompressed assets and ETags for
@@ -396,18 +392,10 @@ unless a crate is named. (Post-merge review, 2026-12-10.)
   (`DbReader::tail`, today used by one test only).
 * A join compiles every script three times (`coordinator/library.rs:201`,
   `coordinator/mod.rs:1420`, `runtime/host.rs:371`).
-* The checkpoint blob keeps the file-era structure: three `schema` fields,
-  `ScriptStateFile`, `VarsFile`, `check_schemas`,
-  `RunCheckpoint.last_flushed_seq` (`chibio-api/src/data.rs`,
-  `chibio-store-read/src/checkpoint.rs`). Contract change.
 * The current-experiment pointer file is a cache of "newest experiment
   without `ended`" with its own repair path
   (`storage/experiment.rs:270-339`); with it gone, the crash-injection `Io`
   layer (`storage/io.rs`, 249 lines) wraps almost nothing.
-* `history_range` / `history_range_with`
-  (`chibio-store-read/src/history.rs:186-210`) are used by
-  `storage/db/history_tests.rs` only; `storage/history.rs` `from_db` is
-  `with_tail` with an empty tail.
 * `guarded()` (`chibio-store-read/src/history.rs:56`) spawns a watchdog
   thread per statement.
 * `coordinator/served.rs` runs API calls on an extra thread for a case the
@@ -419,8 +407,7 @@ unless a crate is named. (Post-merge review, 2026-12-10.)
   `chibio-api/src/time.rs:74`); timesync flag probe twice
   (`coordinator/trust.rs:55-78`, `chibio-supervisor/src/trust.rs:35-50`).
 * `RuntimeEnv` and `Env` carry the same seven fields
-  (`runtime/mod.rs:158-268`); `StorageConfig` derives serde but is never
-  read from a file; `flush_due_at` / `next_flush` compute the same time
+  (`runtime/mod.rs:158-268`); `flush_due_at` / `next_flush` compute the same time
   (`coordinator/sink.rs:469-479`); `manual_renew` / `manual_keepalive`
   compute the same deadline (`coordinator/manual.rs`).
 * Test-only accessors in production code: `Store::declare`, `contains`; `ScriptHost::is_running`, `active_scripts`;

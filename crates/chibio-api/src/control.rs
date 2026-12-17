@@ -372,13 +372,6 @@ pub struct ExperimentRef {
     pub name: String,
 }
 
-/// Last written checkpoint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CheckpointInfo {
-    pub seq: u64,
-    pub at: EpochMs,
-}
-
 /// The status of a reactor process: the coordinator publishes it as `status/…` keys (one per part; proposal 5.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorStatus {
@@ -407,8 +400,7 @@ fn default_max_points() -> u32 {
 }
 
 /// A history query (docs/design.md, "Variable history and live updates"): downsampled series of recorded
-/// variables over a `t_exp` range. Times are corrected experiment times
-/// (seconds, docs/design.md, "Provisional timestamps and clock corrections").
+/// variables over a `t_exp` range (experiment time, seconds).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryQuery {
     /// The variables (numeric, boolean as 0/1; others and unknown names give
@@ -436,21 +428,16 @@ impl Default for HistoryQuery {
 /// One bucket of one variable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RangePoint {
-    /// Mean corrected `t_exp` of the samples in the bucket (seconds).
+    /// Mean `t_exp` of the samples in the bucket (seconds).
     pub t_exp: f64,
     pub min: f64,
     pub max: f64,
     pub mean: f64,
     /// Samples in the bucket.
     pub n: u32,
-    /// At least one sample's time is still uncorrected: its segment was
-    /// recorded with an unconfirmed clock and has no `clock_confirmed` gap
-    /// (docs/design.md,
-    /// "Provisional timestamps and clock corrections").
+    /// At least one sample's wall time is tentative: it was recorded with
+    /// an unconfirmed clock.
     pub tentative: bool,
-    /// At least one such segment is marked `clock_unresolved`: its time
-    /// can never be corrected.
-    pub unresolved: bool,
 }
 
 /// The points of one variable, ordered by time.
@@ -569,7 +556,7 @@ pub struct RecordQuery {
 /// that is not empty (and be in one entry of that list).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordFilter {
-    /// Record kinds: `sample`, `event`, `clock_confirmed`, `clock_unresolved`.
+    /// Record kinds: `sample`, `event`.
     #[serde(default)]
     pub kinds: Vec<String>,
     /// Event names (`script_error`, ...); only event records have one.
@@ -582,7 +569,7 @@ pub struct RecordFilter {
 
 impl RecordFilter {
     /// Record kind names accepted in [`kinds`](Self::kinds).
-    pub const KINDS: [&'static str; 4] = ["sample", "event", "clock_confirmed", "clock_unresolved"];
+    pub const KINDS: [&'static str; 2] = ["sample", "event"];
 
     /// No restriction.
     pub fn is_empty(&self) -> bool {
@@ -815,8 +802,7 @@ pub enum ProcessState {
     Stopped,
 }
 
-/// One reactor in the supervisor's published system state (phase A's
-/// `publish_system`; keyed state from WP13b1).
+/// One reactor in the supervisor's published system state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorEntry {
     pub device_id: DeviceId,

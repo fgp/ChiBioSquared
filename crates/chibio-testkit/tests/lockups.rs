@@ -707,7 +707,7 @@ fn cpu_starvation_busy_loops() {
 }
 
 // ---------------------------------------------------------------------------
-// The datalogger (phase A of docs/proposal-rpc-redesign.md, WP9a)
+// The datalogger (WP9a)
 // ---------------------------------------------------------------------------
 
 /// Starts of the settling phases of reactor `r` (the stirrer going from on
@@ -774,10 +774,10 @@ fn web_stream_recovers(run: &mut Run, ws: &WebStream, before: f64, after: f64, w
     }
 }
 
-/// The records of every device in the experiment database: `seq` strictly
-/// increasing, each gap preceded by a `records_lost` marker covering it.
-/// Returns the markers' `(reactor, from, to, reason)`.
-fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, u64, String)> {
+/// The records of every device in the experiment database: `seq` without
+/// gaps or duplicates. Returns the `records_lost` markers as
+/// `(reactor, seq, data)`.
+fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, String)> {
     let mut markers = Vec::new();
     let db = match run.rig.db_path() {
         Ok(p) => p,
@@ -799,18 +799,16 @@ fn db_gaps_marked(run: &mut Run) -> Vec<(usize, u64, u64, String)> {
             if x.seq <= covered {
                 run.problem(format!("reactor {r}: seq {} after {covered} in the database (a duplicate)", x.seq));
             } else if x.seq != covered + 1 && covered > 0 {
-                run.problem(format!("reactor {r}: seq {} follows {covered} without a records_lost marker", x.seq));
+                run.problem(format!("reactor {r}: seq {} follows {covered} (a gap)", x.seq));
             }
-            // The datalogger's own marker after an unclean stop counts no
-            // records (`RecordsLostData`: a time span); a sender's names its seqs.
-            if let Some(g) = chibio_api::data::RecordsLost::of(x) {
-                markers.push((r, g.from, g.to, format!("{:?}", g.reason)));
-            } else if let chibio_api::data::RecordBody::Event { event, data } = &x.body {
+            // A marker counts no records of its own (`RecordsLostData`: a
+            // count and a time span, if known).
+            if let chibio_api::data::RecordBody::Event { event, data } = &x.body {
                 if event == chibio_api::data::events::RECORDS_LOST {
-                    markers.push((r, x.seq, x.seq, data.to_string()));
+                    markers.push((r, x.seq, data.to_string()));
                 }
             }
-            covered = chibio_api::data::RecordsLost::covered_by(x);
+            covered = x.seq;
         }
         eprintln!("reactor {r}: {} records in the database, up to seq {covered}", recs.len());
     }
@@ -946,12 +944,13 @@ fn datalogger_kill_during_commit() {
     if markers.is_empty() {
         run.problem("no records_lost marker: the records held by the killed datalogger were not marked".into());
     }
-    // Committed again after the restart: the database grows well past the gap.
+    // Committed again after the restart: the database grows well past the
+    // marker.
     for r in 0..2 {
         let newest = chibio_testkit::stack::newest_committed_seq(&run.rig.db_path().unwrap(), run.rig.device(r)).unwrap_or(0);
         if let Some(m) = markers.iter().rfind(|m| m.0 == r) {
-            if newest <= m.2 + 10 {
-                run.problem(format!("reactor {r}: the database stops at seq {newest}, just past the gap {}..={}", m.1, m.2));
+            if newest <= m.1 + 10 {
+                run.problem(format!("reactor {r}: the database stops at seq {newest}, just past the records_lost marker at {}", m.1));
             }
         }
     }

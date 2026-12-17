@@ -64,16 +64,12 @@ pub fn value_from(t: VType, v: ValueRef<'_>) -> Result<Value> {
 
 pub const KIND_SAMPLE: i64 = 0;
 pub const KIND_EVENT: i64 = 1;
-pub const KIND_CLOCK_CONFIRMED: i64 = 2;
-pub const KIND_CLOCK_UNRESOLVED: i64 = 3;
 
 /// The `kind` code of a record kind name (validated by `RecordFilter::validate`).
 pub fn kind_of_name(n: &str) -> i64 {
     match n {
         "sample" => KIND_SAMPLE,
-        "event" => KIND_EVENT,
-        "clock_confirmed" => KIND_CLOCK_CONFIRMED,
-        _ => KIND_CLOCK_UNRESOLVED,
+        _ => KIND_EVENT,
     }
 }
 
@@ -127,16 +123,6 @@ impl RecordRow {
                 event: self.event.clone().ok_or_else(|| DbError::Invalid(ctx("event without name")))?,
                 data: data(&self.data, "event data")?,
             },
-            KIND_CLOCK_CONFIRMED => {
-                let d = data(&self.data, "clock_confirmed")?;
-                let gap_s = d.get("gap_s").and_then(|v| v.as_f64());
-                let trw = d.get("true_resume_wall").and_then(|v| v.as_i64());
-                match (gap_s, trw) {
-                    (Some(gap_s), Some(t)) => RecordBody::ClockConfirmed { gap_s, true_resume_wall: EpochMs(t) },
-                    _ => return Err(DbError::Invalid(ctx("clock_confirmed without gap_s/true_resume_wall"))),
-                }
-            }
-            KIND_CLOCK_UNRESOLVED => RecordBody::ClockUnresolved {},
             k => return Err(DbError::Invalid(ctx(&format!("unknown kind {k}")))),
         };
         let slot = match &self.slot {

@@ -1308,7 +1308,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
 `experiment.sqlite` is created by the manager (`ManagerDb::create`) with
 the schema in `chibio-datalogger/src/db/schema.rs`. `PRAGMA
 application_id` is `0x43484942` ("CHIB") and `PRAGMA user_version` is
-`chibio_store_read::SCHEMA_VERSION` (6). Every open checks both and
+`chibio_store_read::SCHEMA_VERSION` (7). Every open checks both and
 refuses any other version: there are no migrations, because the software
 is only updated between experiments and old data need not stay readable.
 All tables are `STRICT` (external tools need SQLite 3.37 or newer); the
@@ -1334,8 +1334,8 @@ erDiagram
 | `members` | `device_id` (unique), `scripts` (JSON: name, path and hash of each script of the first start), `activate` (JSON: which to switch on), `added_at`. A device stays a member until the experiment ends | manager |
 | `scripts` | `path` (key; relative to the experiment's `scripts/`), `sha256` (of the copied file), `info` (its declarations, `ScriptInfo` as JSON) or `error` (why it does not load); exactly one of `info` and `error`. No source text | manager, at the creation |
 | `devices` | `dev` (integer key), `device_id` (unique), `name` (readable name, may be NULL), `joined_at` (NULL: named but never joined) | datalogger (its row, at the device's first commit); manager (`name`) |
-| `segments` | `dev`, `segment`, `tentative`; (`gap_s`, `true_resume_wall` and `unresolved` exist but are not written); key (`dev`, `segment`) | datalogger, derived from the records it writes |
-| `records` | `dev`, `seq`, `kind` (0 history row, 1 event; 2 and 3 are no longer written), `t_wall`, `t_mono`, `boot_id`, `t_exp`, `t_tentative`, `segment`, `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | datalogger |
+| `segments` | `dev`, `segment`, `tentative`; key (`dev`, `segment`) | datalogger, derived from the records it writes |
+| `records` | `dev`, `seq`, `kind` (0 history row, 1 event), `t_wall`, `t_mono`, `boot_id`, `t_exp`, `t_tentative`, `segment`, `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | datalogger |
 | `variables` | `var` (integer key), `name`, `type` (`bool`, `int`, `float`, `string`); unique (`name`, `type`) | datalogger, insert only |
 | `sample_values` | `dev`, `seq`, `var`, `value`; key (`dev`, `seq`, `var`): the values of a history row, only the variables that changed (a NULL ends a variable) | datalogger |
 | `state` | `dev`, `key`, `value`, `meta`; key (`dev`, `key`): one row per key of the device's last committed consistent state | datalogger |
@@ -1737,7 +1737,7 @@ The web service and the reactors do not open the database; they call the
 manager or send to the datalogger.
 
 `chibio-store-read` holds the read code (`DbReader`, the stored-state
-reader, `ClockCorrections`, the bucketed and paged history read) and does
+reader, the bucketed and paged history read) and does
 not depend on the control runtime.
 
 **`query(experiment, sql, params)`** is an expert interface (`chibioctl db
@@ -2050,8 +2050,6 @@ result as JSON.
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |
-| `POST /experiments/export`, `GET /experiments/{folder}/export.csv`, `GET /experiments/{folder}/export/{file}` | `export`; the `GET` forms then send the file the manager named |
-| `GET /reactors/{id}/state?prefix=` | `state(device, prefix)`: the reactor's keys under the prefix (`status/`, `var/`, …) |
 | `PUT /reactors/{id}/variables/{name}` | `set_value` |
 | `PUT /reactors/{id}/manual/{name}`, `POST /reactors/{id}/release/{resource}` | `manual_set`, `release_manual` |
 | `GET /reactors/{id}/library`, `POST /reactors/{id}/validate`, `POST /reactors/{id}/join` | `scripts`, `validate_config`, `add_device` (an empty body means the standard set of scripts) |

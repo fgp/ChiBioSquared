@@ -8,7 +8,6 @@
 //! | `POST /rescan` | supervisor `rescan` |
 //! | `GET  /stream` | live stream, SSE ([`crate::stream`]) |
 //! | `GET  /state` | the whole live state at once (the stream's first items) |
-//! | `GET  /reactors/{id}/state?prefix=` | manager `state`: the reactor's keys under `prefix` (`status/`, `var/`, …) |
 //! | `PUT  /reactors/{id}/variables/{name}` `{"value": v}` | `set_value` of `var/<name>` |
 //! | `PUT  /reactors/{id}/manual/{name}` `{"session", "value"}` | `manual_set` (raw variables; the session of an open stream connection) |
 //! | `POST /reactors/{id}/release/{resource}` `{"session"}` | `release_manual` |
@@ -24,15 +23,12 @@
 //! | `GET  /experiments`, `GET /experiments/current` | manager `experiments` (each with its `condition`), `current_experiment` |
 //! | `POST /experiments` (`CreateExperiment`) | `create_experiment` |
 //! | `POST /experiments/current/end` | `end_experiment` |
-//! | `POST /experiments/export` (`ExportRequest`) | `export` |
 //! | `DELETE /experiments/{folder}` | `delete_experiment` (past experiments only) |
 //! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | manager `set_notes` (also after the end; ≤ 64 KiB) |
 //! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | manager `history`, every page ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `history` items |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
 //! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
-//! | `GET  /experiments/{folder}/export.csv?device=` | `export`, then streams the file |
-//! | `GET  /experiments/{folder}/export/{file}` | `export`, then streams that file (only paths the manager names) |
 //!
 //! `{folder}` may be `current`. Errors: see [`crate::error`].
 
@@ -42,8 +38,8 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use chibio_api::EpochMs;
 use chibio_api::control::*;
@@ -52,7 +48,6 @@ use chibio_api::time::TimeStatus;
 use chibio_api::vars::{VarName, Value};
 use serde::Deserialize;
 use serde_json::{Value as Json_, json};
-use tower::ServiceExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -64,7 +59,6 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/stream", get(crate::stream::get_stream))
         .route("/state", get(crate::stream::get_state))
         .route("/rescan", post(rescan))
-        .route("/reactors/{id}/state", get(reactor_state))
         .route("/reactors/{id}/variables/{name}", put(set_variable))
         .route("/reactors/{id}/manual/{name}", put(manual_set))
         .route("/reactors/{id}/release/{resource}", post(release_manual))
@@ -84,15 +78,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/experiments", get(list_experiments).post(create_experiment))
         .route("/experiments/current", get(current_experiment))
         .route("/experiments/current/end", post(end_experiment))
-        .route("/experiments/export", post(export))
         .route("/experiments/{folder}", delete(delete_experiment))
         .route("/experiments/{folder}/notes", put(set_notes))
         .route("/experiments/{folder}/history", get(history_range))
         .route("/experiments/{folder}/state", get(experiment_state))
         .route("/experiments/{folder}/data.zip", get(data_zip))
         .route("/experiments/{folder}/scripts/{*path}", get(experiment_script))
-        .route("/experiments/{folder}/export.csv", get(export_csv_download))
-        .route("/experiments/{folder}/export/{file}", get(export_file))
         .fallback(|| async { ApiError::not_found("no such endpoint") })
 }
 
@@ -109,22 +100,6 @@ fn ok() -> Json<Json_> {
 
 async fn rescan(State(s): S) -> ApiResult<Json<Vec<chibio_api::hal::DeviceSummary>>> {
     Ok(Json(s.backend.sup().await?.rescan().await?))
-}
-
-#[derive(Deserialize)]
-struct PrefixQuery {
-    #[serde(default)]
-    prefix: String,
-}
-
-/// A reactor's keys under `prefix`, as the manager's live state has them.
-async fn reactor_state(
-    State(s): S,
-    Path(id): Path<String>,
-    Query(q): Query<PrefixQuery>,
-) -> ApiResult<Json<Vec<chibio_api::stream::Entry>>> {
-    let device = device_id(&id)?;
-    Ok(Json(s.backend.sup().await?.state(Some(device), q.prefix).await?))
 }
 
 async fn time_status(State(s): S) -> ApiResult<Json<TimeStatus>> {
@@ -173,15 +148,6 @@ async fn delete_experiment(State(s): S, Path(folder): Path<String>) -> ApiResult
     Ok(ok())
 }
 
-async fn export(State(s): S, Json(b): Json<ExportRequest>) -> ApiResult<Json<ExportResult>> {
-    Ok(Json(s.backend.sup().await?.export(b).await?))
-}
-
-#[derive(Deserialize)]
-struct ExportQuery {
-    device: Option<String>,
-}
-
 /// The folder of `{folder}` (`current` = the current experiment).
 async fn experiment_info(s: &AppState, folder: &str) -> ApiResult<ExperimentInfo> {
     let sup = s.backend.sup().await?;
@@ -189,48 +155,6 @@ async fn experiment_info(s: &AppState, folder: &str) -> ApiResult<ExperimentInfo
         return sup.current_experiment().await?.ok_or(ControlError::NoExperiment.into());
     }
     Ok(sup.experiment(folder.to_string()).await?)
-}
-
-/// Streams `path` as a download.
-async fn send_file(path: &std::path::Path) -> ApiResult<Response> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export.csv".into());
-    let req = Request::builder().body(Body::empty()).expect("valid request");
-    let resp = match tower_http::services::ServeFile::new(path).oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
-    if resp.status() == StatusCode::NOT_FOUND {
-        return Err(ApiError::not_found(format!("file {name}")));
-    }
-    let mut resp = resp.into_response();
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", name.replace('"', ""))) {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-    }
-    Ok(resp)
-}
-
-async fn export_csv_download(
-    State(s): S,
-    Path(folder): Path<String>,
-    Query(q): Query<ExportQuery>,
-) -> ApiResult<Response> {
-    let info = experiment_info(&s, &folder).await?;
-    let devices = match &q.device {
-        Some(d) => Some(vec![device_id(d)?]),
-        None => None,
-    };
-    let req = ExportRequest { experiment: Some(info.file.folder.clone()), devices };
-    let res = s.backend.sup().await?.export(req).await?;
-    match res.files.as_slice() {
-        [one] => send_file(std::path::Path::new(one)).await,
-        [] => Err(ApiError::not_found("the export produced no files")),
-        many => Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-            format!("{} files were exported; select one with ?device=<id> or fetch them from export/<file>", many.len()),
-        )),
-    }
 }
 
 /// All data of an experiment as a zip archive: the CSV file of every reactor,
@@ -275,28 +199,6 @@ async fn experiment_script(State(s): S, Path((folder, path)): Path<(String, Stri
     let mut resp = Response::new(Body::from(text));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     Ok(resp)
-}
-
-/// Serves one file of an export. The file is (re)exported by the manager
-/// and only a path it names is served: the web service never builds export
-/// paths or reads the experiment folders itself.
-async fn export_file(
-    State(s): S,
-    Path((folder, file)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    // Only plain file names.
-    if file.is_empty() || file.contains(['/', '\\']) || file.starts_with('.') || !file.ends_with(".csv") {
-        return Err(ApiError::bad_request("bad file name"));
-    }
-    let info = experiment_info(&s, &folder).await?;
-    let req = ExportRequest { experiment: Some(info.file.folder.clone()), devices: None };
-    let res = s.backend.sup().await?.export(req).await?;
-    let path = res
-        .files
-        .iter()
-        .find(|f| std::path::Path::new(f.as_str()).file_name().is_some_and(|n| n.to_string_lossy() == file))
-        .ok_or_else(|| ApiError::not_found(format!("export file {file}")))?;
-    send_file(std::path::Path::new(path)).await
 }
 
 #[derive(Deserialize)]

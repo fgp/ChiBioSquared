@@ -1,7 +1,8 @@
 //! CSV export (docs/design.md, "CSV export"; `ControlService::export_csv`).
 //!
 //! One file per device, `<experiment>/export/<label>.csv`, written atomically;
-//! rows are the `sample` records with clock corrections applied. `epoch` is 0
+//! rows are the `sample` records (history rows), filled forward up to a
+//! variable's removal (a NULL history value). `epoch` is 0
 //! for rows whose time is known; the rows of each segment whose times are
 //! provisional are an epoch of their own. The exporter
 //! only reads (a read-only connection to the experiment database, one short
@@ -25,7 +26,6 @@ use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
 
-use super::corrections::ClockCorrections;
 use super::db::DbReader;
 use super::{ExperimentStore, Result, StorageError};
 
@@ -77,7 +77,8 @@ pub fn export_csv(store: &ExperimentStore, request: &ExportRequest) -> Result<Ex
             used_labels.insert(label.clone());
         }
         let records = reader.records(&device, 0, None)?;
-        let (csv, rows) = render(reactor_label, &device, &records);
+        let removed = reader.removed_values(&device)?;
+        let (csv, rows) = render(reactor_label, &device, &records, &removed);
         let path = export_dir.join(format!("{label}.csv"));
         store.io().write_atomic(&path, csv.as_bytes())?;
         total_rows += rows;
@@ -93,16 +94,17 @@ fn absolute(p: PathBuf) -> PathBuf {
 }
 
 /// Renders the CSV text of one device and returns it with the row count.
+/// `removed`: the variables each row (by `seq`) removed.
 pub fn render(
     reactor: &str,
     device: &DeviceId,
     records: &[chibio_api::data::Record],
+    removed: &BTreeMap<u64, Vec<String>>,
 ) -> (String, u64) {
-    let corrections = ClockCorrections::from_records(records);
     // The segments whose times are provisional, in order: epochs 1, 2, ...
     let floating: Vec<u32> = records
         .iter()
-        .filter(|r| corrections.apply(r).state.is_tentative())
+        .filter(|r| r.t_tentative)
         .map(|r| r.segment)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -111,28 +113,30 @@ pub fn render(
     let mut keys = BTreeSet::new();
     for r in records {
         let RecordBody::Sample { values } = &r.body else { continue };
-        let t = corrections.apply(r);
         keys.extend(values.keys().cloned());
-        rows.push((r, t, values));
+        rows.push((r, values));
     }
     let keys: Vec<String> = keys.into_iter().collect();
     let mut out = String::new();
     let header: Vec<&str> = FIXED_COLUMNS.iter().copied().chain(keys.iter().map(String::as_str)).collect();
     push_row(&mut out, header.into_iter().map(str::to_string));
     // History rows hold only the variables that changed at their
-    // checkpoint: the others are filled forward.
+    // checkpoint: the others are filled forward, until a row removes them.
     let mut last: BTreeMap<&String, &Value> = BTreeMap::new();
-    for (r, t, values) in &rows {
+    for (r, values) in &rows {
+        for name in removed.get(&r.seq).into_iter().flatten() {
+            last.remove(name);
+        }
         last.extend(values.iter());
         let mut cells: Vec<String> = vec![
             reactor.to_string(),
             device.as_str().to_string(),
             r.seq.to_string(),
-            iso_utc(t.t_wall),
-            t.t_wall.0.to_string(),
-            t.t_exp.to_string(),
-            (t.t_exp / 3600.0).to_string(),
-            if t.state.is_tentative() {
+            iso_utc(r.t_wall),
+            r.t_wall.0.to_string(),
+            r.t_exp.to_string(),
+            (r.t_exp / 3600.0).to_string(),
+            if r.t_tentative {
                 floating.iter().position(|s| *s == r.segment).map_or(0, |i| i + 1)
             } else {
                 0

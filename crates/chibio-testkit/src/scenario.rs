@@ -209,9 +209,6 @@ pub fn sim_od(od: f64) -> Action {
 pub fn sim_temp(temp_c: f64) -> Action {
     Action::SimTemp { reactor: 0, temp_c }
 }
-pub fn sim_ambient(temp_c: f64) -> Action {
-    Action::SimAmbient { reactor: 0, temp_c }
-}
 pub fn signal(process: Process, sig: Sig) -> Action {
     Action::Signal { process, sig }
 }

@@ -426,7 +426,7 @@ pub fn history() -> HistoryRange {
         bucket_s: 5.0,
         series: vec![RangeSeries {
             name: "hw.temp.ir".into(),
-            points: vec![RangePoint { t_exp: 1.5, min: 30.5, max: 0.1 + 0.2, mean: 20.0, n: 3, tentative: true, unresolved: false }],
+            points: vec![RangePoint { t_exp: 1.5, min: 30.5, max: 0.1 + 0.2, mean: 20.0, n: 3, tentative: true }],
         }],
         last_seq: 77,
     }
@@ -452,10 +452,8 @@ pub fn record_page() -> RecordPage {
         records: vec![
             rec(11, RecordBody::Sample { values }),
             rec(12, RecordBody::Event { event: "script_error".into(), data: serde_json::json!({"line": 3, "nested": {"a": [1, 2.5, null, "x"]}}) }),
-            rec(13, RecordBody::ClockConfirmed { gap_s: 3600.5, true_resume_wall: EpochMs(1_796_743_800_000) }),
-            rec(14, RecordBody::ClockUnresolved {}),
         ],
-        last_seq: 14,
+        last_seq: 12,
     }
 }
 

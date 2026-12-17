@@ -28,18 +28,13 @@
 // (they live only while a call is encoded or decoded).
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
-#[allow(unused_imports)]
 use chibio_api::control::{
     CleanupAction, ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
     HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
 };
-#[allow(unused_imports)]
 use chibio_api::stream::Entry;
-#[allow(unused_imports)]
 use chibio_api::watch::{WatchCursor, WatchFilter, WatchReply};
-#[allow(unused_imports)]
 use chibio_cq::services::prelude::*;
-#[allow(unused_imports)]
 use chibio_cq::services::{hal as hal_wire, reactor as reactor_wire, supervisor as supervisor_wire};
 
 use crate::forward::{REACTOR_URGENT, Target, is_urgent};

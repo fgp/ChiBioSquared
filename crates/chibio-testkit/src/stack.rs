@@ -50,7 +50,6 @@ use chibio_api::hal::{Controller, HalAdmin, HalHealth, Reactor, ReactorState};
 use chibio_api::ids::{DeviceId, Output, PumpId};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{VarName, VarSnapshot};
-use chibio_clock::EpochMs;
 use chibio_cq::services::hal::HalClient;
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
@@ -350,11 +349,6 @@ pub fn alive(pid: u32) -> bool {
         .ok()
         .and_then(|s| s.rsplit_once(')').map(|(_, r)| !r.trim_start().starts_with('Z')))
         .unwrap_or(false)
-}
-
-/// `State:` letter of `/proc/<pid>/stat` (`T` = stopped).
-pub fn proc_state(pid: u32) -> Option<char> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()))
 }
 
 fn rss_kb(pid: u32) -> Option<u64> {
@@ -1313,8 +1307,7 @@ impl Rig for StackRig {
                 self.reactors_ctl[*reactor].deactivate_all().map_err(|e| err("all-off", e))?;
             }
             Action::End { reactor } => {
-                // (Until WP13b3 the supervisor starts a new run while the
-                // experiment is current.)
+                // Stops the reactor's current run.
                 let r = &self.reactors_ctl[*reactor];
                 let l = r.lifecycle_state().map_err(|e| err("lifecycle state", e))?;
                 if let (Some(e), Some(g)) = (l.experiment, l.generation) {
@@ -1566,9 +1559,4 @@ impl Scenario {
         }
         (result, rig)
     }
-}
-
-/// The current wall time.
-pub fn epoch_now() -> EpochMs {
-    EpochMs(wall_ms())
 }

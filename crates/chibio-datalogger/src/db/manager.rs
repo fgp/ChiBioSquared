@@ -170,13 +170,6 @@ impl ManagerDb {
         Ok(())
     }
 
-    /// Sets the scripts offered first when a reactor is added.
-    pub fn set_default_config(&self, config: &chibio_api::control::RunConfig) -> Result<()> {
-        let json = serde_json::to_string(config).map_err(json_err("default_config"))?;
-        self.conn.execute("UPDATE experiment SET default_config = ?1 WHERE id = 1", [json])?;
-        Ok(())
-    }
-
     /// Devices, joined ones first in join order, then named-only ones.
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
         read_devices(&self.conn)

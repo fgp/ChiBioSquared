@@ -478,11 +478,6 @@ impl<T, E> Reply<T, E> {
     pub fn is_closed(&self) -> bool {
         self.responder.is_closed()
     }
-
-    /// The untyped responder (for code that forwards raw bodies).
-    pub fn into_responder(self) -> Responder {
-        self.responder
-    }
 }
 
 impl<T, E> fmt::Debug for Reply<T, E> {

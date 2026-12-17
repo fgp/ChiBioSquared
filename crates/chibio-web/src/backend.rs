@@ -30,7 +30,7 @@ use std::time::Duration;
 use chibio_api::control::{ControlError, ControlResult};
 use chibio_api::ids::DeviceId;
 use chibio_manager::api::{AsyncControlClient, AsyncReactorsClient};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Guards (permits) per connection.
 pub const GUARDS: usize = 10;
@@ -54,15 +54,6 @@ pub enum Lane {
 pub struct Guarded<C> {
     client: C,
     _permit: OwnedSemaphorePermit,
-    serial: Arc<AsyncMutex<()>>,
-}
-
-impl<C> Guarded<C> {
-    /// Serialises read-modify-write sequences on this connection's device
-    /// (hold the returned guard across the whole sequence).
-    pub async fn serialise(&self) -> OwnedMutexGuard<()> {
-        self.serial.clone().lock_owned().await
-    }
 }
 
 impl<C> Deref for Guarded<C> {
@@ -82,7 +73,6 @@ struct Conn<C> {
     client: C,
     sem: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
-    serial: Arc<AsyncMutex<()>>,
 }
 
 impl<C: Clone> Conn<C> {
@@ -91,14 +81,13 @@ impl<C: Clone> Conn<C> {
             client,
             sem: Arc::new(Semaphore::new(GUARDS)),
             urgent: Arc::new(Semaphore::new(URGENT_GUARDS)),
-            serial: Arc::default(),
         }
     }
 
     async fn guard(&self, lane: Lane, wait: Duration, what: &str) -> ControlResult<Guarded<C>> {
         let sem = if lane == Lane::Urgent { &self.urgent } else { &self.sem };
         let permit = acquire(sem, wait, what).await?;
-        Ok(Guarded { client: self.client.clone(), _permit: permit, serial: self.serial.clone() })
+        Ok(Guarded { client: self.client.clone(), _permit: permit })
     }
 }
 

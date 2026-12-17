@@ -179,13 +179,6 @@ impl ExperimentStore {
         db_path(&self.layout.experiment_dir(folder))
     }
 
-    /// [`Self::db_path`] for a folder that came from a caller: refuses names
-    /// that are not a plain folder name (`..`, separators).
-    pub fn checked_db_path(&self, folder: &str) -> Result<PathBuf> {
-        check_folder(folder)?;
-        Ok(self.db_path(folder))
-    }
-
     /// Deletes an experiment (or a temporary folder) with all its data. The
     /// caller makes sure that it is not the current one.
     pub fn delete_experiment(&self, folder: &str) -> Result<()> {
