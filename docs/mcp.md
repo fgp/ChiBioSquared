@@ -3,8 +3,8 @@
 **Status: proposal, not built.** The user has decided where it runs and
 what the first version does (MCP over HTTP in its own process; everything
 the web interface can do except manual control; editing scripts as a
-main goal; a safeguard for deleting experiments). The decisions still
-open are listed in section 7. It assumes the manager's client API as it
+main goal; a safeguard for deleting experiments). Section 7 lists
+what is still open. It assumes the manager's client API as it
 stands on `master` (design.md 3.1, [rpc-methods.md](rpc-methods.md),
 "Manager").
 
@@ -234,20 +234,18 @@ The heater lock is not the agent's to clear: the HAL clears it by
 itself when the vial has cooled (hal.md 5.4), so there is no tool for it.
 The agent sees the lock in `system_status` and `records`.
 
-### 5.4 Authentication: to be designed
+### 5.4 Authentication
 
-Not designed yet (user, 2026-12-17), and to be designed together with the
-web UI's, which has none today (design.md 1.3: a trusted network): one
-concept of who may do what, for both clients. Points to settle there:
+None in the first version, like the web UI (design.md 1.3: a trusted
+network). Authentication comes later for the web UI and the MCP server
+at the same time (user, 2026-12-17): the web UI will let the user copy a
+token, which is pasted into the agent's MCP configuration and sent with
+every request (`Authorization: Bearer …`).
 
-* An MCP endpoint lets software act at the speed of software, and an
-  agent may be steered by text from elsewhere (a pasted document, a web
-  page), so it should not be weaker than whatever the web UI gets.
-* Whatever the scheme, the MCP server checks the `Origin` header (the
-  MCP specification requires it for HTTP servers, against DNS rebinding
-  from a browser).
-* Remote MCP connectors (claude.ai) would need a public address and
-  OAuth; out of scope.
+Independent of that, the MCP server checks the `Origin` header from the
+start (the MCP specification requires it for HTTP servers, against DNS
+rebinding from a browser). Remote MCP connectors (claude.ai) would need
+a public address and OAuth; out of scope.
 
 ### 5.5 The device rules for agents
 
@@ -285,4 +283,5 @@ the two apart.
 
 ## 7. Decisions still open
 
-1. Authentication for the web UI and MCP together (5.4).
+None. To be measured on the device before the script test's caps are
+chosen: how fast a simulated hour runs, and the test's peak RSS (4.3).
