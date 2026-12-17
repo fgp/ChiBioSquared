@@ -162,7 +162,7 @@ The bar at the top is on every page:
 | Element | Meaning |
 |---|---|
 | Chi.Bio logo | Goes to the Overview. |
-| Overview, Reactors, Experiments, System | The main pages. |
+| Overview, Reactors, Experiments, Log, System | The main pages. |
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
@@ -430,6 +430,29 @@ The System page is for the health of the device itself.
 | Actions | **Rescan slots** (up to 35 s, finds newly plugged-in reactors; the device is also rescanned every minute by itself), **Reset fault** for each faulted reactor and **Reset heater lock** for each locked reactor (section 7). |
 
 Banners at the top say when the HAL is down.
+
+### 2.13 Log page
+
+The Log page shows the system log (the journal), newest entries on top:
+time, level, process, reactor, script and message. Errors are shown on a
+red background, warnings on a yellow one; long messages wrap.
+
+| Control | Effect |
+|---|---|
+| Show | **Chi.Bio only** (the Chi.Bio services) or **Whole system** (every service on the device, the kernel included). |
+| Level | All levels, or info, notice, warnings or errors and above. |
+| Process | One process: `chibio-reactor`, `chibio-hal`, `chibio-supervisor`, `chibio-datalogger`, `chibio-manager`, `chibio-web`, or another one (`sshd`, `kernel`, a unit such as `ssh.service`). Type or pick. |
+| Reactor, Script | Entries of one reactor (its device ID; pick by name) or one script. |
+| Message contains | Entries whose message contains the text. |
+| Follow | New entries appear at the top as they come. |
+| Details | The entries' other fields (source location, handler, …) under the message. |
+| Load older | The next 200 older entries; "Start of the log" when there are no more. |
+
+Each reactor has a **Log** tab with the same view, limited to that
+reactor. The page keeps the newest 5000 entries; beyond that, the oldest
+go (change a filter to page back again). Until the Chi.Bio processes log
+to the journal with their fields, older entries have no reactor or
+script and show the supervisor as their process.
 
 ## 3. chibioctl
 
@@ -1001,7 +1024,7 @@ section 8.4.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
-The services log to journald: `journalctl -u chibiosq` (the whole
+The services log to journald (the web interface shows it on its Log page, section 2.13): `journalctl -u chibiosq` (the whole
 control stack: supervisor, HAL, datalogger, reactors and manager),
 `journalctl -u chibiosq-web`.
 Each unit has a log rate limit (`LogRateLimitIntervalSec`,

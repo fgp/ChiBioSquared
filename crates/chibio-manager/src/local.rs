@@ -2,7 +2,8 @@
 //! script calls (`sysconfig`, `scripts`, `experiment_config`,
 //! `experiment_scripts`, `validate_config`), parsed with `chibio-script`
 //! and read with `chibio-store-read`; the live state and the reads
-//! (`state`, `watch_next`, `history`, `records`, `query`; 6.5, 6.6).
+//! (`state`, `watch_next`, `history`, `records`, `query`; 6.5, 6.6); the
+//! journal (`logs`, [`crate::journal`]).
 //!
 //! The experiment lifecycle and its queries are in [`crate::lifecycle`];
 //! the rows here hand them over.
@@ -19,11 +20,13 @@ use chibio_api::control::{
     ScriptHash, ScriptInfo, SysConfig,
 };
 use chibio_api::ids::DeviceId;
+use chibio_api::logs::{LogPage, LogQuery};
 use chibio_api::stream::Entry;
 use chibio_api::watch::{WatchCursor, WatchFilter, WatchReply};
 use chibio_cq::MonoNs;
 use std::time::Duration;
 
+use crate::journal::{JournalCtl, LogSource};
 use crate::live::Live;
 use crate::reads;
 
@@ -50,13 +53,22 @@ pub struct LocalConfig {
     /// The boot ID a stored commit is compared with (`None`: this boot's;
     /// tests set another one).
     pub boot_id: Option<String>,
+    /// Where `logs` reads the journal (default: `journalctl`).
+    pub log_source: Arc<dyn LogSource>,
 }
 
 impl LocalConfig {
     /// The manager's files under `data_root`, the user's library in
     /// `script_dir`; the default intervals.
     pub fn new(data_root: PathBuf, script_dir: PathBuf, system_script_dir: Option<PathBuf>) -> LocalConfig {
-        LocalConfig { data_root, script_dir, system_script_dir, timing: Timing::default(), boot_id: None }
+        LocalConfig {
+            data_root,
+            script_dir,
+            system_script_dir,
+            timing: Timing::default(),
+            boot_id: None,
+            log_source: Arc::new(JournalCtl::default()),
+        }
     }
 }
 
@@ -358,6 +370,10 @@ impl Local {
         max_wait: Duration,
     ) -> ControlResult<WatchReply> {
         Ok(self.live.watch_next(cursor, filter, max_wait, d).await)
+    }
+
+    pub async fn logs(&self, d: MonoNs, query: LogQuery, max_wait: Duration) -> ControlResult<LogPage> {
+        crate::journal::read_page(self.cfg.log_source.as_ref(), &query, max_wait, d).await
     }
 
     pub async fn history(
