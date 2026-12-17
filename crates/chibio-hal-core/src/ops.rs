@@ -590,7 +590,7 @@ impl<B: Backend> ReactorHandle<B> {
     }
 
     /// `Reactor::wait_events`: answered at once if there are completions
-    /// after `after_seq` (at most `MAX_EVENTS_PER_WAIT`), else registered
+    /// after `after_seq` (as many as fit one reply), else registered
     /// with the event hub, which answers when one is recorded; `hal-safety`
     /// answers it empty after `max_wait`.
     pub fn wait_events_then(&self, after_seq: u64, max_wait: Duration, done: Done<ActionEvents>) {
