@@ -20,10 +20,6 @@ Related:
 * [proposal-data-collector.md](proposal-data-collector.md) (below: the
   **collector proposal**) specifies the datalogger. This document wins
   where they differ.
-* `docs/measurements/process-priorities.md` on the branch
-  `proposal-realtime-threads` (below: the **priorities report**). Its
-  option 2, a synchronous control path without tokio, is what the command
-  queue does for every link inside the stack.
 
 ## 1. Summary
 
@@ -94,7 +90,7 @@ On the device:
 | `status` | 3.8 ms |
 | 4 callers on one connection | about 790 calls/s |
 
-RPC threads took about half of the stack's CPU (priorities report §8.2),
+RPC threads took about half of the stack's CPU,
 most of it for the web's per-second polls of every reactor. Phase A
 removed that polling.
 
@@ -1824,8 +1820,7 @@ and Rhai and gives offline and online use one implementation. Without
 ## 10. Real-time priorities
 
 The supervisor, the HAL and the reactors run real time; the datalogger,
-the manager, the web and `chibioctl` don't. The details follow the
-priorities report (§6, §8), coordinated with its owner. Rules:
+the manager, the web and `chibioctl` don't. Rules:
 * **one priority per process** (since WP14b): every RT thread of the HAL
   at the HAL's priority, the supervisor's below it, the reactors' below
   that; `cq-dispatch-ext` at the process's priority too (3.4), the other
@@ -2548,7 +2543,7 @@ Device steps only with the user's OK for each, following the
   against `master`.
 * **V2 on-device simulator** (phase A; hardware lock, own directory, no
   actuators): `fault-campaign.sh --set device-sim`; CPU at idle with 4
-  simulated reactors and one browser against the priorities report §3.2;
+  simulated reactors and one browser against `master`;
   flash write volume at a 60 s commit interval. Done when the campaign
   passes as on `master`, idle CPU is lower and flash writes are not
   higher.

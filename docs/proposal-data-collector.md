@@ -38,9 +38,7 @@ the user's sign-off before any work starts.
 
 ## 1. Why
 
-The web UI's data is computed inside the control stack today
-(docs/measurements/process-priorities.md on `claude/process-priorities-d70bfb`,
-§7.1, §8):
+The web UI's data is computed inside the control stack today:
 
 * **History for charts:** web → supervisor `experiment_history` (RPC, JSON)
   → reactor `history` (RPC, JSON). The reactor reads SQLite and merges the
@@ -50,7 +48,7 @@ The web UI's data is computed inside the control stack today
 * **Current state:** every second the web also calls `status` and
   `variables` (a full copy of the `Store` with metadata, owners and
   values) on every reactor. That polling is most of the reactors' RPC
-  CPU (priorities report §8.2).
+  CPU.
 
 All of that runs in the reactor and supervisor processes, in the control
 stack's scheduling group, so lowering the web's priority doesn't hold it
@@ -324,8 +322,8 @@ the library.
 
 ### 3.7 Priority
 
-The web's query load now runs in `chibio-web`, which layer 1 of the
-priorities report holds back (autogroup nice 19, memory limits). The
+The web's query load now runs in `chibio-web`, in a session (autogroup)
+of its own. The
 collector's own work is small and bounded: receiving about 23 records per
 minute and reactor, a commit per interval, the latest state, and the
 `changes` long poll (one caller). It doesn't grow with what the web asks.
@@ -485,8 +483,7 @@ it ended and runs `TRUNCATE`.
   publishing what changed (3.4). `DataSink.fast` is then held only to push a
   record and to hand the queue to the sender. The supervisor loses the
   history relay. The collector runs no queries; the web's history and
-  records reads run in the web's process. Not measured: the numbers would come from the
-  benchmark proposed in the priorities report, §8.4.
+  records reads run in the web's process. Not measured.
 * **Memory:** each reactor drops its 1000-record tail. The collector holds
   per device the uncommitted records and a window of recently committed
   ones (about 25 records per minute each), and the current state (a copy
@@ -522,5 +519,4 @@ it ended and runs `TRUNCATE`.
    the library from the supervisor; commands unchanged.
 7. On the device, after the running experiment and with the user's OK:
    flash write volume (`/sys/block/mmcblk1/stat`) at 60 s against today,
-   the rate of `Store` changes,
-   and the overload tests of the priorities report §7.5.
+   and the rate of `Store` changes.

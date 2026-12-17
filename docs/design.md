@@ -2734,7 +2734,24 @@ guards the hardware.
   is logged and the process runs without real-time priorities (the safe
   direction). An existing hard limit lower than the one wanted is kept
   (an unprivileged process can't raise it). The kernel's real-time throttle
-  (`sched_rt_runtime_us`) stays, so sshd and the way out stay alive.
+  (`sched_rt_runtime_us` 950000 per 1 s period) stays, so sshd and the
+  way out stay alive.
+* **What the device's kernel means for the units** (4.19.94-ti,
+  `CONFIG_PREEMPT=y`, not `PREEMPT_RT`, `HZ=250`; measured 2026-12-15):
+  - `CONFIG_RT_GROUP_SCHED=y`: a process in a cpu cgroup other than the
+    root needs a `cpu.rt_runtime_us` budget, which systemd leaves at 0.
+    So the units must not turn on the cpu controller (`CPUWeight=`,
+    `CPUShares=`, `CPUQuota=`, `CPUAccounting=`, `Delegate=cpu`):
+    `SCHED_FIFO` would then fail with `EPERM` and the stack run at normal
+    priority. `CPUSchedulingPolicy=` is no substitute either: it makes
+    every thread real time, user code included.
+  - Autogroups are on (`kernel.sched_autogroup_enabled=1`): every
+    session is a scheduling group of its own, and groups share the CPU
+    equally, whatever their number of threads. Nice values (and `Nice=`
+    in a unit) only weigh threads within one group; a group's own weight
+    is set through `/proc/<pid>/autogroup`.
+  - The flash uses the `mq-deadline` I/O scheduler, which ignores I/O
+    priorities (`IOSchedulingClass=`, `ionice`).
 
 
 ### Logging
