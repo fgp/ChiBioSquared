@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ChiBioSquared
+Source: https://github.com/fgp/ChiBioSquared
+
+Files: *
+Copyright: 2026 Florian G. Pflug
+License: not-yet-decided
+ The license of ChiBioSquared has not been decided yet. Parts follow the
+ legacy Chi.Bio software by Harrison Steel (https://chi.bio).

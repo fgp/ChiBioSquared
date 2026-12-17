@@ -1010,18 +1010,74 @@ last commits are lost.
 the Chi.Bio software does not change them. Measure before and after (for
 example `/sys/block/mmcblk1/stat`, field 7: sectors written).
 
-### 8.2 Services
+### 8.2 Installing, upgrading and removing; the services
+
+The software comes as one Debian package for the device (BeagleBone Black,
+Debian 10, armhf), `chibiosq_<version>_armhf.deb`, attached to each
+release on GitHub (a pre-release such as `0.9.0-alpha.1` has the package
+version `0.9.0~alpha.1`; the file name may show the `~` as a `.`). It needs
+about 35 MB of disk (the file itself about 8 MB). Copy it to the device and, as root:
+
+```sh
+apt install ./chibiosq_0.9.0~alpha.1_armhf.deb
+```
+
+(the `./` makes apt read the file rather than look the name up). What goes
+where:
+
+| Path | Contents |
+|---|---|
+| `/usr/bin/chibioctl` | the command-line tool (section 3) |
+| `/usr/lib/chibiosq/` | the programs the services run: `chibio-supervisor` and the programs it starts (`chibio-hal`, `chibio-datalogger`, `chibio-reactor`, `chibio-manager`), and `chibio-web` |
+| `/usr/lib/chibiosq/scripts/std/` | the shipped control scripts (section 4.1) |
+| `/lib/systemd/system/chibiosq.service`, `chibiosq-web.service` | the services |
+| `/etc/default/chibiosq` | the configuration (section 8.4), all settings commented out |
+| `/var/lib/chibiosq/` | the data directory (section 5.1), created on installation |
+| `/run/chibio/` | the sockets, while the control stack runs |
+| `/usr/share/doc/chibiosq/examples/journald-chibio.conf` | the optional journal settings of section 8.3 |
 
 The control stack and the web service are the systemd units
-`chibiosq.service` and `chibiosq-web.service` (installed in
-`/etc/systemd/system/`). The control unit stops the legacy service
-`chibio-legacy.service` when it starts, and the other way round. Stopping the
+`chibiosq.service` and `chibiosq-web.service`. Installation enables and
+starts both. The control unit stops the legacy service
+`chibio-legacy.service` when it starts, and the other way round: so that
+installing never stops an experiment of the legacy software, the package
+neither enables nor starts its units while `chibio-legacy` is enabled or
+running, and says so. Switch over when no legacy experiment runs:
+
+```sh
+systemctl disable --now chibio-legacy
+systemctl enable --now chibiosq chibiosq-web
+```
+
+Stopping the
 control unit stops its children in order (the manager, then the reactors
 write a final checkpoint, the datalogger writes what still arrives, then
-the HAL switches everything off); allow up to two minutes. Software is
-updated only between experiments. Their settings (web port, data directory,
-system script directory, commit interval, real-time priorities) are in
-section 8.4.
+the HAL switches everything off); allow up to two minutes. Their settings
+(web port, data directory, system script directory, commit interval,
+real-time priorities) are in section 8.4.
+
+*Upgrading.* Upgrade only between experiments (no experiment current, or
+at least none you mind interrupting): `apt install ./chibiosq_<new>_armhf.deb`
+stops both services, replaces the programs and starts the services again.
+An experiment in progress does not survive a version change, and while the
+software is young, a new version may not read the experiments of an older
+one: export what you need first (section 5.2). Your changes to
+`/etc/default/chibiosq` are kept (dpkg asks if the shipped file changed
+too).
+
+*Removing.* `apt remove chibiosq` stops the services and removes the
+programs; the configuration and the data stay. `apt purge chibiosq` also
+removes `/etc/default/chibiosq`. Neither deletes the data directory
+`/var/lib/chibiosq` (your experiments and your own scripts): delete it by
+hand if you no longer need it.
+
+*Unit files in `/etc/systemd/system/`.* A `chibiosq.service` or
+`chibiosq-web.service` there (from an installation by hand) takes
+precedence over the package's; the package warns about it on installation.
+Remove it (`rm /etc/systemd/system/chibiosq*.service && systemctl
+daemon-reload`) unless you want it. For a local change to a unit, use
+`systemctl edit chibiosq` (a drop-in file), not the file in
+`/lib/systemd/system/`, which an upgrade replaces.
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
@@ -1055,7 +1111,8 @@ operation, and the logs survive a reboot or power cut. Programs that log
 through syslog (`/dev/log`) still do: their lines go into the journal
 (`journalctl -t sshd`, `journalctl -k` for the kernel). Setup (once, as
 root; outside `/root/chibio`):
-1. Copy `deploy/journald-chibio.conf` to
+1. Copy `/usr/share/doc/chibiosq/examples/journald-chibio.conf` (in the
+   source: `deploy/journald-chibio.conf`) to
    `/etc/systemd/journald.conf.d/chibio.conf`.
 2. `mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal`
 3. `systemctl restart systemd-journald`
@@ -1071,8 +1128,8 @@ the Chi.Bio software does not change them.
 
 ### 8.4 Configuration: port, data and script directories
 
-The units read the optional file `/etc/default/chibiosq` (an example with
-comments is `deploy/chibiosq.default`). Without the file, or for a setting
+The units read the file `/etc/default/chibiosq` (installed by the package
+with every setting commented out; in the source `deploy/chibiosq.default`). Without the file, or for a setting
 it leaves out, the defaults in the unit files apply:
 
 | Setting | Default | Read by |

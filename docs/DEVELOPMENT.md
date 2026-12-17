@@ -57,8 +57,11 @@ scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
 web/                    browser app (index.html, app/, vendor/), embedded
                         into chibio-web at build time
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
-                        systemd units chibiosq.service, chibiosq-web.service
+                        systemd units chibiosq.service, chibiosq-web.service;
+                        build-deb.sh and debian/ (the Debian package)
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
+.github/workflows/      ci.yml (clippy, tests, smoke test), release.yml (the
+                        Debian package on a tag v*)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
                         openissues, todos, legacy-architecture,
@@ -124,6 +127,65 @@ Environment overrides: `CHIBIO_HOST` (default `chibio`), `CHIBIO_DEVICE_DIR`
 (default `/root/chibio/dev/<current branch>`). The script refuses
 destinations outside `/root/chibio`, and binaries that are not stripped
 armv7 release builds.
+
+These are development deploys. Production installs use the Debian package
+(below); with it installed, unit files of deploy/ copied to
+`/etc/systemd/system/` override the package's units (remove them to go back
+to the package).
+
+## Debian package
+
+One package, `chibiosq`, holds the whole stack for the device (Debian 10,
+armhf): `deploy/build-deb.sh` builds the release binaries (as
+`deploy/build.sh`, only the packaged crates) and packs them with
+`dpkg-deb` (no debhelper, no source package; the control file and the
+maintainer scripts are in `deploy/debian/`).
+
+```sh
+deploy/build-deb.sh                     # build, then target/deb/chibiosq_<version>_armhf.deb
+deploy/build-deb.sh --no-build --out /tmp/deb
+dpkg-deb -I target/deb/chibiosq_*.deb   # control file;  -c: the files
+```
+On the dev PC run the build inside the memory-capped scope like any build
+(for example `deploy/build.sh -j 2 -p ...` first, then `--no-build`). Needs
+`dpkg-deb` >= 1.19 and `file`. Everything is in `deploy/build-deb.sh`'s
+header; in short:
+
+* Version: `[workspace.package] version` of `Cargo.toml`; a semver
+  pre-release becomes a Debian `~` version that sorts before the release
+  (`0.9.0-alpha.1` -> `0.9.0~alpha.1`).
+* Layout: `/usr/lib/chibiosq/` the supervisor, its children (it starts them
+  from its own directory) and `chibio-web`; `/usr/lib/chibiosq/scripts/std/`
+  the system script library; `/usr/bin/chibioctl` (it finds `chibio-manager`
+  for `--offline` next to itself or in `../lib/chibiosq/`);
+  `/lib/systemd/system/` the two units (deploy/'s, with `/root/chibio/bin/`
+  rewritten to `/usr/lib/chibiosq/`); `/etc/default/chibiosq` (conffile);
+  `/usr/share/doc/chibiosq/`. The user manual, section 8.2, has the table.
+* Not packaged: `chibio-hal-client`, `chibio-hal-diag` (bring-up and
+  development tools; `deploy.sh` still deploys them),
+  `chibio-script-test`, the fault-campaign tools.
+* Maintainer scripts: postinst creates `/var/lib/chibiosq`, enables and
+  starts the units (not while `chibio-legacy` is enabled or running), and
+  warns about unit files in `/etc/systemd/system/`; prerm stops the units on
+  removal and before an upgrade (a running stack never mixes versions);
+  purge removes the configuration but keeps `/var/lib/chibiosq`.
+* xz compression (Debian 10's dpkg cannot read zstd, the default of
+  Ubuntu's dpkg-deb); timestamps from `SOURCE_DATE_EPOCH` (default: the last
+  commit).
+* About 8 MB as a .deb, 34 MB installed.
+
+**Releases** (`.github/workflows/release.yml`): pushing a tag `v<version>`
+(exactly the workspace version, e.g. `v0.9.0-alpha.1`; the workflow fails
+otherwise) builds the package on an Ubuntu runner (cargo-zigbuild and zig
+from PyPI, the versions pinned in the workflow), runs lintian (errors fail,
+warnings are shown) and attaches the `.deb` to the GitHub release of the tag,
+creating it if missing (as a pre-release when the version has a pre-release
+part). Run it by hand (Actions, "Release", "Run workflow") to get the
+package of a branch as a workflow artifact, without a release. The tests
+run in `ci.yml`, which also runs on the tag.
+
+To release: bump the version in `Cargo.toml` on master, commit, then
+`git tag v<version> && git push origin v<version>`.
 
 ## Running tests on the device
 

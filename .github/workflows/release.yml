@@ -1,0 +1,88 @@
+# Release: the Debian package for the device (docs/DEVELOPMENT.md, "Debian
+# package").
+#
+# * A pushed tag v<version> (the [workspace.package] version of Cargo.toml,
+#   e.g. v0.9.0-alpha.1): builds chibiosq_<debian version>_armhf.deb, runs
+#   lintian, and attaches the .deb to the GitHub release of the tag (created
+#   if missing; a pre-release when the version has a pre-release part).
+# * workflow_dispatch: the same build and lintian on the chosen branch, the
+#   .deb as a workflow artifact only (no release).
+#
+# The tests run in ci.yml (also on the tag push); this workflow only builds.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Versions of the cross toolchain (the dev PC uses the same ones).
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
+  ZIGLANG_VERSION: "0.17.1"
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: deb-armv7
+      - name: Cross toolchain (cargo-zigbuild and zig from PyPI)
+        # cargo-zigbuild runs zig as `python3 -m ziglang`: the venv's python
+        # must come first on PATH.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install -q "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - name: Version
+        id: version
+        run: |
+          cargo_version=$(awk '/^\[/ { p = ($0 == "[workspace.package]") } p && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }' Cargo.toml)
+          echo "cargo=$cargo_version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$cargo_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo_version (expected v$cargo_version)"
+            exit 1
+          fi
+      - name: Build the package
+        id: deb
+        run: |
+          deb=$(deploy/build-deb.sh --out dist)
+          echo "path=$deb" >> "$GITHUB_OUTPUT"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+      - name: lintian
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lintian
+          lintian --version
+          # Errors fail the build, warnings are shown.
+          lintian --fail-on error --display-info "${{ steps.deb.outputs.path }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chibiosq-deb
+          path: ${{ steps.deb.outputs.path }}
+          if-no-files-found: error
+      - name: Attach to the GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          DEB: ${{ steps.deb.outputs.path }}
+          CARGO_VERSION: ${{ steps.version.outputs.cargo }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            pre=()
+            case "$CARGO_VERSION" in *-*) pre=(--prerelease) ;; esac
+            gh release create "$TAG" --verify-tag "${pre[@]}" --title "$TAG" \
+              --notes "Debian package for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)."
+          fi
+          gh release upload "$TAG" "$DEB" --clobber

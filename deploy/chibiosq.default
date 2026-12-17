@@ -1,6 +1,7 @@
 # Chi.Bio OS: configuration of the systemd units chibiosq.service and
-# chibiosq-web.service, installed as /etc/default/chibiosq. The file is
-# optional; a setting left out (or commented out) keeps the default shown
+# chibiosq-web.service, installed as /etc/default/chibiosq (by the Debian
+# package as a conffile: an upgrade keeps your changes; purge removes it).
+# The file is optional; a setting left out (or commented out) keeps the default shown
 # here, which the unit files set. After a change, restart the unit that
 # reads the setting:
 #

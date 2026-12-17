@@ -1,0 +1,19 @@
+#!/bin/sh
+# chibiosq prerm: stop the units before removal and before an upgrade, so
+# that a running stack never mixes old and new binaries (the supervisor
+# starts its children from /usr/lib/chibiosq). Software is updated only
+# between experiments. Stopping the stack takes up to two minutes
+# (TimeoutStopSec in chibiosq.service): the reactors write their final
+# checkpoint, the HAL switches everything off.
+set -e
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop chibiosq-web.service >/dev/null || true
+            deb-systemd-invoke stop chibiosq.service >/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0

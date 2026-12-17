@@ -7,11 +7,14 @@
 //!
 //! **Offline** (`--offline`): without the stack, `export`, `db query`,
 //! `experiment list|state|history` and `reactor … records|history` run
-//! `chibio-manager --offline` (found next to `chibioctl`) on the data root
-//! (`--data-dir`); refused while the stack runs.
+//! `chibio-manager --offline` on the data root (`--data-dir`); refused
+//! while the stack runs. `chibio-manager` is found next to `chibioctl` (a
+//! development deploy: all binaries in one directory), else in
+//! `../lib/chibiosq/` (the Debian package: `/usr/bin/chibioctl`,
+//! `/usr/lib/chibiosq/chibio-manager`).
 //!
-//! `script test` runs `chibio-script-test` (next to `chibioctl`, from
-//! `chibio-testkit`) with its arguments.
+//! `script test` runs `chibio-script-test` (found the same way, from
+//! `chibio-testkit`; not in the package) with its arguments.
 //!
 //! A device (`<DEV>`) is a slot name (`M0`), a device ID, or a readable name
 //! from the current experiment. `--json` prints machine-readable output.
@@ -462,10 +465,10 @@ impl Ctx {
     }
 
     /// One call of the manager's offline mode: `chibio-manager --offline
-    /// <command> <args>` next to this binary.
+    /// <command> <args>` (see [`stack_program`]).
     fn offline<T: serde::de::DeserializeOwned>(&self, command: &str, args: Json) -> Result<T> {
         let root = self.offline.as_ref().expect("offline");
-        let exe = std::env::current_exe()?.with_file_name("chibio-manager");
+        let exe = stack_program("chibio-manager")?;
         let out = Command::new(&exe)
             .arg("--data-root")
             .arg(root)
@@ -717,12 +720,32 @@ fn run(cli: Cli) -> Result<bool> {
         },
         Cmd::Watch { device, prefix, once } => watch(&ctx, device, prefix, once)?,
         Cmd::Script { cmd: ScriptCmd::Test { args } } => {
-            let exe = std::env::current_exe()?.with_file_name("chibio-script-test");
+            let exe = stack_program("chibio-script-test")?;
             let st = Command::new(&exe).args(&args).status().with_context(|| exe.display().to_string())?;
             return Ok(st.success());
         }
     }
     Ok(true)
+}
+
+/// A program of the stack that `chibioctl` runs: next to this binary (a
+/// development deploy, all binaries in one directory), else in
+/// `../lib/chibiosq/` relative to its directory (the Debian package:
+/// `/usr/bin/chibioctl`, the stack's programs in `/usr/lib/chibiosq/`).
+/// If neither exists, the path next to this binary (for the error message).
+fn stack_program(name: &str) -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let next = exe.with_file_name(name);
+    if next.exists() {
+        return Ok(next);
+    }
+    if let Some(prefix) = exe.parent().and_then(|d| d.parent()) {
+        let packaged = prefix.join("lib/chibiosq").join(name);
+        if packaged.exists() {
+            return Ok(packaged);
+        }
+    }
+    Ok(next)
 }
 
 /// The newest experiment of the offline data root.

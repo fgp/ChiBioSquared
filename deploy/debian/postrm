@@ -1,0 +1,32 @@
+#!/bin/sh
+# chibiosq postrm: the units' enable state (as debhelper's dh_installsystemd).
+# Purge removes /etc/default/chibiosq (dpkg: a conffile) but keeps the data
+# directory /var/lib/chibiosq (experiment data): delete it by hand if wanted.
+set -e
+
+UNITS="chibiosq.service chibiosq-web.service"
+
+case "$1" in
+    remove)
+        if [ -x /usr/bin/deb-systemd-helper ]; then
+            for u in $UNITS; do deb-systemd-helper mask "$u" >/dev/null || true; done
+        fi
+        ;;
+    purge)
+        if [ -x /usr/bin/deb-systemd-helper ]; then
+            for u in $UNITS; do
+                deb-systemd-helper purge "$u" >/dev/null || true
+                deb-systemd-helper unmask "$u" >/dev/null || true
+            done
+        fi
+        if [ -d /var/lib/chibiosq ]; then
+            echo "chibiosq: kept the data directory /var/lib/chibiosq (experiments); delete it by hand if no longer needed" >&2
+        fi
+        ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+
+exit 0

@@ -2,7 +2,10 @@
 # Talks only to the manager (chibio-manager, a child of chibiosq.service)
 # through its socket in /run/chibio; not real-time. It can be restarted
 # independently of the control stack, and shows when the manager is down.
-# Install to /etc/systemd/system/. Configuration: /etc/default/chibiosq
+# Installed by the Debian package as /lib/systemd/system/chibiosq-web.service
+# with the binary in /usr/lib/chibiosq/ (deploy/build-deb.sh rewrites the
+# /root/chibio lines below); development set-ups install this file as it is in
+# /etc/systemd/system/. Configuration: /etc/default/chibiosq
 # (optional; example in deploy/chibiosq.default) overrides the defaults
 # set with Environment= below.
 [Unit]
