@@ -643,14 +643,15 @@ from 21:58 JST, on master 426d094 as deployed in production (the std
 scripts from the library: thermostat, chemostat, od, stirring_monitor;
 not the test copies). M0, M3, M7 (water; M4 not joined; M7 is now device
 51211625181728357670). Stirring 0.9, cycle 1 min, no pumping (rates 0),
-thermostat 26.5 °C (M7 27.5 °C). The idle level rotates every 8 h so that
-each reactor runs each level:
+thermostat 26.5 °C (M7 27.5 °C). The idle level rotates every 2 h from
+21:58 (user), so that each reactor runs each level twice, until the run
+ends at 09:30 JST on 12-18 (a real experiment starts at 10:00):
 
-| Hours | M0 | M3 | M7 |
+| Period (2 h) | M0 | M3 | M7 |
 |---|---|---|---|
-| 0–8 | 0 | 0.2 | 0.25 |
-| 8–16 | 0.2 | 0.25 | 0 |
-| 16–24 | 0.25 | 0 | 0.2 |
+| 0, 3 | 0 | 0.2 | 0.25 |
+| 1, 4 | 0.2 | 0.25 | 0 |
+| 2, 5 | 0.25 | 0 | 0.2 |
 
 Questions: do the reduced wiggles (1 s trains, 0.5 s pauses, at most 4 s,
 give-up after 10) free bars as well as before; any side effects (false
