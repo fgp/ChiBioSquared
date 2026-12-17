@@ -260,7 +260,8 @@ the two apart.
   be pinned like tarpc), with the features `server`, `macros` and
   `transport-streamable-http-server` (an axum service; axum is already a
   workspace dependency). Tools are declared with its `#[tool]` macros;
-  argument schemas come from `schemars`, a new workspace dependency. The
+  argument schemas come from `schemars`. Both are new workspace
+  dependencies, pinned (approved by the user, 2026-12-17). The
   tools have their own small argument structs, so `chibio-api` gets no
   `JsonSchema` derives.
 * **Crate:** `crates/chibio-mcp` (bin), depending on `chibio-api` and
@@ -283,4 +284,3 @@ the two apart.
 
 1. Authentication for the web UI and MCP together (5.4).
 2. Elicitation also for `reset_heater_lock`, or only for deletion?
-3. New dependencies `rmcp` and `schemars`, pinned.
