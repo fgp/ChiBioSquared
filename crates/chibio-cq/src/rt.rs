@@ -72,22 +72,22 @@ pub const NORMAL: Sched = Sched::Other { nice: 0 };
 /// work, and a script thread after at most its soft limit (50 ms,
 /// [`Budget::THROTTLE`]); no thread of a process needs to preempt another
 /// of the same process within that. Not listed: normal priority
-/// (`SCHED_OTHER`, nice 0) — every `cq-dispatch-ext`, the log writer, the
-/// parent-pipe watcher, the supervisor's `sup-publish` and `sup-time`, and
-/// the whole datalogger and manager.
+/// (`SCHED_OTHER`, nice 0) — the log writer, the parent-pipe watcher, the
+/// supervisor's `api` lane, `sup-publish` and `sup-time`, a reactor's
+/// `lifecycle` lane, and the whole datalogger and manager.
 pub mod prio {
     use super::Sched;
     /// The HAL: `hal-safety`, `hal-watchdog`, `hal-exec-<slot>`,
-    /// `hal-maint`, `cq-dispatch` and the main thread (its shutdown:
-    /// all-off).
+    /// `hal-maint`, `cq-dispatch`, `cq-dispatch-ext` and the main thread
+    /// (its shutdown: all-off).
     pub const HAL: Sched = Sched::Fifo(40);
-    /// The supervisor: `cq-dispatch` and the monitoring threads (`sup-hal`,
-    /// `sup-datalogger`, `sup-manager`, `sup-scan`, `sup-presence`,
-    /// `sup-r-<device>`).
+    /// The supervisor: `cq-dispatch`, `cq-dispatch-ext` and the monitoring
+    /// threads (`sup-hal`, `sup-datalogger`, `sup-manager`, `sup-scan`,
+    /// `sup-presence`, `sup-r-<device>`).
     pub const SUPERVISOR: Sched = Sched::Fifo(35);
-    /// A reactor: `cq-dispatch`, `adapters`, `coordinator`, the lanes,
-    /// `script-completions`, `script-monitor`, `measure:<script>`,
-    /// `shutdown`, `release` and the scripts' `script:<name>` threads.
+    /// A reactor: `cq-dispatch`, `cq-dispatch-ext`, `adapters`,
+    /// `coordinator`, the lanes but `lifecycle`, `script-completions`,
+    /// `script-monitor`, `measure:<script>`, `shutdown`, `release` and the scripts' `script:<name>` threads.
     pub const REACTOR: Sched = Sched::Fifo(30);
 }
 

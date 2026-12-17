@@ -224,11 +224,9 @@ pub struct ServerStats {
 // ---------------------------------------------------------------------
 // Connections, responders, sinks
 
-/// Wakes a dispatcher from another thread: to remove connections that were
-/// shut down, or to stop.
+/// Wakes a dispatcher from another thread: to run posted jobs, or to stop.
 struct Waker {
     efd: OwnedFd,
-    shut: Mutex<Vec<u64>>,
     jobs: Mutex<Vec<Job>>,
     stop: AtomicBool,
 }
@@ -255,7 +253,6 @@ impl Waker {
         }
         Ok(Waker {
             efd: unsafe { OwnedFd::from_raw_fd(fd) },
-            shut: Mutex::new(Vec::new()),
             jobs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         })
@@ -283,7 +280,6 @@ struct Conn {
     id: u64,
     pid: u32,
     shut: AtomicBool,
-    waker: Arc<Waker>,
 }
 
 impl Conn {
@@ -299,12 +295,12 @@ impl Conn {
     }
 
     /// Shuts the connection down from any thread: the client sees end of
-    /// file, and the dispatcher removes the fd from `epoll` at once.
+    /// file. Takes no lock: `shutdown(2)` makes the fd report a hang-up
+    /// in the dispatcher's `epoll`, and the dispatcher removes a shut
+    /// connection when it sees that event.
     fn shut_down(&self) {
         if !self.shut.swap(true, Ordering::AcqRel) {
             sock::shutdown(self.fd.as_fd());
-            self.waker.shut.lock().unwrap().push(self.id);
-            self.waker.wake();
         }
     }
 }
@@ -719,10 +715,6 @@ impl Dispatcher {
                             self.close_all();
                             return;
                         }
-                        let ids = std::mem::take(&mut *self.waker.shut.lock().unwrap());
-                        for id in ids {
-                            self.remove(id);
-                        }
                         let jobs = std::mem::take(&mut *self.waker.jobs.lock().unwrap());
                         for job in jobs {
                             self.run_job(job);
@@ -737,6 +729,9 @@ impl Dispatcher {
                             tracing::error!(dispatcher = self.label, "hang-up watch panicked");
                         }
                     }
+                    // Shut down by a responder or a sink (`Conn::shut_down`):
+                    // its hang-up; removed without reading further.
+                    id if self.conns.get(&id).is_some_and(|c| c.conn.is_shut()) => self.remove(id),
                     id => self.read_conn(id),
                 }
             }
@@ -835,7 +830,6 @@ impl Dispatcher {
                         id,
                         pid: self.shared.pid,
                         shut: AtomicBool::new(false),
-                        waker: self.waker.clone(),
                     });
                     self.conns.insert(id, ConnState { conn, client: None, peer_pid });
                     self.shared.connections.fetch_add(1, Ordering::Relaxed);
@@ -1194,9 +1188,11 @@ impl ServerBuilder {
         self
     }
 
-    /// The scheduling of `cq-dispatch` (default normal; `cq-dispatch-ext`
-    /// always runs at normal priority). Set by the thread itself
-    /// ([`crate::rt`]).
+    /// The scheduling of the dispatchers, `cq-dispatch` and
+    /// `cq-dispatch-ext` alike (default normal): a real-time process runs
+    /// both at its priority, so an outside request never holds a lock that
+    /// a real-time thread waits for while it is preempted. Set by the
+    /// thread itself ([`crate::rt`]).
     pub fn dispatcher_sched(mut self, s: Sched) -> Self {
         self.dispatch_sched = s;
         self
@@ -1278,7 +1274,7 @@ impl ServerBuilder {
         for (fd, label, buffer) in bound {
             let d = Dispatcher::new(shared.clone(), label, fd, buffer)?;
             let waker = d.waker.clone();
-            let sched = if label == "cq-dispatch" { self.dispatch_sched } else { crate::rt::NORMAL };
+            let sched = self.dispatch_sched;
             let t = std::thread::Builder::new().name(label.to_owned()).spawn(move || {
                 crate::rt::set_current(label, sched);
                 d.run()
