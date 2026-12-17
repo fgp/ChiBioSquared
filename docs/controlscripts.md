@@ -1443,7 +1443,7 @@ of the hardware or the biology that is not written down anywhere.
   script keeps working, and log them **once**, not on every tick: keep a
   flag in `state` (`state.faults == 1` in the thermostat). The flag resets with the
   activation.
-* A condition the user must see continuously is an export (`od.status`), since the UI shows variables, not logs.
+* A condition the user must see continuously is an export (`od.status`), since the UI shows variables continuously and logs only on the Log page.
 * Unknown input values cannot occur when `choices` is declared; do not
   re-validate what the store enforces.
 
@@ -1712,7 +1712,7 @@ that goes back to what it was before.
 
 | Deviation from legacy | Reason |
 |---|---|
-| The target is `target + width + 0.15` while the culture grows (legacy: 5), which makes no difference to the pumps | from when the target remained set when the script was switched off |
+| The target is `target + width + 0.15` while the culture grows (legacy: 5), which makes no difference to the pumps | none (it makes no difference to the pumps) |
 | The growth rate uses the actual time between two readings | legacy assumes a minute |
 
 ### 10.7 `fluorescence`

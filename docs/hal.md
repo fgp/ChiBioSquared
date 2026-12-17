@@ -968,9 +968,8 @@ SMUX that routes photodiodes to ADCs, start the measurement, wait `(steps +
 so other reactors use the bus meanwhile.
 
 * **Retry.** A failed shot is retried once with a power-cycle of the chip,
-  as in legacy. After that the call fails with `Bus`. The legacy fallback
-  of returning fake "unity" values is gone: a failed measurement is an
-  error.
+  as in legacy. After that the call fails with `Bus`. Unlike legacy, it
+  never returns fake "unity" values: a failed measurement is an error.
 * **Urgent work between shots.** Between two shots the job runs the safety
   passes that are waiting (pump stops, spin-up steps, safe-off writes). A
   single shot cannot be interrupted.

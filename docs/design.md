@@ -941,7 +941,7 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
   run context is removed from the stream and the reactor is `idle`. In
   `idle` it answers `Ok` without doing anything.
 
-Why activation instead of run start/stop: the phases of an experiment need
+Why scripts are switched on and off one by one: the phases of an experiment need
 different controllers at different times (thermostat first, then the OD
 calibration, then the growth control), while
 experiment time and recording should run through. Manual control stays
@@ -1278,7 +1278,7 @@ matter. Events (`resume`, `script_deactivated`, ...) travel separately, without
 number or time, each marked *immediate* or *transactional* by its sender:
 every call site states the kind (the runtime's `EventKind`); neither the
 reactor nor the datalogger infers it. An event is transactional only if
-it is part of a successful handler run's state change: today only a script
+it is part of a successful handler run's state change: only a script
 switching itself off (`deactivate()`, `script_deactivated` with `by:
 self`). The datalogger takes it at that run's checkpoint, which the run's
 end always makes (7.6). All others are immediate: the coordinator's,
@@ -1398,7 +1398,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
 `experiment.sqlite` is created by the manager (`ManagerDb::create`) with
 the schema in `chibio-datalogger/src/db/schema.rs`. `PRAGMA
 application_id` is `0x43484942` ("CHIB") and `PRAGMA user_version` is
-`chibio_store_read::SCHEMA_VERSION` (7). Every open checks both and
+`chibio_store_read::SCHEMA_VERSION` (8). Every open checks both and
 refuses any other version: there are no migrations, because the software
 is only updated between experiments and old data need not stay readable.
 All tables are `STRICT` (external tools need SQLite 3.37 or newer); the
@@ -1680,7 +1680,7 @@ Scripts cannot write rows of their own.
 **Immediate and transactional events.** The sender marks every event.
 An *immediate* event is numbered, relayed and (if stored) queued for the
 next commit as soon as the datalogger reads it. A *transactional* event
-(part of a successful handler run's state change: today only a script's
+(part of a successful handler run's state change: only a script's
 `deactivate()`) waits in its connection's buffer with the keys
 sent since the connection's last checkpoint; at the next checkpoint it is
 numbered, relayed and stored together with them, in the run context of
@@ -2024,7 +2024,7 @@ The experiment's database holds its **time base**, the table `time_base`
   and the real time of the creation. It always has `real`: creating an
   experiment needs a trusted clock (8.5).
 * **A new boot's row** is written by the manager at the first resume of a
-  boot, before any reactor of the boot starts (6.4): `boot` 0, `exp` the
+  boot, before any reactor of the boot starts (7.10): `boot` 0, `exp` the
   highest experiment time stored before the reboot (records and stored
   states, all devices), `real` `NULL`. The downtime is not counted: the
   experiment continues where its data ends. The manager then opens the
@@ -2424,7 +2424,7 @@ confirms.
 | Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL; `Conflicts=chibio-legacy.service` in the systemd units |
 | Two processes control one reactor | lock file per device; the supervisor never spawns while the old process may live |
 | Wrong timestamps after a boot without network | clock trust (see "Time") |
-| A thread spins at real-time priority (script stuck in a loop, bug, spinning lock) and starves the HAL's safety threads and the watchdog | `RLIMIT_RTTIME` in every real-time process: a script thread paused at 50 ms, the process killed at 1 s (11.6); one priority per process, the HAL's highest; mimalloc instead of the spinning libc allocator |
+| A thread spins at real-time priority (script stuck in a loop, bug, spinning lock) and starves the HAL's safety threads and the watchdog | `RLIMIT_RTTIME` in every real-time process: a script thread paused at 50 ms, the process killed at 1 s (11.6); one priority per process, the HAL's highest; mimalloc (the libc allocator spins) |
 | Data lost or corrupted by a crash | transactions and the datalogger's commits and WAL checkpoints (see "Experiments and data") |
 
 ---
@@ -2523,7 +2523,7 @@ an `await`; the semaphores of the two lanes are never nested.
    gone.
 3. **Time through the clock.** Waits go through `Clock::wait_until` with a
    `Signal`. Intervals, deadlines and experiment time use monotonic time;
-   wall time is only for the datalogger's timestamps. A reactor and its
+   wall time is only for anchoring the time base and for metadata. A reactor and its
    scripts see experiment time (`now()`) only.
 4. **No lost wake-up.** The setter sets its flag, then raises the signal;
    the waiter clears the signal, then checks the flag, then waits. Used by
@@ -2660,7 +2660,7 @@ How they fit together:
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, after writing the new boot's row of the time base: experiment time continues from the highest stored time (the downtime is not counted); the boot's real time is anchored once the clock is trusted (see "Time") |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
-No path was found on which a timeout or a crash leaves an output *on*:
+No known path lets a timeout or a crash leave an output *on*:
 every failure ends in the safe direction for the hardware. The cost of a
 failure is paid by the experiment (a pause, a gap), which is why the
 timeouts above are chosen not to fire on components that are merely slow.
@@ -2734,9 +2734,8 @@ guards the hardware.
   (feature `mimalloc`, on by default). The libc of the device build
   (Zig's) allocates through a per-CPU slot lock that is a flag retried
   in a loop without sleeping: on one CPU a real-time thread that
-  preempted a lower thread holding the slot spun on it for ever (seen on
-  the device: `hal-safety` spinning, the watchdog starved, the reactors'
-  power cut). mimalloc allocates from thread-local heaps and its few
+  preempted a lower thread holding the slot spins on it for ever
+  (`hal-safety` spins, the watchdog starves, the reactors lose power). mimalloc allocates from thread-local heaps and its few
   locks are futexes, so a waiter sleeps and the holder runs. Bounded
   allocation time is not needed (no hard real time). C code (SQLite in
   the datalogger and the manager) still calls the libc allocator; those
@@ -2760,7 +2759,7 @@ guards the hardware.
   (`sched_rt_runtime_us` 950000 per 1 s period) stays, so sshd and the
   way out stay alive.
 * **What the device's kernel means for the units** (4.19.94-ti,
-  `CONFIG_PREEMPT=y`, not `PREEMPT_RT`, `HZ=250`; measured 2026-12-15):
+  `CONFIG_PREEMPT=y`, not `PREEMPT_RT`, `HZ=250`):
   - `CONFIG_RT_GROUP_SCHED=y`: a process in a cpu cgroup other than the
     root needs a `cpu.rt_runtime_us` budget, which systemd leaves at 0.
     So the units must not turn on the cpu controller (`CPUWeight=`,
@@ -2875,7 +2874,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | Leases per resource, not per reactor | A control loop leases exactly what it drives. If it dies, only its outputs go safe; the other loops on the same reactor continue |
 | Every output is bounded in time (lease, TTL, timed runs) | A crashed or hung client must not leave an actuator on. In the legacy program a silently dead thread did |
 | One process per reactor | Fault isolation: a wedged or crashed reactor process is restarted without touching the others. Memory is not a constraint |
-| A supervisor binary instead of one systemd unit per process | Fewer units to install; one place for restart policy, scanning, the presence notices, the system state and the clock trust. It has no database, no Rhai and no experiment state, so it is small enough not to fail. A supervisor crash restarts the whole stack |
+| One supervisor binary starts and restarts every process of the stack (systemd runs only it and the web) | Few units to install; one place for restart policy, scanning, the presence notices, the system state and the clock trust. It has no database, no Rhai and no experiment state, so it is small enough not to fail. A supervisor crash restarts the whole stack |
 | The experiment lifecycle and the outside clients' backend are the manager's, a process of its own | The supervisor must stay small and real time; the manager needs SQLite, Rhai and tokio and may be slow. The web and `chibioctl` reach the stack only through it, so there is one place for every rule and nothing outside can queue in front of the control path |
 | The datalogger is the only writer of records, history and stored state | One writer batches the commits (fewer flash writes), numbers and stamps everything in one place, and keeps SQLite out of the real-time reactors. The reactors send keyed changes one-way and never wait for it |
 | On a normal stop, everything is switched off | The watchdog cuts the power anyway when the HAL exits; an explicit all-off makes the state unambiguous |
@@ -2887,21 +2886,21 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | Separate standard scripts for moving the liquid, measuring and regulating, coordinated by the condition `chemostat.settled` | Each is short and can be replaced alone; more measurements can be added without changing the others |
 | Event-driven scripts without `sleep`; effects apply on return | A sleeping handler cannot be interrupted, checkpointed or deadline-checked cleanly, and it guesses when a pump has finished. Handlers as short transactions make failure and resume simple |
 | Missed timer runs execute once | After downtime a loop should act on the current state once, knowing how much time passed, not replay every missed tick |
-| The script library is copied into the experiment folder at its creation, with hashes in the database; scripts never travel over the command queue nor sit in the database (user, 2026-12-15) | An experiment must not change behaviour because somebody edited the library; the data stays attributable to the code that produced it; messages stay small |
+| The script library is copied into the experiment folder at its creation, with hashes in the database; scripts never travel over the command queue nor sit in the database | An experiment must not change behaviour because somebody edited the library; the data stays attributable to the code that produced it; messages stay small |
 | Reactors join an experiment once; scripts are switched individually | Experiments have phases that need different controllers while time and recording run through; manual control must stay possible for unowned actuators |
 | A manual command for an actuator that a script owns is refused, naming the owner | Two writers on one actuator produce behaviour nobody intended; the user gets a clear reason |
 | Manual control lives only while a client is connected | A browser that crashes during a manual pump run must not leave the pump running |
 | A command queue (`SOCK_SEQPACKET`, MessagePack, at most 4 KiB per message, an absolute deadline per request) inside the stack; tarpc over JSON only between the manager and the web and `chibioctl` | No tokio, JSON or blocking pool on the control path, no thread created per request, sends that never block. One method table per service serves both transports. The outside keeps readable JSON and typed clients |
 | A send that finds a full buffer is an error, and closes the connection of a reply or a stream item | A stalled peer must not build a queue that drains later (stale "on" commands) nor block a real-time sender |
-| No automatic retries in the command-queue layer; generous deadlines | Operations are not idempotent. Deadlines that fire on a slow but working component caused repeated doses and failed scripts; safety does not depend on deadlines |
+| No automatic retries in the command-queue layer; generous deadlines | Operations are not idempotent. Deadlines that fire on a slow but working component would cause repeated doses and failed scripts; safety does not depend on deadlines |
 | Reactors push their state to the datalogger as a one-way keyed stream; clients get it through one subscription and `watch_next` | The reactor never waits for a reader; a restart or a lost message is repaired by the next full state; nobody polls a reactor or the supervisor |
-| One SQLite database per experiment, in WAL mode, with a WAL checkpoint by the datalogger every 15 min | Events, history and the stored state commit atomically in one transaction; far fewer flash writes than files synced every minute; data readable with standard tools during a run. A crash of any process loses nothing committed; only a power loss can cost the minutes since the last sync, which is acceptable for a controller that falls back to a slightly older state |
+| One SQLite database per experiment, in WAL mode, with a WAL checkpoint by the datalogger every 15 min | Events, history and the stored state commit atomically in one transaction; few flash writes (one commit a minute, one WAL checkpoint every 15 min); data readable with standard tools during a run. A crash of any process loses nothing committed; only a power loss can cost the minutes since the last sync, which is acceptable for a controller that falls back to a slightly older state |
 | The datalogger commits every 60 s and at commit checkpoints (`run`, `stop`, the end of a connection) | The time scale of the experiments is minutes; extra commits cost flash writes without changing what a resume can do |
-| No sample records and no script `record(map)`: history rows are the changed `record: true` variables at each checkpoint, filled forward by readers | One mechanism for what is shown and what is stored; an unchanged variable costs nothing. Accepted: one value per variable and checkpoint |
+| History rows are the changed `record: true` variables at each checkpoint, filled forward by readers | One mechanism for what is shown and what is stored; an unchanged variable costs nothing. Accepted: one value per variable and checkpoint |
 | CSV only as an export | The stored form keeps types, events and experiment time with its time base; CSV is derived on demand |
 | Only experiment time is stored, continuous across reboots (downtime excluded); real time comes from a per-boot time base anchored when the clock is trusted | A culture must not wait for a network time server. Control uses boot time; only the translation into real time needs the wall clock, and a boot's anchor can be written whenever the clock becomes known |
-| A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike, instead of an application-level offset |
-| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; a split of priorities inside a process needs a concrete failure to justify it; the libc allocator's spinning lock livelocked the device |
+| A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike |
+| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; the libc allocator's spinning lock can livelock the one CPU |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |
 | A thermal interlock and an actuator envelope in the HAL | Protection of the hardware and the cultures must not depend on any script being right. |
 | Control loops and device handling stay close to the legacy program, including its quirks | The quirks very often fix a real hardware issue. Suspected improvements are collected ([todos.md](todos.md)) rather than applied silently |
