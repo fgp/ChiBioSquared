@@ -26,7 +26,7 @@ reads the experiment's data to see how it behaved.
 | Analyse an experiment, current or past: growth rates, dilution, comparison of reactors | `history`, `records`, `experiment_state`, the CSV export |
 | Set script variables, switch scripts on and off, stop a reactor, measure | `set_value`, `activate_script`, `deactivate_script`, `deactivate_all`, `measure` |
 | Create and end experiments, add reactors, name them, write notes | the lifecycle calls |
-| System actions: rescan, confirm the time, restart a reactor, reset a fault or the heater lock | the forwarded supervisor calls |
+| System actions: rescan, confirm the time, restart a reactor, reset a fault | the forwarded supervisor calls |
 | Delete an experiment | `delete_experiment`, behind a confirmation by the user (5.3) |
 
 Not in the first version: manual control (pumps, stirrer, LEDs by hand),
@@ -106,7 +106,7 @@ backend's `ControlError`, kind and message, as the tool's error text.
 | `set_notes` | `set_notes` |
 | `delete_experiment` | `delete_experiment`, after the confirmation of 5.3 |
 | `confirm_time`, `rescan` | forwarded to the supervisor |
-| `restart_reactor`, `reset_fault`, `reset_heater_lock` | forwarded to the supervisor |
+| `restart_reactor`, `reset_fault` | forwarded to the supervisor |
 
 ### 3.4 Resources
 
@@ -228,10 +228,11 @@ web UI. Claude Code shows such forms in an interactive session; in
 unattended runs nobody answers, so the deletion is refused.
 
 Creating and ending experiments need no such confirmation: the agent
-may start and end experiments (user, 2026-12-17). Neither does
-`reset_heater_lock`: it clears the lock only if a fresh IR reading is
-below the clearing threshold, as the HAL would by itself (hal.md 5.4), so
-it cannot override the interlock.
+may start and end experiments (user, 2026-12-17).
+
+The heater lock is not the agent's to clear: the HAL clears it by
+itself when the vial has cooled (hal.md 5.4), so there is no tool for it.
+The agent sees the lock in `system_status` and `records`.
 
 ### 5.4 Authentication: to be designed
 
