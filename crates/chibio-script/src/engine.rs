@@ -96,8 +96,6 @@ pub fn updated_event(full: &str) -> String {
     format!("{full}:updated")
 }
 
-/// Most `emit` / `emit_after` calls in one run (docs/controlscripts.md, "Limits, deadlines and failures").
-pub const MAX_EMITS_PER_RUN: usize = 100;
 /// Longest `emit_after` delay (s).
 pub const MAX_EMIT_DELAY_S: f64 = 86_400.0;
 /// Event names the runtime reserves (docs/controlscripts.md, "Event sources").
@@ -530,9 +528,6 @@ fn ns_set(h: &mut NsHandle, key: &str, value: Dynamic) -> RResult<()> {
             type_name(&value)
         ))
     })?;
-    chibio_api::stream::PlainValue::from(v.clone())
-        .check()
-        .map_err(|e| rt(format!("'{full}': {e}")))?;
     // Checked now (errors at this line); applied when the run commits.
     let v = h
         .ctx
@@ -761,10 +756,6 @@ fn declare_var(ctx: &ScriptCtx, name: &str, meta: &Map) -> RResult<()> {
         return Err(rt("export() is only allowed at the top level"));
     }
     let m = meta_from_map(&ctx.name, name, meta).map_err(rt)?;
-    // The bounds of the keyed state (proposal 4.2).
-    chibio_api::stream::keys::check(&chibio_api::stream::keys::var(&m.name))
-        .and_then(|()| chibio_api::stream::Meta::of_var(&m).check())
-        .map_err(|e| rt(format!("export(\"{name}\"): {e}")))?;
     let mut d = lock(&ctx.decl);
     if d.vars.iter().any(|v| v.name == m.name) {
         return Err(rt(format!("'{}' is declared twice", m.name)));
@@ -797,10 +788,8 @@ fn packages() -> &'static [Shared<Module>] {
     })
 }
 
-/// Most arguments of an event or one-shot, and their largest size,
-/// serialised (docs/controlscripts.md 3.1; they wait in memory).
+/// Most arguments of an event or one-shot (docs/controlscripts.md 3.1).
 pub const MAX_ARGS: usize = 4;
-pub const MAX_ARGS_BYTES: usize = 2 * 1024;
 
 /// The arguments of an event or one-shot: plain data, kept as JSON.
 fn event_args(what: &str, args: &[Dynamic]) -> RResult<Vec<serde_json::Value>> {
@@ -808,14 +797,8 @@ fn event_args(what: &str, args: &[Dynamic]) -> RResult<Vec<serde_json::Value>> {
         return Err(rt(format!("{what}: at most {MAX_ARGS} arguments")));
     }
     let mut out = Vec::new();
-    let mut bytes = 0;
     for (k, a) in args.iter().enumerate() {
-        let j = dynamic_to_json(a, &format!("argument {}", k + 1)).map_err(|e| rt(format!("{what}: {e}")))?;
-        bytes += j.to_string().len();
-        out.push(j);
-    }
-    if bytes > MAX_ARGS_BYTES {
-        return Err(rt(format!("{what}: the arguments have {bytes} bytes, at most {MAX_ARGS_BYTES} are allowed")));
+        out.push(dynamic_to_json(a, &format!("argument {}", k + 1)).map_err(|e| rt(format!("{what}: {e}")))?);
     }
     Ok(out)
 }
@@ -1116,11 +1099,7 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             )));
         }
         let args = event_args(what, args)?;
-        let mut r = lock(&c.run);
-        if r.pending_emits.len() >= MAX_EMITS_PER_RUN {
-            return Err(rt(format!("more than {MAX_EMITS_PER_RUN} events emitted in one run")));
-        }
-        r.pending_emits.push(Later { name: format!("{}.{name}", c.name), delay_s: d, args });
+        lock(&c.run).pending_emits.push(Later { name: format!("{}.{name}", c.name), delay_s: d, args });
         Ok(())
     }
     fn emit_now(c: &ScriptCtx, name: &str, args: Vec<Dynamic>) -> RResult<()> {
@@ -1232,11 +1211,7 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
         if args.is_some() && done.is_none() {
             return Err(rt(format!("{what}: args go with the event done: \"..\"")));
         }
-        let mut r = lock(&c.run);
-        if r.pending_actions.len() + r.pending_emits.len() >= MAX_EMITS_PER_RUN {
-            return Err(rt(format!("more than {MAX_EMITS_PER_RUN} events / actions in one run")));
-        }
-        r.pending_actions.push(ActionReq {
+        lock(&c.run).pending_actions.push(ActionReq {
             ns: ns.to_string(),
             action: act,
             duration: Duration::from_secs_f64(d),
@@ -1299,9 +1274,6 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
                         "on(after(..), \"{handler}\"): no function {handler}(info, ..)"
                     )));
                 }
-                // Its last run becomes a key (`run/last_run/<script>/<handler>`).
-                chibio_api::stream::keys::check(&chibio_api::stream::keys::run_last_run(&c.name, handler))
-                    .map_err(|e| rt(format!("on(after(..), \"{handler}\"): {e}")))?;
                 let args = event_args("on(after(..))", &args)?;
                 lock(&c.run).pending_after.push(Later { name: handler.to_string(), delay_s: d, args });
                 Ok(())
@@ -1365,52 +1337,11 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             )));
         }
         let req = Request::parse(request, handler)?;
-        let mut r = lock(&c.run);
-        let n = r.pending_measurements.len() + r.pending_actions.len() + r.pending_emits.len();
-        if n >= MAX_EMITS_PER_RUN {
-            return Err(rt(format!("more than {MAX_EMITS_PER_RUN} events / actions in one run")));
-        }
-        r.pending_measurements.push(req);
+        lock(&c.run).pending_measurements.push(req);
         Ok(())
     }
     let c = ctx.clone();
     engine.register_fn("measure", move |r: Map, h: &str| measure(&c, r, h));
-}
-
-/// The bounds of a script's keys (proposal 4.2) at load: each declared
-/// field's key and default, each `every` timer's and declared handler's
-/// keys, and at most [`MAX_KEYS_PER_SCRIPT`](chibio_api::limits::MAX_KEYS_PER_SCRIPT)
-/// of them (fields, timers, last runs).
-fn check_keys(name: &str, decl: &Declarations, state: &crate::state::StateStore) -> Result<(), ScriptError> {
-    use chibio_api::stream::keys;
-    let fail = |e: chibio_api::limits::BoundError, what: &str| ScriptError::plain(format!("{what}: {e}"));
-    let fields = state.fields();
-    for f in &fields {
-        keys::check(&keys::script(name, f)).map_err(|e| fail(e, &format!("the field {f}")))?;
-    }
-    state.check_fields().map_err(ScriptError::plain)?;
-    let mut timers = 0;
-    let mut handlers = BTreeSet::new();
-    for (spec, h) in &decl.events {
-        match spec {
-            EventSpec::Every { .. } => {
-                keys::check(&keys::run_timer(name, h)).map_err(|e| fail(e, &format!("on(every(..), \"{h}\")")))?;
-                timers += 1;
-            }
-            EventSpec::After(_) => {}
-            EventSpec::Event(_) | EventSpec::Activate => continue,
-        }
-        keys::check(&keys::run_last_run(name, h)).map_err(|e| fail(e, &format!("handler {h}")))?;
-        handlers.insert(h.as_str());
-    }
-    let n = fields.len() + timers + handlers.len();
-    let max = chibio_api::limits::MAX_KEYS_PER_SCRIPT;
-    if n > max {
-        return Err(ScriptError::plain(format!(
-            "the script has {n} keys (fields, timers and handlers' last runs), at most {max} allowed"
-        )));
-    }
-    Ok(())
 }
 
 /// Words Rhai reserves for future use that scripts may use as names.
@@ -1672,7 +1603,6 @@ pub fn load(
         .compile(&src)
         .map_err(|e| ScriptError::plain(format!("internal error compiling constants: {e}")))?;
     let run_ast = cast.merge(&ast.clone_functions_only());
-    check_keys(name, &decl, &lock(&ctx.state))?;
     lock(&ctx.state).finish_loading();
     ctx.loading.store(false, Ordering::SeqCst);
     Ok(Compiled {
