@@ -428,6 +428,7 @@ limit: a reactor's status and variables are read from the manager's
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and in the manager's window, at most 1000 |
 | `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` (the web UI zips them with the scripts that `experiment_scripts` hands out) |
 | `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
+| `logs(query: LogQuery, max_wait: Duration) -> LogPage` | `max_wait` + EVENT_WAIT_MARGIN | a page of the systemd journal, newer pages as a long poll (below) |
 | `query(experiment: Option<String>, sql: String, params: Vec<JSON>) -> QueryResult` | LONG | the expert SQL interface on the given experiment's database, the current one by default; runs as given, read-write, no safeguards (6.5) |
 
 * **`history` paging.** A page holds at most `HISTORY_PAGE_POINTS`
@@ -451,6 +452,35 @@ limit: a reactor's status and variables are read from the manager's
   device's committed `seq`. Long polls count against the in-flight
   limits. While its subscription is broken the manager puts
   `Datalogger {up: false}` into the window.
+* **`logs`** (`chibio-api/src/logs.rs`). The manager runs `journalctl
+  -o json` (`--journalctl`, env `CHIBIO_JOURNALCTL`, for a fake one
+  without a journal) on the request's own task, the pipe read
+  asynchronously, and kills it when the page is done. `LogQuery {scope,
+  process, device, script, max_priority, text, cursor, since_us,
+  direction, limit}`: `scope` `chibiosq` (default: matches
+  `_SYSTEMD_UNIT=chibiosq.service` and `chibiosq-web.service`) or `all`
+  (the whole journal, kernel included); `process` matches
+  `SYSLOG_IDENTIFIER`, or `_SYSTEMD_UNIT` if it ends in `.service` (a
+  unit outside the scope gives an empty page); `device` `DEVICE`, `script`
+  `SCRIPT`; `max_priority` 0–7 (`--priority=0..N`); `text` a
+  case-insensitive substring of `MESSAGE`, filtered by the manager.
+  `direction` `older` (default) goes back from `cursor` (excluded), else
+  from the newest entry; `newer` goes forward after `cursor`, else from
+  `since_us`, else from now, and with `max_wait` > 0 (at most 10 s) waits
+  for entries (`journalctl --follow`; after the first one, 200 ms more
+  for others). `limit` 1–1000 (default 200). A page stops at `limit`,
+  128 KiB of entries (at least one), 20 000 entries read or 2 s (going
+  newer: the wait). `LogPage {entries, older, newer, now_us}`: entries
+  oldest first, each `{time_us, priority, process, unit, device, script,
+  message, fields}` (`process`: `SYSLOG_IDENTIFIER`, else the unit, else
+  `_COMM`; `message` cut to 4 KiB; `fields`: up to 16 other non-`_`
+  fields, values cut to 256 bytes; a missing field is `null`/empty, as
+  in the plain lines of today's stdout logging); `older` the cursor to
+  page back from (`None`: the start of the journal), `newer` the cursor
+  to follow from (`None`: nothing read; follow with `since_us` =
+  `now_us`). The cursors are the read's, so a text filter that matched
+  nothing still moves on. No journal (`journalctl` missing):
+  `Unavailable`.
 * **Offline mode** (`chibio-manager --data-root DIR --offline <command>
   [JSON_ARGS]`, 9.2): `export`, `query`, `experiments`,
   `experiment_state`, `history` and `records`, with the same code, all
