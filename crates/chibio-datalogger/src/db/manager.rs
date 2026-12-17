@@ -155,17 +155,9 @@ impl ManagerDb {
         read_experiment(&self.conn)
     }
 
-    /// Sets the experiment's free-text notes (replacing them; at most
-    /// [`schema::MAX_NOTES_BYTES`] bytes). Allowed after the experiment
-    /// ended.
+    /// Sets the experiment's free-text notes (replacing them). Allowed
+    /// after the experiment ended.
     pub fn set_notes(&self, notes: &str) -> Result<()> {
-        if notes.len() > schema::MAX_NOTES_BYTES {
-            return Err(DbError::Invalid(format!(
-                "the notes are {} bytes; the limit is {}",
-                notes.len(),
-                schema::MAX_NOTES_BYTES
-            )));
-        }
         self.conn.execute("UPDATE experiment SET notes = ?1 WHERE id = 1", [notes])?;
         Ok(())
     }

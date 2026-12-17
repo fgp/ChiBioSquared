@@ -212,19 +212,11 @@ fn a_new_database_has_the_current_schema() {
 }
 
 #[test]
-fn notes_are_set_replaced_and_limited() {
+fn notes_are_set_and_replaced() {
     let tmp = tempfile::tempdir().unwrap();
     let (p, s) = new_db(tmp.path());
     s.set_notes("first\nline two ü").unwrap();
     assert_eq!(DbReader::open(&p).unwrap().experiment().unwrap().notes, "first\nline two ü");
     s.set_notes("").unwrap();
     assert_eq!(s.experiment().unwrap().notes, "");
-    // The limit is in bytes: exactly the limit is accepted, one more is not.
-    let max = "x".repeat(schema::MAX_NOTES_BYTES);
-    s.set_notes(&max).unwrap();
-    let err = s.set_notes(&format!("{max}y")).unwrap_err();
-    assert!(matches!(err, DbError::Invalid(_)), "{err}");
-    assert_eq!(s.experiment().unwrap().notes.len(), schema::MAX_NOTES_BYTES);
-    let multibyte = "ü".repeat(schema::MAX_NOTES_BYTES / 2 + 1);
-    assert!(s.set_notes(&multibyte).is_err());
 }
