@@ -11,7 +11,6 @@
 
 use std::path::Path;
 
-use crate::{Result, experiment_scripts, scripts_dir};
 
 /// A script file as a reader hands it out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,46 +66,6 @@ pub fn script_text(scripts_dir: &Path, path: &str, sha256: &str) -> ScriptText {
             ),
             problem: Some(format!("missing ({e})")),
         },
-    }
-}
-
-/// Every script of the experiment at `experiment_dir` for an export: the
-/// files the database recorded at the creation, checked as
-/// [`script_text`] does, and any other file in its `scripts/` folder (with a
-/// warning line: it was not part of the copy). By path.
-pub fn experiment_script_texts(experiment_dir: &Path, conn: &rusqlite::Connection) -> Result<Vec<ScriptText>> {
-    let dir = scripts_dir(experiment_dir);
-    let recorded = experiment_scripts(conn)?;
-    let mut out: Vec<ScriptText> = recorded.iter().map(|s| script_text(&dir, &s.path, &s.sha256)).collect();
-    let mut found = Vec::new();
-    walk(&dir, "", &mut found);
-    for path in found {
-        if recorded.iter().any(|s| s.path == path) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&std::fs::read(dir.join(&path)).unwrap_or_default()).into_owned();
-        out.push(ScriptText {
-            text: "// WARNING: this file was not part of the copy made when the experiment was created.\n".to_string()
-                + &text,
-            problem: Some("not part of the copy made at the creation".into()),
-            path,
-        });
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
-}
-
-/// The files below `dir` as `/`-separated relative paths.
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk(&e.path(), &rel, out),
-            Ok(t) if t.is_file() => out.push(rel),
-            _ => {}
-        }
     }
 }
 
