@@ -268,7 +268,7 @@ the data stream are in 5.1–5.3.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each marked immediate or transactional: a script handler run's are transactional and wait for their connection's next checkpoint, design.md 7.6) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
@@ -285,7 +285,8 @@ table replaces phase A's in one step, together with every sender
 * **One connection per sending thread.** Each of a reactor's sending
   threads (scripts, coordinator, lanes `api` and `lifecycle`) has its
   own connection for its `event`, `value` and `checkpoint`, named in
-  the hello (`reactor-<device>/<thread>`, with the process's
+  the hello (`reactor-<device>/<thread>-<n>`, numbered per OS thread,
+  the coordinator's `reactor-<device>/coordinator`, with the process's
   `instance_id`); the three methods carry no device. The supervisor's
   connections (`supervisor/<thread>`) are the device-less system
   sender. Live sends are non-blocking, with no lock and no sender or
@@ -293,15 +294,18 @@ table replaces phase A's in one step, together with every sender
   reconnects and sends, blocking, its full state (its keys and kept
   removals; as built (WP13b1) every thread's is the whole keyed view
   as last seen, and `cq-dispatch` wakes the coordinator on
-  `EPOLLRDHUP`), then its own update, its
-  queued events and a checkpoint; a live send's `EAGAIN` loses the send
+  `EPOLLRDHUP`), then a `records_lost` event if it dropped events, its
+  own update, its queued events and a checkpoint; a live send's `EAGAIN` loses the send
   and closes that connection (proposal 5.1, "Full buffers"). Each
   connection's messages are processed in order, with no order between
   connections: the newest version wins per key, `checkpoint` covers
   its own connection, and a device's consistent state combines its
   connections' last checkpoints; a commit checkpoint first reads the
   device's other connections to their current end (those the
-  dispatcher hasn't accepted yet included). A batch splits
+  dispatcher hasn't accepted yet included; never a connection that is
+  being read already, which reaches its own checkpoint first). The
+  datalogger never stops reading its senders (a full queue drops and
+  counts events and history rows, design.md 7.3). A batch splits
   between any two entries or events, below `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
@@ -315,7 +319,9 @@ table replaces phase A's in one step, together with every sender
   each device's held queue as a marker and queues a commit. The answer
   comes when every item read before the barrier is applied and
   committed (for a device holding behind a commit checkpoint: after its
-  marker comes out of the held queue). `FlushReport {devices:
+  marker comes out of the held queue). If that commit fails (a failed
+  commit is never tried again), the flush fails with `Unavailable`,
+  also when its marker waits behind the failed commit. `FlushReport {devices:
   BTreeMap<DeviceId, Committed | NoState>, more: u32}`: `NoState` for a
   device without its coordinator's checkpoint since its state started
   over (the datalogger's start, a restarted reactor); at most 32
@@ -500,8 +506,8 @@ limit: a reactor's status and variables are read from the manager's
   `MAX_PENDING_PER_SCRIPT` 100 (pending one-shots and queued events,
   in memory only); the byte caps `MAX_UNSENT_EVENT_BYTES`
   (per sending thread, 256 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
-  queue of held and uncommitted items, 4 MiB; when full it stops
-  reading the senders, 5.1); `CHECKPOINT_DELAY`, the longest time from a change to its
+  queue of held and uncommitted items, 4 MiB; when full it drops and
+  counts new events and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`, the longest time from a change to its
   checkpoint (about 1 s). Every message type is below `MAX_MESSAGE` by
   construction; a test asserts each type's largest encoding.
 * `Entry {key: String, value: Option<Value>, version: u64, meta:

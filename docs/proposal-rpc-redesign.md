@@ -697,8 +697,10 @@ version per key.
 **The senders number, stamp and name nothing in their messages.**
 * **The device** comes from the connection. Every sending thread has its
   own connection (4.4) and names device and thread once, in the hello
-  (4.3, client name `reactor-<device>/<thread>`, e.g.
-  `reactor-<device>/script/<script>`, `reactor-<device>/coordinator`);
+  (4.3, client name `reactor-<device>/<thread>`; as built
+  `reactor-<device>/<thread name>-<n>`, numbered per OS thread, and
+  `reactor-<device>/coordinator`, so "the same name reconnects" holds
+  within one OS thread);
   a device has several connections. The hello also carries the
   process's `instance_id`, the reactor's incarnation. The supervisor's
   connections (`supervisor/<thread>`) are the system sender, without a
@@ -826,10 +828,10 @@ wire, in the datalogger, in the database and in the manager:
 
 **Full state as slices.** When a thread's connection is new (its
 first send, a datalogger restart, a connection closed after a failed
-send), the thread sends its full state: the current entries of the keys
-it writes (a script thread its script's keys, the `lifecycle` lane the
-run part, …; the coordinator the reactor's whole keyed view, "Full
-buffers", below), read from the keyed view after it connected, plus
+send), the thread sends its full state: as built, every thread the
+reactor's whole keyed view as last seen (not only the keys it writes;
+the versions make the overlap harmless, and a change another thread has
+read but not sent yet is in it too), plus
 the removals it kept (below), as several ordinary `value` messages,
 each a slice below `MAX_MESSAGE`, split between any two entries, then a
 checkpoint. The datalogger applies them like any update: newest version
@@ -848,8 +850,10 @@ every thread that produces data sends it itself, on its own connection.
   datalogger closed it, after an `EAGAIN` closed it), the thread
   connects at its next send, at most about once a second; a failed
   connect costs a quick error and the thread goes on. Once connected it
-  sends the hello, a `records_lost` event if it dropped events, and its
-  full state in slices, **blocking**: a blocked send ends when the
+  sends the hello, its full state in slices and then a `records_lost`
+  event if it dropped events (after the full state, so that a restarted
+  datalogger knows the device's run when it numbers the event),
+  **blocking**: a blocked send ends when the
   datalogger reads, or fails when its end closes; no time limit. Then
   it sends its own update, its queued unsent events and a checkpoint
   (from a reactor), and from then on non-blocking again. Only that
@@ -888,13 +892,28 @@ every thread that produces data sends it itself, on its own connection.
 
 **The end of a connection** (EOF, also of a thread or process that has
 ended) counts as a commit checkpoint for that connection's state: its
-value updates after its last checkpoint are dropped, and the device's
-consistent state, with that connection's last checkpointed entries in
-it, is committed like at any commit checkpoint (below), with every
-event received on the connection, those after the last checkpoint
-included. It is written, never discarded when the thread reconnects; a
-reactor crash loses only each thread's value updates after its last
-checkpoint.
+value updates and transactional events (below) after its last
+checkpoint are dropped, and the device's consistent state, with that
+connection's last checkpointed entries in it, is committed like at any
+commit checkpoint (below), with every immediate event received on the
+connection, those after the last checkpoint included. Unlike a commit
+checkpoint, the device's other connections are not read first: they
+commit at their own checkpoints and ends. It is written, never
+discarded when the thread reconnects; a reactor crash loses only each
+thread's updates after its last checkpoint.
+
+**Immediate and transactional events** (2026-12-17, user decision).
+Every event record carries a flag set by its sender; the datalogger
+does no guessing by source. *Immediate* events are numbered, relayed
+and stored as they are read. *Transactional* events wait in their
+connection's buffer with its keys and are numbered, relayed and stored
+at that connection's next checkpoint, in the run context of the
+consistent state it makes; a connection that ends without one drops
+them like its keys. The events a script handler run sends (`emit`,
+`log`, its `script_error`) are transactional, and a run that sent one
+always ends with a checkpoint, also without a key change; the reactor's
+other events (coordinator, manual, lifecycle, HAL) and the supervisor's
+are immediate.
 
 **A new connection of a name that still has one** (a thread that
 reconnects while its old connection still has unread messages): the
@@ -977,9 +996,11 @@ sync.
   commits.
 
 It is one-way: the reactor never waits for the datalogger, and nothing
-answers. A commit that fails is retried each second, the device's items
-held meanwhile; while the datalogger stops, the drain writes it (5.3);
-with the datalogger down it is lost like any item. Whoever needs certainty that a state is committed asks
+answers. A commit that fails is not tried again (2026-12-17, user
+decision; "A commit that can't be made", below): the device's hold
+behind it ends, and the next commit writes its state; while the
+datalogger stops, the drain writes it (5.3); with the datalogger down it
+is lost like any item. Whoever needs certainty that a state is committed asks
 the datalogger with `flush` (the manager, 6.2, 6.4).
 
 **History comes from the checkpoints.** At each checkpoint whose
@@ -995,9 +1016,12 @@ variable.
 * A checkpoint that changed no `record` variable gets no row and no
   number.
 * At the first checkpoint after the device's state starts over (the
-  datalogger's start, a restarted reactor), and at the first one of a
-  segment, it writes every `record` variable, so readers always
-  have a starting value. Readers (`history`, the plots, the CSV export)
+  datalogger's start, a restarted reactor), at the first one of a
+  segment, at the first one of a new run (`run/experiment` or
+  `run/generation` changed, also in the same reactor process and
+  datalogger) and at the first one after history rows were lost, it
+  writes every `record` variable, so readers always have a starting
+  value. Readers (`history`, the plots, the CSV export)
   fill forward.
 * A variable that changed more than once within one coalesced checkpoint
   keeps only its last value in the history (at most `CHECKPOINT_DELAY`
@@ -1033,25 +1057,33 @@ into the device's row of `state_commits`.
 * A datalogger crash loses at most the last commit interval.
 
 **Memory bounds.** The datalogger's queue, every device's held items
-and everything not yet committed (events, history rows), has one byte
-bound (`MAX_HELD_BYTES`, e.g. 4 MiB; a counter of encoded bytes).
-Applied values only replace older values of the same key, so the state
-never grows beyond the devices' keys. When the queue is full, the
-datalogger stops reading all senders' connections (one counter and one
-rule: the usual cause, a database that can't be written, affects every
-device alike) and sets `datalogger/alert/queue_full`; it reads again
-once a commit has made room. The senders' live sends then hit `EAGAIN`
-and close; each such thread's next send reconnects and waits in its
-blocking full state ("Full buffers", above); events beyond the unsent
-caps are dropped and counted. The stack keeps running;
-the updates of that time are lost, and the senders' `records_lost`
-events mark the lost events.
+and everything not yet committed (events, history rows, transactional
+events waiting for their checkpoint), has one byte bound
+(`MAX_HELD_BYTES`, e.g. 4 MiB; a counter of encoded bytes). Applied
+values only replace older values of the same key, so the state never
+grows beyond the devices' keys. As built (2026-12-17, user decision)
+the datalogger never stops reading its senders: when the queue is full
+it sets `datalogger/alert/queue_full`, drops new events and history
+rows and counts them per device (a `records_lost` event, source
+`datalogger`, in the device's next commit), and a connection's held
+values replace its older held values (a checkpoint between two of them
+stands for both), so the held queue stays bounded too. Keyed values are
+never dropped. So the senders' sends don't back up, their full states
+don't wait, and the stack keeps running; the records of that time are
+lost and marked.
 
 **A commit that can't be made** (disk full, I/O error, a database busy
-for long) is only retried, each second after a commit checkpoint and at
-the interval otherwise, with `datalogger/alert/commit` set while it
-fails. Nothing else is done about it: if the database can't be written,
-the data are lost once the queue is full. Accepted.
+for long) is not tried again (2026-12-17, user decision). Its events
+and history rows are dropped; the device's next successful commit gets
+a `records_lost` event with their count, time range and `seq` range,
+so the gap in the numbers is explained. The keyed state stays marked
+as changed and accumulates, so the next commit writes a consistent
+state; the next attempt is the next ordinary trigger (the interval, a
+commit checkpoint, a connection's end, `flush`). The flushes waiting
+for the failed commit get its error, and the device's hold behind it
+is released. `datalogger/alert/commit` is set while commits fail.
+Accepted: if the database can't be written, the records of that time
+are lost.
 
 **The tables:** `state (dev, key, value, meta)`, one row per key;
 `value` holds scalars as SQLite values and arrays and maps as JSON text;
@@ -1065,7 +1097,7 @@ only and only when they change, so the tables aren't bloated;
 
 | Call | Class | What |
 |---|---|---|
-| `event` | `OneWay` | event records, without number, device or times. A live send that hits `EAGAIN` is lost and closes that connection ("Full buffers", above). While not connected (the datalogger down), each thread keeps its unsent events, those of a lost send included, in order, up to a byte cap per thread (`MAX_UNSENT_EVENT_BYTES`, e.g. 64 KiB), and sends them after its full state when it reconnects. Beyond the cap it drops new events and counts them, and its next connection starts with a `records_lost` event (the count, and the time range if known), then its full state, its kept events and, from a reactor, a checkpoint. The supervisor sends none (user decision 2026-12-17; docs/todos.md, "Process deaths in the experiment's records") |
+| `event` | `OneWay` | event records, without number, device or times. A live send that hits `EAGAIN` is lost and closes that connection ("Full buffers", above). While not connected (the datalogger down), each thread keeps its unsent events, those of a lost send included, in order, up to a byte cap per thread (`MAX_UNSENT_EVENT_BYTES`, e.g. 64 KiB), and sends them after its full state when it reconnects. Beyond the cap it drops new events and counts them, and its next connection sends its full state, then a `records_lost` event (the count, and the time range if known), its kept events and, from a reactor, a checkpoint. Each record is marked immediate or transactional (above). The supervisor sends none (user decision 2026-12-17; docs/todos.md, "Process deaths in the experiment's records") |
 | `value` | `OneWay` | changed keyed entries, each with its version: a reactor's, or the supervisor's system state (no device). A `value` or checkpoint whose send is lost closes that connection, so the datalogger never merges an incomplete batch (above: full state, end of a connection) |
 | `checkpoint` | `OneWay` | `checkpoint(commit: bool, sync: bool)`, a reactor thread's checkpoint of its connection (above) |
 | `flush` | `Deferred` | a barrier: commit everything received up to now, answer when committed (below); from the manager before it reads a resume state and after the `stop`s of an end (6.2) |
@@ -1160,7 +1192,9 @@ reply, no request id. The items, in order:
    from then on that committed `seq` is its position for the device,
    the `after` of its next `listen` unless it receives more;
 2. **`start`**, once: the datalogger's `incarnation` (random per start);
-   then one `device_start` item per device: `first_seq_held`,
+   then one `device_start` item per reactor device (as built, the
+   system, whose only records are the datalogger's own, gets none):
+   `first_seq_held`,
    `last_seq`, `committed_seq`, connected or stale, and `covered`
    (whether the board still holds everything above `after`);
 3. **the state snapshot**, on every stream, also a re-subscription
@@ -1187,9 +1221,12 @@ reply, no request id. The items, in order:
 * **The start of a stream** (`reset`, `start`, the snapshot, the
   backlog) is sent with retries: on
   `EAGAIN` the datalogger sleeps 10 ms and sends the same item again,
-  and closes the subscription only after 5 s without progress. (Chosen
-  over continuing on `EPOLLOUT`, which would need a cursor into a
-  snapshot that changes meanwhile.)
+  and closes the subscription only after 5 s without progress, or when
+  the whole start took longer than `START_LIMIT` (10 s; it runs on the
+  datalogger's `cq-dispatch-ext`, which also carries `flush`,
+  `open_experiment` and `close_experiment`). (Chosen over continuing on
+  `EPOLLOUT`, which would need a cursor into a snapshot that changes
+  meanwhile.)
 * **Too slow:** on `EAGAIN` for a live item the datalogger closes the
   subscription. It never buffers more or waits for a subscriber there.
   The client waits 1 s, then sends `listen` again with the last `seq` it
@@ -1229,7 +1266,8 @@ may still be on their way. The datalogger:
    history rows and consistent state (a commit checkpoint and the end of
    a connection like any other), to the shutdown writer, which writes
    each in a transaction of its own (up to 64 records; with WAL and
-   `synchronous=NORMAL` no fsync each);
+   `synchronous=NORMAL` no fsync each); as built, it commits everything
+   read so far in one transaction every 50 ms;
 3. when every reactor's connection has reached its end, writes a
    clean-stop mark into the open experiment's database; after 30 s it
    gives up waiting and writes no mark;
@@ -1248,9 +1286,9 @@ the senders notice by themselves:
 * a reactor's `cq-dispatch` sees its coordinator's connection close
   (`EPOLLRDHUP`) and wakes the coordinator, which reconnects, trying
   about once a second while the datalogger is down, and sends,
-  blocking, its hello, a `records_lost` event if it dropped events, the
-  reactor's whole keyed view in slices, then its own update, its kept
-  events and a checkpoint (5.1, "Full buffers"). Every other thread
+  blocking, its hello, the reactor's whole keyed view in slices, a
+  `records_lost` event if it dropped events, then its own update, its
+  kept events and a checkpoint (5.1, "Full buffers"). Every other thread
   sees EOF at its next send and reconnects with its own full state the
   same way; an idle one stays unconnected until then;
 * the supervisor does the same with the system state (`value`),
@@ -1979,7 +2017,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 | a reactor restarts while the manager is down | it stays `idle` (accepted) | the notice is retried each second; joined after the manager's start |
 | the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes and ends wait (`flush` retried); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; each reactor's coordinator (and the supervisor's process watcher) is woken by `cq-dispatch` on its connection's `EPOLLRDHUP`, reconnects (about once a second while the datalogger is down) and re-sends the whole keyed view blocking, then a checkpoint; other threads reconnect with their own keys at their next send; the manager's live state for a device is rebuilt from its checkpoints; nothing stored for a device before its coordinator's first checkpoint, `flush` reports it and the manager resumes from what is stored |
 | a reactor's live send hits `EAGAIN` (the datalogger far behind), or the datalogger is down | the send is lost and that thread's connection closed; values not queued (the next full state carries them), events kept up to their cap, new ones beyond it dropped and counted | that thread's next send reconnects (at most about once a second; a failed connect is a quick error) and sends a `records_lost` event with the count if it dropped any, its full state with its kept removals (blocking), its own update, its kept events, then a checkpoint; the reactor's other threads go on sending on their own connections |
-| the datalogger's queue (held and uncommitted items) reaches its byte bound (database busy for long, or not writable) | it stops reading the senders' connections; `datalogger/alert/queue_full` set; the senders' live sends hit `EAGAIN` and close, each such thread's full state waits in its blocking send, events beyond the cap are dropped and counted; the stack keeps running, the updates of that time are lost | reading resumes once a commit makes room; the senders' `records_lost` events mark the lost events |
+| the datalogger's queue (held and uncommitted items) reaches its byte bound (database busy for long, or not writable) | as built (2026-12-17): it keeps reading the senders; `datalogger/alert/queue_full` set; new events and history rows are dropped and counted, held values of a connection replace each other, keyed values are kept; the stack keeps running, the records of that time are lost | the next commit that succeeds carries a `records_lost` event per device with the counts |
 | a commit can't be made (disk full, I/O error) | retried; `datalogger/alert/commit` set | none beyond the retry: if the database stays unwritable, the data are lost (accepted) |
 | an `end_experiment` `stop` fails | the device gets `restart_reactor` and comes back `idle` | the end goes on |
 | the datalogger is stopped | the last events and checkpoints, commit checkpoints included, written as they arrive, up to 30 s | — |
@@ -2292,11 +2330,10 @@ supervised child with `ping`.
     the committed state is exactly the checkpoint's; the later items are
     applied and relayed after the commit, in order;
   - with `sync` the transaction runs with `synchronous=FULL`;
-  - the database locked until the queue is full: the datalogger stops
-    reading, the senders' live sends hit `EAGAIN` and reconnect, events
-    beyond the cap are dropped and counted, the stack keeps running; once the
-    database is free, the senders' `records_lost` events carry the
-    counts;
+  - the database locked until the queue is full: the datalogger keeps
+    reading (as built), drops and counts new events and history rows,
+    the stack keeps running; once the database is free, the next commit
+    carries the state and `records_lost` events with the counts;
   - a commit checkpoint whose state names no open experiment completes
     at once and holds nothing;
   - a restarted reactor connects while its old connections still have
@@ -2679,7 +2716,7 @@ Decided by the user, December 2026.
 * `flush` is a barrier and the only way to know a state is committed.
 * The datalogger commits as much as it can on stop and runs the WAL checkpoints.
 * The datalogger offers no queries to others; `query` is an expert interface without safeguards.
-* Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger stops reading, the senders' live sends close at `EAGAIN`, events beyond the cap are dropped and counted, and the stack keeps running. A database that can't be written loses data (accepted).
+* Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger (as built) keeps reading, drops and counts new events and history rows, and the stack keeps running. A failed commit is not tried again; its records are lost and marked. A database that can't be written loses data (accepted).
 * The data stream goes over one connection per sending thread, named `reactor-<device>/<thread>` in the hello, with no lock and no sender or connect thread; every entry carries the store's write version and the newest version per key wins; checkpoints are per connection and a device's consistent state combines its connections' last checkpoints; only a thread's own full state after its (re)connect is sent blocking, on its own connection, the coordinator's being the whole keyed view, woken by `cq-dispatch` on `EPOLLRDHUP`; a live send's `EAGAIN` closes that connection; at the cq level `EAGAIN` stays an error.
 
 **Reactors and the manager**

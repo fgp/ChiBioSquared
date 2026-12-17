@@ -362,10 +362,6 @@ fn insert_rows(
                     },
                 };
                 match v {
-                    Some(Value::Float(f)) if !f.is_finite() => {
-                        tracing::error!(var = %name, seq = r.seq, "a non-finite history value: stored as NULL");
-                        ins_val.execute(params![dev, r.seq as i64, var, rusqlite::types::Null])?
-                    }
                     Some(v) => ins_val.execute(params![dev, r.seq as i64, var, value_sql(v)])?,
                     None => ins_val.execute(params![dev, r.seq as i64, var, rusqlite::types::Null])?,
                 };

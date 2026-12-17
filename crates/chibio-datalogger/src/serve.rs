@@ -8,13 +8,14 @@
 //!   end (a [`Drain`] after the message); a new connection of a sender
 //!   whose old one is still open, or of a restarted sender, has the old
 //!   ones read to their end and closed first (a [`Drain`] at its hello).
-//!   While the queue is full the dispatcher doesn't read the senders
-//!   ([`Ops::paused`]).
+//!   The senders are always read; a full queue drops and counts (the
+//!   board).
 //! * `flush` (from `cq-dispatch-ext`) is posted to `cq-dispatch`, which
 //!   reads every connection to its current end and then puts the barrier
 //!   in; it answers when the commit after it is done.
 //! * `open_experiment`, `close_experiment` run on the `store` lane.
-//! * `listen` sends the start of the stream with retries, then registers a
+//! * `listen` sends the start of the stream with retries (at most
+//!   [`START_LIMIT`](crate::START_LIMIT) in all), then registers a
 //!   [`Subscriber`] that pushes each live item's cached encoding without
 //!   ever blocking; a full buffer ends the subscription.
 
@@ -117,10 +118,6 @@ impl Ops for DataloggerService {
         Some(Drain { conns: old, close: true, then })
     }
 
-    fn paused(&self) -> bool {
-        self.ds.paused()
-    }
-
     fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<()>) {
         reply.send(self.ds.open_experiment(&call.args.folder).map_err(control_error));
     }
@@ -189,12 +186,17 @@ impl Subscriber for SinkSubscriber {
         }
     }
 
-    fn deliver_start(&mut self, item: &Arc<Item>) -> Delivery {
+    fn deliver_start(&mut self, item: &Arc<Item>, deadline: std::time::Instant) -> Delivery {
         let bytes = encoded(item);
         if bytes.is_empty() {
             return Delivery::Sent;
         }
-        match self.sink.push_retrying(bytes, START_RETRY, START_GIVE_UP) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            self.sink.close();
+            return Delivery::Full;
+        }
+        match self.sink.push_retrying(bytes, START_RETRY, START_GIVE_UP.min(left)) {
             Ok(()) => Delivery::Sent,
             Err(StreamError::Closed) => Delivery::Full,
             Err(StreamError::TooLarge) => {

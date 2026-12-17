@@ -491,10 +491,12 @@ its full state at the next send.
 
 ### A database that cannot be written loses data
 If the datalogger cannot commit (disk full, I/O error, a long transaction of
-`chibioctl db query` or an export), it keeps retrying within its byte
-bound, then stops reading the senders; events beyond the senders' caps are
-dropped and counted (`records_lost`). A crash of the datalogger loses up
-to one commit interval (60 s by default) of data.
+`chibioctl db query` or an export), the events and history rows of each
+failed commit are lost (a failed commit is never tried again; the state
+goes with the next commit), and beyond its byte bound it drops new events
+and history rows; both are counted and marked by `records_lost` events.
+It never stops reading the senders. A crash of the datalogger loses up to
+one commit interval (60 s by default) of data.
 
 ### One dispatcher per listener
 A handler that blocks stalls its listener. The rules (no blocking in
