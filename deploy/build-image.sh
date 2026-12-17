@@ -26,8 +26,10 @@
 #   1. apt: archive.debian.org for buster (deb.debian.org no longer has it),
 #      BeagleBoard's repository (repos.rcn-ee.com) commented out (it ships
 #      kernels and board packages for newer kernels).
-#   2. Kernel and boot: the kernel 4.19.94-ti-r61 (I2C patches that Debian's
-#      kernels lack) stays exactly as it is. apt-mark hold on every
+#   2. Kernel and boot: the kernel 4.19.94-ti-r61 of the base (a Chi.Bio
+#      rebuild of BeagleBoard's kernel whose I2C driver gives up a failed
+#      transfer after ~50 ms instead of ~2 s; docs/hal.md) stays exactly as
+#      it is (its vmlinuz sha256 below is checked). apt-mark hold on every
 #      kernel/boot/firmware package (HOLD_RE), an apt pin that forbids
 #      installing any other kernel package (/etc/apt/preferences.d/
 #      chibiosq-kernel), update-initramfs off during the build; /boot and
@@ -68,6 +70,9 @@ BASE_NAME=ChiBio-OS-2021-06-18.img
 BASE_SHA256_XZ=ed83bb07063516d8e08e9f19bda9d019f2c0c8dd383bd95bcff59794a1260094
 BASE_SHA256_IMG=3b6cd3ca5b4365c3023e634aac56121be83286cfca3ec435bf74635cd631084e
 KERNEL=4.19.94-ti-r61
+# sha256 of /boot/vmlinuz-$KERNEL in the base and on the lab's device (the
+# Chi.Bio rebuild; BeagleBoard's package of the same name is a different file).
+KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8
 
 # Kept at the base's versions (apt-mark hold): the kernel image and module
 # packages, the board's overlays, customizations, USB gadget set-up and
@@ -235,6 +240,7 @@ manifest() {
 }
 manifest >"$work/boot-before.sha256"
 grep -q "^uname_r=$KERNEL\$" "$R/boot/uEnv.txt" || die "the base's uEnv.txt does not boot $KERNEL"
+[ "$(sha256sum <"$R/boot/vmlinuz-$KERNEL" | cut -d' ' -f1)" = "$KERNEL_SHA256" ] || die "the base's vmlinuz-$KERNEL is not the Chi.Bio build"
 [ "$(ls "$R/lib/modules")" = "$KERNEL" ] || die "the base has other kernels' modules: $(ls "$R/lib/modules")"
 initramfs_conf="$R/etc/initramfs-tools/update-initramfs.conf"
 cp -p "$initramfs_conf" "$work/update-initramfs.conf.orig"
@@ -255,9 +261,11 @@ mapfile -t hold < <(pkgs | grep -E "$HOLD_RE" || true)
 log "holding ${#hold[@]} packages: ${hold[*]}"
 ch apt-mark hold "${hold[@]}" >/dev/null
 cat >"$R/etc/apt/preferences.d/chibiosq-kernel" <<'EOF'
-# chibiosq OS image: the device runs the BeagleBoard kernel 4.19.94-ti-r61,
-# which has I2C patches that Debian's kernels lack. No other kernel may be
-# installed (apt-mark showhold lists the held kernel and board packages too).
+# chibiosq OS image: the device runs a Chi.Bio build of the kernel
+# 4.19.94-ti-r61 (a shorter I2C timeout), which no package provides. No
+# kernel package may be installed, not even linux-image-4.19.94-ti-r61
+# (BeagleBoard's stock build of the same name would replace it); apt-mark
+# showhold lists the held kernel and board packages too.
 # docs/usermanual.md, 8.5.
 Package: /^linux-image-/ /^linux-headers-/ /^bbb\.io-kernel-/ /^linux-image-armmp/
 Pin: version *
@@ -334,8 +342,9 @@ cat >"$R/etc/avahi/services/chibiosq.service" <<'EOF'
 </service-group>
 EOF
 
-# Where the sources of the image's software are (GPL): the kernel is
-# BeagleBoard's, the rest Debian 10's and BeagleBoard's packages.
+# Where the sources of the image's software are (GPL): the kernel is a
+# Chi.Bio rebuild of BeagleBoard's, the rest Debian 10's and BeagleBoard's
+# packages.
 install -d -m 0755 "$R/usr/share/doc/chibiosq-os"
 cat >"$R/usr/share/doc/chibiosq-os/SOURCES" <<EOF
 chibiosq OS image $version (deploy/build-image.sh of https://github.com/fgp/ChiBioSquared)
@@ -343,10 +352,13 @@ chibiosq OS image $version (deploy/build-image.sh of https://github.com/fgp/ChiB
 Base: $BASE_NAME (Chi.Bio OS; BeagleBoard.org Debian 10 IoT image 2020-08-25).
 
 Sources of the software in this image:
-* Linux kernel $KERNEL (GPL-2.0): BeagleBoard's tree, tag $KERNEL,
+* Linux kernel $KERNEL (GPL-2.0), as in the base: a rebuild by the Chi.Bio
+  project of BeagleBoard's tree, tag $KERNEL,
   https://github.com/beagleboard/linux/tree/$KERNEL
-  (kept instead of Debian's kernels for its I2C fixes). Device tree
-  overlays: https://github.com/beagleboard/bb.org-overlays
+  with the I2C driver's timeout shortened (to about 50 ms; announced with
+  Chi.Bio OS 2021-04-06). The changed source has not been published by the
+  Chi.Bio project. Device tree overlays:
+  https://github.com/beagleboard/bb.org-overlays
 * Boot loader (U-Boot, GPL-2.0) and /opt/scripts (BeagleBoard's boot and
   eMMC flasher scripts): https://github.com/beagleboard/u-boot,
   https://github.com/RobertCNelson/boot-scripts
@@ -389,7 +401,9 @@ for p in "${REQUIRED[@]}" "${hold[@]}"; do pkgs | grep -qx "$p" || missing+=("$p
 [ ${#missing[@]} = 0 ] || die "not installed: ${missing[*]}"
 left="$(pkgs | grep -E "$PURGE_RE" | grep -vx chibiosq || true)"
 [ -z "$left" ] || die "still installed: $left"
-ch apt-get -s install linux-image-armmp >/dev/null 2>&1 && die "the kernel pin does not block linux-image-armmp"
+for p in linux-image-armmp "linux-image-$KERNEL"; do
+    ch apt-get -s install "$p" >/dev/null 2>&1 && die "the kernel pin does not block $p"
+done
 for u in chibiosq.service chibiosq-web.service avahi-daemon.service connman.service ssh.service generic-board-startup.service systemd-timesyncd.service; do
     [ "$(ch systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || die "$u not enabled"
 done

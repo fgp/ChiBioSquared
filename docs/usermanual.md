@@ -1211,11 +1211,14 @@ password `root`; SSH accepts both. Change them at the first login (`passwd`;
 and switch password logins off. Keep the controller on a trusted network
 in any case (section 2.1).
 
-*The kernel is held.* The controller needs its kernel, 4.19.94-ti-r61
-(BeagleBoard's kernel; source: <https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>):
-it carries I2C fixes that Debian 10's own kernels lack. The image therefore
+*The kernel is held.* The controller needs its kernel, 4.19.94-ti-r61 as
+in the 2021 Chi.Bio OS image: a Chi.Bio rebuild of BeagleBoard's kernel
+(<https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>) whose I2C
+driver gives up a failed transfer after about 50 ms instead of about 2 s.
+No package provides this build, and BeagleBoard's package of the same name
+would replace it with the stock one. The image therefore
 holds the kernel, boot and firmware packages (`apt-mark showhold` lists
-them), forbids installing any other kernel
+them), forbids installing any kernel package
 (`/etc/apt/preferences.d/chibiosq-kernel`), and has BeagleBoard's package
 repository (repos.rcn-ee.com, which offers newer kernels) switched off in
 `/etc/apt/sources.list`. `apt update && apt upgrade` is safe: it upgrades

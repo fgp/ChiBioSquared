@@ -52,6 +52,7 @@ fi
 [ -e /proc/sys/fs/binfmt_misc/status ] || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
 
 KERNEL=4.19.94-ti-r61
+KERNEL_SHA256=0ccc299f6fa2b9da34163653828f651f53c097c9f3ee190432b7a762a6c667b8  # the Chi.Bio build (build-image.sh)
 tmp="$(mktemp -d)"
 R="$tmp/root"
 loop=""
@@ -116,11 +117,21 @@ for p in linux-image-4.19.94-ti-r50 linux-base bb-cape-overlays bb-customization
     check "$p held" grep -qx "$p" <<<"$held"
 done
 check "kernel pin (/etc/apt/preferences.d/chibiosq-kernel)" grep -q 'Pin-Priority: -1' "$R/etc/apt/preferences.d/chibiosq-kernel"
+# The pin's package patterns (/regex/) must match these names (apt itself is
+# tested by build-image.sh while the image still has its package lists).
+pin_match() {
+    sed -n 's/^Package: *//p' "$R/etc/apt/preferences.d/chibiosq-kernel" | tr ' ' '\n' \
+        | sed -n 's|^/\(.*\)/$|\1|p' | while read -r re; do grep -qE "$re" <<<"$1" && echo y; done | grep -q y
+}
+for p in linux-image-armmp "linux-image-$KERNEL"; do
+    check "kernel pin covers $p" pin_match "$p"
+done
 check "apt: archive.debian.org" grep -q '^deb http://archive.debian.org/debian buster ' "$R/etc/apt/sources.list"
 check "apt: repos.rcn-ee.com off" eval "! grep -rqs '^deb .*rcn-ee' $R/etc/apt/sources.list $R/etc/apt/sources.list.d"
 check "no backports" eval "! grep -rqs '^deb .*backports' $R/etc/apt/sources.list $R/etc/apt/sources.list.d"
 
 echo "== kernel and boot"
+check "vmlinuz-$KERNEL is the Chi.Bio build (sha256)" eval "[ \"\$(sha256sum <$R/boot/vmlinuz-$KERNEL | cut -d' ' -f1)\" = $KERNEL_SHA256 ]"
 check "only $KERNEL in /lib/modules" eval "[ \"\$(ls $R/lib/modules)\" = $KERNEL ]"
 check "only $KERNEL's vmlinuz in /boot" eval "[ \"\$(cd $R/boot && ls vmlinuz-*)\" = vmlinuz-$KERNEL ]"
 check "/boot/dtbs: only $KERNEL" eval "[ \"\$(ls $R/boot/dtbs)\" = $KERNEL ]"

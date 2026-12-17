@@ -141,5 +141,5 @@ jobs:
           case "$body" in *"OS image"*) ;; *)
             gh release edit "$TAG" --notes "$body
 
-          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61, source: https://github.com/beagleboard/linux/tree/4.19.94-ti-r61; the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
+          OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 of the 2021 Chi.Bio OS image (a Chi.Bio rebuild of https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 with a shorter I2C timeout); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
           esac

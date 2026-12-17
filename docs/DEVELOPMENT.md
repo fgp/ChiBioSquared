@@ -192,9 +192,10 @@ To release: bump the version in `Cargo.toml` on master, commit, then
 `deploy/build-image.sh` turns the 2021 Chi.Bio OS image (BeagleBoard.org
 Debian 10 IoT, kernel 4.19.94-ti-r61, an eMMC flasher) into
 `chibiosq-os-<version>.img.xz` with the package installed. The kernel
-stays BeagleBoard's 4.19.94-ti-r61 (source:
-<https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>; it has I2C fixes
-Debian 10's kernels lack; not rebuilt here). The image lists where the
+stays the base's 4.19.94-ti-r61: a Chi.Bio rebuild of BeagleBoard's
+(<https://github.com/beagleboard/linux/tree/4.19.94-ti-r61>) with a shorter
+I2C timeout (docs/hal.md), whose changed source is not published; both
+scripts check its sha256, and it is not rebuilt here. The image lists where the
 sources of its parts are (GPL) in `/usr/share/doc/chibiosq-os/SOURCES`; the user's view
 is in [usermanual.md](usermanual.md), 8.5 and 8.6. Everything it does is
 listed in the script's header; in short: apt from archive.debian.org
