@@ -18,9 +18,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use chibio_api::ids::{DeviceId, Slot};
-use chibio_api::limits::{MAX_BOARD_DEVICES, MAX_HELD_BYTES};
+use chibio_api::limits::MAX_HELD_BYTES;
 use chibio_api::stream::{
-    CheckpointArgs, CheckpointItem, DeviceStart, Entry, EventRecord, FlushReport, FlushState, HistoryItem, KeyKind,
+    CheckpointArgs, CheckpointItem, DeviceStart, Entry, EventRecord, HistoryItem, KeyKind,
     ListenRequest, Meta, PlainValue, Record, RecordsLostData, SOURCE_DATALOGGER, StreamItem, keys,
 };
 use chibio_api::vars::{Value, VarName};
@@ -230,12 +230,11 @@ struct FlushWaiter {
     id: u64,
     markers: usize,
     ticket: u64,
-    report: FlushReport,
     done: Option<FlushDone>,
 }
 
 /// Called with a flush's result.
-type FlushDone = Box<dyn FnOnce(Result<FlushReport, String>) + Send>;
+type FlushDone = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Per device in a plan: the highest row `seq`, the dirty ticks written,
 /// the generation written.
@@ -1252,27 +1251,21 @@ impl Board {
     /// `flush`, after every connection was read to its current end: a
     /// marker into each holding device's queue, then a commit; `done` is
     /// called when everything read before is committed.
-    pub fn flush(&mut self, done: Box<dyn FnOnce(Result<FlushReport, String>) + Send>) {
+    pub fn flush(&mut self, done: FlushDone) {
         let id = self.next_flush;
         self.next_flush += 1;
         let mut markers = 0;
-        let mut report = FlushReport::default();
         for (key, d) in &mut self.devs {
-            let Some(device) = key else { continue };
+            if key.is_none() {
+                continue;
+            }
             if d.hold.is_some() {
                 d.held.push_back(Held { conn: 0, input: Input::Barrier(id), stamp: Stamp { t_wall: EpochMs(0), t_mono: 0 }, bytes: 0 });
                 markers += 1;
             }
-            if report.devices.len() < MAX_BOARD_DEVICES {
-                // `NoState` until the coordinator's checkpoint: before it nothing
-                // of the device is written (`plan`).
-                report.devices.insert(device.clone(), if d.writable { FlushState::Committed } else { FlushState::NoState });
-            } else {
-                report.more += 1;
-            }
         }
         let ticket = self.request(false);
-        self.flushes.push(FlushWaiter { id, markers, ticket, report, done: Some(done) });
+        self.flushes.push(FlushWaiter { id, markers, ticket, done: Some(done) });
     }
 
     fn finish_flushes(&mut self) {
@@ -1281,7 +1274,7 @@ impl Board {
         for mut w in std::mem::take(&mut self.flushes) {
             if w.markers == 0 && w.ticket <= done {
                 if let Some(f) = w.done.take() {
-                    f(Ok(std::mem::take(&mut w.report)));
+                    f(Ok(()));
                 }
             } else {
                 keep.push(w);

@@ -79,8 +79,8 @@ impl Controller for GatedHal {
     fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.scan()
     }
-    fn health(&self, from: Option<chibio_api::Slot>) -> HalResult<HalHealth> {
-        self.inner.health(from)
+    fn health(&self) -> HalResult<HalHealth> {
+        self.inner.health()
     }
     fn hal_info(&self) -> HalResult<HalInfo> {
         self.inner.hal_info()

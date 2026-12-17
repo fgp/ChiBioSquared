@@ -161,7 +161,6 @@ pub fn hal_health() -> HalHealth {
                 }),
             })
             .collect(),
-        next: Some(Slot::M6),
     }
 }
 
@@ -603,8 +602,8 @@ impl Controller for FakeHal {
         self.beh.enter("scan".into())?;
         Ok(device_summaries())
     }
-    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
-        self.beh.enter(format!("health {from:?}"))?;
+    fn health(&self) -> HalResult<HalHealth> {
+        self.beh.enter("health".into())?;
         Ok(hal_health())
     }
     fn hal_info(&self) -> HalResult<HalInfo> {

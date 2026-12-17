@@ -139,7 +139,6 @@ impl super::Inner {
                 message: "the reactor is loaded (joined, not running): run restores the values".into(),
             });
         }
-        value.check().map_err(|e| bad(format!("{key}: {e}")))?;
         let not_found = || ControlError::NotFound { what: format!("key {key}") };
         let split = |rest: &str| rest.split_once('/').map(|(a, b)| (a.to_string(), b.to_string()));
         if let Some(name) = keys::var_name(key) {

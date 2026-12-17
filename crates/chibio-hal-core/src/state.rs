@@ -23,7 +23,6 @@ use chibio_api::hal::{
     LeaseInfo, LedVersion, OutputState, PulseRun, PumpRun, ReactorInfo, ReactorState, SlotContent, SlotStatus,
     TimedAction,
 };
-use chibio_api::limits::MAX_EVENTS_PER_WAIT;
 use chibio_api::{DeviceId, Direction, LeaseId, Output, PumpId, Resource, Slot};
 use chibio_clock::{EpochMs, MonoTime};
 
@@ -60,6 +59,22 @@ struct StoredEvent {
     stopped: MonoTime,
     ran: Duration,
     reason: CompletionReason,
+    /// [`ActionCompletion::size_bound`].
+    size: usize,
+}
+
+impl StoredEvent {
+    fn completion(&self, now: MonoTime) -> ActionCompletion {
+        ActionCompletion {
+            seq: self.seq,
+            tag: self.tag,
+            action: self.action,
+            requested: self.requested,
+            ran: self.ran,
+            age: now.saturating_duration_since(self.stopped),
+            reason: self.reason,
+        }
+    }
 }
 
 /// The per-device completion log: a ring buffer of the last
@@ -481,28 +496,25 @@ impl Device {
         self.pending.push(Pending { res, tagged, reason });
     }
 
-    /// The completions with `seq > after`, at most
-    /// [`MAX_EVENTS_PER_WAIT`] (the oldest; the caller continues after the
-    /// last), with `age` computed at `now`, and whether some after `after`
-    /// were already dropped from the ring buffer.
+    /// The completions with `seq > after`, the oldest, as many as fit
+    /// one reply ([`ActionEvents::EVENTS_BUDGET`], by their sizes; at least
+    /// one if there is one: the caller continues after the last), with
+    /// `age` computed at `now`, and whether some after `after` were
+    /// already dropped from the ring buffer.
     pub fn events_after(&self, after: u64, now: MonoTime) -> (Vec<ActionCompletion>, bool) {
         let ev = &self.events;
         let oldest = ev.last_seq + 1 - ev.buf.len() as u64;
         let truncated = after < ev.last_seq && oldest > after + 1;
+        let mut used = 0;
         let out = ev
             .buf
             .iter()
             .filter(|e| e.seq > after)
-            .take(MAX_EVENTS_PER_WAIT)
-            .map(|e| ActionCompletion {
-                seq: e.seq,
-                tag: e.tag,
-                action: e.action,
-                requested: e.requested,
-                ran: e.ran,
-                age: now.saturating_duration_since(e.stopped),
-                reason: e.reason,
+            .take_while(|e| {
+                used += e.size;
+                used <= ActionEvents::EVENTS_BUDGET
             })
+            .map(|e| e.completion(now))
             .collect();
         (out, truncated)
     }
@@ -627,20 +639,30 @@ impl Device {
 }
 
 impl EventLog {
+    /// Records a completion. One that wouldn't fit a `wait_events` reply
+    /// on its own is dropped (logged; it can't happen: a completion has
+    /// no free text).
     fn push(&mut self, p: Pending, stopped: MonoTime) {
-        self.last_seq += 1;
-        if self.buf.len() >= EVENT_BUFFER {
-            self.buf.pop_front();
-        }
-        self.buf.push_back(StoredEvent {
-            seq: self.last_seq,
+        let mut e = StoredEvent {
+            seq: self.last_seq + 1,
             tag: p.tagged.tag,
             action: p.tagged.action,
             requested: p.tagged.requested,
             stopped,
             ran: stopped.saturating_duration_since(p.tagged.started),
             reason: p.reason,
-        });
+            size: 0,
+        };
+        e.size = e.completion(stopped).size_bound();
+        if e.size > ActionEvents::EVENTS_BUDGET {
+            tracing::error!(tag = e.tag, size = e.size, "a completion too large for a wait_events reply; dropped");
+            return;
+        }
+        self.last_seq += 1;
+        if self.buf.len() >= EVENT_BUFFER {
+            self.buf.pop_front();
+        }
+        self.buf.push_back(e);
     }
 }
 

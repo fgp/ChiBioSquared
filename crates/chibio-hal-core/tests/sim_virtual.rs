@@ -53,7 +53,7 @@ impl VRig {
         )
         .expect("start");
         clock.set_auto_advance(false);
-        let h = hal.health(None).unwrap();
+        let h = hal.health().unwrap();
         assert!(h.healthy);
         VRig { clock, sim, hal }
     }
@@ -260,7 +260,7 @@ fn bus_jam_quarantine_and_backoff_recovery() {
         (ReactorState::Ready, 2),
         "re-probe at 30 + 60 s"
     );
-    assert!(r.hal.health(None).unwrap().healthy);
+    assert!(r.hal.health().unwrap().healthy);
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn jammed_heating_reactor_triggers_controlled_power_cycle() {
     }
     assert!(cut, "power cut by the watchdog");
     let t_hot = r.sim.snapshot(Slot::M0).unwrap().temp_c;
-    assert!(!r.hal.health(None).unwrap().healthy);
+    assert!(!r.hal.health().unwrap().healthy);
     assert!(
         matches!(rx1.read_temperatures(), Err(HalError::Unavailable { .. })),
         "paused"
@@ -313,7 +313,7 @@ fn jammed_heating_reactor_triggers_controlled_power_cycle() {
     let i1 = rx1.info().unwrap();
     assert_eq!((i1.state, i1.boot_epoch), (ReactorState::Ready, 2));
     rx1.read_temperatures().unwrap();
-    assert!(r.hal.health(None).unwrap().healthy);
+    assert!(r.hal.health().unwrap().healthy);
     assert!(r.sim.snapshot(Slot::M1).unwrap().powered);
     // The jammed reactor cools down (heater off) and stays quarantined with the normal back-off.
     r.run(s(60));
@@ -321,7 +321,7 @@ fn jammed_heating_reactor_triggers_controlled_power_cycle() {
     assert!(t_now < t_hot, "cooling: {t_hot} → {t_now}");
     let st = r
         .hal
-        .health(None)
+        .health()
         .unwrap()
         .slots
         .into_iter()

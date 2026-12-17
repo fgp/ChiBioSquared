@@ -31,7 +31,8 @@ Related:
   the processes talk through a **command queue** (`chibio-cq`): Unix
   sockets of type `SOCK_SEQPACKET`, one message per request, reply or
   one-way message, a fixed header and a MessagePack body, at most 4 KiB.
-  Every message type is bounded below that by construction (4.2).
+  Messages are small by design; one that doesn't fit fails at the
+  sender (4.2).
   No tokio, no JSON, no blocking pool and no tarpc on these paths.
 * **No thread is created to answer a command.** Each listener has one
   dispatcher thread. It checks each request's deadline and answers it at
@@ -254,74 +255,28 @@ connection is closed.
 * **Size.** `MAX_MESSAGE` = 4 KiB, header included (32 B request
   header, 24 B reply header): one page, so the kernel never needs a
   larger contiguous allocation (2), and every buffer is small and fixed.
-  There is no fragmentation. A larger message is refused with
-  `TooLarge`: by the sender for a request, by the server (an error
-  reply) for a reply. Nothing needs more: state travels as keyed
+  There is no fragmentation. Nothing needs more: state travels as keyed
   entries, in slices; history is derived from checkpoints; resume state
   comes in chunks of entries.
 
-  **The rule: every message type is below `MAX_MESSAGE` by
-  construction.** Each message is either of fixed shape, or a list
-  filled item by item up to the limit, where the largest item plus the
-  envelope fits (so a slice always holds at least one item). Health data
-  travel as keyed state in the stream (5.1), one small value per key.
-  The bounds are checked, and texts cut, where data enters the stack,
-  never by cutting a message:
-
-  | Bound | Value | Checked |
-  |---|---|---|
-  | `MAX_VALUE_BYTES` | 2 KiB, one encoded value | where it is set: `set_value`, `manual_set` (`InvalidArgument`), a script's write (script error) |
-  | `MAX_KEY_BYTES` | 128 B, one key | where the key is created: at load for declared keys (a script with a longer variable, field or handler key fails to load), at run time for dynamic ones (timer ids: a script error) |
-  | `MAX_META_TEXT` | 512 B, a key's metadata free texts together (description, unit, label, group, …) | where declared: a script error at load |
-  | `MAX_EVENT_TEXT` | 1 KiB | every free text, cut where it is made: event texts (`script_error`, `script_log`, …), error texts in replies, and the texts in health and info (`last_error`, `stopped_reason`, `last_exit`, a slot's or fault's `detail`, datalogger alerts). An event's texts together are at most `MAX_EVENT_TEXT`. `current_op` is an operation's fixed name |
-  | `MAX_KEYS_PER_SCRIPT` | 256, the keys of one script (its `script/` fields and its `run/` keys: timers, last runs) | where a key is created: at load (a load error) or at run time (a script error) |
-  | `MAX_PENDING_PER_SCRIPT` | 100, pending one-shots and queued events of one script, in memory (8) | at the `emit`, `emit_after` or `on(after(..))` that would exceed it: a script error of that run |
-  | `MAX_SCRIPTS_PER_REACTOR` | 16 | by the manager (`validate_config`, create, `add_device`), together with a check that the encoded `join` and run configuration fit |
-  | lease holder name | 64 B | `acquire` (`InvalidArgument`) |
-
-  Device ids are at most 64 B, experiment folder names about 90 B
-  (timestamp and a sanitised name of at most 64 characters).
-
-  **Who sets the numbers.** WP2b defines every bound and `MAX_MESSAGE`
-  as constants in `chibio-api`; the packages that check a bound use
-  those constants. The size test ("Message sizes", WP13b3; the earlier
-  packages add their message types to it) measures the encoded size of
-  every message type against them. The values in this section are the
-  proposed ones until that test has run (14).
-
-  **Size per message** (MessagePack with named fields, header
-  included; the largest encoding under the bounds as the size test,
-  `chibio-cq/tests/message_sizes.rs`, measured it in WP13b3; "estimate"
-  where no test measures it yet):
-
-  | Message | Size | Bounded by |
-  |---|---|---|
-  | a control call or reply (`ping`/`PingInfo`, `lifecycle_state`, `run`, `stop`, `activate_script`, `release_manual`, `manual_keepalive`, `presence_ping`, a presence notice, `open_experiment`, `time_status`) | 50–300 B; measured: `run` 174 B, `stop` 153 B, `lifecycle_state` reply 159 B, a presence notice 131 B, `restart_reactor` 106 B, `open_experiment` / `close_experiment` 129 B, `time_status` reply 165 B | fixed fields; ids and folder names as above; `manual_keepalive` at most 17 resources |
-  | `set_value`, `manual_set` (request and reply) | at most about 2.3 KB | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` |
-  | one state entry (key, value, metadata) | at most 2962 B | `MAX_KEY_BYTES` + `MAX_VALUE_BYTES` + metadata (`MAX_META_TEXT` and fixed fields, about 0.9 KB); the metadata holds no value of its own |
-  | a `value` message, a `resume` chunk, a `Values` stream item | below 4 KiB, at least one entry; a chunk with one maximal entry 3138 B, a `Values` item 3077 B | filled entry by entry; the largest entry plus envelope (experiment, generation and index in a chunk, the device in a stream item) is about 3.3 KB. The datalogger fills its `Values` items afresh, entry by entry |
-  | a `checkpoint` message (`commit` and `sync` flags) | about 6 B | fixed |
-  | a `Checkpoint` item | 169 B | fixed fields: device, the datalogger's `seq`, wall and monotonic time, `commit`, `sync` |
-  | an `event` message, an `Events` item | below 4 KiB, at least one event; one event at most 1057 B, an `Events` item with it 1312 B | split between events; one event at most about 1.5 KB (small fixed fields, its texts together at most `MAX_EVENT_TEXT`); a sender's event carries no number, device or times. The datalogger adds them and fills its own items afresh, event by event, never one item per incoming message, so an item stays below 4 KiB |
-  | the `Reset` item | 30 B | fixed |
-  | `join` | about 170 B per script (name, path, SHA-256 in hex, the name again in `activate`); 16 scripts with 16 B names and 40 B paths, all activated: 3084 B | `MAX_SCRIPTS_PER_REACTOR` and the manager's size check of the set |
-  | the reactor's `joined` event (the scripts' names and hashes; their declarations are in the experiment's `scripts` table) | 16 scripts with 32 B names: 1721 B | `MAX_SCRIPTS_PER_REACTOR` |
-| `manual_measure` request and reply (`MeasureResult`) | at most about 600 B | at most 11 bands, 13 illumination outputs; a spectrum reading about 25 B |
-  | HAL `measure_spectrum`, `read_temperatures`, `sim_snapshot` | 0.1–1.3 KB | fixed: 11 bands, 13 outputs, 4 pumps |
-  | HAL `info` (`ReactorInfo`) | about 1 KB, at most 4033 B (faulted 1417 B) | 13 outputs, 4 pumps; at most 17 leases (one resource each at least), holder names 64 B. A faulted device has no leases and no outputs, so its fault detail (`MAX_EVENT_TEXT`) never adds to them (at most about 1.5 KB) |
-  | HAL `hal_info` (`HalInfo`: backend, version, `started_at`, `SafetyConfig`) | 426 B | fixed fields; static, read once (no `uptime`: derived from `started_at`) |
-  | HAL `health` (`HalHealth`, the supervisor's only) | about 0.6 KB (healthy 10 B, bus state 30 B, watchdog state 30 B, 8 slots about 50 B each); a page at most 3538 B | paged by slot: the first page holds the HAL-wide part (texts at most 2 × `MAX_EVENT_TEXT`), then slots until full (one slot at most about 1.2 KB); normally one page |
-  | a health key in the stream (`hal/…`, `system/…`, `datalogger/…`) | 30–150 B, with a text at most about 1.2 KB | one small value per key (5.1), texts `MAX_EVENT_TEXT`; travels as an entry of the supervisor's `value` messages or a `Values` item |
-  | HAL `wait_events` (`ActionEvents`) | at most 2307 B | at most 16 completions per reply (about 120 B each); the rest come with the next call at once, as it continues after the last `seq` |
-  | HAL `fault_list` | at most 3963 B | at most 16 active faults (`fault_inject` refuses more; sim and tests only) |
-  | HAL `devices`, `scan` (and the supervisor's `rescan`) | a `DeviceSummary` (device, slot, state, LED version) per slot, 8 slots with 64 B ids: 937 B | the slot count; leases, outputs, pumps, pulses, heater lock and counters only in `info(device)` (≤ ~3.6 KB) |
-  | datalogger `health` (liveness only: incarnation, healthy) | about 50 B | fixed fields; its health data are `datalogger/…` keys |
-  | datalogger `flush` (`FlushReport`) | about 50 B per device; 32 devices 2446 B | at most 32 devices listed, the rest counted |
-  | `listen` request | about 80 B per device in `after`; 32 devices 2484 B | the devices of one board; 32 fit |
-  | the `Start` item | `Start` 53 B, a `DeviceStart` 196 B | split: `Start {incarnation}`, then one `DeviceStart` item per device |
-  | a `History` item | about 100 B, at most 2313 B | one value (`MAX_VALUE_BYTES`) with its variable name (`MAX_KEY_BYTES`), the row's `seq` (the datalogger's), times, segment and slot |
-  | `Committed`, `Connection` items | 132 B, 121 B | fixed fields |
-  | an error reply | at most 1201 B | one text, cut to `MAX_EVENT_TEXT` |
+  **The rule (decided 2026-12-17, replacing the earlier "every message
+  below `MAX_MESSAGE` by construction" with its per-field bounds and
+  worst-case size tables):** messages are small by design and carry
+  nothing nobody reads; there are no worst-case bounds per message.
+  Lists are split only where data really exceed 4 KiB: a reactor's state
+  to the datalogger, resume chunks, `wait_events` (the HAL fills a reply
+  with as many completions as fit, by an upper bound of each one's size),
+  the manager API's history and records pages. Free texts are cut where
+  they are made (`MAX_EVENT_TEXT`, 1 KiB; a truncation, not a refusal).
+  A message that doesn't fit fails where it is encoded: a call gets a
+  local `TooLarge` error, a one-way message is dropped with a warning,
+  a reply that doesn't fit drops the connection (logged; the caller sees
+  a lost connection; no special error reply). There are no limits on
+  values, keys, metadata texts, keys or pending items per script,
+  scripts per reactor, holder names, event arguments, emits per run,
+  experiment or reactor names or notes. What bounds a runaway script is
+  the memory limit of its reactor process (a cgroup `memory.max` set by
+  the supervisor): over it the process is killed and restarted.
 
   The manager's tarpc API to the outside clients has no such limit.
   Large payloads go through the database, not the queue:
@@ -423,7 +378,7 @@ own HAL connection without noticing.
 | Event | Result for the caller |
 |---|---|
 | `EAGAIN`, `ENOBUFS` on send | `Unavailable("busy")`, not delivered; the connection stays. On a call connection this practically can't happen; a stuck server shows there only as a timeout |
-| larger than `MAX_MESSAGE` | `TooLarge`, not delivered |
+| larger than `MAX_MESSAGE` | `TooLarge`, not delivered (at the sender) |
 | no reply by deadline + grace | `Timeout`, outcome unknown; the connection stays and the late reply is discarded |
 | EOF, `ECONNRESET` | `Unavailable`, outcome unknown; reconnect at the next call |
 | reply status 2 | `Timeout` (expired), `Unavailable` (busy, shutting down) or `Internal` (unknown command, protocol error) |
@@ -799,8 +754,7 @@ wire, in the datalogger, in the database and in the manager:
   `record`, and the kind (`input`, `output` with its `persist` flag,
   `persist`, `state`, `run`, `status`). It travels in the first set
   after a new connection and when it changes; other entries carry only
-  the value. Its free texts together are at most `MAX_META_TEXT`; it
-  holds no value of its own.
+  the value. It holds no value of its own.
 * **`record` concerns only the history.** Every key is streamed,
   checkpointed and shown live whatever its flag; `record: true` only
   tells the datalogger which `var/` keys get history rows. The
@@ -1298,8 +1252,8 @@ After the device's state starts over (the datalogger's start, a
 restarted reactor) the datalogger writes nothing to `state` for it
 until the coordinator's first checkpoint, which holds the whole keyed
 view (5.1), so a thread that reconnected earlier never has a partial
-state written. `flush` answers per device: committed, or no consistent
-state; it doesn't wait for a checkpoint. The manager doesn't retry: it reads the stored state,
+state written. `flush` answers just OK (since 2026-12-17; first a report per device,
+which nobody read); it doesn't wait for a checkpoint. The manager doesn't retry: it reads the stored state,
 which is consistent. A device being resumed has crashed and can't send
 a checkpoint anyway; its last consistent state was committed at the
 ends of its connections, unless the datalogger was down then. While the
@@ -1778,15 +1732,12 @@ view (5.1) for publishing and `set_value`, and restores from one keyed map at `r
 published as `status/…` keys, one key per part (per script where it
 lists scripts).
 
-**Bounds** (4.2). A value is refused where it is set: `set_value` and
-`manual_set` refuse one over `MAX_VALUE_BYTES` (`InvalidArgument`), and
-a script that writes one gets a script error; a script that needs more
-memory splits it over several fields. Keys over `MAX_KEY_BYTES`,
-metadata texts over `MAX_META_TEXT`, and more than
-`MAX_KEYS_PER_SCRIPT` keys or `MAX_PENDING_PER_SCRIPT` pending items are
-script errors (load errors for declared keys). Timers, last runs and
-status parts are one key each and small by their shape. So chunks and
-`value` slices split only between entries and always hold at least one.
+**Sizes** (4.2, as decided 2026-12-17). There are no bounds per value,
+key or script. Chunks and `value` slices split only between entries and
+hold at least one; an entry too large for a message on its own fails
+where it is encoded (a `value` message: dropped with a warning, so the
+key isn't recorded). A script that needs more memory splits it over
+several fields.
 
 **Pending items are memory only.** Pending one-shots (`on(after(..))`,
 `emit_after`) and queued events live only in the reactor's memory: they
@@ -1798,11 +1749,9 @@ starts at a periodic `every` tick and is finite (controlscripts.md
 3.5). The timers' state (`run/timer/…`, `run/last_run/…`) stays keyed
 and resumed, so timers keep their schedule.
 
-An `emit`, `emit_after` or
-`on(after(..))` that would exceed `MAX_PENDING_PER_SCRIPT` for any
-script is a script error of the run that calls it; an event without a
-run (a `done` event, a user's button) is then dropped with a warning in
-the log. Completions of timed actions and measurement results are not
+Their number is not limited; a runaway
+script is stopped by the memory limit of its reactor process (4.2).
+Completions of timed actions and measurement results are not
 delivered after a restart either.
 
 **Publishing.** The reactor streams every key that changed (variables,
@@ -2015,7 +1964,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 | the supervisor dies | every child shuts down through the pipe; the HAL switches off and the reactors lose power (accepted, 7) | the whole stack restarts; the manager's ping brings the presence; every member reactor resumes from its stored state |
 | the manager dies or hangs | outside cut off; no create, end or resume; running reactors go on | the supervisor restarts it (non-RT: by exit or the long timeout of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
 | a reactor restarts while the manager is down | it stays `idle` (accepted) | the notice is retried each second; joined after the manager's start |
-| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes and ends wait (`flush` retried); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; each reactor's coordinator (and the supervisor's process watcher) is woken by `cq-dispatch` on its connection's `EPOLLRDHUP`, reconnects (about once a second while the datalogger is down) and re-sends the whole keyed view blocking, then a checkpoint; other threads reconnect with their own keys at their next send; the manager's live state for a device is rebuilt from its checkpoints; nothing stored for a device before its coordinator's first checkpoint, `flush` reports it and the manager resumes from what is stored |
+| the datalogger dies | its uncommitted records and states are lost (at most one commit interval), marked at its restart by a `records_lost` event per device, without a count; no live system state; commit checkpoints lost like any item; `run` and `stop` go on; resumes and ends wait (`flush` retried); the reactors keep unsent events up to their cap | the supervisor restarts it; it reads the pointer itself; its stream starts with `reset`, and the manager's clients reload; each reactor's coordinator (and the supervisor's process watcher) is woken by `cq-dispatch` on its connection's `EPOLLRDHUP`, reconnects (about once a second while the datalogger is down) and re-sends the whole keyed view blocking, then a checkpoint; other threads reconnect with their own keys at their next send; the manager's live state for a device is rebuilt from its checkpoints; nothing stored for a device before its coordinator's first checkpoint; the manager resumes from what is stored |
 | a reactor's live send hits `EAGAIN` (the datalogger far behind), or the datalogger is down | the send is lost and that thread's connection closed; values not queued (the next full state carries them), events kept up to their cap, new ones beyond it dropped and counted | that thread's next send reconnects (at most about once a second; a failed connect is a quick error) and sends a `records_lost` event with the count if it dropped any, its full state with its kept removals (blocking), its own update, its kept events, then a checkpoint; the reactor's other threads go on sending on their own connections |
 | the datalogger's queue (held and uncommitted items) reaches its byte bound (database busy for long, or not writable) | as built (2026-12-17): it keeps reading the senders; `datalogger/alert/queue_full` set; new events and history rows are dropped and counted, held values of a connection replace each other, keyed values are kept; the stack keeps running, the records of that time are lost | the next commit that succeeds carries a `records_lost` event per device with the counts |
 | a commit can't be made (disk full, I/O error) | retried; `datalogger/alert/commit` set | none beyond the retry: if the database stays unwritable, the data are lost (accepted) |
@@ -2027,7 +1976,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
 | a stale "off" arrives after a newer "on" | applied (the safe direction) | the reactor's next request |
 | a script copy is missing or altered | the join is refused; the reactor stays `idle` with the error in its status | by hand; the manager doesn't retry the join |
 | a deployment mismatch | the hello is refused and logged | redeploy |
-| a message above `MAX_MESSAGE` (4 KiB) | can't happen by construction (4.2); if a bound is missed, `TooLarge`: a request is not sent, a reply becomes an error reply, a one-way message or stream item is dropped like an `EAGAIN` (the connection closed) | fix the bound; the size test (13) catches it before |
+| a message above `MAX_MESSAGE` (4 KiB) | fails where it is encoded (4.2): a call gets `TooLarge` and is not sent, a one-way message is dropped with a warning, a reply drops the connection (logged; the caller sees a lost connection) | messages are small by design; a data-stream entry that big is not recorded |
 
 ## 12. Costs and trade-offs
 
@@ -2091,8 +2040,7 @@ every millisecond next to a busy `SCHED_OTHER` allocator on one CPU).
   estimated +0.5–1 ms on the device; invisible next to HTTP.
 * **Messages above 4 KiB fail**, and a message can fail for lack of
   kernel memory (`ENOBUFS`). Large payloads go through the database or are
-  sliced. Every message type needs a bound (4.2); a script hits some of
-  them as load or script errors.
+  sliced (4.2); a script value too large for one message isn't recorded.
 * **Captures are binary** (`chibioctl cq-decode`).
 * **Thread-local connections** close with their thread; this affects only
   script and measure threads, which live for minutes or more.
@@ -2176,8 +2124,8 @@ wire, so WP13b1 may reuse ids.
   segment and slot; the stream items `Reset`, `Start`, `DeviceStart`,
   `Values`, `Events`, `Checkpoint`, `History`, `Committed`,
   `Connection`; `ListenRequest` without the `state` flag;
-  `FlushReport`; `DataloggerLiveness`;
-* the bounds and `MAX_MESSAGE` as constants (4.2).
+  `DataloggerLiveness`;
+* `MAX_MESSAGE` and the buffer bounds as constants (4.2).
 
 **WP3 HAL on cq.** Opus.
 * `HalCore`: the per-lease sequence number with the lease-holder check
@@ -2193,15 +2141,13 @@ wire, so WP13b1 may reuse ids.
   switch-off sent on a fresh connection to a stopped HAL is applied on
   resume; a switch-off (`set_outputs` all 0, `run_pump` duration 0,
   `stop_pumps`, `release`) is never refused as stale.
-* The HAL's message bounds (4.2): `wait_events` answers at most 16
-  completions; lease holder names at most 64 B (`acquire`); texts cut to
+* The HAL's messages (4.2): `wait_events` answers as many completions
+  as fit one message (since 2026-12-17; first at most 16); texts cut to
   `MAX_EVENT_TEXT` where made; at most 16 active faults; `devices` and
   `scan` as `DeviceSummary` per slot. WP3 owns the change of `health`
-  (trimmed, paged by slot, the supervisor's only) and the new `hal_info`
+  (trimmed, the supervisor's only; one reply, no longer paged) and the new `hal_info`
   (static configuration), types and callers included: the reactor reads
-  `started_at` and the `SafetyConfig` from `hal_info`. It adds every HAL
-  message to the size test (4.2), asserting 4 KiB already while phase
-  A's transport still allows 64 KiB.
+  `started_at` and the `SafetyConfig` from `hal_info`.
 * Done when: `chibio-hal` tests (`server_sim.rs`) and hal-core tests pass,
   the virtual-clock tests included; the lease-holder check is written
   down, the manager's forwarding included.
@@ -2275,7 +2221,7 @@ supervised child with `ping`.
   `publish_system` and `commit`, together with all their senders (the
   reactor's and the supervisor's data-stream senders), so old and new
   never coexist. The datalogger's `health` becomes liveness only,
-  `flush` comes with its capped `FlushReport`, the `Start` item is split
+  `flush` answers just OK (no report since 2026-12-17), the `Start` item is split
   into `DeviceStart` items.
 * Health as keyed state (5.1): the supervisor publishes `hal/…` (from
   its liveness poll of the HAL's `health`: WP3's trimmed one, phase A's
@@ -2420,9 +2366,8 @@ supervised child with `ping`.
   instead of phase A's, until WP13b3.
 * Pending one-shots and queued events in memory only, lost at a
   restart (8); the timers' keys keep their schedule.
-* The bounds of 4.2 where they are checked: `MAX_VALUE_BYTES`,
-  `MAX_KEY_BYTES`, `MAX_META_TEXT`, `MAX_KEYS_PER_SCRIPT`,
-  `MAX_PENDING_PER_SCRIPT`; `MAX_EVENT_TEXT` cut where a text is made.
+* `MAX_EVENT_TEXT` cut where a text is made (the per-field bounds of
+  the first plan were dropped on 2026-12-17, 4.2).
 * `set_value` on any key but the actuator variables and keys with
   nothing behind them (5.1).
 * Script time (controlscripts.md 5.1, 8 here): the runtime gives scripts
@@ -2451,10 +2396,7 @@ supervised child with `ping`.
     with `sync` before the `run/` keys go; the final state is the one
     committed;
   - after a reactor restart a pending one-shot and a queued event are
-    gone and the `every` timers keep their schedule; one more than `MAX_PENDING_PER_SCRIPT` is a script error at the
-    emit; one more key than `MAX_KEYS_PER_SCRIPT` is a script error;
-  - a value of 2 KiB plus one byte, a key of 129 B (declared, and a
-    dynamic timer id) and metadata texts over 512 B are refused;
+    gone and the `every` timers keep their schedule;
   - a deactivation sends the reset `state` fields and `persist: false`
     outputs; a resume restores no `status/` key;
   - `set_value` sets a script field and a `run/` key, refuses an
@@ -2481,16 +2423,10 @@ and WP7.
   shown in the device's join status.
 * `MAX_MESSAGE` becomes 4 KiB in `chibio-cq` here, once everything
   fits: phase A's full variable snapshot and `StatePublish` would not,
-  so the constant can't change earlier. `MAX_SCRIPTS_PER_REACTOR` and
-  the encoded size of a script set checked by the manager
-  (`validate_config`, create, `add_device`).
-* **Message sizes** (with WP3 and WP13b1 for their parts): one
-  test in `chibio-cq` per message type that travels on the queue
-  (requests, replies, one-way messages, stream items), building the
-  largest value the bounds allow and asserting that its encoded size
-  with the header is at most `MAX_MESSAGE`; slices and chunks with the
-  largest entry; relayed items from the largest incoming messages; the
-  table in 4.2 is updated with the measured sizes.
+  so the constant can't change earlier.
+* **Message sizes**: a test in `chibio-cq` that normal messages fit
+  4 KiB, of the splitting of lists, and of the `wait_events` size bound
+  (the worst-case tables of the first plan went on 2026-12-17, 4.2).
 * Half-created and half-ended detection (deleted, or ended again, by the user).
 * The supervisor loses SQLite, Rhai and its lifecycle code; measure its
   binary size and RSS before and after.
@@ -2520,12 +2456,10 @@ and WP7.
   - a resume with another boot ID gets `run/continue_exp` from
     `time_status`: the last committed checkpoint's experiment time plus
     the wall-clock downtime with a trusted clock, plus 0 without;
-  - a script set over 16 scripts, or too large to encode, is refused by
-    `validate_config`;
   - the message size test above passes at 4 KiB;
   - `flush` before a device's first checkpoint after a datalogger
-    restart reports no consistent state for it, and the manager resumes
-    the device from its stored state;
+    restart doesn't wait for it, and the manager resumes the device from
+    its stored state;
   - the datalogger down at a resume: the manager retries `flush` with
     its back-off, shown in the join status; the reactor stays `idle`
     until it works;
@@ -2649,13 +2583,10 @@ WP10 alongside both phases
 * The `dev` value of the device-less `system` records (source `system`, no
   reactor) in the database; the datalogger numbers them with a counter
   of their own, like a device's.
-* The exact `MAX_VALUE_BYTES` (2 KiB proposed), `MAX_KEY_BYTES`
-  (128 B), `MAX_META_TEXT` (512 B), `MAX_EVENT_TEXT` (1 KiB),
-  `MAX_KEYS_PER_SCRIPT` (256), `MAX_PENDING_PER_SCRIPT` (100) and
-  `CHECKPOINT_DELAY` (about 1 s): defined by WP2b (4.2), settled once
-  the size test (WP13b3) has measured the encodings; the byte bounds
-  `MAX_UNSENT_EVENT_BYTES` (64 KiB, per sending thread) and `MAX_HELD_BYTES`
-  (4 MiB, the datalogger's queue), WP13b1.
+* `MAX_EVENT_TEXT` (1 KiB) and `CHECKPOINT_DELAY` (about 1 s), WP2b;
+  the byte bounds `MAX_UNSENT_EVENT_BYTES` (64 KiB, per sending thread)
+  and `MAX_HELD_BYTES` (4 MiB, the datalogger's queue), WP13b1. (The
+  per-field bounds went on 2026-12-17, 4.2.)
 * The exact keys of the system state (`hal/…`, `system/…`,
   `datalogger/…`); WP13a.
 * A reactor's readable name (`set_name`) is the manager's, per
@@ -2695,14 +2626,14 @@ Decided by the user, December 2026.
 * Phase A (transport, datastore, subscription) first, measured with a one-day device benchmark (V0), then phase B.
 * The command queue: `SOCK_SEQPACKET`, MessagePack with named fields, the absolute request deadline.
 * No thread is created to answer a command; sends never block.
-* Messages are capped at 4 KiB (`MAX_MESSAGE`), header included, without fragments; every message type is below it by construction, its bounds checked where data enter (4.2).
+* Messages are capped at 4 KiB (`MAX_MESSAGE`), header included, without fragments; messages are small by design, one that doesn't fit fails where it is encoded, no per-field bounds; a reactor process has a memory limit (4.2, decided 2026-12-17).
 * The per-lease sequence number in the HAL; switch-offs and `seq` 0 are never refused as stale; the manager forwards with `seq` 0.
 * The phase B method tables in rpc-methods.md are the contract.
 
 **Data stream and datalogger**
 * The collector proposal is the datalogger's specification; this document wins where they differ.
 * Three one-way methods to the datalogger: `event`, `value` and `checkpoint(commit, sync)`; the reactor never waits for the datalogger.
-* All reactor state is keyed (`var/`, `script/`, `run/`, `status/`), sent as changed entries, a full state as slices; values are any plain data up to `MAX_VALUE_BYTES`, none a growing list.
+* All reactor state is keyed (`var/`, `script/`, `run/`, `status/`), sent as changed entries, a full state as slices; values are any plain data, none a growing list.
 * The run context (experiment, generation, segment, slot, time base), the run configuration, the timers and last runs are `run/` keys; pending one-shots and queued events are memory only, lost at a restart of the reactor process.
 * Checkpoints mark consistent states, at the latest `CHECKPOINT_DELAY` after a change, also while idle; a commit checkpoint commits exactly its version, with `sync` also to flash; the end of a connection is a commit checkpoint.
 * The senders number and stamp nothing; the datalogger numbers events and history rows per device and stamps times on reading; no duplicate or gap detection; the reactor reports dropped events with `records_lost`. Accepted: timestamps late by the socket wait.
@@ -2716,7 +2647,7 @@ Decided by the user, December 2026.
 * `flush` is a barrier and the only way to know a state is committed.
 * The datalogger commits as much as it can on stop and runs the WAL checkpoints.
 * The datalogger offers no queries to others; `query` is an expert interface without safeguards.
-* Memory is bounded by the per-script key and pending limits, the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger (as built) keeps reading, drops and counts new events and history rows, and the stack keeps running. A failed commit is not tried again; its records are lost and marked. A database that can't be written loses data (accepted).
+* Memory is bounded by the reactor processes' memory limit (cgroup), the senders' unsent-event caps with `records_lost`, and one byte bound on the datalogger's queue: when it is full the datalogger (as built) keeps reading, drops and counts new events and history rows, and the stack keeps running. A failed commit is not tried again; its records are lost and marked. A database that can't be written loses data (accepted).
 * The data stream goes over one connection per sending thread, named `reactor-<device>/<thread>` in the hello, with no lock and no sender or connect thread; every entry carries the store's write version and the newest version per key wins; checkpoints are per connection and a device's consistent state combines its connections' last checkpoints; only a thread's own full state after its (re)connect is sent blocking, on its own connection, the coordinator's being the whole keyed view, woken by `cq-dispatch` on `EPOLLRDHUP`; a live send's `EAGAIN` closes that connection; at the cq level `EAGAIN` stays an error.
 
 **Reactors and the manager**

@@ -1064,7 +1064,7 @@ fn flood_hal(path: std::path::PathBuf, deadline: std::time::Duration, watch: std
     if sock::send(fd.as_fd(), &opts.hello_message()).is_err() {
         return f;
     }
-    let body = chibio_cq::encode(&w::health::Request { from: None }).expect("encodes");
+    let body = chibio_cq::encode(&w::health::Request {}).expect("encodes");
     let t0 = std::time::Instant::now();
     let mut id = 0u64;
     let mut next_probe = t0;
@@ -1129,7 +1129,7 @@ fn hal_stop_5s_with_full_buffers() {
                 let t0 = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_secs_f64(4.8));
                 while t0.elapsed() < std::time::Duration::from_secs(60) {
-                    if chibio_api::hal::Controller::health(&hal, None).is_ok() {
+                    if chibio_api::hal::Controller::health(&hal).is_ok() {
                         *an.lock().unwrap() = Some(t0.elapsed().as_secs_f64() - 4.7);
                         break;
                     }

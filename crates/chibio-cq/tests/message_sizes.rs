@@ -1,19 +1,16 @@
 //! Phase B's wire types (`chibio_api::stream`): MessagePack round trips,
-//! and the largest encoding each type can have under the bounds of
-//! `chibio_api::limits`, against phase B's `MAX_MESSAGE` (4 KiB, header
-//! included). Later packages add their message types here (proposal 4.2,
-//! "Message sizes").
+//! the splitting of lists into messages, and a check that normal messages
+//! fit `MAX_MESSAGE` (4 KiB, header included). There are no worst-case
+//! bounds per message: a message that doesn't fit fails at the sender.
 
 use std::collections::BTreeMap;
 
 use chibio_api::clock::EpochMs;
 use chibio_api::ids::{DeviceId, Slot};
-use chibio_api::limits::{
-    MAX_BOARD_DEVICES, MAX_EVENT_TEXT, MAX_KEY_BYTES, MAX_MESSAGE, MAX_META_TEXT, MAX_VALUE_BYTES,
-};
+use chibio_api::limits::{MAX_EVENT_TEXT, MAX_MESSAGE};
 use chibio_api::stream::{
-    CheckpointArgs, CheckpointItem, DataloggerLiveness, DeviceStart, Entry, EventBatch, EventRecord, FlushReport,
-    FlushState, HistoryItem, KeyKind, ListenRequest, Meta, PlainValue, Record, StreamItem, ValueBatch,
+    CheckpointArgs, CheckpointItem, DataloggerLiveness, DeviceStart, Entry, EventBatch, EventRecord, HistoryItem,
+    KeyKind, ListenRequest, Meta, PlainValue, Record, StreamItem, ValueBatch,
 };
 use chibio_api::vars::{Owner, Value, VarKind, VarName, VarRole, VarType};
 use chibio_cq::batch::{self, ITEM_BUDGET, ONE_ARG_WRAPPER, REQUEST_BUDGET};
@@ -43,37 +40,24 @@ fn item_size(item: &StreamItem) -> usize {
 }
 
 fn device(n: usize) -> DeviceId {
-    let s = format!("{n:0>64}");
-    DeviceId::new(s).unwrap()
+    DeviceId::new(format!("{n:0>20}")).unwrap()
 }
 
-fn max_key() -> String {
-    format!("var/{}", "k".repeat(MAX_KEY_BYTES - 4))
-}
-
-/// A string value encoding to exactly `MAX_VALUE_BYTES` (str16 header: 3).
-fn max_string() -> String {
-    "v".repeat(MAX_VALUE_BYTES - 3)
-}
-
-fn max_meta() -> Meta {
-    let owner = Owner::Script("o".repeat(32));
-    let controlled_by = "c".repeat(32);
-    let rest = MAX_META_TEXT - owner.to_string().len() - controlled_by.len();
-    let each = rest / 5;
+/// A large entry: a long key, a 1 KB value and full metadata.
+fn big_entry() -> Entry {
     let m = Meta {
         kind: KeyKind::Output { persist: false },
         ty: Some(VarType::String),
         direction: Some(VarKind::Bidirectional),
-        owner: Some(owner),
-        controlled_by: Some(controlled_by),
+        owner: Some(Owner::Script("o".repeat(32))),
+        controlled_by: Some("c".repeat(32)),
         role: Some(VarRole::TemperatureSetpoint),
         record: true,
-        unit: Some("u".repeat(each)),
-        description: Some("d".repeat(rest - 4 * each)),
-        label: Some("l".repeat(each)),
-        group: Some("g".repeat(each)),
-        plot: Some("p".repeat(each)),
+        unit: Some("u".repeat(16)),
+        description: Some("d".repeat(200)),
+        label: Some("l".repeat(32)),
+        group: Some("g".repeat(32)),
+        plot: Some("p".repeat(32)),
         min: Some(f64::MIN),
         max: Some(f64::MAX),
         step: Some(0.1),
@@ -82,37 +66,25 @@ fn max_meta() -> Meta {
         advanced: true,
         overview: true,
     };
-    assert_eq!(m.text_bytes(), MAX_META_TEXT);
-    m
+    Entry { key: format!("var/{}", "k".repeat(60)), value: Some(PlainValue::String("v".repeat(1000))), meta: Some(m), version: u64::MAX }
 }
 
-fn max_entry() -> Entry {
-    let e = Entry { key: max_key(), value: Some(PlainValue::String(max_string())), meta: Some(max_meta()), version: u64::MAX };
-    e.check().unwrap();
-    assert_eq!(e.value.as_ref().unwrap().encoded_len(), MAX_VALUE_BYTES);
-    e
-}
-
-fn max_event() -> EventRecord {
-    let source = "s".repeat(32);
-    let event = "script_error".to_string();
-    let fixed = source.len() + event.len() + "script".len() + 32 + "handler".len() + 32 + "error".len();
-    let e = EventRecord {
-        source,
-        event,
+/// A script error with a text cut to `MAX_EVENT_TEXT`.
+fn big_event() -> EventRecord {
+    EventRecord {
+        source: "s".repeat(32),
+        event: "script_error".to_string(),
         data: serde_json::json!({
             "script": "a".repeat(32),
             "handler": "h".repeat(32),
-            "error": "e".repeat(MAX_EVENT_TEXT - fixed),
+            "error": "e".repeat(MAX_EVENT_TEXT),
         }),
         transactional: true,
-    };
-    assert_eq!(e.text_bytes(), MAX_EVENT_TEXT);
-    e
+    }
 }
 
-fn max_record() -> Record {
-    let e = max_event();
+fn big_record() -> Record {
+    let e = big_event();
     Record {
         seq: u64::MAX,
         source: e.source,
@@ -128,7 +100,7 @@ fn max_record() -> Record {
     }
 }
 
-fn max_var() -> VarName {
+fn var() -> VarName {
     VarName::new(format!("hw.{}.{}", "a".repeat(32), "b".repeat(32))).unwrap()
 }
 
@@ -190,7 +162,7 @@ fn round_trips() {
         round_trip(&Meta::new(kind));
     }
     let entries = vec![
-        max_entry(),
+        big_entry(),
         Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), version: 1 },
         Entry::set("var/a.i", 3i64),
         Entry::set("var/a.f", f64::INFINITY),
@@ -203,18 +175,14 @@ fn round_trips() {
     round_trip(&ValueBatch { entries: entries.clone() });
     round_trip(&EventBatch {
         records: vec![
-            max_event(),
+            big_event(),
             EventRecord::immediate("x", "y", serde_json::Value::Null),
         ],
     });
     round_trip(&CheckpointArgs { commit: true, sync: false });
-    round_trip(&max_record());
+    round_trip(&big_record());
     round_trip(&ListenRequest { devices: Some(vec![device(1)]), after: [(device(1), 7)].into() });
     round_trip(&ListenRequest::default());
-    round_trip(&FlushReport {
-        devices: [(device(1), FlushState::Committed), (device(2), FlushState::NoState)].into(),
-        more: 3,
-    });
     round_trip(&DataloggerLiveness { incarnation: u64::MAX, healthy: true });
     let items = vec![
         StreamItem::Reset,
@@ -229,7 +197,7 @@ fn round_trips() {
         }),
         StreamItem::Values { device: Some(device(1)), entries },
         StreamItem::Values { device: None, entries: vec![Entry::set("hal/healthy", true)] },
-        StreamItem::Events { device: Some(device(1)), records: vec![max_record()] },
+        StreamItem::Events { device: Some(device(1)), records: vec![big_record()] },
         StreamItem::Checkpoint(CheckpointItem {
             device: device(1),
             seq: 4,
@@ -246,7 +214,7 @@ fn round_trips() {
             t_tentative: false,
             segment: Some(0),
             slot: None,
-            var: max_var(),
+            var: var(),
             value: Some(Value::Float(0.25)),
         }),
         StreamItem::History(HistoryItem {
@@ -257,7 +225,7 @@ fn round_trips() {
             t_tentative: false,
             segment: None,
             slot: Some(Slot::M0),
-            var: max_var(),
+            var: var(),
             value: None,
         }),
         StreamItem::Committed { device: device(1), committed_seq: 5 },
@@ -287,103 +255,11 @@ fn checkpoint_args_travel_as_two_flags() {
 }
 
 #[test]
-fn largest_sender_messages_fit() {
-    let e = max_entry();
-    let entry_len = encode(&e).unwrap().len();
-    println!("max entry: {entry_len} B");
-    assert!(request_size(ValueBatch { entries: vec![e.clone()] }) <= MAX_MESSAGE);
-    assert!(request_size((max_key(), PlainValue::String(max_string()))) <= MAX_MESSAGE, "set_value");
-
-    let ev = max_event();
-    println!("max event: {} B", encode(&ev).unwrap().len());
-    assert!(request_size(EventBatch { records: vec![ev] }) <= MAX_MESSAGE);
-}
-
-#[test]
-fn largest_stream_items_fit() {
-    let mut sizes = Vec::new();
-    let mut check = |name: &str, item: StreamItem| {
-        let n = item_size(&item);
-        sizes.push(format!("{name}: {n} B"));
-        assert!(n <= MAX_MESSAGE, "{name}: {n} B");
-    };
-    check("Reset", StreamItem::Reset);
-    check("Start", StreamItem::Start { incarnation: u64::MAX });
-    check(
-        "DeviceStart",
-        StreamItem::DeviceStart(DeviceStart {
-            device: device(1),
-            first_seq_held: u64::MAX,
-            last_seq: u64::MAX,
-            committed_seq: u64::MAX,
-            connected: true,
-            covered: true,
-        }),
-    );
-    check("Values", StreamItem::Values { device: Some(device(1)), entries: vec![max_entry()] });
-    check("Events", StreamItem::Events { device: Some(device(1)), records: vec![max_record()] });
-    check(
-        "Checkpoint",
-        StreamItem::Checkpoint(CheckpointItem {
-            device: device(1),
-            seq: u64::MAX,
-            t_wall: EpochMs(i64::MAX),
-            t_mono: i64::MIN,
-            commit: true,
-            sync: true,
-        }),
-    );
-    check(
-        "History",
-        StreamItem::History(HistoryItem {
-            device: device(1),
-            seq: u64::MAX,
-            t_wall: EpochMs(i64::MAX),
-            t_exp: Some(f64::MAX),
-            t_tentative: true,
-            segment: Some(u32::MAX),
-            slot: Some(Slot::M7),
-            var: max_var(),
-            value: Some(Value::String(max_string())),
-        }),
-    );
-    check("Committed", StreamItem::Committed { device: device(1), committed_seq: u64::MAX });
-    check("Connection", StreamItem::Connection { device: device(1), connected: true });
-    println!("{}", sizes.join("\n"));
-}
-
-#[test]
-fn largest_datalogger_calls_fit() {
-    let devices: Vec<DeviceId> = (0..MAX_BOARD_DEVICES).map(device).collect();
-    let flush =
-        FlushReport { devices: devices.iter().map(|d| (d.clone(), FlushState::NoState)).collect(), more: u32::MAX };
-    let n = REPLY_HEADER + encode(&flush).unwrap().len();
-    println!("FlushReport: {n} B");
-    assert!(n <= MAX_MESSAGE);
-    assert!(REPLY_HEADER + encode(&DataloggerLiveness { incarnation: u64::MAX, healthy: true }).unwrap().len() < 64);
-
-    // All devices with the longest ids, without a device list.
-    let after: BTreeMap<DeviceId, u64> = devices.iter().map(|d| (d.clone(), u64::MAX)).collect();
-    let n = request_size(ListenRequest { devices: None, after: after.clone() });
-    println!("ListenRequest (all, 32 x 64 B ids): {n} B");
-    assert!(n <= MAX_MESSAGE);
-    // With an explicit list as well, 32 devices fit with real ids (20
-    // decimal digits), not with 64-byte ones.
-    let real: Vec<DeviceId> = (0..MAX_BOARD_DEVICES).map(|i| DeviceId::new(format!("{i:0>20}")).unwrap()).collect();
-    let n = request_size(ListenRequest {
-        devices: Some(real.clone()),
-        after: real.iter().map(|d| (d.clone(), u64::MAX)).collect(),
-    });
-    println!("ListenRequest (list, 32 x 20 B ids): {n} B");
-    assert!(n <= MAX_MESSAGE);
-}
-
-#[test]
-fn splitting_with_maximal_items() {
-    // Entries: maximal ones and small ones, mixed.
+fn splitting_with_large_items() {
+    // Entries: large ones and small ones, mixed.
     let mut entries = Vec::new();
     for i in 0..20 {
-        entries.push(max_entry());
+        entries.push(big_entry());
         for j in 0..30 {
             entries.push(Entry::set(format!("var/s.v{i}_{j}"), (i * j) as i64));
         }
@@ -404,16 +280,16 @@ fn splitting_with_maximal_items() {
     }
 
     // Events and records: every message holds at least one.
-    let events: Vec<EventRecord> = (0..50).map(|_| max_event()).collect();
+    let events: Vec<EventRecord> = (0..50).map(|_| big_event()).collect();
     let eb = batch::event_batches(events.clone()).unwrap();
-    assert!(eb.len() >= 13);
+    assert!(eb.len() > 1);
     for b in &eb {
         assert!(!b.records.is_empty());
         assert!(request_size(b.clone()) <= MAX_MESSAGE);
     }
     assert_eq!(eb.into_iter().flat_map(|b| b.records).collect::<Vec<_>>(), events);
 
-    let records: Vec<Record> = (0..50).map(|_| max_record()).collect();
+    let records: Vec<Record> = (0..50).map(|_| big_record()).collect();
     let items = batch::events_items(None, records.clone()).unwrap();
     let mut back = Vec::new();
     for i in items {
@@ -430,340 +306,116 @@ fn splitting_with_maximal_items() {
 }
 
 // ---------------------------------------------------------------------------
-// HAL (WP3)
+// Normal messages fit
 // ---------------------------------------------------------------------------
 
 fn reply_size<T: Serialize>(v: &T) -> usize {
     REPLY_HEADER + encode(v).unwrap().len()
 }
 
-fn text(n: usize) -> String {
-    "t".repeat(n)
-}
-
-fn max_fault() -> chibio_api::hal::FaultReason {
-    chibio_api::hal::FaultReason::OperationFailures { consecutive: u32::MAX, last_error: text(MAX_EVENT_TEXT) }
-}
-
-/// A Ready reactor with every resource in its own lease with the longest
-/// holder, every output on with a TTL, every pump running, a pulse on
-/// every output and the heater locked: more than a real reactor can have
-/// at once. (A faulted reactor has no leases, outputs or runs: entering
-/// the fault drops them; see `faulted_reactor_info`.)
-fn max_reactor_info() -> chibio_api::hal::ReactorInfo {
-    use chibio_api::hal::*;
-    use chibio_api::ids::{Direction, LeaseId, Output, PumpId, Resource};
-    use chibio_api::limits::MAX_HOLDER_NAME;
-    use chibio_api::safety::{HeaterLock, HeaterLockReason};
-    let d = std::time::Duration::from_secs(u32::MAX as u64);
-    ReactorInfo {
-        device_id: device(1),
-        slot: Some(Slot::M7),
-        state: ReactorState::Ready,
-        led_version: Some(LedVersion::V2),
-        boot_epoch: u64::MAX,
-        leases: Resource::all()
-            .enumerate()
-            .map(|(i, r)| LeaseInfo {
-                id: LeaseId(u64::MAX - i as u64),
-                holder: "h".repeat(MAX_HOLDER_NAME),
-                resources: vec![r],
-                expires_in: d,
-            })
-            .collect(),
-        outputs: Output::ALL
-            .iter()
-            .map(|&output| OutputState { output, level: 0.123456789, ttl_remaining: Some(d), spinning_up: true })
-            .collect(),
-        pumps: PumpId::ALL
-            .iter()
-            .map(|&pump| PumpRun { pump, direction: Direction::Reverse, remaining: d })
-            .collect(),
-        pulses: Output::ALL.iter().map(|&output| PulseRun { output, level: 0.123456789, remaining: d }).collect(),
-        heater_lock: Some(HeaterLock {
-            reason: HeaterLockReason::OverTemperature { ir_c: f64::MAX, cutoff_c: f64::MAX },
-            since: EpochMs(i64::MAX),
-        }),
-        consecutive_failures: u32::MAX,
-        last_ok: Some(EpochMs(i64::MAX)),
-    }
-}
-
-/// The largest faulted reactor: the longest fault, the heater locked.
-fn faulted_reactor_info() -> chibio_api::hal::ReactorInfo {
-    use chibio_api::hal::ReactorState;
-    chibio_api::hal::ReactorInfo {
-        state: ReactorState::Faulted { reason: max_fault() },
-        leases: Vec::new(),
-        outputs: Vec::new(),
-        pumps: Vec::new(),
-        pulses: Vec::new(),
-        ..max_reactor_info()
-    }
-}
-
+/// A full `wait_events` reply as the HAL fills it: the completions'
+/// [`size_bound`](chibio_api::hal::ActionCompletion::size_bound)s are
+/// upper bounds of their encodings, and the reply fits.
 #[test]
-fn largest_hal_messages_fit() {
-    use chibio_api::fault::{ActiveFault, FaultId, FaultKind, FaultPhase, FaultSpec, FaultTarget};
+fn completion_size_bounds_and_a_full_wait_events_reply() {
     use chibio_api::hal::*;
-    use chibio_api::ids::{Direction, LeaseId, Output, PumpId, Resource};
-    use chibio_api::limits::{MAX_ACTIVE_FAULTS, MAX_EVENTS_PER_WAIT, MAX_HOLDER_NAME};
-    use chibio_api::safety::SafetyConfig;
-    let mut sizes = Vec::new();
-    let mut check = |name: &str, n: usize| {
-        sizes.push(format!("{name}: {n} B"));
-        assert!(n <= MAX_MESSAGE, "{name}: {n} B");
-    };
-
-    // Replies.
-    let info = max_reactor_info();
-    round_trip(&info);
-    check("ReactorInfo (info, reset_fault), Ready", reply_size(&info));
-    check("ReactorInfo, Faulted", reply_size(&faulted_reactor_info()));
-    let summaries: Vec<DeviceSummary> = Slot::ALL
+    use chibio_api::ids::{Direction, Output, PumpId};
+    let long = std::time::Duration::from_secs_f64(123_456_789.123_457);
+    let mut all = Vec::new();
+    for action in Output::ALL
         .iter()
-        .enumerate()
-        .map(|(i, &slot)| DeviceSummary {
-            device_id: device(i),
-            slot,
-            state: DeviceState::Faulted,
-            led_version: Some(LedVersion::V2),
-        })
-        .collect();
-    round_trip(&summaries);
-    check("devices/scan (8 x DeviceSummary)", reply_size(&summaries));
-    let hal_info = HalInfo {
-        backend: BackendKind::Real,
-        version: text(32),
-        started_at: EpochMs(i64::MAX),
-        safety: SafetyConfig::default(),
-    };
-    round_trip(&hal_info);
-    check("hal_info", reply_size(&hal_info));
-
-    // health: every slot with the longest content and a stuck executor,
-    // the longest bus and watchdog texts; paged.
-    let slots: Vec<SlotHealth> = Slot::ALL
-        .iter()
-        .map(|&slot| SlotHealth {
-            slot,
-            content: SlotContent::Unidentified { detail: text(MAX_EVENT_TEXT) },
-            stuck: Some(StuckExecutor {
-                current_op: Some(text(32)),
-                busy_for: std::time::Duration::from_secs(u32::MAX as u64),
-                queue_len: u32::MAX,
-            }),
-        })
-        .collect();
-    let bus = BusHealth {
-        state: BusState::Fault,
-        mux_resets: u64::MAX,
-        transient_errors: u64::MAX,
-        failed_bursts: u64::MAX,
-        unusable_for: Some(std::time::Duration::from_secs(u32::MAX as u64)),
-        last_error: Some(text(MAX_EVENT_TEXT)),
-    };
-    let watchdog = WatchdogStatus { enabled: true, kicking: false, kicks: u64::MAX, stopped_reason: Some(text(MAX_EVENT_TEXT)) };
-    let mut from = None;
-    let mut pages = 0;
-    let mut seen = 0;
-    loop {
-        let page = HalHealth::page(false, bus.clone(), watchdog.clone(), slots.clone(), from);
-        round_trip(&page);
-        assert!(!page.slots.is_empty());
-        seen += page.slots.len();
-        pages += 1;
-        check(&format!("health page {pages} ({} slots)", page.slots.len()), reply_size(&page));
-        match page.next {
-            Some(s) => from = Some(s),
-            None => break,
+        .map(|&output| TimedAction::Pulse { output, level: 0.123_456_789 })
+        .chain(PumpId::ALL.iter().map(|&pump| TimedAction::Pump { pump, direction: Direction::Reverse }))
+    {
+        for reason in [CompletionReason::Completed, CompletionReason::LeaseLost, CompletionReason::Replaced] {
+            for (seq, d) in [(1, std::time::Duration::ZERO), (u64::MAX, long)] {
+                let c = ActionCompletion { seq, tag: seq, action, requested: d, ran: d, age: d, reason };
+                let n = encode(&c).unwrap().len();
+                assert!(n <= c.size_bound(), "{c:?}: {n} > {}", c.size_bound());
+                all.push(c);
+            }
         }
     }
-    assert_eq!(seen, 8, "every slot on exactly one page");
-
-    let events = ActionEvents {
-        instance_id: u64::MAX,
-        events: (0..MAX_EVENTS_PER_WAIT)
-            .map(|i| ActionCompletion {
-                seq: u64::MAX - i as u64,
-                tag: u64::MAX,
-                action: TimedAction::Pulse { output: Output::Laser650, level: 0.123456789 },
-                requested: std::time::Duration::from_secs(u32::MAX as u64),
-                ran: std::time::Duration::from_secs(u32::MAX as u64),
-                age: std::time::Duration::from_secs(u32::MAX as u64),
-                reason: CompletionReason::LeaseLost,
-            })
-            .collect(),
-        truncated: true,
-    };
-    round_trip(&events);
-    check("wait_events (16 completions)", reply_size(&events));
-
-    let faults: Vec<ActiveFault> = (0..MAX_ACTIVE_FAULTS)
-        .map(|i| ActiveFault {
-            id: FaultId(u64::MAX - i as u64),
-            spec: FaultSpec::new(
-                FaultTarget::Device { device: device(i) },
-                FaultKind::Hang { timeout: Some(std::time::Duration::from_secs(u32::MAX as u64)) },
-            ),
-            phase: FaultPhase::Pending,
-            hits: u32::MAX,
+    let mut used = 0;
+    let events: Vec<ActionCompletion> = all
+        .into_iter()
+        .cycle()
+        .take_while(|c| {
+            used += c.size_bound();
+            used <= ActionEvents::EVENTS_BUDGET
         })
         .collect();
-    check("fault_list (16 faults)", reply_size(&faults));
-
-    let grant = LeaseGrant {
-        lease: LeaseId(u64::MAX),
-        duration: std::time::Duration::from_secs(u32::MAX as u64),
-        boot_epoch: u64::MAX,
-    };
-    check("acquire/renew reply", reply_size(&grant));
-    check(
-        "reprobe_slot reply",
-        reply_size(&SlotStatus { slot: Slot::M7, content: SlotContent::Unidentified { detail: text(MAX_EVENT_TEXT) } }),
-    );
-
-    // Error replies: the longest of each kind of text.
-    let errors = [
-        HalError::Faulted { device_id: device(1), reason: max_fault() },
-        HalError::LeaseConflict { resource: Resource::Pump(PumpId::P4), holder: "h".repeat(MAX_HOLDER_NAME) },
-        HalError::Internal { message: text(5000) }.cut_texts(),
-        HalError::InvalidArgument { message: text(5000) }.cut_texts(),
-    ];
-    for e in &errors {
-        round_trip(e);
-        check(&format!("error {:?}", std::mem::discriminant(e)), reply_size(e));
-    }
-
-    // Requests (the largest arguments).
-    let levels: Vec<OutputLevel> = Output::ALL.iter().map(|&o| OutputLevel::new(o, 0.123456789)).collect();
-    check(
-        "set_outputs",
-        REQUEST_HEADER
-            + encode(&(device(1), LeaseId(u64::MAX), levels, Some(std::time::Duration::from_secs(u32::MAX as u64)), u64::MAX))
-                .unwrap()
-                .len(),
-    );
-    let resources: Vec<Resource> = Resource::all().collect();
-    check(
-        "acquire",
-        REQUEST_HEADER
-            + encode(&(device(1), "h".repeat(MAX_HOLDER_NAME), resources, std::time::Duration::from_secs(u32::MAX as u64)))
-                .unwrap()
-                .len(),
-    );
-    check(
-        "run_pump",
-        REQUEST_HEADER
-            + encode(&(
-                device(1),
-                LeaseId(u64::MAX),
-                PumpId::P4,
-                Direction::Reverse,
-                std::time::Duration::from_secs(u32::MAX as u64),
-                Some(u64::MAX),
-                u64::MAX,
-            ))
-            .unwrap()
-            .len(),
-    );
-    println!("{}", sizes.join("\n"));
+    let reply = ActionEvents { instance_id: u64::MAX, events, truncated: true };
+    round_trip(&reply);
+    let n = reply_size(&reply);
+    println!("wait_events ({} completions): {n} B", reply.events.len());
+    assert!(n <= MAX_MESSAGE);
 }
 
-/// WP13b3: the lifecycle's messages (proposal 6.4, 8) and the manager's
-/// calls of the supervisor and the datalogger.
+/// The usual messages, with realistic contents, are well below 4 KiB.
 #[test]
-fn largest_lifecycle_messages_fit() {
+fn normal_messages_fit() {
     use chibio_api::control::*;
-    use chibio_api::limits::MAX_SCRIPTS_PER_REACTOR;
-    use chibio_api::time::{ClockTrust, TimeSource, TimeStatus};
-    use chibio_cq::services::{datalogger as dl, manager as mgr, reactor, supervisor as sup};
+    use chibio_api::hal::*;
+    use chibio_cq::services::reactor;
     let mut sizes = Vec::new();
     let mut check = |name: &str, n: usize| {
         sizes.push(format!("{name}: {n} B"));
         assert!(n <= MAX_MESSAGE, "{name}: {n} B");
     };
-    let req = |body: Vec<u8>| REQUEST_HEADER + body.len();
-    // A folder name: timestamp and a sanitised name of 64 characters.
-    let folder = format!("2026-12-16T08-00-00_{}-99", "n".repeat(64));
-    let experiment = ExperimentRef {
-        folder: folder.clone(),
-        path: format!("/var/lib/chibiosq/experiments/{folder}"),
-        name: "n".repeat(200),
-    };
-
-    // join: a realistic set of 16 scripts (names 16 B, paths 40 B) fits;
-    // the manager's check refuses what doesn't (`batch::join_fits`).
-    let realistic = JoinRequest {
-        experiment: experiment.clone(),
-        generation: u64::MAX,
-        scripts: (0..MAX_SCRIPTS_PER_REACTOR)
-            .map(|i| ScriptRow {
-                name: format!("script_{i:0>9}"),
-                path: format!("std/{}{i:0>2}.rhai", "p".repeat(29)),
-                sha256: "f".repeat(64),
-            })
+    // HAL health: 8 slots, nothing stuck.
+    let health = HalHealth {
+        healthy: true,
+        bus: Some(BusHealth {
+            state: BusState::Ok,
+            mux_resets: 3,
+            transient_errors: 17,
+            failed_bursts: 1,
+            unusable_for: None,
+            last_error: Some("ETIMEDOUT".into()),
+        }),
+        watchdog: Some(WatchdogStatus { enabled: true, kicking: true, kicks: 123_456, stopped_reason: None }),
+        slots: Slot::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| SlotHealth { slot, content: SlotContent::Device { device_id: device(i) }, stuck: None })
             .collect(),
-        activate: (0..MAX_SCRIPTS_PER_REACTOR).map(|i| format!("script_{i:0>9}")).collect(),
     };
-    assert!(batch::join_fits(&realistic));
-    check("join (16 scripts, all activated)", req(encode(&reactor::join::Request { request: realistic.clone() }).unwrap()));
-    let n = batch::join_size(&realistic).unwrap();
-    assert!(n <= REQUEST_BUDGET);
-    check("join as the manager measures it (one-argument wrapper)", REQUEST_HEADER + n);
-    let mut too_long = realistic.clone();
-    too_long.scripts[0].path = "p".repeat(2000);
-    assert!(!batch::join_fits(&too_long));
-
-    // resume chunks of the largest entries, and run with them.
-    let entries: Vec<Entry> = (0..10).map(|_| max_entry()).collect();
-    let chunks = batch::resume_chunks(&folder, u64::MAX, entries, usize::MAX).unwrap();
-    assert_eq!(chunks.len(), 10, "one maximal entry per chunk");
-    let largest = chunks
-        .iter()
-        .map(|c| req(encode(&reactor::resume::Request { chunk: c.clone() }).unwrap()))
-        .max()
-        .unwrap();
-    check("resume chunk (one maximal entry)", largest);
-    let run = RunRequest { experiment: folder.clone(), generation: u64::MAX, chunks: u32::MAX };
-    check("run", req(encode(&reactor::run::Request { request: run }).unwrap()));
-    check(
-        "stop",
-        req(encode(&reactor::stop::Request { experiment: folder.clone(), generation: u64::MAX }).unwrap()),
-    );
-    // The reactor's `joined` event: the scripts' names and hashes only
-    // (their declarations are in the experiment's `scripts` table).
-    let scripts: BTreeMap<String, String> =
-        (0..MAX_SCRIPTS_PER_REACTOR).map(|i| (format!("{i:x>32}"), "f".repeat(64))).collect();
+    round_trip(&health);
+    check("HAL health", reply_size(&health));
+    // join: 8 scripts with ordinary names and paths.
+    let folder = format!("2026-12-16T08-00-00_{}", "n".repeat(30));
+    let join = JoinRequest {
+        experiment: ExperimentRef {
+            folder: folder.clone(),
+            path: format!("/var/lib/chibiosq/experiments/{folder}"),
+            name: "n".repeat(30),
+        },
+        generation: 7,
+        scripts: (0..8)
+            .map(|i| ScriptRow { name: format!("script{i}"), path: format!("std/script{i}.rhai"), sha256: "f".repeat(64) })
+            .collect(),
+        activate: (0..8).map(|i| format!("script{i}")).collect(),
+    };
+    check("join (8 scripts)", REQUEST_HEADER + encode(&reactor::join::Request { request: join }).unwrap().len());
+    // A resume chunk of large entries.
+    let chunks = batch::resume_chunks(&folder, 7, (0..10).map(|_| big_entry()).collect(), usize::MAX).unwrap();
+    for c in &chunks {
+        check("resume chunk", REQUEST_HEADER + encode(&reactor::resume::Request { chunk: c.clone() }).unwrap().len());
+    }
+    // The reactor's `joined` event: the scripts' names and hashes.
+    let scripts: BTreeMap<String, String> = (0..8).map(|i| (format!("script{i}"), "f".repeat(64))).collect();
     let joined = EventBatch {
-        records: vec![EventRecord {
-            source: "runtime".into(),
-            event: "joined".into(),
-            data: serde_json::json!({ "scripts": scripts }),
-            transactional: false,
-        }],
+        records: vec![EventRecord::immediate("runtime", "joined", serde_json::json!({ "scripts": scripts }))],
     };
-    check("joined event (16 scripts)", request_size(&joined));
+    check("joined event (8 scripts)", request_size(&joined));
     let st = LifecycleState { phase: LifecyclePhase::Running, experiment: Some(folder.clone()), generation: Some(u64::MAX) };
     round_trip(&st);
     check("lifecycle_state reply", reply_size(&st));
-
-    // The supervisor's and the manager's.
-    let notice = PresenceNotice { device: device(1), presence: Presence::Present };
-    check("reactor_presence (one-way)", req(encode(&mgr::reactor_presence::Request { notice }).unwrap()));
-    check("restart_reactor", req(encode(&sup::restart_reactor::Request { device: device(1) }).unwrap()));
-    let ts = TimeStatus {
-        trust: ClockTrust::UserConfirmed,
-        now: EpochMs(i64::MAX),
-        unconfirmed_since: Some(EpochMs(i64::MAX)),
-        newest_commit_wall: Some(EpochMs(i64::MAX)),
-        ntp_synchronized: true,
-        last_confirmation: Some((EpochMs(i64::MAX), TimeSource::User)),
-    };
-    check("time_status reply", reply_size(&ts));
-
-    // The datalogger's.
-    check("open_experiment", req(encode(&dl::open_experiment::Request { folder: folder.clone() }).unwrap()));
-    check("close_experiment", req(encode(&dl::close_experiment::Request { folder: folder.clone() }).unwrap()));
+    // A listen request for 8 devices.
+    let after: BTreeMap<DeviceId, u64> = (0..8).map(|i| (device(i), u64::MAX)).collect();
+    check("listen (8 devices)", request_size(ListenRequest { devices: Some(after.keys().cloned().collect()), after }));
+    // An error reply with a text cut where it was made.
+    check("error reply", reply_size(&HalError::Internal { message: "t".repeat(5000) }.cut_texts()));
     println!("{}", sizes.join("\n"));
 }

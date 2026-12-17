@@ -31,9 +31,8 @@ const ARRAY_HEADER_GROWTH: usize = 4;
 /// Splits `items` into messages built by `make`, each encoding to at most
 /// `budget` bytes, in order, filled greedily. Every message holds at least
 /// one item; an item too large to fit even alone gets a message of its own
-/// (whose send then fails with `TooLarge`: by construction this doesn't
-/// happen, the bounds of [`chibio_api::limits`] make every item fit). No
-/// items, no messages.
+/// (whose send then fails with `TooLarge` at the sender). No items, no
+/// messages.
 ///
 /// `make(Vec::new())` is the envelope; the items must be encoded inside it
 /// as one MessagePack array, each exactly as encoded alone (true for a
@@ -104,20 +103,6 @@ pub fn resume_chunks(
         c.index = i as u32;
     }
     Ok(chunks)
-}
-
-/// The encoded size of `join` with `request` (its argument and the
-/// request's wrapper), and whether it fits in one message: the manager's
-/// check of a reactor's set of scripts (`validate_config`, create,
-/// `add_device`), together with
-/// [`MAX_SCRIPTS_PER_REACTOR`](chibio_api::limits::MAX_SCRIPTS_PER_REACTOR).
-pub fn join_size(request: &chibio_api::control::JoinRequest) -> Result<usize, CodecError> {
-    Ok(encode(request)?.len() + ONE_ARG_WRAPPER)
-}
-
-/// Whether [`join_size`] is within [`REQUEST_BUDGET`].
-pub fn join_fits(request: &chibio_api::control::JoinRequest) -> bool {
-    join_size(request).is_ok_and(|n| n <= REQUEST_BUDGET)
 }
 
 #[cfg(test)]

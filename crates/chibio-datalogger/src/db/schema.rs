@@ -7,9 +7,6 @@
 // Defined with the readers (`chibio-store-read`).
 pub use chibio_store_read::{APPLICATION_ID, SCHEMA_VERSION};
 
-/// Limit of `experiment.notes` in bytes (UTF-8).
-pub const MAX_NOTES_BYTES: usize = 64 * 1024;
-
 /// Page size of new databases. Set before the first table is created
 /// (chosen by measuring the flash writes of 4096 vs 1024).
 pub const PAGE_SIZE: u32 = 4096;
@@ -26,7 +23,7 @@ CREATE TABLE experiment (
   -- The "ending" mark (proposal 6.2), written first by end_experiment.
   ending INTEGER,
   ended INTEGER,
-  -- Free text, at most MAX_NOTES_BYTES.
+  -- Free text.
   notes TEXT NOT NULL DEFAULT '',
   -- The scripts offered first when a reactor is added (JSON RunConfig);
   -- NULL: the standard set.

@@ -18,6 +18,7 @@
 //! arrives), then the HAL (all-off, watchdog stop), stop serving, exit 0.
 //! Signals are counted by a plain handler; the process links no tokio.
 
+mod cgroup;
 mod children;
 mod presence;
 mod publish;
@@ -115,6 +116,11 @@ struct Args {
     /// Upper bound of the respawn back-off, seconds.
     #[arg(long, default_value_t = 60.0)]
     max_backoff: f64,
+    /// Memory limit of each reactor process, MiB (cgroup `memory.max`; 0:
+    /// none). Needs the supervisor's cgroup delegated (`Delegate=memory`
+    /// in `chibiosq.service`); without that the reactors run without it.
+    #[arg(long, env = "CHIBIO_REACTOR_MEMORY_MAX", default_value_t = REACTOR_MEMORY_MAX_MIB)]
+    reactor_memory_max: u64,
     /// Sim: occupied slots (`chibio-hal --sim-reactors`).
     #[arg(long)]
     sim_reactors: Option<String>,
@@ -137,6 +143,15 @@ struct Args {
     #[arg(long)]
     sim_watchdog_powers_reactors: bool,
 }
+
+/// The default memory limit of a reactor process, MiB. Measured
+/// (2026-12-17, x86_64 release build, simulator, 8 reactors with the six
+/// standard scripts, thermostat and od active, 4 min): cgroup
+/// `memory.peak` about 6 MiB per reactor (4 MiB anonymous, VmRSS 12 MB
+/// with the shared binary pages). 32 MiB leaves five times that for
+/// larger scripts; 8 reactors at the limit take 256 MiB, half the
+/// BeagleBone's RAM.
+const REACTOR_MEMORY_MAX_MIB: u64 = 32;
 
 /// SIGTERM and SIGINT received so far.
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -222,6 +237,7 @@ fn main() -> anyhow::Result<()> {
         // finish its final checkpoint and release; the
         // same 30 s as the supervisor's own shutdown.
         stop_grace: Duration::from_secs(30),
+        reactor_memory_max: args.reactor_memory_max << 20,
     };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

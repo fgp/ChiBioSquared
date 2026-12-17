@@ -996,8 +996,6 @@ fn clock_trust_and_a_lost_pointer() {
     assert!(n.current);
     assert_eq!(n.file.notes, "first notes");
     assert_eq!(ctl.current_experiment().unwrap().unwrap().file.notes, "first notes");
-    // Notes over the limit (64 KiB) are refused.
-    assert!(ctl.set_notes(None, "x".repeat(64 * 1024 + 1)).is_err());
     assert!(matches!(
         ctl.set_notes(Some("no-such-folder".into()), "x".into()).unwrap_err(),
         ControlError::NotFound { .. }

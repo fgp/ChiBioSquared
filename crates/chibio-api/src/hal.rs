@@ -351,16 +351,39 @@ pub struct ActionCompletion {
     pub reason: CompletionReason,
 }
 
+impl ActionCompletion {
+    /// An upper bound of its encoded size (MessagePack, named fields), for
+    /// filling a `wait_events` reply: its JSON length plus 8 bytes per
+    /// number (a MessagePack number takes at most 9 bytes, in JSON at
+    /// least 1 character; keys, names and maps are no longer in
+    /// MessagePack than in JSON).
+    pub fn size_bound(&self) -> usize {
+        // seq, tag, requested, ran, age; a pump's id or a pulse's level.
+        const NUMBERS: usize = 6;
+        serde_json::to_vec(self).map_or(usize::MAX, |j| j.len()) + 8 * NUMBERS
+    }
+}
+
 /// Result of [`Reactor::wait_events`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionEvents {
     /// Random per HAL process (changes on HAL restart).
     pub instance_id: u64,
-    /// In `seq` order, all with `seq > after_seq` that are still buffered.
+    /// In `seq` order, those with `seq > after_seq` that are still
+    /// buffered, as many as fit in one message (by
+    /// [`ActionCompletion::size_bound`], within [`Self::EVENTS_BUDGET`]),
+    /// at least one if there is one: the caller continues after the last.
     pub events: Vec<ActionCompletion>,
     /// `true` if some events after `after_seq` were already dropped from the
     /// buffer.
     pub truncated: bool,
+}
+
+impl ActionEvents {
+    /// What the completions of one reply may take together:
+    /// [`MAX_MESSAGE`](crate::limits::MAX_MESSAGE) less the reply header and
+    /// the rest of the reply, generously.
+    pub const EVENTS_BUDGET: usize = crate::limits::MAX_MESSAGE - 128;
 }
 
 /// Longest `max_wait` of [`Reactor::wait_events`].
@@ -538,88 +561,23 @@ pub struct SlotHealth {
     pub stuck: Option<StuckExecutor>,
 }
 
-impl SlotHealth {
-    /// An upper bound of its encoded size (MessagePack, named fields), for
-    /// [`HalHealth::page`]: the fixed part generously, plus its texts.
-    pub fn size_bound(&self) -> usize {
-        let content = match &self.content {
-            SlotContent::Empty => 0,
-            SlotContent::Device { device_id } | SlotContent::Duplicate { device_id } => device_id.as_str().len(),
-            SlotContent::Unidentified { detail } => detail.len(),
-            SlotContent::Jammed { device_id, .. } => device_id.as_ref().map_or(0, |d| d.as_str().len()),
-        };
-        let stuck = self.stuck.as_ref().map_or(0, |s| s.current_op.as_ref().map_or(0, String::len));
-        160 + content + stuck
-    }
-}
-
 /// Result of [`Controller::health`]: the HAL's liveness and health, the
 /// supervisor's only (its liveness poll and the source of the `hal/…`
-/// keys it publishes). Paged by slot: the first page (`from: None`) holds
-/// the HAL-wide part, then the slots from `from` on until the message is
-/// full; `next` is the first slot not included. Normally one page (about
-/// 0.6 KB). The static configuration is in [`Controller::hal_info`].
+/// keys it publishes). About 0.6 KB. The static configuration is in
+/// [`Controller::hal_info`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HalHealth {
     /// Overall: all executors progressing, the bus not in `Fault` and no
     /// controlled power cycle. The watchdog toggles while healthy, and during
     /// a bus fault whenever the power is on to try again.
     pub healthy: bool,
-    /// The bus, on the first page only.
+    /// The bus. Always set (an `Option` from when health was paged; to
+    /// go with the testkit's invariants).
     pub bus: Option<BusHealth>,
-    /// The watchdog, on the first page only.
+    /// The watchdog. Always set, like `bus`.
     pub watchdog: Option<WatchdogStatus>,
-    /// Slots in order, from the page's first slot on.
+    /// Slots in order.
     pub slots: Vec<SlotHealth>,
-    /// The first slot not on this page: ask again with `from: next`.
-    pub next: Option<Slot>,
-}
-
-impl HalHealth {
-    /// What a page may hold, by the [`SlotHealth::size_bound`] estimates:
-    /// [`MAX_MESSAGE`](crate::limits::MAX_MESSAGE) less the reply header
-    /// and a margin.
-    pub const PAGE_BUDGET: usize = crate::limits::MAX_MESSAGE - 256;
-
-    /// The page of a `health(from)` reply: with `from: None` the HAL-wide
-    /// part and the slots from the first on, else the slots from `from` on;
-    /// slots until the page is full ([`PAGE_BUDGET`](Self::PAGE_BUDGET)),
-    /// at least one. `slots` are ordered by slot; their texts (and `bus`'s
-    /// and `watchdog`'s) are cut to
-    /// [`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT) already.
-    pub fn page(
-        healthy: bool,
-        bus: BusHealth,
-        watchdog: WatchdogStatus,
-        slots: Vec<SlotHealth>,
-        from: Option<Slot>,
-    ) -> HalHealth {
-        let first = from.is_none();
-        let mut used = if first {
-            256 + bus.last_error.as_ref().map_or(0, String::len)
-                + watchdog.stopped_reason.as_ref().map_or(0, String::len)
-        } else {
-            64
-        };
-        let mut page = Vec::new();
-        let mut next = None;
-        for s in slots.into_iter().filter(|s| from.is_none_or(|f| s.slot >= f)) {
-            let cost = s.size_bound();
-            if !page.is_empty() && used + cost > Self::PAGE_BUDGET {
-                next = Some(s.slot);
-                break;
-            }
-            used += cost;
-            page.push(s);
-        }
-        HalHealth {
-            healthy,
-            bus: first.then_some(bus),
-            watchdog: first.then_some(watchdog),
-            slots: page,
-            next,
-        }
-    }
 }
 
 /// Result of [`Controller::hal_info`]: the HAL's static configuration
@@ -826,9 +784,8 @@ pub trait Controller: Send + Sync {
     /// Returns the devices in a slot afterwards, as [`devices`](Self::devices).
     fn scan(&self) -> HalResult<Vec<DeviceSummary>>;
 
-    /// HAL health, the page from `from` on (see [`HalHealth`]); does not
-    /// touch the bus.
-    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth>;
+    /// HAL health; does not touch the bus.
+    fn health(&self) -> HalResult<HalHealth>;
 
     /// The HAL's static configuration; does not touch the bus.
     fn hal_info(&self) -> HalResult<HalInfo>;

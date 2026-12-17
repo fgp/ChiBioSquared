@@ -366,7 +366,7 @@ may be used as measurement light.
 | `devices() -> Vec<DeviceSummary>` | The devices in a slot, one `DeviceSummary` per slot, ordered by slot (a duplicate id in each of its slots, a jammed slot with the device it had). No bus traffic | — |
 | `reactor(id) -> Reactor` | A handle for `id`. Never fails; cheap. Over RPC this is client-side only | — |
 | `scan() -> Vec<DeviceSummary>` | Probes all slots, reads IDs, updates the routing table and initialises reactors that are new, moved or not Ready (section 7.3). Runs on `hal-maint`; concurrent calls share one scan. Takes up to a few seconds. Returns the devices in a slot afterwards | `Unavailable` (shutting down, or paused: section 7.7) |
-| `health(from) -> HalHealth` | Health of the HAL, paged by slot. No bus traffic | — |
+| `health() -> HalHealth` | Health of the HAL. No bus traffic | — |
 | `hal_info() -> HalInfo` | What the HAL is: backend, version, start time, safety limits. Static | — |
 
 `ReactorInfo`: `device_id`, `slot` (`None` while `Absent`; informational),
@@ -382,12 +382,10 @@ the fault's reason is in `info`), `led_version`.
 `HalHealth`: `healthy` (section 8), `bus` (`state` =
 `ok`/`degraded`/`fault`, `mux_resets`, `transient_errors`,
 `failed_bursts`, `unusable_for`, `last_error`) and `watchdog` (`enabled`,
-`kicking`, `kicks`, `stopped_reason`) on the first page only (`from` =
-`None`), `slots` from `from` on (per slot its `SlotContent` and, only
-while its executor is stuck, `stuck` with `current_op`, `busy_for` and
-`queue_len`), and `next`, the slot the next page starts at (`None` on the
-last page). Every page fits one message (4 KiB); normally the first page
-holds all eight slots.
+`kicking`, `kicks`, `stopped_reason`), both always set, and `slots`
+(per slot its `SlotContent` and, only while its executor is stuck,
+`stuck` with `current_op`, `busy_for` and `queue_len`). One reply, about
+0.6 KB.
 
 `HalInfo`: `backend` (`real`/`sim`), `version`, `started_at` (a changed
 value means the HAL restarted), `safety` (the active `SafetyConfig`).
@@ -413,7 +411,7 @@ must be re-applied (section 7.4).
 | `run_pump(lease, pump, direction, duration, tag)` | Timed action: starts the pump and stops it after `duration` (section 2.7). `duration = 0` stops it | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
 | `pulse(lease, output, level, duration, tag)` | Timed action: sets an LED, UV or laser output to `level` and back to 0 after `duration` (section 2.7) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
 | `stop_pumps(lease)` | Stops every pump covered by the lease at once | `LeaseExpired`, `Bus` |
-| `wait_events(after_seq, max_wait)` | Long poll for completions of tagged timed actions (section 2.8), at most 16 per answer (the rest with the next call, at once). Works for any known device | `InvalidArgument` (`max_wait` > 30 s) |
+| `wait_events(after_seq, max_wait)` | Long poll for completions of tagged timed actions (section 2.8), as many per answer as fit one message (the rest with the next call, at once). Works for any known device | `InvalidArgument` (`max_wait` > 30 s) |
 | `read_temperatures()` | Reads the three thermometers (about 10 ms); `external` is the control board's, the same for every reactor (section 1.2). A thermometer that fails reads as absent; the call fails with `Bus` only if all three fail. If the internal one fails while the IR one answers, the device is faulted (`internal_thermometer`, 7.2). A good IR read also feeds the interlock | `Bus`, `Faulted` |
 | `measure_spectrum(request)` | Atomic spectrometer measurement with optional illumination (section 6) | `InvalidArgument`, `Bus` |
 
@@ -529,7 +527,13 @@ timed actions, fetched with the long poll `wait_events`.
 `wait_events(after_seq, max_wait)` returns as soon as the device has
 completions with `seq > after_seq`, or after `max_wait` (at most 30 s; 0 is
 a plain read) with an empty list. Result: `ActionEvents {instance_id,
-events, truncated}`.
+events, truncated}`. `events` holds the oldest completions after
+`after_seq`, as many as fit one message by an upper bound of each one's
+encoded size (`ActionCompletion::size_bound`: its JSON length plus 8
+bytes per number), at least one; the caller continues after the last
+`seq`. A completion too large for a reply on its own (it can't happen:
+it has no free text) is dropped when it is recorded, with an error in
+the log.
 
 `ActionCompletion`:
 

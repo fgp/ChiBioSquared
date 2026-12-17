@@ -46,7 +46,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use chibio_api::stream::{
-    CheckpointArgs, DataloggerLiveness, EventBatch, FlushReport, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
+    CheckpointArgs, DataloggerLiveness, EventBatch, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
 };
 use chibio_clock::{Clock, Signal};
 
@@ -312,8 +312,8 @@ impl Datalogger {
     }
 
     /// `flush`, once every connection was read to its current end: `done`
-    /// gets the report when everything read before is committed.
-    pub fn flush(&self, done: Box<dyn FnOnce(Result<FlushReport>) + Send>) {
+    /// is called when everything read before is committed.
+    pub fn flush(&self, done: Box<dyn FnOnce(Result<()>) + Send>) {
         self.with_board(|b| b.flush(Box::new(move |r| done(r.map_err(DataloggerError::Commit)))));
     }
 

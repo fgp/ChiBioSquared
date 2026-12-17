@@ -10,8 +10,7 @@ mod common;
 use std::time::Duration;
 
 use chibio_api::backend::PumpDrive;
-use chibio_api::hal::{Controller, HalAdmin, HalResult, OutputLevel};
-use chibio_api::limits::MAX_EVENTS_PER_WAIT;
+use chibio_api::hal::{ActionEvents, Controller, HalAdmin, HalResult, OutputLevel};
 use chibio_api::{Direction, LeaseId, Led, Output, PumpId, Resource, Slot};
 use chibio_hal_core::{ReactorHandle, Stale};
 use common::*;
@@ -119,22 +118,35 @@ fn all_off_everywhere_answers_once_every_slot_is_off() {
 }
 
 #[test]
-fn wait_events_answers_at_most_the_limit_and_the_rest_at_once() {
+fn wait_events_answers_what_fits_and_the_rest_at_once() {
     let r = rig(vec![(Slot::M0, MockReactor::new(ID0))]);
     let rx = r.hal.reactor(&id(ID0));
     let g = rx.acquire("dev/p", &[Resource::Pump(PumpId::P1)], Duration::from_secs(60)).unwrap();
-    let n = MAX_EVENTS_PER_WAIT + 4;
+    let n = 60;
     for tag in 0..n as u64 {
         // Each run replaces the previous one: a completion each.
         rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(10), Some(tag)).unwrap();
     }
     rx.stop_pumps(g.lease).unwrap();
-    let first = rx.wait_events(0, Duration::from_secs(1)).unwrap();
-    assert_eq!(first.events.len(), MAX_EVENTS_PER_WAIT);
-    let last = first.events.last().unwrap().seq;
-    let rest = rx.wait_events(last, Duration::from_secs(5)).unwrap();
-    assert_eq!(rest.events.len(), n - MAX_EVENTS_PER_WAIT);
-    assert!(!first.truncated && !rest.truncated);
+    // As many as fit one message per answer; the next call continues
+    // after the last.
+    let (mut after, mut seen, mut answers) = (0, 0, 0);
+    while seen < n {
+        let ev = rx.wait_events(after, Duration::from_secs(1)).unwrap();
+        assert!(!ev.truncated && !ev.events.is_empty());
+        // The HAL takes each one's bound when it is recorded (age 0); the
+        // bound holds for any age (a number is at most 9 bytes encoded).
+        let at_record = |c: &chibio_api::hal::ActionCompletion| {
+            chibio_api::hal::ActionCompletion { age: Duration::ZERO, ..c.clone() }.size_bound()
+        };
+        assert!(ev.events.iter().map(at_record).sum::<usize>() <= ActionEvents::EVENTS_BUDGET);
+        assert_eq!(ev.events[0].seq, after + 1);
+        after = ev.events.last().unwrap().seq;
+        seen += ev.events.len();
+        answers += 1;
+    }
+    assert_eq!(seen, n);
+    assert!(answers > 1, "{n} completions in one answer");
 }
 
 #[test]

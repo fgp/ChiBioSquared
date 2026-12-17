@@ -182,7 +182,7 @@ impl<E: TransportError> CqCallError<E> {
                     match reason {
                         RefuseReason::Expired | RefuseReason::Stale => E::timeout(msg),
                         RefuseReason::Busy | RefuseReason::ShuttingDown | RefuseReason::Dropped => E::unavailable(msg),
-                        RefuseReason::UnknownCommand | RefuseReason::ProtocolError | RefuseReason::TooLarge => {
+                        RefuseReason::UnknownCommand | RefuseReason::ProtocolError => {
                             E::internal(msg)
                         }
                     }
@@ -606,7 +606,6 @@ mod tests {
         assert!(matches!(refused(RefuseReason::Dropped), Unavailable { .. }));
         assert!(matches!(refused(RefuseReason::UnknownCommand), Internal { .. }));
         assert!(matches!(refused(RefuseReason::ProtocolError), Internal { .. }));
-        assert!(matches!(refused(RefuseReason::TooLarge), Internal { .. }));
         let codec = CqCallError::<HalError>::Codec { method: "m", detail: "x".into() }.into_domain();
         assert!(matches!(codec, Internal { .. }));
         let e = HalError::LeaseExpired { lease: LeaseId(3) };

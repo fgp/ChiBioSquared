@@ -20,7 +20,7 @@ const LEDA: Output = Output::Led(Led::A);
 
 fn content(r: &Rig, s: Slot) -> SlotContent {
     r.hal
-        .health(None)
+        .health()
         .unwrap()
         .slots
         .into_iter()
@@ -57,7 +57,7 @@ fn startup_toggles_watchdog_and_waits_before_scanning() {
     let k = r.w().kicks();
     std::thread::sleep(ms(200));
     assert!(r.w().kicks() >= k + 3, "keeps toggling (40 ms period)");
-    let h = r.hal.health(None).unwrap();
+    let h = r.hal.health().unwrap();
     assert!(h.healthy && h.watchdog.as_ref().unwrap().kicking && h.watchdog.as_ref().unwrap().enabled);
 }
 
@@ -83,7 +83,7 @@ fn scan_routes_by_device_id_and_reports_slots() {
         (Slot::M5, un),
     ]);
     r.hal.scan().unwrap();
-    let res = r.hal.health(None).unwrap();
+    let res = r.hal.health().unwrap();
     assert_eq!(res.slots.len(), 8);
     assert_eq!(
         res.slots[0].content,
@@ -420,7 +420,7 @@ fn bus_jam_quarantines_slot_others_continue_backoff_reprobe_recovers() {
         "only backed-off probes: {new:?}"
     );
     assert!(
-        r.hal.health(None).unwrap().healthy,
+        r.hal.health().unwrap().healthy,
         "a per-slot fault never affects the watchdog"
     );
     assert!(eventually(ms(1000), || r.w().pin_log.last().unwrap().0.elapsed() < ms(100)));
@@ -469,10 +469,10 @@ fn bus_fault_stops_watchdog_and_recovery_resumes_and_reinitialises() {
         0,
         "Mux errors are not the reactor's fault"
     );
-    assert!(eventually(ms(1000), || !r.hal.health(None).unwrap().healthy));
+    assert!(eventually(ms(1000), || !r.hal.health().unwrap().healthy));
     // The watchdog notices within one period.
-    assert!(eventually(ms(100), || !r.hal.health(None).unwrap().watchdog.unwrap().kicking));
-    let h = r.hal.health(None).unwrap();
+    assert!(eventually(ms(100), || !r.hal.health().unwrap().watchdog.unwrap().kicking));
+    let h = r.hal.health().unwrap();
     assert!(!h.watchdog.as_ref().unwrap().kicking && h.watchdog.as_ref().unwrap().stopped_reason.is_some());
     assert_eq!(h.bus.as_ref().unwrap().state, chibio_api::hal::BusState::Fault);
     // Off for `powercycle_off_s` (300 ms), without using the dead bus ...
@@ -487,16 +487,16 @@ fn bus_fault_stops_watchdog_and_recovery_resumes_and_reinitialises() {
     assert!(eventually(ms(500), || r.w().kicks() > k));
     assert_eq!(r.w().recover_calls, rc, "no recovery before the boot wait");
     assert!(eventually(ms(500), || r.w().recover_calls > rc));
-    assert!(!r.hal.health(None).unwrap().healthy, "still a bus fault");
+    assert!(!r.hal.health().unwrap().healthy, "still a bus fault");
     assert!(matches!(rx.read_temperatures(), Err(HalError::Unavailable { .. })), "still paused");
     // ... and as it stays unusable, the power is cut again, and so on.
-    let kicking = || r.hal.health(None).unwrap().watchdog.as_ref().unwrap().kicking;
+    let kicking = || r.hal.health().unwrap().watchdog.as_ref().unwrap().kicking;
     for _ in 0..2 {
         assert!(eventually(ms(1000), || !kicking()));
         assert!(eventually(ms(1000), kicking));
     }
     r.w().mux_broken = false;
-    assert!(eventually(ms(2000), || r.hal.health(None).unwrap().healthy));
+    assert!(eventually(ms(2000), || r.hal.health().unwrap().healthy));
     std::thread::sleep(ms(100));
     assert!(kicking());
     // Reactors lost power: re-initialised after the boot wait.
@@ -515,18 +515,18 @@ fn stuck_executor_stops_watchdog_until_it_progresses() {
     let rx2 = rx.clone();
     let h = std::thread::spawn(move || rx2.renew(g.lease, Duration::from_secs(30)));
     std::thread::sleep(ms(200));
-    let hh = r.hal.health(None).unwrap();
+    let hh = r.hal.health().unwrap();
     assert!(hh.slots.iter().all(|s| s.stuck.is_none()), "not stuck yet");
     assert!(hh.healthy);
-    assert!(eventually(ms(800), || !r.hal.health(None).unwrap().healthy));
-    assert!(eventually(ms(100), || !r.hal.health(None).unwrap().watchdog.unwrap().kicking));
-    let hh = r.hal.health(None).unwrap();
+    assert!(eventually(ms(800), || !r.hal.health().unwrap().healthy));
+    assert!(eventually(ms(100), || !r.hal.health().unwrap().watchdog.unwrap().kicking));
+    let hh = r.hal.health().unwrap();
     let stuck = hh.slots.iter().find(|s| s.slot == Slot::M0).and_then(|s| s.stuck.clone()).expect("M0 stuck");
     assert_eq!(stuck.current_op.as_deref(), Some("renew"));
     assert!(!hh.watchdog.as_ref().unwrap().kicking);
     r.w().r(Slot::M0).slow = None;
     h.join().unwrap().unwrap();
-    assert!(eventually(ms(500), || r.hal.health(None).unwrap().healthy));
+    assert!(eventually(ms(500), || r.hal.health().unwrap().healthy));
     assert!(
         eventually(ms(1000), || rx.info().unwrap().boot_epoch == 2),
         "re-init after the watchdog stopped"

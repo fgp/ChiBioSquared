@@ -65,7 +65,7 @@ on `hal.ext.sock` the manager's forwarding (not `health`) and
 |---|---|---|---|---|---|
 | 1 | `devices() -> Vec<DeviceSummary>` | Inline | read | DEFAULT | |
 | 2 | `scan() -> Vec<DeviceSummary>` | Deferred(hal-maint) | mutate | SCAN | |
-| 3 | `health(from) -> HalHealth` | Inline | read | LIVENESS | |
+| 3 | `health() -> HalHealth` | Inline | read | LIVENESS | |
 | 4 | `hal_info() -> HalInfo` | Inline | read | DEFAULT | |
 | 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
 | 11 | `acquire(device, holder, resources, duration) -> LeaseGrant` | Inline | mutate | DEFAULT | |
@@ -92,16 +92,14 @@ on `hal.ext.sock` the manager's forwarding (not `health`) and
 
 What phase B changed against phase A's HAL:
 
-* **`health(from: Option<Slot>) -> HalHealth`** (id 3, Inline, read,
+* **`health() -> HalHealth`** (id 3, Inline, read,
   LIVENESS): the supervisor's only, its liveness poll of the HAL and the
   source of the `hal/…` keys it publishes (5.1). Content: `healthy`, bus
   state with `last_error`, watchdog state with `stopped_reason`, the
   counters (mux resets, transient errors, failed bursts, kicks), and per
   slot (slot and executor merged) the content with its `detail` and
   `stuck`, with `current_op`, `busy_for` and `queue_len` only while
-  stuck. Paged by slot: the first page holds the HAL-wide part, then
-  slots after `from` until the message is full, `next: Option<Slot>` for
-  the rest; normally one page, about 0.6 KB. No `SafetyConfig`, version,
+  stuck. One reply, about 0.6 KB. No `SafetyConfig`, version,
   backend, `started_at` or `uptime`.
 * **`hal_info() -> HalInfo`** (id 4, Inline, read, DEFAULT): `{backend,
   version, started_at, safety: SafetyConfig}`, about 500 B; static. The
@@ -111,10 +109,14 @@ What phase B changed against phase A's HAL:
   `DeviceSummary` per slot (device, slot, state, LED version; about
   0.5 KB for 8 slots); the live detail (leases, outputs, pumps, pulses,
   heater lock, counters) only in `info(device)`.
-* **Message bounds** (4.2): `wait_events` answers at most 16 completions
-  (the rest with the next call, at once); `acquire` refuses a holder
-  name over 64 B; at most 16 active faults (`fault_inject`); every text
-  cut to `MAX_EVENT_TEXT` where it is made.
+* **Message size**: `wait_events` fills its reply with as many
+  completions as fit one message, by an upper bound of each one's
+  encoded size (`ActionCompletion::size_bound`), at least one if one is
+  pending; the rest come with the next call, at once (it continues after
+  the last `seq`). A completion that wouldn't fit a reply on its own is
+  dropped with an error log (it can't happen: a completion has no free
+  text). At most 16 active faults (`fault_inject`); every text cut to
+  `MAX_EVENT_TEXT` where it is made.
 * **The per-lease sequence number** (4.8) on the four `Seq` rows
   (`set_outputs`, `run_pump`, `pulse`, `stop_pumps`): the HAL keeps the
   highest number applied per lease and refuses a lower one with
@@ -176,10 +178,9 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
   (`Script`); the reactor stays `idle` and publishes the error under
   `status/`. On success: `loaded`. It keeps its own deadline check while
   it waits for the lifecycle lock. `activate` is used only at a first
-  start; a resume takes the active set from its chunks. A `join` fits
-  one message: at most `MAX_SCRIPTS_PER_REACTOR` (16) scripts, about
-  170 B each; the manager checks the count and the encoded size of a set
-  (`validate_config`, create, `add_device`).
+  start; a resume takes the active set from its chunks. A `join` takes
+  about 170 B per script; a set too large for one message fails at the
+  manager when it encodes the call (no count or size check beforehand).
 * **`resume`**, only in `loaded`: stores one chunk. The reactor applies
   nothing before `run`.
 * **`run`**, only in `loaded`: refused, staying `loaded`, unless every
@@ -206,9 +207,6 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
   (`InvalidArgument`): the run context, the time base, `run/joined` and
   the active set are the reactor's own and change only through the
   lifecycle (`run`, `stop`, `activate_script`, …).
-* **Bounds** (4.2): `set_value` and `manual_set` refuse a value over
-  `MAX_VALUE_BYTES` (`InvalidArgument`); a script that exceeds a bound
-  gets a script error (a load error for declared keys).
 * **Resume chunks** (the manager's split, 6.4): each `ResumeChunk`
   encodes below `MAX_MESSAGE` with its header and holds at least one
   entry. The chunks are plain slices of the device's `state` rows
@@ -273,7 +271,7 @@ the data stream are in 5.1–5.3.
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
-| 14 | `flush() -> FlushReport` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
+| 14 | `flush() -> ()` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
 | 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | manager only (`datalogger.ext.sock`) |
 
 Removed from phase A (ids free): `publish_system` (4; the supervisor
@@ -321,12 +319,10 @@ table replaces phase A's in one step, together with every sender
   committed (for a device holding behind a commit checkpoint: after its
   marker comes out of the held queue). If that commit fails (a failed
   commit is never tried again), the flush fails with `Unavailable`,
-  also when its marker waits behind the failed commit. `FlushReport {devices:
-  BTreeMap<DeviceId, Committed | NoState>, more: u32}`: `NoState` for a
-  device without its coordinator's checkpoint since its state started
-  over (the datalogger's start, a restarted reactor); at most 32
-  devices listed, the rest counted. `flush` never waits for a
-  checkpoint.
+  also when its marker waits behind the failed commit. It answers just
+  OK. A device without its coordinator's checkpoint since its state
+  started over (the datalogger's start, a restarted reactor) has nothing
+  written; `flush` never waits for a checkpoint.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>}`**. Every stream carries the state snapshot
   (5.2).
@@ -422,7 +418,7 @@ limit: a reactor's status and variables are read from the manager's
 | `scripts() -> Vec<LibraryScript>` | DEFAULT | the library's scripts `{path, name, info: ScriptInfo or error}`, parsed on every call (an in-process cache by modification time at most) |
 | `experiment_scripts(experiment: Option<String>, include_sources: bool) -> Vec<ExperimentScriptFile>` | DEFAULT | `{path, sha256, info, source: Option<String>}` as stored at creation; sources from the copy, a warning comment line on top on a hash mismatch |
 | `experiment_config(experiment: Option<String>) -> ExperimentConfig` | DEFAULT | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}` |
-| `validate_config(experiment: Option<String>, config: RunConfig) -> ConfigCheck` | DEFAULT | checks a set of scripts for one reactor with `chibio-script`: against the library (`None`, the set-up page before creation) or the experiment's copy with its hashes; errors (none chosen, attached twice, missing or altered file, load error, unmet `needs`, more than `MAX_SCRIPTS_PER_REACTOR` or too large to encode) and warnings (two scripts own one resource). No reactor involved |
+| `validate_config(experiment: Option<String>, config: RunConfig) -> ConfigCheck` | DEFAULT | checks a set of scripts for one reactor with `chibio-script`: against the library (`None`, the set-up page before creation) or the experiment's copy with its hashes; errors (none chosen, attached twice, missing or altered file, load error, unmet `needs`) and warnings (two scripts own one resource). No reactor involved |
 | `experiments() -> Vec<ExperimentEntry>` | DEFAULT | every experiment, each marked `complete`, `current`, `half_created` or `half_ended` |
 | `experiment(experiment: String) -> ExperimentInfo` | DEFAULT | one experiment |
 | `current_experiment() -> Option<ExperimentInfo>` | DEFAULT | from the pointer |
@@ -496,20 +492,21 @@ limit: a reactor's status and variables are read from the manager's
   Option<String>, generation: Option<u64>}`: the answer of
   `lifecycle_state` only, not streamed; the `status/` keys carry no
   phase, experiment or join flag.
-* Size bounds (4.2: WP2b defines them as constants in `chibio-api`;
-  the size test of WP13b3 measures every message type against them):
-  `MAX_MESSAGE` 4 KiB, header included; `MAX_VALUE_BYTES` about 2 KiB
-  (one encoded value); `MAX_KEY_BYTES` 128 B; `MAX_META_TEXT` 512 B (a
-  key's metadata texts together); `MAX_EVENT_TEXT` 1 KiB (every free
-  text, cut where made; an event's texts together);
-  `MAX_SCRIPTS_PER_REACTOR` 16; `MAX_KEYS_PER_SCRIPT` 256;
-  `MAX_PENDING_PER_SCRIPT` 100 (pending one-shots and queued events,
-  in memory only); the byte caps `MAX_UNSENT_EVENT_BYTES`
-  (per sending thread, 256 KiB) and `MAX_HELD_BYTES` (the datalogger's whole
-  queue of held and uncommitted items, 4 MiB; when full it drops and
-  counts new events and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`, the longest time from a change to its
-  checkpoint (about 1 s). Every message type is below `MAX_MESSAGE` by
-  construction; a test asserts each type's largest encoding.
+* Limits (`chibio_api::limits`): `MAX_MESSAGE` 4 KiB, header
+  included; `MAX_EVENT_TEXT` 1 KiB (every free text, cut where made);
+  the byte caps `MAX_UNSENT_EVENT_BYTES` (per sending thread, 256 KiB)
+  and `MAX_HELD_BYTES` (the datalogger's whole queue of held and
+  uncommitted items, 4 MiB; when full it drops and counts new events
+  and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`,
+  the longest time from a change to its checkpoint (about 1 s). Messages
+  are small by design; there are no bounds per key, value or list and
+  no worst-case sizes. What doesn't fit 4 KiB fails where it is encoded:
+  a call gets a local `TooLarge` error (`NotDelivered`), a one-way
+  message (a data-stream entry or event) is dropped with a warning, and
+  a reply that doesn't fit drops the connection (logged; the caller sees
+  a lost connection). Lists that really exceed 4 KiB are split: a
+  reactor's state to the datalogger, resume chunks, `wait_events`, the
+  manager's history and records pages.
 * `Entry {key: String, value: Option<Value>, version: u64, meta:
   Option<Meta>}`: one kind of entry. `version` is the sender's store
   write version (one counter per process, removals included); the
@@ -519,9 +516,8 @@ limit: a reactor's status and variables are read from the manager's
   `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`,
   `run/config/<script>`; `run/continue_exp` in
   resume chunks only), `status/…`. `value: None` removes the key.
-  `Value` is any plain data (scalar, array, map), at most
-  `MAX_VALUE_BYTES`, passed through unchanged; consumers that need
-  scalars check.
+  `Value` is any plain data (scalar, array, map), passed through
+  unchanged; consumers that need scalars check.
 * `Meta {type, owner, role, direction, unit, description, record: bool,
   kind: Input {persist: bool} | Output {persist: bool} | Persist | State |
   Run | Status}`, plus a declared variable's display fields (label,
@@ -529,7 +525,7 @@ limit: a reactor's status and variables are read from the manager's
   `controlled_by`): in the first set after a new connection and when it changes.
   An input's `persist: false` resets it after a restart of the reactor
   process (controlscripts.md 2.1).
-  Its free texts together at most `MAX_META_TEXT`; no value of its own.
+  No value of its own.
   `record` only selects the `var/` keys that get history rows.
 * `ValueBatch {entries: Vec<Entry>}` (method `value`): changed entries
   only; after a new connection all of them, in slices, split between any
@@ -600,7 +596,7 @@ Served on the command queue since WP3 (`chibio-hal`, `HalServer`). There are no 
 |---|---|---|---|---|---|
 | 1 | `devices() -> Vec<DeviceSummary>` | Inline | read | DEFAULT | |
 | 2 | `scan() -> Vec<DeviceSummary>` | Deferred(hal-maint) | mutate | SCAN | |
-| 3 | `health(from) -> HalHealth` | Inline | read | LIVENESS | |
+| 3 | `health() -> HalHealth` | Inline | read | LIVENESS | |
 | 4 | `hal_info() -> HalInfo` | Inline | read | DEFAULT | |
 | 10 | `info(device) -> ReactorInfo` | Inline | read | DEFAULT | |
 | 11 | `acquire(device, holder, resources, duration) -> LeaseGrant` | Inline | mutate | DEFAULT | |

@@ -156,7 +156,6 @@ enum Phase {
     Ended,
 }
 
-use chibio_api::limits::{MAX_KEYS_PER_SCRIPT, MAX_PENDING_PER_SCRIPT};
 
 impl Slot {
     fn set_phase(&self, p: Phase, monitor: &Monitor) {
@@ -1536,73 +1535,11 @@ pub(super) fn deliver_into(
     let mut any = false;
     for (spec, h) in &target.ctx.decl_events() {
         if matches!(spec, EventSpec::Event(n) if n == name) {
-            if t.pending() >= MAX_PENDING_PER_SCRIPT {
-                // Only an event that no run made gets here (a run checks
-                // the room first): it is dropped (proposal 8).
-                tracing::warn!(script = %target.info.name, "{MAX_PENDING_PER_SCRIPT} items pending: dropped the event {name}");
-                continue;
-            }
             t.add_event(h, name, time, args.to_vec());
             any = true;
         }
     }
     any
-}
-
-/// The handlers of `target` subscribed to event `name` (each gets one
-/// queued item), if it is active.
-fn subscribers(target: &Slot, name: &str) -> usize {
-    if !target.is_active() {
-        return 0;
-    }
-    target.ctx.decl_events().iter().filter(|(spec, _)| matches!(spec, EventSpec::Event(n) if n == name)).count()
-}
-
-/// The bounds of a run's effects (proposal 4.2, 8): the pending one-shots
-/// and queued events of every script it adds to, and the keys of its own
-/// script (a one-shot's handler that never ran gets a last-run key). `ts`:
-/// every script's timers (or only its own, `own`, without emits).
-fn check_room(
-    slot: &Slot,
-    all: &[Arc<Slot>],
-    ts: &[MutexGuard<'_, Timers>],
-    own: usize,
-    afters: &[chibio_script::engine::Later],
-    emits: &[chibio_script::engine::Later],
-) -> Result<(), ScriptError> {
-    let mut added = vec![0usize; ts.len()];
-    added[own] += afters.len();
-    if ts.len() > 1 {
-        for e in emits {
-            for (k, target) in all.iter().enumerate() {
-                added[k] += subscribers(target, &e.name);
-            }
-        }
-    }
-    for (k, n) in added.iter().enumerate() {
-        if *n > 0 && ts[k].pending() + n > MAX_PENDING_PER_SCRIPT {
-            let who = if ts.len() > 1 { all[k].info.name.as_str() } else { slot.info.name.as_str() };
-            return Err(ScriptError::plain(format!(
-                "more than {MAX_PENDING_PER_SCRIPT} one-shots and events would be pending for the script {who}"
-            )));
-        }
-    }
-    let t = &ts[own];
-    let mut new: Vec<&str> = afters.iter().map(|a| a.name.as_str()).filter(|h| !t.last_run.contains_key(*h)).collect();
-    new.sort();
-    new.dedup();
-    if !new.is_empty() {
-        let fields = lock(&slot.ctx.state).fields().len();
-        let timers = t.timers.iter().filter(|x| x.period.is_some()).count();
-        let n = fields + timers + t.last_run.len() + new.len();
-        if n > MAX_KEYS_PER_SCRIPT {
-            return Err(ScriptError::plain(format!(
-                "on(after(..), \"{}\"): the script would have {n} keys (fields, timers and handlers' last runs), at most {MAX_KEYS_PER_SCRIPT} allowed",
-                new[0]
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Publishes event `name` outside a script's commit (completion events):
@@ -1820,11 +1757,6 @@ fn run_handler(
             if publish { all.iter().map(|s| lock(&s.timers)).collect() } else { vec![lock(&slot.timers)] }
         };
         let own = if publish { me.unwrap_or(0) } else { 0 };
-        // The room for its one-shots and events, before anything applies
-        // (the writes go first, without the timers locks: the store's hook
-        // delivers `updated` events. Items that arrive in between may
-        // exceed the bound a little; deliveries beyond it are dropped).
-        check_room(slot, all, &lock_timers(), own, &effects.afters, &effects.emits)?;
         if !ctx.stopped() {
             env.store
                 .write_many(effects.writes, crate::store::Writer::Script(&ctx.name))

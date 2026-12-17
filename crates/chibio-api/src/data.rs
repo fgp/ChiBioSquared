@@ -190,7 +190,7 @@ pub struct ExperimentFile {
     pub ending: Option<EpochMs>,
     /// Set when the experiment was ended.
     pub ended: Option<EpochMs>,
-    /// Free-text notes (at most 64 KiB). Empty if none.
+    /// Free-text notes. Empty if none.
     pub notes: String,
     /// The scripts offered first when a reactor is added to the experiment;
     /// `None` = the standard set. Only a suggestion: `join` takes any.

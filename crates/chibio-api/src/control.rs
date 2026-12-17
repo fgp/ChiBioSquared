@@ -699,7 +699,6 @@ pub trait ReactorControl: Send + Sync {
     ///   [`manual_set`](Self::manual_set).
     /// * A key with nothing behind it (`status/…`, an unknown key):
     ///   `NotFound`.
-    /// * A value over `MAX_VALUE_BYTES`: `InvalidArgument`.
     /// * An event variable takes `true` (its button).
     /// * In `Loaded`: `InvalidState` (`run` restores the values).
     fn set_value(&self, key: &str, value: crate::stream::PlainValue) -> ControlResult<crate::stream::PlainValue>;

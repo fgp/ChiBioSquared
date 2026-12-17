@@ -18,9 +18,8 @@ fn bad(msg: impl Into<String>) -> HalError {
 }
 
 pub(crate) fn holder(h: &str) -> Result<(), HalError> {
-    use chibio_api::limits::MAX_HOLDER_NAME;
-    if h.is_empty() || h.len() > MAX_HOLDER_NAME || h.chars().any(|c| c.is_control()) {
-        return Err(bad(format!("holder must be 1-{MAX_HOLDER_NAME} bytes of printable characters")));
+    if h.is_empty() || h.chars().any(|c| c.is_control()) {
+        return Err(bad("holder must be printable characters, at least one"));
     }
     Ok(())
 }
@@ -235,7 +234,6 @@ mod tests {
     fn leases_and_pumps() {
         let c = SafetyConfig::default();
         assert!(holder("").is_err());
-        assert!(holder(&"x".repeat(65)).is_err());
         assert!(holder("a\nb").is_err());
         assert!(holder("dev/thermostat").is_ok());
         assert!(resources(&[]).is_err());

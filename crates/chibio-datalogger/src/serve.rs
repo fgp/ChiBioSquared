@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use chibio_api::control::ControlError;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
-use chibio_api::stream::{CheckpointArgs, DataloggerLiveness, FlushReport, StreamItem};
+use chibio_api::stream::{CheckpointArgs, DataloggerLiveness, StreamItem};
 use chibio_cq::service::{Call, Reply, Sink};
 use chibio_cq::services::datalogger::{self as wire, Ops};
 use chibio_cq::{ConnId, Drain, Poster, Server, ServerBuilder, StreamError, StreamSink};
@@ -126,7 +126,7 @@ impl Ops for DataloggerService {
         reply.send(self.ds.close_experiment(&call.args.folder).map_err(control_error));
     }
 
-    fn flush(&self, _call: Call<wire::flush::Request>, reply: R<FlushReport>) {
+    fn flush(&self, _call: Call<wire::flush::Request>, reply: R<()>) {
         let ds = self.ds.clone();
         let done: Box<dyn FnOnce() + Send> =
             Box::new(move || ds.flush(Box::new(move |r| reply.send(r.map_err(control_error)))));

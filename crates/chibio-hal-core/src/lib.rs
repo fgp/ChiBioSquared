@@ -1286,7 +1286,7 @@ impl<B: Backend> Controller for HalCore<B> {
         self.inner.wait_done(|d| self.scan_then(None, d))
     }
 
-    fn health(&self, from: Option<Slot>) -> HalResult<HalHealth> {
+    fn health(&self) -> HalResult<HalHealth> {
         let i = &self.inner;
         let now = i.now();
         let gate = i.gate(now);
@@ -1318,7 +1318,7 @@ impl<B: Backend> Controller for HalCore<B> {
                 }
             })
             .collect();
-        Ok(HalHealth::page(gate.is_ok() && !bus_fault, bus, watchdog, slots, from))
+        Ok(HalHealth { healthy: gate.is_ok() && !bus_fault, bus: Some(bus), watchdog: Some(watchdog), slots })
     }
 
     fn hal_info(&self) -> HalResult<HalInfo> {

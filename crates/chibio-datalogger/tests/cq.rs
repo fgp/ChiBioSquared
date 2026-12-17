@@ -182,8 +182,7 @@ fn values_events_and_a_commit_checkpoint_from_two_threads_land_in_the_database()
     .unwrap();
     let b = Batch { entries: vec![], events: vec![event("stop")], checkpoint: commit() };
     assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Live);
-    let report = rig.client().flush().unwrap();
-    assert!(report.devices.contains_key(&dev(DEV)));
+    rig.client().flush().unwrap();
     let st = rig.stored();
     assert_eq!(st["var/s.x"], PlainValue::Int(2), "{st:?}");
     // Both events are in, in either order: between connections there is
@@ -475,32 +474,28 @@ fn a_datalogger_restart_in_the_middle_of_a_full_set_never_stores_a_partial_set()
 }
 
 /// `flush` after a datalogger restart (rpc-methods.md, `flush`; proposal
-/// 11): a device whose coordinator has not checkpointed since the
-/// datalogger's start is `NoState`, `Committed` again after that
-/// checkpoint; `flush` doesn't wait for it.
+/// 11): it doesn't wait for a device whose coordinator has not
+/// checkpointed since the datalogger's start.
 #[test]
-fn flush_after_a_datalogger_restart_reports_no_state_until_the_coordinators_checkpoint() {
-    use chibio_api::stream::FlushState;
+fn flush_after_a_datalogger_restart_never_waits_for_the_coordinators_checkpoint() {
     let mut rig = Rig::new();
     let s = rig.stream(&format!("reactor-{DEV}"), true);
     let full = run_keys(1);
     assert_eq!(s.send("coordinator", Batch { checkpoint: commit(), ..Batch::default() }, &mut || full.clone()), Sent::Reconnected);
-    assert_eq!(rig.client().flush().unwrap().devices[&dev(DEV)], FlushState::Committed);
+    rig.client().flush().unwrap();
     rig.crash();
-    // Nothing of the device's state since the restart.
-    let r = rig.client().flush().unwrap();
-    assert_ne!(r.devices.get(&dev(DEV)), Some(&FlushState::Committed), "{r:?}");
-    // A script thread reconnects with its own keys: still no state.
+    rig.client().flush().unwrap();
+    // A script thread reconnects with its own keys: no state yet.
     let t = rig.stream(&format!("reactor-{DEV}"), true);
     let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(50)], ..Batch::default() };
     assert_eq!(t.send("s", b, &mut Vec::new), Sent::Reconnected);
     let t0 = Instant::now();
-    assert_eq!(rig.client().flush().unwrap().devices[&dev(DEV)], FlushState::NoState);
+    rig.client().flush().unwrap();
     assert!(t0.elapsed() < Duration::from_secs(5), "flush never waits for a checkpoint");
     // The coordinator reconnects with its full state and a checkpoint.
     let b = Batch { checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
     assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Reconnected);
-    assert_eq!(rig.client().flush().unwrap().devices[&dev(DEV)], FlushState::Committed);
+    rig.client().flush().unwrap();
 }
 
 struct Proc(std::process::Child);

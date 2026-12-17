@@ -208,7 +208,6 @@ fn event_arguments_are_checked() {
     for (call, want) in [
         (r#"emit("x", || 1)"#, "not plain data"),
         (r#"emit("x", 0.0 / 0.0)"#, "not a finite number"),
-        (r#"let s = "0123456789"; for i in 0..11 { s += s; } emit("x", s)"#, "at most 2048"),
         (r#"own_pulse(#{ args: [1] })"#, "args go with the event"),
         (r#"own_pulse(#{ done: "x", args: 1 })"#, "args must be an array"),
         (r#"own_pulse(#{ done: "x", args: [1, 2, 3, 4, 5] })"#, "at most 4 arguments"),

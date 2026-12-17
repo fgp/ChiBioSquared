@@ -17,7 +17,7 @@ fn state(r: &Rig, d: &str) -> ReactorState {
 
 fn content(r: &Rig, s: Slot) -> SlotContent {
     r.hal
-        .health(None)
+        .health()
         .unwrap()
         .slots
         .into_iter()
@@ -123,16 +123,16 @@ fn jam_with_heater_on_and_failed_emergency_off_power_cycles_all_reactors() {
     assert_eq!(r.w().r(Slot::M0).out(Output::Heat), 0.3);
     // Grace = the heater's remaining TTL: M1 keeps working meanwhile.
     rx1.read_temperatures().unwrap();
-    assert!(r.hal.health(None).unwrap().healthy);
+    assert!(r.hal.health().unwrap().healthy);
     // Then the watchdog stops for powercycle_off_s.
-    assert!(eventually(ms(1000), || !r.hal.health(None).unwrap().watchdog.unwrap().kicking));
+    assert!(eventually(ms(1000), || !r.hal.health().unwrap().watchdog.unwrap().kicking));
     assert!(
         t_jam.elapsed() >= ms(380),
         "not before the TTL ran out: {:?} {:?}",
         t_jam.elapsed(),
-        r.hal.health(None).unwrap().watchdog
+        r.hal.health().unwrap().watchdog
     );
-    let h = r.hal.health(None).unwrap();
+    let h = r.hal.health().unwrap();
     assert!(
         h.watchdog
             .unwrap()
