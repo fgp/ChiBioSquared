@@ -4,6 +4,7 @@ use super::*;
 use crate::adapters::testutil::Call;
 use chibio_api::hal::HalError;
 use chibio_api::ids::PumpId;
+use std::sync::Mutex;
 
 const STEADY: &str = r#"own(["stir"]); on(every(10.0), "run"); state.n = 0;
 fn run(info) { state.n += 1; hw.stir.level = 0.5; }"#;
@@ -281,4 +282,50 @@ fn a_run_waiting_for_the_hal_to_start_a_pump_is_not_wedged() {
     // A script that computes for longer than the stall limit is still wedged
     // (`script_thread_stalled_outside_a_handler_is_wedged`): only the wait for
     // the HAL is exempt.
+}
+
+/// Records the kind of every event (`EventKind`), besides passing it on.
+struct Kinds {
+    inner: Arc<MemoryRecorder>,
+    seen: Mutex<Vec<(String, crate::runtime::EventKind)>>,
+}
+
+impl Recorder for Kinds {
+    fn event(&self, kind: crate::runtime::EventKind, source: &str, event: &str, data: serde_json::Value) {
+        self.seen.lock().unwrap().push((event.to_string(), kind));
+        self.inner.event(kind, source, event, data)
+    }
+    fn run_finished(&self, script: &str, run: &chibio_api::control::HandlerRun) {
+        self.inner.run_finished(script, run)
+    }
+}
+
+#[test]
+fn logs_and_errors_are_immediate_only_deactivate_is_transactional() {
+    use crate::runtime::EventKind::{Immediate, Transactional};
+    let kinds: Arc<Mutex<Option<Arc<Kinds>>>> = Arc::new(Mutex::new(None));
+    let k2 = kinds.clone();
+    let h = harness_rec(Limits::default(), move |inner, _| {
+        let k = Arc::new(Kinds { inner, seen: Mutex::new(Vec::new()) });
+        *k2.lock().unwrap() = Some(k.clone());
+        k
+    });
+    h.run(&[
+        // A log, then the run fails: the log line is still immediate.
+        ("f", r#"on(every(10.0), "run"); fn run(info) { log_warn("before the failure"); throw "boom"; }"#),
+        // A successful run that switches its script off.
+        ("d", r#"on(every(10.0), "run"); fn run(info) { log_warn("going off"); deactivate(); }"#),
+    ]);
+    h.settle();
+    h.adv(10.0);
+    h.settle();
+    let seen = kinds.lock().unwrap().as_ref().unwrap().seen.lock().unwrap().clone();
+    let of = |ev: &str| seen.iter().filter(|(e, _)| e == ev).map(|(_, k)| *k).collect::<Vec<_>>();
+    use chibio_api::data::events;
+    assert!(!of(events::SCRIPT_LOG).is_empty(), "{seen:?}");
+    assert!(of(events::SCRIPT_LOG).iter().all(|k| *k == Immediate), "{seen:?}");
+    assert!(!of(events::SCRIPT_ERROR).is_empty(), "{seen:?}");
+    assert!(of(events::SCRIPT_ERROR).iter().all(|k| *k == Immediate), "{seen:?}");
+    let off: Vec<_> = seen.iter().filter(|(e, _)| e == events::SCRIPT_DEACTIVATED).collect();
+    assert_eq!(off, [&(events::SCRIPT_DEACTIVATED.to_string(), Transactional)], "{seen:?}");
 }

@@ -38,7 +38,7 @@ use chibio_script::inspect::{ScriptInfo, inspect, script_err, sha256_hex};
 use chibio_script::convert::json_to_dynamic;
 use super::conditions;
 use super::timers::{EPS, Emitted, Fire, Timers};
-use super::{Env, RuntimeEnv};
+use super::{Env, EventKind, RuntimeEnv};
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -426,7 +426,7 @@ impl ScriptHost {
                 for (field, why) in lock(&c.ctx.state).restore(saved) {
                     tracing::warn!(script = %name, field = %field, "state field dropped: {why}");
                     env.recorder.event(
-                        "runtime",
+                        EventKind::Immediate, "runtime",
                         events::STATE_FIELD_DROPPED,
                         serde_json::json!({"script": name, "field": field, "reason": why}),
                     );
@@ -528,7 +528,7 @@ impl ScriptHost {
                 Err(e) => {
                     tracing::error!(script = %name, "not re-activated: {e}");
                     env.recorder.event(
-                        "runtime",
+                        EventKind::Immediate, "runtime",
                         events::SCRIPT_DEACTIVATED,
                         serde_json::json!({"script": name, "by": "resume", "error": e.to_string()}),
                     );
@@ -769,7 +769,7 @@ impl ScriptHost {
             }
         }
         self.env.recorder.event(
-            "runtime",
+            EventKind::Immediate, "runtime",
             events::SCRIPT_ACTIVATED,
             serde_json::json!({"script": name, "by": "user"}),
         );
@@ -792,7 +792,7 @@ impl ScriptHost {
             .ok_or_else(|| ControlError::NotFound {
                 what: format!("script '{name}'"),
             })?;
-        Ok(deactivate_slot(&self.env, slot, &g.slots, by))
+        Ok(deactivate_slot(&self.env, slot, &g.slots, by, EventKind::Immediate))
     }
 
     /// Switches every active script off; returns their names.
@@ -801,7 +801,7 @@ impl ScriptHost {
         let g = lock(&self.inner);
         g.slots
             .iter()
-            .filter(|s| deactivate_slot(&self.env, s, &g.slots, by))
+            .filter(|s| deactivate_slot(&self.env, s, &g.slots, by, EventKind::Immediate))
             .map(|s| s.info.name.clone())
             .collect()
     }
@@ -1173,7 +1173,10 @@ fn build_timers(c: &Compiled, saved: Option<&Vec<TimerState>>, now: f64) -> Time
 /// are dropped. `state` and
 /// exports stay. Never waits for the script thread. Returns whether the
 /// script was active.
-fn deactivate_slot(env: &Env, slot: &Slot, all: &[Arc<Slot>], by: &str) -> bool {
+/// `kind`: transactional when a handler run switches its script off
+/// (`deactivate()`: part of that run's state change, committed with its
+/// checkpoint), immediate from the lifecycle.
+fn deactivate_slot(env: &Env, slot: &Slot, all: &[Arc<Slot>], by: &str, kind: EventKind) -> bool {
     if !slot.active.swap(false, Ordering::SeqCst) {
         return false;
     }
@@ -1198,6 +1201,7 @@ fn deactivate_slot(env: &Env, slot: &Slot, all: &[Arc<Slot>], by: &str) -> bool 
     reset_memory(env, slot);
     tracing::info!(script = %slot.info.name, %by, "script deactivated");
     env.recorder.event(
+        kind,
         "runtime",
         events::SCRIPT_DEACTIVATED,
         serde_json::json!({"script": slot.info.name, "by": by, "released": released}),
@@ -1222,6 +1226,8 @@ fn reset_memory(env: &Env, slot: &Slot) {
 /// A failed run: the diagnostic "last run failed" on the script's status
 /// (cleared by its next successful run), a `script_error` event and the
 /// alert. The script stays active; nothing is released or reset.
+/// The event is immediate: a failed run changes no state, so it has no
+/// transaction to belong to.
 fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
     // Texts are cut where they are made (proposal 4.2).
     let mut message = e.message.clone();
@@ -1236,6 +1242,7 @@ fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
     });
     tracing::warn!(script = %slot.info.name, %handler, "handler failed: {e}");
     env.recorder.event(
+        EventKind::Immediate,
         &slot.info.name,
         events::SCRIPT_ERROR,
         serde_json::json!({
@@ -1830,7 +1837,7 @@ fn run_handler(
     }
     if ok && self_deactivate {
         // The run's state is committed: now the script switches itself off.
-        deactivate_slot(env, slot, all, "self");
+        deactivate_slot(env, slot, all, "self", EventKind::Transactional);
     }
     if ok && enabling && slot.is_active() {
         slot.switched_on.store(true, Ordering::SeqCst);

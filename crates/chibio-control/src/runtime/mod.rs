@@ -54,7 +54,7 @@ use crate::store::Store;
 pub use chibio_script::{Declarations, EventSpec, Limits, ScriptInfo};
 use chibio_script::ScriptEnv;
 pub use host::{RestoreData, ScriptHost, ScriptKey, ScriptKeys, StartOptions};
-pub use recorder::{MemoryRecorder, NullRecorder, Recorded, Recorder};
+pub use recorder::{EventKind, MemoryRecorder, NullRecorder, Recorded, Recorder};
 
 /// What measurements and timed actions run against.
 pub struct Hardware {
@@ -228,7 +228,8 @@ impl Env {
             limits: e.limits.clone(),
             vars: e.store.clone(),
             hardware: e.hardware.is_some(),
-            events: Arc::new(move |source, event, data| rec.event(source, event, data)),
+            // Script code sends only `script_log` records: logging, immediate.
+            events: Arc::new(move |source, event, data| rec.event(EventKind::Immediate, source, event, data)),
             #[cfg(not(test))]
             extend: None,
             #[cfg(test)]

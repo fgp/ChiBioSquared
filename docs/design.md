@@ -1268,12 +1268,16 @@ value removes the key (a timer that fired, a script that left). Each entry
 carries the store's version of its write; the datalogger keeps the newest
 per key, so the order in which different threads' entries arrive does not
 matter. Events (`script_error`, `resume`, ...) travel separately, without
-number or time, each marked *immediate* or *transactional* by its sender.
-The events of a script handler run (`emit`, `log`, its `script_error`,
-sent on the script's thread) are transactional: they belong to the run's
-state, and the datalogger takes them at the connection's next checkpoint
-(7.6). All others (the coordinator's, manual, lifecycle and HAL events)
-are immediate.
+number or time, each marked *immediate* or *transactional* by its sender:
+every call site states the kind (the runtime's `EventKind`); neither the
+reactor nor the datalogger infers it. An event is transactional only if
+it is part of a successful handler run's state change: today only a script
+switching itself off (`deactivate()`, `script_deactivated` with `by:
+self`). The datalogger takes it at that run's checkpoint, which the run's
+end always makes (7.6). All others are immediate: a script's `log` lines
+(`script_log`), its `script_error` (a failed run changes no state), and the
+coordinator's, manual, lifecycle, the runtime monitor's and HAL events.
+(`emit` makes no records.)
 
 **Every thread sends for itself**, on its own connection to the datalogger
 (client name `reactor-<device>/<thread>`), one way and non-blocking, with
@@ -1668,7 +1672,8 @@ Scripts cannot write rows of their own.
 **Immediate and transactional events.** The sender marks every event.
 An *immediate* event is numbered, relayed and (if stored) queued for the
 next commit as soon as the datalogger reads it. A *transactional* event
-(a script handler run's) waits in its connection's buffer with the keys
+(part of a successful handler run's state change: today only a script's
+`deactivate()`) waits in its connection's buffer with the keys
 sent since the connection's last checkpoint; at the next checkpoint it is
 numbered, relayed and stored together with them, in the run context of
 the consistent state that checkpoint makes and with the checkpoint's

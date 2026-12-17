@@ -624,9 +624,10 @@ pub struct EventRecord {
     /// datalogger reads it. `true` (transactional): it waits with its
     /// connection's keys and is numbered, relayed and stored at that
     /// connection's next checkpoint; a connection that ends without one
-    /// drops it, like its keys. A script handler run's events are
-    /// transactional (its run ends with a checkpoint), every other event
-    /// is immediate.
+    /// drops it, like its keys. Set by the call site: transactional only
+    /// for part of a successful handler run's state change (today a
+    /// script's `deactivate()`; the run ends with a checkpoint), every
+    /// other event (logs and script errors included) is immediate.
     pub transactional: bool,
 }
 
@@ -636,7 +637,7 @@ impl EventRecord {
         EventRecord { source: source.into(), event: event.into(), data, transactional: false }
     }
 
-    /// A transactional event (one of a script handler run).
+    /// A transactional event (part of a handler run's state change).
     pub fn transactional(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
         EventRecord { source: source.into(), event: event.into(), data, transactional: true }
     }

@@ -266,7 +266,7 @@ the data stream are in 5.1–5.3.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, 4.5) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each marked immediate or transactional: a script handler run's are transactional and wait for their connection's next checkpoint, design.md 7.6) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each marked immediate or transactional by the call site: transactional is only a successful handler run's own state change (today: a script switching itself off with `deactivate()`), which waits for its connection's next checkpoint; all others immediate, design.md 7.6) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
 | 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |

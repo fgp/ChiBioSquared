@@ -11,11 +11,25 @@ use chibio_api::control::HandlerRun;
 /// quick and must not block on a script (it may buffer).
 pub trait Recorder: Send + Sync {
     /// An event record (`chibio_api::data::events`), e.g. `script_error`
-    /// (source: the script).
-    fn event(&self, source: &str, event: &str, data: serde_json::Value);
+    /// (source: the script). The caller says which [`EventKind`] it is.
+    fn event(&self, kind: EventKind, source: &str, event: &str, data: serde_json::Value);
     /// A handler run finished (ok or not). The coordinator sends the
     /// script's changed keys and a checkpoint.
     fn run_finished(&self, _script: &str, _run: &HandlerRun) {}
+}
+
+/// How the datalogger takes an event (`EventRecord::transactional`,
+/// design.md 7.6). Always stated by the caller, never inferred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    /// Recorded when it arrives: every event except the one below (logs,
+    /// script errors, lifecycle, runtime monitor, manual).
+    Immediate,
+    /// Part of a successful handler run's state change (today only a
+    /// script switching itself off with `deactivate()`): recorded with the
+    /// run's checkpoint, which the run's end ([`Recorder::run_finished`])
+    /// makes.
+    Transactional,
 }
 
 /// A recorder that drops everything.
@@ -23,7 +37,7 @@ pub trait Recorder: Send + Sync {
 pub struct NullRecorder;
 
 impl Recorder for NullRecorder {
-    fn event(&self, _source: &str, _event: &str, _data: serde_json::Value) {}
+    fn event(&self, _kind: EventKind, _source: &str, _event: &str, _data: serde_json::Value) {}
 }
 
 /// One entry of a [`MemoryRecorder`].
@@ -94,7 +108,7 @@ impl MemoryRecorder {
 }
 
 impl Recorder for MemoryRecorder {
-    fn event(&self, source: &str, event: &str, data: serde_json::Value) {
+    fn event(&self, _kind: EventKind, source: &str, event: &str, data: serde_json::Value) {
         self.push(Recorded::Event {
             source: source.into(),
             event: event.into(),

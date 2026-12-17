@@ -866,11 +866,13 @@ and stored as they are read. *Transactional* events wait in their
 connection's buffer with its keys and are numbered, relayed and stored
 at that connection's next checkpoint, in the run context of the
 consistent state it makes; a connection that ends without one drops
-them like its keys. The events a script handler run sends (`emit`,
-`log`, its `script_error`) are transactional, and a run that sent one
-always ends with a checkpoint, also without a key change; the reactor's
-other events (coordinator, manual, lifecycle, HAL) and the supervisor's
-are immediate.
+them like its keys. The call site states the kind (the reactor infers
+nothing either). Transactional is only what is part of a successful
+handler run's state change: today a script switching itself off
+(`deactivate()`); a run that sent one always ends with a checkpoint,
+also without a key change. Everything else is immediate, including a
+script's `log` lines and its `script_error` (a failed run changes no
+state); `emit` makes no records.
 
 **A new connection of a name that still has one** (a thread that
 reconnects while its old connection still has unread messages): the

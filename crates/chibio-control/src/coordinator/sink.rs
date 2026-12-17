@@ -14,13 +14,13 @@
 //!   checkpoint. Its full state after a (re)connect is the whole view; the
 //!   reactor's `cq-dispatch` watches its connection (`EPOLLRDHUP`) and
 //!   wakes it when the datalogger goes, so it reconnects and sends;
-//! * any thread an event as it happens (without a checkpoint). The events
-//!   of a script handler run (sent on its script thread: `emit`, `log`, its
-//!   `script_error`) are *transactional*: the datalogger keeps them with
-//!   the connection's keys until its next checkpoint, and the run's send
-//!   then always ends with a checkpoint, even without a key change. Every
-//!   other event (the coordinator's, manual, lifecycle, HAL) is
-//!   *immediate*;
+//! * any thread an event as it happens (without a checkpoint), with the
+//!   kind its caller states. A *transactional* event (part of a successful
+//!   handler run's state change: today a script's `deactivate()`) is kept
+//!   by the datalogger with the connection's keys until its next
+//!   checkpoint, and the run's send then always ends with a checkpoint,
+//!   even without a key change. Every other event (logs, script errors,
+//!   the coordinator's, manual, lifecycle, HAL) is *immediate*;
 //! * commit checkpoints (`run`, `stop`, shutdown, the restart for a wedged
 //!   script) from the thread that makes them, with the whole view (every
 //!   key, not only what changed since the view was last read): a change
@@ -155,12 +155,6 @@ thread_local! {
     static TX_EVENTS: Cell<bool> = const { Cell::new(false) };
     /// Events of a send from inside a send, sent right after the outer one.
     static DEFERRED: RefCell<Vec<EventRecord>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The runtime names a script's thread `script:<name>`; its events are
-/// those of a handler run.
-fn on_script_thread() -> bool {
-    std::thread::current().name().is_some_and(|n| n.starts_with("script:"))
 }
 
 static NEXT_LABEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -385,7 +379,7 @@ impl DataSink {
         self.label_and_send(Batch { entries: Vec::new(), events: vec![e], checkpoint: None });
     }
 
-    /// A transactional event (of a script handler run), sent now on the
+    /// A transactional event (part of a handler run's state change), sent now on the
     /// calling thread's connection; the datalogger takes it at the
     /// connection's next checkpoint, which the thread's next
     /// [`send`](Self::send) makes.
@@ -497,9 +491,8 @@ impl DataSink {
     }
 }
 
-/// The runtime's [`Recorder`] for a reactor: events go out at once,
-/// transactional on a script thread (a handler run's), immediate on any
-/// other (the lifecycle's); a finished handler run sends its script's keys
+/// The runtime's [`Recorder`] for a reactor: events go out at once, with
+/// the kind the runtime gives (`EventKind`); a finished handler run sends its script's keys
 /// and the variables the thread wrote, with a checkpoint (history comes
 /// from the `record` variables at checkpoints).
 pub struct RunRecorder {
@@ -507,17 +500,16 @@ pub struct RunRecorder {
 }
 
 impl Recorder for RunRecorder {
-    fn event(&self, source: &str, event: &str, data: serde_json::Value) {
+    fn event(&self, kind: crate::runtime::EventKind, source: &str, event: &str, data: serde_json::Value) {
         use chibio_api::data::events;
         if event == events::SCRIPT_ERROR {
             let script = data.get("script").and_then(|v| v.as_str()).unwrap_or(source);
             let err = data.get("error").and_then(|v| v.as_str()).unwrap_or("");
             self.sink.alert(format!("script {script} error: {err}"));
         }
-        if on_script_thread() {
-            self.sink.run_event(source, event, data);
-        } else {
-            self.sink.event(source, event, data);
+        match kind {
+            crate::runtime::EventKind::Transactional => self.sink.run_event(source, event, data),
+            crate::runtime::EventKind::Immediate => self.sink.event(source, event, data),
         }
     }
 

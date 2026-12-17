@@ -155,8 +155,8 @@ struct Hooked {
 }
 
 impl Recorder for Hooked {
-    fn event(&self, source: &str, event: &str, data: serde_json::Value) {
-        self.inner.event(source, event, data)
+    fn event(&self, kind: crate::runtime::EventKind, source: &str, event: &str, data: serde_json::Value) {
+        self.inner.event(kind, source, event, data)
     }
     fn run_finished(&self, script: &str, run: &HandlerRun) {
         if script == "w" && self.first.swap(false, Ordering::SeqCst) {
