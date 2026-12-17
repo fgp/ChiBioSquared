@@ -564,7 +564,7 @@ pub struct RecordFilter {
     /// Record kinds: `sample`, `event`.
     #[serde(default)]
     pub kinds: Vec<String>,
-    /// Event names (`script_error`, ...); only event records have one.
+    /// Event names (`script_deactivated`, ...); only event records have one.
     #[serde(default)]
     pub events: Vec<String>,
     /// The record's `source` (a script name, `runtime`, `manual`, `hal`, ...).

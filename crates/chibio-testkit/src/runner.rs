@@ -13,19 +13,19 @@ use std::time::{Duration, Instant};
 use chibio_api::safety::SafetyConfig;
 
 use crate::invariants::{Ctx, FaultLog, FaultLogEntry, Inv, Invariant, Violation, standard_set};
-use crate::observe::{CondCtx, ObsRecord, Observation};
+use crate::observe::{CondCtx, ObsLog, ObsRecord, Observation};
 use crate::report::{ExpectationFailure, Outcome, ScenarioResult, ViolationEntry};
 use crate::rig::{Applied, Rig, RigError};
 use crate::scenario::{Action, Check, Cond, Scenario, Step};
 
-fn eval(c: &Cond, obs: &Observation, log: &[ObsRecord], since: f64) -> bool {
-    let cx = |reactor: usize| CondCtx { obs, log, since, reactor };
+fn eval(c: &Cond, obs: &Observation, log: &[ObsRecord], logs: &[ObsLog], since: f64) -> bool {
+    let cx = |reactor: usize| CondCtx { obs, log, logs, since, reactor };
     match c {
         Cond::Leaf { reactor, test, .. } => test(&cx(*reactor)),
         Cond::Event { reactor, name } => cx(*reactor).event_in_window(*reactor, name),
-        Cond::Not(c) => !eval(c, obs, log, since),
-        Cond::All(v) => v.iter().all(|c| eval(c, obs, log, since)),
-        Cond::Any(v) => v.iter().any(|c| eval(c, obs, log, since)),
+        Cond::Not(c) => !eval(c, obs, log, logs, since),
+        Cond::All(v) => v.iter().all(|c| eval(c, obs, log, logs, since)),
+        Cond::Any(v) => v.iter().any(|c| eval(c, obs, log, logs, since)),
     }
 }
 
@@ -46,6 +46,8 @@ struct Runner<'a> {
     safety: SafetyConfig,
     invs: Vec<Box<dyn Invariant>>,
     log: Vec<ObsRecord>,
+    /// All log lines so far.
+    logs: Vec<ObsLog>,
     faults: FaultLog,
     violations: Vec<(Violation, u32)>,
     index: BTreeMap<(Inv, Option<usize>, String), usize>,
@@ -70,6 +72,7 @@ pub fn run(sc: &Scenario, rig: &mut dyn Rig) -> ScenarioResult {
         safety,
         invs,
         log: Vec::new(),
+        logs: Vec::new(),
         faults: FaultLog::default(),
         violations: Vec::new(),
         index: BTreeMap::new(),
@@ -264,6 +267,7 @@ impl Runner<'_> {
         let mut obs = self.rig.observe()?;
         obs.new_records.sort_by(|a, b| a.t.total_cmp(&b.t));
         self.log.extend(obs.new_records.iter().cloned());
+        self.logs.extend(obs.new_logs.iter().cloned());
         *self.stats.entry("observations".into()).or_default() += 1;
         *self.stats.entry("records".into()).or_default() += obs.new_records.len() as u64;
         *self.stats.entry("spectrum_shots".into()).or_default() += obs.shots.len() as u64;
@@ -307,7 +311,7 @@ impl Runner<'_> {
                     if *done || *failed || t < *start - 1e-9 {
                         continue;
                     }
-                    if eval(cond, obs, &self.log, *start - 1e-9) {
+                    if eval(cond, obs, &self.log, &self.logs, *start - 1e-9) {
                         *done = true;
                     } else if t >= *deadline - 1e-9 {
                         *failed = true;
@@ -323,7 +327,7 @@ impl Runner<'_> {
                     if *failed || t < *from - 1e-9 || to.is_some_and(|e| t > e + 1e-9) {
                         continue;
                     }
-                    let holds = eval(cond, obs, &self.log, *last);
+                    let holds = eval(cond, obs, &self.log, &self.logs, *last);
                     *last = t;
                     if *always != holds {
                         *failed = true;

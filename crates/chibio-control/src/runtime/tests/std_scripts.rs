@@ -360,11 +360,14 @@ struct Sim {
     _hal: HalCore<SimBackend>,
     store: Arc<Store>,
     _adt: crate::adapters::AdapterThread,
-    rec: Arc<MemoryRecorder>,
     host: ScriptHost,
+    logs: chibio_cq::logging::capture::Captured,
+    _log: tracing::dispatcher::DefaultGuard,
 }
 
 fn sim(physics: PhysicsParams, initial_od: f64, seed: u64) -> Sim {
+    let (dispatch, logs) = chibio_cq::logging::capture::dispatch();
+    let log_guard = tracing::dispatcher::set_default(&dispatch);
     let clock = VirtualClock::new(EpochMs(1_800_000_000_000));
     let c: Arc<dyn Clock> = clock.clone();
     let cfg = ReactorConfig {
@@ -418,10 +421,10 @@ fn sim(physics: PhysicsParams, initial_od: f64, seed: u64) -> Sim {
     let host = ScriptHost::new(
         RuntimeEnv::new(store.clone(), c, health)
             .with_hardware(hw)
-            .with_recorder(rec.clone()),
+            .with_recorder(rec),
     );
     clock.set_auto_advance(false);
-    Sim { clock, sim, _hal: hal, store, _adt: adt, rec, host }
+    Sim { clock, sim, _hal: hal, store, _adt: adt, host, logs, _log: log_guard }
 }
 
 impl Sim {
@@ -462,8 +465,8 @@ impl Sim {
                 s.last_error
             );
         }
-        let errs = self.rec.events(chibio_api::data::events::SCRIPT_ERROR);
-        assert!(errs.is_empty(), "script errors: {errs:?}");
+        let errs: Vec<_> = self.logs.all().into_iter().filter(|r| r.target == crate::runtime::FAILURE_TARGET).collect();
+        assert!(errs.is_empty(), "script failures: {errs:?}");
     }
 
     fn finish(self) {
@@ -518,7 +521,7 @@ fn thermostat_flies_blind_while_the_ir_thermometer_fails() {
     assert_eq!(s.f("hw.heater.duty"), 0.0, "heater came back on while still blind");
     // One warning at the first blind run, at most one when the duty reached 0,
     // none per run.
-    let logs = format!("{:?}", s.rec.events("script_log"));
+    let logs = format!("{:?}", super::script_logs(&s.logs, tracing::Level::WARN));
     assert_eq!(logs.matches("flying blind").count(), 1, "{logs}");
     assert!(logs.matches("has decayed to 0").count() <= 1, "{logs}");
     assert!(s.sim.snapshot(Slot::M0).unwrap().temp_c < 36.0);
@@ -659,7 +662,7 @@ fn a_timed_action_ending_early_warns() {
         std::thread::sleep(Duration::from_millis(20));
         h.settle();
     }
-    let logs = format!("{:?}", h.rec.events("script_log"));
+    let logs = format!("{:?}", h.script_logs(tracing::Level::WARN));
     assert!(logs.contains("led_d ended early (fault) after 2.0 s of 10.0 s"), "{logs}");
 }
 

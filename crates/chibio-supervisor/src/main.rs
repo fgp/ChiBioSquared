@@ -172,7 +172,7 @@ fn install_signal_handlers() {
 fn main() -> anyhow::Result<()> {
     install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the supervision.
-    let _log = chibio_cq::logging::init("info");
+    chibio_cq::logging::init("info", &[]);
     // Real time with the budget (proposal 10), before any thread goes real
     // time.
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);

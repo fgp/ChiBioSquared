@@ -147,19 +147,17 @@ fn main() -> std::process::ExitCode {
     // real-time thread. A line that cannot be written is lost, not
     // reported with `eprintln!` (which panics when stderr fails; a panic in
     // a HAL thread aborts the process).
-    let log = chibio_cq::logging::init(&cli.log_level);
+    chibio_cq::logging::init(&cli.log_level, &[]);
     // Real time with the budget (proposal 10), before any thread goes real
     // time.
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
     chibio_hal::panic::install_hook();
     install_signal_handlers();
-    let code = match run(cli) {
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("chibio-hal: {e:#}");
             std::process::ExitCode::FAILURE
         }
-    };
-    drop(log);
-    code
+    }
 }

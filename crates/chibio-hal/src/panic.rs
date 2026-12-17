@@ -6,20 +6,21 @@
 //! watchdog toggling and so removes power from the reactors.
 //!
 //! The abort comes before any write that can block. The panic is logged
-//! through `tracing`, whose writer never blocks (`chibio_cq::logging`);
-//! the standard hook and a direct line on stderr are not used for HAL
-//! threads, because with a stalled log reader (journald) they block, and a
-//! `hal-safety` blocked in its panic hook would leave the watchdog toggling
-//! with no TTL, lease or pump expiry running. The log writer gets
-//! [`LOG_GRACE`] to write the line; if it can't, the line is lost.
+//! through `tracing` from a thread of its own (`hal-panic-log`), never by
+//! the panicking thread: to the journal a record never blocks
+//! (`chibio_cq::logging`), but the text fallback on stderr does when the
+//! reader stalls, and so would the standard hook. A `hal-safety` blocked in
+//! its panic hook would leave the watchdog toggling with no TTL, lease or
+//! pump expiry running. The line gets [`LOG_GRACE`] to be written; if it
+//! isn't, it is lost.
 //!
 //! Panics in other threads (RPC handlers, which the RPC layer catches per
 //! request) go to the standard hook as before.
 
 use std::time::Duration;
 
-/// How long a panicking HAL thread waits before it aborts, so the log
-/// writer can write the panic's line. A sleep, not a write: bounded
+/// How long a panicking HAL thread waits before it aborts, so the
+/// panic's line can be logged. A sleep, not a write: bounded
 /// whatever the log reader does.
 pub const LOG_GRACE: Duration = Duration::from_millis(100);
 
@@ -35,10 +36,14 @@ pub fn install_hook() {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("<unnamed>");
         if aborts(name) {
-            tracing::error!(
-                thread = %name,
-                "panic in a HAL thread: aborting (the watchdog stops, reactors lose power): {info}"
-            );
+            let (name, msg) = (name.to_string(), info.to_string());
+            // A spawn that fails loses the line.
+            let _ = std::thread::Builder::new().name("hal-panic-log".into()).spawn(move || {
+                tracing::error!(
+                    thread = %name,
+                    "panic in a HAL thread: aborting (the watchdog stops, reactors lose power): {msg}"
+                );
+            });
             std::thread::sleep(LOG_GRACE);
             std::process::abort();
         }

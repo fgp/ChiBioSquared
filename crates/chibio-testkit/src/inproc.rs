@@ -134,6 +134,13 @@ pub struct InProcRig {
     /// When the emulated periodic rescan (the supervisor's, 60 s) runs
     /// next. A `Faulted` or `Absent` device is re-admitted only by a scan.
     next_scan: Duration,
+    /// The log of the rig's coordinators (scripts' failures and log
+    /// lines): their threads inherit the dispatcher of the thread that
+    /// built the rig.
+    logs: chibio_cq::logging::capture::Captured,
+    /// How many of `logs` the observations have reported.
+    logs_seen: usize,
+    _log: tracing::dispatcher::DefaultGuard,
 }
 
 impl InProcRig {
@@ -182,6 +189,8 @@ impl InProcRig {
         clock.set_quiesce_timeout(Duration::from_secs(60));
         let c: Arc<dyn Clock> = clock.clone();
         init_test_log(&clock);
+        let (dispatch, logs) = rig_dispatch();
+        let log_guard = tracing::dispatcher::set_default(&dispatch);
         let mut builder = SimBuilder::new(c.clone()).seed(seed);
         for slot in Slot::ALL.into_iter().take(n) {
             let mut rc = ReactorConfig::default();
@@ -288,7 +297,15 @@ impl InProcRig {
             poll,
             safety,
             next_scan: RESCAN_EVERY,
+            logs,
+            logs_seen: 0,
+            _log: log_guard,
         }
+    }
+
+    /// The log of the rig's coordinators so far (INFO and more severe).
+    pub fn logs(&self) -> Vec<chibio_cq::logging::Record> {
+        self.logs.all()
     }
 
     /// The simulator, for tests that want to look at (or poke) the ground
@@ -389,7 +406,7 @@ impl InProcRig {
     /// measurement). Time moves only as far as needed.
     fn drive<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|s| {
-            let h = s.spawn(f);
+            let h = s.spawn(chibio_cq::logging::inherit(f));
             loop {
                 // Give it real time first: most calls need no virtual time.
                 std::thread::sleep(Duration::from_millis(5));
@@ -629,6 +646,19 @@ impl Rig for InProcRig {
                 })
             })
             .collect();
+        let new = self.logs.since(self.logs_seen);
+        self.logs_seen += new.len();
+        let new_logs = new
+            .into_iter()
+            .map(|r| crate::observe::ObsLog {
+                t,
+                reactor: None,
+                level: r.level,
+                target: r.target,
+                fields: r.fields,
+                message: r.message,
+            })
+            .collect();
         Ok(Observation {
             t,
             reactors,
@@ -636,6 +666,7 @@ impl Rig for InProcRig {
             shots,
             hal: None,
             process: None,
+            new_logs,
         })
     }
 }
@@ -691,26 +722,46 @@ impl Drop for InProcRig {
     }
 }
 
+/// The clock of the first rig created in this process (the test log's
+/// time stamps).
+static CLOCK: std::sync::OnceLock<Arc<VirtualClock>> = std::sync::OnceLock::new();
+
+/// Virtual time stamps for the test log.
+struct VTime;
+impl tracing_subscriber::fmt::time::FormatTime for VTime {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        match CLOCK.get() {
+            Some(c) => write!(w, "v{:9.3}", c.now().since_origin().as_secs_f64()),
+            None => write!(w, "v?"),
+        }
+    }
+}
+
+/// The rig's dispatcher: captures the log (INFO and more severe) and, with
+/// `CHIBIO_TEST_LOG` set, writes it to stderr like [`init_test_log`].
+fn rig_dispatch() -> (tracing::Dispatch, chibio_cq::logging::capture::Captured) {
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+    let logs = chibio_cq::logging::capture::Captured::default();
+    let capture = chibio_cq::logging::capture::CaptureLayer { logs: logs.clone(), max: tracing::Level::INFO };
+    let text = std::env::var("CHIBIO_TEST_LOG").ok().map(|f| {
+        tracing_subscriber::fmt::layer()
+            .with_timer(VTime)
+            .with_writer(std::io::stderr)
+            .with_filter(tracing_subscriber::EnvFilter::new(f))
+    });
+    let s = tracing_subscriber::registry().with(capture).with(text);
+    (tracing::Dispatch::new(s), logs)
+}
+
 /// Diagnostics: with `CHIBIO_TEST_LOG=<filter>` set, the HAL, simulator and
 /// control logs go to stderr, stamped with the virtual time (seconds since
 /// the clock origin) of the first rig created in this process.
 fn init_test_log(clock: &Arc<VirtualClock>) {
-    use std::sync::OnceLock;
-    static CLOCK: OnceLock<Arc<VirtualClock>> = OnceLock::new();
     let Ok(filter) = std::env::var("CHIBIO_TEST_LOG") else {
         return;
     };
     if CLOCK.set(clock.clone()).is_err() {
         return;
-    }
-    struct VTime;
-    impl tracing_subscriber::fmt::time::FormatTime for VTime {
-        fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-            match CLOCK.get() {
-                Some(c) => write!(w, "v{:9.3}", c.now().since_origin().as_secs_f64()),
-                None => write!(w, "v?"),
-            }
-        }
     }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))

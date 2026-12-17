@@ -111,9 +111,10 @@ fn main() -> anyhow::Result<()> {
     install_panic_hook();
     // Before the parent pipe's watcher, which raises SIGTERM.
     install_signal_handlers();
-    // Non-blocking: a stalled log reader must not stop the control loops.
-    let log = chibio_cq::logging::init("info");
     let args = Args::parse();
+    // Non-blocking: a stalled log reader must not stop the control loops.
+    // Every record carries the reactor (`journalctl DEVICE=M0`).
+    chibio_cq::logging::init("info", &[("device", &args.device)]);
     // Real time (proposal 10): the budget before any thread goes real time
     // (`SIGXCPU`'s default action would kill the process at the soft limit).
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::THROTTLE);
@@ -222,6 +223,5 @@ fn main() -> anyhow::Result<()> {
     });
     let _ = rx.recv_timeout(RELEASE_BOUND);
     tracing::error!("exiting without a final checkpoint");
-    drop(log);
     std::process::exit(1);
 }

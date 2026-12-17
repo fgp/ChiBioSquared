@@ -801,15 +801,15 @@ anyone holds that lock across I/O, a compile, a script run or a wait.
   Writes drop the guard before the hooks run; a script's run applies its
   writes after the run.
 
-**Caveat: logging under locks.** Both the HAL and the reactor log through
+**Logging under locks.** Both the HAL and the reactor log through
 `tracing` while holding locks: under the HAL's state mutex (`acquire`,
 faults, lease expiry, scan routing), and under the reactor's `timers`.
-The subscriber writes to stderr synchronously, so a stalled journald
-stalls those threads. Today it stalls the executors and the blocking pool;
-here it would also stall the dispatcher. The fix is the non-blocking
-logging writer the priorities report proposes. It goes into WP1/WP3 as a
-`tracing` writer that drops lines when its buffer is full, and counts
-them.
+A log call never blocks there: each thread sends its record to journald
+itself, as one datagram with `MSG_DONTWAIT`; when journald's queue is
+full the record is dropped and counted, and the next one that gets
+through says how many were lost (docs/design.md, "Logging"). There is no
+writer thread and no queue. Only the text fallback without a journal
+(dev runs, tests) writes to stderr synchronously.
 
 **Possible later, as todos:** each would let these become `Inline`.
 * `set_variable`, `manual_set` and `release_manual` take only leaf locks

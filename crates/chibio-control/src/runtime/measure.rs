@@ -120,14 +120,14 @@ pub(super) fn start(env: &Arc<Env>, slot: &Arc<Slot>, req: Request) {
     let (env2, slot2, req2, cancel2) = (env.clone(), slot.clone(), req.clone(), cancel.clone());
     let spawned = std::thread::Builder::new()
         .name(format!("measure:{}", slot.info.name))
-        .spawn(move || {
+        .spawn(chibio_cq::logging::inherit(move || {
             chibio_cq::rt::set_current(&format!("measure:{}", slot2.info.name), chibio_cq::rt::prio::REACTOR);
             let _p = env2.clock.participant(&format!("measure:{}", slot2.info.name));
             let _ = tx.send(());
             let m = catch_unwind(AssertUnwindSafe(|| run(&req2, &hw, &cancel2)))
                 .unwrap_or_else(|p| all_failed(&req2, format!("internal error (panic): {}", panic_message(p))));
             deliver(&env2, &slot2, &req2.handler, &cancel2, m);
-        });
+        }));
     match spawned {
         // Registered with the clock before this run ends, so that virtual time
         // cannot pass in between.

@@ -47,11 +47,11 @@ switched off. Such exports are often `record: true`, so every later sample row r
 value. (UI backend spec review, minor 4, 2026-12-09.)
 
 ### Script warnings do not reach the UI
-`log_warn` / `log_error` write a `script_log` record only
-(`crates/chibio-script/src/engine.rs`); alerts are raised
-only for `script_error`
-(`crates/chibio-control/src/runtime/host.rs`), and the UI has
-no log view. The thermostat's "flying blind" and the OD script's failed
+`log_warn` / `log_error` go to the reactor process's log (the journal)
+only (`crates/chibio-script/src/engine.rs`); alerts are raised
+only for failed runs
+(`crates/chibio-control/src/runtime/host.rs`, `report_failure`), and the
+UI has no log view. The thermostat's "flying blind" and the OD script's failed
 measurements therefore show nowhere in the UI. (Documentation clean-up, 2026-12-10.)
 
 ## Reactor process and script runtime

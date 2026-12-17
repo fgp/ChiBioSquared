@@ -501,16 +501,14 @@ pub struct RunRecorder {
 
 impl Recorder for RunRecorder {
     fn event(&self, kind: crate::runtime::EventKind, source: &str, event: &str, data: serde_json::Value) {
-        use chibio_api::data::events;
-        if event == events::SCRIPT_ERROR {
-            let script = data.get("script").and_then(|v| v.as_str()).unwrap_or(source);
-            let err = data.get("error").and_then(|v| v.as_str()).unwrap_or("");
-            self.sink.alert(format!("script {script} error: {err}"));
-        }
         match kind {
             crate::runtime::EventKind::Transactional => self.sink.run_event(source, event, data),
             crate::runtime::EventKind::Immediate => self.sink.event(source, event, data),
         }
+    }
+
+    fn alert(&self, msg: String) {
+        self.sink.alert(msg);
     }
 
     fn run_finished(&self, script: &str, _run: &chibio_api::control::HandlerRun) {

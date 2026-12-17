@@ -343,7 +343,7 @@ impl Coordinator {
         let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
         let mh = std::thread::Builder::new()
             .name("coordinator".into())
-            .spawn(move || maintenance(i2, reg_tx))
+            .spawn(chibio_cq::logging::inherit(move || maintenance(i2, reg_tx)))
             .map_err(|e| ControlError::Internal {
                 message: format!("spawning the coordinator thread: {e}"),
             })?;

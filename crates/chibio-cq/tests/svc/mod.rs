@@ -447,7 +447,7 @@ pub fn record_page() -> RecordPage {
     RecordPage {
         records: vec![
             rec(11, RecordBody::Sample { values }),
-            rec(12, RecordBody::Event { event: "script_error".into(), data: serde_json::json!({"line": 3, "nested": {"a": [1, 2.5, null, "x"]}}) }),
+            rec(12, RecordBody::Event { event: "device_unavailable".into(), data: serde_json::json!({"line": 3, "nested": {"a": [1, 2.5, null, "x"]}}) }),
         ],
         last_seq: 12,
     }

@@ -246,12 +246,7 @@ fn a_timed_action_that_fails_to_start_stops_the_later_ones_of_its_run() {
     assert_eq!(h.state("c")["waste"], 1);
     assert_eq!(h.state("c")["medium"], 1);
     assert!(h.errors("c").is_empty(), "{:?}", h.errors("c"));
-    let logs: Vec<String> = h
-        .rec
-        .events(chibio_api::data::events::SCRIPT_LOG)
-        .into_iter()
-        .map(|(_, d)| d["message"].as_str().unwrap_or("").to_string())
-        .collect();
+    let logs: Vec<String> = h.script_logs(tracing::Level::WARN).into_iter().map(|(_, m)| m).collect();
     assert!(logs.iter().any(|m| m.contains("pump_run on pump2") && m.contains("rejected for the test")), "{logs:?}");
     assert!(logs.iter().any(|m| m.contains("pump_run on pump1: not started, because pump2 failed to start")), "{logs:?}");
 }
@@ -295,13 +290,19 @@ impl Recorder for Kinds {
         self.seen.lock().unwrap().push((event.to_string(), kind));
         self.inner.event(kind, source, event, data)
     }
+    fn alert(&self, msg: String) {
+        self.inner.alert(msg)
+    }
     fn run_finished(&self, script: &str, run: &chibio_api::control::HandlerRun) {
         self.inner.run_finished(script, run)
     }
 }
 
+/// Logs and failures go to the log only (failures also to the status and
+/// the alerts); the only event a handler run makes is `script_deactivated`
+/// (by: self), transactional.
 #[test]
-fn logs_and_errors_are_immediate_only_deactivate_is_transactional() {
+fn logs_and_failures_make_no_records_only_deactivate_is_transactional() {
     use crate::runtime::EventKind::{Immediate, Transactional};
     let kinds: Arc<Mutex<Option<Arc<Kinds>>>> = Arc::new(Mutex::new(None));
     let k2 = kinds.clone();
@@ -311,21 +312,34 @@ fn logs_and_errors_are_immediate_only_deactivate_is_transactional() {
         k
     });
     h.run(&[
-        // A log, then the run fails: the log line is still immediate.
+        // A log, then the run fails: the log line is still logged.
         ("f", r#"on(every(10.0), "run"); fn run(info) { log_warn("before the failure"); throw "boom"; }"#),
         // A successful run that switches its script off.
-        ("d", r#"on(every(10.0), "run"); fn run(info) { log_warn("going off"); deactivate(); }"#),
+        ("d", r#"on(every(10.0), "run"); fn run(info) { log_error("going off"); deactivate(); }"#),
     ]);
     h.settle();
     h.adv(10.0);
     h.settle();
     let seen = kinds.lock().unwrap().as_ref().unwrap().seen.lock().unwrap().clone();
-    let of = |ev: &str| seen.iter().filter(|(e, _)| e == ev).map(|(_, k)| *k).collect::<Vec<_>>();
     use chibio_api::data::events;
-    assert!(!of(events::SCRIPT_LOG).is_empty(), "{seen:?}");
-    assert!(of(events::SCRIPT_LOG).iter().all(|k| *k == Immediate), "{seen:?}");
-    assert!(!of(events::SCRIPT_ERROR).is_empty(), "{seen:?}");
-    assert!(of(events::SCRIPT_ERROR).iter().all(|k| *k == Immediate), "{seen:?}");
+    let others: Vec<_> = seen
+        .iter()
+        .filter(|(e, k)| !(e == events::SCRIPT_ACTIVATED && *k == Immediate) && e != events::SCRIPT_DEACTIVATED)
+        .collect();
+    assert!(others.is_empty(), "{seen:?}");
     let off: Vec<_> = seen.iter().filter(|(e, _)| e == events::SCRIPT_DEACTIVATED).collect();
     assert_eq!(off, [&(events::SCRIPT_DEACTIVATED.to_string(), Transactional)], "{seen:?}");
+    // The log has the lines and the failure, with its fields.
+    assert!(h.script_logs(tracing::Level::WARN).contains(&("f".into(), "before the failure".into())));
+    assert!(h.script_logs(tracing::Level::ERROR).contains(&("d".into(), "going off".into())));
+    let fail = h.logs.all().into_iter().find(|r| r.target == crate::runtime::FAILURE_TARGET).expect("the failure is logged");
+    assert_eq!(fail.level, tracing::Level::WARN);
+    assert_eq!(fail.field("script"), Some("f"));
+    assert_eq!(fail.field("handler"), Some("run"));
+    assert!(fail.field("error").unwrap().contains("boom"), "{fail:?}");
+    assert!(fail.field("line").is_some() && fail.field("column").is_some(), "{fail:?}");
+    // The alert, raised directly.
+    let alerts = h.rec.alerts();
+    assert!(alerts.iter().any(|a| a.starts_with("script f error:") && a.contains("boom")), "{alerts:?}");
+    assert!(h.failed("f"));
 }

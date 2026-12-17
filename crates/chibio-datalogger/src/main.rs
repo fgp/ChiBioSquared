@@ -86,16 +86,14 @@ fn main() -> ExitCode {
     // process in a session (and autogroup) of its own.
     chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
     chibio_cq::rt::set_current("main", chibio_cq::rt::NORMAL);
-    let log = chibio_cq::logging::init(&args.log_level);
-    let code = match run(&args) {
+    chibio_cq::logging::init(&args.log_level, &[]);
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
             ExitCode::from(1)
         }
-    };
-    drop(log);
-    code
+    }
 }
 
 fn run(args: &Args) -> Result<(), String> {

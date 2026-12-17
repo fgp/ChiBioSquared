@@ -36,7 +36,6 @@ use std::time::Duration;
 
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::ControlError;
-use chibio_api::data::events;
 use chibio_api::ids::{Band, Output};
 use chibio_api::vars::{
     DEVICE_NAMESPACE,
@@ -466,19 +465,9 @@ impl ScriptCtx {
 
     fn log(&self, level: &str, msg: &str) {
         match level {
-            "warn" => tracing::warn!(script = %self.name, "{msg}"),
-            "error" => tracing::error!(script = %self.name, "{msg}"),
-            _ => tracing::info!(script = %self.name, "{msg}"),
-        }
-        if level != "info" && !self.is_loading() {
-            // Texts are cut where they are made (proposal 4.2).
-            let mut msg = msg.to_string();
-            chibio_api::limits::cut_text(&mut msg, chibio_api::limits::MAX_EVENT_TEXT / 2);
-            (self.env.events)(
-                &self.name,
-                events::SCRIPT_LOG,
-                serde_json::json!({"script": self.name, "level": level, "message": msg}),
-            );
+            "warn" => tracing::warn!(target: crate::LOG_TARGET, script = %self.name, "{msg}"),
+            "error" => tracing::error!(target: crate::LOG_TARGET, script = %self.name, "{msg}"),
+            _ => tracing::info!(target: crate::LOG_TARGET, script = %self.name, "{msg}"),
         }
     }
 }

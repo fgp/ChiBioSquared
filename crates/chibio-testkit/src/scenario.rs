@@ -367,7 +367,7 @@ pub fn var_between(name: &str, lo: f64, hi: f64) -> Cond {
             .is_some_and(|v| v >= lo && v <= hi)
     })
 }
-/// An event record occurred: a system event (`script_error`,
+/// An event record occurred: a system event (`script_deactivated`,
 /// `device_unavailable`, ...) or a script event derived from the records
 /// (`od.measured`, see `observe::derived_events`). In `expect_within` the
 /// window starts at the expectation; in `never` / `always` it is the time

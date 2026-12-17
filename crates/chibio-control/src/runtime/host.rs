@@ -267,7 +267,8 @@ impl ScriptHost {
                 None => {}
             }
         }
-        std::thread::Builder::new().name(name).spawn(f)
+        // The spawner's log dispatcher: a test captures its runtime's logs.
+        std::thread::Builder::new().name(name).spawn(chibio_cq::logging::inherit(f))
     }
 
     fn compile_all(
@@ -497,7 +498,7 @@ impl ScriptHost {
             let (env, all, st, sg) = (self.env.clone(), slots.clone(), stop.clone(), sig.clone());
             match std::thread::Builder::new()
                 .name("script-completions".into())
-                .spawn(move || completion_thread(env, all, st, sg, reg_tx))
+                .spawn(chibio_cq::logging::inherit(move || completion_thread(env, all, st, sg, reg_tx)))
             {
                 Ok(_) => {
                     let _ = reg_rx.recv();
@@ -1224,31 +1225,34 @@ fn reset_memory(env: &Env, slot: &Slot) {
 }
 
 /// A failed run: the diagnostic "last run failed" on the script's status
-/// (cleared by its next successful run), a `script_error` event and the
-/// alert. The script stays active; nothing is released or reset.
-/// The event is immediate: a failed run changes no state, so it has no
-/// transaction to belong to.
+/// (cleared by its next successful run), a warning in the log (with the
+/// script, handler, message, line and column as fields) and the alert. No
+/// record: a failed run changes no state. The script stays active; nothing
+/// is released or reset.
 fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
     // Texts are cut where they are made (proposal 4.2).
     let mut message = e.message.clone();
     chibio_api::limits::cut_text(&mut message, chibio_api::limits::MAX_EVENT_TEXT / 2);
     let e = &ScriptError { message: message.clone(), ..e.clone() };
     lock(&slot.status).last_error = Some(ScriptErrorInfo {
-        message,
+        message: message.clone(),
         handler: Some(handler.to_string()),
         line: e.line,
         column: e.column,
         at_exp_s: env.timeline.exp_now(),
     });
-    tracing::warn!(script = %slot.info.name, %handler, "handler failed: {e}");
-    env.recorder.event(
-        EventKind::Immediate,
-        &slot.info.name,
-        events::SCRIPT_ERROR,
-        serde_json::json!({
-            "script": slot.info.name, "handler": handler, "error": e.to_string(),
-        }),
+    tracing::warn!(
+        target: super::FAILURE_TARGET,
+        script = %slot.info.name,
+        %handler,
+        // (Not `message`: that is the record's message, `MESSAGE` in the
+        // journal.)
+        error = %message,
+        line = e.line,
+        column = e.column,
+        "handler failed: {e}"
     );
+    env.recorder.alert(format!("script {} error: {e}", slot.info.name));
 }
 
 /// The monitor's verdict on one script thread in `phase` at `now`: why it

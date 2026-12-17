@@ -31,6 +31,26 @@ use crate::adapters::vars::{DeviceFacts, declare_standard};
 use crate::adapters::{AdapterConfig, HealthRegistry, Liveness, RawAdapters};
 use crate::store::{Store, Writer};
 
+/// The failed runs of `script` in a captured log (their messages, without
+/// the "handler failed: " prefix).
+pub(crate) fn script_failures(logs: &chibio_cq::logging::capture::Captured, script: &str) -> Vec<String> {
+    logs.all()
+        .into_iter()
+        .filter(|r| r.target == FAILURE_TARGET && r.field("script") == Some(script))
+        .map(|r| r.message.strip_prefix("handler failed: ").unwrap_or(&r.message).to_string())
+        .collect()
+}
+
+/// The log lines of scripts at `level` or more severe in a captured log:
+/// (script, message).
+pub(crate) fn script_logs(logs: &chibio_cq::logging::capture::Captured, level: tracing::Level) -> Vec<(String, String)> {
+    logs.all()
+        .into_iter()
+        .filter(|r| r.target == chibio_script::LOG_TARGET && r.level <= level)
+        .map(|r| (r.field("script").unwrap_or_default().to_string(), r.message))
+        .collect()
+}
+
 /// Switches every loaded script on (the scripts of a "run": in a joined
 /// reactor they all start inactive).
 pub(super) fn activate_all(host: &ScriptHost) {
@@ -49,6 +69,10 @@ pub(super) struct H {
     pub host: ScriptHost,
     /// What `RuntimeEnv::wedged` was called with (the process would exit).
     pub wedged: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The log of this runtime (its threads inherit the test thread's
+    /// dispatcher): script failures and script log lines.
+    pub logs: chibio_cq::logging::capture::Captured,
+    _log: tracing::dispatcher::DefaultGuard,
 }
 
 pub(super) fn harness() -> H {
@@ -73,6 +97,8 @@ pub(super) fn harness_full(
     wrap: impl FnOnce(Arc<MemoryRecorder>, Arc<dyn Clock>) -> Arc<dyn Recorder>,
     safety: SafetyConfig,
 ) -> H {
+    let (dispatch, logs) = chibio_cq::logging::capture::dispatch();
+    let log_guard = tracing::dispatcher::set_default(&dispatch);
     let clock = VirtualClock::new(EpochMs(1_800_000_000_000));
     clock.set_quiesce_timeout(Duration::from_secs(20));
     let c: Arc<dyn Clock> = clock.clone();
@@ -119,6 +145,8 @@ pub(super) fn harness_full(
         adapters,
         host: ScriptHost::new(env),
         wedged,
+        logs,
+        _log: log_guard,
     }
 }
 
@@ -192,13 +220,14 @@ impl H {
         matches!(self.status(script).state, ScriptState::Idle | ScriptState::InHandler { .. })
     }
 
+    /// The failed runs of `script` (their log lines' messages).
     pub fn errors(&self, script: &str) -> Vec<String> {
-        self.rec
-            .events(chibio_api::data::events::SCRIPT_ERROR)
-            .into_iter()
-            .filter(|(s, _)| s == script)
-            .map(|(_, d)| d["error"].as_str().unwrap_or("").to_string())
-            .collect()
+        script_failures(&self.logs, script)
+    }
+
+    /// The log lines of scripts at `level` or more severe: (script, message).
+    pub fn script_logs(&self, level: tracing::Level) -> Vec<(String, String)> {
+        script_logs(&self.logs, level)
     }
 
     pub fn healthy(&self, script: &str) -> bool {

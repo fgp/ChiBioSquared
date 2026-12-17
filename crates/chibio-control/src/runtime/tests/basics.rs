@@ -367,9 +367,8 @@ fn log_and_no_record_or_wall_clock() {
         h2.run(&[("x", &format!(r#"on(every(60.0), "run"); fn run(info) {{ let v = {call}; }}"#))]);
         assert_eq!(h2.errors("x").len(), 1, "{call}");
     }
-    let logs = h.rec.events(chibio_api::data::events::SCRIPT_LOG);
-    assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0].1["message"], "hello");
+    let logs = h.script_logs(tracing::Level::WARN);
+    assert_eq!(logs, vec![("r".to_string(), "hello".to_string())]);
     assert_eq!(h.rec.runs("r").len(), 1);
 }
 

@@ -4,7 +4,9 @@
 //!
 //! Each test runs itself again as a child (`CHILD` set to what it should
 //! do) whose stderr is a full pipe nobody reads: every blocking write to it
-//! would hang.
+//! would hang. Its log goes to a stalled journal: a datagram socket of its
+//! own that nobody reads, filled up first (as in production, records are
+//! sent without blocking and dropped).
 
 use std::io::Write as _;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -13,9 +15,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "CHIBIO_PANIC_HOOK_CHILD";
+/// Where the child binds its stand-in journal.
+const JOURNAL: &str = "CHIBIO_PANIC_HOOK_JOURNAL";
 
 fn child(what: &str) -> ! {
-    let _log = chibio_cq::logging::init("info");
+    let path = std::path::PathBuf::from(std::env::var_os(JOURNAL).expect("the journal's path"));
+    let journal = std::os::unix::net::UnixDatagram::bind(&path).expect("binding the stand-in journal");
+    // Full: nothing reads it.
+    let tx = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    tx.set_nonblocking(true).unwrap();
+    while tx.send_to(&[b'x'; 1024], &path).is_ok() {}
+    let layer = chibio_cq::logging::StackLayer::journal_at(&path, "panic-hook-test", &[]).unwrap();
+    chibio_cq::logging::init_layer("info", layer);
+    std::mem::forget(journal);
     chibio_hal::panic::install_hook();
     match what {
         "panic" => {
@@ -92,9 +104,11 @@ fn full_pipe() -> (OwnedFd, OwnedFd) {
 /// `limit`.
 fn run_child(name: &str, what: &str, limit: Duration) -> (std::process::ExitStatus, Duration) {
     let (_read_end, write_end) = full_pipe();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--test-threads=1", "--nocapture"])
         .env(CHILD, what)
+        .env(JOURNAL, dir.path().join("journal.sock"))
         .stdout(Stdio::null())
         .stderr(Stdio::from(write_end))
         .spawn()
@@ -140,7 +154,7 @@ fn only_hal_threads_abort() {
     for n in ["hal-safety", "hal-watchdog", "hal-maint", "hal-exec-M0"] {
         assert!(aborts(n), "{n}");
     }
-    for n in ["cq-dispatch", "cq-dispatch-ext", "main", "log-writer", "<unnamed>"] {
+    for n in ["cq-dispatch", "cq-dispatch-ext", "main", "<unnamed>"] {
         assert!(!aborts(n), "{n}");
     }
 }

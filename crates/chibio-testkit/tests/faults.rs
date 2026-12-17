@@ -209,7 +209,7 @@ fn recovers_within(sc: Scenario, dur_min: f64, within_min: f64) -> Scenario {
 
 /// What a whole-device outage makes the standard set log: the thermostat's
 /// `read_temperatures()` fails as a whole and is not caught (W2: one
-/// `script_error` per failed run), the cycle logs its failed measurement.
+/// failure logged per failed run), the cycle logs its failed measurement.
 fn outage_noise(sc: Scenario) -> Scenario {
     sc.allow(script_errors("read_temperatures"))
         .allow(log_errors("measurement failed"))
