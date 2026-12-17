@@ -658,3 +658,9 @@ give-up after 10) free bars as well as before; any side effects (false
 wiggles, give-ups, script errors); which idle level avoids still-looking
 starts. The RPC session runs a simulated 8-reactor experiment on the device
 in parallel (about half the CPU for 70 min, no hardware access).
+
+**23:31 JST: M3 and M7 to 37 °C** (user: does the temperature change
+anything?); M0 stays at 26.5 °C. Heat-up at duty 1.0 for about 5 min
+(26.8 → 34.3 °C), then the thermostat backed off (duty 0.2–0.3) and crept
+up to 36.9–37.0 °C by 23:50 without overshoot. The monitor stayed at rest
+throughout (belief 9·10⁻⁸, no wiggles). The watcher's cut-off is now 38.5 °C.
