@@ -30,10 +30,9 @@ fn holder(secs: f64) -> String {
 }
 
 fn warnings(h: &H, script: &str) -> usize {
-    h.rec
-        .events(chibio_api::data::events::SCRIPT_LOG)
+    h.script_logs(tracing::Level::WARN)
         .iter()
-        .filter(|(s, d)| s == script && d["message"].as_str().unwrap_or("").contains("has expired"))
+        .filter(|(s, m)| s == script && m.contains("has expired"))
         .count()
 }
 

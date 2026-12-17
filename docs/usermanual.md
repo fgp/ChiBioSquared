@@ -1027,6 +1027,14 @@ section 8.4.
 The services log to journald (the web interface shows it on its Log page, section 2.13): `journalctl -u chibiosq` (the whole
 control stack: supervisor, HAL, datalogger, reactors and manager),
 `journalctl -u chibiosq-web`.
+Every line carries fields to filter by: a reactor's lines carry its
+device (`journalctl -u chibiosq DEVICE=<id>`), a script's lines its name
+(`journalctl -u chibiosq SCRIPT=thermostat`). The scripts' warnings and
+errors (`log_warn`, `log_error`) and their failed runs are only here, not
+in the experiment's data: `journalctl -u chibiosq TARGET=script -p
+warning` shows the scripts' warnings and errors, `journalctl -u chibiosq
+TARGET=script_failure` the failed runs (a failed run also shows on the
+script's status and as an alert in the web UI).
 Each unit has a log rate limit (`LogRateLimitIntervalSec`,
 `LogRateLimitBurst` in the unit file): beyond 1000 lines a minute journald
 drops lines and logs how many it dropped. This needs no setup.

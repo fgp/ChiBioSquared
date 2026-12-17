@@ -335,7 +335,7 @@ enum ReactorCmd {
         /// Only these record kinds (sample, event); repeatable.
         #[arg(long)]
         kind: Vec<String>,
-        /// Only these events (script_error, ...); repeatable.
+        /// Only these events (script_deactivated, ...); repeatable.
         #[arg(long)]
         event: Vec<String>,
         /// Only records of these sources (a script, runtime, manual, hal);

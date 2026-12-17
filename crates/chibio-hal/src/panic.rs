@@ -6,20 +6,23 @@
 //! watchdog toggling and so removes power from the reactors.
 //!
 //! The abort comes before any write that can block. The panic is logged
-//! through `tracing`, whose writer never blocks (`chibio_cq::logging`);
-//! the standard hook and a direct line on stderr are not used for HAL
-//! threads, because with a stalled log reader (journald) they block, and a
-//! `hal-safety` blocked in its panic hook would leave the watchdog toggling
-//! with no TTL, lease or pump expiry running. The log writer gets
-//! [`LOG_GRACE`] to write the line; if it can't, the line is lost.
+//! through `tracing`, which sends it to the journal without blocking
+//! (`chibio_cq::logging`: one datagram, `MSG_DONTWAIT`; dropped if the
+//! journal is full); the standard hook and a direct line on stderr are not
+//! used for HAL threads, because with a stalled log reader they block, and
+//! a `hal-safety` blocked in its panic hook would leave the watchdog
+//! toggling with no TTL, lease or pump expiry running. (Without a journal,
+//! in dev runs and tests, the line is written to stderr synchronously.)
+//! Then the hook waits [`LOG_GRACE`] and aborts.
 //!
 //! Panics in other threads (RPC handlers, which the RPC layer catches per
 //! request) go to the standard hook as before.
 
 use std::time::Duration;
 
-/// How long a panicking HAL thread waits before it aborts, so the log
-/// writer can write the panic's line. A sleep, not a write: bounded
+/// How long a panicking HAL thread waits before it aborts (the panic's
+/// line is sent already; a short grace for the rest of the process's
+/// lines). A sleep, not a write: bounded
 /// whatever the log reader does.
 pub const LOG_GRACE: Duration = Duration::from_millis(100);
 

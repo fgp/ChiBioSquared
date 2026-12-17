@@ -76,6 +76,50 @@ pub struct ObsRecord {
     pub record: Record,
 }
 
+/// A line of the log of the system under test: in-process the captured
+/// `tracing` records of the rig's coordinators, in a process stack the
+/// processes' text log lines (`chibio_cq::logging`, the fallback without
+/// a journal). Scripts' failed runs and log lines are only here (no
+/// records).
+#[derive(Clone, Debug)]
+pub struct ObsLog {
+    /// Rig time of the observation that first saw the line.
+    pub t: f64,
+    /// The reactor (from the line's `device` field); `None` in-process
+    /// (one log for all reactors) and for lines of other processes.
+    pub reactor: Option<usize>,
+    pub level: tracing::Level,
+    pub target: String,
+    pub fields: Vec<(String, String)>,
+    pub message: String,
+}
+
+impl ObsLog {
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The script the line is about (field `script`).
+    pub fn script(&self) -> Option<&str> {
+        self.field("script")
+    }
+
+    /// A failed handler run of a script (`chibio_control::runtime::FAILURE_TARGET`).
+    pub fn is_script_failure(&self) -> bool {
+        self.target == chibio_control::runtime::FAILURE_TARGET
+    }
+
+    /// A script's own log line (`log`, `log_warn`, `log_error`).
+    pub fn is_script_log(&self) -> bool {
+        self.target == chibio_script::LOG_TARGET
+    }
+
+    /// A script's `log_error` line.
+    pub fn is_script_error_log(&self) -> bool {
+        self.is_script_log() && self.level == tracing::Level::ERROR
+    }
+}
+
 /// One reactor at one observation.
 #[derive(Clone, Debug)]
 pub struct ReactorObs {
@@ -111,6 +155,8 @@ pub struct Observation {
     pub shots: Vec<ShotTrace>,
     pub hal: Option<HalHealth>,
     pub process: Option<ProcessObs>,
+    /// Log lines since the previous observation (INFO and more severe).
+    pub new_logs: Vec<ObsLog>,
 }
 
 /// Script events that are not records themselves but can be derived from
@@ -137,6 +183,8 @@ pub struct CondCtx<'a> {
     pub obs: &'a Observation,
     /// All records so far (rig time).
     pub log: &'a [ObsRecord],
+    /// All log lines so far.
+    pub logs: &'a [ObsLog],
     /// Event conditions look at records with `since < t <= obs.t`.
     pub since: f64,
     /// The reactor the condition is bound to (`Cond::on`).

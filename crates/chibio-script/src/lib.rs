@@ -40,6 +40,11 @@ use chibio_api::vars::{Owner, Value};
 use chibio_clock::Clock;
 
 pub use engine::{Declarations, EventSpec, Lifecycle};
+
+/// The `tracing` target of a script's `log`, `log_warn` and `log_error`
+/// lines (field `script`). They go to the process log (the journal) only:
+/// `journalctl TARGET=script SCRIPT=<name>`.
+pub const LOG_TARGET: &str = "script";
 pub use inspect::{Inspector, ScriptInfo};
 
 /// Limits and deadlines (docs/controlscripts.md, "Limits, deadlines and failures").
@@ -98,9 +103,6 @@ pub trait Vars: Send + Sync {
     fn owner_of(&self, ns: &str) -> Option<Owner>;
 }
 
-/// Where a script's event records go: `(source, event, data)`.
-pub type EventSink = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
-
 /// Everything a script's engine needs from its surroundings (shared by the
 /// scripts of one host).
 pub struct ScriptEnv {
@@ -110,9 +112,6 @@ pub struct ScriptEnv {
     /// Measurements and timed actions are possible (`false`: they fail with
     /// a script error).
     pub hardware: bool,
-    /// An event record of a script (source, event, data): its warnings and
-    /// errors (`script_log`).
-    pub events: EventSink,
     /// Registers further native functions on every engine (the reactor's
     /// tests: `test_block`).
     pub extend: Option<fn(&mut rhai::Engine, &Arc<engine::ScriptCtx>)>,
@@ -131,7 +130,6 @@ impl ScriptEnv {
             limits,
             vars,
             hardware: false,
-            events: Arc::new(|_, _, _| {}),
             extend: None,
             throttle: None,
         }

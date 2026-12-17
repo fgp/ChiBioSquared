@@ -873,9 +873,9 @@ them like its keys. The call site states the kind (the reactor infers
 nothing either). Transactional is only what is part of a successful
 handler run's state change: today a script switching itself off
 (`deactivate()`); a run that sent one always ends with a checkpoint,
-also without a key change. Everything else is immediate, including a
-script's `log` lines and its `script_error` (a failed run changes no
-state); `emit` makes no records.
+also without a key change. Everything else is immediate. A script's
+`log` lines and its failed runs make no records (they go to the
+journal only; a failed run changes no state); `emit` makes no records.
 
 **A new connection of a name that still has one** (a thread that
 reconnects while its old connection still has unread messages): the
@@ -1942,7 +1942,7 @@ All below the kernel's interrupt threads (50). The limit in all three
 (`rt::init_realtime`, early in `main`): `rt::Budget::KILL` (soft = hard
 = 1 s, no handler) in the HAL and the supervisor, `rt::Budget::THROTTLE`
 (soft 50 ms with the throttle handler, hard 1 s) in a reactor. The
-supervisor's `api` lane, a reactor's `lifecycle` lane, `sup-publish`, `sup-time`, the log writer and the pipe watcher
+supervisor's `api` lane, a reactor's `lifecycle` lane, `sup-publish`, `sup-time` and the pipe watcher
 run `SCHED_OTHER` nice 0; the datalogger
 and the manager are `SCHED_OTHER` nice 0 in sessions (autogroups) of
 their own. Real-time threads use `SCHED_RESET_ON_FORK`, so nothing

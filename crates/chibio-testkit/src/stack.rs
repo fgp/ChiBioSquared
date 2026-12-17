@@ -250,6 +250,9 @@ pub struct StackRig {
     trace: Vec<Sample>,
     last_obs_t: f64,
     all_records: Vec<ObsRecord>,
+    /// How far each supervisor log has been read (bytes, up to the last
+    /// complete line).
+    log_read: BTreeMap<PathBuf, u64>,
     actions: Vec<(f64, String)>,
     activated: BTreeMap<String, f64>,
     hooks: Vec<Hook>,
@@ -457,6 +460,7 @@ impl StackRig {
             trace: Vec::new(),
             last_obs_t: 0.0,
             all_records: Vec::new(),
+            log_read: BTreeMap::new(),
             actions: Vec::new(),
             activated: BTreeMap::new(),
             hooks: Vec::new(),
@@ -575,10 +579,19 @@ impl StackRig {
 
     fn spawn_supervisor(&mut self) -> Result<(), RigError> {
         self.starts += 1;
-        let log = std::fs::File::create(self.log_dir.join(format!("supervisor-{}.log", self.starts))).map_err(|e| err("log", e))?;
+        // Appending: the supervisor and its children write the same file;
+        // each line goes on at the end.
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_dir.join(format!("supervisor-{}.log", self.starts)))
+            .map_err(|e| err("log", e))?;
         let mut cmd = Command::new(bin_dir().join("chibio-supervisor"));
         cmd.args(self.supervisor_args())
             .env("RUST_LOG", "info")
+            // Text lines into the log file, never the journal (the file is
+            // not the journal's stream anyway).
+            .env_remove("JOURNAL_STREAM")
             // The rig reads the records from the database: commit often
             // (inherited by the supervisor's datalogger child).
             .env("CHIBIO_COMMIT_INTERVAL", "1")
@@ -1009,6 +1022,49 @@ impl StackRig {
                 let lines: Vec<&str> = s.lines().collect();
                 let tail = lines[lines.len().saturating_sub(120)..].join("\n");
                 out.push((p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), tail));
+            }
+        }
+        out
+    }
+
+    /// The log lines the stack's processes wrote since the last call (the
+    /// supervisor's log files, which its children share; INFO and more
+    /// severe), stamped `t`.
+    fn read_new_logs(&mut self, t: f64) -> Vec<crate::observe::ObsLog> {
+        use std::io::{Read as _, Seek as _};
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&self.log_dir) else {
+            return out;
+        };
+        let mut files: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("supervisor-")))
+            .collect();
+        files.sort();
+        for p in files {
+            let from = self.log_read.get(&p).copied().unwrap_or(0);
+            let Ok(mut f) = std::fs::File::open(&p) else { continue };
+            let mut buf = Vec::new();
+            if f.seek(std::io::SeekFrom::Start(from)).is_err() || f.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            // Complete lines only; a line being written is read next time.
+            let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { continue };
+            self.log_read.insert(p, from + end as u64 + 1);
+            for l in chibio_cq::logging::parse_text(&String::from_utf8_lossy(&buf[..end + 1])) {
+                if l.level > tracing::Level::INFO {
+                    continue;
+                }
+                let reactor = l.field("device").and_then(|d| self.devices.iter().position(|x| x.as_str() == d));
+                out.push(crate::observe::ObsLog {
+                    t,
+                    reactor,
+                    level: l.level,
+                    target: l.target,
+                    fields: l.fields,
+                    message: l.message,
+                });
             }
         }
         out
@@ -1462,7 +1518,8 @@ impl Rig for StackRig {
                 self.all_records.retain(|r| r.t >= cut);
             }
         }
-        Ok(Observation { t, reactors, new_records, shots: Vec::new(), hal: health, process: Some(process) })
+        let new_logs = self.read_new_logs(t);
+        Ok(Observation { t, reactors, new_records, shots: Vec::new(), hal: health, process: Some(process), new_logs })
     }
 
     fn process_logs(&self) -> Vec<(String, String)> {

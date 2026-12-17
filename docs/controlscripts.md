@@ -851,8 +851,8 @@ whole reactor process dies in the meantime. This is what replaces
 
 | Function | Notes |
 |---|---|
-| `log(msg)` | a line in the reactor process's log |
-| `log_warn(msg)`, `log_error(msg)` | the same, and a `script_log` event in the experiment's records. Not transactional: written at once, also by a run that fails afterwards |
+| `log(msg)` | a line in the reactor process's log (the journal: `journalctl -u chibiosq SCRIPT=<name>`) |
+| `log_warn(msg)`, `log_error(msg)` | the same, at level warning or error. Only in the log, not in the experiment's records. Written at once, also by a run that fails afterwards |
 | `print(x)`, `debug(x)` | like `log` |
 
 Pass a string to `log`: `log(x)` with a *number* is Rhai's logarithm.
@@ -1006,9 +1006,12 @@ the software is not upgraded during an experiment.
 
 **A failed run.** Any error in a handler (a Rhai error, a `throw`, a
 rejected write) and a run over its limit of time or operations end that run
-and discard its effects. The runtime writes a `script_error` event with the
-handler, the message and the line, and raises an alert that the UI shows.
-The event that triggered the run is consumed.
+and discard its effects. The runtime logs the failure (a warning in the
+reactor process's log with the script, handler, error message, line and column;
+`journalctl -u chibiosq TARGET=script_failure`), sets the script's "last
+run failed" status and raises an alert that the UI shows. It writes no
+record: a failed run changes no state. The event that triggered the run is
+consumed.
 
 **A failure is only a diagnostic.** There is no permanent failed state. The
 script's status carries a "last run failed" indication with the message
@@ -1034,7 +1037,7 @@ unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot
 be recovered in this process (a thread cannot be killed), so the reactor
 process restarts itself, committing its transactions first:
 
-1. the failure is reported (`script_error`, alert; the message says the
+1. the failure is reported (log, status, alert; the message says the
    script is wedged);
 2. the process **saves**: the records and events, and a forced checkpoint
    (the active set, each script's last committed `state` and `persist`,
@@ -1893,7 +1896,7 @@ state of each script with its last error, the script's exported variables
 and the alerts. The options come after the file name; `chibioctl script
 test` passes them on to `chibio-script-test`, installed next to
 `chibioctl` (its `--help` lists them; the global `chibioctl --json` is not
-passed on). The exit code is 1 if any run failed (`script_error`), if a script's last
+passed on). It also prints the scripts' log lines and failed runs. The exit code is 1 if any run failed, if a script's last
 run was still failed at the end, or if the simulation stalled.
 
 Every script is activated at the start, and the vial is blank. With the

@@ -103,9 +103,6 @@ pub mod events {
     /// Resumed after a restart (`data`: checkpoint_seq, data_seq, gap_s or
     /// null if unconfirmed).
     pub const RESUME: &str = "resume";
-    /// A handler run failed, or a wedged script was restarted (`data`:
-    /// script, handler, error). Raises an alert; the script stays active.
-    pub const SCRIPT_ERROR: &str = "script_error";
     /// A restored `state` field is no longer declared and was dropped
     /// (`data`: script, field).
     pub const STATE_FIELD_DROPPED: &str = "state_field_dropped";
@@ -130,9 +127,6 @@ pub mod events {
     pub const HEATER_UNLOCKED: &str = "heater_unlocked";
     /// A variable was written through the API (`data`: name, value, old).
     pub const VARIABLE_SET: &str = "variable_set";
-    /// A script `log(...)` at level warn or error (`data`: script, level,
-    /// message). Info logs go to the process log only.
-    pub const SCRIPT_LOG: &str = "script_log";
     /// Stands in for a record the database cannot store (a non-finite
     /// number), with the same `seq` (`data`: error).
     pub const RECORD_DROPPED: &str = "record_dropped";
@@ -276,12 +270,12 @@ mod tests {
         assert_eq!(serde_json::from_value::<Record>(j).unwrap(), r);
 
         let e = Record {
-            body: RecordBody::Event { event: events::SCRIPT_ERROR.into(), data: serde_json::json!({"script": "light"}) },
+            body: RecordBody::Event { event: events::SCRIPT_DEACTIVATED.into(), data: serde_json::json!({"script": "light"}) },
             ..r.clone()
         };
         let j = serde_json::to_value(&e).unwrap();
         assert_eq!(j["kind"], "event");
-        assert_eq!(j["event"], "script_error");
+        assert_eq!(j["event"], "script_deactivated");
         assert_eq!(serde_json::from_value::<Record>(j).unwrap(), e);
     }
 

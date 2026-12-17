@@ -73,7 +73,7 @@ fn big_entry() -> Entry {
 fn big_event() -> EventRecord {
     EventRecord {
         source: "s".repeat(32),
-        event: "script_error".to_string(),
+        event: "device_unavailable".to_string(),
         data: serde_json::json!({
             "script": "a".repeat(32),
             "handler": "h".repeat(32),

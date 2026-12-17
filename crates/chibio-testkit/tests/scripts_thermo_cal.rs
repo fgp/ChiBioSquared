@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use chibio_api::backend::TempSensor;
 use chibio_api::control::ReactorControl;
-use chibio_api::data::RecordBody;
 use chibio_api::vars::Value;
 use chibio_control::coordinator::Coordinator;
 use chibio_testkit::*;
@@ -113,14 +112,10 @@ fn go(sc: &Scenario, mut rig: InProcRig) -> ScenarioResult {
 }
 
 fn warn_logs(cx: &CondCtx<'_>, script: &str) -> Vec<String> {
-    cx.log
+    cx.logs
         .iter()
-        .filter_map(|o| match &o.record.body {
-            RecordBody::Event { event, data } if event == "script_log" && data["script"] == script && data["level"] == "warn" => {
-                Some(data["message"].as_str().unwrap_or_default().to_string())
-            }
-            _ => None,
-        })
+        .filter(|l| l.is_script_log() && l.script() == Some(script) && l.level == tracing::Level::WARN)
+        .map(|l| l.message.clone())
         .collect()
 }
 

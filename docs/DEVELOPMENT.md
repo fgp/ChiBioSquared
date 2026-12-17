@@ -194,8 +194,9 @@ refuse to start), `--socket-dir` (else `$CHIBIO_SOCKET_DIR`, else
 `/tmp/chibio`), `--log-level` / `RUST_LOG`. Sim only: `--sim-reactors
 M0,M2` (optionally `M0=<device-id>`), `--sim-seed`, `--sim-initial-temp`,
 `--sim-initial-od` (default 0), `--sim-doubling-time`, `--sim-nominal-latency`,
-`--sim-watchdog-powers-reactors`. Logs go to stderr
-(journald); the active safety limits are logged at start. The socket
+`--sim-watchdog-powers-reactors`. Logs go to journald when stderr is
+the journal (a systemd service), else as text lines to stderr (see
+"Reading the logs" below); the active safety limits are logged at start. The socket
 `<dir>/hal.sock` appears only once the HAL is ready (watchdog running, boot
 wait done, initial scan done).
 
@@ -397,6 +398,35 @@ Options: `--listen` (else `$CHIBIO_LISTEN`, else `0.0.0.0:5000`),
 `--socket-dir` (else `$CHIBIO_SOCKET_DIR`, else `/tmp/chibio`), `--web-root`
 (serve the frontend from this directory instead of the copy embedded at
 build time); log filter in `RUST_LOG`.
+
+## Reading the logs
+
+The stack's processes log through `chibio_cq::logging` (docs/design.md,
+"Logging"). Under systemd (stderr is the journal) every record goes to
+journald with its fields, so filter by field:
+
+```
+journalctl -u chibiosq                                  # the whole stack
+journalctl -u chibiosq SYSLOG_IDENTIFIER=chibio-hal     # one process
+journalctl -u chibiosq DEVICE=<id>                      # one reactor process
+journalctl -u chibiosq SCRIPT=thermostat DEVICE=<id>    # one script there
+journalctl -u chibiosq TARGET=script_failure            # failed script runs
+journalctl -u chibiosq TARGET=script -p warning         # scripts' log_warn / log_error
+journalctl -u chibiosq -o verbose                       # all fields of each record
+```
+
+Scripts' log lines and failed runs are in the journal only (no records
+in the experiment's data). Started by hand or by a test (no journal),
+the processes write text lines to stderr instead, with the fields in
+braces:
+
+```
+2026-12-17T10:00:00.123456Z  WARN chibio-reactor script_failure{device=M0 script=od handler=tick error=boom line=3 column=5}: handler failed: boom (line 3, column 5)
+```
+
+The testkit's process stacks keep these in their log files
+(`logs/<scenario>/supervisor-<n>.log`; the testkit reads them back with
+`chibio_cq::logging::parse_text`).
 
 ## Inspecting experiment data
 

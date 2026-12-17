@@ -150,6 +150,10 @@ pub(super) struct Rig {
     pub ds: Arc<Datalogger>,
     pub server: Option<chibio_cq::Server>,
     pub sock_dir: std::path::PathBuf,
+    /// The log of this rig's coordinators (their threads inherit the test
+    /// thread's dispatcher).
+    pub logs: chibio_cq::logging::capture::Captured,
+    _log: tracing::dispatcher::DefaultGuard,
 }
 
 impl Rig {
@@ -167,6 +171,8 @@ impl Rig {
     }
 
     fn build(poll: Duration, library: &std::path::Path) -> Rig {
+        let (dispatch, logs) = chibio_cq::logging::capture::dispatch();
+        let log_guard = tracing::dispatcher::set_default(&dispatch);
         let clock = VirtualClock::new(T0);
         clock.set_quiesce_timeout(Duration::from_secs(60));
         let c: Arc<dyn Clock> = clock.clone();
@@ -205,6 +211,8 @@ impl Rig {
         let sock_dir = dir.path().join("sock");
         let (ds, server) = serve_datalogger(&clock, dir.path(), &sock_dir, &exp.folder);
         Rig {
+            logs,
+            _log: log_guard,
             ds,
             server: Some(server),
             sock_dir,
@@ -455,6 +463,26 @@ pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainV
 
 /// Every record of the run: the coordinator's view is sent with a
 /// checkpoint and everything is committed first.
+/// The failed handler runs in a rig's log: (script, message).
+pub(super) fn failures(rig: &Rig) -> Vec<(String, String)> {
+    rig.logs
+        .all()
+        .into_iter()
+        .filter(|r| r.target == crate::runtime::FAILURE_TARGET)
+        .map(|r| (r.field("script").unwrap_or_default().to_string(), r.message))
+        .collect()
+}
+
+/// The scripts' warnings and error logs in a rig's log: (script, message).
+pub(super) fn script_warnings(rig: &Rig) -> Vec<(String, String)> {
+    rig.logs
+        .all()
+        .into_iter()
+        .filter(|r| r.target == chibio_script::LOG_TARGET && r.level <= tracing::Level::WARN)
+        .map(|r| (r.field("script").unwrap_or_default().to_string(), r.message))
+        .collect()
+}
+
 pub(super) fn all_records(rig: &Rig, c: &Coordinator) -> Vec<Record> {
     c.send_view();
     db_records(rig)

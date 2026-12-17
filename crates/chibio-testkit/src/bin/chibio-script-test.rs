@@ -1,9 +1,9 @@
 //! `chibio-script-test <file> --sim <duration>` (also `chibioctl script
 //! test …`): runs a script on the in-process simulator ([`InProcRig`]: the
 //! simulated HAL, a coordinator, the datalogger, on a virtual clock; no
-//! hardware, no other process, no real waiting) and prints its records and
-//! failures. Exit code 1 if a run failed, a script error was recorded or the
-//! simulation stalled.
+//! hardware, no other process, no real waiting) and prints its records, the
+//! scripts' log lines and failures. Exit code 1 if a run failed (in the
+//! log, or still at the end) or the simulation stalled.
 //!
 //! The whole reactor runtime is used, with the default safety limits and a
 //! trusted clock, so what passes here behaves the same in a real run on the
@@ -205,6 +205,12 @@ fn run(o: Options) -> Result<bool> {
     let status = coord.status()?;
     let vars = coord.variables()?;
     let records = rig.records_after(0, 0);
+    // The scripts' log lines (log, log_warn, log_error) and failed runs.
+    let log: Vec<_> = rig
+        .logs()
+        .into_iter()
+        .filter(|r| r.target == chibio_script::LOG_TARGET || r.target == chibio_control::runtime::FAILURE_TARGET)
+        .collect();
     drop(coord);
     drop(rig);
 
@@ -225,6 +231,12 @@ fn run(o: Options) -> Result<bool> {
             "stalled": stalled,
             "records": shown,
             "record_count": records.len(),
+            "log": log.iter().map(|r| serde_json::json!({
+                "level": r.level.to_string(),
+                "failure": r.target == chibio_control::runtime::FAILURE_TARGET,
+                "fields": r.fields.iter().cloned().collect::<BTreeMap<String, String>>(),
+                "message": r.message,
+            })).collect::<Vec<_>>(),
             "scripts": status.scripts,
             "last_run_failed": failed,
             "variables": exported,
@@ -242,6 +254,10 @@ fn run(o: Options) -> Result<bool> {
         );
         for r in shown {
             println!("{}", record_line(r));
+        }
+        println!("--- log ({} lines) ---", log.len());
+        for r in &log {
+            println!("{:>5} {}: {}", r.level, r.field("script").unwrap_or("?"), r.message);
         }
         println!("--- scripts ---");
         for s in &status.scripts {
@@ -261,7 +277,6 @@ fn run(o: Options) -> Result<bool> {
             println!("alert: {a}");
         }
     }
-    let script_errors =
-        records.iter().any(|r| matches!(&r.body, RecordBody::Event { event, .. } if event == "script_error"));
-    Ok(failed.is_empty() && !stalled && !script_errors)
+    let run_failed = log.iter().any(|r| r.target == chibio_control::runtime::FAILURE_TARGET);
+    Ok(failed.is_empty() && !stalled && !run_failed)
 }

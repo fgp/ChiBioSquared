@@ -140,8 +140,9 @@ the clients.
 |---|---|---|---|
 | `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `mono_ns`: the monotonic time all processes of a boot read alike), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs`, `boot_id` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, the data-stream types (keys, entries, batches, records, `watch`), the message bounds (`limits`), `ClockTrust`. No implementations | clock |
-| `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the non-blocking log writer, the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
+| `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the logging (to journald, without blocking; `logging`), the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
 | `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; `logs` (the journal through `journalctl`); offline mode; the generated async and blocking tarpc clients; `storage` (experiment folders and metadata, the pointer, CSV export) | api, cq, datalogger (the database's write side, for the experiment metadata), script, store-read |
+| `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`, `chibio-hal-diag`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
 | `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, the scripts' copies, downsampled history | api, clock |
@@ -1165,7 +1166,8 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
 | a script thread without progress (waiting for the HAL to start a run's timed actions does not count) | 30 s (`Limits::stall`) | the script is wedged: the process saves and restarts |
 
-A failed run is only a diagnostic: `script_error` and an alert are written,
+A failed run is only a diagnostic: it is logged (target `script_failure`,
+no record) and an alert is raised,
 the status shows "last run failed" until the next successful run, and the
 script stays active (ownership, outputs, memory and timers are untouched;
 nothing is counted; nothing survives a restart). A **monitor thread**
@@ -1228,7 +1230,8 @@ start cannot be activated. The
 heater-lock alert disappears when the heater unlocks; the others stay until
 newer ones push them out. Alerts are a convenience for display; the
 authoritative trace of the same events is in the event records
-(`script_error`, `device_unavailable`, `heater_locked`, …).
+(`device_unavailable`, `heater_locked`, …), and for a script's failed
+runs in the process log (the journal).
 
 ### 6.9 Shutdown
 
@@ -1266,17 +1269,17 @@ and metadata) is dropped from the stream with a warning. An entry without a
 value removes the key (a timer that fired, a script that left). Each entry
 carries the store's version of its write; the datalogger keeps the newest
 per key, so the order in which different threads' entries arrive does not
-matter. Events (`script_error`, `resume`, ...) travel separately, without
+matter. Events (`resume`, `script_deactivated`, ...) travel separately, without
 number or time, each marked *immediate* or *transactional* by its sender:
 every call site states the kind (the runtime's `EventKind`); neither the
 reactor nor the datalogger infers it. An event is transactional only if
 it is part of a successful handler run's state change: today only a script
 switching itself off (`deactivate()`, `script_deactivated` with `by:
 self`). The datalogger takes it at that run's checkpoint, which the run's
-end always makes (7.6). All others are immediate: a script's `log` lines
-(`script_log`), its `script_error` (a failed run changes no state), and the
-coordinator's, manual, lifecycle, the runtime monitor's and HAL events.
-(`emit` makes no records.)
+end always makes (7.6). All others are immediate: the coordinator's,
+manual, lifecycle, the runtime monitor's and HAL events. A script's log
+lines and its failed runs make no records: they go to the process log
+only ("Logging" in section 11). (`emit` makes no records either.)
 
 **Every thread sends for itself**, on its own connection to the datalogger
 (client name `reactor-<device>/<thread>`), one way and non-blocking, with
@@ -1657,8 +1660,6 @@ Scripts cannot write rows of their own.
 | `joined` | runtime | the first start; `data`: script names with hashes |
 | `resume` | runtime | resumed after a restart; `data`: the segment |
 | `script_activated`, `script_deactivated` | runtime | `data`: script, by whom |
-| `script_error` | the script | a handler run failed, or a wedged script was restarted |
-| `script_log` | the script | `log()` at level warn or error |
 | `state_field_dropped` | runtime | a restored `state` field is no longer declared |
 | `ownership_changed` | runtime | a raw resource changed owner |
 | `variable_set` | manual | a variable was written through `set_value` |
@@ -2415,9 +2416,9 @@ confirms.
 
 | Process | Threads |
 |---|---|
-| `chibio-hal` | `cq-dispatch` (the stack's listener) and `cq-dispatch-ext` (the manager's); `hal-exec-Mx` (one per slot: runs that slot's jobs in order); `hal-safety` (expiry of leases and TTLs, ends of pump runs and pulses, spin-up steps; never touches the bus); `hal-maint` (bus recovery, re-probes, re-initialisation); `hal-watchdog`; the pipe watcher; the log writer. Details: [hal.md](hal.md), "Threads, executor and locking" |
-| `chibio-reactor` | `cq-dispatch`, `cq-dispatch-ext`; the lanes `cq-lane-api`, `cq-lane-lifecycle`, `cq-lane-measure`; `coordinator` (maintenance and the data stream's full state); `adapters`; `script:<name>` (one per active script); `measure:<name>` (one per measurement in progress); `script-monitor`; `script-completions`; `shutdown`, `release` and `wedge-save` (the bounded exits); the pipe watcher; the log writer. No tokio, no SQLite |
-| `chibio-supervisor` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-api`; `sup-hal`, `sup-datalogger`, `sup-manager` (spawn, poll and respawn that child); `sup-scan` (scans, device list, new reactor processes); `sup-r<n>-<id>` (one per reactor process: spawn, `force_release`, ping, respawn; `n` counts the devices seen, the id is cut from the front to fit Linux's 15 bytes); `sup-presence` (presence notices to the manager); `sup-publish` (the system state to the datalogger); `sup-time` (clock trust every 2 s, the newest commit time every 60 s from the database files' modification times); the pipe watcher; the log writer. No tokio, no SQLite |
+| `chibio-hal` | `cq-dispatch` (the stack's listener) and `cq-dispatch-ext` (the manager's); `hal-exec-Mx` (one per slot: runs that slot's jobs in order); `hal-safety` (expiry of leases and TTLs, ends of pump runs and pulses, spin-up steps; never touches the bus); `hal-maint` (bus recovery, re-probes, re-initialisation); `hal-watchdog`; the pipe watcher. Details: [hal.md](hal.md), "Threads, executor and locking" |
+| `chibio-reactor` | `cq-dispatch`, `cq-dispatch-ext`; the lanes `cq-lane-api`, `cq-lane-lifecycle`, `cq-lane-measure`; `coordinator` (maintenance and the data stream's full state); `adapters`; `script:<name>` (one per active script); `measure:<name>` (one per measurement in progress); `script-monitor`; `script-completions`; `shutdown`, `release` and `wedge-save` (the bounded exits); the pipe watcher. No tokio, no SQLite |
+| `chibio-supervisor` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-api`; `sup-hal`, `sup-datalogger`, `sup-manager` (spawn, poll and respawn that child); `sup-scan` (scans, device list, new reactor processes); `sup-r<n>-<id>` (one per reactor process: spawn, `force_release`, ping, respawn; `n` counts the devices seen, the id is cut from the front to fit Linux's 15 bytes); `sup-presence` (presence notices to the manager); `sup-publish` (the system state to the datalogger); `sup-time` (clock trust every 2 s, the newest commit time every 60 s from the database files' modification times); the pipe watcher. No tokio, no SQLite |
 | `chibio-datalogger` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-store` (`flush`, `open_experiment`, `close_experiment`); `ds-committer` (commits at the interval and at commit checkpoints, the WAL checkpoints); `ds-shutdown-writer`; the pipe watcher. No tokio |
 | `chibio-manager` | a tokio runtime (`manager-rt`, 2 workers; a blocking pool for SQLite and `query`); `cq-dispatch` (presence notices, `ping`); `manager-live` (the datalogger subscription); `manager-presence-ping`; the pipe watcher |
 | `chibio-web` | one tokio runtime: request handlers, per stream connection a `watch_next` loop and a keep-alive task |
@@ -2620,7 +2621,7 @@ How they fit together:
 
 | Event | Effect on hardware | Effect on the experiment | Recovery |
 |---|---|---|---|
-| A script throws, or exceeds a limit | none: the script stays active and keeps the outputs of its last good run | the run's effects are discarded; the script is invoked again at its next event; other scripts continue | `script_error` record and alert; "last run failed" on the status until the next good run |
+| A script throws, or exceeds a limit | none: the script stays active and keeps the outputs of its last good run | the run's effects are discarded; the script is invoked again at its next event; other scripts continue | a warning in the log (no record) and an alert; "last run failed" on the status until the next good run |
 | A script hangs | its outputs go off when the monitor finds it wedged (30 s stall, then the lease and TTL) | other scripts continue | the reactor process sends a commit checkpoint and restarts itself; the manager joins and resumes it from the stored state |
 | A reactor process crashes | its outputs go off: at the latest by lease (30 s) and heater TTL, in practice at the respawn about 1 s later (`force_release`); HAL-timed pump runs end on time | only each thread's updates after its last checkpoint are lost (about 1 s; the datalogger commits the last consistent state when the connections end); other reactors are not affected; manual sessions end | the supervisor respawns it and sends a presence notice; the manager flushes, joins and resumes it from the stored state with a new time segment, and the reactor re-applies the outputs |
 | A reactor process hangs | outputs stay as long as its adapter thread still renews them; otherwise off by lease and TTL | — | the supervisor's ping fails 6 times: SIGTERM, then SIGKILL, then as above |
@@ -2669,7 +2670,7 @@ guards the hardware.
   thread wait (an outside request may so be handled in front of a
   reactor's; the handlers are short and wait for nothing). The
   supervisor's `api` lane, a reactor's `lifecycle` lane, `sup-publish`,
-  `sup-time`, the log writer and the pipe watcher are
+  `sup-time` and the pipe watcher are
   `SCHED_OTHER`, nice 0; the datalogger and the manager are
   `SCHED_OTHER` in sessions (autogroups) of their own. Real-time threads
   use `SCHED_RESET_ON_FORK`, so nothing inherits a real-time priority.
@@ -2723,9 +2724,9 @@ guards the hardware.
   freely. This is defence in depth: with mimalloc and the limit an
   allocation cannot livelock.
 * **No priority inversion on the control path.** Real-time processes
-  wait only on real-time processes there; they log through the
-  non-blocking `tracing` writer, which drops lines when its buffer is
-  full; and everything a reactor sends to the datalogger is one-way and
+  wait only on real-time processes there; they log without blocking
+  (each thread sends its records to journald itself, see "Logging"
+  below); and everything a reactor sends to the datalogger is one-way and
   non-blocking, each thread on its own connection.
 * `CHIBIO_RT=off` turns all of it off; without the permission (an
   unprivileged process) the refusal is logged once and the process runs
@@ -2735,6 +2736,39 @@ guards the hardware.
   (an unprivileged process can't raise it). The kernel's real-time throttle
   (`sched_rt_runtime_us`) stays, so sshd and the way out stay alive.
 
+
+### Logging
+
+The processes of the stack (HAL, supervisor, datalogger, reactors,
+manager) log through `tracing` (`chibio_cq::logging`), also while they
+hold locks and on the dispatcher thread, so a log call never blocks.
+There is no log-writer thread: every thread sends its own records.
+
+* **To the journal** (the services: stderr is the journal, systemd's
+  `JOURNAL_STREAM`): each record is ONE datagram in journald's native
+  protocol to `/run/systemd/journal/socket`, sent on the calling thread
+  with `MSG_DONTWAIT` (a unix datagram goes whole or not at all). One
+  socket per process, opened at start-up and shared by all threads without
+  a lock. When journald's queue is full the record is dropped and
+  counted; the next record that gets through is preceded by a line saying
+  how many were dropped (field `DROPPED`). A record over 32 KiB has its
+  message cut.
+* **Fields:** `MESSAGE`, `PRIORITY` (from the level), `SYSLOG_IDENTIFIER`
+  (the binary), `TARGET`, `CODE_FILE`, `CODE_LINE`, every field of the
+  event and of its spans uppercased (`script` -> `SCRIPT`, `handler` ->
+  `HANDLER`), and per-process fields: a reactor process adds
+  `DEVICE=<id>` to every record. So `journalctl SCRIPT=thermostat
+  DEVICE=<id>` shows one script of one reactor.
+* **Without a journal** (dev runs, `cargo test`, the testkit's stacks):
+  one text line per record, written synchronously to stderr, with the
+  fields in braces (`… chibio_control::runtime::host{device=M0
+  script=od handler=tick}: handler failed: …`).
+* A script's `log`, `log_warn` and `log_error` lines (target `script`)
+  and its failed runs (target `script_failure`, at warn, with `script`,
+  `handler`, `error`, `line`, `column`) go to the log only; no
+  records (docs/controlscripts.md).
+* The HAL's panic hook logs a HAL thread's panic like any record (to the
+  journal it cannot block) and aborts after 100 ms (docs/hal.md 1.4).
 ---
 
 ## 12. Testing

@@ -10,9 +10,13 @@ use chibio_api::control::HandlerRun;
 /// Called from script threads (and the runtime's monitor thread). Must be
 /// quick and must not block on a script (it may buffer).
 pub trait Recorder: Send + Sync {
-    /// An event record (`chibio_api::data::events`), e.g. `script_error`
-    /// (source: the script). The caller says which [`EventKind`] it is.
+    /// An event record (`chibio_api::data::events`), e.g.
+    /// `script_deactivated` (source: the script). The caller says which
+    /// [`EventKind`] it is.
     fn event(&self, kind: EventKind, source: &str, event: &str, data: serde_json::Value);
+    /// An alert for the user (a script's failed run): no record, the
+    /// coordinator's alert list (`status().alerts`).
+    fn alert(&self, _msg: String) {}
     /// A handler run finished (ok or not). The coordinator sends the
     /// script's changed keys and a checkpoint.
     fn run_finished(&self, _script: &str, _run: &HandlerRun) {}
@@ -22,8 +26,8 @@ pub trait Recorder: Send + Sync {
 /// design.md 7.6). Always stated by the caller, never inferred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
-    /// Recorded when it arrives: every event except the one below (logs,
-    /// script errors, lifecycle, runtime monitor, manual).
+    /// Recorded when it arrives: every event except the one below
+    /// (lifecycle, runtime monitor, manual).
     Immediate,
     /// Part of a successful handler run's state change (today only a
     /// script switching itself off with `deactivate()`): recorded with the
@@ -52,6 +56,7 @@ pub enum Recorded {
         script: String,
         run: HandlerRun,
     },
+    Alert(String),
 }
 
 /// A recorder keeping everything in memory (tests, `chibioctl script test`).
@@ -88,6 +93,17 @@ impl MemoryRecorder {
             .collect()
     }
 
+    /// The alerts raised so far.
+    pub fn alerts(&self) -> Vec<String> {
+        self.entries()
+            .into_iter()
+            .filter_map(|r| match r {
+                Recorded::Alert(a) => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Finished runs of `script`.
     pub fn runs(&self, script: &str) -> Vec<HandlerRun> {
         self.entries()
@@ -114,6 +130,9 @@ impl Recorder for MemoryRecorder {
             event: event.into(),
             data,
         });
+    }
+    fn alert(&self, msg: String) {
+        self.push(Recorded::Alert(msg));
     }
     fn run_finished(&self, script: &str, run: &HandlerRun) {
         self.push(Recorded::RunFinished {

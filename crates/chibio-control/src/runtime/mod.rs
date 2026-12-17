@@ -139,6 +139,13 @@ pub struct RuntimeEnv {
 /// thread is wedged.
 pub const EXIT_WEDGED: i32 = 70;
 
+/// The `tracing` target of a script's failed run (a warning with the fields
+/// `script`, `handler`, `error` (the bare message), `line`, `column`). A failure goes to the
+/// process log (the journal), the script's status and the alerts; there is
+/// no record. A script's own log lines have the target
+/// [`chibio_script::LOG_TARGET`].
+pub const FAILURE_TARGET: &str = "script_failure";
+
 impl RuntimeEnv {
     /// An environment without hardware, recording nothing, default limits.
     pub fn new(store: Arc<Store>, clock: Arc<dyn Clock>, health: Arc<HealthRegistry>) -> Self {
@@ -222,14 +229,11 @@ pub(crate) struct Env {
 
 impl Env {
     fn new(e: RuntimeEnv) -> Arc<Env> {
-        let rec = e.recorder.clone();
         let script = Arc::new(ScriptEnv {
             clock: e.clock.clone(),
             limits: e.limits.clone(),
             vars: e.store.clone(),
             hardware: e.hardware.is_some(),
-            // Script code sends only `script_log` records: logging, immediate.
-            events: Arc::new(move |source, event, data| rec.event(EventKind::Immediate, source, event, data)),
             #[cfg(not(test))]
             extend: None,
             #[cfg(test)]
