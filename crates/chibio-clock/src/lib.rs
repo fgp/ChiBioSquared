@@ -836,6 +836,19 @@ impl VirtualClock {
         self.inner.lock().describe()
     }
 
+    /// Whether every participant is blocked in a clock wait and no hold is
+    /// alive right now (what `run_until` waits for before it moves time).
+    pub fn is_quiet(&self) -> bool {
+        let st = self.inner.lock();
+        st.running == 0 && st.holds == 0
+    }
+
+    /// The earliest deadline of any pending waiter (participant or not).
+    pub fn next_deadline(&self) -> Option<MonoTime> {
+        let st = self.inner.lock();
+        st.earliest().and_then(|i| st.waiters[i].deadline)
+    }
+
     /// Real-time limit after which `advance`/`run_until` give up waiting for
     /// participants to block and panic with [`describe`](VirtualClock::describe)
     /// output (default 30 s). This is the only use of real time in the clock.
@@ -1375,6 +1388,28 @@ mod tests {
         assert!(msg.contains("badly-behaved") && msg.contains("RUNNING"), "{msg}");
         stop.raise();
         h.join().unwrap();
+    }
+
+    #[test]
+    fn quiet_and_next_deadline() {
+        let c = VirtualClock::new(START);
+        assert!(c.is_quiet());
+        assert_eq!(c.next_deadline(), None);
+        let me = c.participant("main");
+        assert!(!c.is_quiet(), "a running participant");
+        drop(me);
+        let h = spawn_p(&c, "sleeper", |c| {
+            c.sleep(secs(7));
+        });
+        wait_for_waiters(&c, 1);
+        assert!(c.is_quiet());
+        assert_eq!(c.next_deadline(), Some(MonoTime::ZERO + secs(7)));
+        let hold = c.hold();
+        assert!(!c.is_quiet(), "a hold");
+        drop(hold);
+        c.advance(secs(7));
+        h.join().unwrap();
+        assert_eq!(c.next_deadline(), None);
     }
 
     #[test]

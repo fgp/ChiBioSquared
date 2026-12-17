@@ -14,7 +14,6 @@ use chibio_api::control::ReactorControl;
 use chibio_api::ids::{Led, ManualSession, Output};
 use chibio_api::safety::SafetyConfig;
 use chibio_api::vars::{Value, VarName};
-use chibio_clock::VirtualClock;
 use chibio_testkit::*;
 
 // ---------------------------------------------------------------------------
@@ -151,18 +150,7 @@ impl Wrap {
     /// Runs a blocking call on a helper thread while advancing virtual time
     /// until it returns (as `InProcRig::drive`).
     fn drive<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
-        let clock: &Arc<VirtualClock> = self.inner.clock();
-        std::thread::scope(|s| {
-            let h = s.spawn(f);
-            loop {
-                std::thread::sleep(Duration::from_millis(5));
-                if h.is_finished() {
-                    break;
-                }
-                clock.advance(Duration::from_millis(100));
-            }
-            h.join().expect("driven call panicked")
-        })
+        self.inner.drive(f)
     }
 }
 

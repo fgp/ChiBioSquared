@@ -384,22 +384,10 @@ impl InProcRig {
         self.clock.advance(Duration::ZERO);
     }
 
-    /// Runs `f` on a helper thread while advancing virtual time in small
-    /// steps until it returns (for calls that wait for a script inside a
-    /// measurement). Time moves only as far as needed.
-    fn drive<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|s| {
-            let h = s.spawn(f);
-            loop {
-                // Give it real time first: most calls need no virtual time.
-                std::thread::sleep(Duration::from_millis(5));
-                if h.is_finished() {
-                    break;
-                }
-                self.clock.advance(Duration::from_millis(100));
-            }
-            h.join().expect("driven call panicked")
-        })
+    /// Runs `f` on a helper thread while advancing virtual time until it
+    /// returns (see [`drive_call`]).
+    pub fn drive<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        drive_call(&self.clock, f)
     }
 
     fn rig_secs(&self, t: MonoTime) -> f64 {
@@ -753,4 +741,130 @@ fn resume_stored(
         ReactorControl::resume(c, ch)?;
     }
     ReactorControl::run(c, RunRequest { experiment: folder, generation, chunks: n })
+}
+
+/// Runs the blocking call `f` on a helper thread (not a clock participant:
+/// in-process control calls also block on channels, joins and real-time
+/// polls) and advances virtual time until it returns, for calls that need
+/// simulated time (a script inside a measurement, a scan).
+///
+/// Time moves only while the call cannot go on without it: every
+/// participant is blocked on the clock, no hold is alive, and the helper
+/// thread is asleep in the kernel and has not run since the participants
+/// were seen blocked. Then the clock steps to the next pending deadline (at
+/// most 100 ms on) and the check repeats. A call that is merely slow in
+/// real time (a loaded machine) therefore never lets virtual time pass, so
+/// the time at which the call's effects happen does not depend on the
+/// machine's load. Without `/proc` (not Linux), time moves whenever the
+/// participants are blocked.
+pub fn drive_call<T: Send>(clock: &VirtualClock, f: impl FnOnce() -> T + Send) -> T {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    const STEP: Duration = Duration::from_millis(100);
+    let tid = AtomicI32::new(0);
+    std::thread::scope(|s| {
+        let tid = &tid;
+        let h = s.spawn(move || {
+            // SAFETY: plain syscall without arguments.
+            tid.store(unsafe { libc::syscall(libc::SYS_gettid) } as i32, Ordering::SeqCst);
+            f()
+        });
+        loop {
+            if h.is_finished() {
+                break;
+            }
+            // Let the participants settle (no time passes).
+            clock.advance(Duration::ZERO);
+            if h.is_finished() {
+                break;
+            }
+            let t = tid.load(Ordering::SeqCst);
+            let idle = t != 0
+                && match thread_sched(t) {
+                    // Asleep before and after the participants were seen
+                    // blocked, without a context switch in between: the
+                    // helper did not run (and wake anyone) meanwhile.
+                    Some(('S', n)) => clock.is_quiet() && thread_sched(t) == Some(('S', n)),
+                    Some(_) => false,
+                    None => clock.is_quiet(),
+                };
+            if !idle {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let now = clock.now();
+            let to = clock.next_deadline().map_or(now + STEP, |d| d.min(now + STEP));
+            clock.run_until(to);
+        }
+        h.join().expect("driven call panicked")
+    })
+}
+
+/// The kernel's view of thread `tid` of this process: its state letter
+/// (`R` running or runnable, `S` asleep, ...) and its number of context
+/// switches. `None` if `/proc` can't tell.
+fn thread_sched(tid: i32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+    // `tid (comm) S ...`: the name may contain anything, the state follows
+    // the last `)`.
+    let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
+    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+    let switches = status
+        .lines()
+        .filter(|l| l.contains("ctxt_switches:"))
+        .filter_map(|l| l.split(':').nth(1)?.trim().parse::<u64>().ok())
+        .sum();
+    Some((state, switches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chibio_clock::Signal;
+
+    /// A participant that ticks every second, as the HAL's threads do.
+    fn ticker(clock: &Arc<VirtualClock>, stop: &Signal) -> std::thread::JoinHandle<()> {
+        let (c, stop) = (clock.clone(), stop.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _p = c.participant("ticker");
+            tx.send(()).unwrap();
+            while c.wait_until(Some(c.now() + Duration::from_secs(1)), Some(&stop)) == chibio_clock::WaitOutcome::DeadlineReached {}
+        });
+        rx.recv().unwrap();
+        h
+    }
+
+    #[test]
+    fn drive_lets_no_time_pass_for_a_call_that_is_only_slow() {
+        let clock = VirtualClock::new(T0);
+        let stop = Signal::new();
+        let h = ticker(&clock, &stop);
+        // Busy for a while in real time (as on a loaded machine): needs no
+        // virtual time, so none may pass.
+        let t = drive_call(&clock, || {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_millis(100) {
+                std::hint::spin_loop();
+            }
+            clock.now()
+        });
+        assert_eq!(t, MonoTime::ZERO);
+        stop.raise();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn drive_advances_time_for_a_call_that_waits_on_the_clock() {
+        let clock = VirtualClock::new(T0);
+        let stop = Signal::new();
+        let h = ticker(&clock, &stop);
+        let t = drive_call(&clock, || {
+            clock.sleep(Duration::from_millis(2500));
+            clock.now()
+        });
+        assert_eq!(t, MonoTime::ZERO + Duration::from_millis(2500));
+        assert_eq!(clock.now(), t);
+        stop.raise();
+        h.join().unwrap();
+    }
 }

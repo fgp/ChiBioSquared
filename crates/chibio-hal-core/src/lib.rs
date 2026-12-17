@@ -1077,7 +1077,13 @@ impl<B: Backend> HalCore<B> {
             );
             inner.clock.sleep(off + inner.cfg.watchdog.boot_wait);
         }
-        // 2. Executors, safety and maintenance threads.
+        // 2. Executors, safety and maintenance threads. On a virtual clock
+        //    time must not move until all of them run: from the store
+        //    below the watchdog thread expects `hal-safety`'s beats, and
+        //    without the hold a slow start-up thread (a loaded test
+        //    machine) let the watchdog's own deadlines advance virtual
+        //    time past the heartbeat limit before `hal-safety` existed.
+        let starting = inner.clock.hold();
         for (s, sb) in backends {
             let ex = inner.execs[&s].clone();
             let c = inner.clock.clone();
@@ -1100,6 +1106,7 @@ impl<B: Backend> HalCore<B> {
             })?,
             false,
         );
+        drop(starting);
         // 3. Initial scan.
         if inner.opts.initial_scan {
             if let Err(e) = inner.run_scan(scan::ScanReq::all(), true) {
