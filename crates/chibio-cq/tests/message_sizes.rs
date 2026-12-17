@@ -90,12 +90,8 @@ fn big_record() -> Record {
         source: e.source,
         event: e.event,
         data: e.data,
-        t_wall: EpochMs(i64::MAX),
-        t_mono: i64::MIN,
-        boot_id: "0f3c9b2e-6a1d-4f8e-9b7a-2c5d8e1f4a6b".into(),
         t_exp: Some(f64::MAX),
-        t_tentative: true,
-        segment: Some(u32::MAX),
+        t_real: Some(EpochMs(i64::MAX)),
         slot: Some(Slot::M7),
     }
 }
@@ -201,18 +197,15 @@ fn round_trips() {
         StreamItem::Checkpoint(CheckpointItem {
             device: device(1),
             seq: 4,
-            t_wall: EpochMs(1),
-            t_mono: 2,
+            t_exp: Some(2.5),
             commit: true,
             sync: true,
         }),
         StreamItem::History(HistoryItem {
             device: device(1),
             seq: 5,
-            t_wall: EpochMs(1),
             t_exp: Some(3.5),
-            t_tentative: false,
-            segment: Some(0),
+            t_real: Some(EpochMs(1)),
             slot: None,
             var: var(),
             value: Some(Value::Float(0.25)),
@@ -220,10 +213,8 @@ fn round_trips() {
         StreamItem::History(HistoryItem {
             device: device(1),
             seq: 6,
-            t_wall: EpochMs(1),
             t_exp: None,
-            t_tentative: false,
-            segment: None,
+            t_real: None,
             slot: Some(Slot::M0),
             var: var(),
             value: None,
@@ -396,6 +387,8 @@ fn normal_messages_fit() {
             .map(|i| ScriptRow { name: format!("script{i}"), path: format!("std/script{i}.rhai"), sha256: "f".repeat(64) })
             .collect(),
         activate: (0..8).map(|i| format!("script{i}")).collect(),
+        time_offset_s: -1.0e9,
+        segment: u32::MAX,
     };
     check("join (8 scripts)", REQUEST_HEADER + encode(&reactor::join::Request { request: join }).unwrap().len());
     // A resume chunk of large entries.

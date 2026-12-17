@@ -504,9 +504,11 @@ impl StackRig {
         };
         let manager = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(rig.sock.path()))
             .with_deadline(Duration::from_secs(120));
+        // As the web UI does: with the client's time, which the manager
+        // sets the clock to if it isn't trusted (with NTP: unused).
         let create = CreateExperiment {
             name: "stack rig".into(),
-            confirm_time: None,
+            confirm_time: Some(chibio_clock::EpochMs::from_system_time(std::time::SystemTime::now())),
             default_config: rig.config.clone(),
             members: members.clone(),
         };
@@ -886,6 +888,70 @@ impl StackRig {
     /// Path of the current experiment's database.
     pub fn db_path(&self) -> Result<PathBuf, RigError> {
         self.db.clone().ok_or_else(|| RigError::Failed("no current experiment".into()))
+    }
+
+    /// Both times where the manager hands them out: every timed record (the
+    /// newest 1000 of each device), every point of the history of `var` and
+    /// every row of the CSV export carries experiment time and real time,
+    /// the real time as the experiment's time base gives it (within a boot
+    /// real time minus experiment time is constant), and within the rig's
+    /// run. Returns a summary.
+    pub fn check_times(&self, var: &str) -> Result<String, String> {
+        use chibio_api::control::{ExportRequest, HistoryQuery, RecordQuery};
+        let db = self.db_path().map_err(|e| e.to_string())?;
+        let tb = chibio_manager::storage::db::DbReader::open(&db)
+            .and_then(|r| r.time_base())
+            .map_err(|e| format!("the time base: {e}"))?;
+        let mgr = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
+            .with_deadline(Duration::from_secs(120));
+        let now = chibio_clock::EpochMs::from_system_time(std::time::SystemTime::now()).0;
+        let mut bad = Vec::new();
+        let mut check = |what: String, t_exp: f64, t_real: Option<chibio_clock::EpochMs>| match (t_real, tb.real_of(t_exp)) {
+            (Some(r), Some(want)) if (r.0 - want.0).abs() <= 1 && r.0 >= self.origin_wall - 60_000 && r.0 <= now + 5_000 => {}
+            (got, want) => bad.push(format!("{what}: t_exp {t_exp:.3}, real {got:?}, from the time base {want:?}")),
+        };
+        let (mut n_rec, mut n_hist) = (0, 0);
+        for d in &self.devices {
+            let q = RecordQuery { limit: 1000, before_seq: Some(0), ..RecordQuery::default() };
+            let page = mgr.records(d.clone(), None, q).map_err(|e| format!("records of {d}: {e}"))?;
+            for r in page.records.iter().filter(|r| r.t_exp > 0.0) {
+                check(format!("record {} of {d}", r.seq), r.t_exp, r.t_real);
+                n_rec += 1;
+            }
+            let q = HistoryQuery { names: vec![var.to_string()], ..HistoryQuery::default() };
+            let h = mgr.history(d.clone(), None, q, None).map_err(|e| format!("history of {d}: {e}"))?;
+            for p in h.range.series.iter().flat_map(|s| &s.points) {
+                check(format!("history point of {d}"), p.t_exp, p.t_real);
+                n_hist += 1;
+            }
+        }
+        let res = mgr.export(ExportRequest { experiment: None, devices: None }).map_err(|e| format!("export: {e}"))?;
+        let mut n_csv = 0;
+        for f in &res.files {
+            let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+            let mut lines = text.lines();
+            let header: Vec<&str> = lines.next().unwrap_or_default().split(',').collect();
+            let col = |n: &str| header.iter().position(|h| *h == n).ok_or_else(|| format!("{f}: no column {n}"));
+            let (real, exp, utc) = (col("t_real_ms")?, col("t_exp_s")?, col("time_utc")?);
+            for (i, line) in lines.enumerate() {
+                let cells = csv_cells(line);
+                let cell = |c: usize| cells.get(c).map(String::as_str).unwrap_or_default();
+                let t_exp: f64 = cell(exp).parse().map_err(|e| format!("{f}:{}: t_exp_s {:?}: {e}", i + 2, cell(exp)))?;
+                let t_real = cell(real).parse().ok().map(chibio_clock::EpochMs);
+                // (An empty time_utc: no real time, which the check reports.)
+                check(format!("{f}:{}", i + 2), t_exp, t_real.filter(|_| !cell(utc).is_empty()));
+                n_csv += 1;
+            }
+        }
+        if !bad.is_empty() {
+            let n = bad.len();
+            bad.truncate(5);
+            return Err(format!("{n} times wrong: {}", bad.join("; ")));
+        }
+        Ok(format!(
+            "both times consistent with the time base ({} rows): {n_rec} records, {n_hist} history points, {n_csv} CSV rows",
+            tb.rows.len()
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -1540,9 +1606,32 @@ fn fetch_records(db: Option<&Path>, device: &DeviceId, after: &mut u64, origin_w
     };
     for r in recs {
         *after = r.seq;
-        let rt = (r.t_wall.0 - origin_wall) as f64 / 1000.0;
+        // (Real time, from the experiment's time base; a record of a boot
+        // whose time base isn't anchored yet: none, the rig's time is then
+        // unknown and 0.)
+        let rt = r.t_real.map_or(0.0, |t| (t.0 - origin_wall) as f64 / 1000.0);
         out.push(ObsRecord { t: rt, reactor, record: r });
     }
+}
+
+/// The cells of a CSV line (quoted cells with `""` for a quote; no line
+/// breaks in cells).
+fn csv_cells(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.last_mut().expect("one").push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(String::new()),
+            c => out.last_mut().expect("one").push(c),
+        }
+    }
+    out
 }
 
 /// The highest committed seq of `device`.

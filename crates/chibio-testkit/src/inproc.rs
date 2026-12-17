@@ -389,7 +389,8 @@ impl InProcRig {
             .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: hashes[&s.path].clone() })
             .collect();
         let generation = chibio_manager::random_generation();
-        c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, activate: Vec::new() })
+        let (time_offset_s, segment) = boot_time(&u.db);
+        c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, activate: Vec::new(), time_offset_s, segment })
             .expect("join the run");
         c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
         self.settle();
@@ -605,7 +606,7 @@ impl Rig for InProcRig {
             let mut after = self.units[i].last_seq;
             for r in self.records_after(i, after) {
                 after = r.seq;
-                let rt = (r.t_wall.0 - self.origin_wall.0) as f64 / 1000.0;
+                let rt = r.t_real.map_or(t, |w| (w.0 - self.origin_wall.0) as f64 / 1000.0);
                 new_records.push(ObsRecord { t: rt, reactor: i, record: r });
             }
             self.units[i].last_seq = after;
@@ -758,6 +759,15 @@ fn init_test_log(clock: &Arc<VirtualClock>) {
         .try_init();
 }
 
+/// The offset and segment of the experiment's newest `time_base` row, as
+/// the manager sends them with `join` (this rig has one boot: the
+/// creation's row).
+fn boot_time(db: &std::path::Path) -> (f64, u32) {
+    let tb = chibio_manager::storage::db::DbReader::open(db).and_then(|r| r.time_base()).expect("the time base");
+    let row = tb.last().expect("a time base row");
+    (row.offset(), row.segment)
+}
+
 /// The manager's resume sequence (proposal 6.4) against a coordinator in
 /// this process: `join` with the stored scripts, the state in `resume`
 /// chunks, `run`.
@@ -783,7 +793,9 @@ fn resume_stored(
         .collect();
     let folder = experiment.folder.clone();
     let generation = chibio_manager::random_generation();
-    ReactorControl::join(c, JoinRequest { experiment, generation, scripts, activate: Vec::new() })?;
+    let db = chibio_manager::storage::db::db_path(std::path::Path::new(&experiment.path));
+    let (time_offset_s, segment) = boot_time(&db);
+    ReactorControl::join(c, JoinRequest { experiment, generation, scripts, activate: Vec::new(), time_offset_s, segment })?;
     let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
     let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, usize::MAX)
         .map_err(|e| ControlError::Internal { message: e.to_string() })?;

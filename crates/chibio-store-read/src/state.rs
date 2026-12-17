@@ -4,7 +4,6 @@
 
 use chibio_api::stream::{Meta, PlainValue};
 use chibio_api::vars::VarType;
-use chibio_clock::EpochMs;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -23,12 +22,8 @@ pub struct StoredEntry {
 pub struct StoredCommit {
     /// The highest `seq` given to the device before the checkpoint.
     pub seq: u64,
-    pub t_wall: EpochMs,
-    pub t_mono: i64,
-    pub boot_id: String,
+    /// Experiment time of the checkpoint; `None` without a run.
     pub t_exp: Option<f64>,
-    pub t_tentative: bool,
-    pub written_at: EpochMs,
 }
 
 /// The value of a `state.value` column: arrays and maps are JSON text
@@ -84,26 +79,9 @@ pub fn read_state(conn: &Connection, dev: i64) -> Result<Vec<StoredEntry>> {
 pub fn read_state_commit(conn: &Connection, dev: i64) -> Result<Option<StoredCommit>> {
     Ok(conn
         .query_row(
-            "SELECT seq, t_wall, t_mono, boot_id, t_exp, t_tentative, written_at FROM state_commits WHERE dev = ?1",
+            "SELECT seq, t_exp FROM state_commits WHERE dev = ?1",
             params![dev],
-            |r| {
-                Ok(StoredCommit {
-                    seq: r.get::<_, i64>(0)? as u64,
-                    t_wall: EpochMs(r.get(1)?),
-                    t_mono: r.get(2)?,
-                    boot_id: r.get(3)?,
-                    t_exp: r.get(4)?,
-                    t_tentative: r.get(5)?,
-                    written_at: EpochMs(r.get(6)?),
-                })
-            },
+            |r| Ok(StoredCommit { seq: r.get::<_, i64>(0)? as u64, t_exp: r.get(1)? }),
         )
         .optional()?)
-}
-
-/// The newest time the datalogger wrote a device's state (`None`: never).
-/// A lower bound for the wall clock (the supervisor's clock trust).
-pub fn newest_commit_wall(conn: &Connection) -> Result<Option<EpochMs>> {
-    let at: Option<i64> = conn.query_row("SELECT max(written_at) FROM state_commits", [], |r| r.get(0))?;
-    Ok(at.map(EpochMs))
 }

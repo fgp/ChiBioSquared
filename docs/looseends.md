@@ -304,6 +304,13 @@ knowing without reading it:
 * Tests that set the device's clock must restore NTP afterwards
   (`timedatectl set-ntp true`).
 (Refactoring plan §5.5, 2026-12-09.)
+* The experiment's metadata keeps wall times (`experiment.created`,
+  `ending`, `ended`, `members.added_at`, `devices.joined_at`,
+  `clean_stop`): they stamp operations, not data, and are not translated
+  through the time base. `time_base` has a `boot_id` column beyond the
+  design brief's `(segment, exp, boot, real)`: the manager and the
+  datalogger find the current boot's row by it (a `VirtualClock` has its
+  own boot IDs, `VirtualClock::reboot`). (Time rework, 2026-12-17.)
 
 ## Project
 

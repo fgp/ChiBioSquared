@@ -261,11 +261,14 @@ impl Rig {
 
     /// A join of the rig's experiment with a new generation.
     pub fn join_request(&self, scripts: Vec<ScriptRow>, activate: &[&str]) -> JoinRequest {
+        let (time_offset_s, segment) = boot_time(&self.exp);
         JoinRequest {
             experiment: self.exp.clone(),
             generation: random_generation(),
             scripts,
             activate: activate.iter().map(|s| s.to_string()).collect(),
+            time_offset_s,
+            segment,
         }
     }
 
@@ -532,6 +535,15 @@ pub(super) fn running(c: &Coordinator) -> bool {
 }
 
 
+/// The offset and segment of the experiment's newest `time_base` row (the
+/// rigs don't reboot: this boot's), as the manager sends them with `join`.
+pub(super) fn boot_time(experiment: &chibio_api::control::ExperimentRef) -> (f64, u32) {
+    let db = chibio_datalogger::db::db_path(std::path::Path::new(&experiment.path));
+    let tb = chibio_store_read::DbReader::open(&db).unwrap().time_base().unwrap();
+    let row = tb.last().expect("a time base row");
+    (row.offset(), row.segment)
+}
+
 /// The manager's resume of a restarted reactor (proposal 6.4), as the
 /// rigs need it: `join` with the scripts of the stored `run/config/` keys,
 /// the state in `resume` chunks, `run`. Returns the generation.
@@ -540,6 +552,18 @@ pub(super) fn resume_stored(
     experiment: chibio_api::control::ExperimentRef,
     state: BTreeMap<String, PlainValue>,
     max_chunk: usize,
+) -> u64 {
+    let time = boot_time(&experiment);
+    resume_stored_at(ctl, experiment, state, max_chunk, time)
+}
+
+/// The same with the time base row's offset and segment given.
+pub(super) fn resume_stored_at(
+    ctl: &Coordinator,
+    experiment: chibio_api::control::ExperimentRef,
+    state: BTreeMap<String, PlainValue>,
+    max_chunk: usize,
+    (time_offset_s, segment): (f64, u32),
 ) -> u64 {
     use chibio_api::control::{JoinRequest, ReactorControl, RunRequest, ScriptRow};
     let scripts = state
@@ -556,7 +580,8 @@ pub(super) fn resume_stored(
         .collect();
     let folder = experiment.folder.clone();
     let generation = random_generation();
-    ReactorControl::join(ctl, JoinRequest { experiment, generation, scripts, activate: Vec::new() }).unwrap();
+    let req = JoinRequest { experiment, generation, scripts, activate: Vec::new(), time_offset_s, segment };
+    ReactorControl::join(ctl, req).unwrap();
     let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
     let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, max_chunk).unwrap();
     let n = chunks.len() as u32;

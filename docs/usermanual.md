@@ -111,8 +111,8 @@ database write that failed). The Overview card shows the latest two.
 
 **Clock confirmation.** The device has no battery-backed clock. After a
 power-up its time is wrong until it synchronises over the network (NTP) or
-someone confirms it. Until then the data carries provisional times
-(section 6).
+someone confirms it. Until then the real (clock) times of new data are not
+known yet; experiment time is unaffected (section 6).
 
 **Heater lock.** If the culture gets too hot the hardware layer switches
 the heater off and refuses to heat again until the temperature has dropped
@@ -207,10 +207,11 @@ If no reactor is found the Overview says so and offers **System -> Rescan**
 4. Choose the *controllers*: all reactors ticked get them, and for
    these the choice is fixed for the experiment. They are also the default
    for reactors added later, which can still get others (section 2.5).
-5. If the clock is not trusted the dialog shows the browser time next to the
-   device time and the button reads **Confirm time and create**: creating
-   the experiment then sets the device clock to your browser's time (section
-   6). Check that your computer's clock is right first. Otherwise the button
+5. If the clock is not trusted the dialog warns that the browser's time
+   will be used to set the device's clock, shows the browser time next to
+   the device time, and the button reads **Set the clock and create**:
+   creating the experiment then sets the device clock to your browser's
+   time (section 6). Check that your computer's clock is right first. Otherwise the button
    reads **Create**.
 
 An experiment can only be created while no other is current. A new
@@ -319,8 +320,8 @@ The Dashboard tab (the default) shows:
   values have been recorded.
 
 The chart data come from the experiment's records: older data is averaged
-into buckets, the newest values are live. A yellow banner says "Some times
-are provisional" while the clock has not been confirmed (section 6).
+into buckets, the newest values are live. The charts are over experiment
+time, which does not depend on the clock (section 6).
 
 ### 2.9 Manual control (Manual tab)
 
@@ -794,10 +795,9 @@ recorded yet is empty. The columns, in order:
 | `reactor` | Name of the reactor in the experiment, or its device ID |
 | `device_id` | Permanent device ID |
 | `seq` | Record number (increases by one per record, per reactor) |
-| `time_utc` | Wall-clock time, ISO 8601 with milliseconds and `Z` |
-| `t_wall_ms` | The same as milliseconds since 1970 |
+| `time_utc` | Real (clock) time, ISO 8601 with milliseconds and `Z`; empty if it is not known (see below) |
+| `t_real_ms` | The same as milliseconds since 1970 |
 | `t_exp_s`, `t_exp_h` | Experiment time in seconds and in hours |
-| `epoch` | `0` for every row whose time is known: all these times are right relative to each other. Rows whose time is uncertain are in epochs `1`, `2`, ... (see below) |
 | `slot` | Slot at the time of recording |
 | `source` | Who recorded the row: a script name, or the runtime |
 | then one column per recorded value | Sorted by name; empty only before the value's first recording |
@@ -810,16 +810,11 @@ The value columns are variable names such as `hw.temp.ir`, `hw.temp.internal`,
 Which columns exist depends on the controllers used. The format: comma
 separated, decimal point, `\n` line ends, text in quotes where needed.
 
-**Epochs.** With NTP, or if you confirm the time after every reboot of the
-controller (any time before the next reboot), everything is in epoch 0. If
-the time was not confirmed after a reboot, the rows recorded until the next
-reboot are an epoch of their own: their wall-clock times (`time_utc`,
-`t_wall_ms`) are those of the unconfirmed device clock. Within an epoch,
-time differences are right. But a later epoch floats: how much time passed
-between it and the rows before and after it is unknown. The newest epoch
-joins epoch 0 once the time is confirmed (its wall-clock times are then
-corrected); export again then. Experiment time is never corrected: see
-section 6 for when it leaves out a downtime.
+**Both times.** Every row has experiment time and real time. Real time is
+exact for every boot of the controller in which the clock was synchronised
+(NTP) or set at some point (any time before the next reboot). For a boot
+in which it never was, the real times continue those of the boot before,
+as if the controller had not been down (section 6).
 
 ### 5.3 Copying data off the device
 
@@ -850,7 +845,8 @@ sqlite3 -readonly experiment.sqlite \
 
 `samples` is a view with one row per change of a recorded value (fill
 forward, as the CSV export does; a NULL value means the variable was
-removed); like the CSV export it has the column `epoch`. Never write to
+removed); like the CSV export it has experiment time (`t_exp`) and real
+time (`t_real`, milliseconds since 1970). Never write to
 the file: the datalogger and the manager rely on its contents (`chibioctl
 db query` can write, without any safeguard: for experts only). The saved controller state is
 compressed inside the database; `chibioctl experiment state` prints it readable.
@@ -880,26 +876,26 @@ trusted clock (hence "Confirm time and create"). Nothing else waits for the
 clock: a running experiment continues through a power cut and a reboot even
 while the clock is unconfirmed.
 
-**Provisional times and their correction.** *Experiment time* counts from
-the start of the experiment. While the clock is not trusted, the data's
-wall-clock times are *tentative* (an `epoch` of its own in the CSV export,
-and the Dashboard banner). When the clock becomes trusted, the datalogger
-rewrites the tentative wall-clock times of the current boot in the
-database from the trusted clock, and they are no longer tentative. Data of
-an earlier boot (the controller rebooted again before the clock was
-trusted) cannot be placed: it stays tentative, an `epoch` of its own
-(section 5.2).
+**Experiment time and real time.** The data stores *experiment time*: the
+seconds since the experiment was created, the same for all its reactors
+(a reactor added later starts at the experiment's current time). It
+never goes back. If only the software restarts, experiment time includes
+the downtime. After a reboot of the controller it continues from the
+newest data stored before the reboot: the time the controller was off is
+left out.
 
-Experiment time is never corrected. If only the software restarts, the
-controller still knows how much time passed, so experiment time includes
-the downtime. After a reboot of the controller, the downtime is added only
-if the clock is already trusted when the reactor resumes (and the last data
-before the reboot had a trusted time); otherwise it counts as zero, and the
-experiment time of everything after the reboot is smaller by that
-downtime. The wall-clock times of epoch 0 are right either way.
+*Real time* (the clock time shown and exported next to it) is derived
+from experiment time: for every boot of the controller the experiment
+notes where it began, and the device fills in the clock time of that
+instant as soon as the clock is trusted in that boot (NTP, or when you
+set it), and again whenever the clock is set later in the boot; nothing
+else in the data changes. If the clock is never trusted in a boot, that
+boot's real times continue those of the boot before as if the controller
+had not been down. Export again after the clock was set to get the
+corrected times.
 
 If NTP later corrects a user-confirmed clock by more than 2 seconds, the
-step is logged; data is not changed.
+step is logged and the real times of the current boot are corrected.
 
 ## 7. Safety behaviour the user should know
 
@@ -941,15 +937,15 @@ and tests use 0.5. Pump runs are limited to 300 seconds per run.
 **Power cut or software crash: experiments resume.** All data and the
 controllers' saved state are on disk (committed about once a minute). After
 a power cut the device boots, the supervisor starts, and every reactor that
-was part of the experiment resumes it by itself: it opens a new segment of
-the data, re-applies the outputs, and restarts the controllers that were on
+was part of the experiment resumes it by itself: experiment time continues
+from the newest stored data, it re-applies the outputs, and restarts the controllers that were on
 (their saved state is restored; the OD calibration is kept). You lose the
 data of the last minute or so before the cut (more if the file system
 delays writes, section 8), and there is a gap in the data for the time the
 device was down. The clock is unconfirmed after a boot unless NTP is
 available (section 6). If a single process crashes, the supervisor restarts
 it with a growing delay (System page: "restarting (attempt n, in x s)") and
-it resumes the same way, in the same segment. If the supervisor itself crashes, all the programs it started stop (the
+it resumes the same way, and experiment time includes its downtime. If the supervisor itself crashes, all the programs it started stop (the
 reactors lose power, as in a power cut), systemd restarts it, and it starts
 everything afresh; the experiment resumes as after a power cut. If the manager
 crashes, the supervisor restarts it; reactors that are running go on, but no

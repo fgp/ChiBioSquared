@@ -195,8 +195,7 @@ pub struct Lifecycle {
     fwd: Arc<Forwarder>,
     presence: Arc<PresenceRecord>,
     clock: Arc<dyn Clock>,
-    /// This boot's ID (the stored commit of another boot needs
-    /// `run/continue_exp`).
+    /// This boot's ID: its `time_base` row in the current experiment.
     boot_id: String,
     timing: Timing,
     /// Serialises create, end, `add_device` and delete.
@@ -218,7 +217,7 @@ impl Lifecycle {
         timing: Timing,
         live: Arc<Live>,
     ) -> Arc<Lifecycle> {
-        let clock = chibio_clock::SystemClock::shared();
+        let clock: Arc<dyn Clock> = Arc::new(BootIdClock { inner: chibio_clock::SystemClock::shared(), boot_id: boot_id.clone() });
         Arc::new(Lifecycle {
             store: ExperimentStore::new(Layout::new(data_root), Io::new(), clock.clone()),
             library,
@@ -383,6 +382,7 @@ impl Lifecycle {
         let names = cur.as_ref().map(|c| c.file.reactor_names.clone()).unwrap_or_default();
         let plain = cur.as_ref().and_then(|c| serde_json::to_value(c).ok()).and_then(|j| PlainValue::from_json(&j));
         self.live.set_key(EXPERIMENT_KEY.to_string(), plain);
+        self.live.set_time_source(cur.as_ref().map(|c| PathBuf::from(&c.db_path)));
         let mut set = lock(&self.names);
         for d in set.keys().filter(|d| !names.contains_key(*d)) {
             self.live.set_key(name_key(d), None);
@@ -533,11 +533,19 @@ impl Lifecycle {
             if let Some(c) = me.current_file().await? {
                 return Err(ControlError::ExperimentActive { folder: c.folder });
             }
-            if let Some(t) = request.confirm_time {
+            // An untrusted clock is set to the client's time (the web UI's
+            // browser time) and confirmed by the supervisor first; without
+            // one the create is refused. A trusted clock is left alone.
+            let mut trust = me.time_status().await?.trust;
+            if !trust.is_trusted()
+                && let Some(t) = request.confirm_time
+            {
                 use supervisor_wire::confirm_time as m;
-                let _: TimeStatus = me.supervisor(m::NAME, m::ID, &m::Request { now: t }, m::DEADLINE).await?;
+                trust = me.supervisor::<_, TimeStatus>(m::NAME, m::ID, &m::Request { now: t }, m::DEADLINE).await?.trust;
+                if !trust.is_trusted() {
+                    trust = me.time_status().await?.trust;
+                }
             }
-            let trust = me.time_status().await?.trust;
             if !trust.is_trusted() {
                 return Err(ControlError::ClockUnconfirmed);
             }
@@ -901,7 +909,10 @@ impl Lifecycle {
         };
         // The stored state, after everything received is committed.
         self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
-        let (state, commit) = self.stored_state(&c.folder, device).await?;
+        let (state, _) = self.stored_state(&c.folder, device).await?;
+        // This boot's time base row, written before any reactor of the boot
+        // starts (the flush above committed what the datalogger held).
+        let row = self.boot_row(&c.folder).await?;
         let experiment = self.exp_ref(&c);
         let generation = crate::random_generation();
         lock(&dj.status).generation = Some(generation);
@@ -910,7 +921,14 @@ impl Lifecycle {
             // commit): a first start, with `lifecycle(check)` and
             // `lifecycle(enabled)` of the scripts switched on at the start.
             use reactor_wire::{join, run};
-            let req = JoinRequest { experiment, generation, scripts: member.scripts, activate: member.activate };
+            let req = JoinRequest {
+                experiment,
+                generation,
+                scripts: member.scripts,
+                activate: member.activate,
+                time_offset_s: row.offset(),
+                segment: row.segment,
+            };
             self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
                 .await?;
             let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
@@ -919,23 +937,17 @@ impl Lifecycle {
             self.confirm(device, &c.folder, generation, dj, true).await?;
             return Ok(format!("first start in {}", c.folder));
         }
-        let mut state = state;
-        if let Some(cm) = commit.filter(|cm| cm.boot_id != self.boot_id)
-            && let Some(t_exp) = cm.t_exp
-        {
-            let trusted = self.time_status().await?.trust.is_trusted();
-            let down = if trusted && !cm.t_tentative {
-                ((self.clock.wall().0 - cm.t_wall.0) as f64 / 1000.0).max(0.0)
-            } else {
-                0.0
-            };
-            tracing::info!(%device, t_exp, down, "resume after a reboot");
-            state.insert(keys::RUN_CONTINUE_EXP.to_string(), PlainValue::Float(t_exp + down));
-        }
         let chunks = resume_sequence(device, &c.folder, generation, &state)?;
         let scripts = stored_scripts(&state)?;
         use reactor_wire::{join, resume, run};
-        let req = JoinRequest { experiment, generation, scripts, activate: Vec::new() };
+        let req = JoinRequest {
+            experiment,
+            generation,
+            scripts,
+            activate: Vec::new(),
+            time_offset_s: row.offset(),
+            segment: row.segment,
+        };
         self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
             .await?;
         let n = chunks.len() as u32;
@@ -948,6 +960,24 @@ impl Lifecycle {
         // (A resume restores a committed join: nothing to confirm.)
         *lock(&dj.confirmed) = Some(generation);
         Ok(format!("resumed in {} ({n} chunks)", c.folder))
+    }
+
+    /// This boot's row of `folder`'s time base. The first resume of a boot
+    /// writes it (`exp`: the highest experiment time stored, by any device;
+    /// floating until the datalogger anchors it), then opens the experiment
+    /// in the datalogger again, which reads it, before any reactor starts.
+    async fn boot_row(&self, folder: &str) -> Result<chibio_store_read::TimeBaseRow, Fail> {
+        let path = self.store.db_path(folder);
+        let boot_id = self.boot_id.clone();
+        let (row, new) = blocking(move || {
+            chibio_datalogger::db::ManagerDb::open(&path).and_then(|db| db.boot_row(&boot_id)).map_err(internal)
+        })
+        .await?;
+        if new {
+            tracing::info!(%folder, segment = row.segment, exp = row.exp, "a new boot of the experiment");
+            self.open_in_datalogger(folder).await.map_err(|e| Fail::Retry(format!("open_experiment: {e}")))?;
+        }
+        Ok(row)
     }
 
     /// `device`'s stored state in `folder` (without `status/`) and its
@@ -1060,5 +1090,35 @@ mod tests {
         assert_eq!(condition(&file("a", false, false), None), HalfCreated);
         assert_eq!(condition(&file("a", true, false), None), HalfEnded);
         assert_eq!(condition(&file("a", true, true), None), Complete);
+    }
+}
+
+/// The system clock with the boot ID the manager was given (tests give one
+/// of their own, to simulate a reboot): the first `time_base` row of an
+/// experiment names it.
+#[derive(Debug)]
+struct BootIdClock {
+    inner: Arc<dyn Clock>,
+    boot_id: String,
+}
+
+impl Clock for BootIdClock {
+    fn now(&self) -> chibio_clock::MonoTime {
+        self.inner.now()
+    }
+    fn wall(&self) -> chibio_clock::EpochMs {
+        self.inner.wall()
+    }
+    fn boot_ns(&self) -> i64 {
+        self.inner.boot_ns()
+    }
+    fn boot_id(&self) -> String {
+        self.boot_id.clone()
+    }
+    fn wait_until(&self, deadline: Option<chibio_clock::MonoTime>, signal: Option<&chibio_clock::Signal>) -> chibio_clock::WaitOutcome {
+        self.inner.wait_until(deadline, signal)
+    }
+    fn set_system_time(&self, wall: chibio_clock::EpochMs) -> Result<(), chibio_clock::ClockError> {
+        self.inner.set_system_time(wall)
     }
 }

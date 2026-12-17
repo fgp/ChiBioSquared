@@ -57,9 +57,18 @@ pub(crate) fn script_files() -> Vec<ScriptFile> {
     ]
 }
 
+/// The boot of the tests' experiment creation.
+pub(crate) const BOOT_A: &str = "boot-a";
+
+/// The first `time_base` row of the tests' experiment: created 100 s
+/// into boot `boot-a`, at `meta().created`.
+pub(crate) fn start() -> TimeBaseRow {
+    TimeBaseRow { segment: 0, exp: 0.0, boot: 100.0, real: Some(meta().created), boot_id: BOOT_A.into() }
+}
+
 /// A database as the supervisor creates it, with [`script_files`].
 pub(crate) fn create_db(p: &Path) -> ManagerDb {
-    ManagerDb::create(p, &meta(), &script_files(), &[]).unwrap()
+    ManagerDb::create(p, &meta(), &start(), &script_files(), &[]).unwrap()
 }
 
 pub(crate) fn new_db(dir: &Path) -> (PathBuf, ManagerDb) {
@@ -72,15 +81,7 @@ pub(crate) fn new_db(dir: &Path) -> (PathBuf, ManagerDb) {
 pub(crate) fn hist(seq: u64, values: &[(&str, Option<Value>)]) -> Row {
     Row {
         seq,
-        times: RowTimes {
-            t_wall: EpochMs(1_796_800_000_000 + seq as i64 * 1000),
-            t_mono: seq as i64 * 1_000_000_000,
-            boot_id: "boot".into(),
-            t_exp: Some(seq as f64 * 1.5),
-            t_tentative: false,
-            segment: Some(0),
-            slot: Some(Slot::M0.to_string()),
-        },
+        times: RowTimes { t_exp: Some(seq as f64 * 1.5), slot: Some(Slot::M0.to_string()) },
         body: RowBody::History { values: values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() },
     }
 }
@@ -106,7 +107,7 @@ fn create_open_and_header() {
     let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     assert_eq!(ps, schema::PAGE_SIZE as i64);
     assert!(!tmp.path().join("experiment.sqlite.tmp").exists());
-    assert!(matches!(ManagerDb::create(&p, &meta(), &[], &[]), Err(DbError::AlreadyExists(_))));
+    assert!(matches!(ManagerDb::create(&p, &meta(), &start(), &[], &[]), Err(DbError::AlreadyExists(_))));
     // The copy of the library as recorded at the creation, declarations and
     // load errors included, by path.
     let r = DbReader::open(&p).unwrap();
@@ -235,4 +236,96 @@ fn a_sync_commit_runs_with_synchronous_full() {
     assert_eq!(w.synchronous_at_commit, 2, "FULL");
     w.commit(&[row(3)], now(), false).unwrap();
     assert_eq!(w.synchronous_at_commit, 1, "NORMAL again");
+}
+
+/// The creation writes the first row: segment 0 at 0 s, with the boot
+/// time and real time of the creation. A first row without a real time
+/// (or not at 0) is refused.
+#[test]
+fn the_first_time_base_row_is_written_at_the_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, s) = new_db(tmp.path());
+    assert_eq!(s.time_base().unwrap().rows, vec![start()]);
+    assert_eq!(DbReader::open(&p).unwrap().time_base().unwrap().rows, vec![start()]);
+    let other = tmp.path().join("other.sqlite");
+    let floating = TimeBaseRow { real: None, ..start() };
+    assert!(matches!(ManagerDb::create(&other, &meta(), &floating, &[], &[]), Err(DbError::Invalid(_))));
+    let late = TimeBaseRow { exp: 5.0, ..start() };
+    assert!(matches!(ManagerDb::create(&other, &meta(), &late, &[], &[]), Err(DbError::Invalid(_))));
+}
+
+/// A new boot's row: the next segment, at the highest experiment time
+/// stored (records and stored states of every device), boot 0, floating.
+/// The same boot gets the same row again; the old rows stay as they are.
+#[test]
+fn a_new_boot_gets_a_row_at_the_highest_stored_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, s) = new_db(tmp.path());
+    // The boot of the creation has its row.
+    assert_eq!(s.boot_row(BOOT_A).unwrap(), (start(), false));
+    let mut w = ExperimentDb::open(&p).unwrap();
+    // Device A's records up to 4 x 1.5 = 6 s, device B's stored state at 7.25 s.
+    write(&mut w, DEV_A, (1..=4).map(|i| hist(i, &[("x.v", Some(Value::Int(1)))])).collect(), now());
+    let commit = DeviceWrite {
+        device: dev(DEV_B),
+        replace_all: false,
+        upserts: vec![],
+        deletes: vec![],
+        rows: vec![],
+        commit: Some(StateCommit { seq: 0, t_exp: Some(7.25) }),
+    };
+    w.commit(&[commit], now(), false).unwrap();
+    let (row, new) = s.boot_row("boot-b").unwrap();
+    assert!(new);
+    assert_eq!(row, TimeBaseRow { segment: 1, exp: 7.25, boot: 0.0, real: None, boot_id: "boot-b".into() });
+    assert_eq!(row.offset(), 7.25);
+    assert_eq!(s.boot_row("boot-b").unwrap(), (row.clone(), false));
+    // A boot that stores nothing: the next one starts where it started.
+    let (row_c, _) = s.boot_row("boot-c").unwrap();
+    assert_eq!((row_c.segment, row_c.exp), (2, 7.25));
+    let tb = DbReader::open(&p).unwrap().time_base().unwrap();
+    assert_eq!(tb.rows, vec![start(), row, row_c]);
+}
+
+/// Anchoring sets the real time of one row; the last one wins.
+#[test]
+fn anchoring_sets_one_rows_real_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, s) = new_db(tmp.path());
+    let (row, _) = s.boot_row("boot-b").unwrap();
+    let w = ExperimentDb::open(&p).unwrap();
+    w.anchor(row.segment, EpochMs(1_900_000_000_000)).unwrap();
+    w.anchor(row.segment, EpochMs(1_900_000_005_000)).unwrap();
+    let tb = w.time_base().unwrap();
+    assert_eq!(tb.rows[0], start(), "the first row is untouched");
+    assert_eq!(tb.rows[1].real, Some(EpochMs(1_900_000_005_000)));
+}
+
+/// The `samples` view carries experiment time and the real time of the
+/// time base, chained forward across a floating row.
+#[test]
+fn the_samples_view_has_both_times() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, s) = new_db(tmp.path());
+    let mut w = ExperimentDb::open(&p).unwrap();
+    write(&mut w, DEV_A, vec![hist(2, &[("x.v", Some(Value::Int(1)))])], now());
+    // Boot b (floating) at 3 s, its row at boot 0 s; a sample at 4.5 s.
+    s.boot_row("boot-b").unwrap();
+    write(&mut w, DEV_A, vec![hist(3, &[("x.v", Some(Value::Int(2)))])], now());
+    let rows: Vec<(f64, i64)> = s
+        .connection()
+        .prepare("SELECT t_exp, t_real FROM samples ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let c = meta().created.0;
+    assert_eq!(rows, vec![(3.0, c + 3000), (4.5, c + 4500)]);
+    // Anchored: the second boot's real time.
+    w.anchor(1, EpochMs(c + 100_000)).unwrap();
+    let t: i64 = s.connection().query_row("SELECT t_real FROM samples WHERE seq = 3", [], |r| r.get(0)).unwrap();
+    assert_eq!(t, c + 100_000 + 1500);
+    let tb = DbReader::open(&p).unwrap().time_base().unwrap();
+    assert_eq!(tb.real_of(4.5), Some(EpochMs(t)));
 }

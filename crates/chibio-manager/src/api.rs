@@ -13,7 +13,7 @@
 //!   its queries, the script calls.
 //!
 //! One-way and subscription rows have no tarpc form. Every method takes the
-//! caller's absolute deadline (`CLOCK_MONOTONIC` ns) as its first argument;
+//! caller's absolute deadline (`CLOCK_BOOTTIME` ns) as its first argument;
 //! the generated clients ([`AsyncHalClient`], [`AsyncReactorsClient`],
 //! [`AsyncControlClient`]) fill it in from the row's deadline group.
 //!

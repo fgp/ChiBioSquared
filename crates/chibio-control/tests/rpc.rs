@@ -152,6 +152,8 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
             generation,
             scripts: vec![ScriptRow { name: "probe".into(), path: "probe.rhai".into(), sha256 }],
             activate: vec!["probe".into()],
+            time_offset_s: 0.0,
+            segment: 0,
         })
         .unwrap();
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Loaded);
@@ -248,6 +250,8 @@ fn a_join_of_the_largest_library_script_runs_at_normal_priority() {
         generation: 0x5eed_u64 << 40,
         scripts: vec![ScriptRow { name: "legacy_control".into(), path: "legacy_control.rhai".into(), sha256 }],
         activate: vec![],
+        time_offset_s: 0.0,
+        segment: 0,
     });
     let took = t0.elapsed();
     let phase = client.lifecycle_state().unwrap().phase;

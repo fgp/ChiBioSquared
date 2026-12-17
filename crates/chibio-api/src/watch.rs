@@ -73,13 +73,13 @@ pub struct StateItem {
     /// The checkpoint's `seq`: the highest number given to the device
     /// before it.
     pub seq: u64,
-    /// The datalogger's wall time of the checkpoint.
-    pub t_wall: EpochMs,
-    /// Its `CLOCK_MONOTONIC` time (ns).
-    pub t_mono: i64,
-    /// The device's experiment time at the checkpoint (from its
-    /// `run/time_base`); `None` without a run.
+    /// The device's experiment time at the checkpoint; `None` without a
+    /// run.
     pub t_exp: Option<f64>,
+    /// Real time of `t_exp`, translated by the manager from the
+    /// experiment's `time_base` table; `None` where it can't be.
+    #[serde(default)]
+    pub t_real: Option<EpochMs>,
     /// The whole state: every key not listed is gone (removed keys are
     /// listed too, without a value, where the manager knew them).
     #[serde(default)]

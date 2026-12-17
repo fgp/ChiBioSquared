@@ -197,13 +197,13 @@ fn print_history(ctx: &Ctx, h: &chibio_api::control::HistoryRange) -> Result<()>
             println!("{} ({} points)", s.name, s.points.len());
             for p in &s.points {
                 println!(
-                    "  t={:>9.1}s mean={:.4} min={:.4} max={:.4} n={}{}",
+                    "  t={:>9.1}s {} mean={:.4} min={:.4} max={:.4} n={}",
                     p.t_exp,
+                    p.t_real.map(fmt::iso).unwrap_or_else(|| "-".into()),
                     p.mean,
                     p.min,
                     p.max,
                     p.n,
-                    if p.tentative { " tentative" } else { "" }
                 );
             }
         }
@@ -632,9 +632,6 @@ fn run(cli: Cli) -> Result<bool> {
                 }
                 if let Some((t, src)) = s.last_confirmation {
                     println!("last confirmation: {} by {}", fmt::iso(t), src.as_str());
-                }
-                if let Some(c) = s.newest_commit_wall {
-                    println!("newest checkpoint: {}", fmt::iso(c));
                 }
             })?;
         }

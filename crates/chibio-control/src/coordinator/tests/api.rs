@@ -178,11 +178,13 @@ fn status_reports_the_run() {
     assert_eq!(st.run_state, RunState::Idle);
     assert!(st.t_exp.is_none());
     rig.start(&c, &[("probe", PROBE)]);
+    // (Experiment time is the experiment's: it began at its creation.)
+    let t0 = c.status().unwrap().t_exp.unwrap();
     rig.run_for(61.0);
     let st = c.status().unwrap();
     assert_eq!(st.run_state, RunState::Running);
     assert_eq!(st.scripts.len(), 1);
-    assert!((st.t_exp.unwrap() - 61.0).abs() < 0.5);
+    assert!((st.t_exp.unwrap() - t0 - 61.0).abs() < 0.5);
     assert_eq!(st.segment, Some(0));
     assert!(c.ping().unwrap().uptime_s >= 61.0);
     assert_eq!(c.script_state("probe").unwrap()["n"], 2);

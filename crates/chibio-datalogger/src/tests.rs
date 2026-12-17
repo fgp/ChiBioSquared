@@ -9,11 +9,11 @@ use chibio_api::stream::{
     CheckpointArgs, Entry, EventBatch, EventRecord, KeyKind, ListenRequest, Meta, PlainValue, RecordsLostData,
     StreamItem, ValueBatch, keys,
 };
-use chibio_clock::SystemClock;
+use chibio_clock::{Clock, EpochMs, VirtualClock};
 
 use super::*;
-use crate::db::ManagerDb;
 use crate::db::tests::{meta, script_files};
+use crate::db::{ManagerDb, TimeBaseRow};
 
 pub(crate) const DEV: &str = "49163623021729157794";
 pub(crate) const DEV2: &str = "12296622731729157794";
@@ -25,29 +25,72 @@ pub(crate) fn dev(s: &str) -> DeviceId {
 /// A datalogger on a temporary data root with the experiment open.
 pub(crate) struct Rig {
     pub _tmp: tempfile::TempDir,
+    pub clock: Arc<VirtualClock>,
     pub ds: Arc<Datalogger>,
     pub folder: String,
 }
 
+/// The first `time_base` row of an experiment created now on `clock`.
+pub(crate) fn start_row(clock: &VirtualClock) -> TimeBaseRow {
+    TimeBaseRow {
+        segment: 0,
+        exp: 0.0,
+        boot: clock.boot_ns() as f64 / 1e9,
+        real: Some(clock.wall()),
+        boot_id: clock.boot_id(),
+    }
+}
+
 impl Rig {
+    /// The experiment is created 100 s into the boot of a virtual clock.
     pub fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let folder = meta().folder;
-        let cfg = DataloggerConfig { boot_id: "boot-a".into(), ..DataloggerConfig::new(tmp.path()) };
+        let clock = VirtualClock::new(meta().created);
+        clock.advance(std::time::Duration::from_secs(100));
+        let cfg = DataloggerConfig::new(tmp.path());
         let p = cfg.db_path(&folder);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        drop(ManagerDb::create(&p, &meta(), &script_files(), &[]).unwrap());
-        let ds = Datalogger::new(SystemClock::shared(), cfg);
+        drop(ManagerDb::create(&p, &meta(), &start_row(&clock), &script_files(), &[]).unwrap());
+        let ds = Datalogger::new(clock.clone(), cfg);
         ds.open_experiment(&folder).unwrap();
-        Rig { _tmp: tmp, ds, folder }
+        Rig { _tmp: tmp, clock, ds, folder }
     }
 
     /// The same data root, a new datalogger (a restart).
     pub fn restart(&mut self) {
         let cfg = self.ds.config().clone();
-        self.ds = Datalogger::new(SystemClock::shared(), cfg);
+        self.ds = Datalogger::new(self.clock.clone(), cfg);
         self.ds.open_experiment(&self.folder).unwrap();
     }
+
+    /// The manager's handle of the experiment.
+    pub fn manager_db(&self) -> ManagerDb {
+        ManagerDb::open(&self.ds.config().db_path(&self.folder)).unwrap()
+    }
+
+    /// The stored time base.
+    pub fn time_base(&self) -> Vec<TimeBaseRow> {
+        self.reader().time_base().unwrap().rows
+    }
+
+    /// The supervisor's `system/time` (as `hello` + `value` on conn 99).
+    pub fn system_time(&self, version: u64, trusted: bool) {
+        system_time(&self.ds, version, trusted);
+    }
+}
+
+/// The supervisor's `system/time` to `ds` (as `hello` + `value` on conn 99).
+pub(crate) fn system_time(ds: &Datalogger, version: u64, trusted: bool) {
+    let (_, so) = ds.hello(99, "supervisor/time", 5);
+    if so {
+        ds.start_over(99);
+    }
+    let t: BTreeMap<String, PlainValue> = [("trusted".to_string(), PlainValue::Bool(trusted))].into();
+    ds.value(99, ValueBatch { entries: vec![Entry::set("system/time", PlainValue::Map(t)).at(version)] });
+}
+
+impl Rig {
 
     pub fn reader(&self) -> chibio_store_read::DbReader {
         chibio_store_read::DbReader::open(&self.ds.config().db_path(&self.folder)).unwrap()
@@ -368,17 +411,15 @@ fn history_rows_follow_the_record_rules() {
     c.set(8, "var/a.x", 2i64).checkpoint();
     c.set(9, "var/a.x", 2i64).checkpoint(); // the same value: no row
     c.remove(10, "var/a.y").checkpoint();
-    // A new segment writes every record variable.
-    c.plain(11, keys::RUN_SEGMENT, 1i64).checkpoint();
     rig.ds.commit_now().unwrap();
     let h = rig.history(DEV);
     let seqs: Vec<u64> = h.iter().map(|x| x.0).collect();
     assert_eq!(
         h.iter().map(|(_, n, v)| (n.as_str(), *v)).collect::<Vec<_>>(),
-        vec![("a.x", Some(1.0)), ("a.y", Some(1.5)), ("a.x", Some(2.0)), ("a.y", None), ("a.x", Some(2.0))],
+        vec![("a.x", Some(1.0)), ("a.y", Some(1.5)), ("a.x", Some(2.0)), ("a.y", None)],
         "non-scalar and non-record variables get no rows: {h:?}"
     );
-    assert_eq!(seqs, vec![1, 1, 2, 3, 4], "numbered without gaps");
+    assert_eq!(seqs, vec![1, 1, 2, 3], "numbered without gaps");
     // Filling forward in the reader: a.x has a value in every bucket.
     let range = chibio_store_read::history_range(
         &rig.ds.config().db_path(&rig.folder),
@@ -388,46 +429,218 @@ fn history_rows_follow_the_record_rules() {
         1.0e6,
         10,
     );
-    // Without a time base the rows have no experiment time: none in range.
-    assert!(range.unwrap().series[0].points.is_empty());
+    // The rows have the experiment's time (0: created just now) and its
+    // real time.
+    let range = range.unwrap();
+    let p = &range.series[0].points;
+    assert!(!p.is_empty());
+    assert!(p.iter().all(|p| p.t_real == Some(EpochMs(meta().created.0 + 100_000 + (p.t_exp * 1000.0).round() as i64))), "{p:?}");
 }
 
+/// Items of a device in the open experiment get the experiment time of
+/// this boot's row: boot time plus its offset. An idle device's get none.
 #[test]
-fn times_follow_the_time_base_and_tentative_wall_times_are_corrected() {
+fn times_are_the_experiment_time_of_this_boots_row() {
     let rig = Rig::new();
     let sub = listen(&rig.ds);
+    rig.clock.advance(std::time::Duration::from_millis(2500));
+    let idle = connect(&rig.ds, 11, DEV2, "coordinator", 1);
+    idle.event("idle");
     let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
-    let base = rig.ds.stamp().t_mono;
-    let mut tb = BTreeMap::new();
-    tb.insert("exp".to_string(), PlainValue::Float(100.0));
-    tb.insert("mono_ns".to_string(), PlainValue::Int(base));
-    tb.insert("boot_id".to_string(), PlainValue::String("boot-a".into()));
-    c.join(1, &rig.folder, 1).plain(3, keys::RUN_TIME_BASE, PlainValue::Map(tb)).plain(4, keys::RUN_SEGMENT, 2i64);
-    c.event("e1");
+    c.join(1, &rig.folder, 1);
+    c.event("e1").set(3, "var/a.x", 1i64).checkpoint();
     let items = sub.take();
-    let rec = items
+    let recs: Vec<(String, Option<f64>)> = items
         .iter()
-        .find_map(|i| match i {
-            StreamItem::Events { records, .. } => Some(records[0].clone()),
+        .filter_map(|i| match i {
+            StreamItem::Events { records, .. } => Some((records[0].event.clone(), records[0].t_exp)),
             _ => None,
         })
-        .unwrap();
-    assert!(rec.t_exp.unwrap() >= 100.0 && rec.t_exp.unwrap() < 101.0, "{rec:?}");
-    assert_eq!(rec.segment, Some(2), "the pending segment applies");
-    assert!(rec.t_tentative, "tentative before the first system state");
-    // The supervisor says the clock is trusted: corrected at the next commit.
-    let (_, so) = rig.ds.hello(99, "supervisor/watch", 5);
-    if so {
-        rig.ds.start_over(99);
-    }
-    let mut t = BTreeMap::new();
-    t.insert("trusted".to_string(), PlainValue::Bool(true));
-    rig.ds.value(99, ValueBatch { entries: vec![Entry::set("system/time", PlainValue::Map(t)).at(1)] });
-    c.event("e2");
+        .collect();
+    assert_eq!(recs, vec![("idle".to_string(), None), ("e1".to_string(), Some(2.5))]);
+    assert!(items.iter().any(|i| matches!(i, StreamItem::History(h) if h.t_exp == Some(2.5) && h.t_real.is_none())));
+    assert!(items.iter().any(|i| matches!(i, StreamItem::Checkpoint(ck) if ck.t_exp == Some(2.5))));
     rig.ds.commit_now().unwrap();
-    let r = rig.reader();
-    let tentative: i64 = r.connection().query_row("SELECT count(*) FROM records WHERE t_tentative", [], |x| x.get(0)).unwrap();
-    assert_eq!(tentative, 0);
+    assert_eq!(rig.reader().state_commit(&dev(DEV)).unwrap().unwrap().t_exp, Some(2.5));
+}
+
+/// A new boot (a reboot of the virtual clock): until the manager writes
+/// its row nothing has experiment time; after a repeated `open_experiment`
+/// (the manager's, after it wrote the row) items continue from the highest
+/// stored time, and the old row stays as it is.
+#[test]
+fn a_new_boot_continues_from_its_row() {
+    let mut rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    rig.clock.advance(std::time::Duration::from_secs(10));
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    rig.clock.reboot();
+    rig.clock.advance(std::time::Duration::from_secs(30));
+    rig.restart();
+    let (row, new) = rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
+    assert!(new);
+    assert_eq!((row.segment, row.exp, row.boot, row.real), (1, 10.0, 0.0, None));
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 2);
+    c.join(1, &rig.folder, 2).set(3, "var/a.x", 2i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let t: Vec<f64> = rig
+        .reader()
+        .connection()
+        .prepare("SELECT t_exp FROM records WHERE kind = 0 ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(t, vec![10.0, 40.0], "10 s in the first boot, then 30 s into the second");
+    let tb = rig.time_base();
+    assert_eq!(tb[0], start_row_at(&rig, 100.0), "the first row is untouched");
+    assert_eq!(tb[1].real, None, "nobody anchored it: the clock isn't trusted");
+}
+
+/// The first row as `Rig::new` wrote it (created at `boot` s).
+fn start_row_at(rig: &Rig, boot: f64) -> TimeBaseRow {
+    let tb = rig.time_base();
+    TimeBaseRow { segment: 0, exp: 0.0, boot, real: Some(meta().created.plus(std::time::Duration::from_secs(100))), boot_id: tb[0].boot_id.clone() }
+}
+
+/// Anchoring: a floating row of this boot gets its real time when the
+/// clock turns trusted, back-projected to the row's instant; again when
+/// the clock is set while trusted (the last anchor wins); not while it is
+/// untrusted, and never an old boot's row.
+#[test]
+fn the_current_row_is_anchored_on_trust_and_on_a_clock_setting() {
+    let mut rig = Rig::new();
+    rig.clock.reboot();
+    rig.clock.advance(std::time::Duration::from_secs(20));
+    rig.restart();
+    rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    let old = rig.time_base()[0].clone();
+    // Not trusted: a clock setting changes nothing.
+    rig.system_time(1, false);
+    rig.clock.set_system_time(EpochMs(1_900_000_000_000)).unwrap();
+    rig.ds.clock_was_set();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.time_base()[1].real, None);
+    // Trusted: anchored at the row's instant, 20 s of boot time ago.
+    rig.clock.advance(std::time::Duration::from_secs(5));
+    rig.system_time(2, true);
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.time_base()[1].real, Some(EpochMs(1_900_000_000_000 - 20_000)), "back-projected: the setting was 20 s into the boot");
+    // The clock is set while trusted (an NTP step, a user's setting): again.
+    rig.clock.advance(std::time::Duration::from_secs(5));
+    rig.clock.set_system_time(EpochMs(1_900_000_100_000)).unwrap();
+    rig.ds.clock_was_set();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.time_base()[1].real, Some(EpochMs(1_900_000_100_000 - 30_000)), "the last anchor wins");
+    assert_eq!(rig.time_base()[0], old, "an old boot's row is never touched");
+    // A datalogger restart while trusted with the row anchored: nothing new.
+    rig.restart();
+    rig.system_time(3, true);
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.time_base()[1].real, Some(EpochMs(1_900_000_070_000)));
+}
+
+/// A row the manager writes while the clock is trusted already is anchored
+/// as soon as the datalogger reads it.
+#[test]
+fn a_new_row_under_a_trusted_clock_is_anchored_at_once() {
+    let mut rig = Rig::new();
+    rig.clock.reboot();
+    rig.clock.advance(std::time::Duration::from_secs(7));
+    rig.restart();
+    rig.system_time(1, true);
+    rig.ds.commit_now().unwrap();
+    rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    rig.ds.commit_now().unwrap();
+    let wall = rig.clock.wall();
+    assert_eq!(rig.time_base()[1].real, Some(EpochMs(wall.0 - 7_000)));
+}
+
+/// The device check of anchoring: a real datalogger on the system clock
+/// with its clock watch (`timerfd`, `TFD_TIMER_CANCEL_ON_SET`), an
+/// experiment created now, the clock trusted. The system clock is set 5 s
+/// forward with `date -s`, then back; each time the current boot's row of
+/// the time base must get a new real time, projected back to its instant:
+/// `real = wall_now - (boot_now - row.boot)`.
+///
+/// Sets the system clock and stops systemd-timesyncd meanwhile (root): on
+/// the device only, `--ignored` (docs/FAULT-TEST-PLAN.md has no entry; the
+/// coordinator's device agent runs it). At the end, also on a failure,
+/// timesyncd is started again (its unit state is not changed); `timedatectl` then
+/// reports whether the clock is synchronised again.
+#[test]
+#[ignore = "sets the system clock and stops timesyncd (root): run on the device"]
+fn a_setting_of_the_system_clock_re_anchors_the_current_row() {
+    use std::process::Command;
+    use std::time::Duration;
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = Command::new("systemctl").args(["start", "systemd-timesyncd"]).status();
+            // (timesyncd needs a moment for its first sync.)
+            for _ in 0..30 {
+                let synced = Command::new("timedatectl")
+                    .args(["show", "-p", "NTPSynchronized", "--value"])
+                    .output()
+                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
+                if synced {
+                    eprintln!("NTP synchronised again");
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            eprintln!("WARNING: NTP not synchronised 30 s after the test: check `timedatectl`");
+        }
+    }
+    let _restore = Restore;
+    assert!(Command::new("systemctl").args(["stop", "systemd-timesyncd"]).status().unwrap().success(), "stopping timesyncd");
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = chibio_clock::SystemClock::shared();
+    let cfg = DataloggerConfig::new(tmp.path());
+    let folder = meta().folder;
+    let p = cfg.db_path(&folder);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let start = TimeBaseRow {
+        segment: 0,
+        exp: 0.0,
+        boot: clock.boot_ns() as f64 / 1e9,
+        real: Some(clock.wall()),
+        boot_id: clock.boot_id(),
+    };
+    drop(ManagerDb::create(&p, &meta(), &start, &script_files(), &[]).unwrap());
+    let ds = Datalogger::new(clock.clone(), cfg);
+    ds.open_experiment(&folder).unwrap();
+    ds.spawn_clock_watch().expect("the clock watch");
+    system_time(&ds, 1, true);
+    ds.commit_now().unwrap();
+    let row = || chibio_store_read::DbReader::open(&p).unwrap().time_base().unwrap().rows[0].clone();
+    let mut prev = row().real.unwrap();
+    eprintln!("row 0: boot {:.3} s, real {}", start.boot, prev.0);
+    for (step, delta_ms) in [("5 seconds", 5000i64), ("5 seconds ago", -5000)] {
+        let ok = Command::new("date").args(["-s", step]).status().unwrap().success();
+        assert!(ok, "date -s {step:?}");
+        let mut got = None;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            ds.commit_now().unwrap();
+            let real = row().real.unwrap();
+            if real != prev {
+                got = Some(real);
+                break;
+            }
+        }
+        let real = got.unwrap_or_else(|| panic!("the row's real time was not rewritten after date -s {step:?}"));
+        let want = clock.wall().0 - ((clock.boot_ns() as f64 / 1e9 - start.boot) * 1000.0).round() as i64;
+        eprintln!("date -s {step:?}: real {} (was {}, {:+} ms), back-projected now {want}", real.0, prev.0, real.0 - prev.0);
+        assert!((real.0 - want).abs() < 300, "back-projected from boot time: {} vs {want}", real.0);
+        assert!((real.0 - prev.0 - delta_ms).abs() < 1000, "moved with the clock: {:+} ms", real.0 - prev.0);
+        prev = real;
+    }
 }
 
 #[test]
@@ -435,11 +648,8 @@ fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
     let mut rig = Rig::new();
     {
         let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
-        let mut tb = BTreeMap::new();
-        tb.insert("exp".to_string(), PlainValue::Float(100.0));
-        tb.insert("mono_ns".to_string(), PlainValue::Int(rig.ds.stamp().t_mono));
-        tb.insert("boot_id".to_string(), PlainValue::String("boot-a".into()));
-        c.join(1, &rig.folder, 1).plain(3, keys::RUN_TIME_BASE, PlainValue::Map(tb)).event("a").event("b").checkpoint();
+        rig.clock.advance(std::time::Duration::from_secs(100));
+        c.join(1, &rig.folder, 1).event("a").event("b").checkpoint();
         rig.ds.commit_now().unwrap();
     }
     // Killed: no clean-stop mark.
@@ -671,15 +881,15 @@ fn transactional_events_wait_for_their_connections_checkpoint() {
     let ev: Vec<String> = rig.events(DEV).into_iter().map(|e| e.1).collect();
     assert_eq!(ev, vec!["t1".to_string(), "mid".to_string(), "t3".to_string(), "now".to_string()]);
     let r = rig.reader();
-    let times: Vec<(i64, i64)> = r
+    let times: Vec<f64> = r
         .connection()
-        .prepare("SELECT t_wall, t_mono FROM records ORDER BY dev, seq")
+        .prepare("SELECT t_exp FROM records ORDER BY dev, seq")
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([], |r| r.get(0))
         .unwrap()
         .collect::<std::result::Result<_, _>>()
         .unwrap();
-    assert!(times.windows(2).all(|w| w[0].1 <= w[1].1), "monotonic times grow with seq: {times:?}");
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "experiment times grow with seq: {times:?}");
 }
 
 #[test]
@@ -700,7 +910,7 @@ fn a_new_experiment_in_the_same_incarnations_starts_with_a_full_history_row() {
     m.folder = "2026-12-10T08-00-00_second".into();
     let p = rig.ds.config().db_path(&m.folder);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(ManagerDb::create(&p, &m, &script_files(), &[]).unwrap());
+    drop(ManagerDb::create(&p, &m, &start_row(&rig.clock), &script_files(), &[]).unwrap());
     rig.ds.open_experiment(&m.folder).unwrap();
     c.join(8, &m.folder, 2).checkpoint();
     rig.ds.commit_now().unwrap();

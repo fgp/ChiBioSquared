@@ -403,9 +403,8 @@ impl<R> Call<R> {
         matches!(self.kind, MethodKind::Read | MethodKind::Mutate) && self.deadline.is_some_and(MonoNs::has_passed)
     }
 
-    /// The deadline as an `Instant` (both are `CLOCK_MONOTONIC` on Linux;
-    /// an `Instant` can't be built from nanoseconds, so it is computed from
-    /// the time remaining).
+    /// The deadline as an `Instant` (an `Instant` can't be built from
+    /// nanoseconds, so it is computed from the time remaining).
     pub fn deadline_instant(&self) -> Option<Instant> {
         self.deadline.map(|d| Instant::now() + d.remaining())
     }

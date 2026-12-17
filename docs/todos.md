@@ -123,8 +123,7 @@ From the feature list of the UI redesign, checked against `web/app/`:
   `Inline` sources; `web/app/reactor/setup.js` offers library scripts only);
 * compare reactors on one chart; manual measurements as points on the
   charts; gaps marked on the charts (`web/app/reactor/chart.js:56` draws
-  through them, `spanGaps: true`; tentative times show only as a banner,
-  `web/app/reactor/dashboard.js:143`);
+  through them, `spanGaps: true`);
 * script diagnostics: timers, last run, error line and column (the
   Controllers panel shows state and the last error message only,
   `web/app/reactor/controllers.js:149-150`); script source view and the
@@ -297,36 +296,6 @@ session expires (`CoordinatorConfig::manual_session_ttl`, 10 s). If exact
 manual doses are needed, add a manual call that uses the HAL's timed
 `pump_run`. (UI backend B8, 2026-12-09.)
 
-### Experiment time across a reboot: decide it retroactively
-After a reboot the experiment time is decided at the resume, from what is
-known at that moment: the downtime is added only if the clock is already
-trusted, which right after a reboot it usually is not (NTP has not synced
-yet), so the downtime is almost always 0. Without a stored
-`run/continue_exp` the reactor falls back to the stored time base, and
-without any `run/time_base` it restarts experiment time at 0 in segment 0
-(`TimeBase::resumed`, `crates/chibio-control/src/coordinator/sink.rs`;
-the manager's resume, `crates/chibio-manager/src/lifecycle.rs`).
-Nothing needs to wait for the clock: every clock-related decision can be
-made retroactively, as long as it is made before the next reboot. The
-resume should start at once with tentative times and settle the downtime,
-the experiment time and the segment's times when the clock becomes
-trusted, or at the latest before the next shutdown. Rethink the approach
-to time as a whole (with "Clock discrepancy in the data" and "One
-experiment-time clock instead of two"). The supervisor's decision whether to
-trust the clock belongs to the same rethink: it takes the newest commit
-time from file modification times, which may have been written under an
-untrusted clock (final review, correctness item 11). (Final review D26, B4 and
-correctness finding 8, 2026-12-17.)
-
-### Clock discrepancy in the data
-When NTP corrects a user-confirmed time, the supervisor only logs it
-(`clock_discrepancy` in `crates/chibio-supervisor/src/supervisor.rs`); the planned
-`clock_discrepancy` event record in the reactors' data streams is not
-written, because no RPC carries it to the reactors. Timestamps recorded
-between the confirmation and the correction stay off by the logged delta,
-with no trace of it in the experiment's data. (State specification §13,
-2026-12-09.)
-
 ### Notifications on faults
 Nothing tells the user about a faulted or quarantined reactor, a failing
 script or a tripped heater lock unless the web page is open (banners,
@@ -412,7 +381,7 @@ unless a crate is named. (Post-merge review, 2026-12-10.)
 ### One experiment-time clock instead of two
 Experiment time is kept twice and held in step by hand: the runtime's
 `Timeline` (`crates/chibio-control/src/runtime/mod.rs`) and the
-sink's `TimeBase` (`run/time_base`, `crates/chibio-control/src/coordinator/sink.rs`);
+sink's `TimeBase` (the join's offset, `crates/chibio-control/src/coordinator/sink.rs`);
 the runtime's is set from the sink's at each start (`host.rs`). One
 shared timeline would remove a class of drift bugs.
 (Independent review S8, 2026-12-09.)

@@ -725,7 +725,7 @@ Available in handlers and in the helpers they call. None of them waits.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `now()` | float | experiment time at the start of this run, in seconds, on the monotonic clock: it continues exactly across a restart of the reactor process; across a reboot it continues from where the manager says (the downtime from the wall clock if it is trusted, else counted as 0) |
+| `now()` | float | experiment time at the start of this run, in seconds: the experiment's (not the reactor's: 0 at the experiment's creation, so a reactor added later starts at the current time), on the boot clock; it continues exactly across a restart of the reactor process, and across a reboot from the experiment's newest stored time (the controller's downtime is not counted) |
 | `clamp(x, lo, hi)` | float | `x` limited to [`lo`, `hi`]; requires `lo` ≤ `hi` |
 | `deactivate()` | `()` | the script switches itself off: after this run's effects have been applied, it is deactivated as if by the user |
 | `emit(name)`, `emit(name, args..)`, `emit_after(d, name)`, `emit_after(d, name, args..)` | `()` | section 3.1 |
@@ -1163,8 +1163,9 @@ cleared by the next successful one or by an activation).
    `lifecycle(enabled)`: only `lifecycle(started)` runs, first. Their
    outputs are re-applied, their timers continue (pending one-shots and
    queued events are lost), and a timer that became due during the
-   downtime runs once, with `info.dt` covering the downtime (counted as
-   0 after a reboot with an untrusted clock). A script whose resources
+   downtime runs once, with `info.dt` covering the downtime (after a
+   reboot, the controller's downtime is not counted: experiment time
+   continues from the newest stored time). A script whose resources
    are meanwhile held by another script stays inactive.
 
 ---

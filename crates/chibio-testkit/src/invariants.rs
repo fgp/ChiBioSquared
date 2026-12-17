@@ -59,7 +59,7 @@ impl Inv {
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
             Inv::V7 => "no failed script run or script error log (in the log), nor involuntary deactivation, unless allowed",
             Inv::V8 => "exported values finite and inside their declared ranges",
-            Inv::V9 => "records: seq contiguous; experiment time monotonic within a segment, segments never back",
+            Inv::V9 => "records: seq contiguous; experiment time never goes back",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
             Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3, FT-7)",
             Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3, FT-7)",
@@ -717,23 +717,21 @@ impl Invariant for V8 {
 /// `records_lost` event that says so takes the next one like any record.
 /// So `seq` is exactly the previous one plus one, always, restarts or not.
 ///
-/// Experiment time goes back only where a new segment starts: a resume
-/// after a reboot (on the simulator's virtual clock, after any restart of
-/// the reactor) continues at `run/continue_exp`, the time of the last state
-/// commit, which can be older than the records committed after it
-/// (docs/design.md 8.1). Within a segment, and after a restart of the
-/// reactor process alone (same boot: the stored time base is kept), it
-/// never goes back, and segments never go back.
+/// Experiment time never goes back: it is the experiment's, one row of
+/// its time base per boot; within a boot `CLOCK_BOOTTIME` plus the row's
+/// offset (a restart of the reactor or the datalogger keeps it), and a new
+/// boot's row starts at the highest experiment time stored before
+/// (docs/design.md, "Experiment time and the time base").
 ///
-/// Records without a run context have no experiment time and no segment
-/// (NULL in the database, read as 0 and 0); they are not timed and are
-/// skipped by the time checks.
+/// Records without a run context have no experiment time (NULL in the
+/// database, read as 0); they are not timed and are skipped by the time
+/// check.
 #[derive(Default)]
 struct V9 {
     /// The last `seq` seen.
     last_seq: Vec<Option<u64>>,
-    /// Experiment time and segment of the last timed record.
-    last_time: Vec<Option<(f64, u32)>>,
+    /// Experiment time of the last timed record.
+    last_time: Vec<Option<f64>>,
 }
 
 impl Invariant for V9 {
@@ -753,17 +751,15 @@ impl Invariant for V9 {
                 }
             }
             self.last_seq[i] = Some(r.seq);
-            if r.t_exp == 0.0 && r.segment == 0 {
+            if r.t_exp == 0.0 {
                 continue;
             }
-            if let Some((t_exp, segment)) = self.last_time[i] {
-                if r.segment < segment {
-                    out.push(viol(Inv::V9, Some(i), o.t, format!("segment went back: {} after {segment} (seq {})", r.segment, r.seq)));
-                } else if r.segment == segment && r.t_exp + 1e-6 < t_exp {
-                    out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back within segment {segment}: {:.3} after {t_exp:.3} (seq {})", r.t_exp, r.seq)));
-                }
+            if let Some(t_exp) = self.last_time[i]
+                && r.t_exp + 1e-6 < t_exp
+            {
+                out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back: {:.3} after {t_exp:.3} (seq {})", r.t_exp, r.seq)));
             }
-            self.last_time[i] = Some((r.t_exp, r.segment));
+            self.last_time[i] = Some(r.t_exp);
         }
     }
 }
@@ -988,29 +984,26 @@ impl Invariant for V14 {
 mod tests {
     use super::*;
     use chibio_api::data::Record;
-    use chibio_clock::EpochMs;
 
-    fn rec(seq: u64, t_exp: f64, segment: u32) -> ObsRecord {
+    fn rec(seq: u64, t_exp: f64) -> ObsRecord {
         let record = Record {
             seq,
             body: RecordBody::Sample { values: BTreeMap::new() },
             source: "test".into(),
             slot: None,
-            t_wall: EpochMs(0),
             t_exp,
-            t_tentative: false,
-            segment,
+            t_real: None,
         };
         ObsRecord { t: seq as f64, reactor: 0, record }
     }
 
     /// The V9 violations of `records` (one reactor, one observation each).
-    fn v9(records: &[(u64, f64, u32)]) -> Vec<String> {
+    fn v9(records: &[(u64, f64)]) -> Vec<String> {
         let mut v = V9::default();
         let (safety, cfg, faults) = (SafetyConfig::default(), CheckConfig::default(), FaultLog::default());
         let mut out = Vec::new();
-        for &(seq, t_exp, segment) in records {
-            let obs = Observation { t: seq as f64, reactors: Vec::new(), new_records: vec![rec(seq, t_exp, segment)], shots: Vec::new(), hal: None, process: None, new_logs: Vec::new() };
+        for &(seq, t_exp) in records {
+            let obs = Observation { t: seq as f64, reactors: Vec::new(), new_records: vec![rec(seq, t_exp)], shots: Vec::new(), hal: None, process: None, new_logs: Vec::new() };
             let cx = Ctx { obs: &obs, safety: &safety, cfg: &cfg, faults: &faults, allows: &[], bounds: &[], log: &[] };
             v.check(&cx, &mut out);
         }
@@ -1018,17 +1011,16 @@ mod tests {
     }
 
     #[test]
-    fn v9_accepts_contiguous_records_and_a_new_segment_going_back() {
-        assert!(v9(&[(1, 0.0, 0), (2, 5.0, 0), (3, 10.0, 0), (4, 7.0, 1), (5, 8.0, 1)]).is_empty());
+    fn v9_accepts_contiguous_records_with_time_going_on() {
+        assert!(v9(&[(1, 1.0), (2, 5.0), (3, 10.0), (4, 10.0), (5, 80.0)]).is_empty());
         // Untimed records (NULL experiment time) anywhere.
-        assert!(v9(&[(1, 5.0, 1), (2, 0.0, 0), (3, 6.0, 1)]).is_empty());
+        assert!(v9(&[(1, 5.0), (2, 0.0), (3, 6.0)]).is_empty());
     }
 
     #[test]
-    fn v9_rejects_jumps_and_time_going_back_without_a_new_segment() {
-        assert_eq!(v9(&[(1, 1.0, 0), (3, 2.0, 0)]).len(), 1, "a forward jump");
-        assert_eq!(v9(&[(5, 1.0, 0), (5, 2.0, 0)]).len(), 1, "a repeat");
-        assert_eq!(v9(&[(1, 10.0, 0), (2, 9.0, 0)]).len(), 1, "time back in a segment");
-        assert_eq!(v9(&[(1, 10.0, 2), (2, 11.0, 1)]).len(), 1, "segment back");
+    fn v9_rejects_jumps_and_time_going_back() {
+        assert_eq!(v9(&[(1, 1.0), (3, 2.0)]).len(), 1, "a forward jump");
+        assert_eq!(v9(&[(5, 1.0), (5, 2.0)]).len(), 1, "a repeat");
+        assert_eq!(v9(&[(1, 10.0), (2, 9.0)]).len(), 1, "time back (also at a reboot)");
     }
 }

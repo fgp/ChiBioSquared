@@ -22,7 +22,7 @@ use chibio_cq::services::datalogger::{
 use chibio_cq::{Server, sock};
 use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
-use chibio_store_read::{DbReader, ExperimentMeta};
+use chibio_store_read::{DbReader, ExperimentMeta, TimeBaseRow};
 
 const FOLDER: &str = "2026-12-09T08-00-00_test";
 const DEV: &str = "49163623021729157794";
@@ -57,8 +57,15 @@ fn data_root(dir: &Path) -> DataloggerConfig {
     let cfg = DataloggerConfig::new(dir.join("data"));
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(ManagerDb::create(&p, &meta(), &[], &[]).unwrap());
+    drop(ManagerDb::create(&p, &meta(), &start_row(), &[], &[]).unwrap());
     cfg
+}
+
+/// The first `time_base` row of an experiment created now in this boot.
+fn start_row() -> TimeBaseRow {
+    use chibio_clock::Clock;
+    let c = SystemClock;
+    TimeBaseRow { segment: 0, exp: 0.0, boot: c.boot_ns() as f64 / 1e9, real: Some(c.wall()), boot_id: c.boot_id() }
 }
 
 struct Rig {

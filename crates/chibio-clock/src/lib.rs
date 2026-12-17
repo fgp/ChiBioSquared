@@ -3,7 +3,7 @@
 //! Every component reads time and blocks through a [`Clock`] (docs/design.md,
 //! "Time"), never through `std::time`/`std::thread::sleep` directly:
 //!
-//! * [`SystemClock`] is the real clock: `CLOCK_MONOTONIC` for intervals and
+//! * [`SystemClock`] is the real clock: `CLOCK_BOOTTIME` for intervals and
 //!   scheduling, `CLOCK_REALTIME` for wall timestamps, and
 //!   [`Clock::set_system_time`] (via `clock_settime`) for a user-confirmed time.
 //! * [`VirtualClock`] is a deterministic, simulated clock for tests and the
@@ -12,7 +12,8 @@
 //!   (see docs/design.md, "Time").
 //!
 //! # Two kinds of time
-//! * [`MonoTime`] — monotonic time since an arbitrary origin of the clock
+//! * [`MonoTime`] — monotonic time (`CLOCK_BOOTTIME`, never
+//!   `CLOCK_MONOTONIC`) since an arbitrary origin of the clock
 //!   instance. Never jumps; unaffected by `set_system_time`. Use it for
 //!   deadlines, TTLs, lease expiry, `dt`, and elapsed experiment time.
 //! * [`EpochMs`] — wall-clock time, milliseconds since the Unix epoch (UTC).
@@ -302,14 +303,20 @@ pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// Current wall time (may jump; untrusted until confirmed).
     fn wall(&self) -> EpochMs;
 
-    /// Monotonic time in nanoseconds that every process of one boot reads
-    /// alike: the raw `CLOCK_MONOTONIC` on [`SystemClock`] (whose
+    /// Time since the boot in nanoseconds, which every process of one boot
+    /// reads alike: the raw `CLOCK_BOOTTIME` on [`SystemClock`] (whose
     /// [`now`](Self::now) counts from the process's start), the simulated
-    /// time on [`VirtualClock`]. For time stamps that cross processes (the
-    /// data stream's `t_mono`, a reactor's time base).
-    fn mono_ns(&self) -> i64 {
+    /// time since the last [`VirtualClock::reboot`] on [`VirtualClock`].
+    /// Experiment time is this plus the offset of the experiment's current
+    /// boot (docs/design.md, "Experiment time").
+    fn boot_ns(&self) -> i64 {
         self.now().as_nanos().min(i64::MAX as u64) as i64
     }
+
+    /// Names the boot that [`boot_ns`](Self::boot_ns) counts from: the
+    /// kernel's boot ID on [`SystemClock`], one of its own per boot on
+    /// [`VirtualClock`].
+    fn boot_id(&self) -> String;
 
     /// Blocks the calling thread until `deadline` is reached or `signal` is
     /// raised, whichever comes first.
@@ -415,14 +422,27 @@ impl fmt::Debug for Hold {
 // SystemClock
 // ---------------------------------------------------------------------------
 
-fn process_origin() -> Instant {
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    *ORIGIN.get_or_init(Instant::now)
+/// Raw `CLOCK_BOOTTIME` in nanoseconds: never reset within a boot, counts
+/// a suspend too, and runs at the NTP-slewed rate like `CLOCK_REALTIME`.
+pub fn boottime_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime into a live timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_BOOTTIME) failed");
+    #[allow(clippy::unnecessary_cast)] // `time_t`/`c_long` are 32 bits on armv7
+    let ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+    ns
 }
 
-/// The real clock: `CLOCK_MONOTONIC` (via [`Instant`]) and `CLOCK_REALTIME`.
+fn process_origin() -> i64 {
+    static ORIGIN: OnceLock<i64> = OnceLock::new();
+    *ORIGIN.get_or_init(boottime_ns)
+}
+
+/// The real clock: `CLOCK_BOOTTIME` and `CLOCK_REALTIME`.
 ///
-/// All instances share one process-wide monotonic origin.
+/// All instances share one process-wide origin (`now()` counts from it);
+/// [`Clock::boot_ns`] is the raw `CLOCK_BOOTTIME`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -432,13 +452,15 @@ impl SystemClock {
         Arc::new(SystemClock)
     }
 
-    fn to_instant(t: MonoTime) -> Instant {
-        process_origin() + t.since_origin()
+    /// The `Instant` at which `t` is reached (the waits of the standard
+    /// library are relative, so only the time remaining matters).
+    fn instant_of(&self, t: MonoTime) -> Instant {
+        Instant::now() + t.saturating_duration_since(self.now())
     }
 }
 
 /// The kernel's boot ID (`/proc/sys/kernel/random/boot_id`), read once;
-/// empty if it can't be read. Monotonic times ([`Clock::mono_ns`]) are
+/// empty if it can't be read. Boot times ([`Clock::boot_ns`]) are
 /// comparable between processes only within one boot.
 pub fn boot_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -449,25 +471,23 @@ pub fn boot_id() -> &'static str {
 
 impl Clock for SystemClock {
     fn now(&self) -> MonoTime {
-        let d = Instant::now().saturating_duration_since(process_origin());
-        MonoTime::from_nanos(d.as_nanos().min(u64::MAX as u128) as u64)
+        MonoTime::from_nanos(u64::try_from(boottime_ns() - process_origin()).unwrap_or(0))
     }
 
     fn wall(&self) -> EpochMs {
         EpochMs::from_system_time(SystemTime::now())
     }
 
-    fn mono_ns(&self) -> i64 {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: clock_gettime into a live timespec.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        #[allow(clippy::unnecessary_cast)] // `time_t`/`c_long` are 32 bits on armv7
-        let ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
-        ns
+    fn boot_ns(&self) -> i64 {
+        boottime_ns()
+    }
+
+    fn boot_id(&self) -> String {
+        boot_id().to_string()
     }
 
     fn wait_until(&self, deadline: Option<MonoTime>, signal: Option<&Signal>) -> WaitOutcome {
-        let deadline_i = deadline.map(Self::to_instant);
+        let deadline_i = deadline.map(|t| self.instant_of(t));
         match signal {
             Some(s) => s.wait_real(deadline_i),
             None => {
@@ -562,6 +582,9 @@ struct VcState {
     now: MonoTime,
     start_wall: EpochMs,
     wall_shift_ms: i64,
+    /// `now` at the last (simulated) boot, and that boot's ID.
+    boot_at: MonoTime,
+    boot_id: String,
     auto: bool,
     next_seq: u64,
     holds: usize,
@@ -726,6 +749,8 @@ impl VirtualClock {
                     now: MonoTime::ZERO,
                     start_wall,
                     wall_shift_ms: 0,
+                    boot_at: MonoTime::ZERO,
+                    boot_id: next_virtual_boot_id(),
                     auto: false,
                     next_seq: 0,
                     holds: 0,
@@ -738,6 +763,15 @@ impl VirtualClock {
                 cv_quiet: Condvar::new(),
             }),
         })
+    }
+
+    /// Simulates a reboot for whatever reads [`Clock::boot_ns`] and
+    /// [`Clock::boot_id`]: a new boot ID, and boot time from 0 again.
+    /// Scheduling ([`Clock::now`]) and the wall clock go on unchanged.
+    pub fn reboot(&self) {
+        let mut st = self.inner.lock();
+        st.boot_at = st.now;
+        st.boot_id = next_virtual_boot_id();
     }
 
     /// Advances time by `d`, waking every waiter whose deadline is reached,
@@ -862,9 +896,24 @@ impl VirtualClock {
     }
 }
 
+/// A boot ID of a [`VirtualClock`], unique in the process.
+fn next_virtual_boot_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("virtual-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Clock for VirtualClock {
     fn now(&self) -> MonoTime {
         self.inner.lock().now
+    }
+
+    fn boot_ns(&self) -> i64 {
+        let st = self.inner.lock();
+        st.now.saturating_duration_since(st.boot_at).as_nanos().min(i64::MAX as u128) as i64
+    }
+
+    fn boot_id(&self) -> String {
+        self.inner.lock().boot_id.clone()
     }
 
     fn wall(&self) -> EpochMs {

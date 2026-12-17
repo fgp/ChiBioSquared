@@ -6,9 +6,9 @@
 //! # Rules
 //! * **NTP:** `Synced` when systemd-timesyncd reports synchronisation
 //!   ([`NtpProbe`]: the flag file `/run/systemd/timesync/synchronized`, or
-//!   `timedatectl show -p NTPSynchronized`; both read-only) **and** the wall
-//!   clock is not earlier than the newest persisted `last_commit_wall`
-//!   (otherwise it is definitely wrong).
+//!   `timedatectl show -p NTPSynchronized`; both read-only). Nothing else:
+//!   stored data holds experiment time only, so there is no wall time to
+//!   compare the clock with.
 //! * **User:** `confirm_time` sets the system clock (`clock_settime`)
 //!   and makes the state `UserConfirmed`. Only while `Unconfirmed`; a call
 //!   while trusted changes nothing. The confirmation survives a supervisor
@@ -125,9 +125,6 @@ pub enum TrustEvent {
     /// (not by our own `confirm_time`). `discrepancy`: after a user
     /// confirmation, with NTP synchronised.
     Stepped { delta_ms: i64, discrepancy: bool },
-    /// NTP reports synchronisation but the wall clock is before the newest
-    /// persisted commit.
-    NtpBeforeCommit { wall: EpochMs, newest: EpochMs },
 }
 
 /// The trust state machine. Pure: time and NTP readings are passed in.
@@ -137,40 +134,27 @@ pub struct TrustTracker {
     ntp: bool,
     user_confirmed: bool,
     unconfirmed_since: Option<EpochMs>,
-    newest_commit_wall: Option<EpochMs>,
     last_confirmation: Option<(EpochMs, TimeSource)>,
     /// `wall − mono` at the last update, in ms.
     offset_ms: Option<i64>,
-    warned_before_commit: bool,
 }
 
 impl TrustTracker {
     /// The initial state at supervisor start. `user_confirmed_at`: a
     /// confirmation from this boot (from `time_confirmation.json`).
-    pub fn new(newest_commit_wall: Option<EpochMs>, user_confirmed_at: Option<EpochMs>) -> Self {
+    pub fn new(user_confirmed_at: Option<EpochMs>) -> Self {
         TrustTracker {
             trust: ClockTrust::Unconfirmed,
             ntp: false,
             user_confirmed: user_confirmed_at.is_some(),
             unconfirmed_since: None,
-            newest_commit_wall,
             last_confirmation: user_confirmed_at.map(|t| (t, TimeSource::User)),
             offset_ms: None,
-            warned_before_commit: false,
         }
     }
 
     pub fn trust(&self) -> ClockTrust {
         self.trust
-    }
-
-    /// Raises the newest known commit wall time.
-    pub fn note_commit_wall(&mut self, t: Option<EpochMs>) {
-        if let Some(t) = t {
-            if self.newest_commit_wall.is_none_or(|n| t > n) {
-                self.newest_commit_wall = Some(t);
-            }
-        }
     }
 
     /// Re-evaluates with a fresh NTP reading. `mono_ms` is monotonic time in
@@ -190,9 +174,8 @@ impl TrustTracker {
         self.offset_ms = Some(offset);
         self.ntp = ntp;
 
-        let before_commit = self.newest_commit_wall.is_some_and(|n| wall < n);
         let from = self.trust;
-        let to = if ntp && !before_commit {
+        let to = if ntp {
             ClockTrust::Synced
         } else if from.is_trusted() {
             // Sticky; UserConfirmed stays until NTP takes over.
@@ -202,13 +185,6 @@ impl TrustTracker {
         } else {
             ClockTrust::Unconfirmed
         };
-        if ntp && before_commit && !self.warned_before_commit {
-            self.warned_before_commit = true;
-            ev.push(TrustEvent::NtpBeforeCommit {
-                wall,
-                newest: self.newest_commit_wall.unwrap_or(wall),
-            });
-        }
         if to != from {
             if to == ClockTrust::Synced && !from.is_trusted() {
                 self.last_confirmation = Some((wall, TimeSource::Ntp));
@@ -242,7 +218,6 @@ impl TrustTracker {
             trust: self.trust,
             now,
             unconfirmed_since: self.unconfirmed_since,
-            newest_commit_wall: self.newest_commit_wall,
             ntp_synchronized: self.ntp,
             last_confirmation: self.last_confirmation,
         }
@@ -258,7 +233,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_until_ntp() {
-        let mut t = TrustTracker::new(None, None);
+        let mut t = TrustTracker::new(None);
         assert!(
             t.update(false, T, 0)
                 .iter()
@@ -284,19 +259,8 @@ mod tests {
     }
 
     #[test]
-    fn wall_before_newest_commit_is_unconfirmed_even_with_ntp() {
-        let mut t = TrustTracker::new(Some(EpochMs(T.0 + 10_000)), None);
-        let ev = t.update(true, T, 0);
-        assert_eq!(t.trust(), ClockTrust::Unconfirmed);
-        assert!(matches!(ev[0], TrustEvent::NtpBeforeCommit { .. }));
-        // the clock catches up
-        t.update(true, EpochMs(T.0 + 11_000), 11_000);
-        assert_eq!(t.trust(), ClockTrust::Synced);
-    }
-
-    #[test]
     fn user_confirmation_then_ntp_discrepancy() {
-        let mut t = TrustTracker::new(None, None);
+        let mut t = TrustTracker::new(None);
         t.update(false, EpochMs(1_600_000_000_000), 0);
         // the user sets the clock to T at mono 1000
         t.confirm_user(T, 1000);
@@ -324,7 +288,7 @@ mod tests {
 
     #[test]
     fn persisted_confirmation_counts() {
-        let mut t = TrustTracker::new(None, Some(T));
+        let mut t = TrustTracker::new(Some(T));
         t.update(false, T, 0);
         assert_eq!(t.trust(), ClockTrust::UserConfirmed);
     }

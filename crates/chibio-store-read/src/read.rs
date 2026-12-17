@@ -110,10 +110,11 @@ pub fn read_records(conn: &Connection, dev: i64, after: u64, limit: Option<usize
         return Ok(Vec::new());
     };
     let mut values = sample_values(conn, dev, first.seq, last.seq)?;
+    let tb = crate::timebase::read_time_base(conn)?;
     rows.into_iter()
         .map(|r| {
             let v = values.remove(&r.seq);
-            r.into_record(v)
+            r.into_record(v, &tb)
         })
         .collect()
 }
@@ -163,6 +164,7 @@ pub fn query_records(
         "SELECT v.name, v.type, sv.value FROM sample_values sv JOIN variables v ON v.var = sv.var
          WHERE sv.dev = ?1 AND sv.seq = ?2",
     )?;
+    let tb = crate::timebase::read_time_base(conn)?;
     rows.into_iter()
         .map(|r| {
             let values = if r.kind == KIND_SAMPLE {
@@ -180,7 +182,7 @@ pub fn query_records(
             } else {
                 None
             };
-            r.into_record(values)
+            r.into_record(values, &tb)
         })
         .collect()
 }
@@ -316,9 +318,9 @@ impl DbReader {
         experiment_script_hashes(&self.conn)
     }
 
-    /// Newest `last_commit_wall` over every device's checkpoints.
-    pub fn newest_commit_wall(&self) -> Result<Option<EpochMs>> {
-        crate::state::newest_commit_wall(&self.conn)
+    /// The experiment's `time_base` table.
+    pub fn time_base(&self) -> Result<crate::TimeBase> {
+        crate::timebase::read_time_base(&self.conn)
     }
 
     /// The stored state of `device` (empty if it has none).

@@ -7,8 +7,8 @@
 //!
 //! | Handle | Process | Writes |
 //! |---|---|---|
-//! | [`ManagerDb`] | the manager | creates the file; the `experiment` row, `members`, the ending mark, the end, `devices.name` |
-//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows, segments |
+//! | [`ManagerDb`] | the manager | creates the file; the `experiment` row, `members`, the ending mark, the end, `devices.name`; a `time_base` row per boot (the first at the creation) |
+//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows; the `real` of the current boot's `time_base` row (anchoring) |
 //! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!
 //! # Durability
@@ -42,8 +42,8 @@ use rusqlite::{Connection, OpenFlags};
 
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
-    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, VType,
-    json_err,
+    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, TimeBase,
+    TimeBaseRow, VType, json_err,
 };
 pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};
 pub use manager::{ManagerDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};

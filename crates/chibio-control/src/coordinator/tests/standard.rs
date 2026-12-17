@@ -39,12 +39,11 @@ fn standard_experiment_48h() {
     rig.stop(&c);
     assert_eq!(c.status().unwrap().run_state, RunState::Running);
 
-    // Data: every record, contiguous, with slot and segment.
+    // Data: every record, contiguous, with slot and experiment time.
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     assert_eq!(recs[0].seq, 1);
-    // (Wall times stay tentative: no supervisor publishes `system/time`.)
-    let odd: Vec<_> = recs.iter().filter(|r| !(r.slot == Some(Slot::M0) && r.segment == 0)).collect();
+    let odd: Vec<_> = recs.iter().filter(|r| r.slot != Some(Slot::M0)).collect();
     assert!(odd.is_empty(), "{:?}", &odd[..odd.len().min(5)]);
     // History rows for the `record` variables when they change: the
     // temperature at most at every thermostat run (every 30 s; a reading

@@ -78,7 +78,6 @@ fn reactivation_within_experiment() {
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
     let last = samples(&recs).last().cloned().unwrap();
-    assert_eq!(last.segment, 0);
     assert!(
         (last.t_exp - 750.0).abs() < 5.0,
         "t_exp runs through the inactive time: {}",

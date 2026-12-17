@@ -2,7 +2,7 @@
 //! reconnecting link ([`Link`]) under the generated async clients of
 //! [`crate::api`].
 //!
-//! Every call carries its absolute deadline (`CLOCK_MONOTONIC` ns) as an
+//! Every call carries its absolute deadline (`CLOCK_BOOTTIME` ns) as an
 //! argument: the manager forwards it to the stack unchanged. (tarpc's own
 //! context deadline travels relative, so a request that waited in a
 //! stopped manager's socket buffer would get a fresh one.) The tarpc
@@ -182,7 +182,7 @@ impl<C: Connect, E: TransportError> Link<C, E> {
 
     /// One call with the deadline `now + total`, no retries. `f` performs
     /// the tarpc call with the context and the absolute deadline
-    /// (`CLOCK_MONOTONIC` ns).
+    /// (`CLOCK_BOOTTIME` ns).
     pub async fn call<T, F, Fut>(&self, method: &'static str, total: Duration, f: F) -> Result<T, E>
     where
         F: FnOnce(C, tarpc::context::Context, i64) -> Fut,

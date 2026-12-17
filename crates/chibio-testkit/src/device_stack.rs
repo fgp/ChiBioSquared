@@ -651,6 +651,11 @@ impl StackDeviceRig {
 
     fn check_cultures(&mut self) -> Result<(), String> {
         let mut bad = Vec::new();
+        // Experiment time and real time in what the manager hands out.
+        match self.stack()?.check_times("od.value") {
+            Ok(text) => self.say(text),
+            Err(e) => bad.push(e),
+        }
         for (r, s) in self.cultures.iter().enumerate() {
             let (text, problems) = experiment::judge(r, s, self.duration_s, true);
             self.say(text);

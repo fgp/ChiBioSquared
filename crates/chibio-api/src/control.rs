@@ -170,7 +170,7 @@ pub struct ScriptRow {
 /// `join` (proposal 8): the experiment, a random generation, the scripts
 /// (read from the experiment's copy and checked against their hashes) and
 /// the scripts to activate at a first start.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JoinRequest {
     pub experiment: ExperimentRef,
     /// Random per join: never repeats across manager restarts.
@@ -180,6 +180,12 @@ pub struct JoinRequest {
     /// (`lifecycle(check)`, `lifecycle(enabled)`) before the join is
     /// committed; a refusal fails the `run`.
     pub activate: Vec<String>,
+    /// The experiment's current boot (its `time_base` row): experiment
+    /// time is `CLOCK_BOOTTIME` (s) plus this offset (`exp - boot` of the
+    /// row; docs/design.md, "Experiment time and the time base").
+    pub time_offset_s: f64,
+    /// That row's segment (one per boot of the experiment).
+    pub segment: u32,
 }
 
 /// `resume` (proposal 8): one chunk of the stored state, a plain slice of
@@ -435,14 +441,14 @@ impl Default for HistoryQuery {
 pub struct RangePoint {
     /// Mean `t_exp` of the samples in the bucket (seconds).
     pub t_exp: f64,
+    /// Real time of `t_exp` (from the experiment's `time_base` table);
+    /// `None` where it can't be translated.
+    pub t_real: Option<EpochMs>,
     pub min: f64,
     pub max: f64,
     pub mean: f64,
     /// Samples in the bucket.
     pub n: u32,
-    /// At least one sample's wall time is tentative: it was recorded with
-    /// an unconfirmed clock.
-    pub tentative: bool,
 }
 
 /// The points of one variable, ordered by time.
@@ -515,8 +521,8 @@ pub struct VariableUpdate {
     /// `seq` of the record the value comes from.
     pub seq: u64,
     pub t_exp: f64,
-    /// As recorded (not clock-corrected: tentative times are the live ones).
-    pub t_tentative: bool,
+    /// Real time of `t_exp`; `None` where it can't be translated.
+    pub t_real: Option<EpochMs>,
     pub name: String,
     pub value: crate::vars::Value,
 }
@@ -912,9 +918,11 @@ pub struct ExperimentInfo {
 pub struct CreateExperiment {
     /// 1–200 characters, as typed.
     pub name: String,
-    /// The user-confirmed time (browser `Date.now()`); required while the
-    /// clock is `Unconfirmed`, otherwise optional (if given, it confirms the
-    /// time like `confirm_time`).
+    /// The client's current time (the browser's `Date.now()`). Used only
+    /// while the clock is not trusted: the manager then sets the system
+    /// clock to it and marks it confirmed for this boot (`confirm_time`)
+    /// before it creates the experiment. Without it an untrusted clock
+    /// refuses the create (`ClockUnconfirmed`).
     pub confirm_time: Option<EpochMs>,
     /// See [`ExperimentFile::default_config`].
     pub default_config: Option<RunConfig>,
@@ -980,7 +988,10 @@ pub struct ExperimentState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorSavedState {
     pub device: DeviceId,
-    /// When the values were saved; `None`: never.
+    /// Experiment time of the checkpoint the values are from; `None`:
+    /// never saved.
+    pub saved_at_exp: Option<f64>,
+    /// Real time of `saved_at_exp`.
     pub saved_at: Option<EpochMs>,
     /// The standard scripts first.
     pub scripts: Vec<ExperimentScript>,
@@ -1032,11 +1043,10 @@ pub struct ScriptRun {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptTime {
-    pub t_wall: EpochMs,
     /// Experiment time, seconds.
     pub t_exp: f64,
-    /// The clock was not confirmed (docs/design.md 8.4).
-    pub uncertain: bool,
+    /// Real time of `t_exp` (from the experiment's `time_base` table).
+    pub t_real: Option<EpochMs>,
 }
 
 /// Result of [`ControlService::export_csv`].
@@ -1069,8 +1079,9 @@ pub trait ControlService: Send + Sync {
     fn time_status(&self) -> ControlResult<TimeStatus>;
 
     /// Sets the system clock to `now` and marks the clock
-    /// `UserConfirmed`; reactor processes compute and record the gap
-    /// correction. Rejects implausible times (`InvalidArgument`).
+    /// `UserConfirmed` for this boot (a no-op while it is trusted). The
+    /// datalogger then anchors the experiment's current boot in real
+    /// time. Rejects implausible times (`InvalidArgument`).
     fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus>;
 
     /// Passes through `HalAdmin::reset_fault`.

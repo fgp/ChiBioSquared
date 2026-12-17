@@ -9,8 +9,9 @@ use chibio_api::time::ClockTrust;
 use chibio_clock::EpochMs;
 use rusqlite::{Connection, params};
 
-use chibio_store_read::state::newest_commit_wall;
-use chibio_store_read::{Member, read_devices, read_experiment, read_members};
+use chibio_store_read::{
+    Member, TimeBaseRow, insert_time_base, max_stored_exp, read_devices, read_experiment, read_members, read_time_base,
+};
 
 use super::{DbError, DeviceInfo, ExperimentMeta, Result, ScriptFile, json_err, open_rw, schema, wal_bytes, wal_checkpoint};
 
@@ -81,8 +82,18 @@ impl ManagerDb {
     /// caller has already copied and synced into `<experiment>/scripts/`).
     /// Atomic: built as `<path>.tmp` (rollback journal, `synchronous=FULL`),
     /// renamed into place, then switched to WAL. Fails if `path` exists; the
-    /// parent directory must exist.
-    pub fn create(path: &Path, meta: &ExperimentMeta, scripts: &[ScriptFile], members: &[Member]) -> Result<ManagerDb> {
+    /// parent directory must exist. `start` is the first `time_base` row
+    /// (segment 0, `exp` 0, the creation in boot time and real time).
+    pub fn create(
+        path: &Path,
+        meta: &ExperimentMeta,
+        start: &TimeBaseRow,
+        scripts: &[ScriptFile],
+        members: &[Member],
+    ) -> Result<ManagerDb> {
+        if start.segment != 0 || start.exp != 0.0 || start.real.is_none() {
+            return Err(DbError::Invalid(format!("the first time base row must be segment 0 at 0 s with a real time: {start:?}")));
+        }
         if path.exists() {
             return Err(DbError::AlreadyExists(path.to_path_buf()));
         }
@@ -104,6 +115,7 @@ impl ManagerDb {
                 "INSERT INTO experiment (id, folder, name, created, created_clock, ended) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
                 params![meta.folder, meta.name, meta.created.0, clock_str(meta.created_clock)?, meta.ended.map(|e| e.0)],
             )?;
+            insert_time_base(&tx, start)?;
             {
                 let mut st = tx.prepare("INSERT INTO scripts (path, sha256, info, error) VALUES (?1, ?2, ?3, ?4)")?;
                 for s in scripts {
@@ -247,10 +259,33 @@ impl ManagerDb {
         wal_bytes(&self.path)
     }
 
-    /// Newest `last_commit_wall` over every device's checkpoints (clock
-    /// trust check, docs/design.md, "Clock trust").
-    pub fn newest_commit_wall(&self) -> Result<Option<EpochMs>> {
-        newest_commit_wall(&self.conn)
+    /// The `time_base` row of boot `boot_id`, written first if the
+    /// experiment has none for it (the first resume of a boot; docs/design.md,
+    /// "Experiment time and the time base"): the next segment, at the
+    /// highest experiment time stored so far (records and stored states of
+    /// every device; at least the last row's), `boot` 0 (the boot's
+    /// instant: the device is taken to have rebooted right after its last
+    /// stored time), `real` unknown. One transaction. Returns the row and
+    /// whether it is new.
+    pub fn boot_row(&self, boot_id: &str) -> Result<(TimeBaseRow, bool)> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tb = read_time_base(&tx)?;
+        if let Some(r) = tb.of_boot(boot_id) {
+            let r = r.clone();
+            tx.commit()?;
+            return Ok((r, false));
+        }
+        let last = tb.last().ok_or_else(|| DbError::Invalid("the experiment has no time base".into()))?;
+        let exp = max_stored_exp(&tx)?.map_or(last.exp, |m| m.max(last.exp));
+        let row = TimeBaseRow { segment: last.segment + 1, exp, boot: 0.0, real: None, boot_id: boot_id.to_string() };
+        insert_time_base(&tx, &row)?;
+        tx.commit()?;
+        Ok((row, true))
+    }
+
+    /// The experiment's `time_base` table.
+    pub fn time_base(&self) -> Result<chibio_store_read::TimeBase> {
+        read_time_base(&self.conn)
     }
 
     /// The connection, for ad-hoc queries (export, tests).

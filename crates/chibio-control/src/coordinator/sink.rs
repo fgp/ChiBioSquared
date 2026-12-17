@@ -65,60 +65,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The time base of a run (proposal 8, `run/time_base` and
-/// `run/segment`): experiment time `exp` at the monotonic instant
-/// `mono_ns` of boot `boot_id`.
+/// The time of a run: the experiment's current boot (its `time_base` row,
+/// written by the manager) as the manager sent it at the join. Experiment
+/// time is `CLOCK_BOOTTIME` (s) plus `offset`; a restart of the process in
+/// the same boot gets the same offset, so time continues exactly
+/// (docs/design.md, "Experiment time and the time base").
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimeBase {
-    pub exp: f64,
-    pub mono_ns: i64,
-    pub boot_id: String,
+    /// `exp - boot` of the boot's row (s).
+    pub offset: f64,
+    /// The row's segment (one per boot of the experiment).
     pub segment: u32,
 }
 
 impl TimeBase {
-    /// A first start: experiment time 0 now, segment 0.
-    pub fn fresh(clock: &dyn Clock) -> TimeBase {
-        TimeBase { exp: 0.0, mono_ns: clock.mono_ns(), boot_id: chibio_clock::boot_id().to_string(), segment: 0 }
-    }
-
-    /// A stored `run/time_base` (segment 0; the segment is its own key).
-    pub fn from_plain(v: &PlainValue) -> Option<TimeBase> {
-        let PlainValue::Map(m) = v else { return None };
-        let exp = match m.get("exp")? {
-            PlainValue::Float(x) => *x,
-            PlainValue::Int(x) => *x as f64,
-            _ => return None,
-        };
-        let PlainValue::Int(mono_ns) = m.get("mono_ns")? else { return None };
-        let PlainValue::String(boot_id) = m.get("boot_id")? else { return None };
-        Some(TimeBase { exp, mono_ns: *mono_ns, boot_id: boot_id.clone(), segment: 0 })
-    }
-
-    /// The base of a resume: the stored one within the same boot (time
-    /// continues exactly); after a reboot a new segment at `continue_exp`
-    /// (the stored base's time if the manager gave none).
-    pub fn resumed(stored: Option<TimeBase>, segment: Option<u32>, continue_exp: Option<f64>, clock: &dyn Clock) -> TimeBase {
-        match stored {
-            Some(b) if b.boot_id == chibio_clock::boot_id() => TimeBase { segment: segment.unwrap_or(0), ..b },
-            b => {
-                let exp = continue_exp.unwrap_or_else(|| {
-                    tracing::warn!("resume after a reboot without run/continue_exp: continuing at the stored time base");
-                    b.as_ref().map_or(0.0, |b| b.exp)
-                });
-                TimeBase {
-                    exp,
-                    mono_ns: clock.mono_ns(),
-                    boot_id: chibio_clock::boot_id().to_string(),
-                    segment: segment.map_or(0, |s| s + 1),
-                }
-            }
-        }
-    }
-
     /// Experiment time now.
     pub fn t_exp(&self, clock: &dyn Clock) -> f64 {
-        self.exp + (clock.mono_ns() - self.mono_ns) as f64 / 1e9
+        clock.boot_ns() as f64 / 1e9 + self.offset
     }
 }
 
@@ -335,15 +298,6 @@ impl DataSink {
                 let m = [("path".to_string(), PlainValue::from(path.as_str())), ("sha256".to_string(), PlainValue::from(sha.as_str()))];
                 put(keys::run_config(s), PlainValue::Map(m.into()));
             }
-        }
-        if let Some(t) = &f.time {
-            put(keys::RUN_SEGMENT.into(), PlainValue::Int(t.segment as i64));
-            let m = [
-                ("exp".to_string(), PlainValue::Float(t.exp)),
-                ("mono_ns".to_string(), PlainValue::Int(t.mono_ns)),
-                ("boot_id".to_string(), PlainValue::from(t.boot_id.as_str())),
-            ];
-            put(keys::RUN_TIME_BASE.into(), PlainValue::Map(m.into()));
         }
         (out, version)
     }

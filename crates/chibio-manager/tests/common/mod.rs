@@ -399,7 +399,7 @@ pub fn history() -> HistoryRange {
         bucket_s: 5.0,
         series: vec![RangeSeries {
             name: "hw.temp.ir".into(),
-            points: vec![RangePoint { t_exp: 1.5, min: 30.5, max: 0.1 + 0.2, mean: 20.0, n: 3, tentative: true }],
+            points: vec![RangePoint { t_exp: 1.5, t_real: Some(EpochMs(1_796_743_801_500)), min: 30.5, max: 0.1 + 0.2, mean: 20.0, n: 3 }],
         }],
         last_seq: 77,
     }
@@ -407,7 +407,7 @@ pub fn history() -> HistoryRange {
 
 pub fn variable_updates() -> VariableUpdates {
     VariableUpdates {
-        updates: vec![VariableUpdate { seq: 5, t_exp: 2.5, t_tentative: false, name: "cycle.od".into(), value: Value::Float(0.1 + 0.2) }],
+        updates: vec![VariableUpdate { seq: 5, t_exp: 2.5, t_real: None, name: "cycle.od".into(), value: Value::Float(0.1 + 0.2) }],
         last_seq: 5,
         truncated: false,
     }
@@ -420,7 +420,7 @@ pub fn record_page() -> RecordPage {
     values.insert("cycle.count".to_string(), Value::Int(3));
     values.insert("hw.stir.on".to_string(), Value::Bool(false));
     values.insert("device.label".to_string(), Value::String("x".into()));
-    let rec = |seq, body| Record { seq, body, source: "thermostat".into(), slot: Some(Slot::M2), t_wall: EpochMs(100 + seq as i64), t_exp: seq as f64 / 2.0, t_tentative: seq % 2 == 1, segment: 1 };
+    let rec = |seq, body| Record { seq, body, source: "thermostat".into(), slot: Some(Slot::M2), t_exp: seq as f64 / 2.0, t_real: (seq % 2 == 1).then_some(EpochMs(100 + seq as i64)) };
     RecordPage {
         records: vec![
             rec(11, RecordBody::Sample { values }),
@@ -460,7 +460,6 @@ pub fn time_status() -> TimeStatus {
         trust: ClockTrust::UserConfirmed,
         now: EpochMs(1_796_743_800_000),
         unconfirmed_since: Some(EpochMs(1)),
-        newest_commit_wall: Some(EpochMs(2)),
         ntp_synchronized: false,
         last_confirmation: Some((EpochMs(3), TimeSource::User)),
     }
@@ -832,6 +831,11 @@ impl ControlService for FakeSupervisor {
     }
     fn confirm_time(&self, now: EpochMs) -> ControlResult<TimeStatus> {
         self.beh.enter(format!("confirm_time {now:?}"))?;
+        // As the supervisor: an untrusted clock is set and confirmed.
+        let mut t = self.trust.lock().unwrap();
+        if *t == Some(ClockTrust::Unconfirmed) {
+            *t = Some(ClockTrust::UserConfirmed);
+        }
         Ok(time_status())
     }
     fn reset_fault(&self, device: &DeviceId) -> ControlResult<()> {
@@ -962,12 +966,13 @@ pub fn sim_snapshot(device: &DeviceId) -> SimSnapshot {
 }
 
 pub fn experiment_state() -> ExperimentState {
-    let at = |t: f64| ScriptTime { t_wall: EpochMs(100), t_exp: t, uncertain: true };
+    let at = |t: f64| ScriptTime { t_exp: t, t_real: Some(EpochMs(100)) };
     let name = |n: &str| VarName::new(n).unwrap();
     ExperimentState {
         experiment: experiment_info(false),
         reactors: vec![ReactorSavedState {
             device: m0(),
+            saved_at_exp: Some(7.5),
             saved_at: Some(EpochMs(200)),
             scripts: vec![ExperimentScript {
                 name: "thermostat".into(),

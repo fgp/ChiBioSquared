@@ -23,12 +23,13 @@ function shown(value, meta) {
 }
 
 function Run({ run, current }) {
-  const guess = run.on.uncertain || run.off?.uncertain;
+  // Both times: experiment time always, real time where the backend
+  // could translate it.
+  const at = (x) => (x.t_real != null ? dateTime(x.t_real) : `at ${duration(x.t_exp)}`);
   const took = run.off && run.off.t_exp - run.on.t_exp;
-  const end = run.off ? `${dateTime(run.off.t_wall)} (${duration(took)}, ${OFF_BY[run.off_by] || 'off'})`
+  const end = run.off ? `${at(run.off)} (${duration(took)}, ${OFF_BY[run.off_by] || 'off'})`
     : current ? 'still on' : 'end not recorded';
-  return html`<li>${dateTime(run.on.t_wall)} – ${end}
-    ${guess && html` <${Badge} tone="warn" title="The clock was not confirmed at that time.">time uncertain<//>`}</li>`;
+  return html`<li>${at(run.on)} – ${end}</li>`;
 }
 
 const own = (name) => name.slice(name.indexOf('.') + 1);
@@ -71,7 +72,8 @@ function Script({ script, current, folder }) {
 function Reactor({ exp, reactor }) {
   const vars = Object.entries(reactor.variables);
   return html`<${Card} title=${deviceLabel(exp, reactor.device)}>
-    <p class="muted">${reactor.saved_at ? `Values as saved ${dateTime(reactor.saved_at)}` : 'No values saved'}</p>
+    <p class="muted">${reactor.saved_at != null ? `Values as saved ${dateTime(reactor.saved_at)}`
+      : reactor.saved_at_exp != null ? `Values as saved at ${duration(reactor.saved_at_exp)}` : 'No values saved'}</p>
     ${reactor.scripts.map((s) => html`<${Script} key=${s.name} script=${s} current=${exp.current} folder=${exp.folder} />`)}
     ${vars.length > 0 && html`<details><summary>Device variables (${vars.length})</summary>
       <${KV} rows=${vars.map(([k, v]) => [html`<code>${k}</code>`, shown(v)])} /></details>`}

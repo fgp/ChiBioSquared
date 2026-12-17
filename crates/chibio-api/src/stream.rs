@@ -17,11 +17,11 @@
 //! * values are [`PlainValue`] (a type of its own: `vars::Value` holds
 //!   scalars only and is matched exhaustively by its callers);
 //! * event `data` is JSON (`serde_json::Value`), as in the stored records;
-//! * monotonic times (`t_mono`) are raw `CLOCK_MONOTONIC` nanoseconds
-//!   (`i64`, like the cq header's deadline); wall times are [`EpochMs`];
-//!   `boot_id` is the kernel's boot ID as a string;
-//! * `t_exp` and `segment` are `Option`: an idle reactor has no time base
-//!   and no segment (5.1, "The time base");
+//! * the only time on this stream is experiment time (`t_exp`, seconds,
+//!   docs/design.md "Time"): nothing between the stack's processes knows
+//!   the mapping to real time, which the manager adds for its clients
+//!   (`t_real`, always `None` here);
+//! * `t_exp` is `Option`: an idle reactor's items have none;
 //! * a `Values` / `Events` stream item carries its entries / records
 //!   directly, not a nested batch.
 
@@ -67,13 +67,6 @@ pub mod keys {
     pub const RUN_GENERATION: &str = "run/generation";
     /// The slot.
     pub const RUN_SLOT: &str = "run/slot";
-    /// The segment.
-    pub const RUN_SEGMENT: &str = "run/segment";
-    /// The time base: the experiment time at a monotonic instant, and the
-    /// boot ID.
-    pub const RUN_TIME_BASE: &str = "run/time_base";
-    /// Only in resume chunks (proposal 6.4).
-    pub const RUN_CONTINUE_EXP: &str = "run/continue_exp";
     /// The join is complete (`true`): set in the commit of a first start,
     /// after the scripts switched on at the start ran `lifecycle(check)`
     /// and `lifecycle(enabled)`. A stored state without it is not a join:
@@ -647,14 +640,14 @@ impl EventRecord {
 /// or [`SOURCE_DATALOGGER`]): how many were lost, if known, the time
 /// range, if known, and the range of `seq` numbers that were given to
 /// lost records (a gap in the device's numbers), if any.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordsLostData {
     /// The number of records dropped (unknown after a datalogger restart).
     pub count: Option<u64>,
-    /// Wall time of the first lost record, if known.
-    pub from: Option<EpochMs>,
-    /// Wall time of the last lost record, if known.
-    pub to: Option<EpochMs>,
+    /// Experiment time of the first lost record, if known.
+    pub from: Option<f64>,
+    /// Experiment time of the last lost record, if known.
+    pub to: Option<f64>,
     /// The lowest `seq` given to a lost record (the datalogger's failed
     /// commits); `None` if the lost records had no numbers yet.
     pub first_seq: Option<u64>,
@@ -683,18 +676,15 @@ pub struct Record {
     /// As sent.
     #[serde(default)]
     pub data: serde_json::Value,
-    /// The datalogger's wall time when it read the event.
-    pub t_wall: EpochMs,
-    /// The datalogger's `CLOCK_MONOTONIC` time (ns) when it read the event.
-    pub t_mono: i64,
-    /// The kernel's boot ID at `t_mono`.
-    pub boot_id: String,
-    /// Experiment time (s), from the device's time base; `None` without one.
+    /// Experiment time (s) when the datalogger read the event; `None`
+    /// for a device that runs no experiment (or before the experiment's
+    /// time base of this boot was written).
     pub t_exp: Option<f64>,
-    /// `t_wall` is tentative (the clock wasn't trusted).
-    pub t_tentative: bool,
-    /// The device's segment; `None` without a run.
-    pub segment: Option<u32>,
+    /// Real time of `t_exp`: only in the manager's answers to its clients
+    /// (translated from the experiment's `time_base` table); always `None`
+    /// on the datalogger's stream.
+    #[serde(default)]
+    pub t_real: Option<EpochMs>,
     /// The device's slot.
     pub slot: Option<Slot>,
 }
@@ -741,16 +731,15 @@ pub struct DeviceStart {
 
 /// A checkpoint as the datalogger relays it: the values before it are
 /// consistent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointItem {
     /// The device.
     pub device: DeviceId,
     /// The highest `seq` given to the device before it.
     pub seq: u64,
-    /// The datalogger's wall time when it read the checkpoint.
-    pub t_wall: EpochMs,
-    /// Its `CLOCK_MONOTONIC` time (ns) then.
-    pub t_mono: i64,
+    /// Experiment time when the datalogger read the checkpoint; `None`
+    /// without a run.
+    pub t_exp: Option<f64>,
     /// As sent.
     pub commit: bool,
     /// As sent.
@@ -764,14 +753,12 @@ pub struct HistoryItem {
     pub device: DeviceId,
     /// The history row's `seq` (the datalogger's).
     pub seq: u64,
-    /// The checkpoint's wall time.
-    pub t_wall: EpochMs,
     /// The checkpoint's experiment time.
     pub t_exp: Option<f64>,
-    /// `t_wall` is tentative.
-    pub t_tentative: bool,
-    /// From the state.
-    pub segment: Option<u32>,
+    /// Real time of `t_exp`: only in the manager's answers (see
+    /// [`Record::t_real`]).
+    #[serde(default)]
+    pub t_real: Option<EpochMs>,
     /// From the state.
     pub slot: Option<Slot>,
     /// The variable.
@@ -907,12 +894,8 @@ mod tests {
                 source: SOURCE_SYSTEM.into(),
                 event: "fault".into(),
                 data: serde_json::json!({"x": 1}),
-                t_wall: EpochMs(5),
-                t_mono: 7,
-                boot_id: "b".into(),
-                t_exp: None,
-                t_tentative: true,
-                segment: None,
+                t_exp: Some(7.5),
+                t_real: None,
                 slot: Some(Slot::M3),
             }],
         };

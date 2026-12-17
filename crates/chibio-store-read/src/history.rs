@@ -32,6 +32,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 pub use chibio_api::control::{HistoryRange, RangePoint, RangeSeries};
 
+use crate::timebase::{TimeBase, read_time_base};
 use crate::{DbError, Result, dev_of, last_seq, open_ro};
 
 /// Most points per series a caller may ask for.
@@ -85,14 +86,13 @@ pub struct Acc {
     sum: f64,
     sum_t: f64,
     n: u32,
-    tentative: bool,
     /// The value at the bucket's latest time (`None`: removed there).
     last: Option<f64>,
     last_t: f64,
 }
 
 impl Acc {
-    pub fn add(&mut self, v: f64, t: f64, tentative: bool) {
+    pub fn add(&mut self, v: f64, t: f64) {
         if self.n == 0 {
             self.min = v;
             self.max = v;
@@ -103,7 +103,6 @@ impl Acc {
         self.sum += v;
         self.sum_t += t;
         self.n += 1;
-        self.tentative |= tentative;
         if self.n == 1 || t >= self.last_t {
             self.last = Some(v);
             self.last_t = t;
@@ -167,12 +166,12 @@ impl Buckets {
 
     /// Adds one sample (time `t`) to series `series`; times outside the range
     /// are ignored.
-    pub fn add(&mut self, series: usize, v: f64, t: f64, tentative: bool) {
+    pub fn add(&mut self, series: usize, v: f64, t: f64) {
         if t < self.from || t > self.to {
             return;
         }
         let idx = (((t - self.from) / self.bucket_s).floor() as usize).min(self.max_points - 1);
-        self.acc[series].entry(idx).or_default().add(v, t, tentative);
+        self.acc[series].entry(idx).or_default().add(v, t);
     }
 
     /// The variable of `series` was removed at `t` (a NULL history value).
@@ -224,11 +223,11 @@ impl Buckets {
                             if a.n > 0 {
                                 points.push(RangePoint {
                                     t_exp: a.sum_t / a.n as f64,
+                                    t_real: None,
                                     min: a.min,
                                     max: a.max,
                                     mean: a.sum / a.n as f64,
                                     n: a.n,
-                                    tentative: a.tentative,
                                 });
                             }
                             carry = a.last;
@@ -237,11 +236,11 @@ impl Buckets {
                             if let Some(v) = carry {
                                 points.push(RangePoint {
                                     t_exp: from + (idx as f64 + 0.5) * bucket_s,
+                                    t_real: None,
                                     min: v,
                                     max: v,
                                     mean: v,
                                     n: 0,
-                                    tentative: false,
                                 });
                             }
                         }
@@ -271,7 +270,9 @@ pub fn history_range(
 ) -> Result<HistoryRange> {
     let mut b = Buckets::new(names, from_t_exp, to_t_exp, max_points)?;
     let last = history_buckets(db_path, device, &mut b, &ReadLimits::default())?;
-    Ok(b.finish(last))
+    let mut r = b.finish(last);
+    fill_real(&mut r, &time_base_of(db_path)?);
+    Ok(r)
 }
 
 /// The newest `t_exp` (raw) of a sample record of `device`, `None` without
@@ -383,23 +384,23 @@ fn history_buckets_upto(
     loop {
         // One chunk of sample records in raw `t_exp` order (keyset paging on
         // the index), materialised; the transaction ends with the statement.
-        let recs: Vec<(i64, f64, bool)> = guarded(&conn, lim, || {
+        let recs: Vec<(i64, f64)> = guarded(&conn, lim, || {
             let mut st = conn.prepare_cached(
-                "SELECT seq, t_exp, t_tentative FROM records
+                "SELECT seq, t_exp FROM records
                  WHERE dev = ?1 AND kind = 0 AND (t_exp, seq) > (?2, ?3) AND t_exp <= ?4
                  AND seq <= ?6
                  ORDER BY t_exp, seq LIMIT ?5",
             )?;
             let rows = st
                 .query_map(params![dev, cur_t, cur_seq, hi, chunk, db_last_seq as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        let Some(&(last_seq_in_chunk, last_t, _)) = recs.last() else { break };
+        let Some(&(last_seq_in_chunk, last_t)) = recs.last() else { break };
         let (min_seq, max_seq) = recs.iter().fold((i64::MAX, i64::MIN), |(a, b), r| (a.min(r.0), b.max(r.0)));
-        let by_seq: HashMap<i64, (f64, bool)> = recs.iter().map(|r| (r.0, (r.1, r.2))).collect();
+        let by_seq: HashMap<i64, f64> = recs.iter().map(|r| (r.0, r.1)).collect();
         // Their values, in a second short read.
         let values: Vec<(i64, i64, Option<f64>)> = guarded(&conn, lim, || {
             let mut st = conn.prepare(&values_sql)?;
@@ -417,11 +418,11 @@ fn history_buckets_upto(
             Ok(v)
         })?;
         for (seq, var, x) in values {
-            let (Some(&(t, tentative)), Some(&series)) = (by_seq.get(&seq), vars.get(&var)) else {
+            let (Some(&t), Some(&series)) = (by_seq.get(&seq), vars.get(&var)) else {
                 continue;
             };
             match x {
-                Some(x) => buckets.add(series, x, t, tentative),
+                Some(x) => buckets.add(series, x, t),
                 None => buckets.add_null(series, t),
             }
         }
@@ -449,7 +450,27 @@ pub fn history_with(db_path: &Path, device: &DeviceId, query: &HistoryQuery) -> 
     };
     let mut b = query_buckets(query, newest)?;
     let last = history_buckets(db_path, device, &mut b, &ReadLimits::default())?;
-    Ok(b.finish(last))
+    let mut r = b.finish(last);
+    fill_real(&mut r, &time_base_of(db_path)?);
+    Ok(r)
+}
+
+/// The experiment's time base (empty without a database).
+fn time_base_of(db_path: &Path) -> Result<TimeBase> {
+    if !db_path.exists() {
+        return Ok(TimeBase::default());
+    }
+    let conn = open_ro(db_path)?;
+    read_time_base(&conn)
+}
+
+/// Sets the real time of every point from the experiment's time base.
+pub fn fill_real(range: &mut HistoryRange, time_base: &TimeBase) {
+    for s in &mut range.series {
+        for p in &mut s.points {
+            p.t_real = time_base.real_of(p.t_exp);
+        }
+    }
 }
 
 /// Numeric view of a value: ints and floats, booleans as 0/1 (as in the
@@ -544,7 +565,7 @@ pub fn history_page(
             match h.value.as_ref() {
                 Some(v) => {
                     if let Some(x) = numeric(v) {
-                        b.add(i, x, t, h.t_tentative);
+                        b.add(i, x, t);
                     }
                 }
                 None => b.add_null(i, t),
@@ -563,6 +584,7 @@ pub fn history_page(
     range.from_t_exp = grid.from_t_exp;
     range.to_t_exp = grid.to_t_exp;
     range.bucket_s = bucket_s;
+    fill_real(&mut range, &time_base_of(db_path)?);
     let next = (b1 < n).then_some(HistoryCursor { bucket: b1, ..grid });
     Ok(HistoryPage { range, next })
 }
@@ -570,17 +592,14 @@ pub fn history_page(
 #[cfg(test)]
 mod page_tests {
     use super::*;
-    use chibio_api::clock::EpochMs;
     use chibio_api::vars::VarName;
 
     fn row(seq: u64, t: f64, var: &str, v: Option<f64>) -> HistoryItem {
         HistoryItem {
             device: DeviceId::new("M0-test").unwrap(),
             seq,
-            t_wall: EpochMs(0),
             t_exp: Some(t),
-            t_tentative: false,
-            segment: Some(0),
+            t_real: None,
             slot: None,
             var: VarName::new(var).unwrap(),
             value: v.map(Value::Float),

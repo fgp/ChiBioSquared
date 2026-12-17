@@ -40,7 +40,8 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
         ..Default::default()
     };
     let records = db.query_records(device, 0, None, &filter, usize::MAX >> 1).map_err(err)?;
-    let saved_at = db.state_commit(device).map_err(err)?.map(|c| c.written_at);
+    let saved_at_exp = db.state_commit(device).map_err(err)?.and_then(|c| c.t_exp);
+    let saved_at = saved_at_exp.and_then(|t| db.time_base().ok()?.real_of(t));
     let mut values: BTreeMap<VarName, Value> = BTreeMap::new();
     let mut states: BTreeMap<String, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     for e in db.state(device).map_err(err)? {
@@ -85,7 +86,7 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
         .collect();
     let standard: Vec<String> = RunConfig::standard().scripts.into_iter().map(|s| s.name).collect();
     out.sort_by_key(|s| standard.iter().position(|n| *n == s.name).unwrap_or(standard.len()));
-    Ok(ReactorSavedState { device: device.clone(), saved_at, scripts: out, variables: values })
+    Ok(ReactorSavedState { device: device.clone(), saved_at_exp, saved_at, scripts: out, variables: values })
 }
 
 /// Moves the variables of `script` out of `values`: the described ones in
@@ -122,7 +123,7 @@ fn runs(script: &str, records: &[Record]) -> Vec<ScriptRun> {
         if data["script"].as_str() != Some(script) {
             continue;
         }
-        let at = ScriptTime { t_wall: r.t_wall, t_exp: r.t_exp, uncertain: r.t_tentative };
+        let at = ScriptTime { t_exp: r.t_exp, t_real: r.t_real };
         let open = out.last_mut().filter(|x| x.off.is_none());
         match (event, open) {
             (events::SCRIPT_ACTIVATED, None) => out.push(ScriptRun { on: at, off: None, off_by: None }),

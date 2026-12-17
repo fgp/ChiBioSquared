@@ -206,14 +206,14 @@ Removed from phase A (ids free): `status` (2), `variables` (3) and
   switch; the heater is refused there), keys no writer stands behind
   (`status/…`: `NotFound`), and the `run/` keys other than
   `run/timer/<script>/<handler>` and `run/last_run/<script>/<handler>`
-  (`InvalidArgument`): the run context, the time base, `run/joined` and
+  (`InvalidArgument`): the run context, `run/joined` and
   the active set are the reactor's own and change only through the
   lifecycle (`run`, `stop`, `activate_script`, …).
 * **Resume chunks** (the manager's split, 6.4): each `ResumeChunk`
   encodes below `MAX_MESSAGE` with its header and holds at least one
   entry. The chunks are plain slices of the device's `state` rows
   (`var/`, `script/`, `run/`; never `status/`), in key order, split only
-  between entries; after a reboot one more entry, `run/continue_exp`.
+  between entries.
 
 ### Supervisor (`control.sock`, `control.ext.sock`)
 
@@ -227,8 +227,8 @@ its health and reactor list are keyed state in the stream (`hal/…`,
 |---|---|---|---|---|---|
 | 2 | `rescan() -> Vec<DeviceSummary>` | Lane(api) | always | SCAN | manager (forwarded) |
 | 4 | `restart_reactor(device) -> ()` | Lane(api) | always | DEFAULT | manager (forwarded; at `end_experiment` for a failing `stop`) |
-| 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | manager (forwarded; at `create_experiment`; for `run/continue_exp` at a resume after a reboot) |
-| 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT | manager (forwarded; at `create_experiment` with `confirm_time`) |
+| 5 | `time_status() -> TimeStatus` | Lane(api) | read | DEFAULT | manager (forwarded; at `create_experiment`) |
+| 6 | `confirm_time(now) -> TimeStatus` | Lane(api) | always | DEFAULT | manager (forwarded; at `create_experiment` with `confirm_time` while the clock is untrusted) |
 | 20 | `reset_fault(device) -> ()` | Lane(api) | always | SCAN | manager (forwarded) |
 | 21 | `reset_heater_lock(device) -> ()` | Lane(api) | always | DEFAULT | manager (forwarded) |
 | 40 | `presence_ping() -> ()` | OneWay | — | — | manager, at its start, repeated each second until sent |
@@ -338,12 +338,15 @@ table replaces phase A's in one step, together with every sender
     changed in its consistent state, sent just before that checkpoint;
   - `Events`: a device (none for the device-less `system` records:
     today only the datalogger's own `records_lost`) and stored `Record`s,
-    each with the datalogger's `seq`, times, segment and slot, split
+    each with the datalogger's `seq`, experiment time and slot, split
     between events;
-  - `Checkpoint {device, seq, t_wall, t_mono, commit, sync}`: `seq` the
+  - `Checkpoint {device, seq, t_exp, commit, sync}`: `seq` the
     highest given to the device before it;
-  - `History {device, seq, t_wall, t_exp, t_tentative, segment, slot,
-    var, value}`: one history value;
+  - `History {device, seq, t_exp, t_real, slot, var, value}`: one history
+    value. On the command queue only experiment time travels: `t_real`
+    (also of a `Record`) is always `None` there; the manager fills it in
+    from the experiment's time base before it hands an item out
+    (design.md 8.4);
   - `Committed {device, committed_seq}`;
   - `Connection {device, connected}`: connected means the device's state
     starts over (the datalogger's start, a restarted reactor); not
@@ -370,7 +373,7 @@ drops the device's live state.
 #### Its tarpc API to clients
 
 tarpc/JSON, no ids. Every method takes the caller's absolute deadline
-(`CLOCK_MONOTONIC` ns) as an extra argument; the default group is given
+(`CLOCK_BOOTTIME` ns) as an extra argument; the default group is given
 below. `experiment: Option<String>` is a folder name, `None` the current
 experiment. A method that needs a current experiment and finds none
 answers `NoExperiment`.
@@ -405,7 +408,7 @@ limit: a reactor's status and variables are read from the manager's
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; with `confirm_time` the clock is set and confirmed first (the supervisor's `confirm_time`), `ClockUnconfirmed` if it is still not trusted |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of 6.2: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; the clock must be trusted (the first row of the time base is anchored at the creation): if it is not and the request has `confirm_time`, the clock is set to it and confirmed first (the supervisor's `confirm_time`); `ClockUnconfirmed` if it is still not trusted |
 | `end_experiment() -> ExperimentInfo` | LONG | end in the order of 6.2: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
@@ -504,9 +507,13 @@ limit: a reactor's status and variables are read from the manager's
   it stopped after every reactor's last messages were written, removed
   when it opens the experiment again.
 * **`state (dev, key, value, meta)`** and **`state_commits (dev, seq,
-  t_wall, t_mono, boot_id, t_exp, t_tentative, written_at)`** (5.1),
-  replacing phase A's checkpoint blob; `records` gain `t_mono` and
-  `boot_id`; an index on `sample_values (dev, var, seq)`.
+  t_exp)`** (5.1), replacing phase A's checkpoint blob; an index on
+  `sample_values (dev, var, seq)`.
+* **`time_base (segment, exp, boot, real, boot_id)`**: the experiment's
+  time base, one row per boot (design.md 8.1); `records` and
+  `state_commits` hold experiment time only (no wall or monotonic
+  stamps, no boot ID, no tentative flag), and the per-device `segments`
+  table is gone.
 * **`system` records**: device-less records (source `system`, no
   reactor; today only the datalogger's own `records_lost`), committed
   while the experiment is open.
@@ -514,8 +521,11 @@ limit: a reactor's status and variables are read from the manager's
 ### Key types, new or changed
 
 * `JoinRequest {experiment: ExperimentRef, generation: u64, scripts:
-  Vec<ScriptRow {name, path, sha256}>, activate: Vec<String>}`:
-  `generation` is random per join.
+  Vec<ScriptRow {name, path, sha256}>, activate: Vec<String>,
+  time_offset_s: f64, segment: u32}`: `generation` is random per join;
+  `time_offset_s` (`exp - boot`) and `segment` are those of the current
+  boot's row of the experiment's time base: the reactor's experiment time
+  is `CLOCK_BOOTTIME` (s) plus the offset (design.md 8.1).
 * `ResumeChunk {experiment: String, generation: u64, index: u32,
   entries: Vec<Entry>}`: a plain slice of the stored entries.
 * `RunRequest {experiment: String, generation: u64, chunks: u32}`: `0`
@@ -544,10 +554,8 @@ limit: a reactor's status and variables are read from the manager's
   write version (one counter per process, removals included); the
   datalogger keeps the highest per key. Keys (5.1): `var/<name>`, `script/<script>/<field>`,
   `run/…` (`run/experiment`, `run/generation`, `run/slot`,
-  `run/segment`, `run/time_base`, `run/active/<script>`,
-  `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`,
-  `run/config/<script>`; `run/continue_exp` in
-  resume chunks only), `status/…`. `value: None` removes the key.
+  `run/active/<script>`, `run/timer/<script>/<id>`,
+  `run/last_run/<script>/<handler>`, `run/config/<script>`), `status/…`. `value: None` removes the key.
   `Value` is any plain data (scalar, array, map), passed through
   unchanged; consumers that need scalars check.
 * `Meta {type, owner, role, direction, unit, description, record: bool,
@@ -565,10 +573,9 @@ limit: a reactor's status and variables are read from the manager's
 * `EventBatch {records: Vec<EventRecord>}` (method `event`): event
   records in the order made, split between events. `EventRecord {source,
   event, data}`, without device, `seq` or times; the datalogger adds the
-  device (from the connection), `seq`, `t_wall`, `t_mono`, `boot_id`,
-  `t_exp`, `t_tentative`, `segment` and `slot`, giving the stored
-  `Record`. `records_lost` (source `reactor` or `datalogger`): `data` =
-  `{count: Option<u64>, from, to}` (times if known).
+  device (from the connection), `seq`, `t_exp` and `slot`, giving the
+  stored `Record`. `records_lost` (source `reactor` or `datalogger`):
+  `data` = `{count: Option<u64>, from, to}` (experiment times if known).
 * `checkpoint(commit: bool, sync: bool)`, its only arguments, for the
   connection it is sent on: `commit` asks the datalogger to commit the
   device's consistent state now, `sync` (implies
@@ -581,7 +588,16 @@ limit: a reactor's status and variables are read from the manager's
 * `CreateExperiment {name, confirm_time, default_config, members:
   Vec<MemberSpec {device, scripts: Vec<ScriptSpec>, activate:
   Vec<String>}>}`: the manager adds the hashes from the experiment's
-  `scripts` table.
+  `scripts` table. `confirm_time` (the web UI sends the browser's time)
+  is used only while the clock is untrusted: the supervisor sets the
+  clock to it first.
+* **Both times in replies**: every time the manager hands out carries
+  experiment time and real time (`None` where it can't be translated):
+  `data::Record {t_exp, t_real}`, `RangePoint {t_exp, t_real, …}`,
+  `VariableUpdate {t_exp, t_real, …}`, `ScriptTime {t_exp, t_real}`,
+  `ReactorSavedState {saved_at_exp, saved_at}`, `StateItem {t_exp,
+  t_real, …}`, and the watch's records and history rows.
+  `TimeStatus` has no `newest_commit_wall` any more.
 * `ExperimentEntry {info: ExperimentInfo, condition: Complete | Current
   | HalfCreated | HalfEnded}`.
 * `HistoryCursor {from_t_exp, to_t_exp, max_points, last_seq: u64,
@@ -595,7 +611,7 @@ limit: a reactor's status and variables are read from the manager's
   `seq`s (the datalogger's numbers).
 * `WatchReply`: `Items {items: Vec<WatchItem>, cursor: WatchCursor}` or
   `Reload {committed: BTreeMap<DeviceId, u64>}`. `WatchItem` is
-  `State {device, seq, t_wall, t_mono, t_exp, full, entries}` (one per
+  `State {device, seq, t_exp, t_real, full, entries}` (one per
   checkpoint; `full` for the whole state under the filter),
   `Records {device: Option<DeviceId>, records}` (event records; without
   a device the device-less `system` records), `History {device, rows}` (history

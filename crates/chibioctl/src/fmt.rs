@@ -36,7 +36,7 @@ pub fn record_line(r: &Record) -> String {
         "{:>6} t={:>9.1}s {} {:<4} {:<10} {:<22} {payload}",
         r.seq,
         r.t_exp,
-        iso(r.t_wall),
+        r.t_real.map(iso).unwrap_or_else(|| "-".repeat(24)),
         r.slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
         r.source,
         kind
