@@ -228,8 +228,10 @@ web UI. Claude Code shows such forms in an interactive session; in
 unattended runs nobody answers, so the deletion is refused.
 
 Creating and ending experiments need no such confirmation: the agent
-may start and end experiments (user, 2026-12-17). Whether
-`reset_heater_lock` gets it is open (7.2).
+may start and end experiments (user, 2026-12-17). Neither does
+`reset_heater_lock`: it clears the lock only if a fresh IR reading is
+below the clearing threshold, as the HAL would by itself (hal.md 5.4), so
+it cannot override the interlock.
 
 ### 5.4 Authentication: to be designed
 
@@ -283,4 +285,3 @@ the two apart.
 ## 7. Decisions still open
 
 1. Authentication for the web UI and MCP together (5.4).
-2. Elicitation also for `reset_heater_lock`, or only for deletion?
