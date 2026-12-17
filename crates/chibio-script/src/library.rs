@@ -347,7 +347,7 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence", "legacy_control"],
+            ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence", "legacy_control", "stirring_monitor"],
             "standard set first, then by path"
         );
         assert!(entries.iter().all(|e| e.mtime.0 > 0));

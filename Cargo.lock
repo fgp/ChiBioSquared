@@ -246,6 +246,7 @@ dependencies = [
  "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
+ "chibio-manager",
  "chibio-script",
  "chibio-sim",
  "chibio-store-read",
@@ -329,7 +330,6 @@ version = "0.1.0"
 dependencies = [
  "chibio-api",
  "chibio-clock",
- "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
  "chibio-script",
@@ -342,6 +342,7 @@ dependencies = [
  "serde_json",
  "tarpc",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -423,6 +424,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -446,7 +448,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
  "zip",
 ]
 
