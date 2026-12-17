@@ -904,10 +904,13 @@ impl StackRig {
             .map_err(|e| format!("the time base: {e}"))?;
         let mgr = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
             .with_deadline(Duration::from_secs(120));
-        let now = chibio_clock::EpochMs::from_system_time(std::time::SystemTime::now()).0;
+        // "Now" at each check: the stack keeps recording while the queries
+        // and the export run, so their newest rows can be newer than the
+        // start of this check.
+        let now = || chibio_clock::EpochMs::from_system_time(std::time::SystemTime::now()).0;
         let mut bad = Vec::new();
         let mut check = |what: String, t_exp: f64, t_real: Option<chibio_clock::EpochMs>| match (t_real, tb.real_of(t_exp)) {
-            (Some(r), Some(want)) if (r.0 - want.0).abs() <= 1 && r.0 >= self.origin_wall - 60_000 && r.0 <= now + 5_000 => {}
+            (Some(r), Some(want)) if (r.0 - want.0).abs() <= 1 && r.0 >= self.origin_wall - 60_000 && r.0 <= now() + 5_000 => {}
             (got, want) => bad.push(format!("{what}: t_exp {t_exp:.3}, real {got:?}, from the time base {want:?}")),
         };
         let (mut n_rec, mut n_hist) = (0, 0);
