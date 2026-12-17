@@ -1,4 +1,4 @@
-//! The blocking clients (proposal 5.3): [`CqClient`] with one connection
+//! The blocking clients (design.md 3.2): [`CqClient`] with one connection
 //! per thread, and [`CqListen`] for subscriptions.
 
 use std::cell::RefCell;

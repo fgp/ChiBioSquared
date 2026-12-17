@@ -9,14 +9,14 @@
 #   commit checkpoint; the datalogger: writes what still arrives; the HAL:
 #   all-off, watchdog stop). Whatever is left in the control group after
 #   TimeoutStopSec gets SIGKILL.
-# * Real-time priorities (docs/proposal-rpc-redesign.md, section 10): the
+# * Real-time priorities (docs/design.md 11.6): the
 #   supervisor, the HAL and the reactors set SCHED_FIFO and their
 #   RLIMIT_RTTIME limit themselves; as root they need no LimitRTPRIO= or
 #   LimitRTTIME=. CHIBIO_RT=off in /etc/default/chibiosq turns it off.
 # * If the supervisor dies, every child sees the end of its parent pipe and
 #   shuts down as on SIGTERM (the HAL switches off first: the reactors lose
 #   power); systemd restarts the whole stack afresh
-#   (docs/proposal-rpc-redesign.md, section 7). Nothing survives a restart,
+#   (docs/design.md 5). Nothing survives a restart,
 #   so the runtime directory is not preserved.
 # * Delegate=memory: the supervisor gets its control group with the memory
 #   controller. It moves itself (and so the HAL, the datalogger and the

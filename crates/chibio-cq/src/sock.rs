@@ -1,5 +1,5 @@
 //! `SOCK_SEQPACKET` sockets: bind, connect, accept, send, receive
-//! (proposal 5.1).
+//! (design.md 3.2).
 //!
 //! Every socket is `SOCK_CLOEXEC` (the supervisor spawns children) and
 //! non-blocking once set up. Every send is `MSG_DONTWAIT | MSG_NOSIGNAL`:
@@ -339,7 +339,7 @@ pub fn send(fd: BorrowedFd<'_>, msg: &[u8]) -> Result<(), SendError> {
 /// Sends one message, waiting while the send buffer is full, with no time
 /// limit: it returns once the peer has read enough to make room, or fails
 /// when the peer is gone. For the data stream's full state after a
-/// (re)connect (proposal 5.1, "Full buffers"); every other send is
+/// (re)connect (design.md 6.10); every other send is
 /// [`send`].
 pub fn send_blocking(fd: BorrowedFd<'_>, msg: &[u8]) -> Result<(), SendError> {
     loop {

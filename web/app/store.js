@@ -1,5 +1,5 @@
 // The live state, fed by /api/v2/stream (crates/chibio-web/src/stream.rs):
-// the manager's watch items (docs/proposal-rpc-redesign.md 6.6). The store
+// the manager's watch items (docs/design.md 7.8). The store
 // keeps the keyed state as it comes (per device and for the system) and
 // shows it in the shapes the pages read; it derives nothing beyond that.
 //

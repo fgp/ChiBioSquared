@@ -502,7 +502,7 @@ fn in4_experiment_end_while_a_script_has_a_failed_run() {
 }
 
 #[test]
-#[ignore = "finding: after an unplug / re-plug (and equally after 5 failed bus operations that then stop) the HAL in this rig keeps the reactor `Faulted` for ever and the heater (19 %), UV and pump 2 keep running without a lease or TTL; docs/hal.md says a re-initialisation leaves every output off. Probably the rig's HAL has no auto-scan: to be settled with the FT-1 / fault tests owner"]
+#[ignore = "finding: after an unplug / re-plug (and equally after 5 failed bus operations that then stop) the HAL in this rig keeps the reactor `Faulted` for ever and the heater (19 %), UV and pump 2 keep running without a lease or TTL; docs/hal.md says a re-initialisation leaves every output off. Probably the rig's HAL has no auto-scan (openissues.md)"]
 fn in4_experiment_end_while_the_device_is_absent() {
     // The reactor is unplugged at 20 s: the run is paused. The experiment is
     // left at 30 s, the device comes back at 50 s: nothing is switched on

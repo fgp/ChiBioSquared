@@ -2,13 +2,13 @@
 //! [`HalCore`]: `Inline` methods answer on the dispatcher; `Deferred` ones
 //! start the core's completion form and are answered by whoever finishes
 //! the operation (an executor, `hal-maint`, the event hub), so a slow
-//! reactor never holds up the dispatcher (proposal 4.6).
+//! reactor never holds up the dispatcher (hal.md 9.2).
 //!
 //! * **Deadlines.** A `read` or `mutate` request already past its deadline
 //!   is refused `expired`; one that passes it while queued doesn't run
 //!   (the core's `Deadline`, checked when the job starts). `safety` and
 //!   `always` requests have none.
-//! * **Sequence numbers** (proposal 4.8): the core checks `seq` when the
+//! * **Sequence numbers** (hal.md 2.10): the core checks `seq` when the
 //!   output job starts; a request older than one applied on its lease is
 //!   refused `stale` without being applied. Switch-offs never are.
 //! * **Texts** in errors are cut to `MAX_EVENT_TEXT` before they are sent.

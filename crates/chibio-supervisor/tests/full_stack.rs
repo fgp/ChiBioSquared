@@ -4,7 +4,7 @@
 //! separate processes in a temporary socket and data directory, driven over
 //! RPC like the web service or `chibioctl` would.
 //!
-//! The experiment calls go to the manager (proposal 6.2), as from the web.
+//! The experiment calls go to the manager (design.md 7.12), as from the web.
 //!
 //! * `kill_tests`: an experiment with M0, M2 added later (a stub thermostat at
 //!   30 °C + the std chemostat and od + a 1 s probe script); kill -9 of a
@@ -1143,7 +1143,7 @@ fn spin_experiment(st: &Stack) -> (Up, Rx) {
     (up, r0)
 }
 
-/// The soft limit in the real reactor process (proposal 10): the reactor
+/// The soft limit in the real reactor process (design.md 11.6): the reactor
 /// installs the throttle; a `SIGXCPU` on a spinning script thread (what
 /// the kernel sends at the soft limit; the host runs unprivileged, without
 /// real time) pauses it for a second at its next operation, the script's

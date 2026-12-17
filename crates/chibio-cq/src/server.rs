@@ -1,4 +1,4 @@
-//! The server side (proposal 5.4): dispatchers, lanes, responders and
+//! The server side (design.md 3.2): dispatchers, lanes, responders and
 //! stream sinks.
 //!
 //! One dispatcher thread per listener reads requests from all of its
@@ -75,7 +75,7 @@ impl std::fmt::Debug for Drain {
     }
 }
 
-/// Who answers a method (proposal 5.4).
+/// Who answers a method (design.md 3.2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Class {
     /// The dispatcher runs the handler and it replies at once. Leaf locks
@@ -458,7 +458,7 @@ impl StreamSink {
         }
     }
 
-    /// Pushes one item of a stream's start (proposal 5.2): on a full
+    /// Pushes one item of a stream's start (design.md 7.7): on a full
     /// buffer it sleeps `retry` and sends again, and closes the
     /// subscription only after `give_up` without progress.
     pub fn push_retrying(&self, body: &[u8], retry: std::time::Duration, give_up: std::time::Duration) -> Result<(), StreamError> {

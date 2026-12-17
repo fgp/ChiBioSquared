@@ -1,5 +1,5 @@
 //! The script library (docs/rpc-methods.md, `library` and `script_info`;
-//! docs/proposal-rpc-redesign.md 6.3, `scripts()`; docs/controlscripts.md,
+//! docs/design.md 7.4, `scripts()`; docs/controlscripts.md,
 //! "describe, needs and the script library").
 //!
 //! `library` lists the files only (paths, names, modification times), so its
@@ -181,7 +181,7 @@ impl ScriptLibrary {
     }
 
     /// `validate_config` against the library (before an experiment exists;
-    /// docs/proposal-rpc-redesign.md 6.3): the checks of
+    /// docs/design.md 7.4): the checks of
     /// [`check_config`](crate::check::check_config) on the library's files.
     pub fn check_config(&self, config: &RunConfig) -> Checked<()> {
         let script = |spec: &ScriptSpec, message: String| ControlError::Script { script: spec.name.clone(), message };
@@ -347,7 +347,7 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence", "legacy_control"],
+            ["thermostat", "chemostat", "od", "turbidostat", "zigzag", "fluorescence", "legacy_control", "stirring_monitor"],
             "standard set first, then by path"
         );
         assert!(entries.iter().all(|e| e.mtime.0 > 0));

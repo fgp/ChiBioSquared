@@ -174,7 +174,7 @@ pub struct ExperimentFile {
     pub devices: Vec<DeviceId>,
     /// Optional readable names. UI and CSV only; never used in paths.
     pub reactor_names: BTreeMap<DeviceId, String>,
-    /// The "ending" mark (proposal 6.2): set first by `end_experiment`;
+    /// The "ending" mark (design.md 7.12): set first by `end_experiment`;
     /// from then on no reactor joins the experiment.
     pub ending: Option<EpochMs>,
     /// Set when the experiment was ended.

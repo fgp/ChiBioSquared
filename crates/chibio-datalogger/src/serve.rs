@@ -34,7 +34,7 @@ use chibio_store_read::DbReader;
 
 use crate::{Datalogger, DataloggerError, Delivery, Item, Subscriber};
 
-/// The start of a stream: retry interval and give-up time (proposal 5.2).
+/// The start of a stream: retry interval and give-up time (design.md 7.7).
 pub const START_RETRY: Duration = Duration::from_millis(10);
 pub const START_GIVE_UP: Duration = Duration::from_secs(5);
 

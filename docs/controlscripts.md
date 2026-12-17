@@ -656,7 +656,7 @@ of the reactor board.
 
 "Recorded" means `record: true`: the variable gets a history (section
 5.4, "Recording"). The differences between this table and what legacy logged are
-listed in [looseends.md](looseends.md), "Control deviations from legacy".
+listed in [todos.md](todos.md), "Compare legacy and rewrite side by side before cutover".
 
 ### 4.3 Ownership
 
@@ -879,7 +879,7 @@ outputs, recorded exports) has one. There is no recording call.
 
 * The runtime marks a consistent state after the effects of one or more
   handler runs, at the latest about a second after a change (a
-  checkpoint, [proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1).
+  checkpoint, [design.md](design.md) 6.10).
 * At each checkpoint the recorded variables that changed since the
   previous one get one history row, with that checkpoint's time: one
   value per variable and checkpoint. A variable that changed twice
@@ -953,7 +953,7 @@ sequence from its beginning.
 ### 6.2 Checkpoints
 
 The runtime keeps a reactor's state as entries, a key with one value
-each ([proposal-rpc-redesign.md](proposal-rpc-redesign.md) 5.1):
+each ([design.md](design.md) 6.10):
 
 * the set of active scripts;
 * each field of each script's committed `persist` and `state`;
@@ -1409,7 +1409,7 @@ of the hardware or the biology that is not written down anywhere.
   with its reason.
 * An idea for *improving* legacy logic goes to [todos.md](todos.md), not
   into the script. A difference found later goes to
-  [looseends.md](looseends.md) until it is decided.
+  [todos.md](todos.md) until it is decided.
 
 ### 9.8 Other practical rules
 
@@ -1443,7 +1443,7 @@ of the hardware or the biology that is not written down anywhere.
   script keeps working, and log them **once**, not on every tick: keep a
   flag in `state` (`state.faults == 1` in the thermostat). The flag resets with the
   activation.
-* A condition the user must see continuously is an export (`od.status`), since the UI shows variables, not logs.
+* A condition the user must see continuously is an export (`od.status`), since the UI shows variables continuously and logs only on the Log page.
 * Unknown input values cannot occur when `choices` is declared; do not
   re-validate what the store enforces.
 
@@ -1712,7 +1712,7 @@ that goes back to what it was before.
 
 | Deviation from legacy | Reason |
 |---|---|
-| The target is `target + width + 0.15` while the culture grows (legacy: 5), which makes no difference to the pumps | from when the target remained set when the script was switched off |
+| The target is `target + width + 0.15` while the culture grows (legacy: 5), which makes no difference to the pumps | none (it makes no difference to the pumps) |
 | The growth rate uses the actual time between two readings | legacy assumes a minute |
 
 ### 10.7 `fluorescence`

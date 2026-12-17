@@ -1,4 +1,4 @@
-//! Floats JSON cannot carry (proposal 4.7). MessagePack, inside the stack,
+//! Floats JSON cannot carry (design.md 3.2). MessagePack, inside the stack,
 //! carries NaN and infinity; `serde_json` writes them as `null`, which in
 //! an [`Entry`](chibio_api::stream::Entry) reads as the removal of its key
 //! and elsewhere as a decode error at the other end. So on the tarpc side

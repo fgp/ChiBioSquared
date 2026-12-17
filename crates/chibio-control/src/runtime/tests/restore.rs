@@ -115,7 +115,7 @@ fn stop_and_start_continue_state_and_timers() {
 }
 
 /// After a restart a pending one-shot and a queued event are gone; the
-/// `every` timers keep their schedule (proposal 8).
+/// `every` timers keep their schedule (design.md 6.3).
 #[test]
 fn pending_items_are_lost_and_every_timers_keep_their_schedule() {
     let src = r#"declare_event("e");

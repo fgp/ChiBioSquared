@@ -1,4 +1,4 @@
-//! The real-time throttle of a script thread (proposal 10). The host runs
+//! The real-time throttle of a script thread (design.md 11.6). The host runs
 //! unprivileged, so the kernel never sends `SIGXCPU`: the host tests send
 //! it to the script thread as the kernel would at the soft limit, and
 //! check that the thread pauses at its next Rhai operation (not inside a

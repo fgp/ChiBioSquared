@@ -1,5 +1,5 @@
 //! `stack-faults` (docs/FAULT-TEST-PLAN.md §3.1-3.4 over RPC, §3.6, §4.4,
-//! §6.3; FT-7): simulator faults installed into the HAL process of a running
+//! §6.3): simulator faults installed into the HAL process of a running
 //! stack through `HalAdmin::fault_inject` (real processes, real time), and
 //! storage / clock faults.
 //!

@@ -163,7 +163,8 @@ watchdog does. Only unplugging the reactor's 12 V supply stops it.
   whose patch of the I2C driver shortens the timeout of a failed transfer
   from about 2 s to about 50 ms
   ([forum](https://chi.bio/forums/topic/frequent-connection-errors-and-communication-failures/page/2/)).
-  Its source is not published.
+  Its source is not published. The HAL does not set `I2C_TIMEOUT`; the
+  driver's own applies.
 
 #### Resets and the state after a boot
 
@@ -967,9 +968,8 @@ SMUX that routes photodiodes to ADCs, start the measurement, wait `(steps +
 so other reactors use the bus meanwhile.
 
 * **Retry.** A failed shot is retried once with a power-cycle of the chip,
-  as in legacy. After that the call fails with `Bus`. The legacy fallback
-  of returning fake "unity" values is gone: a failed measurement is an
-  error.
+  as in legacy. After that the call fails with `Bus`. Unlike legacy, it
+  never returns fake "unity" values: a failed measurement is an error.
 * **Urgent work between shots.** Between two shots the job runs the safety
   passes that are waiting (pump stops, spin-up steps, safe-off writes). A
   single shot cannot be interrupted.
@@ -987,9 +987,7 @@ same shot.
 exiting, which stopped every reactor. The typical failure, moisture on one
 reactor's connector, jams the shared bus and took down all eight. The fault
 model here confines a failing reactor to its slot and reserves global
-action for faults that really are global. Its design follows the study of
-earlier attempts in
-[research/FORK-ROBUSTNESS.md](research/FORK-ROBUSTNESS.md).
+action for faults that really are global.
 
 ### 7.1 Error classes
 
@@ -1106,6 +1104,10 @@ A scan finds out what is plugged in where.
    running experiment. `reprobe_slot` trusts the first probe.
    Likewise, an ID that differs from that of the device in the slot is read
    up to two more times before the HAL takes it for another device.
+   During the confirmation the reactor stays Ready with its bookkeeping,
+   so TTLs, leases, the interlock and safety passes keep running; the
+   confirmation sleeps on `hal-maint`, which can delay a power cycle and
+   bus recovery by up to about 0.6 s plus two probes.
 3. **Update the routing table.** Duplicated IDs fault the device and mark
    every slot involved. A device that is no longer found becomes `Absent`
    (its leases are kept until they expire). A probe that fails without a
@@ -1233,6 +1235,10 @@ stays jammed with no channel selected even after a reset. Causes:
 | The kernel's I2C driver has crashed | `ETIMEDOUT` while powered, `EBUSY` while not | reloading the driver |
 | A fault on the BeagleBone's side of the multiplexer | either | a repair |
 | A jammed slot on a control board without the RESET line (V1.1) | either | freeing the slot |
+
+The HAL neither detects the control board's revision nor is configured
+with it: on a V1.1 board the reset pulse does nothing, and a jammed slot
+ends in this global fault.
 
 * While the bus is unusable, the maintenance thread calls
   `Backend::recover_bus` (reset pulse and verification) at most once per
@@ -1427,7 +1433,11 @@ switching everything off.
   jam, multiplexer error or timeout (those are the symptoms the check looks
   for). A job with many slow calls is healthy; one hung call is stuck. The
   hazard of a hung call is real: it blocks the safe-off writes of that
-  slot, so its TTLs and pump stops cannot be enforced.
+  slot, so its TTLs and pump stops cannot be enforced. A jam costs one
+  failed call plus the emergency-off burst (about 3 s without a beat),
+  below the limit. The length of a whole job is not bounded: that slot's
+  safety passes wait for it (a spectrum: at most 255 steps of about
+  0.9 s).
 * **Stopping** powers down every reactor and pauses bus traffic (7.7).
   After the HAL is healthy again, everything is re-initialised.
 * **Legacy comparison.** Legacy toggled the pin from a thread with no
@@ -1490,9 +1500,7 @@ Each slot has one executor: a thread with a job queue.
   could overtake an older switch-on of the same client still in the queue
   (with sequence number 0, as the manager forwards, nothing would then
   refuse the switch-on), and the output would stay on. A switch-off is
-  never dropped, so it waits at most for the jobs before it. (The proposal,
-  4.5, put every `safety` job at the front; the user decided on 2026-12-17
-  to keep client switch-offs in order.)
+  never dropped, so it waits at most for the jobs before it.
 * **Bounded queues.** A request with a deadline (`read`, `mutate`) that is
   not a switch-off is refused `Unavailable` without running when its
   slot's queue already holds `MAX_EXEC_QUEUE` (64) jobs. Switch-offs,

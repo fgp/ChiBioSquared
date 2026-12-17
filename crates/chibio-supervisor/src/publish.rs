@@ -1,4 +1,4 @@
-//! The system state on the data stream (proposal 5.1, 7): `hal/…` (from
+//! The system state on the data stream (design.md 6.10, 5): `hal/…` (from
 //! the supervisor's poll of the HAL's `health`) and `system/…` keys,
 //! without a device and without checkpoints.
 //!

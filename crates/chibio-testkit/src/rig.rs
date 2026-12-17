@@ -2,7 +2,7 @@
 //!
 //! * [`crate::InProcRig`] (T1): `SimBackend` + `HalCore` + one `Coordinator`
 //!   per reactor, all on a `VirtualClock`. Accelerated, deterministic.
-//! * `StackRig` (T2/T3, FT-7): the real binaries (`chibio-supervisor` →
+//! * `StackRig` (T2/T3): the real binaries (`chibio-supervisor` →
 //!   `chibio-hal`, `chibio-reactor`), real time. It implements this same
 //!   trait: `apply` maps `Action::Signal` to `kill(2)`, `Inject` to the
 //!   `HalAdmin` fault calls, `observe` fills `ProcessObs` and the sim

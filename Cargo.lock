@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-api"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-clock",
  "serde",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-clock"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "libc",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-control"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -246,6 +246,7 @@ dependencies = [
  "chibio-datalogger",
  "chibio-hal",
  "chibio-hal-core",
+ "chibio-manager",
  "chibio-script",
  "chibio-sim",
  "chibio-store-read",
@@ -261,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-cq"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "libc",
@@ -278,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-datalogger"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -295,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-hal"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -315,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-hal-core"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -325,11 +326,10 @@ dependencies = [
 
 [[package]]
 name = "chibio-manager"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
- "chibio-control",
  "chibio-cq",
  "chibio-datalogger",
  "chibio-script",
@@ -342,13 +342,14 @@ dependencies = [
  "serde_json",
  "tarpc",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "chibio-script"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -362,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-sim"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -371,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-store-read"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -386,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-supervisor"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -405,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-testkit"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -423,12 +424,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "chibio-web"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -446,13 +448,12 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
  "zip",
 ]
 
 [[package]]
 name = "chibioctl"
-version = "0.1.0"
+version = "0.9.0-alpha.1"
 dependencies = [
  "anyhow",
  "chibio-api",

@@ -7,7 +7,7 @@
 //!   hardware (`chibio-hal`) and the simulator (`chibio-sim`).
 //! * `chibio-cq`'s `HalClient` — the blocking client over the command queue
 //!   that implements the same traits for other processes
-//!   (docs/proposal-rpc-redesign.md, section 4).
+//!   (docs/hal.md 2).
 //!
 //! # Common rules for every method
 //! * **Blocking.** All methods block the calling thread until the operation is
@@ -732,7 +732,7 @@ impl HalError {
 
     /// The error with its texts cut to
     /// [`MAX_EVENT_TEXT`](crate::limits::MAX_EVENT_TEXT) (a reply's error
-    /// text; proposal 4.2).
+    /// text; design.md 3.2).
     pub fn cut_texts(mut self) -> Self {
         use crate::limits::{MAX_EVENT_TEXT, cut_text};
         match &mut self {

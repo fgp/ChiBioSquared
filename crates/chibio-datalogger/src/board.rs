@@ -1,4 +1,4 @@
-//! The board (proposal 5.1, 5.2): the datalogger's memory, without locks
+//! The board (design.md 6.10, 7.7): the datalogger's memory, without locks
 //! or I/O. Per device the consistent state (with the removed keys'
 //! versions), per connection the updates since its last checkpoint, the
 //! held queue behind a commit checkpoint, the uncommitted rows (events and

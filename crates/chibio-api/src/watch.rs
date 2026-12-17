@@ -1,5 +1,5 @@
-//! The manager's live data for its clients (docs/proposal-rpc-redesign.md
-//! 6.6; docs/rpc-methods.md, "Manager", `watch_next`): a long poll over
+//! The manager's live data for its clients (docs/design.md
+//! 7.8; docs/rpc-methods.md, "Manager", `watch_next`): a long poll over
 //! the manager's window of recent items.
 //!
 //! * [`WatchCursor`]: where a client is. [`WatchCursor::default`] is a

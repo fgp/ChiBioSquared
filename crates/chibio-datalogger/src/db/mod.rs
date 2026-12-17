@@ -17,7 +17,7 @@
 //! It is atomic and survives the crash of any process, but not a power loss.
 //! `PRAGMA wal_checkpoint(PASSIVE)` fsyncs the WAL, copies the committed
 //! pages into the database file and fsyncs it: the WAL checkpoints are the
-//! datalogger's (proposal 5.1); the manager runs one after its own rare
+//! datalogger's (design.md 6.10); the manager runs one after its own rare
 //! writes that must be durable (the ending mark, the end). The WAL file's size is no signal
 //! for that: it never shrinks after a reset (only TRUNCATE shrinks it).
 //!

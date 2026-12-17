@@ -1,6 +1,6 @@
 //! What a rig reports at every observation, and the context conditions are
 //! evaluated in. Everything here is tier-agnostic: the in-process rig fills
-//! it from the coordinators and the simulator, `StackRig` (FT-7) from RPC
+//! it from the coordinators and the simulator, `StackRig` from RPC
 //! calls (`ReactorControl`, `HalClient`, the sim snapshot).
 //!
 //! Times in an [`Observation`] are *rig* seconds (since the rig started).
@@ -215,7 +215,7 @@ impl<'a> CondCtx<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// A reactor's keyed state (the manager's `state`, proposal 6.6) as the
+// A reactor's keyed state (the manager's `state`, design.md 7.8) as the
 // status and variables the observations carry
 // ---------------------------------------------------------------------------
 

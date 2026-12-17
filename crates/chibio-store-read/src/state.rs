@@ -1,4 +1,4 @@
-//! The stored state of the devices (proposal-rpc-redesign 5.1): the
+//! The stored state of the devices (design.md 6.10): the
 //! `state` table (one row per key of a device's consistent state as of its
 //! last commit) and `state_commits` (the checkpoint it is from).
 

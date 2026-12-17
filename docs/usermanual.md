@@ -454,9 +454,7 @@ red background, warnings on a yellow one; long messages wrap.
 
 Each reactor has a **Log** tab with the same view, limited to that
 reactor. The page keeps the newest 5000 entries; beyond that, the oldest
-go (change a filter to page back again). Until the Chi.Bio processes log
-to the journal with their fields, older entries have no reactor or
-script and show the supervisor as their process.
+go (change a filter to page back again).
 
 ## 3. chibioctl
 

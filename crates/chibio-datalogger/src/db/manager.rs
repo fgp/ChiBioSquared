@@ -1,4 +1,4 @@
-//! The manager's handle (proposal 6.2, 6.5): creation and integrity check,
+//! The manager's handle (design.md 7.12, 7.11): creation and integrity check,
 //! experiment metadata, members, the ending mark and the end, readable
 //! names.
 

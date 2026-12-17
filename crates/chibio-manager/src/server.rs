@@ -4,7 +4,7 @@
 //!
 //! **Deadlines.** Every tarpc method carries the caller's absolute
 //! deadline; the forwarder refuses a call whose deadline has passed and
-//! hands it to the command queue otherwise (proposal 6.1). tarpc's own
+//! hands it to the command queue otherwise (design.md 3.2). tarpc's own
 //! (relative) deadline is the client's later fallback.
 //!
 //! **In flight.** At most [`MAX_IN_FLIGHT_PER_CHANNEL`] requests per tarpc

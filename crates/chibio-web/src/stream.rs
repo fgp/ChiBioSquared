@@ -1,5 +1,5 @@
 //! The live stream (`GET /api/v2/stream`, Server-Sent Events) and the state
-//! at once (`GET /api/v2/state`), docs/proposal-rpc-redesign.md 9.1.
+//! at once (`GET /api/v2/state`), docs/design.md 9.2.
 //!
 //! Every stream connection runs its own `watch_next` loop over the manager
 //! ([`crate::live`]); the web keeps no state. Events (`data` is JSON):

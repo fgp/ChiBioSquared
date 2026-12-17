@@ -1,6 +1,6 @@
 [package]
 name = "chibio-manager"
-description = "The manager (docs/proposal-rpc-redesign.md 6): the outside clients' tarpc services, forwarded over the command queue to the HAL, the reactors and the supervisor; its own script calls; the generated tarpc clients for the web and chibioctl"
+description = "The manager (docs/design.md 2.1): the outside clients' tarpc services, forwarded over the command queue to the HAL, the reactors and the supervisor; its own script calls; the generated tarpc clients for the web and chibioctl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,7 +23,7 @@ chibio-script = { workspace = true }
 chibio-store-read = { workspace = true }
 chibio-datalogger = { workspace = true }
 thiserror = { workspace = true }
-# `query`: the expert interface runs SQL as given (proposal 6.5).
+# `query`: the expert interface runs SQL as given (design.md 7.11).
 rusqlite = { workspace = true }
 serde = { workspace = true }
 tarpc = { workspace = true }

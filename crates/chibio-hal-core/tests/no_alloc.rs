@@ -1,5 +1,5 @@
 //! The steady state of `hal-safety` and `hal-watchdog` allocates nothing
-//! (docs/proposal-rpc-redesign.md 10: no allocation in the HAL's loops).
+//! (docs/design.md 11.6: no allocation in the HAL's loops).
 //! A counting allocator counts the allocations of those two threads (marked
 //! by the core's thread hook) while two reactors hold leases with outputs
 //! on and a `wait_events` long poll waits.

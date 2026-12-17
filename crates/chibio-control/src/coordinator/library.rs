@@ -1,4 +1,4 @@
-//! The checks of `join` (proposal 8, 6.3): each script is read from the
+//! The checks of `join` (design.md 6.3, 7.4): each script is read from the
 //! experiment's copy of the library (`<experiment>/scripts/<path>`),
 //! checked against the SHA-256 the join names, and the set is analysed
 //! ([`chibio_script::check`]) and compiled. They load scripts only (top

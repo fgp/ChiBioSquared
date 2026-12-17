@@ -1,5 +1,5 @@
-//! `chibio-datalogger` — the datalogger process (docs/proposal-rpc-redesign.md,
-//! section 6): takes the reactors' records and state over the command
+//! `chibio-datalogger` — the datalogger process (docs/design.md
+//! 7.7): takes the reactors' records and state over the command
 //! queue, commits the records every `--commit-interval`, and serves
 //! subscriptions. Serves `<socket-dir>/datalogger.sock` (the stack) and
 //! `<socket-dir>/datalogger.ext.sock` (the RPC service), and holds
@@ -7,8 +7,8 @@
 //!
 //! At start it opens the experiment the supervisor's current-experiment
 //! pointer names, if that hasn't ended. On SIGTERM, SIGINT or the end of
-//! its parent pipe (`--parent-pipe`) it runs the stop sequence of proposal
-//! 5.3: it commits what it holds, writes what still arrives until every
+//! its parent pipe (`--parent-pipe`) it runs the stop sequence of design.md
+//! 7.7: it commits what it holds, writes what still arrives until every
 //! reactor's connection has ended (at most 30 s), writes the clean-stop
 //! mark if they all did, checkpoints the WAL and exits. A second signal
 //! exits at once (what is held is then lost, marked as a gap later).
@@ -45,7 +45,7 @@ struct Args {
     /// `RUST_LOG` overrides it.
     #[arg(long, default_value = "info")]
     log_level: String,
-    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// The read end of the supervisor's pipe (design.md 5; the supervisor
     /// passes 3): at its end of file the datalogger stops as on SIGTERM.
     #[arg(long)]
     parent_pipe: Option<i32>,
@@ -81,7 +81,7 @@ fn install_signal_handlers() {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    // Not real time (proposal 10): explicitly `SCHED_OTHER`, nice 0, before
+    // Not real time (design.md 11.6): explicitly `SCHED_OTHER`, nice 0, before
     // any thread starts (they inherit it). The supervisor starts this
     // process in a session (and autogroup) of its own.
     chibio_cq::rt::init(chibio_cq::rt::mode_from_env());
@@ -139,7 +139,7 @@ fn run(args: &Args) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     tracing::info!("signal received: stopping");
-    // The stop sequence (proposal 5.3): commit what is held; keep reading
+    // The stop sequence (design.md 7.7): commit what is held; keep reading
     // and write what still arrives (the reactors' last records and
     // commits); when every reactor's connection has ended, or after
     // STOP_WAIT, stop reading, write the rest and the clean-stop mark (only

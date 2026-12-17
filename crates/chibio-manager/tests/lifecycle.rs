@@ -1,4 +1,4 @@
-//! The experiment lifecycle in the manager (proposal 6.2, 6.4; WP13b3):
+//! The experiment lifecycle in the manager (design.md 7.12, 7.10):
 //! fake reactors with the lifecycle's state machine, a fake supervisor and
 //! the real datalogger in this process.
 
@@ -773,7 +773,7 @@ fn the_end_stops_members_that_are_not_present() {
 }
 
 /// A member whose reactor isn't there at the create joins, as a first
-/// start, when its reactor appears (proposal 13, WP13b3).
+/// start, when its reactor appears.
 #[test]
 fn a_late_member_joins_as_a_first_start_when_its_reactor_appears() {
     let mut rig = Rig::new();
@@ -796,7 +796,7 @@ fn a_late_member_joins_as_a_first_start_when_its_reactor_appears() {
 
 /// The manager killed in a create after the pointer was set, before the
 /// datalogger opened the experiment: its next start opens it there, and
-/// the members join (proposal 13, WP13b3).
+/// the members join.
 #[test]
 fn a_create_cut_before_open_experiment_is_completed_at_the_next_start() {
     let mut rig = Rig::new();
@@ -820,7 +820,7 @@ fn a_create_cut_before_open_experiment_is_completed_at_the_next_start() {
 
 /// The manager killed in an end after the ending mark, its reactors still
 /// running: at its next start nothing joins or stops them; ending again
-/// stops them and ends it (proposal 13, WP13b3).
+/// stops them and ends it.
 #[test]
 fn an_end_cut_after_the_ending_mark_with_reactors_running_is_finished_by_ending_again() {
     let mut rig = Rig::new();

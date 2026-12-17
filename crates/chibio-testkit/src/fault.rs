@@ -1,6 +1,6 @@
 //! The faults a scenario can inject: the simulator's direct hooks
-//! (`FailAll`, `BusJam`, ...) and, since FT-6, [`Fault::Engine`], any
-//! `FaultSpec` of FT-1's fault engine (schedules, probabilities, bursts,
+//! (`FailAll`, `BusJam`, ...) and [`Fault::Engine`], any
+//! `FaultSpec` of the simulator's fault engine (schedules, probabilities, bursts,
 //! partial writes, sensor offsets / noise, spectrum scale / dark).
 
 use std::sync::{Arc, Mutex};
@@ -51,7 +51,7 @@ pub enum Fault {
     IdUnreadable,
     /// The reactor is unplugged (re-plugged into the same slot on clear).
     Unplug,
-    /// A fault of the simulator's fault engine (FT-1: `Backend::fault_inject`):
+    /// A fault of the simulator's fault engine (`Backend::fault_inject`):
     /// every kind including `AppliedButFailed`, sensor `Offset` / `Noise`,
     /// spectrum `Scale` / `Dark`, with a [`spec::Schedule`] (start delay,
     /// duration, bursts, probability, hit count). Build it with

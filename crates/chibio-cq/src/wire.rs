@@ -1,4 +1,4 @@
-//! The message format (docs/proposal-rpc-redesign.md 5.2). All integers are
+//! The message format (docs/design.md 3.2). All integers are
 //! little-endian.
 //!
 //! Two header layouts:
@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The largest message, header included: phase B's
-/// [`chibio_api::limits::MAX_MESSAGE`] (4 KiB; proposal 4.2). There is no
+/// [`chibio_api::limits::MAX_MESSAGE`] (4 KiB; design.md 3.2). There is no
 /// fragmentation: every list message is split by [`crate::batch`], and the
 /// bounds of [`chibio_api::limits`] make every single item fit.
 pub const MAX_MESSAGE: usize = chibio_api::limits::MAX_MESSAGE;
@@ -290,7 +290,7 @@ pub enum RefuseReason {
     /// The server is shutting down; the request was not run.
     ShuttingDown,
     /// A newer request on the same lease was already applied (per-lease
-    /// sequence number, proposal 12.1).
+    /// sequence number, hal.md 2.10).
     Stale,
     /// The handler dropped its responder without answering (or panicked).
     /// The outcome is unknown.

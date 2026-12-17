@@ -1,4 +1,4 @@
-//! FT-5a: corner-case scenarios for the `thermostat` std script (TH1-TH11), rows of docs/FAULT-TEST-PLAN.md §2.
+//! Corner-case scenarios for the `thermostat` std script (TH1-TH11), rows of docs/FAULT-TEST-PLAN.md §2.
 //! Everything runs in-process on virtual time (tier T1).
 //!
 //! Conventions: a scenario that needs the script's `persist` / `state`
@@ -453,7 +453,7 @@ fn th6_a_short_outage_of_the_whole_call_costs_two_blind_runs_only() {
 
 #[test]
 fn th6_an_outage_of_the_whole_call_is_a_blind_run() {
-    // W2 (FAULT-TEST-PLAN §9): every sensor fails for 100 s, `read_temperatures()` throws; the
+    // TH6 (FAULT-TEST-PLAN §2.1): every sensor fails for 100 s, `read_temperatures()` throws; the
     // thermostat catches it and flies blind (the duty decays, no failed runs), then
     // regulates again once the reads return.
     let (c_d, duty) = tap(|cx| cx.var_f64(0, "hw.heater.duty").unwrap_or(f64::NAN));

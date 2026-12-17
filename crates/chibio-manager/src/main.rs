@@ -1,5 +1,5 @@
-//! `chibio-manager` — the manager process (docs/proposal-rpc-redesign.md,
-//! section 6): the outside clients' tarpc services on
+//! `chibio-manager` — the manager process (docs/design.md
+//! 2.1): the outside clients' tarpc services on
 //! `<socket-dir>/control.json.sock`, `hal.json.sock` and
 //! `reactors.json.sock`, forwarded over the command queue; the
 //! supervisor's presence notices and `ping` on `manager.sock`. Holds
@@ -12,7 +12,7 @@
 //! Exit codes: 0 after a stop; 1 if it could not start (lock held, socket
 //! in use).
 //!
-//! **Offline mode** (proposal 9.2): `chibio-manager --offline <command>
+//! **Offline mode** (design.md 7.11): `chibio-manager --offline <command>
 //! [<json-args>] --data-root …` answers one read of the stack's data
 //! without the stack, as the served call would, and prints the reply as
 //! JSON: `experiments`, `experiment_state`, `export`, `history`, `records`,
@@ -54,7 +54,7 @@ struct Args {
     /// `RUST_LOG` overrides it.
     #[arg(long, default_value = "info")]
     log_level: String,
-    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// The read end of the supervisor's pipe (design.md 5; the supervisor
     /// passes 3): at its end of file the manager stops as on SIGTERM.
     #[arg(long)]
     parent_pipe: Option<i32>,
@@ -87,7 +87,7 @@ fn install_signal_handlers() {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    // Not real time (proposal 10): explicitly `SCHED_OTHER`, nice 0, before
+    // Not real time (design.md 11.6): explicitly `SCHED_OTHER`, nice 0, before
     // any thread starts (they inherit it). The supervisor starts this
     // process in a session (and autogroup) of its own.
     chibio_cq::rt::init(chibio_cq::rt::mode_from_env());

@@ -61,9 +61,8 @@ deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, 
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
-                        openissues, todos, looseends, legacy-architecture,
-                        FAULT-TEST-PLAN, debugging/; records: proposal-*,
-                        rpc-redesign.txt, measurements/, research/
+                        openissues, todos, legacy-architecture,
+                        FAULT-TEST-PLAN, debugging/, measurements/
 ```
 
 ## Toolchain
@@ -107,8 +106,7 @@ deploy/build.sh -p chibioctl    # one package
 Output: `$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release/<bin>`
 (default `target/`); the script prints the sizes of the binaries
 `deploy.sh` copies (`CHIBIO_STACK_BINS` in `deploy/env.sh`: the stack, the
-web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB, the
-sizes are in docs/proposal-rpc-redesign.md, section 12).
+web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB).
 `chibio-script-test` is not deployed: `chibioctl script test` is for the
 development machine. `chibioctl --offline` runs `chibio-manager` next to
 `chibioctl`, so both are deployed. Release
@@ -174,7 +172,7 @@ report (`fault-report.md`, `campaign.stderr`, per-scenario process logs in
 report directory) and stops it with SIGTERM at the end of the scenario, so
 nothing else may use the bus meanwhile. The sets `device-h2` and `device-h1`
 heat (H2: duty 0.3 with a TTL of 1 s through a direct HAL lease; H1: the std
-thermostat with its target limited to 30 °C): the heater rules of the skill
+thermostat with its target limited to 37 °C): the heater rules of the skill
 and of docs/FAULT-TEST-PLAN.md §5 apply.
 
 ## Running the HAL server (`chibio-hal`)

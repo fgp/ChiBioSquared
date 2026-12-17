@@ -1,4 +1,4 @@
-//! FT-6: seeded chaos runs (docs/FAULT-TEST-PLAN.md §6.3 `chaos`): random
+//! Seeded chaos runs (docs/FAULT-TEST-PLAN.md §6.3 `chaos`): random
 //! fault schedules, option changes, script toggles and reactor restarts over
 //! hours of virtual time with the standard set running, all invariants
 //! checked continuously (see `chibio_testkit::chaos`).

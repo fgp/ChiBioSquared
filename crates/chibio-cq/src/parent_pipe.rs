@@ -1,4 +1,4 @@
-//! Children die with the supervisor (proposal 7): the supervisor keeps the
+//! Children die with the supervisor (design.md 5): the supervisor keeps the
 //! write end of a pipe and hands each child the read end as fd 3
 //! (`--parent-pipe 3`). No child holds the write end, so when the
 //! supervisor goes away, however it goes, every child sees end of file

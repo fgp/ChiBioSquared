@@ -1,5 +1,5 @@
 //! Splitting lists of entries, events and records into messages below
-//! phase B's `MAX_MESSAGE` (docs/proposal-rpc-redesign.md 4.2): every list
+//! phase B's `MAX_MESSAGE` (docs/design.md 3.2): every list
 //! message is filled item by item up to the limit, split between any two
 //! items, at least one item per message.
 //!
@@ -85,7 +85,7 @@ pub fn events_items(device: Option<DeviceId>, records: Vec<Record>) -> Result<Ve
     split_into(records, ITEM_BUDGET, |records| StreamItem::Events { device: device.clone(), records })
 }
 
-/// The `resume` chunks of `entries` (proposal 8), in order and numbered
+/// The `resume` chunks of `entries` (design.md 6.3), in order and numbered
 /// from 0, each a request below `MAX_MESSAGE` and at most `max` bytes
 /// encoded (at least one entry each).
 pub fn resume_chunks(

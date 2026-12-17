@@ -1,4 +1,4 @@
-//! The presence notices (proposal 7): at every start, restart and end of a
+//! The presence notices (design.md 5): at every start, restart and end of a
 //! reactor process the supervisor tells the manager, one-way
 //! (`reactor_presence` on `manager.sock`), from one thread
 //! (`sup-presence`) on one connection, so they arrive in order. A send

@@ -260,7 +260,7 @@ impl Env {
 
 /// The scripts' progress callback (between two Rhai operations, no lock
 /// held): a script thread that ran its real-time budget (50 ms) without a
-/// pause sleeps 1 s here (proposal 10, [`chibio_cq::rt::throttle_point`]).
+/// pause sleeps 1 s here (design.md 11.6, [`chibio_cq::rt::throttle_point`]).
 fn throttle(script: &str) {
     if let Some(n) = chibio_cq::rt::throttle_point() {
         tracing::warn!(

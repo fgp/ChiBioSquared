@@ -1,5 +1,5 @@
 //! [`Served`]: the coordinator served on the command queue
-//! (`chibio-reactor`; proposal 4.5, docs/rpc-methods.md, "Reactor").
+//! (`chibio-reactor`; design.md 3.2, docs/rpc-methods.md, "Reactor").
 //!
 //! The reactor's method table names each method's class: `ping`,
 //! `variables` and `manual_keepalive` are `Inline` (answered by the
@@ -39,7 +39,7 @@ pub struct Served(pub Arc<Coordinator>);
 /// `reactor-<device>.ext.sock` (the outside clients) in `socket_dir`, with
 /// the table's lanes.
 /// Both dispatchers (`cq-dispatch` and `cq-dispatch-ext`) and the lanes
-/// `api` and `measure` run real time (proposal 10, [`prio`]). The `lifecycle` lane runs at normal priority:
+/// `api` and `measure` run real time (design.md 11.6, [`prio`]). The `lifecycle` lane runs at normal priority:
 /// it runs user code outside a script thread (`join`/`load` compile the
 /// scripts and run their top levels, `activate_script` the activation
 /// check), nothing in it is time-critical, and a script's size must not

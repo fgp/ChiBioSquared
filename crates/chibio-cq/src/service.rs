@@ -1,5 +1,4 @@
-//! Typed services on the command queue (proposal 5.6, "One declaration,
-//! two transports"): the [`service!`](crate::service!) macro and the run-time
+//! Typed services on the command queue (design.md 3.2): the [`service!`](crate::service!) macro and the run-time
 //! pieces its expansion uses.
 //!
 //! The macro turns one table of methods into the **wire layer** of a
@@ -17,7 +16,7 @@
 //!   mapping onto `HalError` / `ControlError` (design §3.4);
 //! * [`CallOptions`]: per-client and per-method deadline overrides;
 //! * [`SeqCounters`]: the per-lease sequence numbers of the HAL's output
-//!   requests (proposal 12.1);
+//!   requests (hal.md 2.10);
 //! * [`deadlines`]: the default deadline groups;
 //! * [`run_sync`]: runs a blocking trait method with the request's deadline
 //!   as `chibio_clock`'s request deadline (as today's tarpc server does).
@@ -236,7 +235,7 @@ impl CallOptions {
     }
 }
 
-/// What the per-lease sequence number is kept by (proposal 12.1).
+/// What the per-lease sequence number is kept by (hal.md 2.10).
 pub trait SeqKey {
     /// The counter's key.
     fn seq_key(&self) -> u64;
@@ -255,7 +254,7 @@ impl SeqKey for u64 {
 }
 
 /// The per-lease sequence numbers a client puts into the HAL's output
-/// requests (proposal 12.1). One counter per lease, shared by every clone
+/// requests (hal.md 2.10). One counter per lease, shared by every clone
 /// and thread of the client; the first number is 1.
 ///
 /// The HAL refuses a request with a lower number than one it applied

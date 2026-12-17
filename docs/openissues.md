@@ -3,28 +3,14 @@
 Suspected problems or bugs in the current code that are not fixed. Each
 entry was checked against the code on 2026-12-10 (the later ones on the
 date they carry) unless it says "not re-verified"; most were found by reading and are not reproduced. Future
-enhancements and simplifications are in [todos.md](todos.md); background
-that is neither is in [looseends.md](looseends.md).
+enhancements and simplifications are in [todos.md](todos.md).
 
 The provenance in brackets names the review or session that found the
-issue (the review documents themselves are no longer in the tree; see the
-git history of `docs/`).
+issue.
 
 Failure cases that we know and accept are in the last section.
 
 ## Control scripts
-
-### An owned variable's "go back" value is lost at a reactor crash
-docs/controlscripts.md 4.3 says a variable that another script owns goes
-back to its value from before the ownership when the owner is switched
-off, "also after a restart of the reactor process in between". Phase B's
-keyed state (proposal 8) has no key for that value (the store's `saved`),
-so a resume restores only the current value: after a crash the owner,
-switched off later, leaves the variable at its own last value. A clean
-stop is not affected (the stop switches the owners off before the final
-commit, the resume switches them on again). Needs a key (e.g. under
-`run/`) or a decision to drop the promise.
-(WP13b2, 2026-12-16.)
 
 ### External temperature reads about 40 °C
 The external temperature read 39.6–40.1 °C throughout the thermostat test
@@ -35,8 +21,8 @@ its medium. The driver decodes it exactly as legacy does for positive
 temperatures (`crates/chibio-hal/src/drivers/mcp9808.rs:22-27`,
 `app.py:1738-1742`), so legacy would show the same value. Legacy's
 thermostat uses it in a feed-forward term for the cooling by medium, which
-would switch the heater off while pumping; our thermostat has no such term
-(decided by the user, 2026-12-10), `legacy_control` does.
+would switch the heater off while pumping; our thermostat has no such term;
+`legacy_control` does.
 (Thermostat convergence test, 2026-12-10; code re-checked 2026-12-10.)
 
 ### Exports of a switched-off script keep their last value
@@ -45,14 +31,6 @@ Only exports declared `persist: false` are reset at deactivation
 defaults to true (`crates/chibio-script/src/stdvars.rs`, `crates/chibio-script/src/engine.rs`). So e.g. `od.value` keeps its last value after the script was
 switched off. Such exports are often `record: true`, so every later sample row repeats the stale
 value. (UI backend spec review, minor 4, 2026-12-09.)
-
-### Script warnings do not reach the UI
-`log_warn` / `log_error` go to the reactor process's log (the journal)
-only (`crates/chibio-script/src/engine.rs`); alerts are raised
-only for failed runs
-(`crates/chibio-control/src/runtime/host.rs`, `report_failure`), and the
-UI has no log view. The thermostat's "flying blind" and the OD script's failed
-measurements therefore show nowhere in the UI. (Documentation clean-up, 2026-12-10.)
 
 ## Reactor process and script runtime
 
@@ -175,7 +153,7 @@ writes have no read-back at all. Legacy `setPWM` has the same limitation
 `crates/chibio-hal/tests/fakebus_faults.rs`,
 `stray_heater_write_on_the_wrong_reactor_is_cleared` (`#[ignore]`). Option:
 a read-back mismatch triggers a defensive all-off on the other slots.
-(FT-2, 2026-12-10.)
+(FakeBus fault tests, 2026-12-10.)
 
 ### A pump stop can be up to one shot late during a single-shot measurement
 Pump stops and spin-up steps fire within milliseconds and are serviced
@@ -202,12 +180,10 @@ These are the ones the manager forwards for outside clients (its ordinary
 and urgent connections are not ordered against each other), so a
 `chibioctl` or web manual command can in principle still overtake a newer
 off on the same lease if the HAL stalls between them. In-process callers
-(tests, `chibio-hal-diag`) send 0 as well. The effect is bounded as
-before: the next request of the lease's holder supersedes it, and the
+(tests, `chibio-hal-diag`) send 0 as well. The effect is bounded: the next request of the lease's holder supersedes it, and the
 lease and the TTL bound it in time. Closing the gap needs one counter for
 all of the manager's connections.
-(Concurrency review C4, interleaving B, 2026-12-09; narrowed by the
-per-lease number, proposal 4.8.)
+(Concurrency review C4, interleaving B, 2026-12-09.)
 
 ### Scan results can overwrite a slot that jammed during the confirmation delay
 `do_scan` writes the routing table from probe results that are up to
@@ -223,7 +199,7 @@ of slots that became `Jammed` since they were probed.
 ### An all-off on a quarantined slot reports success when nothing hazardous was recorded
 `submit_all_off` returns `Ok(())` without touching the bus when the slot
 jammed before the job ran and no hazardous output was recorded
-(`crates/chibio-hal-core/src/ops.rs`, `submit_all_off`). With a hazard it now
+(`crates/chibio-hal-core/src/ops.rs`, `submit_all_off`). With a hazard it
 escalates and returns an error. An operator "all off" should not claim
 success for a slot it did not write to (stirrer, LEDs may be on); return an
 error naming the quarantine instead.
@@ -258,7 +234,7 @@ HAL exit power-cycles every reactor. Decide which behaviour is intended.
 The reactor that was in slot M0 in the thermostat convergence test: ±1 °C single-reading jumps during the ramp and ≈ 0.6 °C spikes at steady
 state. The HAL's only IR glitch rule is the legacy one, a raw value above
 100 °C (`crates/chibio-hal-core/src/interlock.rs:56-63`), so these are
-passed on as good readings by design. `thermostat.thermalized` is now
+passed on as good readings by design. `thermostat.thermalized` is
 judged on an IIR-smoothed temperature (τ = 120 s,
 `scripts/std/thermostat.rhai:46, 143-152`); the control loop itself still
 uses the single reading (duty jitter ≈ 0.04). Open: is it the sensor
@@ -274,8 +250,7 @@ A successful poll clears `term_sent`
 datalogger, the manager and the reactors), so a child that answers again
 but hangs in its shutdown restarts the whole failure count. Minor: the
 children stop serving first when they shut down.
-(Timing fix review N3, 2026-12-09; reduced to this point, not re-verified
-in detail after the rewrite.)
+(Timing fix review N3, 2026-12-09; not re-verified in detail.)
 
 ### Supervisor: respawn back-off never grows for a child that never answers
 `Backoff::next_delay` resets when the child "ran" for 60 s
@@ -357,6 +332,14 @@ sim-experiment test) must show that it stops.
 
 ## Simulator and tests
 
+### A re-plugged reactor stays `Faulted` with outputs on in the in-process rig
+After an unplug and re-plug (or 5 failed bus operations that then stop) in
+`InProcRig`, the HAL keeps the reactor `Faulted` for ever, and heater
+(19 %), UV and pump 2 stay on without a lease or TTL, though hal.md says a
+re-initialisation leaves every output off. Probably the rig's HAL lacks
+the auto-scan. Test: `scripts_misc::in4_experiment_end_while_the_device_is_absent`
+(`#[ignore]`). Not re-verified. (Fault tests, 2026-12-10.)
+
 ### Simulator heater is 2.5–3× weaker than the device
 The simulator's thermal model has `heater_max_rise_c: 25.0` and
 `thermal_tau_s: 300.0` (`crates/chibio-sim/src/physics.rs`): a duty
@@ -383,6 +366,10 @@ its bus stays `Degraded` for 5 s where the real backend uses 60 s
   (`crates/chibio-script/src/engine.rs`).
 (Independent review, nits, and events review, minor 7, 2026-12-09;
 re-checked 2026-12-10.)
+* A malformed JSON body is rejected by axum's `Json` extractor as plain
+  text (e.g. 422 "Failed to deserialize the JSON body…"), not in the API's
+  `{"error": {kind, message}}` shape (`crates/chibio-web/src/api.rs`). The
+  UI falls back to the text. (Device test, 2026-12-10.)
 
 ## Found in the device test (2026-12-10)
 
@@ -390,8 +377,7 @@ re-checked 2026-12-10.)
 While stirring between readings the raw readings varied by ± 4 % on the
 device (noise of ± 3 % between measurements). The `od` script wants 20
 readings, a minute apart and 5 s after the stirrer stopped, with an error of
-at most 0.01 OD and a drift of at most 0.0005 OD/min. Not tried on the device yet
-(docs/measurements/device-test-2026-12-10.md problem 2).
+at most 0.01 OD and a drift of at most 0.0005 OD/min. Not tried on the device yet.
 
 ## Accepted failure cases
 

@@ -1,6 +1,6 @@
 //! `chibioctl` — the command-line tool of the Chi.Bio stack, for users and
-//! agents. It talks to the manager only (docs/proposal-rpc-redesign.md
-//! 9.2): `control.json.sock` (the supervisor's calls and the manager's own:
+//! agents. It talks to the manager only (docs/design.md
+//! 2.1): `control.json.sock` (the supervisor's calls and the manager's own:
 //! experiments, the live state, `history`, `records`, `query`),
 //! `reactors.json.sock` (the reactor processes) and `hal.json.sock` (the
 //! HAL, for diagnostics).

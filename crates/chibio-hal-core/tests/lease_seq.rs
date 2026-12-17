@@ -1,4 +1,4 @@
-//! The per-lease sequence number (proposal 4.8): an output request older
+//! The per-lease sequence number (hal.md 2.10): an output request older
 //! than one applied on its lease is refused as stale without being
 //! applied; a switch-off never is, and raises the highest number applied;
 //! `seq` 0 is never refused and changes nothing. Also the join counter of

@@ -11,7 +11,7 @@
 //!   the report.
 //! * The system under test is behind [`DeviceRig`].
 //!   [`crate::device_stack::StackDeviceRig`] runs every scenario on its own
-//!   `StackRig` (FT-7; the real backend for the hardware sets), implements
+//!   `StackRig` (the real backend for the hardware sets), implements
 //!   the named hooks and checks, and runs the continuous invariants V1–V13
 //!   while the campaign waits. [`RpcRig`] only talks to a running HAL
 //!   (`HalClient`) and sends signals to processes it finds by name; it is

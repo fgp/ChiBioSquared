@@ -1,4 +1,4 @@
-//! The manager's reads of an experiment database (proposal 6.5, 6.6):
+//! The manager's reads of an experiment database (design.md 7.11, 7.8):
 //! `history` (paged, filled forward), `records` (committed and held in the
 //! window), `query` (the expert interface). Blocking: called on the
 //! blocking pool, and by the offline mode directly.
@@ -166,7 +166,7 @@ fn json_value(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-/// `query` (6.5): runs `sql` as given, read-write, on a connection of its
+/// `query` (design.md 7.11): runs `sql` as given, read-write, on a connection of its
 /// own; no limits and no safeguards.
 pub fn query(db: &Path, sql: &str, params: &[serde_json::Value]) -> ControlResult<QueryResult> {
     let io = |e: rusqlite::Error| ControlError::InvalidArgument { message: format!("query: {e}") };

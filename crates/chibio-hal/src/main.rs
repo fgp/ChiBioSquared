@@ -70,7 +70,7 @@ struct Cli {
     /// Sim: doubling time of a thin culture at 37 °C, in minutes.
     #[arg(long)]
     sim_doubling_time: Option<f64>,
-    /// The read end of the supervisor's pipe (proposal 7; the supervisor
+    /// The read end of the supervisor's pipe (design.md 5; the supervisor
     /// passes 3): at its end of file the HAL shuts down as on SIGTERM
     /// (all outputs off first).
     #[arg(long)]
@@ -143,12 +143,12 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    // Non-blocking (proposal 10): a stalled log reader must not stop a
+    // Non-blocking (design.md 11.6): a stalled log reader must not stop a
     // real-time thread. A line that cannot be written is lost, not
     // reported with `eprintln!` (which panics when stderr fails; a panic in
     // a HAL thread aborts the process).
     chibio_cq::logging::init(&cli.log_level, &[]);
-    // Real time with the budget (proposal 10), before any thread goes real
+    // Real time with the budget (design.md 11.6), before any thread goes real
     // time.
     chibio_cq::rt::init_realtime(chibio_cq::rt::Budget::KILL);
     chibio_hal::panic::install_hook();

@@ -200,7 +200,7 @@ fn start_core<B: Backend>(
     tracing::info!(safety = ?cfg.safety, watchdog = ?cfg.watchdog, "active configuration");
     let opts = HalCoreOptions {
         version: version.to_string(),
-        // Every core thread at the HAL's one priority (proposal 10).
+        // Every core thread at the HAL's one priority (design.md 11.6).
         thread_start: chibio_hal_core::ThreadHook(Some(Arc::new(|name: &str| {
             chibio_cq::rt::set_current(name, chibio_cq::rt::prio::HAL);
         }))),

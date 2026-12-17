@@ -1,5 +1,5 @@
-//! [`StackDeviceRig`]: the device campaign's [`DeviceRig`] over FT-7's
-//! [`StackRig`] (docs/FAULT-TEST-PLAN.md §6.1; FT-8/FT-9).
+//! [`StackDeviceRig`]: the device campaign's [`DeviceRig`] over
+//! [`StackRig`] (docs/FAULT-TEST-PLAN.md §6.1).
 //!
 //! Every scenario gets a fresh stack: its set-up hook (`start-stack-sim`,
 //! `start-stack-stir-led`) starts `chibio-supervisor` (→ `chibio-hal`, one

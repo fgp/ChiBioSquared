@@ -1,4 +1,4 @@
-//! Host tests of the device tooling (FT-8): the `strace` driver against a
+//! Host tests of the device tooling (docs/FAULT-TEST-PLAN.md §4.2, §6.3): the `strace` driver against a
 //! test process doing I2C-like ioctls on a regular file, the
 //! campaign runner and the thread lookup against `chibio-hal --backend sim`.
 //! Nothing here touches the device or any hardware.

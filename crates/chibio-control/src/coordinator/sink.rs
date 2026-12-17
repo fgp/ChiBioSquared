@@ -1,4 +1,4 @@
-//! The data side of a reactor (proposal 5.1, 8): the time and run context
+//! The data side of a reactor (design.md 6.10, 6.3): the time and run context
 //! (the `run/` keys), the alerts, and the sends of the data stream.
 //!
 //! The reactor numbers and stamps nothing: the datalogger does. Every

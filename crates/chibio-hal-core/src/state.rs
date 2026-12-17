@@ -98,7 +98,7 @@ struct Waiter {
     done: EventsDone,
 }
 
-/// The `wait_events` long polls (proposal 4.6): each waits here with its
+/// The `wait_events` long polls (hal.md 9.2): each waits here with its
 /// answer until its device has a completion after its `after_seq`
 /// ([`notify`](Self::notify), under the state lock, where the completion is
 /// recorded) or its deadline passes ([`expire`](Self::expire), on
@@ -157,7 +157,7 @@ impl EventHub {
     }
 
     /// The waiters `f` selects, taken out. Allocates nothing when it
-    /// selects none (every `hal-safety` tick expires: proposal 10, no
+    /// selects none (every `hal-safety` tick expires: design.md 11.6, no
     /// allocation in the HAL's loops); the waiters keep their buffer.
     fn take(&self, f: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
         let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -247,12 +247,12 @@ pub(crate) struct Lease {
     pub holder: String,
     pub resources: Vec<Resource>,
     pub expires: MonoTime,
-    /// The highest sequence number applied (proposal 4.8); 0: none yet.
+    /// The highest sequence number applied (hal.md 2.10); 0: none yet.
     pub seq: u64,
 }
 
 /// A request on a lease refused because a newer one was applied already
-/// (proposal 4.8): `refused: stale` on the wire.
+/// (hal.md 2.10): `refused: stale` on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stale;
 
@@ -506,7 +506,7 @@ impl Device {
         }
     }
 
-    /// The per-lease sequence number of an output request (proposal 4.8),
+    /// The per-lease sequence number of an output request (hal.md 2.10),
     /// checked when its job starts: a switch-on (`off == false`) older than
     /// the highest number applied on its lease is [`Stale`]; a switch-off
     /// never is. Either raises the highest number to `seq`. `seq` 0 (no

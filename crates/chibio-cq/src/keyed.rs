@@ -1,4 +1,4 @@
-//! The reactor's keyed view (proposal 5.1, 8): its own structures (the
+//! The reactor's keyed view (design.md 6.10, 6.3): its own structures (the
 //! variable store, the scripts' committed fields, timers and last runs, the
 //! run context, the status) seen as keys, each with one value, for the data
 //! stream.

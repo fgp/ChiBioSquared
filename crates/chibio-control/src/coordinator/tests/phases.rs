@@ -1,4 +1,4 @@
-//! The reactor's phases (proposal 8): `join`, `resume` chunks, `run`,
+//! The reactor's phases (design.md 6.3): `join`, `resume` chunks, `run`,
 //! `stop`, the generation check, what a resume restores, experiment time
 //! across restarts, `set_value`.
 

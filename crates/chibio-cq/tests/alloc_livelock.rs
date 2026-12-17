@@ -1,4 +1,4 @@
-//! The allocator livelock (docs/proposal-rpc-redesign.md 10, "Allocator").
+//! The allocator livelock (docs/design.md 11.6).
 //!
 //! On the device (one CPU) the libc of the Zig build allocates through a
 //! slot lock that spins without sleeping. A `SCHED_FIFO` thread that

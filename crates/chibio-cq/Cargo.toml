@@ -1,6 +1,6 @@
 [package]
 name = "chibio-cq"
-description = "The command queue: SOCK_SEQPACKET transport between the stack's processes (docs/proposal-rpc-redesign.md, section 5)"
+description = "The command queue: SOCK_SEQPACKET transport between the stack's processes (docs/design.md 3.2)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["mimalloc"]
 # mimalloc as the global allocator of every binary that links this crate
-# (all of the stack's; docs/proposal-rpc-redesign.md 10, "Allocator").
+# (all of the stack's; docs/design.md 11.6).
 # Off only to compare with the system allocator (`--no-default-features`,
 # the device test `tests/alloc_livelock.rs`).
 mimalloc = ["dep:mimalloc"]

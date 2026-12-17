@@ -1,4 +1,4 @@
-//! The live data of one browser (docs/proposal-rpc-redesign.md 6.6, 9.1):
+//! The live data of one browser (docs/design.md 7.8, 9.2):
 //! a `watch_next` loop over the manager, on a connection of its own (a
 //! long poll holds its connection's slot up to 10 s, so it never shares the
 //! request connections' guards, [`crate::backend`]).

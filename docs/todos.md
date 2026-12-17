@@ -8,11 +8,10 @@ from the text; those need the user's sign-off (CLAUDE.md).
 ## Before production use
 
 ### Cutover: retire the legacy stack on the device
-Mostly done. The legacy service was renamed to `chibio-legacy.service` and
-disabled on 2026-12-10; `/root/chibio` holds the deployed software instead
-of a checkout of `legacy` since 2026-12-12; `chibiosq.service` and
-`chibiosq-web.service` are enabled since 2026-12-14, so the device boots
-into the new stack. Left to do, with the user's permission: test the
+The legacy service `chibio-legacy.service` is disabled, `/root/chibio`
+holds the deployed software, and `chibiosq.service` and
+`chibiosq-web.service` are enabled, so the device boots into the new
+stack. Left to do, with the user's permission: test the
 rollback (disable the new units, enable the old one).
 The procedure is not written down yet;
 it belongs in docs/usermanual.md, "System setup notes". (Refactoring plan
@@ -24,8 +23,7 @@ but set-points above 37 °C have not been exercised. They need the user
 present.
 
 ### Device tests that need the user
-Still open from the on-device validation
-(docs/measurements/validation-2026-12-09.md, "Not yet done"):
+Still open:
 * a short real run with water or medium, pumps connected (optionally with a
   pull-the-plug test of the database);
 * supervised unplug tests (power, cable, both) of one reactor while the
@@ -44,20 +42,37 @@ The plan's mitigation against a drifting turbidostat was "characterisation
 vectors, and a side-by-side simulated comparison before cutover". The
 vectors exist (`regulate_od`, `regulate_od_random`, `zigzag`, `thermostat`);
 a comparison of whole runs (legacy `app.py` in the harness against the
-scripts on the simulator, same culture) does not. The known differences in
-control output are listed in docs/looseends.md, "Control deviations from
-legacy"; each needs a decision before cutover. (Refactoring plan §11,
-2026-12-09.)
+scripts on the simulator, same culture) does not. Known differences in
+control output and records without a documented reason (the ones with a
+reason are in controlscripts.md, "The standard scripts"); each needs a
+decision:
+* Legacy's CSV logged every cycle the set-points of all LEDs, the laser
+  and UV, `zigzag_target`, `media_vol` and `od_zero_setpoint`. Ours:
+  `led_*.level`, `hw.laser.level` and `hw.uv.level` have `record: false`;
+  the zigzag target, the volume and the OD zero are exports without
+  `record`. An analysis that needs the light levels over time can't get
+  them from the history.
+* Legacy features without a counterpart: `CharacteriseDevice` (spectra of
+  every LED at 20 power levels, to a file; could be a script), OD from
+  `LEDF`/`LEDA` instead of the laser (reachable in legacy only by editing
+  the code), pumps 3 and 4 (raw variables exist, no script uses them).
+(Refactoring plan §11 and post-merge review, 2026-12-09/10.)
+
+### Pump flow not measured on the lab's reactors
+The flow default is 4 ml/s (usermanual.md). Measure each pump's flow with
+tubing connected (e.g. 30 s into a measuring cylinder) and the dilution
+rates actually used. (Pump dosing notes, 2026-12-10.)
 
 ### Flash write volume is above the goal
-Measured ≈ 174 MB/day per reactor (goal ≤ 100; the 24 h soak was ended
-after 37 min), and not re-measured after the last change of the storage
-layout (checkpoint in every commit, WAL checkpoint every 15 min), which
+Measured ≈ 174 MB/day per reactor (goal ≤ 100; 2026-12-09, a database
+writer per reactor, 2 reactors, commits every 60 s, 37 min of a planned
+24 h soak, idle baseline subtracted), and not re-measured after the last
+change of the storage layout (checkpoint in every commit, WAL checkpoint every 15 min), which
 saves 35 % of the page writes on the host. To do: a 24 h soak measuring the
 flash writes (`/proc/diskstats`), then decide on the levers: commit records less
-often than every 60 s (the datalogger's commit interval), one writer per experiment,
+often than every 60 s (the datalogger's commit interval)
 or ext4 mount options (`commit=`, `lazytime`; outside `/root/chibio`, needs
-permission). See docs/looseends.md, "Flash writes: what was measured and why the design is as it is". (SQLite storage plan
+permission). (SQLite storage plan
 §15–16, 2026-12-09.)
 
 ## Control scripts
@@ -75,31 +90,12 @@ the next minute's measurement; nothing refuses that (`scripts/std/chemostat.rhai
 passed as the one-shot's argument (legacy: `threadCount`). (Port of the
 legacy control loops, 2026-12-10.)
 
-### Timing of short actuator pulses: thread and process priorities
-The stirring monitor frees a stuck stir bar with pulse trains down to 0.05 s
-per pulse, written through `chemostat.stir_override`: each pulse passes the
-monitor's script thread, the chemostat's script thread (its `updated`
-handler) and the HAL. On the single-core BeagleBone those threads and the
-other processes take turns, so a pulse can come late by an unknown amount.
-Look into whether real-time scheduling for the HAL, and for the reactor
-process's script threads, would help (`SCHED_FIFO`/`SCHED_RR` via
-`sched_setscheduler`, `LimitRTPRIO=`/`CPUSchedulingPolicy=` in the units,
-or just `nice`), and what the target platform supports: the device runs
-kernel 4.19.94-ti-r61 with `CONFIG_PREEMPT=y` (low-latency, not
-`PREEMPT_RT`); the stack runs as root. Measure first: the pulse timing on
-the device, from the recorded `stir_override` and `hw.stir.level` writes
-(stuck-stirrer run 11). (Stuck stirrer, user, 2026-12-14.) Run 11 measured
-it: median +0.4 ms, 90 % within ±12 ms, rare outliers up to +155 ms, at the
-chemostat's writes (docs/measurements/stuck-stirrer/README.md); not urgent
-while pulses are 50 ms or longer.
-
 ### Chemostat: a tick can drop the release of `settled`
 The chemostat's minute tick has `clear_events`, which also drops delivered
 events still in its queue. If it drops `released("settled")`, that cycle's
 pumping (`handle_measured`) does not run; the next tick restarts the stirrer,
-so nothing hangs, but one dose of medium is skipped. (The same for
-`released("stirring")` would have wedged the cycle; the tick now checks for
-it. Stuck stirrer, 2026-12-15.)
+so nothing hangs, but one dose of medium is skipped. (Stuck stirrer,
+2026-12-15.)
 
 ### Scripts activating other scripts
 A script can deactivate itself (`deactivate()`), but cannot switch another
@@ -112,21 +108,20 @@ to the records (`crates/chibio-control/src/runtime/host.rs`), so
 a lost or late completion cannot be seen there. (Documentation clean-up, 2026-12-10.)
 Later, as a debugging and monitoring aid: send script events (emits,
 completions, one-shots run) to the data stream as `event` records, so
-they show in the log and the live view. Not for phase B (user,
-2026-12-16).
+they show in the log and the live view. (User, 2026-12-16.)
 
 ## Web UI and web service
 
 ### Web UI: event log view
 The web UI has no events tab: the UI holds no business logic and does not
-read records or event logs (CLAUDE.md, "Design assumptions"). A log view of
-a reactor's non-sample records (events, script logs, warnings) is wanted
-later. The manager's `records` call already filters by kind, event name and
+read records or event logs (CLAUDE.md, "Design assumptions"). A view of a
+reactor's non-sample records (events) is wanted later; script logs and
+warnings show on the Log page. The manager's `records` call already filters by kind, event name and
 source and pages backwards (`RecordQuery.before_seq`, `RecordFilter`,
 `crates/chibio-api/src/control.rs`); `chibioctl` uses it. Missing
 for a display API: an HTTP route in `chibio-web`, a live tail, and the list
 of distinct names and sources per experiment, so that the UI only displays
-what it gets. (User, 2026-12-09; reworded 2026-12-10.)
+what it gets. (User, 2026-12-09.)
 
 ### Web UI: alerts and the heater lock on the reactor page
 `status.alerts` shows only on the overview card (last two, no time,
@@ -158,9 +153,7 @@ From the feature list of the UI redesign, checked against `web/app/`:
   metadata from the scripts);
 * browser notifications; a dark theme; a layout for tablets
   (`web/app/style.css` has no media queries).
-Decided against: manual heater, authentication, multi-point OD
-calibration, device characterisation in the UI. (UI redesign §3,
-2026-12-09.)
+(UI redesign §3, 2026-12-09.)
 
 ### Web UI: script editor
 
@@ -205,8 +198,7 @@ tied to a stream connection). Needs a decision. (Web session, 2026-12-10.)
 `GET /time` and `GET /experiments/current` in
 `crates/chibio-web/src/api.rs` are not used by the UI (`chibioctl` uses
 the manager directly). Remove them or keep them as documented HTTP API.
-(Post-merge review, 2026-12-10; the other unused routes were removed
-2026-12-17.)
+(Post-merge review, 2026-12-10.)
 
 ### chibio-web: asset caching and typed API
 Planned for the frontend and not built: precompressed assets and ETags for
@@ -219,7 +211,7 @@ TypeScript declarations generated from the Rust API types for a
 `URGENT_GUARDS` = 1 (`crates/chibio-web/src/backend.rs`): while one
 `deactivate_all` / `release_manual` is in flight on a reactor, a second
 urgent request waits and fails with `unavailable` after 5 s
-(`ACQUIRE_TIMEOUT`). Deactivation no longer waits for script threads, so
+(`ACQUIRE_TIMEOUT`). Deactivation does not wait for script threads, so
 the guard is normally held briefly; revisit if urgent calls are seen to
 fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 (Concurrency fix review, C17 web row, 2026-12-09.)
@@ -275,8 +267,7 @@ show the stored value ("manual (this page) 0.50") as if the hardware had it.
 Reproduced on the simulator by holding STIR with `chibio-hal-client set`
 while switching the stirrer on from the web UI: the store said 0.73 and the
 HAL kept the other holder's level until its lease ended. Export the per-output
-errors as `status/` keys (the reactor's status is exported as keys since
-WP13c) and show them next to the output in the web UI.
+errors as `status/` keys (the reactor's status is exported as keys) and show them next to the output in the web UI.
 (fix-webui, 2026-12-15.)
 
 ### Overall health from the backend
@@ -284,14 +275,14 @@ WP13c) and show them next to the output in the web UI.
 `web/app/pages/overview.js:68-79` and `web/app/pages/system.js:109-110`
 each interpret HAL, run and script states. A `system/problems` key
 exported by the supervisor would replace all three. (Post-merge review,
-2026-12-10; `SystemHealth` went in WP13c.)
+2026-12-10.)
 
 ### System page: versions, uptimes and HAL info as system keys
-Since WP13c the web UI and `chibioctl status` read the system state only
-from the keys (`hal/`, `system/`, `datalogger/`). The supervisor exports
-neither the HAL's `hal_info` (backend, version, safety limits) nor the
-processes' versions and uptimes, so the System page lost its Versions
-card and the HAL card shows less than before. Export them as
+The web UI and `chibioctl status` read the system state only from the
+keys (`hal/`, `system/`, `datalogger/`). The supervisor exports neither
+the HAL's `hal_info` (backend, version, safety limits) nor the processes'
+versions and uptimes, so the System page has no Versions card and the HAL
+card does not show `hal_info`. Export them as
 `system/…` keys (small, set at start). (WP13c, 2026-12-16.)
 
 ### Testkit: script timers and experiment time not in the keys
@@ -338,7 +329,7 @@ behind a failing scan each run their own failing scan (up to 60 s each).
 ### Stuck-executor message prints the wrong duration
 `gate()` reports "executor ... stuck in ... for N s" with `busy_for` (the
 length of the job, `HalCore::gate` in `crates/chibio-hal-core/src/lib.rs`), but the
-rule is now "no heartbeat for `executor_stuck_after`". Print the quiet time.
+rule is "no heartbeat for `executor_stuck_after`". Print the quiet time.
 (Timing fix review N4, 2026-12-09.)
 
 ### Scan confirmation sleep ignores the stop signal
@@ -354,14 +345,14 @@ clock must set `scan_confirm_probes: 0` or drive the clock, else they hang.
 `urgent = front && name == "safety_pass"`. (Documentation clean-up,
 2026-12-10.)
 
-### Real time: what WP14b left (allocator, allocations)
-Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
+### Real time: allocator and allocations left as they are
+Left as they are (design.md 11.6):
 * C code still calls the libc allocator of the Zig build (the spinning
   `SmpAllocator`): SQLite in the datalogger and the manager. Both run
   `SCHED_OTHER`, so a busy slot costs time slices, not a livelock. Routing
   it to mimalloc (`override`, or `sqlite3_config(SQLITE_CONFIG_MALLOC)`)
   only if they ever go real time. The rest of the Zig libc (its locks, its
-  stdio) was not audited for spinning.
+  stdio) is not audited for spinning.
 * mimalloc (v3) has a rare busy wait (`mi_bfield_atomic_clear_once_set`:
   a free into an abandoned page while another thread maps it; its yield is
   `sleep(0)`). On one CPU an RT thread can spin there behind a lower
@@ -373,10 +364,21 @@ Left deliberately by WP14b (docs/proposal-rpc-redesign.md 10):
   removed: the trait is a `chibio-api` contract.
 (WP14b, 2026-12-16.)
 
-### Supervisor: the reactor's ready timeout has no reason any more
+### Real-time limit: check the values on the device
+The script throttle (50 ms soft limit, 1 s pause) and the 1 s kill limit
+(`chibio-cq/src/rt.rs`, design.md 11.6) were chosen on the host. On the
+device, check that a looping script gets about 5 % of the CPU and that no
+healthy real-time thread comes near 1 s without blocking (a join of the
+largest script, a scan, a full state after a reconnect). (2026-12-17.)
+
+### `history` page size not measured on the device
+`HISTORY_PAGE_POINTS` (5000) is an estimate. Measure the time and CPU of a
+`history` page and of `watch_next` with one browser on the device, and
+adjust it. (2026-12-17.)
+
+### Supervisor: the reactor's ready timeout is too long
 `--reactor-ready-timeout` is 600 s (`crates/chibio-supervisor/src/main.rs`,
-design.md, the supervisor's reactions): from when a reactor's start read the experiment's
-records. A reactor now starts idle and reads nothing, so a reactor hung at
+design.md, the supervisor's reactions). A reactor starts idle and reads nothing, so a reactor hung at
 start goes unnoticed for 10 minutes. Lower it (about the HAL's 120 s or
 less) after measuring the start time on the device. (Final review B3,
 2026-12-17.)
@@ -441,6 +443,13 @@ tested in `crates/chibio-hal-core/tests/` against a mock backend
 (`crates/chibio-hal/tests/core_integration.rs`). Decide whether that is
 enough or whether the interlock and jam-escalation tests should also run
 over `FakeBus`. (Safety specification §10, 2026-12-09.)
+
+### Run the device fault campaign with the current V9
+The device sets (`device-h0`, `device-h2`, `device-h1`, `device-sim`)
+last ran on 2026-12-11, before V9 became strict (each `seq` the previous
++ 1, no waiver after a reactor restart or kill). `h1-outage-etimedout-60s`
+has never run on hardware: under it the heater can stay on for the whole
+60 s outage. (Fault campaign, 2026-12-11.)
 
 ### Missing tests
 Not covered by a test as far as checked (only the first four were
@@ -511,7 +520,7 @@ Rules: assert order and lower bounds, not durations; wait for the effect
   (`crates/chibio-cq/tests/svc/mod.rs`, `crates/chibio-manager/tests/common/mod.rs`,
   `crates/chibio-web/tests/common/mod.rs`, `crates/chibioctl/src/manual_tests.rs`):
   one shared test-support module would save lines and stop them drifting
-  from the real reactor (such drift once hid the stream-restart bug).
+  from the real reactor.
 * `crates/chibio-hal/src/fake.rs` (717 lines) is a public module of the
   library, so it is compiled into the device binaries
   (`crates/chibio-hal/src/lib.rs`): gate it behind a feature.
@@ -523,8 +532,7 @@ Rules: assert order and lower bounds, not durations; wait for the effect
 ### Debug-build lock-rank check
 A thread-local "highest rank held" in the `lock()` helpers that panics on
 an out-of-order acquisition would keep the documented lock orders true
-mechanically (it would have caught the commit/status deadlock found in
-review). The same thread-local can assert "no HAL state lock held" in
+mechanically. The same thread-local can assert "no HAL state lock held" in
 `Inner::wait`, the one-shot waits and the backend entry points, as
 `gpio::sleep` already does for the bus lock. The lock order is written at
 the top of `chibio-hal-core/src/lib.rs` and `runtime/host.rs`; the

@@ -1,5 +1,5 @@
 //! Experiment folders, metadata and the current-experiment pointer
-//! (docs/design.md, "Storage layout on disk"; proposal 6.2).
+//! (docs/design.md 7.1, 7.12).
 //!
 //! The metadata (name, creation, members, readable names, the "ending"
 //! mark, `ended`) lives in the experiment database
@@ -17,7 +17,7 @@
 //!   the members), synced, and renamed into place
 //!   ([`ExperimentStore::create_experiment`]). It does not set the pointer:
 //!   the manager does that next ([`ExperimentStore::set_current`]).
-//! * Nothing is repaired automatically (proposal 6.2): the pointer is read
+//! * Nothing is repaired automatically (design.md 7.12): the pointer is read
 //!   as it is ([`ExperimentStore::current_experiment`]); a temporary folder,
 //!   an experiment without an end that isn't current, one with the ending
 //!   mark and no end, or an ended one still named by the pointer are what
@@ -219,7 +219,7 @@ impl ExperimentStore {
     // ----- experiments -----
 
     /// Creates `experiments/<created>_<name>[-n]/` (create, step 1 of
-    /// proposal 6.2): in `<folder>.tmp`, a copy of the script library under
+    /// design.md 7.12): in `<folder>.tmp`, a copy of the script library under
     /// the roots `library` (`scripts/`, every script [`walk_roots`] finds,
     /// the earlier root winning, paths kept) and the database with the
     /// experiment row, the copied files' paths, SHA-256 and declarations

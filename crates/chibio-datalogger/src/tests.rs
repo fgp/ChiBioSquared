@@ -1,4 +1,4 @@
-//! In-process tests of the datalogger's core (proposal 5.1–5.3): the
+//! In-process tests of the datalogger's core (design.md 6.10, 7.7): the
 //! senders' connections are ids, the database a temporary one.
 
 use std::collections::BTreeMap;

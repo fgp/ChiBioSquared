@@ -1,5 +1,5 @@
 //! `StackRig` (tier T2): the real binaries on the simulator, in real time
-//! (docs/FAULT-TEST-PLAN.md §1, §4.3, §6.1; FT-7). With
+//! (docs/FAULT-TEST-PLAN.md §1, §4.3, §6.1). With
 //! [`StackOptions::real_backend`] the same rig runs the stack on the device's
 //! hardware for the device campaign (T3, `crate::device_stack`); there is no
 //! ground truth then.
@@ -235,7 +235,7 @@ pub struct StackRig {
     /// deadline.
     reactors_obs: Vec<ReactorClient>,
     reactors_ctl: Vec<ReactorClient>,
-    /// The manager's `state` (status and variables; proposal 6.6), short
+    /// The manager's `state` (status and variables; design.md 7.8), short
     /// deadline.
     manager_obs: chibio_manager::api::ControlClient,
     caches: Vec<Cache>,

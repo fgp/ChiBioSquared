@@ -93,7 +93,7 @@ impl<B: Backend> Inner<B> {
 
     /// Fires the pump / spin-up deadlines that are due and queues the safety
     /// passes that write them (at the front of the slot's executor).
-    /// Allocates nothing unless something is due (proposal 10).
+    /// Allocates nothing unless something is due (design.md 11.6).
     pub(crate) fn timer_tick(self: &Arc<Self>) {
         let now = self.now();
         // Long polls whose `max_wait` ran out are answered empty.
@@ -115,7 +115,7 @@ impl<B: Backend> Inner<B> {
 
     /// One safety tick: lease expiry, TTLs, pump stops, spin-up steps, the
     /// over-temperature reads; queues safety passes for devices that need one.
-    /// Allocates nothing unless something is due (proposal 10; the
+    /// Allocates nothing unless something is due (design.md 11.6; the
     /// collects below are empty then).
     pub(crate) fn safety_tick(self: &Arc<Self>) {
         let now = self.now();

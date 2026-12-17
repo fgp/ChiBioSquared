@@ -1,6 +1,6 @@
 #![warn(missing_docs)]
 //! The command queue: the transport between the stack's processes
-//! (docs/proposal-rpc-redesign.md, section 5).
+//! (docs/design.md 3.2).
 //!
 //! * Unix sockets of type `SOCK_SEQPACKET`: one message per `send`, one per
 //!   `recv`, never a partial one ([`sock`]).
@@ -18,7 +18,7 @@
 //! * Clients: [`CqClient`] (blocking, one connection per thread),
 //!   [`CqListen`] (subscriptions) and, with the `tokio` feature, `CqMux`
 //!   (many calls in flight on one connection).
-//! * Typed services (proposal 5.6): the [`service!`] macro generates a
+//! * Typed services (design.md 3.2): the [`service!`] macro generates a
 //!   service's wire layer from its method table ([`mod@service`] has its
 //!   run-time pieces); [`services`] holds the stack's tables (HAL, reactor,
 //!   supervisor, datalogger) and the adapters onto the `chibio-api` traits.
@@ -30,7 +30,7 @@
 //!   (real-time priorities and the budget of the real-time processes).
 //! * **The global allocator** of every binary that links this crate (all
 //!   of the stack's, their tests and tools): mimalloc (feature `mimalloc`,
-//!   on by default; proposal 10, "Allocator"). The libc of the device build
+//!   on by default; design.md 11.6). The libc of the device build
 //!   (Zig 0.17's) allocates through a per-CPU slot lock that spins without
 //!   sleeping; on the single core a real-time thread that preempted the
 //!   slot's holder spun on it for ever. mimalloc allocates from

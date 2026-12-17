@@ -1,4 +1,4 @@
-//! The experiment lifecycle (proposal 6.2) and the reactors' joins (6.4):
+//! The experiment lifecycle (design.md 7.12) and the reactors' joins (7.10):
 //! the manager's.
 //!
 //! * **Create** builds the experiment in a temporary folder (database,
@@ -20,7 +20,7 @@
 //!   marks every experiment `complete`, `current`, `half_created` or
 //!   `half_ended`; the user ends or deletes it.
 //! * **Joins** ([`Lifecycle::kick`]): one task per device runs the
-//!   sequence of 6.4 at each presence notice, one sequence per device at a
+//!   sequence of design.md 7.10 at each presence notice, one sequence per device at a
 //!   time; a notice meanwhile asks again afterwards. A failure is retried
 //!   with back-off (1 s doubling to 60 s, reset by a success or a new
 //!   notice; unlimited); a script error waits for the next notice; a gone
@@ -98,7 +98,7 @@ impl Default for Timing {
     }
 }
 
-/// The join status of a device (6.4): what its last sequence did.
+/// The join status of a device (design.md 7.10): what its last sequence did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JoinStatus {
     /// Sequences run.
@@ -175,7 +175,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ControlResult<T> + Send
     tokio::task::spawn_blocking(f).await.map_err(internal)?
 }
 
-/// The condition of an experiment (6.2), `current` naming the pointer's
+/// The condition of an experiment (design.md 7.12), `current` naming the pointer's
 /// folder.
 pub fn condition(e: &ExperimentFile, current: Option<&str>) -> ExperimentCondition {
     let is_current = current == Some(e.folder.as_str());
@@ -369,7 +369,7 @@ impl Lifecycle {
         Ok(self.current_file().await?.map(|c| self.info(c, true)))
     }
 
-    /// The manager's keys of the current experiment (6.6, section 14):
+    /// The manager's keys of the current experiment (design.md 7.8):
     /// `manager/experiment` and `manager/name/<device>`.
     pub async fn publish(&self) {
         let cur = match self.current_experiment().await {
@@ -764,7 +764,7 @@ impl Lifecycle {
     }
 
     // -----------------------------------------------------------------
-    // The joins (6.4)
+    // The joins (design.md 7.10)
 
     fn device(&self, device: &DeviceId) -> Arc<DeviceJoin> {
         lock(&self.devices).entry(device.clone()).or_default().clone()
@@ -874,7 +874,7 @@ impl Lifecycle {
         }
     }
 
-    /// The sequence of 6.4 for `device`; what it did.
+    /// The sequence of design.md 7.10 for `device`; what it did.
     async fn sequence(&self, device: &DeviceId, dj: &DeviceJoin) -> Result<String, Fail> {
         let st = self.lifecycle_state(device).await?;
         let cur = self.current_file().await?;

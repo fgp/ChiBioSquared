@@ -108,7 +108,7 @@ pub type ControlResult<T> = Result<T, ControlError>;
 // Reactor process DTOs
 // ---------------------------------------------------------------------------
 
-/// What a reactor process does (proposal 8; its `status`).
+/// What a reactor process does (design.md 6.3; its `status`).
 ///
 /// ```text
 /// Idle ──join──► Loaded ──resume × 0..n, run──► Running ⇄ Paused
@@ -134,7 +134,7 @@ pub enum RunState {
     Paused { reason: String },
 }
 
-/// The phase of a reactor's lifecycle (proposal 8).
+/// The phase of a reactor's lifecycle (design.md 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecyclePhase {
@@ -167,7 +167,7 @@ pub struct ScriptRow {
     pub sha256: String,
 }
 
-/// `join` (proposal 8): the experiment, a random generation, the scripts
+/// `join` (design.md 6.3): the experiment, a random generation, the scripts
 /// (read from the experiment's copy and checked against their hashes) and
 /// the scripts to activate at a first start.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,7 +188,7 @@ pub struct JoinRequest {
     pub segment: u32,
 }
 
-/// `resume` (proposal 8): one chunk of the stored state, a plain slice of
+/// `resume` (design.md 6.3): one chunk of the stored state, a plain slice of
 /// its entries (at least one).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResumeChunk {
@@ -199,7 +199,7 @@ pub struct ResumeChunk {
     pub entries: Vec<crate::stream::Entry>,
 }
 
-/// `run` (proposal 8): `chunks = 0` is a first start, else a resume from
+/// `run` (design.md 6.3): `chunks = 0` is a first start, else a resume from
 /// chunks `0..chunks`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRequest {
@@ -276,7 +276,7 @@ pub struct ScriptStatus {
     /// cleared by the next successful run. The script stays active.
     pub last_error: Option<ScriptErrorInfo>,
     /// How often the script's thread ran 50 ms without a pause and was
-    /// paused for 1 s (docs/proposal-rpc-redesign.md, section 10), since
+    /// paused for 1 s (docs/design.md 11.6), since
     /// the reactor process started the run.
     #[serde(default)]
     pub rt_throttles: u64,
@@ -383,7 +383,7 @@ pub struct ExperimentRef {
     pub name: String,
 }
 
-/// The status of a reactor process: the coordinator publishes it as `status/…` keys (one per part; proposal 5.1).
+/// The status of a reactor process: the coordinator publishes it as `status/…` keys (one per part; design.md 6.10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorStatus {
     pub device_id: DeviceId,
@@ -475,10 +475,10 @@ pub struct HistoryRange {
 }
 
 /// Most points (summed over the series) in one page of the manager's
-/// `history` (proposal 6.6; 5000 until V3 measures it).
+/// `history` (design.md 7.8).
 pub const HISTORY_PAGE_POINTS: u32 = 5000;
 
-/// Where the next page of a `history` query starts (proposal 6.6): the
+/// Where the next page of a `history` query starts (design.md 7.8): the
 /// first page's bucket grid and `last_seq`, and the first bucket of the
 /// next page. Pass it back unchanged, with the same query.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -666,7 +666,7 @@ pub struct PingInfo {
     pub uptime_s: f64,
 }
 
-/// Whether a device has a reactor process (proposal 7).
+/// Whether a device has a reactor process (design.md 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Presence {
     /// A reactor process for the device started (or restarted) and answers.
@@ -694,7 +694,7 @@ pub trait ReactorControl: Send + Sync {
     /// Liveness (used by the supervisor's periodic ping).
     fn ping(&self) -> ControlResult<PingInfo>;
 
-    /// Sets any key of the reactor's keyed state (proposal 5.1; a
+    /// Sets any key of the reactor's keyed state (design.md 6.10; a
     /// debugging aid), ignoring direction and owner: a variable
     /// (`var/<name>`, validated by type and range), a script field
     /// (`script/<script>/<field>`, by the field's type) or a `run/` key the
@@ -744,11 +744,11 @@ pub trait ReactorControl: Send + Sync {
     /// deadline.
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>>;
 
-    /// The reactor's phase, experiment and generation (proposal 8), from
+    /// The reactor's phase, experiment and generation (design.md 6.3), from
     /// a snapshot under a leaf lock: never waits for a lifecycle call.
     fn lifecycle_state(&self) -> ControlResult<LifecycleState>;
 
-    /// `Idle` → `Loaded` (proposal 8): ends every manual session, reads
+    /// `Idle` → `Loaded` (design.md 6.3): ends every manual session, reads
     /// each script from `<experiment>/scripts/<path>`, checks its SHA-256
     /// and compiles the set. A missing file, a hash mismatch or a compile
     /// error refuses it (`Script`) and the reactor stays `Idle`. Not in
@@ -760,7 +760,7 @@ pub trait ReactorControl: Send + Sync {
     /// generation: `InvalidState`.
     fn resume(&self, chunk: ResumeChunk) -> ControlResult<()>;
 
-    /// `Loaded` → `Running` (proposal 8): a first start (`chunks = 0`) or a
+    /// `Loaded` → `Running` (design.md 6.3): a first start (`chunks = 0`) or a
     /// resume from chunks `0..chunks`, each received exactly once (else
     /// `InvalidState`, staying `Loaded`). A first start switches the join's
     /// `activate` scripts on; a refusal of one (`lifecycle(check)`,
@@ -770,7 +770,7 @@ pub trait ReactorControl: Send + Sync {
     /// script with its `lifecycle(started)`.
     fn run(&self, request: RunRequest) -> ControlResult<()>;
 
-    /// From any phase to `Idle` (proposal 8): scripts stopped, manual
+    /// From any phase to `Idle` (design.md 6.3): scripts stopped, manual
     /// sessions ended, leases released, the last values and events and a
     /// commit checkpoint with `sync` sent, then the run state removed. In
     /// `Idle`: `Ok`. Another experiment or generation: `InvalidState`.
@@ -839,7 +839,7 @@ pub struct ReactorEntry {
 
 // ---------------------------------------------------------------------------
 // The manager's script calls (docs/rpc-methods.md, "Manager", queries;
-// docs/proposal-rpc-redesign.md 6.3)
+// docs/design.md 7.4)
 // ---------------------------------------------------------------------------
 
 /// `sysconfig()`: the system-wide settings, nothing per experiment.
@@ -927,7 +927,7 @@ pub struct CreateExperiment {
     /// See [`ExperimentFile::default_config`].
     pub default_config: Option<RunConfig>,
     /// The chosen devices with the scripts of their first start
-    /// (proposal 6.2); the manager adds the hashes from the experiment's
+    /// (design.md 7.12); the manager adds the hashes from the experiment's
     /// copy of the library.
     #[serde(default)]
     pub members: Vec<MemberSpec>,

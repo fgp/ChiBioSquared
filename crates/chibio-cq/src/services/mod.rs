@@ -1,7 +1,7 @@
 //! The stack's services on the command queue: their method tables
 //! (docs/rpc-methods.md, the contract), the wire layer generated from them
 //! by [`service!`](crate::service!), and the hand-written adapters onto the
-//! `chibio-api` traits (proposal 5.6).
+//! `chibio-api` traits (design.md 3.2).
 //!
 //! | Module | Table | Adapter (client) | Synchronous `Ops` |
 //! |---|---|---|---|

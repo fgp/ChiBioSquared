@@ -11,8 +11,7 @@ and the legacy architecture before you start a work package. How to build
 and test is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), how to trace the
 I2C bus on the device in [docs/debugging](docs/debugging/README.md). Known problems are
 in [docs/openissues.md](docs/openissues.md), planned work in
-[docs/todos.md](docs/todos.md), other background in
-[docs/looseends.md](docs/looseends.md).
+[docs/todos.md](docs/todos.md).
 
 ## ⚠️ The device is real lab hardware ⚠️
 **Before doing anything on the device** — `ssh chibio`, deploying binaries,

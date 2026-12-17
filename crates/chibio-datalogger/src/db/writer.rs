@@ -1,5 +1,5 @@
-//! [`ExperimentDb`]: the datalogger's writer of the device rows (proposal
-//! 5.1, "At each commit"): every device of one commit in one transaction;
+//! [`ExperimentDb`]: the datalogger's writer of the device rows (design.md
+//! 7.3): every device of one commit in one transaction;
 //! its `state` rows, `state_commits` row, events and history rows.
 
 use std::collections::{BTreeMap, HashMap};
@@ -271,7 +271,7 @@ impl ExperimentDb {
         Ok(r)
     }
 
-    /// Writes the clean-stop mark (proposal 5.3).
+    /// Writes the clean-stop mark (design.md 7.7).
     pub fn mark_clean_stop(&self, at: EpochMs) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO clean_stop (id, at) VALUES (1, ?1)", [at.0])?;
         Ok(())
