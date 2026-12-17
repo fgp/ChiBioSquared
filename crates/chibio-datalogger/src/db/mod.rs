@@ -25,8 +25,8 @@
 //! A writer prepares everything (JSON, validation) before `BEGIN IMMEDIATE`,
 //! so the write lock is held for the inserts only (milliseconds). Other
 //! writers wait up to [`BUSY_TIMEOUT`]. A failed commit is rolled back and
-//! leaves the handle's in-memory state as before: the caller keeps what it
-//! holds and retries later.
+//! leaves the handle's in-memory state as before; the caller decides what
+//! to do (the datalogger never tries it again: docs/design.md 7.3).
 
 pub mod schema;
 

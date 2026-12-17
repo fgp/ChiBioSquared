@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use chibio_api::ids::DeviceId;
 use chibio_api::stream::{
-    CheckpointArgs, Entry, EventBatch, EventRecord, FlushState, KeyKind, ListenRequest, Meta, PlainValue, StreamItem,
-    ValueBatch, keys,
+    CheckpointArgs, Entry, EventBatch, EventRecord, FlushState, KeyKind, ListenRequest, Meta, PlainValue, RecordsLostData,
+    StreamItem, ValueBatch, keys,
 };
 use chibio_clock::SystemClock;
 
@@ -59,7 +59,12 @@ impl Rig {
 
     /// The history values of `device`: (seq, var, value).
     pub fn history(&self, device: &str) -> Vec<(u64, String, Option<f64>)> {
-        let r = self.reader();
+        self.history_in(&self.folder, device)
+    }
+
+    /// The same in experiment `folder`.
+    pub fn history_in(&self, folder: &str, device: &str) -> Vec<(u64, String, Option<f64>)> {
+        let r = chibio_store_read::DbReader::open(&self.ds.config().db_path(folder)).unwrap();
         let mut st = r
             .connection()
             .prepare(
@@ -133,7 +138,7 @@ impl Tx<'_> {
     }
 
     pub fn event(&self, name: &str) -> &Self {
-        let r = EventRecord { source: "test".into(), event: name.into(), data: serde_json::json!({}) };
+        let r = EventRecord::immediate("test", name, serde_json::json!({}));
         self.ds.event(self.conn, EventBatch { records: vec![r] });
         self
     }
@@ -494,29 +499,207 @@ fn a_thread_reconnecting_has_its_old_connection_read_first_a_new_instance_starts
     assert_eq!((old, so), (vec![10, 11, 12], true));
 }
 
+/// Another writer holds the database: commits fail (after the busy
+/// timeout) until it is dropped.
+struct Blocker(rusqlite::Connection);
+
+impl Blocker {
+    fn new(rig: &Rig) -> Blocker {
+        let c = rusqlite::Connection::open(rig.ds.config().db_path(&rig.folder)).unwrap();
+        c.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        Blocker(c)
+    }
+}
+
+impl Drop for Blocker {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
+}
+
+impl Rig {
+    /// The `data` of `device`'s `records_lost` events.
+    fn lost(&self, device: &str) -> Vec<RecordsLostData> {
+        let r = self.reader();
+        let mut st = r
+            .connection()
+            .prepare(
+                "SELECT r.data FROM records r JOIN devices d ON d.dev = r.dev
+                 WHERE d.device_id = ?1 AND r.event = 'records_lost' ORDER BY r.seq",
+            )
+            .unwrap();
+        st.query_map([device], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|t| serde_json::from_str(&t.unwrap()).unwrap())
+            .collect()
+    }
+
+    /// The `seq`s of every stored row of `device`.
+    fn seqs(&self, device: &str) -> Vec<u64> {
+        let r = self.reader();
+        let mut st = r
+            .connection()
+            .prepare("SELECT r.seq FROM records r JOIN devices d ON d.dev = r.dev WHERE d.device_id = ?1 ORDER BY r.seq")
+            .unwrap();
+        st.query_map([device], |r| r.get::<_, i64>(0)).unwrap().map(|x| x.unwrap() as u64).collect()
+    }
+}
+
 #[test]
-fn a_full_queue_stops_reading_until_a_commit_makes_room() {
+fn a_failed_commit_is_not_retried_its_rows_are_lost_and_marked() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let stored_before = rig.seqs(DEV);
+    // An event and a history row, then a commit checkpoint, later items
+    // held behind it, and a flush whose marker waits behind them.
+    c.event("e1").set(4, "var/a.x", 2i64).commit(false);
+    c.set(5, "var/a.x", 3i64).checkpoint();
+    assert!(rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))));
+    let (tx, rx) = std::sync::mpsc::channel();
+    rig.ds.flush(Box::new(move |r| tx.send(r).unwrap()));
+    {
+        let _b = Blocker::new(&rig);
+        assert!(rig.ds.commit_now().is_err());
+        // Never tried again; the flush behind it fails; the device goes on.
+        assert!(!rig.ds.inspect(|b| b.commit_wanted()), "a failed commit is not retried");
+        assert!(rx.try_recv().unwrap().is_err(), "the flush behind the failed commit fails");
+        assert!(!rig.ds.inspect(|b| b.holding(&Some(dev(DEV)))), "the hold is released");
+        assert_eq!(rig.ds.inspect(|b| b.state_of(&Some(dev(DEV))))["var/a.x"], PlainValue::Int(3));
+        assert!(!rig.ds.health().healthy);
+    }
+    // The next trigger commits the state (still dirty), with a
+    // records_lost event for the dropped rows.
+    rig.ds.commit_now().unwrap();
+    assert!(rig.ds.health().healthy);
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(3));
+    assert!(!rig.events(DEV).iter().any(|e| e.1 == "e1"), "the failed commit's event is gone");
+    let lost = rig.lost(DEV);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    let l = lost[0];
+    assert_eq!(l.count, Some(2), "the event and the history row: {l:?}");
+    let (first, last) = (l.first_seq.unwrap(), l.last_seq.unwrap());
+    assert_eq!(first, stored_before.last().unwrap() + 1);
+    assert_eq!(last, first + 1);
+    let seqs = rig.seqs(DEV);
+    assert!(seqs.iter().all(|s| *s < first || *s > last), "the gap is explained: {seqs:?} {l:?}");
+    // After the gap the history starts with a full row.
+    assert_eq!(rig.history(DEV).last().map(|h| (h.1.clone(), h.2)), Some(("a.x".into(), Some(3.0))));
+}
+
+#[test]
+fn a_full_queue_drops_and_counts_and_never_stops_reading() {
     let rig = Rig::new();
     let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
     c.join(1, &rig.folder, 1).checkpoint();
-    // Another writer holds the database.
-    let blocker = rusqlite::Connection::open(rig.ds.config().db_path(&rig.folder)).unwrap();
-    blocker.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let big = "x".repeat(1000);
     let mut n = 0;
-    while !rig.ds.paused() {
-        let r = EventRecord { source: "t".into(), event: "e".into(), data: serde_json::json!({ "x": big }) };
+    while !rig.ds.full() {
+        let r = EventRecord::immediate("t", "e", serde_json::json!({ "x": big }));
         rig.ds.event(10, EventBatch { records: vec![r] });
         n += 1;
         assert!(n < 100_000);
     }
-    assert!(rig.ds.commit_now().is_err());
     assert!(!rig.ds.health().healthy);
-    blocker.execute_batch("ROLLBACK").unwrap();
+    // Beyond the bound: events are dropped (counted), keyed values still
+    // taken, held values replace each other.
+    for _ in 0..10 {
+        c.event("dropped");
+    }
+    c.set(4, "var/a.x", 1i64).commit(false);
+    for i in 0..1000u64 {
+        c.set(10 + i, "var/a.x", i as i64).checkpoint();
+    }
+    assert!(rig.ds.inspect(|b| b.held_of(&Some(dev(DEV)))) <= 3, "held values replace each other");
     rig.ds.commit_now().unwrap();
-    assert!(!rig.ds.paused());
-    assert_eq!(rig.events(DEV).len(), n);
+    assert!(!rig.ds.full());
+    assert_eq!(rig.ds.inspect(|b| b.state_of(&Some(dev(DEV))))["var/a.x"], PlainValue::Int(999));
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/a.x"], PlainValue::Int(999));
+    let ev = rig.events(DEV);
+    assert_eq!(ev.iter().filter(|e| e.1 == "e").count(), n);
+    assert!(!ev.iter().any(|e| e.1 == "dropped"));
+    let lost = rig.lost(DEV);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    // The ten events, and the history rows of the held checkpoints that
+    // found the queue full.
+    assert!(lost[0].count.unwrap() >= 10 && lost[0].first_seq.is_none(), "{lost:?}");
+}
+
+#[test]
+fn transactional_events_wait_for_their_connections_checkpoint() {
+    let rig = Rig::new();
+    let sub = listen(&rig.ds);
+    let s = connect(&rig.ds, 11, DEV, "script/a-1", 1);
+    let tx = |name: &str| {
+        rig.ds.event(11, EventBatch { records: vec![EventRecord::transactional("a", name, serde_json::json!({}))] });
+    };
+    // Read before the run keys: it waits, and is stored with the state of
+    // its checkpoint, which names the experiment.
+    tx("t1");
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).checkpoint();
+    let events_in = |items: &[StreamItem]| -> Vec<String> {
+        items
+            .iter()
+            .flat_map(|i| match i {
+                StreamItem::Events { records, .. } => records.iter().map(|r| r.event.clone()).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    assert!(events_in(&sub.take()).is_empty(), "not relayed before its checkpoint");
+    s.set(3, "var/a.x", 1i64).checkpoint();
+    assert_eq!(events_in(&sub.take()), vec!["t1".to_string()]);
+    // An immediate event goes at once.
+    c.event("now");
+    // A connection that ends without a checkpoint drops it, like its keys.
+    tx("t2");
+    rig.ds.closed(11);
+    assert_eq!(events_in(&sub.take()), vec!["now".to_string()]);
+    rig.ds.commit_now().unwrap();
+    rig.ds.commit_now().unwrap();
+    let ev: Vec<String> = rig.events(DEV).into_iter().map(|e| e.1).collect();
+    assert_eq!(ev, vec!["t1".to_string(), "now".to_string()]);
+}
+
+#[test]
+fn a_new_experiment_in_the_same_incarnations_starts_with_a_full_history_row() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1i64).set(4, "var/a.y", 2i64).checkpoint();
+    c.set(5, "var/a.x", 3i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.history(DEV).len(), 3);
+    // The end of experiment A: the reactor goes idle, the experiment closes.
+    c.remove(6, keys::RUN_EXPERIMENT).remove(7, keys::RUN_GENERATION).checkpoint();
+    rig.ds.commit_now().unwrap();
+    rig.ds.close_experiment(&rig.folder).unwrap();
+    // Experiment B, same reactor process, same datalogger; a.x and a.y are
+    // unchanged since A.
+    let mut m = meta();
+    m.folder = "2026-12-10T08-00-00_second".into();
+    let p = rig.ds.config().db_path(&m.folder);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    drop(ManagerDb::create(&p, &m, &script_files(), &[]).unwrap());
+    rig.ds.open_experiment(&m.folder).unwrap();
+    c.join(8, &m.folder, 2).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let h: Vec<(String, Option<f64>)> = rig.history_in(&m.folder, DEV).into_iter().map(|(_, n, v)| (n, v)).collect();
+    assert_eq!(h, vec![("a.x".into(), Some(3.0)), ("a.y".into(), Some(2.0))], "B's first row has every record variable");
+}
+
+#[test]
+fn a_non_finite_history_value_gets_no_row() {
+    let rig = Rig::new();
+    let c = connect(&rig.ds, 10, DEV, "coordinator", 1);
+    c.join(1, &rig.folder, 1).set(3, "var/a.x", 1.0).checkpoint();
+    c.set(4, "var/a.x", f64::NAN).set(5, "var/a.y", 2.0).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let h: Vec<(String, Option<f64>)> = rig.history(DEV).into_iter().map(|(_, n, v)| (n, v)).collect();
+    assert_eq!(h, vec![("a.x".into(), Some(1.0)), ("a.y".into(), Some(2.0))], "no NULL for a.x: {h:?}");
 }
 
 #[test]
@@ -526,7 +709,7 @@ fn system_events_are_stored_only_with_an_experiment_open() {
     if so {
         rig.ds.start_over(99);
     }
-    let fault = |name: &str| EventBatch { records: vec![EventRecord { source: "system".into(), event: name.into(), data: serde_json::json!({}) }] };
+    let fault = |name: &str| EventBatch { records: vec![EventRecord::immediate("system", name, serde_json::json!({}))] };
     rig.ds.event(99, fault("fault_open"));
     rig.ds.close_experiment(&rig.folder).unwrap();
     let sub = listen(&rig.ds);

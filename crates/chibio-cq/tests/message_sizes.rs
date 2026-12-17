@@ -105,6 +105,7 @@ fn max_event() -> EventRecord {
             "handler": "h".repeat(32),
             "error": "e".repeat(MAX_EVENT_TEXT - fixed),
         }),
+        transactional: true,
     };
     assert_eq!(e.text_bytes(), MAX_EVENT_TEXT);
     e
@@ -203,7 +204,7 @@ fn round_trips() {
     round_trip(&EventBatch {
         records: vec![
             max_event(),
-            EventRecord { source: "x".into(), event: "y".into(), data: serde_json::Value::Null },
+            EventRecord::immediate("x", "y", serde_json::Value::Null),
         ],
     });
     round_trip(&CheckpointArgs { commit: true, sync: false });
@@ -739,6 +740,7 @@ fn largest_lifecycle_messages_fit() {
             source: "runtime".into(),
             event: "joined".into(),
             data: serde_json::json!({ "scripts": scripts }),
+            transactional: false,
         }],
     };
     check("joined event (16 scripts)", request_size(&joined));

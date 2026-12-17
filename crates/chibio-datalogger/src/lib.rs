@@ -10,7 +10,11 @@
 //! the consistent states with the events and history rows (the
 //! **committer**): at the interval, at a commit checkpoint (the device's
 //! later items held until it is done), at the end of a connection and at
-//! `flush`. Everything is relayed to the **subscribers**
+//! `flush`. A failed commit is never tried again: its events and history
+//! rows are dropped and reported by a `records_lost` event, the keyed
+//! state goes with the next commit. The datalogger never stops reading its
+//! senders: beyond a byte bound it drops events and history rows and
+//! counts them (the [`board`](Board)). Everything is relayed to the **subscribers**
 //! ([`Datalogger::listen`]). The memory is the [`board`](Board).
 //!
 //! | Module | Content |
@@ -64,10 +68,13 @@ pub const STOP_WAIT: Duration = Duration::from_secs(30);
 pub const SHUTDOWN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval of the `PASSIVE` WAL checkpoint after a periodic commit.
 pub const DEFAULT_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
-/// A failed commit is retried after this.
-pub const COMMIT_RETRY: Duration = Duration::from_secs(1);
+/// The longest a subscription's start may take (it runs on the
+/// datalogger's `cq-dispatch-ext`); a subscriber that takes longer is
+/// dropped and listens again.
+pub const START_LIMIT: Duration = Duration::from_secs(10);
 /// The name of the event the datalogger writes per device after an
-/// unclean stop.
+/// unclean stop, after a failed commit and when it dropped records beyond
+/// its byte bound.
 pub const RECORDS_LOST: &str = "records_lost";
 
 /// Settings of a datalogger.
@@ -147,7 +154,8 @@ pub struct Datalogger {
     /// Raised when a commit is wanted (and at the stop).
     wake: Signal,
     stopping: AtomicBool,
-    paused: AtomicBool,
+    /// The byte bound is reached (for the log).
+    full: AtomicBool,
     committer: Mutex<Option<JoinHandle<()>>>,
     /// Commit checkpoints waiting for their device's other connections to
     /// be read.
@@ -166,7 +174,7 @@ impl Datalogger {
             writer: Mutex::new(None),
             wake: Signal::new(),
             stopping: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
+            full: AtomicBool::new(false),
             committer: Mutex::new(None),
             stashed: Mutex::new(HashMap::new()),
         })
@@ -186,8 +194,8 @@ impl Datalogger {
         Stamp { t_wall: self.clock.wall(), t_mono: self.clock.mono_ns() }
     }
 
-    /// Runs `f` on the board, then updates the pause flag and wakes the
-    /// committer if a commit is wanted.
+    /// Runs `f` on the board, then logs a change of the byte bound and wakes
+    /// the committer if a commit is wanted.
     fn with_board<T>(&self, f: impl FnOnce(&mut Board) -> T) -> T {
         let mut b = lock(&self.board);
         let r = f(&mut b);
@@ -196,12 +204,12 @@ impl Datalogger {
     }
 
     fn after(&self, b: &mut Board) {
-        let p = b.paused();
-        if self.paused.swap(p, Ordering::Relaxed) != p {
-            if p {
-                tracing::warn!(bytes = b.bytes(), queue = %b.queue_summary(), "the queue is full: not reading the senders until a commit makes room");
+        let f = b.full();
+        if self.full.swap(f, Ordering::Relaxed) != f {
+            if f {
+                tracing::warn!(bytes = b.bytes(), queue = %b.queue_summary(), "the queue is full: new events and history rows are dropped (and counted) until a commit makes room");
             } else {
-                tracing::info!("the queue has room again: reading the senders");
+                tracing::info!("the queue has room again");
             }
             b.publish_own();
         }
@@ -216,7 +224,11 @@ impl Datalogger {
     /// first, and whether the device's state starts over after them
     /// ([`start_over`](Self::start_over)).
     pub fn hello(&self, conn: ConnId, client: &str, instance: u64) -> (Vec<ConnId>, bool) {
-        self.with_board(|b| b.hello(conn, client, instance))
+        self.with_board(|b| {
+            let r = b.hello(conn, client, instance);
+            b.publish_own();
+            r
+        })
     }
 
     /// The device of `conn` starts over (a new incarnation of its sender).
@@ -274,6 +286,7 @@ impl Datalogger {
                 b.input(conn, Input::Checkpoint(args), st);
             }
             b.input(conn, Input::End, s);
+            b.publish_own();
         });
     }
 
@@ -287,15 +300,15 @@ impl Datalogger {
         lock(&self.board).sender_conns()
     }
 
-    /// The queue is full: don't read the senders.
-    pub fn paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+    /// The byte bound is reached: new events and history rows are dropped.
+    pub fn full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
     }
 
     /// `health`.
     pub fn health(&self) -> DataloggerLiveness {
         let b = lock(&self.board);
-        DataloggerLiveness { incarnation: self.incarnation, healthy: b.commit_error.is_none() && !b.paused() }
+        DataloggerLiveness { incarnation: self.incarnation, healthy: b.commit_error.is_none() && !b.full() }
     }
 
     /// `flush`, once every connection was read to its current end: `done`
@@ -309,11 +322,14 @@ impl Datalogger {
     /// `listen`: sends the start of the stream (`Reset`, `Start`, the
     /// `DeviceStart`s, the state snapshot, the backlog) to `sink` with its
     /// retries, outside the board's lock, then attaches it for the live
-    /// items (those that came meanwhile first). `None` if the start failed.
+    /// items (those that came meanwhile first). `None` if the start failed
+    /// or took longer than [`START_LIMIT`] (the subscriber is dropped).
     pub fn listen(&self, req: &ListenRequest, mut sink: Box<dyn Subscriber>) -> Option<u64> {
         let (id, items) = lock(&self.board).listen(req);
+        let deadline = std::time::Instant::now() + START_LIMIT;
         for it in items {
-            if sink.deliver_start(&Item::new(it)) != Delivery::Sent {
+            if sink.deliver_start(&Item::new(it), deadline) != Delivery::Sent {
+                tracing::warn!("a subscriber's start failed or took longer than {START_LIMIT:?}: dropped");
                 lock(&self.board).unlisten(id);
                 return None;
             }
@@ -368,7 +384,7 @@ impl Datalogger {
                     let sys = system_device();
                     for (device, (_, at)) in &last {
                         let key = if *device == sys { None } else { Some(device.clone()) };
-                        let data = RecordsLostData { count: None, from: *at, to: Some(now.t_wall) };
+                        let data = RecordsLostData { count: None, from: *at, to: Some(now.t_wall), ..Default::default() };
                         b.own_event(&key, RECORDS_LOST, serde_json::to_value(data).unwrap_or_default(), now, exp_times.get(device).copied());
                     }
                 }
@@ -414,11 +430,17 @@ impl Datalogger {
         self.round(&mut wg)
     }
 
-    /// One round: copies the plan out of the board, writes it without the
-    /// board's lock, records the result.
+    /// One round: copies the plan out of the board (with a `records_lost`
+    /// event for what was lost since the last one), writes it without the
+    /// board's lock, records the result. A failed round is not tried again
+    /// ([`Board::commit_failed`]).
     fn round(&self, wg: &mut Option<Writer>) -> Result<()> {
-        let plan = lock(&self.board).plan();
         let now = self.stamp();
+        let plan = {
+            let mut b = lock(&self.board);
+            b.report_lost(now);
+            b.plan()
+        };
         let r = match wg.as_mut() {
             None => Ok(()),
             Some(w) => {
@@ -439,8 +461,8 @@ impl Datalogger {
                 Ok(())
             }
             Err(e) => {
-                tracing::error!("commit failed: {e} (retried)");
-                b.commit_failed(e.to_string());
+                tracing::error!("commit failed: {e}; its events and history rows are lost (a records_lost event marks them), the state goes with the next commit");
+                b.commit_failed(&plan, e.to_string());
                 b.publish_own();
                 Err(e.into())
             }
@@ -459,8 +481,8 @@ impl Datalogger {
     }
 
     /// Starts the committer thread: a commit every `commit_interval` and
-    /// whenever one is wanted (retried every [`COMMIT_RETRY`] while it
-    /// fails); a `PASSIVE` WAL checkpoint after a periodic commit every
+    /// whenever one is wanted (a failed one is not tried again); a
+    /// `PASSIVE` WAL checkpoint after a periodic commit every
     /// `wal_checkpoint_interval`. Registers as a participant of a virtual
     /// clock.
     pub fn spawn_committer(self: &Arc<Self>) -> std::io::Result<()> {
@@ -475,17 +497,12 @@ impl Datalogger {
         let interval = self.config.commit_interval;
         let mut next = self.clock.now() + interval;
         let mut next_wal = self.clock.now() + self.config.wal_checkpoint_interval;
-        let mut retry_at = None;
         // The WAL alert is up (it is logged once, and again after a
         // recovery).
         let mut wal_over = false;
         loop {
-            let deadline = match retry_at {
-                Some(r) if r < next => r,
-                _ => next,
-            };
-            if !self.wake.is_raised() || retry_at.is_some() {
-                self.clock.wait_until(Some(deadline), Some(&self.wake));
+            if !self.wake.is_raised() {
+                self.clock.wait_until(Some(next), Some(&self.wake));
             }
             self.wake.take();
             if self.stopping.load(Ordering::Acquire) {
@@ -498,42 +515,35 @@ impl Datalogger {
                 next = now + interval;
                 periodic = true;
             }
-            if retry_at.is_some_and(|r| now < r) {
-                continue;
-            }
             if !lock(&self.board).commit_wanted() {
-                retry_at = None;
                 continue;
             }
             let mut wg = lock(&self.writer);
-            match self.round(&mut wg) {
-                Ok(()) => {
-                    retry_at = None;
-                    if periodic && now >= next_wal {
-                        if let Some(w) = wg.as_ref() {
-                            match w.db.checkpoint_wal() {
-                                Err(e) => tracing::warn!("WAL checkpoint: {e}"),
-                                Ok(r) if r.busy => {}
-                                Ok(r) => {
-                                    let live = r.wal_live_bytes();
-                                    if !wal_over && live > db::WAL_ALERT_BYTES {
-                                        tracing::error!(
-                                            "the WAL is {} MB (limit {} MB) after the checkpoint: a reader holds it up \
-                                             (a hung query or an external tool?)",
-                                            live >> 20,
-                                            db::WAL_ALERT_BYTES >> 20
-                                        );
-                                    } else if wal_over && live <= db::WAL_ALERT_BYTES {
-                                        tracing::info!("the WAL is back to normal");
-                                    }
-                                    wal_over = live > db::WAL_ALERT_BYTES;
-                                }
+            // A failed round is not tried again: the next trigger makes the
+            // next commit.
+            let committed = self.round(&mut wg).is_ok();
+            if committed && periodic && now >= next_wal {
+                if let Some(w) = wg.as_ref() {
+                    match w.db.checkpoint_wal() {
+                        Err(e) => tracing::warn!("WAL checkpoint: {e}"),
+                        Ok(r) if r.busy => {}
+                        Ok(r) => {
+                            let live = r.wal_live_bytes();
+                            if !wal_over && live > db::WAL_ALERT_BYTES {
+                                tracing::error!(
+                                    "the WAL is {} MB (limit {} MB) after the checkpoint: a reader holds it up \
+                                     (a hung query or an external tool?)",
+                                    live >> 20,
+                                    db::WAL_ALERT_BYTES >> 20
+                                );
+                            } else if wal_over && live <= db::WAL_ALERT_BYTES {
+                                tracing::info!("the WAL is back to normal");
                             }
+                            wal_over = live > db::WAL_ALERT_BYTES;
                         }
-                        next_wal = now + self.config.wal_checkpoint_interval;
                     }
                 }
-                Err(_) => retry_at = Some(now + COMMIT_RETRY),
+                next_wal = now + self.config.wal_checkpoint_interval;
             }
         }
     }
@@ -557,7 +567,7 @@ impl Datalogger {
     pub fn begin_stop(&self) {
         self.stop_committer();
         if let Err(e) = self.commit_now() {
-            tracing::error!("stop: the commit of everything held failed: {e} (retried)");
+            tracing::error!("stop: the commit of everything held failed: {e}");
         }
     }
 

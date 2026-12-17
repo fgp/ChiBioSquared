@@ -14,7 +14,13 @@
 //!   checkpoint. Its full state after a (re)connect is the whole view; the
 //!   reactor's `cq-dispatch` watches its connection (`EPOLLRDHUP`) and
 //!   wakes it when the datalogger goes, so it reconnects and sends;
-//! * any thread an event as it happens (without a checkpoint);
+//! * any thread an event as it happens (without a checkpoint). The events
+//!   of a script handler run (sent on its script thread: `emit`, `log`, its
+//!   `script_error`) are *transactional*: the datalogger keeps them with
+//!   the connection's keys until its next checkpoint, and the run's send
+//!   then always ends with a checkpoint, even without a key change. Every
+//!   other event (the coordinator's, manual, lifecycle, HAL) is
+//!   *immediate*;
 //! * commit checkpoints (`run`, `stop`, shutdown, the restart for a wedged
 //!   script) from the thread that makes them, with the whole view (every
 //!   key, not only what changed since the view was last read): a change
@@ -145,6 +151,16 @@ thread_local! {
     /// This thread's connection name.
     static LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
     static SENDING: Cell<bool> = const { Cell::new(false) };
+    /// This thread sent a transactional event since its last checkpoint.
+    static TX_EVENTS: Cell<bool> = const { Cell::new(false) };
+    /// Events of a send from inside a send, sent right after the outer one.
+    static DEFERRED: RefCell<Vec<EventRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The runtime names a script's thread `script:<name>`; its events are
+/// those of a handler run.
+fn on_script_thread() -> bool {
+    std::thread::current().name().is_some_and(|n| n.starts_with("script:"))
 }
 
 static NEXT_LABEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -341,13 +357,19 @@ impl DataSink {
     // ---- sends -------------------------------------------------------------
 
     fn label_and_send(&self, batch: Batch) -> Sent {
-        // A send from inside a send (a hook while reading the view) goes
-        // with the next one.
+        // A send from inside a send (a hook while reading the view): its
+        // values go with the next send (the view still has them as
+        // changed), its events right after this one.
         if SENDING.with(|s| s.replace(true)) {
+            DEFERRED.with(|d| d.borrow_mut().extend(batch.events));
             return Sent::NotConnected;
         }
         let sent = self.ds.send(&label(), batch, &mut || self.full_state());
         SENDING.with(|s| s.set(false));
+        let deferred = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        if !deferred.is_empty() {
+            self.label_and_send(Batch { entries: Vec::new(), events: deferred, checkpoint: None });
+        }
         match sent {
             Sent::Lost => tracing::debug!("a data-stream send was lost (EAGAIN): reconnecting at the next send"),
             Sent::NotConnected => tracing::debug!("the datalogger is not reachable"),
@@ -356,18 +378,30 @@ impl DataSink {
         sent
     }
 
-    /// An event, sent now on the calling thread's connection (without a
-    /// checkpoint).
+    /// An immediate event, sent now on the calling thread's connection
+    /// (without a checkpoint).
     pub fn event(&self, source: &str, event: &str, data: serde_json::Value) {
-        let e = EventRecord { source: source.to_string(), event: event.to_string(), data };
+        let e = EventRecord::immediate(source, event, data);
+        self.label_and_send(Batch { entries: Vec::new(), events: vec![e], checkpoint: None });
+    }
+
+    /// A transactional event (of a script handler run), sent now on the
+    /// calling thread's connection; the datalogger takes it at the
+    /// connection's next checkpoint, which the thread's next
+    /// [`send`](Self::send) makes.
+    pub fn run_event(&self, source: &str, event: &str, data: serde_json::Value) {
+        TX_EVENTS.with(|t| t.set(true));
+        let e = EventRecord::transactional(source, event, data);
         self.label_and_send(Batch { entries: Vec::new(), events: vec![e], checkpoint: None });
     }
 
     /// The changes of `scope` (plus the variables this thread wrote) and a
     /// checkpoint, on the calling thread's connection. Nothing if nothing
-    /// changed, unless `checkpoint` is given or the thread isn't connected
-    /// and `connect` is set.
+    /// changed, unless `checkpoint` is given, the thread sent a
+    /// transactional event since its last checkpoint, or the thread isn't
+    /// connected and `connect` is set.
     pub fn send(&self, mut scope: Scope, checkpoint: Option<CheckpointArgs>, connect: bool) -> Sent {
+        let tx = TX_EVENTS.with(|t| t.replace(false));
         let dirty = DIRTY.with(|d| std::mem::take(&mut *d.borrow_mut()));
         scope.vars.extend(dirty);
         let entries = match (scope.is_empty(), self.collect.get()) {
@@ -379,7 +413,7 @@ impl DataSink {
         };
         let checkpoint = match checkpoint {
             Some(c) => Some(c),
-            None if !entries.is_empty() || (connect && !self.ds.connected()) => Some(CheckpointArgs::default()),
+            None if tx || !entries.is_empty() || (connect && !self.ds.connected()) => Some(CheckpointArgs::default()),
             None => return Sent::Live,
         };
         self.label_and_send(Batch { entries, events: Vec::new(), checkpoint })
@@ -400,6 +434,7 @@ impl DataSink {
     /// (`sync`: forced to flash). See the module docs.
     pub fn commit(&self, sync: bool) -> Sent {
         DIRTY.with(|d| d.borrow_mut().clear());
+        TX_EVENTS.with(|t| t.set(false));
         let scope = Scope::all();
         let entries = match self.collect.get() {
             Some(c) => {
@@ -462,10 +497,11 @@ impl DataSink {
     }
 }
 
-/// The runtime's [`Recorder`] for a reactor: events go out at once; a
-/// finished handler run sends its script's keys and the variables the
-/// thread wrote, with a checkpoint (history comes from the `record`
-/// variables at checkpoints).
+/// The runtime's [`Recorder`] for a reactor: events go out at once,
+/// transactional on a script thread (a handler run's), immediate on any
+/// other (the lifecycle's); a finished handler run sends its script's keys
+/// and the variables the thread wrote, with a checkpoint (history comes
+/// from the `record` variables at checkpoints).
 pub struct RunRecorder {
     pub sink: Arc<DataSink>,
 }
@@ -478,7 +514,11 @@ impl Recorder for RunRecorder {
             let err = data.get("error").and_then(|v| v.as_str()).unwrap_or("");
             self.sink.alert(format!("script {script} error: {err}"));
         }
-        self.sink.event(source, event, data);
+        if on_script_thread() {
+            self.sink.run_event(source, event, data);
+        } else {
+            self.sink.event(source, event, data);
+        }
     }
 
     fn run_finished(&self, script: &str, _run: &chibio_api::control::HandlerRun) {

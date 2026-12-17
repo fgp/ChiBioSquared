@@ -1218,7 +1218,12 @@ value removes the key (a timer that fired, a script that left). Each entry
 carries the store's version of its write; the datalogger keeps the newest
 per key, so the order in which different threads' entries arrive does not
 matter. Events (`script_error`, `resume`, ...) travel separately, without
-number or time.
+number or time, each marked *immediate* or *transactional* by its sender.
+The events of a script handler run (`emit`, `log`, its `script_error`,
+sent on the script's thread) are transactional: they belong to the run's
+state, and the datalogger takes them at the connection's next checkpoint
+(7.6). All others (the coordinator's, manual, lifecycle and HAL events)
+are immediate.
 
 **Every thread sends for itself**, on its own connection to the datalogger
 (client name `reactor-<device>/<thread>`), one way and non-blocking, with
@@ -1231,16 +1236,23 @@ restart for a wedged script the checkpoint is a **commit checkpoint**
 (with `sync` at a first start and at `stop`), carrying the whole view. The
 reactor never waits for the datalogger. A send that finds the socket full
 is lost and closes that connection; the thread's next send reconnects and
-sends its keys again in full, the one blocking send, in which only that
-thread waits. Events a thread could not send are kept up to
+sends its full state, the one blocking send, in which only that thread
+waits. Every thread's full state is the whole keyed view as last seen (not
+only the keys it writes): the versions make the overlap harmless, and a
+change that another thread has read but not sent yet is in it too. A
+thread's connection is named `reactor-<device>/<thread>-<n>` (the
+coordinator's `reactor-<device>/coordinator`), so "the same name
+reconnects" holds for one OS thread. A handler run that sent a
+transactional event always ends with a checkpoint, even if it changed no
+key. Events a thread could not send are kept up to
 `MAX_UNSENT_EVENT_BYTES` per thread; the rest is dropped and reported as a
 `records_lost` event. The coordinator's connection is watched by
 `cq-dispatch`, which wakes it when the datalogger closes it, so that an
 idle reactor's state reaches a restarted datalogger.
 
 A reactor that crashes loses only what each thread sent after its last
-checkpoint: the end of a connection counts as a commit checkpoint for what
-that connection last checkpointed. What the datalogger does with all this
+checkpoint (keys and transactional events): the end of a connection counts
+as a commit checkpoint for what that connection last checkpointed. What the datalogger does with all this
 is in 7.3 to 7.6, and the transport in 3.2.
 
 ---
@@ -1403,13 +1415,21 @@ flowchart TD
 
 **Transactions.** One commit is one `BEGIN IMMEDIATE` transaction for all
 devices: per device the changed keys of its consistent state (`state`) and
-the removed ones, the events and history rows received up to its last
-checkpoint, and its `state_commits` row. A device's rows are written only
-while its state names the open experiment (`run/experiment`); at the first
-write after its `run/generation` changed all its `state` rows are replaced.
-A failed commit is rolled back and leaves the board unchanged; the items
-stay there and the same commit is tried again. A process killed inside a
-transaction leaves nothing of it.
+the removed ones, the events and history rows numbered so far (all of
+them, also those after its last checkpoint), and its `state_commits` row.
+A device's rows are written only while its state names the open
+experiment (`run/experiment`); at the first write after its
+`run/generation` changed all its `state` rows are replaced. A process
+killed inside a transaction leaves nothing of it.
+
+**A failed commit is never tried again.** It is rolled back; its events
+and history rows are dropped, and the device's next commit carries a
+`records_lost` event (source `datalogger`) with their count, time range
+and `seq` range, so the gap in the numbers is explained. The keyed state
+stays marked as changed and accumulates, so the next commit, made by the
+next ordinary trigger (the interval, a commit checkpoint, the end of a
+connection, `flush`), writes a consistent state. The flushes waiting for
+the failed commit get its error, and a device holding behind it goes on.
 
 **Cadence.**
 
@@ -1421,17 +1441,21 @@ transaction leaves nothing of it.
 | WAL checkpoint (`PASSIVE`) | after the first periodic commit past each 15 min; at the end of the datalogger's stop | `DEFAULT_WAL_CHECKPOINT_INTERVAL` |
 | WAL checkpoint (`TRUNCATE`): empties the WAL file | `close_experiment` (the end of an experiment; a reader in the way is logged, not an error) | |
 | WAL alert (an error in the datalogger's log, once until it clears) | more than 64 MiB of WAL still in use after a checkpoint | `WAL_ALERT_BYTES` |
-| A failed commit is retried | after 1 s for a commit checkpoint; at the next interval otherwise | `COMMIT_RETRY` |
+| A failed commit | never tried again: its events and history rows are lost (a `records_lost` event in the device's next commit), its state goes with the next commit | |
 
 A commit appends the transaction to the WAL without an fsync.
 `wal_checkpoint(PASSIVE)` fsyncs the WAL, copies the committed pages into
 the database file and fsyncs it; it never waits for readers or writers.
 The size of the WAL *file* is no signal for unsynced data, because the file
 does not shrink when the WAL is reset; the alert counts the frames in use.
-The datalogger's memory is bounded: when its held and uncommitted items
-reach `MAX_HELD_BYTES` (4 MiB) it stops reading the senders, sets
-`datalogger/alert/queue_full`, and the senders drop what does not fit
-(6.10). A commit that cannot be made sets `datalogger/alert/commit`.
+The datalogger's memory is bounded, and it never stops reading its
+senders: the keyed state replaces values in place (one per key), and when
+its held items, uncommitted rows and waiting transactional events reach
+`MAX_HELD_BYTES` (4 MiB) it drops new events and history rows and counts
+them (a `records_lost` event per device at its next commit), held values
+of a connection replace its older held values, and
+`datalogger/alert/queue_full` is set. A commit that cannot be made sets
+`datalogger/alert/commit`.
 
 **What can be lost.**
 
@@ -1440,6 +1464,7 @@ reach `MAX_HELD_BYTES` (4 MiB) it stops reading the senders, sets
 | Clean shutdown or restart of the stack | nothing | the commit checkpoints and the end of every connection are written (the datalogger waits up to 30 s for the reactors' connections to end) |
 | Crash or kill of a reactor process | the updates each of its threads sent after its last checkpoint (normally at most about a second); the end of its connections commits the rest | the manager resumes it from the stored state |
 | Crash of the datalogger | what was not committed: at most one commit interval; a `records_lost` event per device marks it | the datalogger restarts, the reactors reconnect and send their whole keyed view; the stored state is the last commit |
+| A commit fails (disk full, I/O error, a lock held for longer than the busy timeout) | that commit's events and history rows; a `records_lost` event with their `seq` range marks them | the next commit writes the state as it stands then |
 | Crash of the supervisor, the manager or the HAL | nothing in the database | commits are in the WAL and in the page cache |
 | Power cut or kernel crash | at most the commits since the last WAL checkpoint (15 min) or `sync` commit, for all reactors | the database is consistent: only whole transactions are replayed from the WAL |
 
@@ -1463,8 +1488,9 @@ device's eMMC. A further reduction is possible outside the software, by
 raising the ext4 commit interval and the dirty page expiry
 (docs/usermanual.md, "System setup notes").
 
-A commit that keeps failing (disk full, lock timeout) is retried, logged,
-and shown as the `datalogger/alert/commit` key; the run is not paused. A
+A commit that keeps failing (disk full, lock timeout) is logged and shown
+as the `datalogger/alert/commit` key, and every later commit is tried as
+usual; the run is not paused. A
 log line that cannot be written is dropped; it never stops the process.
 
 ### 7.4 Run configuration
@@ -1513,8 +1539,10 @@ that thread writes. The datalogger keeps per connection the updates since
 its last checkpoint and merges them into the device's state at the
 checkpoint, the newest version per key. So a client, and a resume, see
 only complete handler runs; consistency across scripts is per script
-(accepted). The end of a connection counts as a commit checkpoint for what
-it last checkpointed.
+(accepted). A run's transactional events wait with the connection's keys
+and become records at the same checkpoint. The end of a connection counts
+as a commit checkpoint for what it last checkpointed: its keys and
+transactional events after that are dropped.
 
 `ControlService::experiment_state` returns the stored state of a past or
 current experiment: each device that joined, with its scripts (path in the
@@ -1532,7 +1560,7 @@ every record from what it receives and stores it:
 
 | Field | Content |
 |---|---|
-| `seq` | per device, from 1, given by the datalogger when it applies the item; continues from the highest stored in the open experiment. After a datalogger restart the numbers of items that were never committed are given again |
+| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); continues from the highest stored in the open experiment. After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event |
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
@@ -1556,13 +1584,17 @@ the previous checkpoint and writes one row for them, with the next `seq`
 and the checkpoint's times. A variable that changed several times within
 one checkpoint keeps only its last value. A checkpoint that changed no
 `record` variable makes no row. The first checkpoint after a device's
-state starts over (the datalogger's start, a restarted reactor) and the
-first of each segment write every `record` variable, so that readers always
-have a starting value. A `record` variable whose key was removed gets a
-row with a NULL value. Readers fill forward: a variable keeps its value
-until its next row. A variable whose value is not a scalar of the history's
-types gets no row (an error is logged). Scripts cannot write rows of their
-own.
+state starts over (the datalogger's start, a restarted reactor), the
+first of each segment, the first of a new run (`run/experiment` or
+`run/generation` changed, also within the same reactor process and
+datalogger) and the first after history rows were lost (a failed commit,
+a full queue) write every `record` variable, so that readers always have
+a starting value. A `record` variable whose key was removed gets a row
+with a NULL value. Readers fill forward: a variable keeps its value until
+its next row. A variable whose value is not a scalar of the history's
+types, or is a non-finite float (refused where values are set; only a
+faulty sender sends one), gets no value in the row (an error is logged).
+Scripts cannot write rows of their own.
 
 **Events** are sent by the reactor (and by the supervisor for source
 `system`) without number or time:
@@ -1581,19 +1613,31 @@ own.
 | `device_unavailable`, `device_ready` | runtime | the run paused or continued (8.2) |
 | `slot_changed`, `outputs_reapplied` | runtime | the device moved, or its outputs were re-applied after a HAL or device restart |
 | `heater_locked`, `heater_unlocked` | hal | the thermal interlock (docs/hal.md, "Thermal interlock") |
-| `records_lost` | reactor, datalogger | events were dropped or a commit interval was lost; `data`: the count and the time range, if known. The datalogger writes one per device when it opens the experiment after an unclean stop (`from`: the last commit, `to`: now), with the experiment time and segment of the device's newest stored record |
+| `records_lost` | reactor, datalogger | records were lost; `data` (`RecordsLostData`): the count, the time range and the range of `seq` numbers given to them, each if known. A reactor thread sends one at its reconnect when it dropped events beyond its cap (after its full state, so that a restarted datalogger knows the device's run when it numbers it). The datalogger writes one into a device's next commit for a failed commit's events and history rows (with their `seq` range) and for what it dropped beyond its byte bound, and one per device when it opens the experiment after an unclean stop (`from`: the last commit, `to`: now), with the experiment time and segment of the device's newest stored record |
+
+**Immediate and transactional events.** The sender marks every event.
+An *immediate* event is numbered, relayed and (if stored) queued for the
+next commit as soon as the datalogger reads it. A *transactional* event
+(a script handler run's) waits in its connection's buffer with the keys
+sent since the connection's last checkpoint; at the next checkpoint it is
+numbered, relayed and stored together with them, in the run context of
+the consistent state that checkpoint makes; a connection that ends
+without a checkpoint drops it like its keys. The datalogger never guesses
+from the source. The system (the supervisor) has no checkpoints: its
+events are always taken as immediate.
 
 Events are kept only while the device's state names the open experiment;
-those of an idle reactor are relayed to the subscriber and dropped. The
-test is made when the datalogger reads the event, against the device's
-state as it stands then (the run keys read so far on any of its
-connections). As there is no order between connections (3.2), a script
-thread's event read before the coordinator's run keys is dropped the same
-way, although the script ran inside the experiment. This is why the
-reactor sends the run keys before it starts any script, at a first start
-and at a resume (6.3). After a datalogger restart, a script's events read
-before the coordinator has sent its whole view again are dropped too,
-without a mark.
+those of an idle reactor are relayed to the subscriber and dropped. For
+an immediate event the test is made when the datalogger reads it, against
+the device's state as it stands then (the run keys read so far on any of
+its connections); for a transactional one at its checkpoint, against the
+consistent state. As there is no order between connections (3.2), an
+immediate event read before the coordinator's run keys is dropped the
+same way, although it belongs to the experiment. This is why the reactor
+sends the run keys before it starts any script, at a first start and at
+a resume (6.3). After a datalogger restart, immediate events read before
+the coordinator has sent its whole view again are dropped too, without a
+mark.
 
 ### 7.7 The board and the commit
 
@@ -1618,16 +1662,27 @@ the datalogger has seen the connection, and its messages follow at once.
 Then it commits that device's consistent
 state at once; until the transaction is done it reads, but holds back and
 does not apply, whatever the device sends after it, so a commit holds
-exactly that state and never a later update. `flush` is a barrier: it
-answers when everything the datalogger had read before it is committed (a
-`flush` while the database is busy or the datalogger stopping is
-`Unavailable`). It is the only way to know that a state is stored; the
+exactly that state and never a later update. Such a read never reads a
+connection past the message being handled: a connection already being
+read (the one whose commit checkpoint started the read, or one further
+out) is skipped and reaches its own checkpoint first. When a reconnecting
+or restarted sender's hello finds its old connection being read that
+way, the old connection is closed once that read is done, and only then
+does the device's state start over and the new connection get read. A
+failed commit releases the devices holding behind it. `flush` is a
+barrier: it answers when everything the datalogger had read before it is
+committed; a flush whose commit fails, or whose barrier waits behind one
+that fails, gets the error (`Unavailable`), as does a `flush` while the
+datalogger stops. It is the only way to know that a state is stored; the
 manager uses it before it reads a resume state and after the `stop`s of an
 experiment's end.
 
 When it stops, the datalogger commits as much as it can: it waits up to
 30 s for the reactors' connections to end, writes what they sent as it
-arrives, runs a `PASSIVE` WAL checkpoint and writes the clean-stop mark.
+arrives (everything read so far in one transaction every 50 ms), runs a
+`PASSIVE` WAL checkpoint and writes the clean-stop mark. A second
+`SIGTERM` or `SIGINT` during the stop exits at once (exit code 1),
+without the mark.
 Without that mark at its next open it marks each device with a
 `records_lost` event: uncommitted items of the last run may be missing.
 
@@ -2445,7 +2500,7 @@ configuration are the defaults unless noted.
 | `POLL_WAIT` | 2 s | `runtime/host.rs` | `max_wait` of the completion poller |
 | `commit_interval` | 60 s | `chibio-datalogger/src/lib.rs` | the datalogger's commit of all devices |
 | `wal_checkpoint_interval` | 900 s | same | `PASSIVE` WAL checkpoint after the first periodic commit past it |
-| `COMMIT_RETRY` | 1 s | same | retry of a failed commit and of a commit checkpoint |
+| `START_LIMIT` | 10 s | same | the longest a subscription's start may take on the datalogger's `cq-dispatch-ext` (each item at most 5 s without progress); a subscriber that takes longer is dropped and listens again |
 | `STOP_WAIT` | 30 s | same | the datalogger's wait for the reactors' last messages at its stop |
 | `SHUTDOWN_LIFE_WAIT` / `SHUTDOWN_BOUND` / `RELEASE_BOUND` | 10 / 25 / 5 s | `coordinator/mod.rs`, `chibio-control/src/main.rs` | bounded shutdown of a reactor process |
 | `--ping-interval` / `--max-poll-failures` | 5 s / 6 | `chibio-supervisor/src/main.rs` | liveness of the real-time children (HAL, reactors) |
@@ -2501,7 +2556,7 @@ How they fit together:
 | `chibio-supervisor` dies | every child shuts down through its parent pipe: the HAL switches off first and the reactors lose power (accepted) | every running reactor pauses with its stored state | systemd restarts the whole stack; the new supervisor starts every process afresh; the manager's ping brings the presence of the reactors and it resumes every member from its stored state |
 | `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked for `cleanup` |
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
-| The database cannot be written (full, I/O error, busy for long) | none | the datalogger retries the commit and raises `datalogger/alert/commit`; its queue grows up to `MAX_HELD_BYTES`, then it stops reading, the senders' live sends close at `EAGAIN` and events beyond their cap are dropped and counted; the stack keeps running and that time's data are lost | reading resumes once a commit makes room |
+| The database cannot be written (full, I/O error, busy for long) | none | each failed commit's events and history rows are lost and `datalogger/alert/commit` is raised; the datalogger never stops reading its senders: the keyed state stays current in memory, and beyond `MAX_HELD_BYTES` new events and history rows are dropped and counted; the stack keeps running and that time's records are lost, marked by `records_lost` events with their counts and `seq` ranges | the first commit that succeeds writes the current state and the `records_lost` events |
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, giving each the experiment time to continue from (a downtime of 0 while the clock is untrusted), with timestamps marked tentative until the clock is confirmed (see "Time") |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
@@ -2591,7 +2646,10 @@ guards the hardware.
   non-blocking, each thread on its own connection.
 * `CHIBIO_RT=off` turns all of it off; without the permission (an
   unprivileged process) the refusal is logged once and the process runs
-  at normal priority. The kernel's real-time throttle
+  at normal priority. The same if the limit cannot be installed: an error
+  is logged and the process runs without real-time priorities (the safe
+  direction). An existing hard limit lower than the one wanted is kept
+  (an unprivileged process can't raise it). The kernel's real-time throttle
   (`sched_rt_runtime_us`) stays, so sshd and the way out stay alive.
 
 ---
