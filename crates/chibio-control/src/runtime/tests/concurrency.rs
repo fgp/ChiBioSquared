@@ -36,12 +36,16 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 /// A commit with `emit` (which takes every script's `timers` lock and must
 /// read the `failed` flags, i.e. `status`, only before that) against
 /// concurrent `status()` calls (`status` then `timers`). The old order was an
-/// AB-BA deadlock. A watchdog (real time, generous) turns a hang into a
-/// failure; the workload runs on its own thread so that the hung threads do
-/// not block the test.
+/// AB-BA deadlock. A watchdog turns a hang into a failure: no step for
+/// 20 s (real time); the whole run may take much longer on a busy machine
+/// (1.4 s alone, over 60 s with 12 test processes on 6 cores). The workload
+/// runs on its own thread so that the hung threads do not block the test.
 #[test]
 fn commit_with_emit_does_not_deadlock_against_status() {
+    use std::sync::atomic::AtomicU64;
     let (tx, rx) = std::sync::mpsc::channel();
+    let steps = std::sync::Arc::new(AtomicU64::new(0));
+    let progress = steps.clone();
     thread::spawn(move || {
         let h = harness();
         h.run(&[
@@ -65,13 +69,24 @@ fn commit_with_emit_does_not_deadlock_against_status() {
             let _end = OnDrop(|| stop.store(true, Ordering::SeqCst));
             for _ in 0..3000 {
                 h.adv(1.0);
+                progress.fetch_add(1, Ordering::SeqCst);
             }
         });
         assert_eq!(h.state("src")["n"], 3001);
         let _ = tx.send(());
     });
-    rx.recv_timeout(Duration::from_secs(60))
-        .expect("deadlock: commits with emit against status() hung (or the run failed)");
+    let mut last = 0;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let now = steps.load(Ordering::SeqCst);
+                assert!(now > last, "deadlock: commits with emit against status() hung at step {now} of 3000");
+                last = now;
+            }
+            Err(e) => panic!("the run failed (at step {} of 3000): {e}", steps.load(Ordering::SeqCst)),
+        }
+    }
 }
 
 const SLOW: &str = r#"on(every(1.0), "run"); fn run(info) { measure(#{ od: 16 }, "done"); } fn done(info, result) {}"#;

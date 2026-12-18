@@ -249,7 +249,8 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     c.set_value("run/last_run/probe/tick", PlainValue::Float(-100.0)).unwrap();
     rig.run_for(31.0);
     assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(42), "the timer moved");
-    assert!((c.store().get_f64("probe.dt").unwrap() - 130.0).abs() < 1.0);
+    let dt = c.store().get_f64("probe.dt").unwrap();
+    assert!((dt - 130.0).abs() < 1.0, "dt {dt}");
     // A variable, ignoring the direction (an output of its script).
     assert_eq!(c.set_value("var/probe.n", PlainValue::Int(7)).unwrap(), PlainValue::Int(7));
     assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(7));
@@ -286,9 +287,13 @@ fn a_restart_within_one_boot_continues_experiment_time() {
     let expect = t_before + rig.clock.now().saturating_duration_since(t_crash).as_secs_f64();
     assert!((st.t_exp.unwrap() - expect).abs() < 1e-6, "{:?} vs {expect}", st.t_exp);
     assert_eq!(st.segment, Some(0));
-    // The tick due at 120 s ran at the resume (142 s): dt 82 s, nothing missed.
+    // The tick due at 120 s ran at the resume (142 s, a little later when
+    // `rig.crash` advanced the clock while waiting): dt from the tick at
+    // 60 s, nothing missed.
     assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(3));
-    assert!((c.store().get_f64("probe.dt").unwrap() - 82.0).abs() < 1e-3);
+    let dt = c.store().get_f64("probe.dt").unwrap();
+    let expect_dt = expect - (t_before - 40.0);
+    assert!(expect_dt >= 82.0 && (dt - expect_dt).abs() < 1e-3, "dt {dt} vs {expect_dt}");
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "resume").len(), 1);
     assert_eq!(event_data(events(&recs, "resume")[0])["segment"], 0);

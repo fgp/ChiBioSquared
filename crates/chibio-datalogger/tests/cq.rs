@@ -445,7 +445,8 @@ fn flush_answers_with_a_sender_that_keeps_sending() {
     std::thread::sleep(Duration::from_millis(100));
     let t0 = Instant::now();
     rig.client().flush().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(5));
+    // It answers at all (a busy machine makes it slow: 5 s was too tight).
+    assert!(t0.elapsed() < Duration::from_secs(30), "flush took {:?}", t0.elapsed());
     stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
 }

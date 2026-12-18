@@ -27,6 +27,17 @@ async fn the_state_then_changes() {
     let a = s.stream(A);
     send_state(&a, &[("var/x", 1.0.into())], 1);
     s.flush();
+    // Until the manager has it (its datalogger subscription lags the
+    // flush): a stream opened before gets A's state later, as a change.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let (_, d) = s.get("/api/v2/state").await;
+        if d["items"].as_array().is_some_and(|v| v.iter().any(|i| i["kind"] == "state" && i["device"] == A)) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the manager never got A's state: {d}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let mut sse = Sse::open(&s, "/api/v2/stream").await;
     assert!(!sse.session.is_empty());
     let st = item(&mut sse, |i| i["kind"] == "state" && i["device"] == A).await;

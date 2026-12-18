@@ -157,6 +157,18 @@ fn closing_its_own_connection_is_no_hang_up_of_the_next() {
     c.set_poster(server.poster());
     rig.run_for(2.0);
     let newest = |rig: &Rig| rig.ds.inspect(|b| b.sender_conns().into_iter().max().unwrap_or(0));
+    // The reactor's first connections (all its threads', not only the
+    // coordinator's) can come late on a loaded machine: wait until they
+    // stay put (a reconnect loop never does).
+    let until = Instant::now() + Duration::from_secs(10);
+    let (mut last, mut quiet) = (newest(&rig), 0);
+    while quiet < 10 {
+        rig.run_for(0.1);
+        std::thread::sleep(Duration::from_millis(20));
+        let now = newest(&rig);
+        if now == last && now > 0 { quiet += 1 } else { (last, quiet) = (now, 0) }
+        assert!(Instant::now() < until, "the connections never settled: {last}");
+    }
     for _ in 0..5 {
         let before = newest(&rig);
         c.set_poster(server.poster());

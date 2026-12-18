@@ -58,6 +58,9 @@ fn reactivation_within_experiment() {
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(150.0);
     assert_eq!(n(&c), 3);
+    // The third run was 30 s ago (runs every 60 s from the switch-on;
+    // `run_for` is exact).
+    let t3 = c.status().unwrap().t_exp.unwrap() - 30.0;
     rig.stop(&c);
     // Outputs safe / ownership released, state kept.
     assert_eq!(c.script_state("probe").unwrap()["n"], 3);
@@ -68,21 +71,22 @@ fn reactivation_within_experiment() {
         c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]), &[])),
         Err(ControlError::InvalidState { .. })
     ));
+    // Times from the clock, not fixed numbers: `rig.stop` advances virtual
+    // time while it waits for real threads (more on a slow machine).
+    let t_on = c.status().unwrap().t_exp.unwrap();
     c.activate_script("probe").unwrap();
     rig.settle();
     assert_eq!(n(&c), 4);
-    let dt = c.store().get_f64("probe.dt").unwrap();
-    assert!((dt - 630.0).abs() < 5.0, "dt {dt}");
     assert_eq!(c.store().get("probe.missed").unwrap().as_f64().unwrap() as i64, 0);
     assert_eq!(c.store().get("probe.first").unwrap(), Value::Bool(false));
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
+    assert!(t_on - t3 >= 629.0, "t_exp runs through the inactive time: {t3} -> {t_on}");
+    let dt = c.store().get_f64("probe.dt").unwrap();
+    assert!((dt - (t_on - t3)).abs() < 1e-3, "dt {dt}, {t3} -> {t_on}");
+    // A row's time is its send's (about once a second).
     let last = samples(&recs).last().cloned().unwrap();
-    assert!(
-        (last.t_exp - 750.0).abs() < 5.0,
-        "t_exp runs through the inactive time: {}",
-        last.t_exp
-    );
+    assert!((0.0..2.0).contains(&(last.t_exp - t_on)), "last row at {}, switched on at {t_on}", last.t_exp);
 
     // `stop` deactivates every script, shuts them down and commits the
     // final state, with the empty active set.
