@@ -23,6 +23,31 @@ jobs:
       # No `cargo fmt --check`: the tree is not rustfmt-clean (yet).
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # The device target (armv7, static musl): the other jobs build for x86_64
+  # glibc only, and musl's libc crate differs (e.g. sched_param has extra
+  # fields; 2026-12-18 the release build broke on it). A check of everything,
+  # the device's hardware tests included, with the cross toolchain of
+  # release.yml. No -D warnings: musl's deprecated time_t warns.
+  armv7:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_ZIGBUILD_VERSION: "0.24.1"
+      ZIGLANG_VERSION: "0.17.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: armv7-check
+      - name: Cross toolchain (cargo-zigbuild and zig from PyPI)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install -q "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - run: cargo-zigbuild check --workspace --all-targets --target armv7-unknown-linux-musleabihf
+
   test:
     runs-on: ubuntu-latest
     steps:

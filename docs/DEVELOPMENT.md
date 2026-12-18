@@ -60,7 +60,7 @@ deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, 
                         systemd units chibiosq.service, chibiosq-web.service;
                         build-deb.sh and debian/ (the Debian package)
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
-.github/workflows/      ci.yml (clippy, tests, smoke test), release.yml (the
+.github/workflows/      ci.yml (clippy, armv7 check, tests, smoke test), release.yml (the
                         Debian package for a published release v*)
 tests/fixtures/         legacy golden I2C traces and characterisation vectors
 docs/                   design, hal, controlscripts, rpc-methods, usermanual,
