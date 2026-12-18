@@ -1,5 +1,5 @@
 //! System defaults of script settings (design.md 7.13): one value per
-//! variable name (`chemostat.flow`), kept in `<root>/state/script_defaults.json`
+//! variable name (`chemostat.flow`), kept in `<root>/state/defaults.json`
 //! and set in each reactor at its first start in an experiment, as a user's
 //! writes ([`crate::lifecycle`]). Only `input` and `bidirectional` exports of
 //! a library script may have one.
@@ -18,9 +18,9 @@ use crate::storage::{Io, StorageError};
 /// The defaults, by variable name.
 pub type Defaults = BTreeMap<VarName, Value>;
 
-/// `<data_root>/state/script_defaults.json`.
+/// `<data_root>/state/defaults.json`.
 pub fn path(data_root: &Path) -> PathBuf {
-    data_root.join("state").join("script_defaults.json")
+    data_root.join("state").join("defaults.json")
 }
 
 /// The file of the defaults; reads and writes are serialised.

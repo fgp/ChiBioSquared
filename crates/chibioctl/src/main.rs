@@ -152,6 +152,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ScriptCmd,
     },
+    /// System defaults of script settings: set in each reactor when it
+    /// starts in a new experiment, as if the user had set them (without a
+    /// subcommand: `list`).
+    Defaults {
+        #[command(subcommand)]
+        cmd: Option<DefaultsCmd>,
+    },
     /// Print the manager's live items (the state as it changes, records,
     /// history rows, the system state) until Ctrl-C.
     Watch {
@@ -468,6 +475,36 @@ enum FaultCmd {
 }
 
 #[derive(Subcommand)]
+enum DefaultsCmd {
+    /// The settings of the library's scripts that have a system default;
+    /// with `--all` every setting (inputs and bidirectional variables).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// The system default of a setting (`chemostat.flow`), if set.
+    Get { name: String },
+    /// Set the system default of a setting; refused for anything that is
+    /// not an input or bidirectional variable of a library script, or a
+    /// value that does not fit it.
+    Set { name: String, value: String },
+    /// Remove the system default of a setting (the script's own applies).
+    Unset { name: String },
+}
+
+/// One setting in `defaults list`.
+#[derive(serde::Serialize)]
+struct DefaultRow {
+    name: VarName,
+    label: Option<String>,
+    unit: Option<String>,
+    /// The script's own default.
+    script_default: chibio_api::vars::Value,
+    /// The system default, if set.
+    value: Option<chibio_api::vars::Value>,
+}
+
+#[derive(Subcommand)]
 enum ScriptCmd {
     /// Run a script on the in-process simulator (virtual time):
     /// `chibio-script-test` with these arguments (`--help` there).
@@ -751,6 +788,7 @@ fn run(cli: Cli) -> Result<bool> {
             }
         },
         Cmd::Watch { device, prefix, once } => watch(&ctx, device, prefix, once)?,
+        Cmd::Defaults { cmd } => defaults(&ctx, cmd.unwrap_or(DefaultsCmd::List { all: false }))?,
         Cmd::Script { cmd: ScriptCmd::Test { args } } => {
             let exe = stack_program("chibio-script-test")?;
             let st = Command::new(&exe).args(&args).status().with_context(|| exe.display().to_string())?;
@@ -758,6 +796,59 @@ fn run(cli: Cli) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// `chibioctl defaults ...`: the manager's `get_default`, `set_default`;
+/// `list` goes through the library's settings (`scripts`).
+fn defaults(ctx: &Ctx, cmd: DefaultsCmd) -> Result<()> {
+    let sup = ctx.sup()?;
+    let var = |n: &str| VarName::new(n).map_err(|e| anyhow!("{n:?}: {e}"));
+    match cmd {
+        DefaultsCmd::List { all } => {
+            let mut rows: Vec<DefaultRow> = Vec::new();
+            for s in sup.scripts()? {
+                for m in s.info.exports {
+                    if matches!(m.kind, VarKind::Input | VarKind::Bidirectional) && !rows.iter().any(|r| r.name == m.name) {
+                        let value = sup.get_default(m.name.clone())?;
+                        if all || value.is_some() {
+                            rows.push(DefaultRow { name: m.name, label: m.label, unit: m.unit, script_default: m.default, value });
+                        }
+                    }
+                }
+            }
+            ctx.print(&rows, || {
+                if rows.is_empty() {
+                    println!("no system defaults (`defaults list --all` shows every setting)");
+                }
+                for r in &rows {
+                    let set = r.value.as_ref().map(fmt::value).unwrap_or_else(|| "-".into());
+                    println!(
+                        "{:<32} {:>10} {:<6} (script: {}) {}",
+                        r.name.as_str(),
+                        set,
+                        r.unit.as_deref().unwrap_or(""),
+                        fmt::value(&r.script_default),
+                        r.label.as_deref().unwrap_or("")
+                    );
+                }
+            })?;
+        }
+        DefaultsCmd::Get { name } => {
+            let v = sup.get_default(var(&name)?)?;
+            ctx.print(&v, || println!("{name} = {}", v.as_ref().map(fmt::value).unwrap_or_else(|| "(no system default)".into())))?;
+        }
+        DefaultsCmd::Set { name, value } => {
+            let n = var(&name)?;
+            sup.set_default(n.clone(), Some(fmt::parse_value(&value)))?;
+            let v = sup.get_default(n)?;
+            ctx.print(&v, || println!("{name} = {}", v.as_ref().map(fmt::value).unwrap_or_default()))?;
+        }
+        DefaultsCmd::Unset { name } => {
+            sup.set_default(var(&name)?, None)?;
+            ctx.print(&json!({"ok": true}), || println!("{name}: no system default"))?;
+        }
+    }
+    Ok(())
 }
 
 /// A program of the stack that `chibioctl` runs: next to this binary (a

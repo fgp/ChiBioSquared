@@ -963,7 +963,7 @@ fn add_script_goes_to_the_running_member() {
 
 /// System defaults of script settings (design.md 7.13): `set_default`
 /// accepts only `input` and `bidirectional` exports of a library script
-/// with a fitting value and keeps them in `state/script_defaults.json`;
+/// with a fitting value and keeps them in `state/defaults.json`;
 /// a first start writes the defaults of the member's scripts as
 /// `set_value`s before the join is confirmed; a resume writes none.
 #[test]
@@ -993,7 +993,7 @@ fn system_defaults_are_set_at_a_first_start() {
     c.set_default(name("chemostat.cycle"), None).unwrap();
     c.set_default(name("chemostat.cycle"), None).unwrap(); // removing nothing is fine
     assert_eq!(c.get_default(name("chemostat.cycle")).unwrap(), None);
-    let file = rig.h.data.path().join("state/script_defaults.json");
+    let file = rig.h.data.path().join("state/defaults.json");
     let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(stored, serde_json::json!({"chemostat.flow": 3.5, "thermostat.target": 30.0}));
     assert!(!chibio_manager::storage::io::tmp_path(&file).exists());

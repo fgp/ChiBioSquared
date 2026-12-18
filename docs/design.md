@@ -1360,7 +1360,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
   state/
     current_experiment.json      # pointer (the manager's); absent = no current experiment
     time_confirmation.json       # a user's time confirmation in this boot (the supervisor's, 8.3)
-    script_defaults.json         # the system defaults of script settings (the manager's, 7.13)
+    defaults.json                # the system defaults of script settings (the manager's, 7.13)
   experiments/
     2026-12-08T15-30-00_glucose-pulse/   # <created UTC>_<sanitised name>[-n]
       experiment.sqlite          # the experiment database
@@ -2008,19 +2008,19 @@ set again in each experiment: the manager keeps **system defaults** of
 script settings and sets them in each reactor when it starts in an
 experiment, just as if the user had set them. They are system-wide; there
 are none per device (the user's decision of 2026-12-18). Only the manager
-and the web UI know them: scripts, reactors and the command queue are
-unchanged, and the scripts' own `default`s stay as they are.
+and its clients (the web UI, `chibioctl`) know them: scripts, reactors
+and the command queue are unchanged, and the scripts' own `default`s stay as they are.
 
 * **What.** One value per variable name `<script>.<name>`, for every
   script attached under that name. Only `input` and `bidirectional`
   exports, the variables a user sets.
-* **Where.** `<root>/state/script_defaults.json`, a JSON object from name
+* **Where.** `<root>/state/defaults.json`, a JSON object from name
   to value (`{"chemostat.flow": 3.5}`), the manager's alone, written as a
   whole (temporary file, fsync, rename, fsync of the directory). A
   missing file: no defaults.
 * **Editing** (the manager's `get_default(name)` and `set_default(name,
   value)`, docs/rpc-methods.md; the web UI's System → Default Settings
-  uses them through `/defaults`). A `set_default` with a value is checked
+  uses them through `/defaults`, `chibioctl defaults` directly). A `set_default` with a value is checked
   against the script library as `scripts()` lists it: some library script
   of that name must declare the variable as `input` or `bidirectional`,
   and the value must fit every such declaration as a write would (type,

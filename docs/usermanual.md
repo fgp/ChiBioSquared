@@ -483,6 +483,7 @@ refused.
   the default was set) is skipped, with a warning in the log.
 * There are no defaults per reactor: a value set here applies to every
   reactor.
+* `chibioctl defaults` does the same from the shell (section 3.2).
 
 ### 2.13 Log (System → Log)
 
@@ -561,6 +562,8 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `experiment end` | End the current experiment (switches every controller off) | `chibioctl exp end` |
 | `experiment notes [TEXT] [--file PATH] [--clear] [--experiment FOLDER]` | Show or set notes (`--file -` reads stdin) | `chibioctl exp notes "LB, 37 C"` |
 | `experiment name DEV NAME` / `--clear` | Name a reactor in the current experiment | `chibioctl exp name M0 "Strain A"` |
+| `defaults [list] [--all]` | The system defaults of controller options (section 2.12a); `--all`: every option, with the controller's own default | `chibioctl defaults list --all` |
+| `defaults get NAME` / `defaults set NAME VALUE` / `defaults unset NAME` | Show, set or remove a system default; it applies to reactors that start in an experiment from then on | `chibioctl defaults set chemostat.flow 3.5` |
 | `experiment history DEV --names VAR ... [--experiment FOLDER] [--from S] [--to S] [--max-points N]` | Min, mean, max per time bucket of recorded variables (works for ended experiments) | `chibioctl exp history M0 --names od.value` |
 
 **One reactor** (`reactor <DEV> ...`)
