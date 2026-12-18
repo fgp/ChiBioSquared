@@ -1546,40 +1546,21 @@ settled, that the pumps don't run while it is stirred, and so on, is in section 
 ### 10.2 `thermostat`
 
 Keeps the culture at `thermostat.target` with the heater. Port of legacy
-`Thermostat()` (app.py:839-915): a PI controller, every 30 s.
+`Thermostat()` (app.py:839-915): a PI controller on the IR temperature,
+every 30 s. Without a usable IR reading the duty decays to 0 within 25
+minutes. The control law, its deviations from legacy, a model of the vial,
+the effect of pumped medium and a proposed better controller are in
+[thermostat.md](thermostat.md).
 
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `target` | bidirectional, recorded, role `temperature_setpoint` | 37 °C | the set-point, 0 to 65 °C |
 | `thermalized` | output, `persist: false` | false | the temperature has reached the target |
 
-Each run reads the temperatures (`measure`), and when the reading arrives: P gain 0.25 within ±2 °C
-of the target and 0.5 outside; I gain 0.0005 per second, accumulated only
-within the band, reset on a set-point jump above 2 °C and clamped to
-[0, 1]; duty = P + I clamped to [0, 1]. Private memory: `persist`
-holds the integral and the last target; `state` the bookkeeping of the IR
-readings and of `thermalized`.
-
-`thermalized` is true once the smoothed IR temperature (first-order
-filter, time constant 120 s) was within 0.5 °C of the target for 3
-readings in a row. These are constants of the script. It then stays true,
-even if the temperature wanders off, until the target changes, there was no
-usable reading for 300 s, or the script is switched off. After a change of
-the target that leaves the temperature within the tolerance it stays true.
-
-| Deviation from legacy | Reason |
-|---|---|
-| The on/off switch (`Thermostat.ON`) is the activation; a deactivated script's heater goes to 0 | script system; replaces the legacy thread hand-over |
-| No feed-forward for the cooling by incoming medium | it uses the external temperature, which is not reliable |
-| Without a usable IR reading (no answer, a reading that fails or does not arrive within the period, or a glitch the HAL replaced by the previous value) the duty is the integral alone, lowered by 0.02 per run (0 within 50 runs, 25 min); no P. Logged at the first such run and when the duty reaches 0 | legacy regulated on the stale value and exited the whole program after 10 bus errors; here faults are handled by the HAL and the controller degrades in the safe direction |
-| Targets up to 65 °C (legacy: 50 °C) | what we think the device can handle |
-| `thermalized` and its filter | new; the OD calibration waits for it |
-| The period is a constant; the duty is the only output | the HAL derives the heater's on/off from the duty |
-
-The legacy gains are kept. They are slow by design: from a cold start to
-35 °C the temperature is within 0.5 °C after 6 to 7 minutes on the device
-and `thermalized` after about 12 to 13 minutes (the new rule applied to the recorded temperatures)
-([measurements/thermostat-convergence-2026-12-10.md](measurements/thermostat-convergence-2026-12-10.md)).
+`thermalized` becomes true once the smoothed IR temperature stays within
+0.5 °C of the target for a few readings. It then stays true until the
+target changes, the temperature is unknown for 300 s, or the script is
+switched off (details in [thermostat.md §1](thermostat.md#1-the-current-controller)).
 
 ### 10.3 `chemostat`
 

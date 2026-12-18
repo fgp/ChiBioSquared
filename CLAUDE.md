@@ -4,7 +4,8 @@ This repository (`master`, work packages on `rust-wp-*` branches) holds the
 Rust rewrite (ChiBioSquared). Its design is described in
 [docs/design.md](docs/design.md), [docs/hal.md](docs/hal.md) and
 [docs/controlscripts.md](docs/controlscripts.md) (the stirring monitor in
-[docs/stirring_monitor.md](docs/stirring_monitor.md)); the user's view in
+[docs/stirring_monitor.md](docs/stirring_monitor.md), the thermostat in
+[docs/thermostat.md](docs/thermostat.md)); the user's view in
 [docs/usermanual.md](docs/usermanual.md). The legacy system is described in
 [docs/legacy-architecture.md](docs/legacy-architecture.md). Read the design
 and the legacy architecture before you start a work package. How to build
