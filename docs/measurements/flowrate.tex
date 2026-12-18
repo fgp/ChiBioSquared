@@ -1,0 +1,333 @@
+% Compile with: pdflatex docs/measurements/flowrate.tex (needs pgfplots).
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=25mm]{geometry}
+\usepackage{amsmath}
+\usepackage{csquotes}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{pgfplots}
+\usepackage{hyperref}
+\pgfplotsset{compat=1.17}
+\usepgfplotslibrary{groupplots}
+\sisetup{per-mode=symbol, detect-weight}
+
+\newcommand{\mlps}{\si{\milli\litre\per\second}}
+\newcommand{\mlpm}{\si{\milli\litre\per\minute}}
+
+\title{What the medium pump actually delivers\\
+       \large Reactor M0, experiment \texttt{2026-12-18T05-55-18}}
+\author{Measurement write-up (read-only analysis of a running experiment)}
+\date{18 December 2026}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+The turbidostat on M0 was diluting far more weakly than its commanded doses
+suggested. The cause is the calibration constant \texttt{chemostat.flow}, which
+converts millilitres into pump seconds: it was set to the legacy value
+\SI{4}{\milli\litre\per\second}, while the medium pump on M0 moves roughly a
+quarter of that. No control-logic deviation from legacy is involved; legacy
+hard-codes the same \SI{4}{\milli\litre\per\second}
+(\texttt{PercentPerMin = 4*60/Volume}, \texttt{app.py:1975}) and would have
+under-dosed identically on this hardware.
+
+\begin{table}[h]
+\centering
+\caption{Headline numbers. The delivered share is the dose that the OD
+         trajectory implies, as a fraction of the dose the controller commanded.}
+\label{tab:summary}
+\small
+\begin{tabular}{lll}
+\toprule
+Quantity & Value & Source \\
+\midrule
+Configured flow (legacy value)      & \SI{4.0}{\milli\litre\per\second}  & \texttt{chemostat.flow} default \\
+Delivered share at that setting     & \SI{28(4)}{\percent}               & regression, \S\ref{sec:results} \\
+Implied effective flow, pump~1 / M0 & \SI{1.12(14)}{\milli\litre\per\second} & same \\
+Direct measurement, pump~3 / M4 (air) & \SI{1.67}{\milli\litre\per\second} & graduated vessel \\
+Effective dose at \texttt{dose\_limit} \SI{5}{\milli\litre} & \SI{1.35}{\milli\litre} per cycle & regression \\
+Legacy's real ceiling on this line  & \SI{1.26}{\milli\litre} per cycle  & \SI{1.2}{\second} burst $\times$ \SI{1.05}{\milli\litre\per\second} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{How \texttt{flow} enters the control loop}
+
+The turbidostat computes a time share from the OD error and converts it to a
+pump rate (\texttt{std/turbidostat.rhai}):
+\begin{align}
+  f      &= \ln\!\left(\frac{\mathrm{OD}}{\mathrm{target}}\right)\frac{V}{\Phi\,\Delta t}
+            \;+\; I_1 + I_2, &
+  r      &= \operatorname{clamp}\!\left(f \cdot 60\,\Phi,\; 0,\; \frac{D}{T}\right),
+\end{align}
+with $V$ the culture volume (\texttt{volume}, \SI{20}{\milli\litre}), $\Phi$ the
+configured flow (\texttt{chemostat.flow}), $\Delta t$ the time since the previous
+reading, $D$ the dose limit and $T$ the cycle (\SI{1}{\minute}). The chemostat
+then turns the rate back into seconds (\texttt{std/chemostat.rhai}):
+\begin{equation}
+  t_{\text{on}} = \frac{r\,T}{\Phi}, \qquad
+  t_{\text{on}}^{\text{waste}} = 4\,t_{\text{on}} + \SI{4.2}{\second}.
+\end{equation}
+
+Two consequences matter for reading the tables below. First, $\Phi$ cancels in
+the commanded rate: $r = \ln(\cdot)\,V\,60/\Delta t$ is independent of the flow
+constant, so a wrong $\Phi$ does \emph{not} show up as a wrong \si{\milli\litre\per\minute}
+figure --- it shows up only in the burst length, and hence in the millilitres
+that physically arrive. Second, $\Phi$ sets what \texttt{dose\_limit} means: the
+cap $D$ becomes $D/\Phi$ seconds of pumping, i.e.\ $D \cdot \Phi_{\text{real}}/\Phi$
+millilitres. At $\Phi = \SI{4}{\milli\litre\per\second}$ and
+$\Phi_{\text{real}} \approx \SI{1.05}{\milli\litre\per\second}$, a
+\enquote{\SI{5}{\milli\litre}} limit delivers \SI{1.3}{\milli\litre}.
+
+\section{Data and method}
+
+All values are read from the running experiment's records; nothing was actuated
+for this analysis. Raw data accompany this document in
+\texttt{docs/measurements/flowrate/}:
+
+\begin{itemize}
+  \item \texttt{m0-cycles.csv} --- one row per OD reading (\SI{60}{\second}
+        cycle): experiment time, \texttt{od.value}, \texttt{turbidostat.target},
+        the commanded \texttt{chemostat.pump1\_rate} for the following interval,
+        and the \texttt{dose\_limit} / \texttt{chemostat.flow} in force.
+  \item \texttt{m0-dose-response.csv} --- per-cycle dose and
+        $\Delta\ln(\mathrm{OD})/\Delta t$, split by flow setting into
+        \texttt{-flow4.csv} and \texttt{-flow1p7.csv}.
+  \item \texttt{m0-growthrate.csv} --- the zigzag's growth-rate estimate.
+\end{itemize}
+
+Between two readings the culture grows exponentially and the dose dilutes it,
+so for a dose $d$ (millilitres commanded in that interval) and a delivered
+share $\eta$,
+\begin{equation}
+  \frac{\Delta \ln \mathrm{OD}}{\Delta t} = g - \frac{\eta}{V}\,d
+  \;\equiv\; g - k\,d ,
+  \label{eq:model}
+\end{equation}
+to first order in $d/V$. A straight-line fit of the per-cycle log-OD change
+against the dose therefore gives the growth rate as the intercept and the
+delivered share as $\eta = k V$. Full delivery in a \SI{20}{\milli\litre}
+vessel means $k = \SI{0.05}{\per\milli\litre}$.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table}[h]
+\centering
+\caption{Settings timeline on M0 (from the \texttt{variable\_set} records).
+         $t$ is experiment time.}
+\label{tab:timeline}
+\begin{tabular}{rll}
+\toprule
+$t$ / \si{\second} & Variable & Change \\
+\midrule
+17356 & \texttt{turbidostat.dose\_limit} & $5.0 \rightarrow 1.0$ \si{\milli\litre} \\
+17379 & \texttt{turbidostat.dose\_limit} & $1.0 \rightarrow 2.0$ \si{\milli\litre} \\
+18060 & \texttt{turbidostat.dose\_limit} & $2.0 \rightarrow 5.0$ \si{\milli\litre} \\
+18380 & \texttt{zigzag.width}            & $0.04 \rightarrow 0.10$ OD \\
+19838 & \texttt{turbidostat.dose\_limit} & $5.0 \rightarrow 1.5$ \si{\milli\litre} \\
+19844 & \texttt{chemostat.flow}          & $4.0 \rightarrow 1.7$ \si{\milli\litre\per\second} \\
+20837 & \texttt{turbidostat.dose\_limit} & $1.5 \rightarrow 2.0$ \si{\milli\litre} \\
+20863 & \texttt{turbidostat.dose\_limit} & $2.0 \rightarrow 2.5$ \si{\milli\litre} \\
+20917 & \texttt{turbidostat.dose\_limit} & $2.5 \rightarrow 3.0$ \si{\milli\litre} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Fits of equation~\eqref{eq:model}. The first row is the primary
+         estimate: it spans two dose levels (\num{2} and \SI{5}{\milli\litre\per\minute})
+         and a growth phase with no dosing at all, so $g$ and $k$ separate well,
+         and the fitted $g$ agrees with the zigzag's independent estimate of
+         \SI{2.37}{\per\hour}. The second row is the window after the flow was
+         corrected; it is short and its doses are clustered, so $g$ and $k$ are
+         strongly correlated there and the delivered share is barely constrained.}
+\label{tab:fits}
+\begin{tabular}{lrrrr}
+\toprule
+Window & $n$ cycles & $g$ / \si{\per\hour} & $k$ / \si{\per\milli\litre} & $\eta = kV$ \\
+\midrule
+$\Phi = \SI{4.0}{\milli\litre\per\second}$, $t = 16000\ldots19838$ & 64 & 2.42 & $0.0140 \pm 0.0018$ & \SI{28(4)}{\percent} \\
+$\Phi = \SI{1.7}{\milli\litre\per\second}$, $t > 19844$            & 20 & 3.39 & $0.0425 \pm 0.0144$ & \SI{85(29)}{\percent} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A second, independent reading of the same effect comes from a single leg at a
+fixed dose. From $t = 19873$ to \SI{20773}{\second} the pump was commanded at
+exactly \SI{1.5}{\milli\litre\per\minute} every cycle and the OD fell
+$0.6149 \rightarrow 0.5539$, i.e.\ \SI{-0.70}{\percent\per\minute}. With the
+zigzag's growth rate of \SI{2.37}{\per\hour} (\SI{3.95}{\percent\per\minute})
+this is a dilution of \SI{4.65}{\percent\per\minute}, i.e.\
+\SI{0.91}{\milli\litre} of the \SI{1.5}{\milli\litre} commanded
+(\SI{61}{\percent}) and an effective flow of \SI{1.03}{\milli\litre\per\second}
+for the \SI{0.88}{\second} burst.
+
+\begin{table}[h]
+\centering
+\caption{Dose arithmetic at $\Phi = \SI{1.7}{\milli\litre\per\second}$ with an
+         effective \SI{1.05}{\milli\litre\per\second}, for a \SI{20}{\milli\litre}
+         culture growing at \SI{4}{\percent\per\minute}. The last column is the
+         time for a dilution leg from OD \num{0.60} to \num{0.40}.}
+\label{tab:doses}
+\begin{tabular}{rrrrrr}
+\toprule
+\texttt{dose\_limit} / \si{\milli\litre} & burst / \si{\second} & real / \si{\milli\litre}
+  & gross / \si{\percent\per\minute} & net / \si{\percent\per\minute} & leg / \si{\minute} \\
+\midrule
+1.5 & 0.88 & 0.93 & 4.7 & $-0.7$ & 58 \\
+2.5 & 1.47 & 1.55 & 8.0 & $-4.0$ & 10 \\
+3.0 & 1.76 & 1.86 & 9.7 & $-5.7$ & 7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\clearpage
+\section{Plots of the raw data}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=1 by 2, vertical sep=12mm},
+  width=0.92\textwidth, height=58mm,
+  xlabel={experiment time / \si{\hour}},
+  grid=major, grid style={gray!25},
+  tick label style={font=\small}, label style={font=\small},
+  legend style={font=\small, at={(0.02,0.98)}, anchor=north west, draw=none, fill=white, fill opacity=0.8, text opacity=1},
+]
+\nextgroupplot[ylabel={OD}, ymin=-0.05, ymax=0.8]
+  \addplot[blue, thick] table [col sep=comma, x expr=\thisrow{t_s}/3600, y=od]
+    {flowrate/m0-cycles.csv};
+  \addlegendentry{\texttt{od.value}}
+  \addplot[orange, const plot, thick, dashed] table [col sep=comma, x expr=\thisrow{t_s}/3600, y=target]
+    {flowrate/m0-cycles.csv};
+  \addlegendentry{\texttt{turbidostat.target}}
+  \addplot[gray, dotted, thick, domain=3.4:5.9] {0.54};
+  \addplot[gray, dotted, thick, domain=3.4:5.9] {0.46};
+  \addlegendentry{zigzag band (0.04, then 0.10)}
+  \addplot[gray, dotted, thick, domain=5.1:5.9] {0.60};
+  \addplot[gray, dotted, thick, domain=5.1:5.9] {0.40};
+
+\nextgroupplot[ylabel={commanded dose / \mlpm}, ymin=0, ymax=5.5]
+  \addplot[teal, const plot, thick] table [col sep=comma, x expr=\thisrow{t_s}/3600, y=pump1_ml_per_min]
+    {flowrate/m0-cycles.csv};
+  \addlegendentry{\texttt{chemostat.pump1\_rate}}
+  \addplot[red, const plot, dashed] table [col sep=comma, x expr=\thisrow{t_s}/3600, y=dose_limit_ml]
+    {flowrate/m0-cycles.csv};
+  \addlegendentry{\texttt{dose\_limit}}
+\end{groupplot}
+\end{tikzpicture}
+\caption{M0 over the second half of the experiment. Top: the OD, the set-point
+  the turbidostat regulates against, and the zigzag's switching band --- the
+  set-point is deliberately outside the band (0.69 while growing, 0.44 and later
+  0.35 while diluting), so the OD never reaches it; the thresholds that decide
+  the switching are the band. Bottom: the commanded medium dose, which sits at
+  the limit for almost every dosing cycle.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.92\textwidth, height=62mm,
+  xlabel={commanded dose per cycle / \si{\milli\litre}},
+  ylabel={$\Delta\ln(\mathrm{OD})/\Delta t$ / \si{\per\minute}},
+  grid=major, grid style={gray!25},
+  tick label style={font=\small}, label style={font=\small},
+  legend style={font=\small, at={(0.98,0.98)}, anchor=north east, draw=none},
+]
+  \addplot[only marks, mark=o, blue] table [col sep=comma, x=dose_ml, y=dlnod_per_min]
+    {flowrate/m0-dose-response-flow4.csv};
+  \addlegendentry{$\Phi = \SI{4.0}{\milli\litre\per\second}$}
+  \addplot[only marks, mark=square, red] table [col sep=comma, x=dose_ml, y=dlnod_per_min]
+    {flowrate/m0-dose-response-flow1p7.csv};
+  \addlegendentry{$\Phi = \SI{1.7}{\milli\litre\per\second}$}
+  \addplot[blue, thick, domain=0:5] {0.0403 - 0.0140*x};
+  \addlegendentry{fit, $g = \SI{2.42}{\per\hour}$, $k = 0.0140$}
+  \addplot[black, dashed, thick, domain=0:5] {0.0403 - 0.05*x};
+  \addlegendentry{full delivery ($k = 0.05$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Dose--response. Each point is one cycle. The fitted slope is a
+  quarter of what full delivery into \SI{20}{\milli\litre} would give (dashed).
+  The scatter is the OD measurement noise (one-step standard deviation
+  \num{0.022} OD, i.e.\ about \SI{4}{\percent\per\minute} on this axis), which is
+  why single cycles say little and only the fit over many does.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.92\textwidth, height=52mm,
+  xlabel={experiment time / \si{\hour}}, ylabel={\texttt{zigzag.growth\_rate} / \si{\per\hour}},
+  grid=major, grid style={gray!25},
+  tick label style={font=\small}, label style={font=\small},
+]
+  \addplot[violet, thick] table [col sep=comma, x expr=\thisrow{t_s}/3600, y=growth_rate_per_h]
+    {flowrate/m0-growthrate.csv};
+\end{axis}
+\end{tikzpicture}
+\caption{The zigzag's growth-rate estimate. It is frozen between
+  $t \approx \SI{4.6}{\hour}$ and \SI{5.3}{\hour}: with the band at
+  $\pm\num{0.04}$ the growth legs were four readings long, and the script blanks
+  the first five readings after each switch, so no estimate was taken. Widening
+  the band to $\pm\num{0.10}$ at $t = \SI{18380}{\second}$ gave a twelve-reading
+  growth leg and six estimates. The fitted intercepts in table~\ref{tab:fits}
+  are independent checks of this value.}
+\end{figure}
+
+\clearpage
+\section{Interpretation}
+
+\begin{description}
+  \item[The flow constant explains the deficit.] The primary fit gives an
+    effective \SI{1.12(14)}{\milli\litre\per\second} and the fixed-dose leg
+    \SI{1.03}{\milli\litre\per\second}, against the \SI{4}{\milli\litre\per\second}
+    assumed. Nothing further is needed to account for the observed dilution.
+  \item[Short-circuiting is not required.] Fresh medium leaving again through
+    the waste straw --- both pumps start together, pump~2 runs four times as
+    long --- was the leading hypothesis before the flow was measured. With an
+    effective flow near \SI{1.05}{\milli\litre\per\second} there is no residual
+    left for it to explain. It is not excluded, but there is no evidence for it.
+    Pump~3 is irrelevant: it moves air out of the headspace and its spout does
+    not touch the liquid.
+  \item[The air-line measurement is an upper bound.] \SI{1.67}{\milli\litre\per\second}
+    was measured on M4's pump~3 with air. A peristaltic head is fairly
+    fluid-independent, but tubing length, bore and the lift out of the medium
+    bottle are not, and the medium line on M0 appears to run at about
+    \SI{1.05}{\milli\litre\per\second}.
+  \item[It is not a rewrite deviation.] Legacy computes the same burst
+    ($\text{Ontime} = 1.05\,T\,|{\text{target}}|$, \texttt{app.py:783}) from the
+    same \SI{4}{\milli\litre\per\second} assumption, with a fixed cap of
+    \SI{1.2}{\second}. On this line that cap is \SI{1.26}{\milli\litre} of medium
+    per cycle: legacy could never have diluted faster here either.
+\end{description}
+
+\section{Open points}
+
+\begin{enumerate}
+  \item \textbf{Measure pump~1 through its own medium line, per reactor.}
+    The air-line number is the wrong line and the wrong fluid. Ten bursts of the
+    length the controller actually uses, collected and divided, answer the
+    question the controller asks better than one long run, because they include
+    any start-up loss.
+  \item \textbf{Re-fit once a wider spread of doses has run at the corrected
+    flow.} The post-correction window in table~\ref{tab:fits} is too short and
+    too clustered to constrain $\eta$; the expectation is $k \rightarrow 0.05$.
+  \item \textbf{Only then, if a residual remains:} delay pump~1 until
+    \texttt{chemostat.pumped\_out} for one dilution leg and compare. That is
+    legacy's own commented-out ordering (\texttt{app.py:789--792}) and would be a
+    change to \texttt{std/chemostat.rhai}, so it belongs in
+    \texttt{docs/todos.md} rather than in a running experiment.
+  \item \textbf{OD linearity above \num{0.5}.} All of the dosing cycles analysed
+    here sat between OD \num{0.40} and \num{0.65}. Curvature in the OD
+    calibration there would bias $\eta$ low, and is the main systematic left in
+    the \SI{28(4)}{\percent}.
+\end{enumerate}
+
+\end{document}
