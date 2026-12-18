@@ -76,13 +76,14 @@ Every release on GitHub has the package attached. Download
 `chibiosq_<version>_armhf.deb`, copy it to the controller, and:
 
 ```sh
-apt install ./chibiosq_0.9.0~alpha.2_armhf.deb
+apt install ./chibiosq_0.9.0.alpha.2_armhf.deb
 ```
 
 The `./` matters: it makes apt read the file instead of looking the name up
 in the repositories. A pre-release has a Debian version with a `~`
 (`0.9.0-alpha.2` becomes `0.9.0~alpha.2`, so that it sorts before the final
-release); a browser may save the file with the `~` written as a `.`.
+release), but the attached file's name writes that `~` as a `.`; the
+version apt reports after installing is the one with the `~`.
 
 ### What installation does
 
