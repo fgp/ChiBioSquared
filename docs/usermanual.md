@@ -553,6 +553,8 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `rescan` | Rescan the slots now (new devices get a process) | `chibioctl rescan` |
 | `time status` | Clock trust, NTP state, last confirmation | `chibioctl time status` |
 | `time confirm TIME` | Confirm the clock (section 6) | `chibioctl time confirm $(date +%s%3N)` |
+| `defaults [list] [--all]` | The system defaults of controller options (section 2.12a); `--all`: every option, with the controller's own default | `chibioctl defaults list --all` |
+| `defaults get NAME` / `defaults set NAME VALUE` / `defaults unset NAME` | Show, set or remove a system default; it applies to reactors that start in an experiment from then on | `chibioctl defaults set chemostat.flow 3.5` |
 
 **Experiments** (`experiment`, alias `exp`)
 
@@ -565,9 +567,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `experiment end` | End the current experiment (switches every controller off) | `chibioctl exp end` |
 | `experiment notes [TEXT] [--file PATH] [--clear] [--experiment FOLDER]` | Show or set notes (`--file -` reads stdin) | `chibioctl exp notes "LB, 37 C"` |
 | `experiment name DEV NAME` / `--clear` | Name a reactor in the current experiment | `chibioctl exp name M0 "Strain A"` |
-| `defaults [list] [--all]` | The system defaults of controller options (section 2.12a); `--all`: every option, with the controller's own default | `chibioctl defaults list --all` |
-| `defaults get NAME` / `defaults set NAME VALUE` / `defaults unset NAME` | Show, set or remove a system default; it applies to reactors that start in an experiment from then on | `chibioctl defaults set chemostat.flow 3.5` |
-| `experiment history DEV --names VAR ... [--experiment FOLDER] [--from S] [--to S] [--max-points N]` | Min, mean, max per time bucket of recorded variables (works for ended experiments) | `chibioctl exp history M0 --names od.value` |
+| `experiment history DEV --names VAR ... [--experiment FOLDER] [--from S] [--to S] [--max-points N]` | Min, mean, max per time bucket of recorded variables (works for ended experiments); `--max-points` is the number of buckets, 500 by default | `chibioctl exp history M0 --names od.value` |
 
 **One reactor** (`reactor <DEV> ...`)
 
@@ -582,7 +582,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |
 | `measure temps` / `measure od [N]` | One measurement (N laser readings, 1 to 10) | `chibioctl reactor M0 measure od` |
 | `history --names VAR ...` | Like `experiment history`, for the live run | `chibioctl reactor M0 history --names od.value --from 3600` |
-| `records [--tail] [--newest] [--before SEQ] [--follow] [--limit N] [--kind K] [--event E] [--source S]` | The reactor's records: events and history rows (`--newest` lists the newest first, `--follow` keeps printing new ones) | `chibioctl reactor M0 records --tail --follow` |
+| `records [--tail] [--newest] [--before SEQ] [--after SEQ] [--follow] [--limit N] [--kind K] [--event E] [--source S] [--experiment FOLDER]` | The reactor's records: events and history rows (`--newest` lists the newest first, `--after` only those after a sequence number, `--follow` keeps printing new ones, `--experiment` reads another experiment) | `chibioctl reactor M0 records --tail --follow` |
 | `restart` | Restart the reactor's process (through the supervisor) | `chibioctl reactor M0 restart` |
 
 Manual control from the shell: `reactor <DEV> set hw.stir.level 0.5` writes a
@@ -701,7 +701,10 @@ first: a file of your own with the same path as a shipped one is not used
 To add a script of your own, copy a `.rhai` file anywhere under the user
 script directory, for example `<data directory>/scripts/mine/pulse.rhai`. The file
 name (without `.rhai`) becomes the script's name, so use lower-case
-letters, digits and underscores, starting with a letter. It then appears
+letters, digits and underscores, starting with a letter, at most 32
+characters. The names the stack uses itself are refused (`state`,
+`persist`, `info`, `manual`, `runtime`, `hal`, `global`, `experiment`,
+`system`, `datalogger` and the device namespace). It then appears
 under *More controllers* on the Setup tab of every reactor that has not joined
 yet. When an experiment is created, the whole script directory is
 copied into the experiment's folder (`scripts/`), and reactors run only
@@ -757,7 +760,8 @@ most 300). At the default flow of 4 ml/s, 1 s per one-minute cycle is about
 
 ### 4.4 OD
 
-Measures the OD every minute (the mean of 4 laser readings); the OD is shown
+Measures the OD once per chemostat cycle, one minute by default (the mean of
+4 laser readings); the OD is shown
 once it is calibrated (button *Calibrate*, section 2.6), the raw reading
 from the start. Needs the chemostat and the
 thermostat. Options: *True OD in the vial* (default 0), and in *Advanced*: *Maximal error* (0.01), *Maximal drift/min* (0.001) and
@@ -783,7 +787,8 @@ to what they were before (normally 0, i.e. no pumping).
   just below. The estimate (*Growth rate*, per hour) starts at 2 and follows
   the culture only slowly, so it needs a few hours. While it is on,
   you cannot change the turbidostat's OD target; afterwards that is what it was before.
-* **Fluorescence** measures one fluorescence channel every minute. The
+* **Fluorescence** measures one fluorescence channel once per chemostat
+  cycle, one minute by default. The
   settings are in the script; copy and edit it for another channel.
 
 ### 4.7 Legacy control
@@ -848,13 +853,17 @@ last second is lost.
 Export with **Download data** on the Experiments page or with
 `chibioctl export`. Both write one file per reactor,
 `export/<name>.csv`, named after the reactor's name in the experiment (or
-its device ID), plus `export/notes.txt` with the experiment's notes. A new
-export overwrites the old files. **Download data** sends a zip archive with the
+its device ID); if two reactors have the same name, the later files get
+`-<device id>` appended. `export/notes.txt` holds the experiment's notes. A
+new export overwrites the old files. **Download data** sends a zip archive with the
 CSV files, `settings.json` (the experiment's notes, and for each reactor its
 scripts by path, when they were on, and all variables as last saved,
 section 2.10) and the experiment's scripts under `scripts/`. A script whose
 copy was changed after the creation is exported with a warning comment on
-its first line; a missing one as a file holding only a comment that says so. It is safe while the experiment runs.
+its first line; a missing one as a file holding only a comment that says so.
+It is safe while the experiment runs, but it reads the database only, so it
+holds what is committed: up to one commit interval (a minute by default,
+section 8.4) of the most recent data is not in it yet.
 
 Each row is one moment at which at least one recorded value changed
 (at most about one per second). Values that did not change are repeated
@@ -1215,8 +1224,11 @@ the Chi.Bio software does not change them.
 ### 8.4 Configuration: port, data and script directories
 
 The units read the file `/etc/default/chibiosq` (installed by the package
-with every setting commented out; in the source `deploy/chibiosq.default`). Without the file, or for a setting
-it leaves out, the defaults in the unit files apply:
+with every setting commented out; in the source `deploy/chibiosq.default`).
+Without the file, or for a setting it leaves out, the defaults below apply:
+`CHIBIO_DATA_DIR` and `CHIBIO_SYSTEM_SCRIPT_DIR` are set in
+`chibiosq.service` and `CHIBIO_LISTEN` in `chibiosq-web.service`; the other
+three are the programs' own defaults.
 
 | Setting | Default | Read by |
 |---|---|---|
@@ -1261,8 +1273,10 @@ kernel 4.19.94-ti-r61) with these changes:
   nginx, Cloud9 IDE, Node-RED, BoneScript or Node.js, no Python, no
   compilers. What remains: the boot loader, the kernel and its device
   tree overlays, the eMMC flasher and BeagleBoard's start-up scripts,
-  networking, SSH, the journal, apt, and some tools (`i2c-tools`, `curl`,
-  `nano`, `vim`, `sshfs`);
+  networking (connman, dnsmasq, Avahi), SSH, the journal, apt and gnupg,
+  `sudo`, and some tools (`i2c-tools`, `curl`, `wget`, `less`, `nano`,
+  `vim`, `sshfs`, `screen`, `tmux`, `htop`, `moreutils`). `git` is gone
+  too;
 * no Wi-Fi or Bluetooth (neither firmware nor tools): the controller is
   connected by Ethernet or USB (section 8.6);
 * Debian 10 updated to its last release (2024, from archive.debian.org),
