@@ -71,7 +71,7 @@ function ReactorPage({ id, tab, sub }) {
   const r = reactors.value[id];
   if (!r) {
     return html`<${Banner} tone="warn">No reactor with the ID ${id}. It may be unplugged or not detected yet.
-      <a href="#/">Back to the overview</a><//>`;
+      <a href="#/">Back to the Dashboard</a><//>`;
   }
   const t = TABS.some(([k]) => k === tab) ? tab : 'dashboard';
   let body;
