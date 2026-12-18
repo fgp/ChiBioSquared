@@ -24,8 +24,11 @@
 //!   that interrupt's kernel thread just below the canary. The stack runs
 //!   again; for the I2C controller (`omap_i2c`), the HAL's stuck transfer
 //!   then times out and the driver resets the controller, which ends the
-//!   storm. The thread's priority is restored once the storm has stopped
-//!   for 5 s, or after 5 minutes (then the watchdog takes over).
+//!   storm (if not, the HAL's recovery reloads the driver, which ends the
+//!   thread and starts a new one at the kernel's default: a new one that
+//!   storms on is lowered too). The priority is restored once the storm has
+//!   stopped for 5 s, or after 5 minutes (then the watchdog takes over),
+//!   and only on the thread lowered.
 //! * **The hardware watchdog** resets the SoC 60 s after the last pet if the
 //!   soft path can't run either (a storm in the hard interrupt handler, a
 //!   hung kernel). Only with `--watchdog-device` (`chibiosq.service`:
@@ -282,9 +285,9 @@ pub fn salvage_main() {
 }
 
 fn salvage(cfg: &Config) {
-    let Some(rates) = irq_rates(Duration::from_secs(1)) else { return };
-    let storms: Vec<(u32, u64)> = rates.into_iter().filter(|&(_, r)| r > cfg.storm_rate).collect();
-    if storms.is_empty() {
+    let Some(mut rates) = irq_rates(Duration::from_secs(1)) else { return };
+    let watched: Vec<u32> = rates.iter().filter(|&(_, &r)| r > cfg.storm_rate).map(|(&irq, _)| irq).collect();
+    if watched.is_empty() {
         tracing::warn!("starvation watchdog: no interrupt storm found; nothing to salvage");
         return;
     }
@@ -292,51 +295,70 @@ fn salvage(cfg: &Config) {
         Sched::Fifo(p) => libc::c_int::from(p) - 1,
         Sched::Other { .. } => 1,
     };
-    let mut lowered = Vec::new();
-    for (irq, rate) in storms {
-        let Some(pid) = irq_thread(irq) else {
-            tracing::error!(irq, rate, "starvation watchdog: interrupt storm without an interrupt thread; can't salvage");
-            continue;
-        };
-        let Some(old) = fifo_prio(pid) else { continue };
-        if old <= low {
-            continue;
-        }
-        if set_fifo(pid, low) {
-            let msg = format!(
-                "starvation watchdog: interrupt storm on irq {irq} ({rate}/s): its thread (pid {pid}) set from FIFO \
-                 {old} to {low}"
-            );
-            tracing::error!("{msg}");
-            kmsg(&msg);
-            lowered.push((irq, pid, old));
-        }
-    }
-    if lowered.is_empty() {
-        return;
-    }
+    // Interrupt -> (pid, priority before) of the thread lowered last. A
+    // driver reload (the HAL's recovery) ends the thread and starts a new
+    // one at the kernel's default; it is found by name every round, so a
+    // new one that storms on is lowered too.
+    let mut lowered: BTreeMap<u32, (i32, libc::c_int)> = BTreeMap::new();
     let start = Instant::now();
     let mut quiet = 0;
-    while quiet < 5 && start.elapsed() < cfg.salvage_limit {
-        let Some(rates) = irq_rates(Duration::from_secs(1)) else { break };
-        let storming = lowered.iter().any(|(irq, _, _)| rates.get(irq).is_some_and(|&r| r > cfg.storm_rate));
-        quiet = if storming { 0 } else { quiet + 1 };
+    loop {
+        let storming: Vec<(u32, u64)> = watched
+            .iter()
+            .filter_map(|irq| rates.get(irq).map(|&r| (*irq, r)))
+            .filter(|&(_, r)| r > cfg.storm_rate)
+            .collect();
+        for &(irq, rate) in &storming {
+            lower(irq, rate, low, &mut lowered);
+        }
+        quiet = if storming.is_empty() { quiet + 1 } else { 0 };
+        if quiet >= 5 || start.elapsed() >= cfg.salvage_limit {
+            break;
+        }
+        let Some(r) = irq_rates(Duration::from_secs(1)) else { break };
+        rates = r;
     }
     let ended = quiet >= 5;
-    for (irq, pid, old) in lowered {
-        set_fifo(pid, old);
+    for (irq, (pid, old)) in lowered {
+        // Only the thread lowered, still at the lowered priority: a new one
+        // (or a reused pid) is left as it is.
+        let restored = irq_thread(irq) == Some(pid) && fifo_prio(pid) == Some(low) && set_fifo(pid, old);
+        let what = if restored {
+            format!("its thread is back at FIFO {old}")
+        } else {
+            "its thread was re-created (a driver reload) and runs at the kernel's default".to_string()
+        };
         let msg = if ended {
-            format!("starvation watchdog: the storm on irq {irq} ended; its thread is back at FIFO {old}")
+            format!("starvation watchdog: the storm on irq {irq} ended; {what}")
         } else {
             format!(
-                "starvation watchdog: the storm on irq {irq} persists after {} s; its thread is back at FIFO {old} \
-                 (the watchdog takes over)",
+                "starvation watchdog: the storm on irq {irq} persists after {} s; {what} (the watchdog takes over)",
                 cfg.salvage_limit.as_secs()
             )
         };
         tracing::warn!("{msg}");
         kmsg(&msg);
     }
+}
+
+/// Lowers interrupt `irq`'s current thread to `low` if it runs above it.
+fn lower(irq: u32, rate: u64, low: libc::c_int, lowered: &mut BTreeMap<u32, (i32, libc::c_int)>) {
+    let Some(pid) = irq_thread(irq) else {
+        tracing::error!(irq, rate, "starvation watchdog: interrupt storm without an interrupt thread; can't salvage");
+        return;
+    };
+    let Some(old) = fifo_prio(pid) else { return };
+    if old <= low || !set_fifo(pid, low) {
+        return;
+    }
+    let again = if lowered.contains_key(&irq) { " (a new thread: the driver was reloaded)" } else { "" };
+    let msg = format!(
+        "starvation watchdog: interrupt storm on irq {irq} ({rate}/s): its thread (pid {pid}) set from FIFO {old} to \
+         {low}{again}"
+    );
+    tracing::error!("{msg}");
+    kmsg(&msg);
+    lowered.insert(irq, (pid, old));
 }
 
 /// Interrupts per second over `over`, by number.
