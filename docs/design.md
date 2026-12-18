@@ -2832,8 +2832,7 @@ stack's real-time threads get no CPU (`chibio-supervisor/src/starvation.rs`):
   (`sched_rt_runtime_us` 950 000 per 1 s) leaves normal threads 50 ms a
   second. If the count hasn't moved since the previous check, it logs
   (the journal without blocking, and `/dev/kmsg`), starts the salvage and
-  waits 15 s; if it still hasn't moved, it appends the time to
-  `<data>/state/starvation-reboots`, calls `sync()` and reboots
+  waits 15 s; if it still hasn't moved, it calls `sync()` and reboots
   (`reboot(RB_AUTOBOOT)`, no orderly shutdown: everything else is starved).
   That starts 25–35 s after the canary's last pet, leaving `sync()` and the
   reboot at least 25 s before the hardware watchdog. If the canary runs again
@@ -2862,10 +2861,11 @@ stack's real-time threads get no CPU (`chibio-supervisor/src/starvation.rs`):
   (the magic close, `V`), before the stop that systemd may end with
   SIGKILL. If the device can't be opened, the soft path runs alone
   (logged).
-* **Boot loops:** if `starvation-reboots` holds 3 reboots within the last
-  hour, the supervisor neither arms the watchdog nor reboots (logged as an
-  error) until the file is removed or a later start finds fewer. A reset by
-  the hardware watchdog alone is not recorded (nothing of ours ran).
+* **No boot-loop guard:** a starvation that comes back right after every
+  boot reboots the board every few minutes. What happened is in the log of
+  the earlier boots (`journalctl -b -1`, "starvation watchdog"); a reset by
+  the hardware watchdog alone leaves only the warning from 10–20 s after
+  the stall, if journald got it to disk.
 * **Depends on:** the real-time limit staying at the kernel's default
   (950 000 µs per 1 s), and every process of the stack in the root cpu
   cgroup (the units turn on no cpu controller, 11.6), so that the limit is

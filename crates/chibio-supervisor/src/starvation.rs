@@ -14,7 +14,7 @@
 //!   (`sched_rt_runtime_us` 950 000 per 1 s) leaves normal threads 50 ms a
 //!   second even then, so it still runs. Count unchanged: it logs (without
 //!   blocking), starts the salvage and waits 15 s; still unchanged: it
-//!   records the reboot, `sync()`s and reboots. That starts 25–35 s after the
+//!   `sync()`s and reboots. That starts 25–35 s after the
 //!   canary's last pet.
 //! * **The salvage** (a separate process, `chibio-supervisor --salvage`,
 //!   started by the soft path, so it inherits its normal priority and nice
@@ -32,21 +32,17 @@
 //!   `/dev/watchdog0`); without it the soft path runs alone. A clean stop
 //!   disarms it (the magic close, `V`); if the supervisor dies, it stays
 //!   armed, and systemd's restart (2 s) reopens and pets it.
-//! * **Boot loops**: each soft reboot is recorded in
-//!   `<data>/state/starvation-reboots`. After 3 within an hour the
-//!   supervisor neither arms the watchdog nor reboots (logged); removing the
-//!   file, or an hour without such reboots, re-enables it at the next start.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use chibio_cq::rt::{self, Sched, prio};
 
@@ -64,13 +60,6 @@ pub struct Config {
     pub check_interval: Duration,
     /// How long the soft path waits after a stall before rebooting.
     pub grace: Duration,
-    /// The record of soft reboots (boot-loop guard).
-    pub record: PathBuf,
-    /// Soft reboots within [`Config::reboot_window`] after which the
-    /// watchdog stays disarmed.
-    pub max_reboots: usize,
-    /// See [`Config::max_reboots`].
-    pub reboot_window: Duration,
     /// Interrupts per second above which an interrupt counts as a storm.
     pub storm_rate: u64,
     /// How long the salvage keeps a storming interrupt's thread lowered.
@@ -80,17 +69,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// The production settings, with the record under `data_dir`.
-    pub fn new(device: Option<PathBuf>, data_dir: &Path) -> Config {
+    /// The production settings.
+    pub fn new(device: Option<PathBuf>) -> Config {
         Config {
             device,
             hw_timeout: Duration::from_secs(60),
             pet_interval: Duration::from_millis(100),
             check_interval: Duration::from_secs(10),
             grace: Duration::from_secs(15),
-            record: data_dir.join("state").join("starvation-reboots"),
-            max_reboots: 3,
-            reboot_window: Duration::from_secs(3600),
             storm_rate: 20_000,
             salvage_limit: Duration::from_secs(300),
             salvage: true,
@@ -126,33 +112,11 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Starts the canary and the soft path, unless the boot-loop guard
-    /// says no (then nothing runs, logged).
+    /// Starts the canary and the soft path.
     pub fn start(cfg: Config, reboot: RebootFn) -> Watchdog {
         let stop = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicU64::new(0));
         let freeze = Arc::new(AtomicBool::new(false));
-        let recent = recent_reboots(&cfg.record, now_unix(), cfg.reboot_window);
-        if let Some(last) = recent.last() {
-            tracing::warn!(
-                recent = recent.len(),
-                last_unix = last,
-                "starvation watchdog: the board was rebooted for starvation (record {})",
-                cfg.record.display()
-            );
-        }
-        if recent.len() >= cfg.max_reboots {
-            let msg = format!(
-                "starvation watchdog: {} starvation reboots within {} min: not armed (no hardware watchdog, no \
-                 reboot) until {} is removed or a later start finds fewer",
-                recent.len(),
-                cfg.reboot_window.as_secs() / 60,
-                cfg.record.display()
-            );
-            tracing::error!("{msg}");
-            kmsg(&msg);
-            return Watchdog { stop, canary: None, count, freeze };
-        }
         let dev = open_device(&cfg);
         let canary = {
             let (stop, count, freeze, interval) = (stop.clone(), count.clone(), freeze.clone(), cfg.pet_interval);
@@ -286,7 +250,6 @@ fn soft_path(cfg: &Config, stop: &AtomicBool, count: &AtomicU64, reboot: &Reboot
         let msg = "starvation watchdog: the canary is still starved: sync and reboot";
         tracing::error!("{msg}");
         kmsg(msg);
-        record_reboot(&cfg.record, now_unix());
         reboot();
         return;
     }
@@ -315,7 +278,7 @@ fn spawn_salvage(cfg: &Config) -> Option<std::process::Child> {
 /// The salvage process (`chibio-supervisor --salvage`): finds interrupt
 /// storms and lowers their threads until they end (see the module).
 pub fn salvage_main() {
-    salvage(&Config::new(None, Path::new("")));
+    salvage(&Config::new(None));
 }
 
 fn salvage(cfg: &Config) {
@@ -431,7 +394,7 @@ fn set_fifo(pid: i32, p: libc::c_int) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Logging without blocking, the reboot record
+// Logging without blocking
 // ---------------------------------------------------------------------------
 
 /// The kernel log (never blocks; reaches the journal once journald runs).
@@ -441,36 +404,10 @@ fn kmsg(msg: &str) {
     }
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-/// Appends a reboot (unix seconds) to the record; `sync()` follows.
-fn record_reboot(path: &Path, at: u64) {
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut f) => {
-            let _ = writeln!(f, "{at}");
-        }
-        Err(e) => tracing::error!("starvation watchdog: cannot record the reboot in {}: {e}", path.display()),
-    }
-}
-
-/// The recorded reboots within `window` before `now` (one in the future,
-/// after a clock step back, counts too).
-fn recent_reboots(path: &Path, now: u64, window: Duration) -> Vec<u64> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .filter(|&t| t + window.as_secs() > now)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn cfg(dir: &Path) -> Config {
         Config {
@@ -479,9 +416,6 @@ mod tests {
             pet_interval: Duration::from_millis(10),
             check_interval: Duration::from_millis(100),
             grace: Duration::from_millis(150),
-            record: dir.join("state").join("starvation-reboots"),
-            max_reboots: 3,
-            reboot_window: Duration::from_secs(3600),
             storm_rate: u64::MAX,
             salvage_limit: Duration::from_secs(1),
             salvage: false,
@@ -503,17 +437,6 @@ mod tests {
         assert_eq!(m.len(), 2);
         let two = " 38:  5  7  INTC  30 Level  x\n";
         assert_eq!(parse_interrupts(two).get(&38), Some(&12));
-    }
-
-    #[test]
-    fn counts_recent_reboots() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("state").join("r");
-        assert!(recent_reboots(&p, 10_000, Duration::from_secs(3600)).is_empty());
-        record_reboot(&p, 1_000);
-        record_reboot(&p, 9_000);
-        record_reboot(&p, 20_000);
-        assert_eq!(recent_reboots(&p, 10_000, Duration::from_secs(3600)), vec![9_000, 20_000]);
     }
 
     #[test]
@@ -544,7 +467,6 @@ mod tests {
         // Detected within two checks (200 ms), rebooted 150 ms later.
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(n.load(Ordering::SeqCst), 1);
-        assert_eq!(recent_reboots(&c.record, now_unix(), c.reboot_window).len(), 1);
         w.disarm();
     }
 
@@ -563,24 +485,5 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(n.load(Ordering::SeqCst), 0);
         w.disarm();
-    }
-
-    #[test]
-    fn too_many_recent_reboots_leave_it_disarmed() {
-        let d = tempfile::tempdir().unwrap();
-        let c = cfg(d.path());
-        for _ in 0..3 {
-            record_reboot(&c.record, now_unix());
-        }
-        let dev = c.device.clone().unwrap();
-        std::fs::write(&dev, b"").unwrap();
-        let (reboot, n) = reboot_counter();
-        let w = Watchdog::start(c.clone(), reboot);
-        w.freeze.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(n.load(Ordering::SeqCst), 0);
-        assert_eq!(w.count.load(Ordering::SeqCst), 0);
-        w.disarm();
-        assert!(std::fs::read(&dev).unwrap().is_empty(), "the device was never opened");
     }
 }

@@ -270,7 +270,7 @@ fn main() -> anyhow::Result<()> {
 
     // Before anything else runs: it watches the CPU, not the stack.
     let watchdog = starvation::Watchdog::start(
-        starvation::Config::new(args.watchdog_device, &cfg.data_dir),
+        starvation::Config::new(args.watchdog_device),
         Arc::new(starvation::reboot_now),
     );
     let sup = Supervisor::new(cfg, SystemClock::shared())?;
