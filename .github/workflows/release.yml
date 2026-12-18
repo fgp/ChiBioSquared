@@ -111,7 +111,7 @@ jobs:
   # deleted). The Pages environment must allow tags v* to deploy.
   apt:
     needs: deb
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pages: write
@@ -133,6 +133,11 @@ jobs:
             gh release download "$t" -p 'chibiosq_*_armhf.deb' -D "$RUNNER_TEMP/debs" --clobber </dev/null || echo "$t: no package"
           done
           ls -l "$RUNNER_TEMP/debs"
+      - name: apt-ftparchive
+        # Not in the Ubuntu 26.04 runner image.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils
       - name: Build and sign the repository
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
