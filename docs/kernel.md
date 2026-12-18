@@ -368,12 +368,10 @@ device). It does not prevent a storm; it ends the starvation:
    seconds means starvation from above, as in this storm.
 2. **A normal-priority thread** (it gets the 50 ms a second that the
    real-time limit leaves) sees the canary stalled after 10–20 s, logs, and
-   starts the **salvage**: a separate process that finds the storming
-   interrupt and sets its thread just below the canary. The HAL then runs:
-   its stuck transfer times out after 32 ms and the driver resets the
-   controller, which should end this storm; if the bus still fails, the
-   HAL's own recovery escalates to reloading the driver (unbind/bind; the
-   HAL closes the bus itself, docs/hal.md 7.6) and power cycles.
+   starts the **salvage**, which gives the HAL room to fix the problem: it
+   sets the storming interrupt's thread just below the canary. The HAL's
+   stuck transfer then times out and the driver resets the controller, or
+   the HAL's recovery reloads the driver (docs/hal.md 7.6).
 3. **If the canary still hasn't run 15 s later**, the thread syncs and
    reboots; the hardware watchdog resets the board 60 s after the last pet if
    even that can't run.
@@ -381,8 +379,8 @@ device). It does not prevent a storm; it ends the starvation:
 Why not simply run the interrupt thread below the HAL all the time: every
 I2C completion would then wait behind all of the HAL's threads (they share
 FIFO 40), a permanent latency cost for a rare failure, and the kernel sets
-50 again whenever the driver is re-bound. The salvage lowers it only during
-a storm.
+50 again whenever the driver is re-bound. The salvage lowers it only once a
+storm has starved the stack.
 
 Until the watchdog is deployed and tested (unplugging a reactor on
 purpose): stop the stack before unplugging a reactor's power.

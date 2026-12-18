@@ -2837,18 +2837,11 @@ stack's real-time threads get no CPU (`chibio-supervisor/src/starvation.rs`):
   That starts 25–35 s after the canary's last pet, leaving `sync()` and the
   reboot at least 25 s before the hardware watchdog. If the canary runs again
   within the 15 s, the reboot is cancelled (logged).
-* **The salvage** is a separate process, `chibio-supervisor --salvage`
-  (normal priority, nice -20, inherited from the soft path; one at a time).
-  It looks for an interrupt firing more than 20 000 times a second, sets
-  that interrupt's kernel thread just below the canary (FIFO 28), and
-  exits. The stack runs again; for the I2C controller the HAL does the rest
-  (docs/hal.md 7.6): its next transfer times out after 32 ms and the
-  driver resets the controller; if the bus still doesn't work, its
-  recoveries, the driver reload after five of them, and the power cycle.
-  The thread stays lowered until a driver reload or a reboot re-creates it
-  (at the kernel's default, 50); if a new one storms on, the canary stalls
-  again and the next salvage lowers it. Without a storm it does nothing;
-  there is no further escalation than the reboot.
+* **The salvage** (a separate process, `chibio-supervisor --salvage`,
+  started by the soft path) gives the HAL room to fix the problem: it sets
+  the thread of any interrupt firing more than 20 000 times a second just
+  below the canary (FIFO 28) and exits. The HAL then runs and handles the
+  broken bus as usual (docs/hal.md 7.6); if it can't, the reboot follows.
 * **The hardware watchdog** resets the SoC if the soft path can't run either
   (a storm in a hard interrupt handler, a hung kernel). The reset doesn't
   cut power: a write the SD card has begun completes.

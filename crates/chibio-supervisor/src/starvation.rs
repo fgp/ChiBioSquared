@@ -17,15 +17,10 @@
 //!   `sync()`s and reboots. That starts 25–35 s after the
 //!   canary's last pet.
 //! * **The salvage** (a separate process, `chibio-supervisor --salvage`,
-//!   started by the soft path, so it inherits its normal priority and nice
-//!   -20) looks for an interrupt storm (an interrupt firing more than
-//!   20 000 times a second), sets that interrupt's kernel thread just below
-//!   the canary, and exits. The stack runs again; for the I2C controller
-//!   (`omap_i2c`), the HAL's stuck transfer then times out and the driver
-//!   resets the controller, or the HAL's recovery reloads the driver. The
-//!   thread stays lowered until a driver reload or a reboot re-creates it;
-//!   if a new one storms on, the canary stalls again and the next salvage
-//!   lowers it.
+//!   started by the soft path) gives the HAL room to fix the problem: it
+//!   sets the thread of any interrupt firing more than 20 000 times a second
+//!   just below the canary and exits. The HAL then handles the broken bus as
+//!   usual; if it can't, the reboot follows.
 //! * **The hardware watchdog** resets the SoC 60 s after the last pet if the
 //!   soft path can't run either (a storm in the hard interrupt handler, a
 //!   hung kernel). Only with `--watchdog-device` (`chibiosq.service`:
