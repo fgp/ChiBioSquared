@@ -677,3 +677,27 @@ idle 0 (periods 1 and 4).
 kept). Total 12.6 h: 2 wiggles (M3, idle 0, 37 °C), each freed the bar at
 the first try with one 1.24 s train; no give-ups, no false alarms, no
 script errors.
+
+## The user's first experiment: idle stirring and the OD (2026-12-18)
+
+Experiment `2026-12-18T05-55-18_First-proper-run-this-time-with-pumps-3-4-and-stirring-monitor`
+(user's, from 14:55 JST; std scripts, stirring 1.0, 37 °C; M0, M4 idle 0.25,
+M3, M7 idle 0). Watched read-only; the only intervention (user's permission):
+M3 and M7 alternated between idle 0 and 0.25 hourly, 18:06–21:06.
+
+- **OD:** idling at 0.25 changed neither the mean nor the noise of `od.raw`.
+  Against the trend of the 10 min before, the readings in the 5 min after
+  each switch moved by under 0.5 % (18:06, 20:06, 21:06; M3 from clear to
+  OD 0.26). Noise per hour: M3 0.27–0.35 %, M7 0.31–0.40 %, either level.
+  A 6.5 % step on M3 (1.2 % on M7) at 18:12, back to the level before the
+  inoculation (17:24), did not reverse at idle 0 again: probably something in
+  the light path (bubble, clump) freed by the turning bar, not the idling.
+- **Wiggles:** M3 wiggled 11 times in its first hour at 0.25 (1–3 per hour at 0),
+  each a single 1.24 s wiggle, turning again in the next cycle; M7 not at all.
+  The monitor's learned gap stirred : settled is huge (OD ×0.14, LED C ×26 on
+  M3), so a few-% shift of the settled readings cannot fake a stuck bar: the
+  vortex was missing in two phases in a row. A likely cause is the bar slipping
+  out of step when the field jumps from 0.25 to 1.0. Wiggles grew with the
+  culture on M3 and M0 (M0 4 → 17 from 18:00 to 21:08, always idle 0.25);
+  whether a turbid culture shrinks the stirred : settled gap is open.
+- From 21:13 the user set idle 0.25 on all reactors.
