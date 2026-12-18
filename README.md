@@ -105,7 +105,7 @@ The details — the full table of installed paths, every setting, logging and
 removal — are in the user manual,
 [docs/usermanual.md](docs/usermanual.md), section 8.
 
-## Trying it out
+## Trying it out without Chi.Bio hardware
 
 You need a Rust toolchain (see [rustup.rs](https://rustup.rs)). On any
 computer, no hardware needed:
