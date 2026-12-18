@@ -1,4 +1,4 @@
-// Overview page: one card per reactor, banners for problems, a summary.
+// Dashboard page (the main page): one card per reactor, banners for problems, a summary.
 import { html } from '../lib.js';
 import { reactorList, experiment, val, overviewVars, health } from '../store.js';
 import { Banner, VarMetric } from '../ui.js';
@@ -31,6 +31,8 @@ function ReactorCard({ r }) {
   const alerts = (r.status?.alerts || []).slice(-2);
   const ctl = scriptStates(r);
   const shown = overviewVars(r);
+  const values = shown.filter((m) => m.type !== 'string');
+  const texts = shown.filter((m) => m.type === 'string'); // status lines, below the values
   const lines = shown.filter((m) => m.plot && !m.writable); // (a set-point has no trend worth showing)
   return html`<a class="card ov-card" href=${r.status && !r.status.joined ? href('reactor', r.id, 'setup') : href('reactor', r.id)}>
     <header>
@@ -41,7 +43,7 @@ function ReactorCard({ r }) {
       ${r.status && !r.status.joined && html`<div class="muted">Not in the experiment</div>`}
       ${r.status && html`
         <div class="row ov-metrics">
-          ${shown.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
+          ${values.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
         </div>
         ${(r.updates || []).length > 0 && lines.length > 0 && html`<div class="ov-sparks">
           ${lines.map((m, i) => html`<div key=${m.name}><${Spark} updates=${r.updates} name=${m.name} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
@@ -50,6 +52,7 @@ function ReactorCard({ r }) {
         <span class="ov-dot-label" title=${c.lastRunFailed ? ('last run failed: ' + (c.error || '')) : words(c.state || '')}>
           <span class="ov-dot ${c.lastRunFailed ? 'errored' : c.on ? 'on' : ''}"></span>${c.name}</span>`)}</div>`}
       ${alerts.length > 0 && html`<ul class="ov-alerts">${alerts.map((a) => html`<li>${a}</li>`)}</ul>`}
+      ${r.status && texts.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
     </div>
   </a>`;
 }

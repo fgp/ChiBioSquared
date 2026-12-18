@@ -107,7 +107,7 @@ shown as badges:
   absent or faulted; see section 7).
 
 **Alerts.** The reactor reports problems as short messages (for example a
-database write that failed). The Overview card shows the latest two.
+database write that failed). The reactor's card on the Dashboard page shows the latest two.
 
 **Clock confirmation.** The device has no battery-backed clock. After a
 power-up its time is wrong until it synchronises over the network (NTP) or
@@ -128,7 +128,7 @@ flowchart TD
     D --> E{Calibrated?}
     E -- no, wait --> E
     E -- yes --> F[Inoculate the vial<br/>switch Turbidostat on]
-    F --> G[Monitor on Dashboard and Overview]
+    F --> G[Monitor on the Dashboard page<br/>and the reactor's Dashboard tab]
     G --> G
     G --> H[End experiment]
     H --> I[Experiments page:<br/>download data, edit notes]
@@ -161,8 +161,8 @@ The bar at the top is on every page:
 
 | Element | Meaning |
 |---|---|
-| Chi.Bio logo | Goes to the Overview. |
-| Overview, Reactors, Experiments, Log, System | The main pages. |
+| Chi.Bio logo | Goes to the Dashboard page. |
+| Dashboard, Reactors, Experiments, Log, System | The main pages. |
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
@@ -172,9 +172,10 @@ The bar at the top is on every page:
 The Reactors page lists the reactors on the left (by name, or "Reactor M0"
 if one has none). Click one to show it on the right.
 
-### 2.3 Overview
+### 2.3 Dashboard page
 
-The Overview shows one card per reactor and a one-line summary ("3
+The Dashboard page (not to be confused with a reactor's Dashboard tab,
+section 2.8) shows one card per reactor and a one-line summary ("3
 reactors"). Problems appear as coloured banners above the cards:
 
 * the reactor process does not respond,
@@ -187,15 +188,17 @@ reactors"). Problems appear as coloured banners above the cards:
 
 Each card shows the reactor's name and slot, badges for its device and run
 state, the culture temperature and the values that the controllers choose
-for the overview (with the standard ones: OD, calibration status, OD target
-and temperature target), small trend lines of the measured ones, a dot per
-controller (green: on, red: its last run failed) and the last two alerts. Clicking a card opens the reactor; a reactor that is not in the
+for the overview (with the standard ones: OD, OD target and temperature
+target), small trend lines of the measured ones, a dot per controller
+(green: on, red: its last run failed), the last two alerts and, at the
+bottom, the controllers' status lines (with the standard ones: the OD
+calibration status). Clicking a card opens the reactor; a reactor that is not in the
 experiment opens its Setup tab and says "Not in the experiment".
 
 Note: until the OD controller has produced its first value, the OD shows its
 default (0.000; see Troubleshooting).
 
-If no reactor is found the Overview says so and offers **System -> Rescan**
+If no reactor is found the Dashboard page says so and offers **System -> Rescan**
 (section 2.9).
 
 ### 2.4 Starting an experiment
@@ -309,8 +312,9 @@ The options of the standard controllers are described in section 4.
 
 The Dashboard tab (the default) shows:
 
-* a row of current values: those of the Overview, the internal and external
-  temperature, stirring, and the experiment time;
+* the current values: those of the reactor's card on the Dashboard page,
+  the internal and external temperature, stirring and the experiment time,
+  with the controllers' status lines below them;
 * the attached controllers, each with its state badge (section 2.7); click one
   to go to its panel on the Controllers tab. A banner shows the error if a
   controller's last run failed;
@@ -967,7 +971,7 @@ datalogger crashes, the data of the last minute is lost and the supervisor
 restarts it.
 
 **Unplugging and replugging a reactor.** A reactor that disappears is shown
-as `absent`; its run state is `paused` and the Overview shows a banner. Its
+as `absent`; its run state is `paused` and the Dashboard page shows a banner. Its
 controllers are paused with their state kept, and its outputs go safe by
 themselves. Plug it back in, into any slot, and the reactor resumes. Press
 **Rescan slots** to find it at once, otherwise the next automatic scan does
@@ -1321,7 +1325,7 @@ the order they start in. Over USB, `http://192.168.7.2/` always works.
 
 Known limitations (the full list is in [openissues.md](openissues.md)):
 
-* The Overview shows the default (OD 0.000) before the first OD value.
+* The Dashboard page shows the default (OD 0.000) before the first OD value.
 * The external temperature says nothing about the room or a reactor: it
   comes from one sensor on the control board, which all reactors share, and
   reads about 40 C.

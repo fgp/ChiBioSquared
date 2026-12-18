@@ -127,14 +127,18 @@ export function Dashboard({ r }) {
   const ti = latest(r, 'hw.temp.internal');
   const te = latest(r, 'hw.temp.external');
   const stir = val(r, 'hw.stir.level');
+  const shown = overviewVars(r);
+  const texts = shown.filter((m) => m.type === 'string'); // status lines, below the values
 
   return html`
-    <div class="rp-metrics card"><div class="card-body row">
-      ${overviewVars(r).map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
+    <div class="rp-metrics card"><div class="card-body"><div class="row">
+      ${shown.filter((m) => m.type !== 'string').map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
       <${Metric} label="Internal" value=${num(ti, 2)} unit="°C" />
       <${Metric} label="External" value=${num(te, 2)} unit="°C" />
       <${Metric} label="Stirring" value=${num(stir, 2)} />
       <${Metric} label="Experiment time" value=${t == null ? '–' : duration(t)} />
+    </div>
+    ${texts.length > 0 && html`<div class="rp-texts">${texts.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}</div>`}
     </div></div>
     <${ControllerStates} r=${r} />
     <div class="row rp-range">

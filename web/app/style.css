@@ -91,6 +91,7 @@ main { padding: var(--gap); max-width: 1400px; margin: 0 auto; }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .metric { min-width: 90px; }
+.rp-texts { margin-top: 8px; }
 .metric-value { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .metric-value .unit { font-size: .85rem; font-weight: 400; color: var(--muted); margin-left: 3px; }
 .metric-label { font-size: .85rem; color: var(--muted); }
