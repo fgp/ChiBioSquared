@@ -7,8 +7,8 @@ one of the 2021 Chi.Bio OS image: `/boot/vmlinuz-4.19.94-ti-r61`, sha256
 `/proc/version`: `Linux version 4.19.94-ti-r61 (root@Glennis) (gcc 8.3.0 ARM
 8.3-2019.03) #2 SMP PREEMPT Mon Apr 5 11:06:42 BST 2021`. That is a rebuild by
 the Chi.Bio project, not BeagleBoard's package build; no dpkg package owns
-its files. In BeagleBoard's tag, `drivers/i2c/busses/i2c-omap.c` line 53 is
-`#define OMAP_I2C_TIMEOUT (msecs_to_jiffies(1000))` (checked 2026-12-18).
+its files. Its I2C driver was compared with BeagleBoard's tag in its binary
+form (§0): it is the tag's source with two timeouts shortened.
 
 Method: shallow fetch of `beagleboard/linux` tag `4.19.94-ti-r61` and stable
 `v4.19.94`, plus Debian's last buster source (`linux_4.19.316-1`, from
@@ -22,31 +22,57 @@ Overall, r61 changes 1484 files relative to v4.19.94 (+272k/−18k lines). Most 
 it is TI SDK material (K3, DRA7, remoteproc/PRU, omapdrm, cpsw), BeagleBoard
 DTs and overlays, aufs and wireguard.
 
-## 0. Key finding: the I2C "patch" Chi.Bio talks about is not in BeagleBoard's tree
+## 0. The device's kernel vs the tagged sources
 
-- The stock r61 `drivers/i2c/busses/i2c-omap.c` still has
-  `#define OMAP_I2C_TIMEOUT (msecs_to_jiffies(1000))`, which is the upstream value.
-  So does Debian 4.19.316.
+### What the Chi.Bio project says
+
 - In the Chi.Bio forum
   ([thread, page 2](https://chi.bio/forums/topic/frequent-connection-errors-and-communication-failures/page/2/)),
   Harrison Steel wrote on 2021-04-05/06 that he built "a new Linux Kernel with
   changes in the hardware drivers" that cut "the 2 second timeout to be
   ~50ms". It shipped in `ChiBio-OS-2021-04-06.img.xz`. The legacy README says
   the same thing: "the operating system now includes adjustments to the base
-  Linux Kernel". The source is not published.
-- **So the device's kernel is most likely a Chi.Bio rebuild of r61 with a
-  changed i2c-omap timeout.** That change is not in BeagleBoard's tree, in
-  upstream or in Debian. This is inferred: I could not see the device's binary.
-  The 2 s probably comes from two 1 s `OMAP_I2C_TIMEOUT` waits: the bus-busy
-  wait `omap_i2c_wait_for_bb`, then `wait_for_completion_timeout` in
-  `omap_i2c_xfer_msg`. Setting that constant to about 50 ms fits "~50 ms".
-- Userspace cannot shorten this. The `I2C_TIMEOUT` ioctl only sets
+  Linux Kernel". The source is not published, and no repository or tag holds it.
+- The closest published source is BeagleBoard's tag `4.19.94-ti-r61` in
+  `beagleboard/linux`. There, `OMAP_I2C_TIMEOUT` is still
+  `msecs_to_jiffies(1000)`, the upstream value; so in Debian 4.19.316.
+
+### What the binary shows (2026-12-18)
+
+Method (on the build machine, `~/chibio-build/kernel-bin-compare/`, Docker
+`debian:buster`, Debian's gcc-arm-linux-gnueabihf 8.3; the device was only read):
+- The device's `/boot/vmlinuz-4.19.94-ti-r61` is the running kernel (same
+  banner). It is an LZO zImage: the payload starts at byte 37832 (the
+  `\x89LZO` at 34928 is a constant in the decompressor) and unpacks to a raw
+  `Image`, loaded at 0xc0008000. `extract-vmlinux` does not work on it (it
+  expects an ELF).
+- i2c-omap is built in (`CONFIG_I2C_OMAP=y`). Its function addresses come from
+  the device's `/proc/kallsyms`.
+- The tag's `drivers/i2c/busses/i2c-omap.o` was built with the device's
+  `/boot/config-4.19.94-ti-r61`. Both were disassembled and compared
+  instruction by instruction, ignoring branch targets, relocated addresses
+  (movw/movt) and literal pools.
+
+Result: the same 22 functions with the same sizes and the same instructions,
+except:
+
+| Where | Tag r61 | Device | Meaning |
+|---|---|---|---|
+| `omap_i2c_wait_for_bb`, `omap_i2c_reset`, `omap_i2c_xfer_common` (3 places: bus-busy wait, start-condition wait, completion wait) | 250 jiffies | 8 jiffies | `OMAP_I2C_TIMEOUT` 1000 ms → 32 ms (HZ=250; probably written as `msecs_to_jiffies(30)`) |
+| `omap_i2c_probe` | `mov r1, #1000` | `mov r1, #30` | `OMAP_I2C_PM_TIMEOUT`, the runtime-PM autosuspend delay: 1000 → 30 ms |
+| strings | `Arbitration lost`, `controller timed out` | `Chi.Bio: Arbitration lost`, `Chi.Bio: controller timed out` | only these two messages carry the prefix |
+
+- **So the device runs tag r61 with a small patch to i2c-omap:** both
+  timeouts at about 30 ms, and two messages prefixed. The driver's logic,
+  including its interrupt handling, is the tag's. "2 s → ~50 ms" in the forum
+  matches: two 1 s waits (bus busy, then completion) became two 32 ms waits.
+- The equivalent kernel can be rebuilt from the tag with a three-line patch
+  (the two `#define`s, plus the messages if wanted).
+- Only i2c-omap was compared. The rest of the kernel is assumed to be the tag
+  with the device's config; that is not verified.
+- Userspace cannot change these timeouts. The `I2C_TIMEOUT` ioctl only sets
   `adap->timeout`, which bounds the core's retries after arbitration loss, not
   the omap driver's waits.
-- How to verify (read-only, needs the device, so I did not do it): compare
-  `sha256sum /boot/vmlinuz-4.19.94-ti-r61` with the vmlinuz in BeagleBoard's
-  `linux-image-4.19.94-ti-r61_*_armhf.deb` (repos.rcn-ee.com). Or time a
-  transfer on a stuck bus.
 
 ## 1. What r61 changes against v4.19.94, for I2C
 
@@ -131,12 +157,13 @@ DTs and overlays, aufs and wireguard.
 | i2c-dev: `cdev_device_add` lifetime fix, `kzalloc` in read, `nmsgs==0` → `-EINVAL` | no | no | yes |
 | i2c-mux: class check ignores `I2C_CLASS_DEPRECATED` | no | no | yes |
 | `omap_wdt` early_enable starts the watchdog | no | no | yes (irrelevant: the Chi.Bio watchdog is external, on P8_11) |
-| `OMAP_I2C_TIMEOUT` shortened | no (1000 ms) | no | no (only in the Chi.Bio build, see §0) |
+| `OMAP_I2C_TIMEOUT` (1000 → 32 ms) and `OMAP_I2C_PM_TIMEOUT` (1000 → 30 ms) shortened | no | no | no (only in the Chi.Bio build, §0) |
+| `285df995f90e` "i2c: omap: fix IRQ storms" (2025; acks every enabled interrupt, drops the hard-IRQ filter) | no | no | no (after buster) |
 
 - **The false-ACK fix matters for 100 kHz standard mode,** which is the
-  Chi.Bio's speed. It was later reported to cause NACK IRQ storms on another
-  board ("i2c: omap: fix IRQ storms", 2025). That discussion was unresolved when
-  I checked, so whether a fix exists is unknown here.
+  Chi.Bio's speed. It was later found to cause NACK IRQ storms on another
+  board. Upstream fixed that in `285df995f90e` "i2c: omap: fix IRQ storms"
+  (2025, marked for stable). r61 lacks both, but has its own storm path (§5).
 - **BB/TI-only (relevant):** the atomic-transfer machinery (not needed at run
   time), plus everything in §3.
 - **Debian-only (relevant):** the false-ACK fix and the i2c-core/i2c-dev
@@ -228,10 +255,10 @@ The design relies on full PREEMPT, RT_GROUP_SCHED and HZ=250.
 
 ### What would be lost or need replacing
 
-1. **The Chi.Bio ~50 ms I2C timeout.** It is in neither BB's nor Debian's
-   source. Stock Debian (like stock r61) waits about 1 s, possibly about 2 s on a
-   stuck bus, per failure. Getting it back means rebuilding a kernel with the
-   patch (needs verifying what the device actually runs, §0).
+1. **The Chi.Bio 32 ms I2C timeout (and 30 ms autosuspend).** They are in
+   neither BB's nor Debian's source. Stock Debian (like stock r61) waits about
+   1 s, about 2 s on a stuck bus, per failure. Getting them back means
+   rebuilding a kernel with the two-constant patch (§0).
 2. **`CONFIG_PREEMPT` → `PREEMPT_VOLUNTARY`.** The timing assumptions of the
    real-time threads would need re-checking. Alternatives: the `rt-armmp`
    flavour, or a custom build.
@@ -258,3 +285,105 @@ The I2C argument for staying on r61 is weak. **The real dependencies are:**
 
 A custom build from Debian's 4.19.316 (or a newer LTS) with `PREEMPT`, a pinmux
 fragment and the timeout patch would cover these.
+
+## 5. The IRQ storm of 2026-12-18
+
+### What happened
+
+Logs: dmesg and the journal, copied to the dev PC
+(`~/.cache/chibio-incident-2026-12-18/`).
+- An experiment ended at 10:35:21. Shortly before 10:43 a reactor's power
+  supply was unplugged while the stack was running (the user's account; the
+  logs cannot show it).
+- 10:42:59: `omap_i2c 4819c000.i2c: Chi.Bio: Arbitration lost`, once. That is
+  i2c2, the reactors' bus (`/dev/i2c-2`, irq 38).
+- From then on irq 38 fired continuously: 406 million interrupts by 11:14
+  (`/proc/interrupts`), on the order of 200 000 per second.
+- Its kernel thread `irq/38-4819c000` runs SCHED_FIFO 50, above the HAL (40)
+  and every other process. It took the CPU, up to the real-time limit
+  (`sched_rt_runtime_us` 950 000 of 1 000 000). The HAL never ran again, so it
+  stopped toggling the watchdog and the reactors lost power (the intended safe
+  state). The other processes shared the remaining 5 %: the journal has no
+  entry from 10:43 to 11:01, and ssh logins at 11:01 took tens of seconds.
+- The storm did not end by itself. The device was rebooted at 11:17:51
+  (`uptime -s`).
+- Unrelated: `44e0b000.i2c` (i2c0, the HDMI chip `tda998x`) has timed out every
+  12 s since at least 2026-12-16.
+
+### Cause in the driver (r61 = the device's driver, §0)
+
+- The hard handler `omap_i2c_isr` wakes the thread whenever
+  `STAT & IE` is non-zero. The irq is level-triggered and `IRQF_ONESHOT`: it
+  stays masked until the thread returns, then fires again at once if the
+  condition still holds.
+- The thread (`omap_i2c_isr_thread` → `omap_i2c_xfer_data`) masks `STAT` with
+  `IE`, then drops XDR/XRDY while receiving, or RDR/RRDY while sending. If only
+  such a bit is pending, it sees nothing to do, returns at once and **does
+  not ack the bit**. Every other enabled bit (NACK, AL, ARDY, ROVR, XUDF,
+  data) is acked.
+- So a "transmit ready" bit left over while the controller is set up to
+  receive (or the reverse) makes the hard handler and the thread call each other
+  forever. An arbitration loss in the middle of a transfer, as here, can leave
+  the controller like that: after AL the driver acks AL and the data bits it
+  sees, does not reset the controller (by design since 2014, `b76911d2fe14`),
+  and the core retries the transfer. **Which bit was stuck is not known;** this
+  is the only path in the code that loops without doing anything.
+- The driver would recover by itself: a transfer that gets no completion
+  within `OMAP_I2C_TIMEOUT` (32 ms here) resets the controller
+  (`omap_i2c_reset` + `__omap_i2c_init`), which clears all status bits. But
+  that timeout runs in the thread that started the transfer, the HAL's, and the
+  irq thread (FIFO 50) never lets it run (FIFO 40). The real-time limit only
+  frees CPU for SCHED_OTHER tasks, not for lower real-time ones. Runtime PM,
+  which disables the interrupts after 30 ms idle, never got there either: the
+  HAL's transfer held the controller awake.
+
+### What would need fixing in the driver
+
+1. **Ack what is ignored.** In `omap_i2c_xfer_data`, ack the XDR/XRDY
+   (receiving) or RDR/RRDY (sending) bits instead of only dropping them, or
+   keep them out of `IE` while they don't apply. More generally, every bit
+   that can make `omap_i2c_isr` return `IRQ_WAKE_THREAD` must be acked or
+   handled by the thread. That is the idea of upstream's `285df995f90e`, which
+   fixed the NACK variant of the same bug. It does not touch the
+   receiver/transmitter filter: upstream's driver still drops those bits
+   without acking them (checked 2026-12-18), so this needs its own patch.
+2. **Optionally, bound the loop:** count consecutive thread runs without
+   progress; past a limit, reset the controller (as the timeout path does) or
+   disable the interrupt and fail the transfer with an error.
+3. **Optionally, reset after arbitration loss** on this single-master bus, where
+   AL can only mean a glitch on the lines (a powered-off or unplugged slave).
+
+Any of these needs a rebuilt kernel (§0: tag r61 + the Chi.Bio constants +
+the fix), so it belongs to the OS image work.
+
+### Workarounds from userspace (not built or tested yet)
+
+1. **Run the irq thread below the HAL.** For example, at start the supervisor
+   (root) sets `irq/38-4819c000` to SCHED_FIFO 35 (`chrt -f -p 35 <pid>`; a
+   runtime setting, no file changes; the kernel sets 50 again only if the
+   driver is re-bound). In a storm the HAL then still runs: its transfer times
+   out after 32 ms and the driver resets the controller, which should end the
+   storm. Costs: the irq thread now waits while the HAL computes (the HAL
+   mostly sleeps, and its transfers wait for that thread anyway), and
+   processes between 35 and 40 would delay I2C; there are none today.
+   Raising the HAL above 50 would do the same, but would also put it above the
+   network and MMC irq threads.
+2. **Reset the controller from userspace.** When the HAL sees the storm
+   (irq 38's count in `/proc/interrupts` rising by more than, say, 10 000 per
+   second) or repeated transfer errors, it closes `/dev/i2c-2` (i2c-dev holds
+   the adapter, so an unbind would wait for it) and writes `4819c000.i2c` to
+   `/sys/bus/platform/drivers/omap_i2c/unbind`, then `bind`. That resets and
+   re-initialises the controller, after which the HAL reopens the bus. It
+   needs 1 to run at all.
+3. **Neither helps while the unplugged reactor holds the bus lines down.**
+   Then the bus recovers only once it is fully disconnected. Until one of the
+   above is built and tested by unplugging a reactor on purpose: stop the
+   stack (or the reactor's own connection to the bus) before unplugging a
+   reactor's power.
+4. **What does not help:** the board's own watchdog (`RuntimeWatchdogSec` is 0;
+   even if enabled, systemd still gets enough of the 5 % to feed it) and
+   `I2C_TIMEOUT` (it does not reach the driver's waits, §0).
+
+To find out which bit is stuck next time: read `I2C_IRQSTATUS_RAW`
+(0x4819C024), `I2C_IRQSTATUS` (0x4819C028) and `I2C_IRQENABLE_SET`
+(0x4819C02C) during the storm, e.g. with `devmem2` (not installed).
