@@ -57,11 +57,11 @@
 //!   or dropped with a warning (one-way messages); the connection stays.
 //!   Malformed messages close it.
 //! * **Slow handlers on a dispatcher** (`Inline`, `Deferred`, `OneWay`,
-//!   `Listen` taking more than 5 ms) are logged with a warning and counted
+//!   `Listen` taking more than 50 ms) are logged with a warning and counted
 //!   ([`ServerStats::slow_handlers`]) in every build, instead of a
 //!   `debug_assert!`: a panic would kill the dispatcher (its listener stops
 //!   answering) and make debug-build tests flaky on a loaded host, where
-//!   preemption alone can exceed 5 ms.
+//!   preemption alone can exceed the threshold.
 //! * **Handler panics** are caught on dispatchers and lanes; the responder
 //!   then refuses with `Dropped`.
 //! * **A dead reused connection** (`EPIPE`, `ECONNRESET` on send, e.g.

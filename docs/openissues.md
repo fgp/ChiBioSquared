@@ -316,14 +316,6 @@ reactor) but needless; it happens only when a process is stopped from
 outside, for example in a debugger.
 (Device-sim soak, 2026-12-16.)
 
-### "Handler took longer than 5 ms" warnings
-In the device-sim soak the dispatchers logged about 6000 such warnings per
-30 minutes (the datalogger's checkpoint handler 16 ms on average, up to
-198 ms; the HAL's `read_temperatures` up to 124 ms), with all threads at
-normal priority. Not measured again with the real-time priorities. The
-warning may need a rate limit or a higher threshold.
-(Device-sim soak, 2026-12-16.)
-
 ### Datalogger memory grows during a long run
 The datalogger's RSS grew from 10 to 22 MB in 29 minutes with eight
 simulated reactors and a burst, and was flattening. A longer run (the

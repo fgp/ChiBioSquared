@@ -33,8 +33,12 @@ pub const READ_BATCH: usize = 16;
 /// A handler run on the dispatcher thread that takes longer than this is
 /// counted ([`ServerStats::slow_handlers`]) and logged: the first at once,
 /// later ones in a summary per method at most once per
-/// [`SLOW_LOG_INTERVAL`].
-pub const SLOW_HANDLER: Duration = Duration::from_millis(5);
+/// [`SLOW_LOG_INTERVAL`]. On the device (single core) normal jitter reaches
+/// about 30 ms in steady state and 47 ms at start-up (journal, 48 h to
+/// 2026-12-18: the datalogger's `checkpoint` p50 10 ms, p99 24 ms; 5 ms
+/// logged about once a minute); 50 ms is above that and still catches
+/// real stalls (the device-sim soak's 124–198 ms).
+pub const SLOW_HANDLER: Duration = Duration::from_millis(50);
 /// How often a dispatcher logs its summary of slow handlers at most.
 pub const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// The most messages a [`Drain`] reads from one connection: what is queued

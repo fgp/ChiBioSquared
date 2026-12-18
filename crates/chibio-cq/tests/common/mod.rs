@@ -184,7 +184,8 @@ impl Service for TestService {
             cmd::DROP => drop(r),
             cmd::DEFERRED => self.worker.lock().unwrap().send((req, r)).unwrap(),
             cmd::SLOW_INLINE => {
-                std::thread::sleep(Duration::from_millis(20));
+                // Longer than `SLOW_HANDLER` (50 ms).
+                std::thread::sleep(Duration::from_millis(80));
                 r.ok(&req.body);
             }
             cmd::PANIC => panic!("test handler panics"),

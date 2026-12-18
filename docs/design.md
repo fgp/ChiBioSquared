@@ -2606,7 +2606,7 @@ configuration are the defaults unless noted.
 | `MAX_LOG_WAIT`, `MAX_LOG_ENTRIES` | 10 s, 1000 | `chibio-api/src/logs.rs` | longest `logs` long poll; most entries per page (also `REPLY_BUDGET` 128 KiB, `MAX_SCAN` 20 000 entries, `SCAN_TIME` 2 s in `chibio-manager/src/journal.rs`) |
 | `MAX_MESSAGE` | 4 KiB | `chibio-api/src/limits.rs` | longest command-queue message, header included |
 | connect timeout | 1 s | `chibio-cq/src/client.rs` | |
-| `SLOW_HANDLER` | 5 ms | `chibio-cq/src/server.rs` | a handler on a dispatcher that takes longer is counted and logged |
+| `SLOW_HANDLER` | 50 ms | `chibio-cq/src/server.rs` | a handler on a dispatcher that takes longer is counted and logged |
 | `MAX_IN_FLIGHT_PER_CHANNEL` | 32 | `chibio-manager/src/server.rs` | requests per tarpc connection of the manager |
 | watchdog toggle | 50 ms high, 150 ms low | `chibio-api/src/safety.rs` | legacy timing |
 | watchdog boot wait | 2 s | same | reactors need power before the first bus access |
