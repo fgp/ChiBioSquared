@@ -12,19 +12,6 @@ Failure cases that we know and accept are in the last section.
 
 ## Control scripts
 
-### External temperature reads about 40 °C
-The external temperature read 39.6–40.1 °C throughout the thermostat test
-(room ≈ 26 °C). It is one sensor for all reactors: the MCP9808 at 0x1b is on
-the control board, next to the BeagleBone (inferred from the published board
-files, docs/hal.md 1.2), and so says nothing about the room, a reactor or
-its medium. The driver decodes it exactly as legacy does for positive
-temperatures (`crates/chibio-hal/src/drivers/mcp9808.rs:22-27`,
-`app.py:1738-1742`), so legacy would show the same value. Legacy's
-thermostat uses it in a feed-forward term for the cooling by medium, which
-would switch the heater off while pumping; our thermostat has no such term;
-`legacy_control` does.
-(Thermostat convergence test, 2026-12-10; code re-checked 2026-12-10.)
-
 ### Exports of a switched-off script keep their last value
 Only exports declared `persist: false` are reset at deactivation
 (`crates/chibio-control/src/runtime/host.rs`, `reset_memory`); `persist`
@@ -230,18 +217,6 @@ on (`crates/chibio-hal-core/src/executor.rs`), but the panic hook of the
 HAL exit power-cycles every reactor. Decide which behaviour is intended.
 (Documentation clean-up, 2026-12-10.)
 
-### One reactor's IR sensor is noisy
-The reactor that was in slot M0 in the thermostat convergence test: ±1 °C single-reading jumps during the ramp and ≈ 0.6 °C spikes at steady
-state. The HAL's only IR glitch rule is the legacy one, a raw value above
-100 °C (`crates/chibio-hal-core/src/interlock.rs:56-63`), so these are
-passed on as good readings by design. `thermostat.thermalized` is
-judged on an IIR-smoothed temperature (τ = 120 s,
-`scripts/std/thermostat.rhai:46, 143-152`); the control loop itself still
-uses the single reading (duty jitter ≈ 0.04). Open: is it the sensor
-hardware of that reactor, and should the regulation use the smoothed value too (a
-change against legacy).
-(Thermostat convergence test, 2026-12-10; code re-checked 2026-12-10.)
-
 ## Supervisor
 
 ### Supervisor: escalation state is reset by any good poll
@@ -331,17 +306,6 @@ After an unplug and re-plug (or 5 failed bus operations that then stop) in
 re-initialisation leaves every output off. Probably the rig's HAL lacks
 the auto-scan. Test: `scripts_misc::in4_experiment_end_while_the_device_is_absent`
 (`#[ignore]`). Not re-verified. (Fault tests, 2026-12-10.)
-
-### Simulator heater is 2.5–3× weaker than the device
-The simulator's thermal model has `heater_max_rise_c: 25.0` and
-`thermal_tau_s: 300.0` (`crates/chibio-sim/src/physics.rs`): a duty
-of 0.4 holds 35 °C at 25 °C ambient. The device needs about 0.13 (fitted
-plant ≈ 70 °C per unit duty, τ ≈ 2300 s;
-docs/measurements/thermostat-convergence-2026-12-10.md). So the simulated
-thermostat leaves a larger P offset and its time course does not match the
-device (`thermostat.rhai` header: within 0.5 °C after about 20 min). The
-gain should be about 65–75 °C per unit duty, with a matching time constant.
-(Thermostat convergence test, 2026-12-10; constants re-checked 2026-12-10.)
 
 ### Simulator ignores `bus_fault_after`
 `crates/chibio-sim/src/sim.rs` hard-codes `BUS_FAULT_AFTER = 10 s`, and

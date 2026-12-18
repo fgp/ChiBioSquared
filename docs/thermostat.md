@@ -45,7 +45,7 @@ the tolerance, it stays true. These are constants of the script.
 | Deviation from legacy | Reason |
 |---|---|
 | The on/off switch (`Thermostat.ON`) is the activation; a deactivated script's heater goes to 0 | script system; replaces the legacy thread hand-over |
-| No feed-forward for the cooling by incoming medium (legacy: `2.5·(IR − external)·pump1.target`, only with OD regulation on) | it uses the external temperature, which is not reliable (section 3.3) |
+| No feed-forward for the cooling by incoming medium (legacy: `2.5·(IR − external)·pump1.target`, only with OD regulation on) | it uses the external temperature, which is not reliable (sections 2.4, 3.3) |
 | Without a usable IR reading (no answer, a reading that fails or does not arrive within the period, or a glitch the HAL replaced by the previous value) the duty is the integral alone, lowered by 0.02 per run (0 within 50 runs, 25 min); no P. Logged at the first such run and when the duty reaches 0 | legacy regulated on the stale value and exited the whole program after 10 bus errors; here faults are handled by the HAL and the controller degrades in the safe direction |
 | Targets up to 65 °C (legacy: 50 °C) | what we think the device can handle |
 | `thermalized` and its filter | new; the OD calibration waits for it |
@@ -117,7 +117,33 @@ From differences of consecutive 10-s readings while nothing was pumped
 
 The Gaussian core is the same on all reactors; they differ in rare jumps.
 The noisy thermometer of 2026-12-10 (then in slot M0, now in M4) has the
-heaviest tail.
+heaviest tail: on 2026-12-10 it showed ±1 °C single-reading jumps during the
+ramp and about 0.6 °C spikes at steady state. The HAL's only IR glitch rule is
+legacy's (a raw value above 100 °C, `crates/chibio-hal-core/src/interlock.rs`),
+so such readings reach the controller as good ones. `thermalized` is judged on
+a smoothed temperature; the control step uses the single reading. Whether
+the jumps come from that reactor's sensor hardware is not known.
+
+### 2.4 The external thermometer is unreliable
+
+`hw.temp.external` cannot stand in for the room or the medium. It is one
+sensor for all reactors, the MCP9808 at 0x1b on the control board, next to
+the BeagleBone (inferred from the published board files, [hal.md](hal.md)
+1.2), and reads well above the room: 39.6–40.1 °C on 2026-12-10 (room about
+26 °C), 37.0–37.8 °C on 2026-12-18. The driver decodes it exactly as legacy
+does (`crates/chibio-hal/src/drivers/mcp9808.rs`, `app.py:1738-1742`), so
+legacy would show the same values. Nothing in this document uses it.
+
+### 2.5 The simulator's vial does not match
+
+The simulator's thermal model (`crates/chibio-sim/src/physics.rs`:
+`heater_max_rise_c` 25 °C, `thermal_tau_s` 300 s) needs a duty of 0.4 to hold
+35 °C at 25 °C ambient; the device needs about 0.13 (about 70 °C per unit
+duty, τ ≈ 2300 s, section 2.1). So the simulated thermostat leaves a larger P
+offset and its time course does not match the device. Its gain should be
+about 65–75 °C per unit duty with a matching time constant, and it has no
+heater lag and no cooling by medium. The simulations in this document use
+their own model (section 2.1), not the simulator.
 
 ## 3. Medium inflow
 
@@ -157,7 +183,7 @@ built up (about +0.25) is surplus and unwinds just as slowly: the overshoot.
 Legacy added `2.5·(IR − external)·pump1.target` (`pump1.target` = run-time
 fraction of the 63-s cycle) while OD regulation was on. The external
 thermometer sits on the control board next to the BeagleBone and reads
-37–40 °C ([openissues.md](openissues.md)), so on this hardware the term is
+37–40 °C (section 2.4), so on this hardware the term is
 about 0 (2026-12-18: external 37–38 °C) or negative (2026-12-10: 40 °C). Even
 with a true medium temperature of 22 °C its gain would be 2.5 × 15 °C / 63 s
 ≈ 0.6 per second of run time per minute, about 2.5× the 0.21 that this pump
@@ -332,7 +358,11 @@ twice the right gain +1.8 °C after every train.
 - **Keeping `G`.** In `persist`, so a restart keeps it. Whether a new
   experiment should start from the last one's value is open.
 - **IR jumps.** Whether to filter them (median of 3), and whether that belongs
-  in the HAL's glitch filter rather than in the script.
+  in the HAL's glitch filter rather than in the script; whether they come from
+  one reactor's sensor hardware (section 2.3).
+- **The simulator's vial** (section 2.5): its heater gain, time constant,
+  heater lag and the cooling by medium should match section 2.1, so that the
+  thermostat can be tested in simulation.
 - **Bus load.** A run every 10 s reads the temperatures 3× as often. The
   other scripts read them about every 10 s already; the thermostat could use
   those readings instead of starting its own.
