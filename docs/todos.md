@@ -102,6 +102,17 @@ A script can deactivate itself (`deactivate()`), but cannot switch another
 script on (e.g. the turbidostat once the OD is calibrated).
 Not needed so far. (UI backend B1, 2026-12-09.)
 
+### Switching on a script whose dependencies are off
+`needs` is checked only for the script set (at the join): a script can be
+switched on while a script it needs is off, and then does nothing, without
+saying why. In the first real experiment (2026-12-18), M4 had od,
+turbidostat, zigzag, pump 4 and the stirring monitor on but its chemostat
+off, so nothing measured, and `od.status` stayed at "calibration: starting".
+Maybe: allow switching a script on only while the scripts it needs are on.
+Open: what happens to the dependents when a needed script is switched off
+later (switch them off as well, or refuse), and whether "All off" and a
+resume need an order. (User, 2026-12-18.)
+
 ### Events in the records
 Named events between scripts and timed-action completions are not written
 to the records (`crates/chibio-control/src/runtime/host.rs`), so
