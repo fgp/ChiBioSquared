@@ -664,3 +664,11 @@ anything?); M0 stays at 26.5 °C. Heat-up at duty 1.0 for about 5 min
 (26.8 → 34.3 °C), then the thermostat backed off (duty 0.2–0.3) and crept
 up to 36.9–37.0 °C by 23:50 without overshoot. The monitor stayed at rest
 throughout (belief 9·10⁻⁸, no wiggles). The watcher's cut-off is now 38.5 °C.
+
+**Status 12-18 09:07 JST (11 h, 5½ rotations):** 2 wiggles in all, both on
+M3 during period 2 (idle 0, 37 °C): 02:05 and 03:36. Each time one cycle
+looked still (belief 0.0011), the next too, then one wiggle of 1.24 s
+(a single train of 0.088 / 0.096 s pulses); the following cycle turned
+(belief back to 0). No give-ups, no script errors, no false alarms
+elsewhere: M0 (26.5 °C) and M7 (37 °C) never wiggled, M7 also not at
+idle 0 (periods 1 and 4).
