@@ -18,17 +18,14 @@
 //!   canary's last pet.
 //! * **The salvage** (a separate process, `chibio-supervisor --salvage`,
 //!   started by the soft path, so it inherits its normal priority and nice
-//!   -20; a salvage that hangs or crashes doesn't touch the soft path)
-//!   looks for an interrupt
-//!   storm (an interrupt firing more than 20 000 times a second) and sets
-//!   that interrupt's kernel thread just below the canary. The stack runs
-//!   again; for the I2C controller (`omap_i2c`), the HAL's stuck transfer
-//!   then times out and the driver resets the controller, which ends the
-//!   storm (if not, the HAL's recovery reloads the driver, which ends the
-//!   thread and starts a new one at the kernel's default: a new one that
-//!   storms on is lowered too). It watches until the storm has stopped for
-//!   5 s, or for 5 minutes at most. The priority is not restored: the
-//!   thread stays lowered until a driver reload or a reboot re-creates it.
+//!   -20) looks for an interrupt storm (an interrupt firing more than
+//!   20 000 times a second), sets that interrupt's kernel thread just below
+//!   the canary, and exits. The stack runs again; for the I2C controller
+//!   (`omap_i2c`), the HAL's stuck transfer then times out and the driver
+//!   resets the controller, or the HAL's recovery reloads the driver. The
+//!   thread stays lowered until a driver reload or a reboot re-creates it;
+//!   if a new one storms on, the canary stalls again and the next salvage
+//!   lowers it.
 //! * **The hardware watchdog** resets the SoC 60 s after the last pet if the
 //!   soft path can't run either (a storm in the hard interrupt handler, a
 //!   hung kernel). Only with `--watchdog-device` (`chibiosq.service`:
@@ -65,8 +62,6 @@ pub struct Config {
     pub grace: Duration,
     /// Interrupts per second above which an interrupt counts as a storm.
     pub storm_rate: u64,
-    /// How long the salvage keeps a storming interrupt's thread lowered.
-    pub salvage_limit: Duration,
     /// Whether the soft path starts the salvage (off in tests).
     pub salvage: bool,
 }
@@ -81,7 +76,6 @@ impl Config {
             check_interval: Duration::from_secs(10),
             grace: Duration::from_secs(15),
             storm_rate: 20_000,
-            salvage_limit: Duration::from_secs(300),
             salvage: true,
         }
     }
@@ -285,66 +279,31 @@ pub fn salvage_main() {
 }
 
 fn salvage(cfg: &Config) {
-    let Some(mut rates) = irq_rates(Duration::from_secs(1)) else { return };
-    let watched: Vec<u32> = rates.iter().filter(|&(_, &r)| r > cfg.storm_rate).map(|(&irq, _)| irq).collect();
-    if watched.is_empty() {
-        tracing::warn!("starvation watchdog: no interrupt storm found; nothing to salvage");
-        return;
-    }
+    let Some(rates) = irq_rates(Duration::from_secs(1)) else { return };
     let low = match prio::CANARY {
         Sched::Fifo(p) => libc::c_int::from(p) - 1,
         Sched::Other { .. } => 1,
     };
-    // Interrupts whose thread was lowered. A driver reload (the HAL's
-    // recovery) ends the thread and starts a new one at the kernel's
-    // default; it is found by name every round, so a new one that storms on
-    // is lowered too.
-    let mut lowered: BTreeMap<u32, i32> = BTreeMap::new();
-    let start = Instant::now();
-    let mut quiet = 0;
-    loop {
-        let storming: Vec<(u32, u64)> = watched
-            .iter()
-            .filter_map(|irq| rates.get(irq).map(|&r| (*irq, r)))
-            .filter(|&(_, r)| r > cfg.storm_rate)
-            .collect();
-        for &(irq, rate) in &storming {
-            lower(irq, rate, low, &mut lowered);
+    let mut found = false;
+    for (irq, rate) in rates.into_iter().filter(|&(_, r)| r > cfg.storm_rate) {
+        found = true;
+        let Some(pid) = irq_thread(irq) else {
+            tracing::error!(irq, rate, "starvation watchdog: interrupt storm without an interrupt thread; can't salvage");
+            continue;
+        };
+        let Some(old) = fifo_prio(pid) else { continue };
+        if old > low && set_fifo(pid, low) {
+            let msg = format!(
+                "starvation watchdog: interrupt storm on irq {irq} ({rate}/s): its thread (pid {pid}) set from FIFO \
+                 {old} to {low}"
+            );
+            tracing::error!("{msg}");
+            kmsg(&msg);
         }
-        quiet = if storming.is_empty() { quiet + 1 } else { 0 };
-        if quiet >= 5 || start.elapsed() >= cfg.salvage_limit {
-            break;
-        }
-        let Some(r) = irq_rates(Duration::from_secs(1)) else { break };
-        rates = r;
     }
-    let msg = if quiet >= 5 {
-        "starvation watchdog: the interrupt storm ended (the threads stay lowered until the driver is reloaded or the board reboots)".to_string()
-    } else {
-        format!("starvation watchdog: the interrupt storm persists after {} s; salvage ends", cfg.salvage_limit.as_secs())
-    };
-    tracing::warn!("{msg}");
-    kmsg(&msg);
-}
-
-/// Lowers interrupt `irq`'s current thread to `low` if it runs above it.
-fn lower(irq: u32, rate: u64, low: libc::c_int, lowered: &mut BTreeMap<u32, i32>) {
-    let Some(pid) = irq_thread(irq) else {
-        tracing::error!(irq, rate, "starvation watchdog: interrupt storm without an interrupt thread; can't salvage");
-        return;
-    };
-    let Some(old) = fifo_prio(pid) else { return };
-    if old <= low || !set_fifo(pid, low) {
-        return;
+    if !found {
+        tracing::warn!("starvation watchdog: no interrupt storm found; nothing to salvage");
     }
-    let again = if lowered.contains_key(&irq) { " (a new thread: the driver was reloaded)" } else { "" };
-    let msg = format!(
-        "starvation watchdog: interrupt storm on irq {irq} ({rate}/s): its thread (pid {pid}) set from FIFO {old} to \
-         {low}{again}"
-    );
-    tracing::error!("{msg}");
-    kmsg(&msg);
-    lowered.insert(irq, pid);
 }
 
 /// Interrupts per second over `over`, by number.
@@ -425,7 +384,6 @@ mod tests {
             check_interval: Duration::from_millis(100),
             grace: Duration::from_millis(150),
             storm_rate: u64::MAX,
-            salvage_limit: Duration::from_secs(1),
             salvage: false,
         }
     }
