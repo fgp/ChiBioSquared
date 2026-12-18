@@ -576,6 +576,51 @@ fn replies_carry_experiment_and_real_time() {
     rig.stop_manager();
 }
 
+/// A new experiment's history has none of the previous experiment's rows
+/// that the manager still held in memory: its range ends at the new
+/// experiment's newest value (not at the old one's, later in experiment
+/// time).
+#[test]
+fn a_new_experiments_history_ignores_the_previous_experiments_rows() {
+    use chibio_api::stream::{KeyKind, Meta};
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    let recorded = |name: &str, v: f64| {
+        let mut e = Entry::set(format!("var/{name}"), v);
+        e.meta = Some(Meta { record: true, ..Meta::new(KeyKind::Output { persist: true }) });
+        e
+    };
+    let q = HistoryQuery { names: vec!["test.a".into(), "test.b".into()], ..HistoryQuery::default() };
+    let points = |h: &HistoryPage, i: usize| h.range.series[i].points.iter().map(|p| p.mean).collect::<Vec<_>>();
+    // A: `test.a`, recorded late.
+    let a = rig.create(&[m0()]);
+    wait_for("M0 in A", || r0.phase() == LifecyclePhase::Running);
+    std::thread::sleep(Duration::from_millis(1500));
+    let j = r0.st().joins.last().unwrap().clone();
+    let mut entries = config_entries(&j);
+    entries.push(recorded("test.a", 11.0));
+    send_state_with(rig.h.dir.path(), &m0(), &a.file.folder, j.generation, entries, Vec::new());
+    let ha = rig.c().history(m0(), None, q.clone(), None).unwrap();
+    assert!(ha.range.to_t_exp >= 1.5, "{:?}", ha.range);
+    assert!(points(&ha, 0).contains(&11.0));
+    rig.c().end_experiment().unwrap();
+    // B: `test.b`, recorded at once. (B's database may hold `test.a` too:
+    // this fake reactor's join sends only its run keys, so its first
+    // checkpoint keeps the device's state held from A.)
+    let b = rig.create(&[m0()]);
+    wait_for("M0 in B", || r0.phase() == LifecyclePhase::Running && r0.st().joins.len() == 2);
+    let j = r0.st().joins.last().unwrap().clone();
+    let mut entries = config_entries(&j);
+    entries.push(recorded("test.b", 22.0));
+    send_state_with(rig.h.dir.path(), &m0(), &b.file.folder, j.generation, entries, Vec::new());
+    let hb = rig.c().history(m0(), None, q, None).unwrap();
+    assert!(hb.range.to_t_exp < ha.range.to_t_exp - 1.0, "B {:?}, A {:?}", hb.range, ha.range);
+    assert_eq!(points(&hb, 1).last(), Some(&22.0));
+    rig.stop_manager();
+}
+
 /// The datalogger down: the join's flush is retried with back-off (shown
 /// in the join status) and the reactor stays idle; the end retries its
 /// flush and, still failing at its deadline, leaves the experiment

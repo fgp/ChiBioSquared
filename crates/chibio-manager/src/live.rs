@@ -18,11 +18,13 @@
 //!   [`WINDOW_ITEMS`] of them and [`WINDOW_BYTES`] (their MessagePack
 //!   size: an item can carry many records or rows);
 //!   a `reset` drops its uncommitted records and history rows and starts a
-//!   new epoch, so every client reloads. `watch_next` reads it
+//!   new epoch, so every client reloads. When the current experiment
+//!   changes, the records and history rows go too (they are the previous
+//!   experiment's; [`Live::set_experiment`]). `watch_next` reads it
 //!   ([`Live::watch_next`]); nothing is held per client.
 //! * **Times.** The stream carries experiment time only. `watch_next`
 //!   adds the real time to what it answers, from the current
-//!   experiment's `time_base` table ([`Live::set_time_source`]), read
+//!   experiment's `time_base` table ([`Live::set_experiment`]), read
 //!   again at most every [`TIME_BASE_TTL`] (the datalogger anchors a row
 //!   when the clock becomes trusted or is set).
 
@@ -104,6 +106,8 @@ struct Inner {
 #[derive(Default)]
 struct TimeCache {
     db: Option<PathBuf>,
+    /// Whether `db` was set (by [`Live::set_experiment`]).
+    set: bool,
     base: TimeBase,
     read_at: Option<std::time::Instant>,
 }
@@ -238,6 +242,21 @@ impl Inner {
             self.up = false;
             self.push(WatchItem::Datalogger { up: false });
         }
+    }
+
+    /// Another experiment: the window's records and history rows go (as if
+    /// dropped at its front: a client that continues after them reloads).
+    fn drop_rows(&mut self) {
+        let dropped = &mut self.dropped;
+        self.window.retain(|(_, it, _)| {
+            let row = matches!(it, WatchItem::Records { device: Some(_), .. } | WatchItem::History { .. });
+            if row && let (Some(d), Some(s)) = (it.device(), item_seq(it)) {
+                let e = dropped.entry(d.clone()).or_default();
+                *e = (*e).max(s);
+            }
+            !row
+        });
+        self.window_bytes = self.window.iter().map(|(_, _, size)| size).sum();
     }
 
     /// A new stream: the uncommitted window goes, a new epoch.
@@ -561,13 +580,20 @@ impl Live {
         self.wake(&i);
     }
 
-    /// The database whose `time_base` gives the replies' real times (the
-    /// current experiment's; `None`: none).
-    pub fn set_time_source(&self, db: Option<PathBuf>) {
+    /// The current experiment's database (`None`: none): its `time_base`
+    /// gives the replies' real times. When it changes (not at the first
+    /// call, the manager's start), the window's records and history rows
+    /// go: they are the previous experiment's (the datalogger numbers a
+    /// device's rows on across experiments).
+    pub fn set_experiment(&self, db: Option<PathBuf>) {
         let mut t = self.time.lock().unwrap_or_else(|e| e.into_inner());
-        if t.db != db {
-            *t = TimeCache { db, ..TimeCache::default() };
+        if t.set && t.db == db {
+            return;
         }
+        if t.set {
+            self.lock().drop_rows();
+        }
+        *t = TimeCache { db, set: true, ..TimeCache::default() };
     }
 
     /// Whether the subscription is up.
@@ -683,6 +709,31 @@ mod tests {
             value: Some(Value::String("x".repeat(200))),
         };
         WatchItem::History { device: device.clone(), rows: (from..from + n).map(row).collect() }
+    }
+
+    /// Another experiment drops the window's history rows and records
+    /// (noted as dropped, so a cursor before them reloads); the first
+    /// call (the manager's start) and the same experiment again keep them.
+    #[test]
+    fn another_experiment_drops_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        let d: DeviceId = "49163623021729157794".parse().unwrap();
+        {
+            let mut i = live.lock();
+            i.push(rows(&d, 1, 10));
+            i.push(WatchItem::Datalogger { up: true });
+        }
+        let a = Some(PathBuf::from("/a/experiment.sqlite"));
+        live.set_experiment(a.clone());
+        live.set_experiment(a);
+        assert_eq!(live.recent(&d).1.len(), 10);
+        live.set_experiment(Some(PathBuf::from("/b/experiment.sqlite")));
+        assert!(live.recent(&d).1.is_empty());
+        let i = live.lock();
+        assert_eq!(i.window.len(), 1, "the other items stay");
+        assert_eq!(i.window_bytes, i.window.iter().map(|(_, _, s)| s).sum::<usize>());
+        assert_eq!(i.dropped.get(&d), Some(&10));
     }
 
     /// Items with many rows are bounded by bytes, not only by count; the

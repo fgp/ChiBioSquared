@@ -382,7 +382,7 @@ impl Lifecycle {
         let names = cur.as_ref().map(|c| c.file.reactor_names.clone()).unwrap_or_default();
         let plain = cur.as_ref().and_then(|c| serde_json::to_value(c).ok()).and_then(|j| PlainValue::from_json(&j));
         self.live.set_key(EXPERIMENT_KEY.to_string(), plain);
-        self.live.set_time_source(cur.as_ref().map(|c| PathBuf::from(&c.db_path)));
+        self.live.set_experiment(cur.as_ref().map(|c| PathBuf::from(&c.db_path)));
         let mut set = lock(&self.names);
         for d in set.keys().filter(|d| !names.contains_key(*d)) {
             self.live.set_key(name_key(d), None);

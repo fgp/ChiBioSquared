@@ -501,7 +501,22 @@ pub fn history_page(
     page_points: u32,
 ) -> Result<HistoryPage> {
     let newest_db = if db_path.exists() { last_sample_t_exp(db_path, device)? } else { None };
-    let newest_mem = recent.iter().filter_map(|h| h.t_exp).fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))));
+    let db_last = if db_path.exists() {
+        let conn = open_ro(db_path)?;
+        match dev_of(&conn, device)? {
+            Some(dev) => last_seq(&conn, dev)?,
+            None => 0,
+        }
+    } else {
+        0
+    };
+    // Only the rows in memory that the pages count (newer than the
+    // database's): older ones are committed, or another experiment's.
+    let newest_mem = recent
+        .iter()
+        .filter(|h| h.seq > db_last)
+        .filter_map(|h| h.t_exp)
+        .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))));
     let newest = match (newest_db, newest_mem) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -510,15 +525,6 @@ pub fn history_page(
         Some(c) => c.clone(),
         None => {
             let b = query_buckets(query, newest)?;
-            let db_last = if db_path.exists() {
-                let conn = open_ro(db_path)?;
-                match dev_of(&conn, device)? {
-                    Some(dev) => last_seq(&conn, dev)?,
-                    None => 0,
-                }
-            } else {
-                0
-            };
             let mem_last = recent.iter().map(|h| h.seq).max().unwrap_or(0);
             HistoryCursor {
                 from_t_exp: b.from,

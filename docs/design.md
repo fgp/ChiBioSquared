@@ -1771,7 +1771,8 @@ reactor's readable name in it) and `manager/join/<device>` (its join
 status: runs, failures, back-off, last failure, last action, generation).
 
 **`history`** reads the committed rows from the database and adds the rows
-the manager holds in its window above the database's highest `seq`. All
+the manager holds in its window above the database's highest `seq` (a
+range without an end ends at the newest of those rows). All
 pages of one query share the first page's bucket grid and `last_seq`, so
 they join without overlap. History rows hold changes only, so the read
 fills forward: a bucket without a row carries the last value before it
@@ -1793,7 +1794,10 @@ items, at most 20 000 and 4 MiB (their MessagePack size; one item can
 carry many records or rows): event records, history rows, committed
 marks, `state` items with the entries a checkpoint changed, system
 state, presence notices and whether its subscription is up. It keeps
-nothing per client.
+nothing per client. When the current experiment changes, the window's
+records and history rows go (as if dropped at its front): they are the
+previous experiment's, and the datalogger numbers a device's rows on
+across experiments.
 
 * *The filter* is a set of (device, key prefix); empty means everything.
   `state` items are cut to the keys under a prefix of their device.
