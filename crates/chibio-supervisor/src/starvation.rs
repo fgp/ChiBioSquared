@@ -345,9 +345,11 @@ fn fifo_prio(pid: i32) -> Option<libc::c_int> {
 }
 
 fn set_fifo(pid: i32, p: libc::c_int) -> bool {
-    let param = libc::sched_param { sched_priority: p };
-    // SAFETY: the kernel reads one sched_param.
-    if unsafe { libc::sched_setscheduler(pid, libc::SCHED_FIFO, &param) } == 0 {
+    // The raw syscall (as chibio-cq's rt.rs): musl's libc::sched_param has
+    // extra fields, and its sched_setscheduler() is a stub returning ENOSYS.
+    let param: libc::c_int = p;
+    // SAFETY: the kernel reads a `struct sched_param`, one int.
+    if unsafe { libc::syscall(libc::SYS_sched_setscheduler, pid, libc::SCHED_FIFO, &param as *const libc::c_int) } == 0 {
         true
     } else {
         tracing::error!(pid, prio = p, "starvation watchdog: cannot set FIFO: {}", std::io::Error::last_os_error());
