@@ -1,4 +1,4 @@
-// Dashboard page (the main page): one card per reactor, banners for problems, a summary.
+// Dashboard (the main page): one card per reactor, banners for problems, a summary.
 import { html } from '../lib.js';
 import { reactorList, experiment, val, overviewVars, health } from '../store.js';
 import { Banner, VarMetric } from '../ui.js';
