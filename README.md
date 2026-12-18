@@ -7,22 +7,15 @@ ChiBioSquared is new control software for the
 of the original Chi.Bio operating system, with two goals: to be easier to use,
 and to be easy for users to extend.
 
-It runs on the Chi.Bio controller: a BeagleBone Black (Debian 10, armhf)
-driving up to eight reactors, each with a heater, a stirrer, four
-peristaltic pumps, LEDs, a UV LED, a 650 nm laser, a spectrometer and three
-thermometers.
-
-> **Status:** alpha, under active development; not yet installed on
-> production devices. The current pre-release is
-> [v0.9.0-alpha.2](https://github.com/fgp/ChiBioSquared/releases). The
-> original (legacy) Python software, which is what runs on Chi.Bio devices
-> today, is available on the `legacy` branch.
+> **Status:** under active development; not yet installed on production
+> devices. The original (legacy) Python software, which is what runs on
+> Chi.Bio devices today, is available on the `legacy` branch.
 
 ## What it does
 
-* **Web interface.** Monitor and control all reactors from a browser: a
-  Dashboard with every reactor, a page per reactor with live values and
-  plots, manual control of the stirrer, pumps and LEDs, and a system page.
+* **Web interface.** Monitor and control all reactors from a browser: an
+  Dashboard with every reactor, a page per reactor with live values and plots,
+  manual control of the stirrer, pumps and LEDs, and a system page.
 * **Control scripts.** Temperature control, optical density (OD) regulation
   (turbidostat and chemostat) and measurements are
   all small scripts. Ready-made standard scripts cover the usual
@@ -53,7 +46,7 @@ thermometers.
 The software is one Debian package, `chibiosq`, for the controller
 (BeagleBone Black, Debian 10, armhf). It holds the whole stack: the control
 services, the web interface, the shipped control scripts and `chibioctl`.
-About 8 MB as a `.deb`, about 35 MB installed. All commands below are run as
+About 8 MB as a `.deb`, about 35 MB installed. The commands below are run as
 root on the controller.
 
 ### From the apt repository
@@ -112,14 +105,14 @@ interval) go into `/etc/default/chibiosq`. Upgrading (`apt upgrade`, or
 programs and starts them again: do it only between experiments, because an
 experiment in progress does not survive a version change, and while the
 software is young a new version may not read an older version's
-experiments. `apt remove` keeps your configuration and data;
-`apt purge` removes the configuration but still keeps `/var/lib/chibiosq`.
+experiments. `apt remove` keeps your configuration and data; `apt purge`
+removes the configuration but still keeps `/var/lib/chibiosq`.
 
-The details — the full table of installed paths, every setting, logging, and
+The details — the full table of installed paths, every setting, logging and
 removal — are in the user manual,
 [docs/usermanual.md](docs/usermanual.md), section 8.
 
-## Trying it out without hardware
+## Trying it out
 
 You need a Rust toolchain (see [rustup.rs](https://rustup.rs)). On any
 computer, no hardware needed:
@@ -141,68 +134,18 @@ systemd does not report the clock as NTP-synchronised (macOS, containers),
 `--ntp-flag <an existing file>` to the supervisor's command line to make it
 treat the clock as synchronised.
 
-## Building from source
+The details, including the web interface and how to run on a real device, are
+in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-Cross-compiling for the controller needs the `armv7-unknown-linux-musleabihf`
-target, `cargo-zigbuild` and zig; the binaries are static musl builds, and
-nothing is ever compiled on the device.
-
-```sh
-cargo build && cargo test            # on the host
-deploy/build.sh                      # all binaries for the device
-deploy/build-deb.sh                  # -> target/deb/chibiosq_<version>_armhf.deb
-deploy/deploy.sh                     # a development deploy over ssh
-```
-
-All of this, including the toolchain set-up and how to run the tests on the
-device, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-
-## The parts
-
-Everything runs on the controller as separate processes that talk over Unix
-sockets; there is no shared memory and no database shared between writers.
-
-| | |
-|---|---|
-| `chibio-supervisor` | starts and watches all other processes, tracks whether the clock can be trusted, and publishes the system state |
-| `chibio-hal` | the only process allowed on the I2C bus: drivers, leases and the safety limits (temperature ceiling, cut-off, output time-to-live), and the watchdog pin that keeps the reactors powered |
-| `chibio-reactor` | one process per reactor: the variable store, the control scripts and their runtime. Each reactor is its own fault domain |
-| `chibio-datalogger` | writes the experiment database (SQLite) and serves the live data stream |
-| `chibio-manager` | the experiment lifecycle (create, join, resume, end), history and queries; the only process the outside clients talk to |
-| `chibio-web` | the web service: serves the browser app and translates HTTP and SSE into manager calls. Stateless, restartable at any time, and holds no business logic |
-| `chibioctl` | the command line, against the same API |
-| control scripts | the control loops themselves, in [Rhai](https://rhai.rs): `scripts/std/` holds thermostat, chemostat, od, turbidostat, zigzag, fluorescence and legacy_control |
-
-The crates are listed with their responsibilities in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the process diagram and the
-reasoning are in [docs/design.md](docs/design.md), section 1.4.
-
-## Documentation
+## More
 
 * Hardware, assembly and the original software guide: <https://chi.bio>
-* For users: [docs/usermanual.md](docs/usermanual.md) — the web interface,
-  `chibioctl`, the control scripts, data and export, installation and system
-  set-up, troubleshooting.
-* For developers: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (building,
-  testing, packaging, deploying),
-  [docs/controlscripts.md](docs/controlscripts.md) (writing scripts),
-  [docs/design.md](docs/design.md) (software design and safety),
-  [docs/hal.md](docs/hal.md) (hardware layer),
-  [docs/rpc-methods.md](docs/rpc-methods.md) (the method tables) and
-  [docs/kernel.md](docs/kernel.md) (the device's kernel).
-* State of the work: [docs/openissues.md](docs/openissues.md) (known
-  problems) and [docs/todos.md](docs/todos.md) (planned work).
-
-## Relation to the legacy software
-
-The legacy Chi.Bio software (`app.py`, Python) is on the `legacy` branch and
-is described in
-[docs/legacy-architecture.md](docs/legacy-architecture.md). It is what runs
-on Chi.Bio devices today. ChiBioSquared is deliberately not compatible with
-it: not with its data files and not with its HTTP interface. The control
-loops, however, follow the legacy ones closely — the same thermostat, OD
-regulation, pump and LED sequences and measurement procedures, quirks
-included — so that a culture behaves the same under both.
+* For users: [docs/usermanual.md](docs/usermanual.md) (web interface,
+  chibioctl, control scripts in brief).
+* For developers: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (building, testing,
+  running), [docs/controlscripts.md](docs/controlscripts.md) (writing scripts),
+  [docs/design.md](docs/design.md) (software design and safety) and
+  [docs/hal.md](docs/hal.md) (hardware layer).
 
 ## License
 
