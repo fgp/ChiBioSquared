@@ -14,12 +14,10 @@ thermometers.
 
 > **Status:** alpha, under active development; not yet installed on
 > production devices. The current pre-release is
-> [v0.9.0-alpha.2](https://github.com/fgp/ChiBioSquared/releases). The
-> release and packaging machinery (release workflow, apt repository, OS
-> image) is new and still settling in: the OS image has never been booted
-> on real hardware, and a release may not yet carry every asset described
-> below. The original (legacy) Python software, which is what runs on
-> Chi.Bio devices today, is available on the `legacy` branch.
+> [v0.9.0-alpha.2](https://github.com/fgp/ChiBioSquared/releases); the OS
+> image has not yet been booted on real hardware. The original (legacy)
+> Python software, which is what runs on Chi.Bio devices today, is
+> available on the `legacy` branch.
 
 ## What it does
 
@@ -127,9 +125,9 @@ removal — are in the user manual,
 A complete SD card image, `chibiosq-os-<version>.img.xz` (about 150 MB), is
 attached to the latest final release: the 2021 Chi.Bio OS image (Debian 10,
 kernel 4.19.94-ti-r61) with the package installed, the web interface on port
-80 and the legacy software removed. It is an eMMC flasher — booting it
-**erases the controller** — and no final release exists yet, so there is no
-image to download at the moment. See
+80 and the legacy software removed. It is an eMMC flasher: booting it
+**erases the controller**, so copy your experiments off first. Only final
+releases carry an image; pre-releases have the `.deb` alone. See
 [docs/usermanual.md](docs/usermanual.md), sections 8.5 and 8.6.
 
 ## Trying it out without hardware
