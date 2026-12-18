@@ -19,11 +19,22 @@ export function isActive(s) {
   return st !== 'inactive' && st !== 'loaded';
 }
 
-/** The script's backend state, as named by the backend. */
+/** A script's state as shown: "on" for the switched-on states (idle,
+ *  in a handler), else the backend's name. */
+export function scriptLabel(st) {
+  return st === 'idle' || st === 'in_handler' ? 'on' : words(st || 'unknown');
+}
+
+/** The backend's state in detail (for a tooltip). */
+function scriptDetail(s) {
+  const st = s.state || {};
+  return st.state === 'in_handler' ? `running ${st.handler}` : words(st.state || 'unknown');
+}
+
+/** The script's state as a badge (the backend's state in the tooltip). */
 export function ScriptBadge({ s }) {
-  const st = s.state?.state || 'unknown';
   const tone = s.last_error ? 'warn' : isActive(s) ? 'ok' : 'off';
-  return html`<${Badge} tone=${tone}>${words(st)}<//>`;
+  return html`<${Badge} tone=${tone} title=${scriptDetail(s)}>${scriptLabel(s.state?.state)}<//>`;
 }
 
 const TONE = {

@@ -273,7 +273,9 @@ Before the calibration the OD controller still measures every cycle: its
 ### 2.7 Controllers tab: switching controllers on and setting options
 
 The Controllers tab lists the scripts on the left, below the reactors, each with its state badge;
-a green edge marks those that are on. Click one to show its panel, which has:
+a green edge marks those that are on. Click one to show its panel; choosing
+another reactor keeps that controller selected if the reactor has it. The
+panel has:
 
 * the script's title and name, its state badge, and an on/off switch,
 * its *options* as input fields (numbers, tick boxes, drop-down lists), with
@@ -285,8 +287,9 @@ a green edge marks those that are on. Click one to show its panel, which has:
   thermostat),
 * an **Advanced** section for rarely changed options.
 
-The state badge shows the script's state: `inactive` (off), `idle` or `in
-handler` (on, waiting or working). When the last run of a controller failed
+The state badge shows the script's state: `inactive` (off) or `on` (its
+tooltip says whether it is waiting for its next event or running a
+handler). When the last run of a controller failed
 (an error, or it took longer than allowed) the panel shows the error message
 in a banner. This is only a notice: the controller stays on, keeps its
 outputs and is run again at its next event; the banner goes away after its
@@ -421,8 +424,7 @@ stateDiagram-v2
     paused --> waiting: End experiment
 ```
 
-Within *joined*, each controller is independently inactive or on (idle or in
-handler).
+Within *joined*, each controller is independently inactive or on.
 
 ### 2.12 System page
 

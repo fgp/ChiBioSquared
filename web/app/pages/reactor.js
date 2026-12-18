@@ -6,7 +6,7 @@ import { reactors, reactorList } from '../store.js';
 import { Badge, Banner, openDialog, toast } from '../ui.js';
 import { put, describe } from '../api.js';
 import { reactorName } from '../format.js';
-import { StateBadges } from '../states.js';
+import { StateBadges, script } from '../states.js';
 import { href } from '../main.js';
 import { Dashboard } from '../reactor/dashboard.js';
 import { Manual, ManualTabs } from '../reactor/manual.js';
@@ -53,8 +53,11 @@ export function Reactors({ id, tab, sub }) {
       <a href=${href('system')}>System → Rescan</a>.<//>`;
   }
   const SubTabs = { controllers: ControllerTabs, manual: ManualTabs }[tab];
-  // Another reactor opens on the same tab.
-  const link = (r) => (tab ? href('reactor', r.id, tab) : href('reactor', r.id));
+  // Another reactor opens on the same tab, with the same controller if it
+  // has that one.
+  const link = (r) => (!tab ? href('reactor', r.id)
+    : tab === 'controllers' && sub && script(r, sub) ? href('reactor', r.id, tab, sub)
+      : href('reactor', r.id, tab));
   return html`<div class="rs">
     <div class="rs-side"><nav class="rs-tabs" aria-label="Reactors">
       ${list.map((r) => html`<a key=${r.id} class=${'rs-tab ' + (r.id === shown ? 'active' : '')}

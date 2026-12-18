@@ -2,7 +2,7 @@
 import { html } from '../lib.js';
 import { reactorList, experiment, val, overviewVars, health } from '../store.js';
 import { Banner, VarMetric } from '../ui.js';
-import { StateBadges, scriptStates } from '../states.js';
+import { StateBadges, scriptStates, scriptLabel } from '../states.js';
 import { reactorName, words } from '../format.js';
 import { href } from '../main.js';
 
@@ -49,7 +49,7 @@ function ReactorCard({ r }) {
           ${lines.map((m, i) => html`<div key=${m.name}><${Spark} updates=${r.updates} name=${m.name} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
         </div>`}`}
       ${ctl.length > 0 && html`<div class="row ov-ctl">${ctl.map((c) => html`
-        <span class="ov-dot-label" title=${c.lastRunFailed ? ('last run failed: ' + (c.error || '')) : words(c.state || '')}>
+        <span class="ov-dot-label" title=${c.lastRunFailed ? ('last run failed: ' + (c.error || '')) : scriptLabel(c.state)}>
           <span class="ov-dot ${c.lastRunFailed ? 'errored' : c.on ? 'on' : ''}"></span>${c.name}</span>`)}</div>`}
       ${alerts.length > 0 && html`<ul class="ov-alerts">${alerts.map((a) => html`<li>${a}</li>`)}</ul>`}
       ${r.status && texts.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
