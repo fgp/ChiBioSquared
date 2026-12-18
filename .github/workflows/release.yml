@@ -37,7 +37,9 @@ env:
 jobs:
   deb:
     if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
-    runs-on: ubuntu-latest
+    # Pinned: lintian's version decides what fails (deploy/debian/lintian-overrides
+    # names tags of lintian 2.129, Ubuntu 26.04; older ones reject unknown tags).
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:

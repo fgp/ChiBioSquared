@@ -8,3 +8,9 @@ chibiosq: statically-linked-binary [usr/lib/chibiosq/*]
 # postinst asks whether the legacy service chibio-legacy is enabled or running
 # (systemctl is-active / is-enabled) so as not to stop its experiment.
 chibiosq: maintainer-script-calls-systemctl [postinst:*]
+# The units in /lib/systemd/system: the device runs Debian 10, which is not
+# merged-/usr, and its deb-systemd-helper (init-system-helpers 1.56) looks
+# for units there. Newer lintian (Debian 12+, the release runner's Ubuntu)
+# wants /usr/lib for merged-/usr systems. (An unknown tag here is an error
+# of older lintian: the release job's runner is pinned, release.yml.)
+chibiosq: aliased-location [lib/*]
