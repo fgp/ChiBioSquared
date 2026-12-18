@@ -63,6 +63,33 @@ The flow default is 4 ml/s (usermanual.md). Measure each pump's flow with
 tubing connected (e.g. 30 s into a measuring cylinder) and the dilution
 rates actually used. (Pump dosing notes, 2026-12-10.)
 
+The experiment of 2026-12-18 shows the default is far off for M0's medium
+line: the delivered dose was 28 ± 4 % of the commanded one, i.e. an
+effective 1.1 ml/s ([measurements/flowrate.tex](measurements/flowrate.tex)).
+Delivery is proportional to the burst length over 0.88–1.76 s (implied flow
+1.03, 1.12, 1.18 ml/s), so there is no saturating loss; a fixed-fraction loss
+cannot be told apart from a lower flow from the experiment's data alone,
+because the waste pump's run always covers the whole medium burst
+(4 × pump 1 + 4.2 s). **After the experiment ends**, on each reactor:
+
+* pump 1 through its own medium line, ten bursts of the length the controller
+  uses (~1–2 s) with gaps, collected and divided — this includes any start-up
+  loss, which one long run hides;
+* if that gives ~1.1 ml/s, the flow constant was simply wrong and nothing
+  else is needed; if it gives the ~1.7 ml/s measured on M4's pump 3 (air),
+  about a third of each dose leaves again through the waste straw, and the
+  next item applies;
+* then one dilution leg with pump 1 delayed until `chemostat.pumped_out`,
+  compared with a normal leg (legacy's own commented-out ordering,
+  app.py:789-792; a change to `std/chemostat.rhai`, so not during a run).
+
+A balance under the medium bottle would settle it best of all, and needs no
+actuation at all: the mass the bottle loses per cycle is what the pump really
+moves, so comparing it with the dilution the OD shows separates a low flow
+(bottle loses what the OD implies) from a short-circuit (bottle loses more).
+It works during a running experiment, unlike everything above. Not available
+as of 2026-12-18.
+
 ### Flash write volume is above the goal
 Measured ≈ 174 MB/day per reactor (goal ≤ 100; 2026-12-09, a database
 writer per reactor, 2 reactors, commits every 60 s, 37 min of a planned
