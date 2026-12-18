@@ -52,8 +52,9 @@ for export, but it cannot be resumed.
 **Joining a reactor to an experiment.** A reactor takes part in an
 experiment only after you *add* it (the web interface says "Add to
 experiment", `chibioctl` says `join`). At that moment you choose which
-control scripts the reactor gets for this experiment. The choice cannot be
-changed afterwards. A reactor can be added at any time while the experiment
+control scripts the reactor gets for this experiment. More can be added
+later, but none can ever be removed (section 2.7); a script you no longer
+want is switched off. A reactor can be added at any time while the experiment
 runs, and it stays in the experiment until the experiment ends. A reactor
 that is not in an experiment can still be used by hand (manual control).
 
@@ -198,7 +199,7 @@ Note: until the OD controller has produced its first value, the OD shows its
 default (0.000; see Troubleshooting).
 
 If no reactor is found the Dashboard says so and offers **System -> Rescan**
-(section 2.9).
+(section 2.12).
 
 ### 2.4 Starting an experiment
 
@@ -206,9 +207,10 @@ If no reactor is found the Dashboard says so and offers **System -> Rescan**
 2. Enter a *name* (1 to 200 characters). The folder name on disk is derived
    from it. Notes can be added later on the Experiments page.
 3. Choose the *reactors* to include (all are ticked).
-4. Choose the *controllers*: all reactors ticked get them, and for
-   these the choice is fixed for the experiment. They are also the default
-   for reactors added later, which can still get others (section 2.5).
+4. Choose the *controllers*: all reactors ticked get them. They are also
+   the default for reactors added later, which can still get others
+   (section 2.5). A reactor can be given more controllers while the
+   experiment runs, but never fewer (section 2.7).
 5. If the clock is not trusted the dialog warns that the browser's time
    will be used to set the device's clock, shows the browser time next to
    the device time, and the button reads **Set the clock and create**:
@@ -226,8 +228,8 @@ Open the reactor on the Reactors page, then **Setup**.
 * Without a current experiment the tab sends you to the Experiments page.
 * Otherwise it lists the available controllers as check boxes: a *Standard set*
   (Thermostat, Chemostat, OD, Turbidostat, Zigzag, Fluorescence) and *More
-  controllers* (Legacy control, and any script you added, section
-  4). A controller whose script does not load shows its error and cannot be selected.
+  controllers* (Legacy control, Pump 3 and Pump 4 (manual), Stirring
+  monitor, and any script you added, section 4). A controller whose script does not load shows its error and cannot be selected.
   Those chosen when the experiment was created are preselected.
 * The backend checks the selection as you tick: errors (for example a
   script that needs another script that is not selected) block the button;
@@ -257,9 +259,9 @@ experiment. Do it with the vial and the medium you will use.
 3. If what is in the vial does not have the OD 0, enter its OD under *True OD
    in the vial* of the OD controller. Press **Calibrate**.
 4. Wait until the OD controller shows *Calibrated*. Its *OD status* says what it
-   is waiting for: first the temperature (within 0.5 C of the target for 5
-   minutes), then 20 readings, one per minute, that are precise enough and do
-   not drift.
+   is waiting for: first the temperature (within 0.5 C of the target for
+   three readings in a row, about 1.5 minutes; section 4.2), then 20
+   readings, one per minute, that are precise enough and do not drift.
    That takes at least 20 minutes after the temperature has settled.
 5. Inoculate the vial.
 
@@ -356,8 +358,9 @@ badge *on* mark those with an output that is on.
   change it, and **On**, which starts the stirrer at that level; Enter in
   the field does the same), *Pump 1 (feed)* and *Pump 2 (waste)*
   (Forward, Reverse, Stop).
-* **Pumps 3 & 4**, and **LEDs** (white (virtual), LED A to I), each with
-  a level field that is written when you press Enter or leave the field.
+* **Pumps 3 & 4** (Forward, Reverse, Stop, like pumps 1 and 2).
+* **LEDs** (White (virtual), LED A to I), each with a level field that is
+  written when you press Enter or leave the field.
 * **Measure**: *Temperatures*, *Measure OD* (shows the raw reading, not
   an OD), *Measure spectrum* (gain and steps), *Measure FP* (fluorescence:
   LED, up to three bands, gain; shows the counts of each band; the LED is on
@@ -448,9 +451,9 @@ The System page has its own tabs on the left: **Health** (below),
 
 | Card | Shows |
 |---|---|
-| HAL | Backend (real hardware or simulator), version, heater cut-off, maximum heater duty and stirring, bus state and error counters, *Watchdog* (kicking or not) and uptime. |
+| HAL | *healthy* or *unhealthy*, the bus state and its counters (multiplexer resets, transient errors, failed bursts; how long the bus has been unusable and the last bus error, while there is one) and *Watchdog* (kicking, not kicking or disabled, with the number of kicks). The backend, the version and the safety limits are not here: `chibioctl hal hal-info` shows them (section 3.2). |
 | Clock | Device time, NTP state, last confirmation and a **Confirm time** button. |
-| Slots | For each slot: empty, a device ID (with the reactor's name), "duplicate ID" or "unidentified". A "stuck" badge means a hardware operation does not return. |
+| Slots | For each slot: empty, a device ID (with the reactor's name), "duplicate ID" or "unidentified". When a hardware operation does not return, the HAL card goes *unhealthy*. |
 | Processes | The HAL, datalogger, manager and reactor processes with their state (`running`, `starting`, `restarting (attempt n, in x s)`, `stopped`) and a **Restart** button per reactor. A restart stops that reactor's running scripts and restores them afterwards. |
 | Actions | **Rescan slots** (up to 35 s, finds newly plugged-in reactors; the device is also rescanned every minute by itself), **Reset fault** for each faulted reactor and **Reset heater lock** for each locked reactor (section 7). |
 
@@ -577,7 +580,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `set NAME VALUE` | Change one of a controller's options; the value `true` presses one of its buttons (`set od.calibrate true`) | `chibioctl reactor M0 set turbidostat.target 0.6` |
 | `activate SCRIPT` / `deactivate SCRIPT` | Switch a controller on or off | `chibioctl reactor M0 activate thermostat` |
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |
-| `measure temps` / `measure od [N]` | One measurement (N laser readings, 1 to 16) | `chibioctl reactor M0 measure od` |
+| `measure temps` / `measure od [N]` | One measurement (N laser readings, 1 to 10) | `chibioctl reactor M0 measure od` |
 | `history --names VAR ...` | Like `experiment history`, for the live run | `chibioctl reactor M0 history --names od.value --from 3600` |
 | `records [--tail] [--newest] [--before SEQ] [--follow] [--limit N] [--kind K] [--event E] [--source S]` | The reactor's records: events and history rows (`--newest` lists the newest first, `--follow` keeps printing new ones) | `chibioctl reactor M0 records --tail --follow` |
 | `restart` | Restart the reactor's process (through the supervisor) | `chibioctl reactor M0 restart` |
@@ -693,6 +696,7 @@ first: a file of your own with the same path as a shipped one is not used
 | `std/fluorescence.rhai` | Fluorescence (standard set) |
 | `std/legacy_control.rhai` | Legacy control |
 | `std/pump3_manual.rhai`, `std/pump4_manual.rhai` | Pump 3 (manual), Pump 4 (manual) |
+| `std/stirring_monitor.rhai` | Stirring monitor (watches whether the stir bar still turns; needs Chemostat and OD) |
 
 To add a script of your own, copy a `.rhai` file anywhere under the user
 script directory, for example `<data directory>/scripts/mine/pulse.rhai`. The file
@@ -816,6 +820,7 @@ device unless configured otherwise (`CHIBIO_DATA_DIR`, section 8.4):
 /var/lib/chibiosq/
   state/current_experiment.json      which experiment is current
   state/time_confirmation.json       a clock confirmation of this boot
+  state/defaults.json                the default settings (section 2.12a)
   experiments/
     2026-12-08T15-30-00_growth-curve/   creation time (UTC) and the name
       experiment.sqlite                 the experiment's database
@@ -1219,6 +1224,7 @@ it leaves out, the defaults in the unit files apply:
 | `CHIBIO_DATA_DIR` | `/var/lib/chibiosq` | the control stack: `state/`, `experiments/` and the user script directory `scripts/` (section 5.1) |
 | `CHIBIO_SYSTEM_SCRIPT_DIR` | `/usr/lib/chibiosq/scripts` | the control stack: the shipped scripts (section 4.1) |
 | `CHIBIO_COMMIT_INTERVAL` | `60` | the datalogger: seconds between commits of the experiment database (what arrived since the last commit is lost in a power cut or a crash of the datalogger) |
+| `CHIBIO_REACTOR_MEMORY_MAX` | `32` | the supervisor: memory limit of each reactor process in MiB (`0`: none). Over it the kernel kills the process and the supervisor restarts it — a runaway script. Needs `Delegate=memory` in `chibiosq.service` |
 | `CHIBIO_RT` | `on` | the supervisor, the HAL and the reactors: real-time priorities; `off` runs them at normal priority, for diagnosis only |
 
 For example, to serve the web interface on port 80:
