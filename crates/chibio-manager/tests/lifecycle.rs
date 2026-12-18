@@ -56,6 +56,8 @@ struct St {
     chunks: Vec<ResumeChunk>,
     runs: Vec<RunRequest>,
     stops: u32,
+    /// `add_script` calls: experiment, generation, row.
+    adds: Vec<(String, u64, ScriptRow)>,
     /// Where a first start commits its state (the datalogger's sockets)
     /// and the device; `None`: the commit is lost (a crash before it).
     commit_to: Option<(std::path::PathBuf, DeviceId)>,
@@ -151,6 +153,14 @@ impl ReactorControl for LcReactor {
         }
         (s.phase, s.experiment, s.generation) = (None, None, None);
         s.stops += 1;
+        Ok(())
+    }
+    fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
+        let mut s = self.st();
+        if s.phase != Some(LifecyclePhase::Running) || s.experiment.as_deref() != Some(experiment) || s.generation != Some(generation) {
+            return Err(ControlError::InvalidState { message: "not running this run".into() });
+        }
+        s.adds.push((experiment.to_string(), generation, script));
         Ok(())
     }
     fn activate_script(&self, _: &str) -> ControlResult<()> {
@@ -890,4 +900,52 @@ fn an_end_cut_after_the_ending_mark_with_reactors_running_is_finished_by_ending_
     assert_eq!(cond(&folder), Some(ExperimentCondition::Complete));
     assert!(rig.c().current_experiment().unwrap().is_none());
     rig.stop_manager();
+}
+
+/// `add_script`: the manager names the reactor's run (its confirmed
+/// generation) and the file's hash from the experiment's `scripts` table;
+/// it refuses a device that is no member, a path not in the experiment's
+/// copy, a reactor that has not joined (yet), and an ending experiment.
+#[test]
+fn add_script_goes_to_the_running_member() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    rig.present(&m2());
+    let e = rig.create(&[m0()]);
+    let zigzag = || ScriptSpec { name: "zigzag".into(), path: "std/zigzag.rhai".into() };
+    // Until the first start is confirmed: not yet (then it goes through).
+    let t0 = Instant::now();
+    loop {
+        match rig.c().add_script(m0(), zigzag()) {
+            Ok(()) => break,
+            Err(ControlError::InvalidState { .. }) if t0.elapsed() < WAIT => std::thread::sleep(Duration::from_millis(20)),
+            r => panic!("{r:?}"),
+        }
+    }
+    let hashes = rig.store().script_hashes(&e.file.folder).unwrap();
+    {
+        let s = r0.st();
+        assert_eq!(s.adds.len(), 1);
+        let (folder, generation, row) = &s.adds[0];
+        assert_eq!(folder, &e.file.folder);
+        assert_eq!(*generation, s.joins[0].generation);
+        assert_eq!(row, &ScriptRow { name: "zigzag".into(), path: "std/zigzag.rhai".into(), sha256: hashes["std/zigzag.rhai"].clone() });
+    }
+    // `members` is unchanged: the run configuration is the reactor's.
+    let members = rig.store().members(&e.file.folder).unwrap();
+    assert_eq!(members[0].scripts.len(), 1);
+    // No member.
+    assert!(matches!(rig.c().add_script(m2(), zigzag()), Err(ControlError::InvalidState { .. })));
+    // Not in the experiment's copy.
+    let nowhere = ScriptSpec { name: "nowhere".into(), path: "std/nowhere.rhai".into() };
+    assert!(matches!(rig.c().add_script(m0(), nowhere), Err(ControlError::NotFound { .. })));
+    // A reactor that is not running (restarted, not presented again).
+    r0.restart();
+    assert!(matches!(rig.c().add_script(m0(), zigzag()), Err(ControlError::InvalidState { .. })));
+    assert_eq!(r0.st().adds.len(), 1);
+    // No experiment.
+    rig.c().end_experiment().unwrap();
+    assert!(matches!(rig.c().add_script(m0(), zigzag()), Err(ControlError::NoExperiment)));
 }

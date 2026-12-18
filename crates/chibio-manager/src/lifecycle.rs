@@ -49,7 +49,7 @@ use std::time::Duration;
 use chibio_api::control::{
     ControlError, ControlResult, CreateExperiment, ExperimentCondition,
     ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest, ExportResult, JoinRequest,
-    LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow,
+    LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow, ScriptSpec,
 };
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
@@ -198,7 +198,7 @@ pub struct Lifecycle {
     /// This boot's ID: its `time_base` row in the current experiment.
     boot_id: String,
     timing: Timing,
-    /// Serialises create, end, `add_device` and delete.
+    /// Serialises create, end, `add_device`, `add_script` and delete.
     op: tokio::sync::Mutex<()>,
     devices: Mutex<BTreeMap<DeviceId, Arc<DeviceJoin>>>,
     /// The manager's keys (`manager/…`) go there.
@@ -616,6 +616,54 @@ impl Lifecycle {
             blocking(move || store.add_member(&folder, &m2, at).map_err(io_err)).await?;
             tracing::info!(device = %member.device, folder = %c.folder, "device added");
             me.kick(&member.device);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `add_script` (design.md 7.4): a script of the experiment's copy of
+    /// the library added to a member's running reactor, switched off. The
+    /// current experiment (not ending), a member, its reactor running this
+    /// experiment with a join this manager confirmed (else `InvalidState`:
+    /// add it once the reactor has joined), the path in the experiment's
+    /// `scripts` table (else `NotFound`); then the reactor's `add_script`
+    /// (it checks the rest, as at a join), between two join sequences of
+    /// the device. `members` stays as it is: after the first start, the
+    /// reactor's `run/config` keys are its scripts.
+    pub async fn add_script(self: &Arc<Self>, device: DeviceId, script: ScriptSpec) -> ControlResult<()> {
+        self.operation(move |me| async move {
+            let c = me.current_file().await?.ok_or(ControlError::NoExperiment)?;
+            if c.ending.is_some() || c.ended.is_some() {
+                return Err(invalid_state(format!("experiment {} is ending", c.folder)));
+            }
+            let (store, folder) = (me.store.clone(), c.folder.clone());
+            let (members, hashes) = blocking(move || {
+                Ok((store.members(&folder).map_err(io_err)?, store.script_hashes(&folder).map_err(io_err)?))
+            })
+            .await?;
+            if !members.iter().any(|m| m.device == device) {
+                return Err(invalid_state(format!("{device} is not a member of {}", c.folder)));
+            }
+            let sha256 = hashes.get(&script.path).cloned().ok_or_else(|| ControlError::NotFound {
+                what: format!("script file {} in the experiment's copy of the library", script.path),
+            })?;
+            let dj = me.device(&device);
+            let _seq = dj.seq.lock().await;
+            let st = me.lifecycle_state(&device).await?;
+            let generation = match (st.phase, st.experiment.as_deref(), st.generation) {
+                (LifecyclePhase::Running, Some(e), Some(g)) if e == c.folder && *lock(&dj.confirmed) == Some(g) => g,
+                _ => {
+                    return Err(invalid_state(format!(
+                        "{device} has not joined {} yet: add the script once it runs",
+                        c.folder
+                    )));
+                }
+            };
+            use reactor_wire::add_script as m;
+            let row = ScriptRow { name: script.name.clone(), path: script.path.clone(), sha256 };
+            let req = m::Request { experiment: c.folder.clone(), generation, script: row };
+            me.reactor::<_, ()>(&device, m::NAME, m::ID, false, &req, m::DEADLINE).await?;
+            tracing::info!(%device, script = %script.name, path = %script.path, folder = %c.folder, "script added");
             Ok(())
         })
         .await

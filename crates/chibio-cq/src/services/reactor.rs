@@ -106,6 +106,9 @@ impl ReactorControl for ReactorClient {
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
         domain(self.client.stop(experiment.to_string(), generation, None))
     }
+    fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
+        domain(self.client.add_script(experiment.to_string(), generation, script, None))
+    }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         domain(self.client.activate_script(name.to_string(), None))
     }
@@ -168,6 +171,9 @@ impl Ops for SyncReactor {
     }
     fn stop(&self, call: Call<stop::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.stop(&a.experiment, a.generation))
+    }
+    fn add_script(&self, call: Call<add_script::Request>, reply: R<()>) {
+        answer_sync(call, reply, |a| self.inner.add_script(&a.experiment, a.generation, a.script))
     }
     fn activate_script(&self, call: Call<activate_script::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.activate_script(&a.name))

@@ -143,6 +143,7 @@ runs, no output driven), `running`.
 | 12 | `release_manual(session, resource) -> ()` | Lane(api) | always | DEFAULT | all (a no-op where nothing is held) | manager (forwarded, urgent) |
 | 13 | `manual_keepalive(session) -> Vec<String>` | Inline | always | DEFAULT | all (empty where nothing is held) | manager (forwarded, urgent) |
 | 20 | `join(request: JoinRequest) -> ()` | Lane(lifecycle) | always | DEFAULT | `idle` | manager |
+| 31 | `add_script(experiment, generation, script: ScriptRow) -> ()` | Lane(lifecycle) | always | DEFAULT | `running` (also paused) | manager (its `add_script`) |
 | 22 | `activate_script(name) -> ()` | Lane(lifecycle) | always | DEFAULT | `running` | manager (forwarded) |
 | 23 | `deactivate_script(name) -> ()` | Lane(lifecycle) | always | STOP | `running` | manager (forwarded, urgent) |
 | 24 | `deactivate_all() -> ()` | Lane(lifecycle) | always | STOP | `running`; `idle`, `loaded`: a no-op `Ok` | manager (forwarded, urgent) |
@@ -166,6 +167,15 @@ runs, no output driven), `running`.
   start; a resume takes the active set from its chunks. A `join` takes
   about 170 B per script; a set too large for one message fails at the
   manager when it encodes the call (no count or size check beforehand).
+* **`add_script`**, only while `running` (also paused) in the named run
+  (design.md 7.4): reads the file from the experiment's copy and checks
+  its SHA-256 as `join` does, checks the running set plus this script as
+  `join` does (`Script` or `InvalidArgument`; nothing changes), compiles
+  it, declares its exports and adds it switched off; the other scripts go
+  on. Then `run/config/<name>`, a `script_added` event and a commit
+  checkpoint with `sync`. It keeps its own deadline check while it waits
+  for the lifecycle lock. Not forwarded: clients use the manager's
+  `add_script`.
 * **`resume`**, only in `loaded`: stores one chunk. The reactor applies
   nothing before `run`.
 * **`run`**, only in `loaded`: refused, staying `loaded`, unless every
@@ -381,6 +391,7 @@ limit: a reactor's status and variables are read from the manager's
 | `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of design.md 7.12: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; the clock must be trusted (the first row of the time base is anchored at the creation): if it is not and the request has `confirm_time`, the clock is set to it and confirmed first (the supervisor's `confirm_time`); `ClockUnconfirmed` if it is still not trusted |
 | `end_experiment() -> ExperimentInfo` | LONG | end in the order of design.md 7.12: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
+| `add_script(device, script: ScriptSpec) -> ()` | DEFAULT | adds a script of the current experiment's copy of the library to a member's running reactor, switched off (design.md 7.4): `InvalidState` unless the experiment is current and not ending, the device a member and its reactor running this experiment with a join the manager confirmed; `NotFound` for a path not in the experiment's `scripts` table; then the reactor's `add_script` with the recorded hash (its refusals passed on). `members` is not changed. There is no removal |
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |

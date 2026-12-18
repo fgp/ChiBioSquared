@@ -74,6 +74,9 @@ impl ReactorControl for DeviceReactor {
     fn stop(&self, _experiment: &str, _generation: u64) -> ControlResult<()> {
         Err(stack_only("stop"))
     }
+    fn add_script(&self, _experiment: &str, _generation: u64, _script: chibio_api::control::ScriptRow) -> ControlResult<()> {
+        Err(stack_only("add_script (the manager's add_script(device, script) adds one)"))
+    }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         self.client.activate_script(self.d(), name.to_string())
     }

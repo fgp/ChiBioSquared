@@ -956,3 +956,48 @@ fn stirring_monitor_deactivated_while_wiggling_releases_the_override() {
     assert!(levels.iter().all(|l| *l == level || *l == 0.0), "still pulsing: {levels:?}");
     r.finish_expecting(&["the stir bar is stuck"]);
 }
+
+/// Standard scripts added from the experiment's copy of the library while
+/// the standard set regulates (`zigzag`, which owns `turbidostat.target`;
+/// `stirring_monitor`, which owns `chemostat.stir_override`): the others go
+/// on undisturbed (no switch-off, no failed run), the added ones start off,
+/// work once switched on, and are still there, on, after a crash.
+#[test]
+fn standard_scripts_added_during_a_run() {
+    let r = Run::new(CHEMOSTAT, 0.3, 4.0);
+    r.rig.run_for(10.0 * 60.0);
+    let before = r.c.host().active_scripts();
+    assert_eq!(before.len(), CHEMOSTAT.len());
+    let (e, g) = {
+        let l = r.c.lifecycle_state().unwrap();
+        (l.experiment.unwrap(), l.generation.unwrap())
+    };
+    for row in r.rig.library_rows(&[("zigzag", "std/zigzag.rhai"), ("stirring_monitor", "std/stirring_monitor.rhai")]) {
+        r.c.add_script(&e, g, row).unwrap();
+    }
+    r.rig.run_for(5.0 * 60.0);
+    assert_eq!(r.c.host().active_scripts(), before, "the others go on, the new ones are off");
+    r.c.activate_script("stirring_monitor").unwrap();
+    r.c.activate_script("zigzag").unwrap();
+    r.rig.run_for(20.0 * 60.0);
+    assert_eq!(r.c.host().active_scripts().len(), CHEMOSTAT.len() + 2);
+    let recs = all_records(&r.rig, &r.c);
+    assert!(events(&recs, "script_deactivated").is_empty(), "nothing was switched off");
+    assert_eq!(events(&recs, "script_added").len(), 2);
+    // A crash: the resume brings back all seven, on.
+    let Run { rig, c } = r;
+    rig.run_for(5.0);
+    rig.flush();
+    rig.crash(c);
+    let c = rig.coordinator();
+    rig.resume(&c);
+    let mut active = c.host().active_scripts();
+    active.sort();
+    let mut want: Vec<String> = CHEMOSTAT.iter().map(|(n, _)| n.to_string()).collect();
+    want.extend(["zigzag".to_string(), "stirring_monitor".to_string()]);
+    want.sort();
+    assert_eq!(active, want);
+    let r = Run { rig, c };
+    r.rig.run_for(10.0 * 60.0);
+    r.finish();
+}

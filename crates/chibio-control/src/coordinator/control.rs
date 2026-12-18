@@ -8,7 +8,7 @@
 
 use chibio_api::control::{
     ControlError, ControlResult, JoinRequest, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
-    ReactorControl, ReactorStatus, ResumeChunk, RunRequest,
+    ReactorControl, ReactorStatus, ResumeChunk, RunRequest, ScriptRow,
 };
 use chibio_api::data::events;
 use chibio_api::ids::ManualSession;
@@ -89,6 +89,10 @@ impl ReactorControl for Coordinator {
 
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
         self.inner.stop(experiment, generation)
+    }
+
+    fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
+        self.inner.add_script(experiment, generation, script, None)
     }
 
     fn activate_script(&self, name: &str) -> ControlResult<()> {

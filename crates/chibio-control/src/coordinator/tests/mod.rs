@@ -4,6 +4,7 @@
 //! simulated work (HAL core, adapters, scripts, monitor, coordinator) is a
 //! clock participant; the test thread drives time with `run_until`.
 
+mod add_script;
 mod api;
 mod concurrency;
 mod datastream;

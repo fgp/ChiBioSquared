@@ -70,9 +70,7 @@ fn bench_handler_overhead_and_rss() {
     // thread hand-off or virtual-clock driving.
     let c: Arc<dyn Clock> = h.clock.clone();
     let env = Env::new(RuntimeEnv::new(h.store.clone(), c, h.health.clone()));
-    let ns: Arc<std::collections::HashSet<String>> = Arc::new(
-        ["led_a", "temp", "s0"].iter().map(|s| s.to_string()).collect(),
-    );
+    let ns = chibio_script::engine::namespaces(&["led_a".to_string(), "temp".to_string(), "s0".to_string()]);
     let mut comp = chibio_script::engine::load("s0", &script(0), &env.script, &ns).unwrap();
     h.host.stop();
     h.store.claim(&["led_a"], &Owner::Script("s0".into())).unwrap();

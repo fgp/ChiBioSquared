@@ -1265,7 +1265,7 @@ is a **key** with a value, sent to the datalogger as it changes:
 |---|---|
 | `var/<name>` | a declared variable, with its metadata (type, owner, unit, `record`, ...) |
 | `script/<script>/<field>` | one `persist` or `state` field of a script |
-| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start) |
+| `run/...` | the run context and the timers: `run/experiment`, `run/generation`, `run/slot`, `run/joined` (the join is complete: set in the commit of a first start), `run/active/<script>`, `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`, `run/config/<script>` (path and hash, set at a first start and by `add_script`) |
 | `status/...` | the reactor's status, one key per part (HAL state, boot epoch, alerts, the join error, one key per script); shown, never resumed |
 
 Values are plain data (scalar, array, map); a value that is not scalar
@@ -1376,7 +1376,8 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
   with each copied file's path, SHA-256 and declarations (table `scripts`,
   7.2). Reactors run only these copies; scripts are never stored in the
   database nor sent over the command queue. Scripts added to or edited in
-  the library later do not reach this experiment.
+  the library later do not reach this experiment (not even through
+  `add_script`, 7.4, which takes only scripts of the copy).
 * **Folder name** (`experiment_folder_name`): the creation time as
   `YYYY-MM-DDTHH-MM-SS` (UTC), `_`, and the name with every run of
   characters outside `[A-Za-z0-9._-]` replaced by one `-`, leading and
@@ -1563,7 +1564,7 @@ log line that cannot be written is dropped; it never stops the process.
 
 ### 7.4 Run configuration
 
-The scripts of a device are fixed in two places. Before its first start
+The scripts of a device are kept in two places. Before its first start
 the **`members`** table names them: per device the scripts (name, path in
 the experiment's copy, SHA-256 taken from `scripts` when the member was
 added) and which to switch on at the start. A device is added at
@@ -1572,6 +1573,29 @@ the experiment ends. At its first start the reactor publishes them as the
 keys **`run/config/<script>`** (path and hash); from then on these keys,
 stored with the rest of the state, are the device's run configuration, and
 a resume joins the device with exactly those scripts.
+
+**Adding a script during the experiment.** The manager's
+`add_script(device, script)` adds a script of the experiment's copy to a
+member's running reactor, without stopping the others (the user's
+decision of 2026-12-18; there is no removal: a script, once added, stays
+for the rest of the experiment and can only be switched off). The manager
+refuses it unless the experiment is current and not ending, the device a
+member whose reactor runs this experiment with a join the manager
+confirmed (else `InvalidState`: add it once the reactor has joined), and
+the path in the experiment's `scripts` table (else `NotFound`; only the
+copy made at the creation, never a library file added later). It sends
+the reactor `add_script(experiment, generation, row)` with the hash from
+that table, between two join sequences of the device. The reactor reads
+and checks the file as at a join, analyses the running scripts plus the
+new one as at a join (a name attached already, a missing `needs`, events
+the source does not declare, `own()` and `on(updated(..))` of unknown
+variables: refused, nothing changes), compiles it with the run's
+namespaces (from then on the other scripts can read its variables, as
+after a resume), declares its exports and adds it **switched off**; the
+others go on undisturbed. Then it publishes `run/config/<name>` (so every
+later resume includes it), a `script_added` event, and a commit
+checkpoint with `sync`. `members` is not changed: after the first start
+the `run/config` keys are the device's scripts.
 
 The copies in `scripts/` are fixed when the experiment is created: for the
 rest of the experiment the reactor runs them, and later edits of library
@@ -1667,6 +1691,7 @@ Scripts cannot write rows of their own.
 |---|---|---|
 | `joined` | runtime | the first start; `data`: script names with hashes |
 | `resume` | runtime | resumed after a restart; `data`: the segment |
+| `script_added` | runtime | a script was added to the running reactor (`add_script`, 7.4); `data`: script, path, sha256 |
 | `script_activated`, `script_deactivated` | runtime | `data`: script, by whom |
 | `state_field_dropped` | runtime | a restored `state` field is no longer declared |
 | `ownership_changed` | runtime | a raw resource changed owner |
@@ -2228,6 +2253,8 @@ result as JSON.
 | `PUT /reactors/{id}/variables/{name}` | `set_value` |
 | `PUT /reactors/{id}/manual/{name}`, `POST /reactors/{id}/release/{resource}` | `manual_set`, `release_manual` |
 | `GET /reactors/{id}/library`, `POST /reactors/{id}/validate`, `POST /reactors/{id}/join` | `scripts`, `validate_config`, `add_device` (an empty body means the standard set of scripts) |
+| `GET /experiments/{folder}/scripts` | `experiment_scripts` without the text: the experiment's copy, listed as `/reactors/{id}/library` lists the library |
+| `POST /reactors/{id}/scripts` (`ScriptSpec`) | `add_script` (7.4): a script of the experiment's copy added to the running reactor, switched off |
 | `POST /reactors/{id}/scripts/{name}/activate`, `…/deactivate`, `POST /reactors/{id}/all_off` | `activate_script`, `deactivate_script`, `deactivate_all` |
 | `PUT /reactors/{id}/name` | `set_name` |
 | `POST /reactors/{id}/measure` | `manual_measure` |
@@ -2506,7 +2533,7 @@ senders' input and the subscriptions never wait for the flash.
 
 **Manager**: std mutexes are held only in synchronous sections, never
 across an `await`. `Lifecycle.op` (async; serialises create, end,
-`add_device` and delete) < a device's join sequence lock <
+`add_device`, `add_script` and delete) < a device's join sequence lock <
 its join status; the live state's lock is a leaf.
 
 **HAL**: state < executor queue; the bus lock covers one

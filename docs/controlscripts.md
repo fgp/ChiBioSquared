@@ -32,6 +32,12 @@ Rhai itself is documented at <https://rhai.rs/book/>.
   experiment.
 * After the join every script is **inactive**: its variables exist (the
   inputs can be set), but it runs nothing and owns nothing.
+* While the reactor runs, more scripts of the experiment's copy can be
+  **added** (`add_script`, design.md 7.4): checked with the running set
+  as at the join, loaded, and inactive like the others after a join; the
+  scripts that run go on. From then on the other scripts can read its
+  variables. It stays for the rest of the experiment (no removal) and is
+  part of every resume.
   The user **activates** and deactivates scripts one by one. Switching a
   controller on or off *is* the activation; the standard scripts have no
   `enabled` input for that.
@@ -1117,7 +1123,7 @@ Notes on Rhai as configured here:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> inactive: reactor joins the experiment
+    [*] --> inactive: reactor joins the experiment, or the script is added
     inactive --> idle: activate
     idle --> in_handler: timer, event or result due
     in_handler --> idle: run returns
@@ -1137,7 +1143,10 @@ cleared by the next successful one or by an activation).
    library (section 2.2), each top level runs, the exports are declared in the store. Every script
    is inactive. Experiment time runs from here. The scripts chosen to be
    switched on at the start are then activated (item 3); the join counts
-   once that is done and committed (section 3.8).
+   once that is done and committed (section 3.8). A script **added** to
+   the running reactor later (design.md 7.4) goes through the same: its
+   file is checked, the set validated with it, its top level run, its
+   exports declared; it is inactive, and the others are not touched.
 2. **Settings.** Inputs and bidirectional variables can be written at any
    time from the join on, also while the script is inactive. A script
    reads its inputs when it uses them, so a change takes effect at the

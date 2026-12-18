@@ -776,6 +776,20 @@ pub trait ReactorControl: Send + Sync {
     /// `Idle`: `Ok`. Another experiment or generation: `InvalidState`.
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()>;
 
+    /// Adds a script to the running reactor (docs/design.md 7.4; the
+    /// manager's `add_script`, which sends it after checking the member and
+    /// the experiment's copy). Only while `Running` (also paused) in
+    /// `experiment` with `generation` (else `InvalidState`). The file is
+    /// read from `<experiment>/scripts/<path>` and checked against its
+    /// SHA-256 as at the join; the script is checked with the running set as
+    /// at the join (a name already attached, a missing `needs`, `own()` and
+    /// `on(updated(..))` of unknown variables: `Script` or
+    /// `InvalidArgument`), compiled, its exports declared. It starts
+    /// **inactive**; nothing else changes: the other scripts go on as they
+    /// are. Then `run/config/<name>` is published (later resumes include
+    /// the script), a `script_added` event, and a commit checkpoint.
+    fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()>;
+
     /// Switches a script on. Only while running and not paused
     /// (`InvalidState`); unknown name → `NotFound`. Runs the script's
     /// `lifecycle(check)` (a refusal is `ControlError::Script` with the

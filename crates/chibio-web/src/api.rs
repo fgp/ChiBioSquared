@@ -14,6 +14,7 @@
 //! | `GET  /reactors/{id}/library` | manager `scripts` (the script library with declarations; the same for every reactor, [`crate::library`]) |
 //! | `POST /reactors/{id}/validate` (`RunConfig`; empty body: the standard set) | manager `validate_config`: against the current experiment's copy, else the library |
 //! | `POST /reactors/{id}/join` (`RunConfig`; empty body: the standard set) | manager `add_device`: add the reactor to the current experiment, all scripts inactive |
+//! | `POST /reactors/{id}/scripts` (`ScriptSpec`: name, path in the experiment's copy) | manager `add_script`: add a script to the running reactor, switched off |
 //! | `POST /reactors/{id}/scripts/{name}/activate`, `/deactivate` | `activate_script`, `deactivate_script` |
 //! | `POST /reactors/{id}/all_off` | `deactivate_all` (urgent lane) |
 //! | `PUT  /reactors/{id}/name` `{"name": s or null}` | manager `set_name` |
@@ -28,6 +29,7 @@
 //! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | manager `history`, every page ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `history` items |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
 //! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
+//! | `GET  /experiments/{folder}/scripts` | the experiment's copy of the library (`experiment_scripts`, without the text), as `/reactors/{id}/library` lists the library: what `POST /reactors/{id}/scripts` can add |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
 //! | `GET  /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | manager `logs` (a `LogQuery`; `wait_ms` its `max_wait`, then on a connection of its own) |
 //!
@@ -66,6 +68,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/reactors/{id}/library", get(library))
         .route("/reactors/{id}/validate", post(validate))
         .route("/reactors/{id}/join", post(join))
+        .route("/reactors/{id}/scripts", post(add_script))
         .route("/reactors/{id}/scripts/{name}/activate", post(activate))
         .route("/reactors/{id}/scripts/{name}/deactivate", post(deactivate))
         .route("/reactors/{id}/all_off", post(all_off))
@@ -85,6 +88,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/experiments/{folder}/history", get(history_range))
         .route("/experiments/{folder}/state", get(experiment_state))
         .route("/experiments/{folder}/data.zip", get(data_zip))
+        .route("/experiments/{folder}/scripts", get(experiment_script_list))
         .route("/experiments/{folder}/scripts/{*path}", get(experiment_script))
         .fallback(|| async { ApiError::not_found("no such endpoint") })
 }
@@ -232,6 +236,11 @@ async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response
 async fn experiment_scripts(s: &AppState, folder: &str) -> ApiResult<Vec<(String, String)>> {
     let files = s.backend.sup().await?.experiment_scripts(Some(folder.to_string()), true).await?;
     Ok(files.into_iter().map(|f| (f.path, f.source.unwrap_or_default())).collect())
+}
+
+async fn experiment_script_list(State(s): S, Path(folder): Path<String>) -> ApiResult<Json<Vec<crate::library::LibraryScript>>> {
+    let info = experiment_info(&s, &folder).await?;
+    Ok(Json(crate::library::experiment_listing(&s.backend, &info.file.folder).await?))
 }
 
 /// One script of an experiment as text (`path` under its `scripts/`), as
@@ -413,6 +422,12 @@ async fn join(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> A
     let device = device_id(&id)?;
     let member = MemberSpec { device, scripts: config.scripts, activate: Vec::new() };
     s.backend.sup().await?.add_device(member).await?;
+    Ok(ok())
+}
+
+async fn add_script(State(s): S, Path(id): Path<String>, Json(script): Json<ScriptSpec>) -> ApiResult<Json<Json_>> {
+    let device = device_id(&id)?;
+    s.backend.sup().await?.add_script(device, script).await?;
     Ok(ok())
 }
 

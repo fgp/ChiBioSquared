@@ -107,11 +107,31 @@ pub fn expired_event(full: &str) -> String {
     format!("{full}:expired")
 }
 
-/// The names the resolver turns into namespaces: the device namespace and
-/// the scripts `names`.
-pub fn namespaces(names: &[String]) -> Arc<HashSet<String>> {
+/// The names the resolver turns into namespaces, shared by the scripts of
+/// one run: the device namespace and the scripts' names. A script added to
+/// the run later ([`Namespaces::add`]) is seen by the others at once.
+#[derive(Clone, Debug, Default)]
+pub struct Namespaces(Arc<std::sync::RwLock<HashSet<String>>>);
+
+impl Namespaces {
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    /// Adds `name`; whether it was new.
+    pub fn add(&self, name: &str) -> bool {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_string())
+    }
+
+    pub fn remove(&self, name: &str) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(name);
+    }
+}
+
+/// The namespaces of a run of the scripts `names`.
+pub fn namespaces(names: &[String]) -> Namespaces {
     let device = std::iter::once(DEVICE_NAMESPACE.to_string());
-    Arc::new(device.chain(names.iter().cloned()).collect())
+    Namespaces(Arc::new(std::sync::RwLock::new(device.chain(names.iter().cloned()).collect())))
 }
 
 /// The internal name of the event "variable `full` has been written".
@@ -221,7 +241,7 @@ pub struct ScriptCtx {
     pub name: String,
     pub owner: Owner,
     pub env: Arc<ScriptEnv>,
-    namespaces: Arc<HashSet<String>>,
+    namespaces: Namespaces,
     loading: AtomicBool,
     pub decl: Mutex<Declarations>,
     pub state: Mutex<StateStore>,
@@ -268,7 +288,7 @@ pub fn var_error(e: &ControlError) -> String {
 }
 
 impl ScriptCtx {
-    fn new(name: &str, env: Arc<ScriptEnv>, namespaces: Arc<HashSet<String>>) -> Self {
+    fn new(name: &str, env: Arc<ScriptEnv>, namespaces: Namespaces) -> Self {
         ScriptCtx {
             name: name.to_string(),
             owner: Owner::Script(name.to_string()),
@@ -1536,7 +1556,7 @@ pub fn load(
     name: &str,
     source: &str,
     env: &Arc<ScriptEnv>,
-    namespaces: &Arc<HashSet<String>>,
+    namespaces: &Namespaces,
 ) -> Result<Compiled, ScriptError> {
     if !chibio_api::data::is_valid_script_name(name) {
         return Err(ScriptError::plain(format!(

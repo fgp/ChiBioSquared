@@ -5,11 +5,13 @@
 // exports of the script, written with PUT /variables/{name}; the backend
 // accepts changes while a script is on or off, so they are allowed anytime
 // (a running script picks them up at its next run).
+// "Add controller" adds a script of the experiment's copy of the library to
+// the running reactor (POST /reactors/{id}/scripts); it starts switched off.
 
-import { html, useState } from '../lib.js';
-import { post, put, describe } from '../api.js';
-import { Action, Badge, Banner, KV, toast, useDraft } from '../ui.js';
-import { val } from '../store.js';
+import { html, useState, useEffect } from '../lib.js';
+import { get, post, put, describe } from '../api.js';
+import { Action, Badge, Banner, Card, KV, toast, useDraft } from '../ui.js';
+import { reactors, val } from '../store.js';
 import { isActive, ScriptBadge } from '../states.js';
 import { href } from '../main.js';
 import { useLibrary } from './setup.js';
@@ -178,8 +180,50 @@ export function ControllerTabs({ r, selected }) {
   </nav>`;
 }
 
+// --- adding a controller -----------------------------------------------------------
+
+/** The scripts of the experiment's copy of the library this reactor does
+ *  not have, to add one (it starts switched off). */
+function AddController({ r, scripts, onClose }) {
+  const [list, setList] = useState(null);
+  const [err, setErr] = useState(null);
+  useEffect(() => {
+    let live = true;
+    get('/experiments/current/scripts').then((l) => live && setList(l), (e) => live && setErr(describe(e)));
+    return () => { live = false; };
+  }, []);
+  const have = new Set(scripts.map((s) => s.name));
+  const candidates = (list || []).filter((l) => !have.has(l.name));
+  const add = async (l) => {
+    await post(`/reactors/${rid(r)}/scripts`, { name: l.name, path: l.path });
+    toast(`${l.title || l.name} added; it is off`, 'ok');
+    onClose();
+    // Select it once the stream shows it (at most a few seconds).
+    for (let i = 0; i < 50 && !(reactors.value[r.id]?.status?.scripts || []).some((s) => s.name === l.name); i++) {
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    location.hash = href('reactor', r.id, 'controllers', l.name);
+  };
+  const item = (l) => html`<div class="su-item ct-add-item">
+    <span><b>${l.title || l.name}</b> <span class="muted su-name">${l.name}</span>
+      ${l.description && html`<span class="su-note">${l.description}</span>`}
+      ${l.needs?.length > 0 && html`<span class="su-note">Needs: ${l.needs.join(', ')}</span>`}
+      ${l.error && html`<span class="su-note su-error">Does not load: ${l.error}</span>`}</span>
+    <${Action} small disabled=${!!l.error} run=${() => add(l)} confirmTitle="Add a controller" ok="Add"
+      confirmText=${`Add ${l.title || l.name} to this reactor? It starts switched off; the other controllers go on as they are. It stays for the rest of the experiment (it can be switched off, not removed).`}>Add<//>
+  </div>`;
+  return html`<${Card} title="Add a controller" actions=${html`<button class="btn small" onClick=${onClose}>Close</button>`}>
+    <p class="muted">The scripts of this experiment (copied from the library when it was created) that this reactor does not have yet.</p>
+    ${err && html`<${Banner} tone="bad">${err}<//>`}
+    ${!list && !err && html`<p class="muted">Loading…</p>`}
+    ${list && candidates.length === 0 && html`<p class="muted">This reactor has every script of the experiment.</p>`}
+    ${candidates.map(item)}
+  <//>`;
+}
+
 export function Controllers({ r, selected }) {
   const { lib } = useLibrary(r); // titles and descriptions; the script name until loaded
+  const [adding, setAdding] = useState(false); // (hooks before any early return)
   if (!r.status) return html`<${Banner} tone="bad">The reactor process does not respond.<//>`;
   if (!r.status.joined) {
     return html`<${Banner} tone="info">This reactor has not been added to the experiment yet.
@@ -194,7 +238,10 @@ export function Controllers({ r, selected }) {
       <${Action} kind="danger" run=${() => post(`/reactors/${rid(r)}/all_off`)} done="All controllers off"
         title="Switch all controllers off and put all outputs in their safe state">All off<//>
       <span class="muted">${anyOn ? 'Switches every controller off and the outputs to their safe state.' : 'Nothing is on.'}</span>
+      <button class="btn ct-add" disabled=${adding} onClick=${() => setAdding(true)}
+        title="Add a script of this experiment to this reactor">Add controller</button>
     </div>
+    ${adding && html`<${AddController} r=${r} scripts=${scripts} onClose=${() => setAdding(false)} />`}
     ${current ? html`<${Panel} key=${current.name} r=${r} s=${current} lib=${byName[current.name]} />`
       : html`<p class="muted">No controllers attached.</p>`}
   </div>`;

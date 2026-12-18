@@ -113,6 +113,15 @@ Open: what happens to the dependents when a needed script is switched off
 later (switch them off as well, or refuse), and whether "All off" and a
 resume need an order. (User, 2026-12-18.)
 
+### Removing a script during an experiment
+`add_script` adds a script to a running reactor (design.md 7.4); there is
+no removal: a script once added stays, and can only be switched off. A
+`remove_script` would take only an inactive script, drop its exports and
+its `run/config` key. Not wanted for now (user, 2026-12-18). Also left
+out: adding a library script that was added after the experiment was
+created (the manager would copy the new file into the experiment's
+`scripts/`).
+
 ### Events in the records
 Named events between scripts and timed-action completions are not written
 to the records (`crates/chibio-control/src/runtime/host.rs`), so

@@ -77,6 +77,14 @@ async fn the_experiment_flow() {
     // retries; the call itself is accepted).
     let (st, v) = s.post(&format!("/api/v2/reactors/{A}/join"), None).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    // The experiment's copy of the library, and adding one of its scripts
+    // (refused: the fake reactor has not joined).
+    let (st, scripts) = s.get("/api/v2/experiments/current/scripts").await;
+    assert_eq!(st, StatusCode::OK, "{scripts}");
+    let zz = scripts.as_array().unwrap().iter().find(|l| l["name"] == "zigzag").unwrap_or_else(|| panic!("{scripts}"));
+    assert_eq!(zz["path"], "std/zigzag.rhai");
+    let (st, e) = s.post(&format!("/api/v2/reactors/{A}/scripts"), Some(json!({"name": "zigzag", "path": "std/zigzag.rhai"}))).await;
+    assert_eq!((st.is_client_error(), e["error"]["kind"].as_str()), (true, Some("invalid_state")), "{st} {e}");
     let (st, _) = s.put(&format!("/api/v2/reactors/{A}/name"), json!({"name": "left"})).await;
     assert_eq!(st, StatusCode::OK);
     let (st, n) = s.put("/api/v2/experiments/current/notes", json!({"notes": "hello"})).await;

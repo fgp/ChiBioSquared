@@ -656,8 +656,8 @@ fn tables_expand_again_in_another_crate() {
     assert_eq!(hal_names::NAMES.len(), 26);
     assert!(hal_names::NAMES.contains(&(14, "set_outputs")) && hal_names::NAMES.contains(&(44, "sim_snapshot")));
     assert!(hal_names::NAMES.contains(&(4, "hal_info")));
-    assert_eq!(reactor_names::NAMES.len(), 14);
-    assert!(reactor_names::NAMES.contains(&(30, "measure")));
+    assert_eq!(reactor_names::NAMES.len(), 15);
+    assert!(reactor_names::NAMES.contains(&(30, "measure")) && reactor_names::NAMES.contains(&(31, "add_script")));
     for row in [(4, "lifecycle_state"), (10, "set_value"), (20, "join"), (27, "resume"), (28, "run"), (29, "stop")] {
         assert!(reactor_names::NAMES.contains(&row), "{row:?}");
     }

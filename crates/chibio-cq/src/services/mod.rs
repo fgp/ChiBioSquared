@@ -50,7 +50,7 @@ pub mod prelude {
     pub use chibio_api::control::{
         ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
         ExportResult, JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
-        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo,
+        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo, ScriptRow,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
@@ -188,6 +188,9 @@ macro_rules! reactor_methods {
             /// (keeps its own deadline check while it waits for the
             /// lifecycle lock).
             20 join(request: JoinRequest) -> () [Lane(lifecycle), always, DEFAULT];
+            /// Manager: adds a script to the running reactor, inactive
+            /// (reads, checks and compiles it like `join`).
+            31 add_script(experiment: String, generation: u64, script: ScriptRow) -> () [Lane(lifecycle), always, DEFAULT];
             /// Switches a script on.
             22 activate_script(name: String) -> () [Lane(lifecycle), always, DEFAULT];
             /// Switches a script off.

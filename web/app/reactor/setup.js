@@ -112,7 +112,7 @@ function AddForm({ r }) {
   const add = async () => {
     const ok = await confirm('Add to the experiment',
       `Add ${r.entry?.slot || 'this reactor'} to the experiment "${experiment.value.name}" with: ${config.scripts.map((s) => s.name).join(', ')}. ` +
-      'This is done once per experiment: the set of controllers cannot be changed afterwards. All of them start switched off.',
+      'This is done once per experiment. More controllers can be added later on the Controllers tab, none removed. All of them start switched off.',
       { ok: 'Add to experiment' });
     if (!ok) return;
     await post(`/reactors/${encodeURIComponent(r.id)}/join`, config);
@@ -138,8 +138,8 @@ export function Setup({ r }) {
   if (st.joined) {
     const cfg = st.run_config?.scripts || [];
     return html`<${Card} title="Setup of this experiment">
-      <p>This reactor is part of ${exp ? html`the experiment <b>${exp.name}</b>` : 'the experiment'}. The set of controllers is fixed for this experiment.
-        Switch them on and off on the <a href=${href('reactor', r.id, 'controllers')}>Controllers</a> tab.</p>
+      <p>This reactor is part of ${exp ? html`the experiment <b>${exp.name}</b>` : 'the experiment'}. Switch the controllers on and off on the
+        <a href=${href('reactor', r.id, 'controllers')}>Controllers</a> tab; more can be added there (none removed).</p>
       <table class="su-table">
         <thead><tr><th>Controller</th><th>Script</th></tr></thead>
         <tbody>${cfg.map((s) => html`<tr><td><b>${s.name}</b></td>

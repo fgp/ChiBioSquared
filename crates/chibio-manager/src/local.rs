@@ -17,7 +17,7 @@ use chibio_api::control::{
     ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
     ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, HistoryCursor, HistoryPage,
     HistoryQuery, LibraryScript, MemberSpec, PingInfo, Presence, QueryResult, RecordPage, RecordQuery, RunConfig,
-    ScriptHash, ScriptInfo, SysConfig,
+    ScriptHash, ScriptInfo, ScriptSpec, SysConfig,
 };
 use chibio_api::ids::DeviceId;
 use chibio_api::logs::{LogPage, LogQuery};
@@ -201,6 +201,10 @@ impl Local {
 
     pub async fn add_device(&self, _d: MonoNs, member: MemberSpec) -> ControlResult<()> {
         self.lifecycle.add_device(member).await
+    }
+
+    pub async fn add_script(&self, _d: MonoNs, device: DeviceId, script: ScriptSpec) -> ControlResult<()> {
+        self.lifecycle.add_script(device, script).await
     }
 
     pub async fn delete_experiment(&self, _d: MonoNs, experiment: String) -> ControlResult<()> {

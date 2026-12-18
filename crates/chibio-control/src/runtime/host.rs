@@ -31,7 +31,7 @@ use chibio_clock::Signal;
 use rhai::{Dynamic, Map};
 
 use chibio_script::engine::{
-    Compiled, Declarations, EventSpec, Lifecycle, ScriptCtx, ScriptError, load, namespaces,
+    Compiled, Declarations, EventSpec, Lifecycle, Namespaces, ScriptCtx, ScriptError, load, namespaces,
     panic_message, updated_event, var_error,
 };
 use chibio_script::inspect::{ScriptInfo, inspect, script_err, sha256_hex};
@@ -189,9 +189,21 @@ struct Monitor {
     stop: AtomicBool,
 }
 
+/// The slots of the current run as the threads see them: a snapshot is
+/// taken where it is needed (each loop of a script thread, each round of
+/// the monitor), so a script added while running (`add`) reaches them. A
+/// leaf lock, held only to clone the snapshot.
+type LiveSlots = Arc<Mutex<Arc<Vec<Arc<Slot>>>>>;
+
+fn snapshot_of(live: &LiveSlots) -> Arc<Vec<Arc<Slot>>> {
+    lock(live).clone()
+}
+
 #[derive(Default)]
 struct Inner {
     loaded: Vec<(ScriptInfo, String)>,
+    /// The namespaces of the current run (shared by its scripts).
+    ns: Namespaces,
     slots: Arc<Vec<Arc<Slot>>>,
     monitor: Option<(Arc<Monitor>, JoinHandle<()>)>,
     running: bool,
@@ -218,7 +230,7 @@ pub struct ScriptHost {
     /// `script_keys` (the real-time coordinator and script threads must
     /// not wait for the lifecycle lane). Always set together with
     /// `Inner.slots`.
-    live: Arc<Mutex<Arc<Vec<Arc<Slot>>>>>,
+    live: LiveSlots,
     /// Tests: fail the n-th (0-based) thread spawn of the next `start`.
     #[cfg(test)]
     pub(super) fail_spawn: Mutex<Option<usize>>,
@@ -227,7 +239,7 @@ pub struct ScriptHost {
 impl ScriptHost {
     pub fn new(env: RuntimeEnv) -> ScriptHost {
         let env = Env::new(env);
-        let live: Arc<Mutex<Arc<Vec<Arc<Slot>>>>> = Arc::default();
+        let live: LiveSlots = Arc::default();
         // Every write of a variable is an event (`on(updated(..))`). The
         // hook lives as long as the store: weak references.
         let (e, l) = (Arc::downgrade(&env), Arc::downgrade(&live));
@@ -274,7 +286,7 @@ impl ScriptHost {
     fn compile_all(
         &self,
         scripts: &[(String, String)],
-    ) -> ControlResult<Vec<(ScriptInfo, Compiled)>> {
+    ) -> ControlResult<(Vec<(ScriptInfo, Compiled)>, Namespaces)> {
         let names: Vec<String> = scripts.iter().map(|(n, _)| n.clone()).collect();
         let ns = namespaces(&names);
         let mut out: Vec<(ScriptInfo, Compiled)> = Vec::new();
@@ -290,14 +302,22 @@ impl ScriptHost {
             };
             out.push((info, c));
         }
+        let infos: Vec<&ScriptInfo> = out.iter().map(|(i, _)| i).collect();
+        self.check_set(&infos, &names)?;
+        Ok((out, ns))
+    }
+
+    /// The checks of a set of scripts (`names`, their `infos`) that need
+    /// the others' declarations.
+    fn check_set(&self, infos: &[&ScriptInfo], names: &[String]) -> ControlResult<()> {
         // The variables of `on(updated(..))` must exist.
-        for (info, _) in &out {
+        for info in infos {
             for (spec, _) in &info.decl.events {
                 let EventSpec::Event(e) = spec else { continue };
                 let Some(var) = e.strip_suffix(":updated") else { continue };
-                let declared = out
+                let declared = infos
                     .iter()
-                    .any(|(i, _)| i.decl.vars.iter().any(|v| v.name.as_str() == var));
+                    .any(|i| i.decl.vars.iter().any(|v| v.name.as_str() == var));
                 let script = names.iter().any(|n| var.split_once('.').is_some_and(|(ns, _)| ns == n));
                 let unknown = || matches!(self.env.store.get(var), Err(ControlError::UnknownVariable { .. }));
                 if !declared && (script || unknown()) {
@@ -309,9 +329,9 @@ impl ScriptHost {
             }
         }
         // So must the variables of other scripts that a script owns.
-        for (info, _) in &out {
+        for info in infos {
             for var in info.decl.owns.iter().filter(|o| o.contains('.')) {
-                let mut vars = out.iter().flat_map(|(i, _)| &i.decl.vars);
+                let mut vars = infos.iter().flat_map(|i| &i.decl.vars);
                 match vars.find(|v| v.name.as_str() == var) {
                     Some(v) if v.kind == VarKind::Bidirectional => {}
                     Some(_) => {
@@ -323,7 +343,7 @@ impl ScriptHost {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Loads every script (top level), without side effects. Ownership
@@ -331,6 +351,7 @@ impl ScriptHost {
     pub fn validate(&self, scripts: &[(String, String)]) -> ControlResult<Vec<ScriptInfo>> {
         Ok(self
             .compile_all(scripts)?
+            .0
             .into_iter()
             .map(|(i, _)| i)
             .collect())
@@ -368,6 +389,80 @@ impl ScriptHost {
         lock(&self.inner).loaded.iter().map(|(i, _)| i.clone()).collect()
     }
 
+    /// The loaded scripts' sources, by name.
+    pub fn sources(&self) -> BTreeMap<String, String> {
+        lock(&self.inner).loaded.iter().map(|(i, s)| (i.name.clone(), s.clone())).collect()
+    }
+
+    /// Adds a script to the running set (docs/design.md 7.4,
+    /// `add_script`): compiled with the run's namespaces (the other scripts
+    /// see its namespace from now on, as if it had been there at the
+    /// start), checked with the others as at `start` (`on(updated(..))`
+    /// and `own()` of unknown variables), its exports declared, and a slot
+    /// added, **inactive** (its `state` at the defaults, no thread, no
+    /// ownership). Nothing else changes: the other scripts go on. Only
+    /// while running (`InvalidState`); a name loaded already is refused
+    /// (`Script`). The caller checks the set as at the join first
+    /// (`needs`, events).
+    pub fn add(&self, name: &str, src: &str) -> ControlResult<ScriptInfo> {
+        let _op = lock(&self.op);
+        let (ns, mut infos) = {
+            let g = lock(&self.inner);
+            if !g.running {
+                return Err(ControlError::InvalidState {
+                    message: "the scripts are not started (the reactor has not joined)".into(),
+                });
+            }
+            if g.loaded.iter().any(|(i, _)| i.name == name) {
+                return Err(script_err(name, "attached already"));
+            }
+            (g.ns.clone(), g.loaded.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>())
+        };
+        // Compiled without the host's locks (as at `start`).
+        let fresh = ns.add(name);
+        let undo = |e: ControlError| {
+            if fresh {
+                ns.remove(name);
+            }
+            e
+        };
+        let c = load(name, src, &self.env.script, &ns).map_err(|e| undo(script_err(name, e)))?;
+        let info = ScriptInfo { name: name.to_string(), sha256: sha256_hex(src), decl: c.decl.clone() };
+        infos.push(info.clone());
+        let names: Vec<String> = infos.iter().map(|i| i.name.clone()).collect();
+        let refs: Vec<&ScriptInfo> = infos.iter().collect();
+        self.check_set(&refs, &names).map_err(undo)?;
+        let store = &self.env.store;
+        store.remove_namespace(name).map_err(|e| undo(script_err(name, e)))?;
+        store
+            .declare_many(info.decl.vars.clone())
+            .map_err(|e| undo(script_err(name, var_error(&e))))?;
+        lock(&c.ctx.state).reset_session();
+        let slot = Arc::new(Slot {
+            rt: chibio_cq::rt::Throttle::new(format!("script:{name}")),
+            info: info.clone(),
+            ctx: c.ctx.clone(),
+            timers: Mutex::new(Timers::default()),
+            phase: Mutex::new(Phase::Waiting(None)),
+            status: Mutex::new(SlotStatus { state: ScriptState::Inactive, last_run: None, last_error: None }),
+            active: AtomicBool::new(false),
+            switched_on: AtomicBool::new(false),
+            compiled: Mutex::new(Some(c)),
+            thread: Mutex::new(None),
+        });
+        let mut g = lock(&self.inner);
+        g.declared.insert(name.to_string(), info.decl.vars.clone());
+        g.loaded.push((info.clone(), src.to_string()));
+        let mut all: Vec<Arc<Slot>> = g.slots.iter().cloned().collect();
+        all.push(slot);
+        g.slots = Arc::new(all);
+        *lock(&self.live) = g.slots.clone();
+        if let Some((m, _)) = &g.monitor {
+            m.sig.raise();
+        }
+        Ok(info)
+    }
+
     /// Whether a run is active.
     pub fn is_running(&self) -> bool {
         lock(&self.inner).running
@@ -398,7 +493,7 @@ impl ScriptHost {
             }
             g.loaded.iter().map(|(i, s)| (i.name.clone(), s.clone())).collect()
         };
-        let compiled = self.compile_all(&sources)?;
+        let (compiled, ns) = self.compile_all(&sources)?;
         let restore = opts.restore.clone().unwrap_or_default();
         let env = &self.env;
         let store = &env.store;
@@ -481,13 +576,16 @@ impl ScriptHost {
             stop: AtomicBool::new(false),
         });
         let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
-        let (env2, m2, s2) = (self.env.clone(), monitor.clone(), slots.clone());
+        // (The threads read the slots from `live`, set before they start.)
+        *lock(&self.live) = slots.clone();
+        let (env2, m2, l2) = (self.env.clone(), monitor.clone(), self.live.clone());
         let mh = self
             .spawn_thread("script-monitor".into(), move || {
-                monitor_thread(env2, s2, m2, reg_tx)
+                monitor_thread(env2, l2, m2, reg_tx)
             })
-            .map_err(|e| ControlError::Internal {
-                message: format!("spawning the monitor thread: {e}"),
+            .map_err(|e| {
+                *lock(&self.live) = lock(&self.inner).slots.clone();
+                ControlError::Internal { message: format!("spawning the monitor thread: {e}") }
             })?;
         let _ = reg_rx.recv();
         let mut poller = None;
@@ -495,7 +593,7 @@ impl ScriptHost {
             // Detached: it ends after its current long poll once stopped.
             let (stop, sig) = (Arc::new(AtomicBool::new(false)), Signal::new());
             let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
-            let (env, all, st, sg) = (self.env.clone(), slots.clone(), stop.clone(), sig.clone());
+            let (env, all, st, sg) = (self.env.clone(), self.live.clone(), stop.clone(), sig.clone());
             match std::thread::Builder::new()
                 .name("script-completions".into())
                 .spawn(chibio_cq::logging::inherit(move || completion_thread(env, all, st, sg, reg_tx)))
@@ -510,10 +608,10 @@ impl ScriptHost {
         {
             let mut g = lock(&self.inner);
             g.slots = slots.clone();
+            g.ns = ns;
             g.monitor = Some((monitor.clone(), mh));
             g.poller = poller;
             g.running = true;
-            *lock(&self.live) = slots.clone();
         }
 
         // The active set: ownership first (a claim resets the namespace's
@@ -553,7 +651,7 @@ impl ScriptHost {
         store.restore_saved(&restore.saved);
         for slot in &claimed {
             let t = self.make_timers(slot, restore.timers.get(&slot.info.name), opts.t_exp);
-            if let Err(message) = self.launch(&monitor, &slots, slot, t, false) {
+            if let Err(message) = self.launch(&monitor, slot, t, false) {
                 self.stop_locked();
                 return Err(ControlError::Internal { message });
             }
@@ -614,7 +712,6 @@ impl ScriptHost {
     fn launch(
         &self,
         monitor: &Arc<Monitor>,
-        all: &Arc<Vec<Arc<Slot>>>,
         slot: &Arc<Slot>,
         timers: Timers,
         switch_on: bool,
@@ -634,7 +731,7 @@ impl ScriptHost {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (on_tx, on_rx) = std::sync::mpsc::channel::<Result<(), ScriptError>>();
         let on_tx = switch_on.then_some(on_tx);
-        let (env, sl, all, monitor) = (self.env.clone(), slot.clone(), all.clone(), monitor.clone());
+        let (env, sl, all, monitor) = (self.env.clone(), slot.clone(), self.live.clone(), monitor.clone());
         let name = format!("script:{}", slot.info.name);
         match self.spawn_thread(name, move || script_thread(env, sl, all, monitor, tx, on_tx)) {
             Ok(h) => {
@@ -716,7 +813,7 @@ impl ScriptHost {
     /// `enabled` run.
     pub fn activate(&self, name: &str) -> ControlResult<()> {
         let _op = lock(&self.op);
-        let (slot, monitor, all) = {
+        let (slot, monitor) = {
             let g = lock(&self.inner);
             if !g.running {
                 return Err(ControlError::InvalidState {
@@ -737,7 +834,7 @@ impl ScriptHost {
             let monitor = g.monitor.as_ref().map(|(m, _)| m.clone()).ok_or_else(|| ControlError::Internal {
                 message: "the scripts are not started".into(),
             })?;
-            (slot, monitor, g.slots.clone())
+            (slot, monitor)
         };
         // The old thread may need to end its last run first.
         self.reap(&slot)?;
@@ -747,7 +844,7 @@ impl ScriptHost {
         self.run_check(&slot)?;
         self.claim_for(&slot)?;
         let t = self.make_timers(&slot, None, self.env.timeline.exp_now());
-        let rx = match self.launch(&monitor, &all, &slot, t, true) {
+        let rx = match self.launch(&monitor, &slot, t, true) {
             Ok(rx) => rx,
             Err(message) => {
                 self.env.store.release_all(&slot.ctx.owner);
@@ -1314,7 +1411,7 @@ enum Next {
 fn script_thread(
     env: Arc<Env>,
     slot: Arc<Slot>,
-    all: Arc<Vec<Arc<Slot>>>,
+    live: LiveSlots,
     monitor: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
     switch_on: Option<std::sync::mpsc::Sender<Result<(), ScriptError>>>,
@@ -1329,6 +1426,7 @@ fn script_thread(
     // A switch-on: `lifecycle(enabled)` at once (also while paused: it is
     // part of the switch-on the caller waits for).
     if let Some(tx) = switch_on {
+        let all = snapshot_of(&live);
         let r = match slot.ctx.lifecycle_handler(Lifecycle::Enabled) {
             Some(h) => {
                 let f = lifecycle_fire(&env, &slot, h);
@@ -1355,6 +1453,7 @@ fn script_thread(
     loop {
         slot.set_phase(Phase::Busy(env.clock.now()), &monitor);
         slot.ctx.wake.clear();
+        let all = snapshot_of(&live);
         if slot.ctx.stopped() || !slot.is_active() {
             break;
         }
@@ -1635,7 +1734,7 @@ const POLL_WAIT: Duration = Duration::from_secs(2);
 /// (docs/design.md, "Adapters"): long-polls `wait_events` until stopped.
 fn completion_thread(
     env: Arc<Env>,
-    all: Arc<Vec<Arc<Slot>>>,
+    live: LiveSlots,
     stop: Arc<AtomicBool>,
     sig: Signal,
     registered: std::sync::mpsc::Sender<()>,
@@ -1687,6 +1786,7 @@ fn completion_thread(
                 }
             }
             drop(a);
+            let all = snapshot_of(&live);
             for (p, reason, ran, time) in ended {
                 finish_action(&all, &p, &reason, ran, time);
             }
@@ -1893,7 +1993,7 @@ fn run_handler(
 /// 2026-12-16: a `SIGSTOP` of 30 s or more restarted the reactor).
 fn monitor_thread(
     env: Arc<Env>,
-    slots: Arc<Vec<Arc<Slot>>>,
+    live: LiveSlots,
     m: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
 ) {
@@ -1901,14 +2001,18 @@ fn monitor_thread(
     let _p = env.clock.participant("script-monitor");
     let _ = registered.send(());
     let stall = env.limits.stall;
-    let mut wedged = vec![false; slots.len()];
-    // Per slot: the phase's start time and until when it is given grace.
-    let mut grace: Vec<Option<(chibio_clock::MonoTime, chibio_clock::MonoTime)>> = vec![None; slots.len()];
+    // Per slot (slots are only ever appended): wedged, and the phase's
+    // start time and until when it is given grace.
+    let mut wedged: Vec<bool> = Vec::new();
+    let mut grace: Vec<Option<(chibio_clock::MonoTime, chibio_clock::MonoTime)>> = Vec::new();
     loop {
         m.sig.clear();
         if m.stop.load(Ordering::SeqCst) {
             break;
         }
+        let slots = snapshot_of(&live);
+        wedged.resize(slots.len(), false);
+        grace.resize(slots.len(), None);
         let now = env.clock.now();
         let mut earliest: Option<chibio_clock::MonoTime> = None;
         let mut consider = |t: chibio_clock::MonoTime| {

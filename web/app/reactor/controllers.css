@@ -1,6 +1,8 @@
 /* controllers tab */
 .ct-top { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .ct-top .btn { font-weight: 700; padding: 8px 20px; }
+.ct-top .ct-add { margin-left: auto; font-weight: 400; }
+.ct-add-item { justify-content: space-between; align-items: center; cursor: default; }
 .ct-tabs { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
 .ct-tab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; min-height: 44px; color: var(--text); border-left: 4px solid transparent; }
 .ct-tab + .ct-tab { border-top: 1px solid var(--line); }

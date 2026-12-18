@@ -393,6 +393,12 @@ impl Coordinator {
         self.inner.join(request, Some(by))
     }
 
+    /// [`add_script`](ReactorControl::add_script) with the caller's
+    /// deadline (`None`: none).
+    pub fn add_script_by(&self, experiment: &str, generation: u64, script: ScriptRow, by: Option<Instant>) -> ControlResult<()> {
+        self.inner.add_script(experiment, generation, script, by)
+    }
+
     /// [`resume`](ReactorControl::resume) with the caller's deadline.
     pub fn resume_by(&self, chunk: ResumeChunk, by: Instant) -> ControlResult<()> {
         self.inner.resume(chunk, Some(by))
@@ -985,6 +991,44 @@ impl Inner {
         self.publish_phase(&life, RunState::Idle);
         self.sink.send(Scope::all(), None, false);
         tracing::info!(%experiment, "stopped: idle");
+        Ok(())
+    }
+
+    /// `ReactorControl::add_script`: while running (also paused) in the
+    /// named run. The checks of `join` on the running set plus the new
+    /// script ([`check_add`](Inner::check_add)), then the host adds it
+    /// inactive; the run configuration gets its `run/config/<name>` key, and
+    /// the change is committed (with `sync`, as the join's).
+    pub(crate) fn add_script(
+        &self,
+        experiment: &str,
+        generation: u64,
+        row: ScriptRow,
+        by: Option<Instant>,
+    ) -> ControlResult<()> {
+        let mut life = self.life_by(by)?;
+        let j = Self::matching(&mut life, experiment, generation)?;
+        if !j.running {
+            return Err(ControlError::InvalidState {
+                message: "the reactor is not running yet (loaded): scripts are added to a running reactor".into(),
+            });
+        }
+        let source = self.check_add(j, &row)?;
+        self.host.add(&row.name, &source)?;
+        j.scripts.push(row.clone());
+        self.sink.set_run(Some(RunCtx {
+            experiment: j.experiment.folder.clone(),
+            generation: j.generation as i64,
+            config: j.scripts.iter().map(|r| (r.name.clone(), (r.path.clone(), r.sha256.clone()))).collect(),
+        }));
+        tracing::info!(script = %row.name, path = %row.path, %experiment, "script added (inactive)");
+        self.sink.event(
+            "runtime",
+            events::SCRIPT_ADDED,
+            json!({"script": row.name, "path": row.path, "sha256": row.sha256}),
+        );
+        self.sink.send(Scope::all(), None, false);
+        self.sink.commit(true);
         Ok(())
     }
 

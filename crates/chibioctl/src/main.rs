@@ -45,7 +45,7 @@ mod fault;
 mod fmt;
 mod manual;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -330,6 +330,16 @@ enum ReactorCmd {
         /// A run configuration as JSON (`RunConfig`).
         #[arg(long)]
         config: Option<PathBuf>,
+    },
+    /// Add a script to the reactor while it runs in the experiment
+    /// (switched off; switch it on with `activate`). The script must be in
+    /// the experiment's copy of the library.
+    AddScript {
+        /// Its path as the library lists it (`std/zigzag.rhai`).
+        path: String,
+        /// The script's name; default: the file's stem.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Switch a script on (its options are set before: `reactor set`).
     Activate { script: String },
@@ -1034,6 +1044,18 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             let cfg = cfg.unwrap_or_else(RunConfig::standard);
             ctx.sup()?.add_device(MemberSpec { device: id, scripts: cfg.scripts, activate: Vec::new() })?;
             println!("added; the manager joins it");
+        }
+        ReactorCmd::AddScript { path, name } => {
+            let name = match name {
+                Some(n) => n,
+                None => Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| anyhow!("{path:?}: no file name; give --name"))?
+                    .to_string(),
+            };
+            ctx.sup()?.add_script(id, ScriptSpec { name: name.clone(), path })?;
+            println!("added {name} (switched off)");
         }
         ReactorCmd::Activate { script } => {
             ctx.reactor(device)?.activate_script(&script)?;

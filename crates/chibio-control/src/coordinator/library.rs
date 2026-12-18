@@ -9,7 +9,7 @@ use std::path::Path;
 use chibio_api::control::{ControlError, ControlResult, JoinRequest, RunConfig, ScriptRow, ScriptSpec};
 use chibio_script::check;
 
-use super::Inner;
+use super::{Inner, Joined};
 
 impl Inner {
     /// The checks of `join`: each script's row and source, or the error that
@@ -46,5 +46,51 @@ impl Inner {
             return Err(e);
         }
         Ok(checked.sources)
+    }
+
+    /// The checks of `add_script`: the script's file as at the join (from
+    /// the experiment's copy, against its SHA-256), and the set of the
+    /// running scripts plus this one analysed as at the join (a name
+    /// attached already, a missing `needs`, ...). The running scripts'
+    /// sources are the host's (checked at their join). The new script's
+    /// source, or the error that refuses it.
+    pub(super) fn check_add(&self, j: &Joined, row: &ScriptRow) -> ControlResult<String> {
+        if j.scripts.iter().any(|r| r.name == row.name) {
+            return Err(ControlError::Script {
+                script: row.name.clone(),
+                message: format!("a script named {} is attached already", row.name),
+            });
+        }
+        let dir = Path::new(&j.experiment.path).join("scripts");
+        let running = self.host.sources();
+        let mut config = RunConfig {
+            scripts: j.scripts.iter().map(|r| ScriptSpec { name: r.name.clone(), path: r.path.clone() }).collect(),
+        };
+        config.scripts.push(ScriptSpec { name: row.name.clone(), path: row.path.clone() });
+        let checked = check::check_config(
+            &config,
+            |spec| {
+                if spec.name == row.name {
+                    let source = chibio_script::library::read_script(&dir, &row.path, &row.sha256)
+                        .map_err(|message| ControlError::Script { script: row.name.clone(), message })?;
+                    return Ok((row.clone(), source));
+                }
+                let r = j.scripts.iter().find(|r| r.name == spec.name).cloned().expect("made from the rows");
+                let source = running.get(&spec.name).cloned().ok_or_else(|| ControlError::Internal {
+                    message: format!("script '{}' is not loaded", spec.name),
+                })?;
+                Ok((r, source))
+            },
+            |name, src, others| self.host.inspect(name, src, others),
+        );
+        if let Some(e) = checked.refusal() {
+            return Err(e);
+        }
+        checked
+            .sources
+            .into_iter()
+            .find(|(r, _)| r.name == row.name)
+            .map(|(_, s)| s)
+            .ok_or_else(|| ControlError::Internal { message: "the new script is missing from the check".into() })
     }
 }

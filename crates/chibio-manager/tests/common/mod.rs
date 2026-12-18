@@ -771,6 +771,9 @@ impl ReactorControl for FakeReactorControl {
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
         self.beh.enter(format!("stop {experiment} {generation}"))
     }
+    fn add_script(&self, experiment: &str, generation: u64, script: chibio_api::control::ScriptRow) -> ControlResult<()> {
+        self.beh.enter(format!("add_script {experiment} {generation} {}", script.name))
+    }
     fn activate_script(&self, name: &str) -> ControlResult<()> {
         self.beh.enter(format!("activate_script {name}"))
     }

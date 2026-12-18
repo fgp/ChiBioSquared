@@ -234,11 +234,11 @@ Open the reactor on the Reactors page, then **Setup**.
   warnings (for example two scripts that drive the same output: only one of
   them can be on at a time) are shown but do not block.
 * **Add to experiment** asks for confirmation. This is done once per
-  experiment and the set of controllers cannot be changed afterwards. All
-  start switched off, and the page moves on to the Controllers
-  tab.
+  experiment. More controllers can be added later on the Controllers tab
+  (section 2.7), none removed. All start switched off, and the page moves
+  on to the Controllers tab.
 
-After joining, the Setup tab shows the fixed list of controllers and the script
+After joining, the Setup tab shows the reactor's controllers and the script
 of each.
 
 *Rename.* The **Rename** button in the reactor's header sets a readable name
@@ -286,6 +286,19 @@ panel has:
 * *measured values* as a read-only table (for example "At target" for the
   thermostat),
 * an **Advanced** section for rarely changed options.
+
+*Adding a controller.* **Add controller** (top right) lists the scripts of
+the experiment that this reactor does not have yet: the copy of the script
+library made when the experiment was created (scripts added to the library
+later are not offered). **Add** asks for confirmation; the controller is
+added switched off and selected, and the controllers that are on go on as
+they are. Set its options, then switch it on. The backend checks it with
+the reactor's other controllers as when the reactor was added: if it needs
+a controller the reactor does not have, it is refused with that message.
+A controller once added stays for the rest of the experiment (switch it
+off if you don't need it; it cannot be removed), also after a restart of
+the reactor. From the command line: `chibioctl reactor <id> add-script
+std/zigzag.rhai`.
 
 The state badge shows the script's state: `inactive` (off) or `on` (its
 tooltip says whether it is waiting for its next event or running a
@@ -526,6 +539,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `status` | Lifecycle phase and the reactor's `status/` values: HAL state, heater lock, scripts with state and last error, alerts | `chibioctl reactor M0 status` |
 | `vars [--all] [--prefix P]` | Variables with value, unit, kind and owner | `chibioctl reactor M0 vars --prefix od` |
 | `join [--std] [--script NAME=PATH] [--config FILE]` | Add the reactor to the current experiment (the system then starts it). Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `PATH` names a script of the experiment's copy of the script directory (`std/od.rhai`, section 4.1) | `chibioctl reactor M0 join --std` |
+| `add-script PATH [--name NAME]` | Add a controller to the reactor while it runs in the experiment, switched off (section 2.7). `PATH` names a script of the experiment's copy (`std/zigzag.rhai`); the name is the file's stem unless given | `chibioctl reactor M0 add-script std/zigzag.rhai` |
 | `set NAME VALUE` | Change one of a controller's options; the value `true` presses one of its buttons (`set od.calibrate true`) | `chibioctl reactor M0 set turbidostat.target 0.6` |
 | `activate SCRIPT` / `deactivate SCRIPT` | Switch a controller on or off | `chibioctl reactor M0 activate thermostat` |
 | `all-off` | Switch every controller off | `chibioctl reactor M0 all-off` |

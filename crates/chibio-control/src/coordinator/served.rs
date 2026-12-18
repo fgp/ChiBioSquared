@@ -94,6 +94,10 @@ impl Ops for Served {
     fn stop(&self, call: Call<wire::stop::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.0.stop(&a.experiment, a.generation))
     }
+    fn add_script(&self, call: Call<wire::add_script::Request>, reply: R<()>) {
+        let by = call.deadline_instant();
+        answer_sync(call, reply, |a| self.0.add_script_by(&a.experiment, a.generation, a.script, by))
+    }
     fn activate_script(&self, call: Call<wire::activate_script::Request>, reply: R<()>) {
         // (Takes ownership and starts a thread: quick, so no deadline of
         // its own.)

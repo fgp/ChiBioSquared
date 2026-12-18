@@ -34,7 +34,7 @@
 
 use chibio_api::control::{
     ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
-    HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, SysConfig,
+    HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, ScriptSpec, SysConfig,
 };
 use chibio_api::logs::{LogPage, LogQuery};
 use chibio_api::stream::Entry;
@@ -78,6 +78,9 @@ macro_rules! tarpc_rows {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
     (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal stop $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
+        $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
+    };
+    (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal add_script $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
         $crate::api::tarpc_rows!(@m reactor $h $acc $($rest)*);
     };
     (@m reactor $h:tt $acc:tt $(#[$mm:meta])* $id:literal lifecycle_state $args:tt -> $out:ty [$($at:tt)*]; $($rest:tt)*) => {
@@ -292,6 +295,11 @@ chibio_cq::supervisor_methods!(
             /// Adds a device to the current experiment, then joins it; a
             /// member already is refused (`InvalidState`).
             add_device(member: MemberSpec) -> () [Local, always, DEFAULT]
+        }
+        local {
+            /// Adds a script of the experiment's copy of the library to a
+            /// member's running reactor, switched off (design.md 7.4).
+            add_script(device: DeviceId, script: ScriptSpec) -> () [Local, always, DEFAULT]
         }
         local {
             /// Deletes an experiment's folder; not the current one.

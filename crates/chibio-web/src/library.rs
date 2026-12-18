@@ -41,3 +41,25 @@ pub async fn listing(backend: &Backend) -> ControlResult<Vec<LibraryScript>> {
         })
         .collect())
 }
+
+/// The scripts of an experiment's copy of the library (the manager's
+/// `experiment_scripts`, without the sources), as [`listing`] has them;
+/// the name is the file's stem, as for the library. What
+/// `POST /reactors/{id}/scripts` can add during the experiment.
+pub async fn experiment_listing(backend: &Backend, folder: &str) -> ControlResult<Vec<LibraryScript>> {
+    let files = backend.sup().await?.experiment_scripts(Some(folder.to_string()), false).await?;
+    Ok(files
+        .into_iter()
+        .map(|f| LibraryScript {
+            name: std::path::Path::new(&f.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: f.path,
+            title: f.info.title,
+            description: f.info.description,
+            standard: f.info.standard,
+            needs: f.info.needs,
+            owns: f.info.owns,
+            exports: f.info.exports,
+            error: f.info.error,
+        })
+        .collect())
+}

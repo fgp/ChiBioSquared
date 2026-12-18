@@ -89,6 +89,9 @@ pub mod events {
     pub const JOINED: &str = "joined";
     /// A script was switched on (`data`: script, by: "user").
     pub const SCRIPT_ACTIVATED: &str = "script_activated";
+    /// A script was added to the running reactor (`add_script`; `data`:
+    /// script, path, sha256). It starts switched off.
+    pub const SCRIPT_ADDED: &str = "script_added";
     /// A script was switched off (`data`: script, by: "user" | "self" |
     /// "resume" (not re-activated after a restart: a resource is taken) |
     /// "experiment_end").
