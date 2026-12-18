@@ -60,6 +60,9 @@ fn base(name: &str) -> Scenario {
         .scripts(std_and(&[("lamp", LAMP)]))
         .initial_temp(30.0)
         .set("thermostat.target", 30.0)
+        // The legacy stirring level (the default is 0.9): the IN2/IN3 checks
+        // tell the cycle's stirring apart from a manual 0.9 by it.
+        .set("chemostat.stir_level", 0.5)
         .calibrated()
         .od(0.6)
 }
