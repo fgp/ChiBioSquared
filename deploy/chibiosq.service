@@ -34,15 +34,12 @@
 #   Needed with v1 too: without delegation systemd (re)starting or
 #   re-realizing the unit migrates all its processes back into the
 #   service's own cgroup in every v1 hierarchy, out of their limits.
-# * Conflicts=chibio-legacy.service: the legacy stack and this one must never drive
-#   the I2C bus at the same time (starting one stops the other).
 # * Configuration: /etc/default/chibiosq (optional; example in
 #   deploy/chibiosq.default) overrides the defaults set with Environment=
 #   below. Both units read it.
 [Unit]
 Description=Chi.Bio control stack (supervisor, HAL, datalogger, reactors, manager)
-Conflicts=chibio-legacy.service
-After=network.target chibio-legacy.service
+After=network.target
 
 [Service]
 Type=simple

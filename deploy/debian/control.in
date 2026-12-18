@@ -15,5 +15,5 @@ Description: Chi.Bio OS: control software for Chi.Bio bioreactors
  and the command-line tool chibioctl.
  .
  Experiment data lives in /var/lib/chibiosq and is kept when the package
- is removed or purged. The legacy Chi.Bio software (chibio-legacy.service)
- must not run at the same time; the units conflict with it.
+ is removed or purged. Only one program may drive the I2C bus: the HAL
+ refuses to start while another Chi.Bio stack is running.

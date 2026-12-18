@@ -2506,7 +2506,7 @@ confirms.
 | A script loops for ever or grows without bound | operation and size limits (8); the reactor process's memory limit (a memory cgroup limit, set by the supervisor, 6): over it the process is killed and restarted |
 | A script fails halfway through a control step | effects apply only on success (8) |
 | One faulty reactor stops the others | per-slot executors and `Faulted` state (5); one process per reactor (6) |
-| Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL; `Conflicts=chibio-legacy.service` in the systemd units |
+| Two programs drive the I2C bus | hardware lock file and the check for the legacy program in the HAL |
 | Two processes control one reactor | lock file per device; the supervisor never spawns while the old process may live |
 | Wrong timestamps after a boot without network | clock trust (see "Time") |
 | A thread spins at real-time priority (script stuck in a loop, bug, spinning lock) and starves the HAL's safety threads and the watchdog | `RLIMIT_RTTIME` in every real-time process: a script thread paused at 50 ms, the process killed at 1 s (11.6); one priority per process, the HAL's highest; mimalloc (the libc allocator spins) |

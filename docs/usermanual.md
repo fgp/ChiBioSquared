@@ -1133,18 +1133,7 @@ What goes where:
 
 The control stack and the web service are the systemd units
 `chibiosq.service` and `chibiosq-web.service`. Installation enables and
-starts both. The control unit stops the legacy service
-`chibio-legacy.service` when it starts, and the other way round: so that
-installing never stops an experiment of the legacy software, the package
-neither enables nor starts its units while `chibio-legacy` is enabled or
-running, and says so. Switch over when no legacy experiment runs:
-
-```sh
-systemctl disable --now chibio-legacy
-systemctl enable --now chibiosq chibiosq-web
-```
-
-Stopping the
+starts both. Stopping the
 control unit stops its children in order (the manager, then the reactors
 write a final checkpoint, the datalogger writes what still arrives, then
 the HAL switches everything off); allow up to two minutes. Their settings

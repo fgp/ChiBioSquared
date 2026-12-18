@@ -165,8 +165,7 @@ header; in short:
   development tools; `deploy.sh` still deploys them),
   `chibio-script-test`, the fault-campaign tools.
 * Maintainer scripts: postinst creates `/var/lib/chibiosq`, enables and
-  starts the units (not while `chibio-legacy` is enabled or running), and
-  warns about unit files in `/etc/systemd/system/`; prerm stops the units on
+  starts the units, and warns about unit files in `/etc/systemd/system/`; prerm stops the units on
   removal and before an upgrade (a running stack never mixes versions);
   purge removes the configuration but keeps `/var/lib/chibiosq`.
 * xz compression (Debian 10's dpkg cannot read zstd, the default of

@@ -5,8 +5,7 @@
 # its C library (docs/DEVELOPMENT.md, "Building for the device").
 chibiosq: statically-linked-binary [usr/bin/chibioctl]
 chibiosq: statically-linked-binary [usr/lib/chibiosq/*]
-# postinst asks whether the legacy service chibio-legacy is enabled or running
-# (systemctl is-active / is-enabled) so as not to stop its experiment.
+# postinst reloads the unit files it installed (systemctl daemon-reload).
 chibiosq: maintainer-script-calls-systemctl [postinst:*]
 # The units in /lib/systemd/system: the device runs Debian 10, which is not
 # merged-/usr, and its deb-systemd-helper (init-system-helpers 1.56) looks
