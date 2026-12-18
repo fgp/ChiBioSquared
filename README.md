@@ -90,15 +90,7 @@ version apt reports after installing is the one with the `~`.
 It creates the data directory `/var/lib/chibiosq`, and enables and starts
 two systemd services: `chibiosq.service` (the control stack) and
 `chibiosq-web.service` (the web interface, port 5000 by default, so
-`http://chibio.local:5000/`). To avoid interrupting a running experiment of
-the legacy software, it does neither while the legacy service
-`chibio-legacy` is enabled or running, and says so. Switch over when no
-legacy experiment runs:
-
-```sh
-systemctl disable --now chibio-legacy
-systemctl enable --now chibiosq chibiosq-web
-```
+`http://chibio.local:5000/`).
 
 Settings (listen address and port, data and script directories, commit
 interval) go into `/etc/default/chibiosq`. Upgrading (`apt upgrade`, or
