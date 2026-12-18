@@ -97,7 +97,8 @@ jobs:
           gh release upload "$TAG" "$DEB" --clobber
           # How to install it: a note in the release text, once.
           body=$(gh release view "$TAG" --json body -q .body)
-          case "$body" in *"Debian package"*) ;; *)
+          # (Matched by the note's own words: release texts often say "Debian package".)
+          case "$body" in *"Install: apt install ./"*) ;; *)
             gh release edit "$TAG" --notes "$body
 
           Debian package $(basename "$DEB") for the Chi.Bio device (BeagleBone Black, Debian 10, armhf). Install: apt install ./$(basename "$DEB") (docs/usermanual.md, section 8.2)." ;;
@@ -228,7 +229,8 @@ jobs:
           gh release upload "$TAG" "$IMG" "$IMG.sha256" --clobber
           # The image's sources (GPL): a note in the release text, once.
           body=$(gh release view "$TAG" --json body -q .body)
-          case "$body" in *"OS image"*) ;; *)
+          # (Matched by the note's own words: release texts often say "OS image".)
+          case "$body" in *"flashes the eMMC"*) ;; *)
             gh release edit "$TAG" --notes "$body
 
           OS image $(basename "$IMG"): flashes the eMMC of a BeagleBone Black (docs/usermanual.md, section 8.5). Kernel 4.19.94-ti-r61 as in the Chi.Bio OS image of 2021, built by the Chi.Bio project from https://github.com/beagleboard/linux/tree/4.19.94-ti-r61 (per the Chi.Bio forum with the I2C timeout shortened); the sources of the other parts: /usr/share/doc/chibiosq-os/SOURCES in the image." ;;
