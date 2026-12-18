@@ -14,10 +14,9 @@ thermometers.
 
 > **Status:** alpha, under active development; not yet installed on
 > production devices. The current pre-release is
-> [v0.9.0-alpha.2](https://github.com/fgp/ChiBioSquared/releases); the OS
-> image has not yet been booted on real hardware. The original (legacy)
-> Python software, which is what runs on Chi.Bio devices today, is
-> available on the `legacy` branch.
+> [v0.9.0-alpha.2](https://github.com/fgp/ChiBioSquared/releases). The
+> original (legacy) Python software, which is what runs on Chi.Bio devices
+> today, is available on the `legacy` branch.
 
 ## What it does
 
@@ -120,16 +119,6 @@ The details — the full table of installed paths, every setting, logging, and
 removal — are in the user manual,
 [docs/usermanual.md](docs/usermanual.md), section 8.
 
-### From the OS image
-
-A complete SD card image, `chibiosq-os-<version>.img.xz` (about 150 MB), is
-attached to the latest final release: the 2021 Chi.Bio OS image (Debian 10,
-kernel 4.19.94-ti-r61) with the package installed, the web interface on port
-80 and the legacy software removed. It is an eMMC flasher: booting it
-**erases the controller**, so copy your experiments off first. Only final
-releases carry an image; pre-releases have the `.deb` alone. See
-[docs/usermanual.md](docs/usermanual.md), sections 8.5 and 8.6.
-
 ## Trying it out without hardware
 
 You need a Rust toolchain (see [rustup.rs](https://rustup.rs)). On any
@@ -165,11 +154,8 @@ deploy/build-deb.sh                  # -> target/deb/chibiosq_<version>_armhf.de
 deploy/deploy.sh                     # a development deploy over ssh
 ```
 
-The OS image is built in two stages, from a published base image
-(`deploy/build-base.sh`, `deploy/build-image.sh`, checked by
-`deploy/check-image.sh`). All of this, including the toolchain set-up and
-how to run the tests on the device, is in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+All of this, including the toolchain set-up and how to run the tests on the
+device, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## The parts
 
