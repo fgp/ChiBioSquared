@@ -2689,6 +2689,7 @@ How they fit together:
 | `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes and ends wait; the reactors keep running and keep unsent events up to their cap | the supervisor restarts it; its stream starts with `reset` and the manager's clients reload; the reactors' coordinators reconnect and send their whole keyed view again |
 | The database cannot be written (full, I/O error, busy for long) | none | each failed commit's events and history rows are lost and `datalogger/alert/commit` is raised; the datalogger never stops reading its senders: the keyed state stays current in memory, and beyond `MAX_HELD_BYTES` new events and history rows are dropped and counted; the stack keeps running and that time's records are lost, marked by `records_lost` events with their counts and `seq` ranges | the first commit that succeeds writes the current state and the `records_lost` events |
 | Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, after writing the new boot's row of the time base: experiment time continues from the highest stored time (the downtime is not counted); the boot's real time is anchored once the clock is trusted (see "Time") |
+| The stack's real-time threads get no CPU (starved from above: an interrupt storm, a runaway kernel thread) | the HAL stops toggling the reactors' watchdog: every reactor loses power within about 2 s | everything stalls | the starvation watchdog (11.7): after 10–20 s it logs and starts the salvage (which may end an interrupt storm); after 15 s more it syncs and reboots the board; the hardware watchdog resets it at 60 s if even that can't run; then as for a reboot |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
 No known path lets a timeout or a crash leave an output *on*:
@@ -2806,6 +2807,69 @@ guards the hardware.
   - The flash uses the `mq-deadline` I/O scheduler, which ignores I/O
     priorities (`IOSchedulingClass=`, `ionice`).
 
+
+### 11.7 The starvation watchdog
+
+A thread that spins in our own code is caught by the limit (11.6) and
+costs one process. Starvation from *above* the stack is not: on
+2026-12-18 an interrupt storm on the I2C controller (docs/kernel.md §5) ran
+its kernel thread (`SCHED_FIFO` 50) for over half an hour; the HAL, the
+supervisor and the reactors never ran again, the normal processes shared
+the 50 ms a second the kernel's real-time limit leaves them, and only a
+manual reboot ended it. The supervisor therefore reboots the board when the
+stack's real-time threads get no CPU (`chibio-supervisor/src/starvation.rs`):
+
+* **The canary** (`sup-canary`, `SCHED_FIFO` 29, `rt::prio::CANARY`: just
+  below the stack's lowest real-time priority, the reactors' 30) wakes every
+  100 ms, counts and pets the board's hardware watchdog (`/dev/watchdog0`,
+  the SoC's WDT1, timeout 60 s). It runs only when no real-time thread at
+  30 or above wants the CPU. Our own threads block after short pieces of
+  work, and one that doesn't is killed with its process after 1 s, so the
+  canary stops for long only when something above the stack holds the CPU.
+  A new real-time priority below 30 moves the canary below it.
+* **The soft path** (`sup-starvation`, normal priority, nice -20) checks the
+  count every 10 s. It runs even then: the kernel's real-time limit
+  (`sched_rt_runtime_us` 950 000 per 1 s) leaves normal threads 50 ms a
+  second. If the count hasn't moved since the previous check, it logs
+  (the journal without blocking, and `/dev/kmsg`), starts the salvage and
+  waits 15 s; if it still hasn't moved, it appends the time to
+  `<data>/state/starvation-reboots`, calls `sync()` and reboots
+  (`reboot(RB_AUTOBOOT)`, no orderly shutdown: everything else is starved).
+  That starts 25–35 s after the canary's last pet, leaving `sync()` and the
+  reboot at least 25 s before the hardware watchdog. If the canary runs again
+  within the 15 s, the reboot is cancelled (logged).
+* **The salvage** is a separate process, `chibio-supervisor --salvage`
+  (normal priority, nice -20, inherited from the soft path; one at a time).
+  It looks for an interrupt firing more than 20 000 times a second and sets
+  that interrupt's kernel thread just below the canary (FIFO 28). The stack
+  runs again; for the I2C controller the HAL does the rest
+  (docs/hal.md 7.6): its next transfer times out after 32 ms and the
+  driver resets the controller; if the bus still doesn't work, its
+  recoveries, the driver reload after five of them, and the power cycle.
+  The thread's priority is restored when the storm has stopped for 5 s, or
+  after 5 minutes (then the starvation shows again and the watchdog
+  reboots). Without a storm it does nothing.
+* **The hardware watchdog** resets the SoC if the soft path can't run either
+  (a storm in a hard interrupt handler, a hung kernel). The reset doesn't
+  cut power: a write the SD card has begun completes.
+* **Arming:** the canary, the soft path and the salvage run in every
+  supervisor, from its start. The hardware watchdog only with
+  `--watchdog-device`, which only `chibiosq.service` passes
+  (`/dev/watchdog0`): a supervisor that dies leaves an armed watchdog armed,
+  and only systemd's restart (2 s) brings a supervisor that pets it again
+  in time; a supervisor started by hand or by a test would reset the board
+  60 s after a `kill -9`. A clean stop disarms it first thing on SIGTERM
+  (the magic close, `V`), before the stop that systemd may end with
+  SIGKILL. If the device can't be opened, the soft path runs alone
+  (logged).
+* **Boot loops:** if `starvation-reboots` holds 3 reboots within the last
+  hour, the supervisor neither arms the watchdog nor reboots (logged as an
+  error) until the file is removed or a later start finds fewer. A reset by
+  the hardware watchdog alone is not recorded (nothing of ours ran).
+* **Depends on:** the real-time limit staying at the kernel's default
+  (950 000 µs per 1 s), and every process of the stack in the root cpu
+  cgroup (the units turn on no cpu controller, 11.6), so that the limit is
+  one global budget that leaves normal threads their share.
 
 ### Logging
 

@@ -56,7 +56,7 @@ Environment=CHIBIO_SOCKET_DIR=/run/chibio
 Environment=CHIBIO_DATA_DIR=/var/lib/chibiosq
 Environment=CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
 EnvironmentFile=-/etc/default/chibiosq
-ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio
+ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio --watchdog-device /dev/watchdog0
 RuntimeDirectory=chibio
 KillMode=mixed
 KillSignal=SIGTERM

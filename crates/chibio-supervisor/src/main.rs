@@ -22,6 +22,7 @@ mod cgroup;
 mod children;
 mod presence;
 mod publish;
+mod starvation;
 mod supervisor;
 mod trust;
 
@@ -143,6 +144,17 @@ struct Args {
     /// Sim: model the hardware watchdog.
     #[arg(long)]
     sim_watchdog_powers_reactors: bool,
+    /// The board's hardware watchdog for the starvation watchdog to arm
+    /// (design.md 11.7; `chibiosq.service`: `/dev/watchdog0`). Default:
+    /// none, only the soft path: a supervisor killed with SIGKILL leaves an
+    /// armed watchdog armed, and the board resets 60 s later unless a new
+    /// supervisor pets it, which only systemd's restart ensures.
+    #[arg(long)]
+    watchdog_device: Option<PathBuf>,
+    /// Internal: run the starvation watchdog's salvage and exit (started by
+    /// the supervisor itself, design.md 11.7).
+    #[arg(long, hide = true)]
+    salvage: bool,
 }
 
 /// The default memory limit of a reactor process, MiB. Measured
@@ -173,6 +185,11 @@ fn install_signal_handlers() {
 fn main() -> anyhow::Result<()> {
     // First, so that `--help` and `--version` only print.
     let args = Args::parse();
+    if args.salvage {
+        chibio_cq::logging::init("info", &[]);
+        starvation::salvage_main();
+        return Ok(());
+    }
     install_signal_handlers();
     // Non-blocking: a stalled log reader must not stop the supervision.
     chibio_cq::logging::init("info", &[]);
@@ -251,6 +268,11 @@ fn main() -> anyhow::Result<()> {
         "chibio-supervisor starting"
     );
 
+    // Before anything else runs: it watches the CPU, not the stack.
+    let watchdog = starvation::Watchdog::start(
+        starvation::Config::new(args.watchdog_device, &cfg.data_dir),
+        Arc::new(starvation::reboot_now),
+    );
     let sup = Supervisor::new(cfg, SystemClock::shared())?;
     let socket_dir = sup.cfg.socket_dir.clone();
     let builder =
@@ -269,6 +291,9 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     tracing::info!("SIGTERM or SIGINT: shutting down");
+    // First: systemd may SIGKILL a stop that takes too long, and a killed
+    // supervisor would leave the hardware watchdog armed.
+    watchdog.disarm();
 
     sup.shutdown();
     server.shutdown();

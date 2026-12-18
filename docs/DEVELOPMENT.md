@@ -516,6 +516,13 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   systemd unit (`deploy/chibiosq.service`) uses `KillMode=mixed` (SIGTERM
   to the supervisor, which stops its children itself in the reverse start
   order; SIGKILL to what is left after the stop timeout).
+* **The starvation watchdog** (design.md 11.7) runs in every supervisor:
+  if its real-time threads get no CPU for 25–35 s, it reboots the board
+  (as root). The board's hardware watchdog is armed only with
+  `--watchdog-device /dev/watchdog0`, which `chibiosq.service` passes;
+  such a supervisor killed with SIGKILL leaves it armed, and the board
+  resets 60 s later unless systemd's restart pets it again. Don't pass it
+  to a supervisor started by hand or by a test.
 * **SIGTERM/SIGINT:** the manager gets SIGTERM first (10 s), then the
   reactors (final values and a commit checkpoint, runs resume later; 45 s,
   then SIGKILL), then the datalogger (writes what still arrives,

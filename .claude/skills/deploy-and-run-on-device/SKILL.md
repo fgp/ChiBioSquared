@@ -211,6 +211,14 @@ ssh chibio 'systemctl stop chibio-legacy; D=/root/chibio/dev/<branch>; \
   $D/bin/chibio-supervisor --backend real --socket-dir /tmp/chibio \
   --data-dir $D/data --script-dir $D/scripts'
 ```
+**⚠️ The starvation watchdog** (design.md 11.7) runs in every supervisor:
+if the stack's real-time threads get no CPU for 25–35 s, it reboots the
+BeagleBone. `chibiosq.service` also arms the board's hardware watchdog
+(`--watchdog-device /dev/watchdog0`): stopping that service with
+`systemctl stop` disarms it; a `kill -9` of its supervisor leaves it armed
+until systemd's restart. Never pass `--watchdog-device` to a supervisor
+you start by hand: after a `kill -9` the board would reset 60 s later.
+
 Or the HAL alone: `chibio-hal --backend real --socket-dir /tmp/chibio`, with
 `chibio-hal-client` / `chibioctl hal …` against it. Keep socket paths short.
 

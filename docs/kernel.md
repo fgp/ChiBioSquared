@@ -334,8 +334,9 @@ Logs: dmesg and the journal, copied to the dev PC
   that timeout runs in the thread that started the transfer, the HAL's, and the
   irq thread (FIFO 50) never lets it run (FIFO 40). The real-time limit only
   frees CPU for SCHED_OTHER tasks, not for lower real-time ones. Runtime PM,
-  which disables the interrupts after 30 ms idle, never got there either: the
-  HAL's transfer held the controller awake.
+  which would disable the interrupts after 30 ms idle, never steps in: the
+  HAL keeps the controller awake (`power/control` = `on`, docs/hal.md, a
+  workaround for a driver crash).
 
 ### What would need fixing in the driver
 
@@ -356,33 +357,35 @@ Logs: dmesg and the journal, copied to the dev PC
 Any of these needs a rebuilt kernel (§0: tag r61 + the Chi.Bio constants +
 the fix), so it belongs to the OS image work.
 
-### Workarounds from userspace (not built or tested yet)
+### What the stack does about it: the starvation watchdog
 
-1. **Run the irq thread below the HAL.** For example, at start the supervisor
-   (root) sets `irq/38-4819c000` to SCHED_FIFO 35 (`chrt -f -p 35 <pid>`; a
-   runtime setting, no file changes; the kernel sets 50 again only if the
-   driver is re-bound). In a storm the HAL then still runs: its transfer times
-   out after 32 ms and the driver resets the controller, which should end the
-   storm. Costs: the irq thread now waits while the HAL computes (the HAL
-   mostly sleeps, and its transfers wait for that thread anyway), and
-   processes between 35 and 40 would delay I2C; there are none today.
-   Raising the HAL above 50 would do the same, but would also put it above the
-   network and MMC irq threads.
-2. **Reset the controller from userspace.** When the HAL sees the storm
-   (irq 38's count in `/proc/interrupts` rising by more than, say, 10 000 per
-   second) or repeated transfer errors, it closes `/dev/i2c-2` (i2c-dev holds
-   the adapter, so an unbind would wait for it) and writes `4819c000.i2c` to
-   `/sys/bus/platform/drivers/omap_i2c/unbind`, then `bind`. That resets and
-   re-initialises the controller, after which the HAL reopens the bus. It
-   needs 1 to run at all.
-3. **Neither helps while the unplugged reactor holds the bus lines down.**
-   Then the bus recovers only once it is fully disconnected. Until one of the
-   above is built and tested by unplugging a reactor on purpose: stop the
-   stack (or the reactor's own connection to the bus) before unplugging a
-   reactor's power.
-4. **What does not help:** the board's own watchdog (`RuntimeWatchdogSec` is 0;
-   even if enabled, systemd still gets enough of the 5 % to feed it) and
-   `I2C_TIMEOUT` (it does not reach the driver's waits, §0).
+Built into the supervisor (docs/design.md 11.7; not yet tested on the
+device). It does not prevent a storm; it ends the starvation:
+
+1. **A canary at FIFO 29**, just below the stack's lowest real-time
+   priority, pets the SoC's hardware watchdog every 100 ms. Our own spinning
+   threads are killed after 1 s (`RLIMIT_RTTIME`), so a canary that stops for
+   seconds means starvation from above, as in this storm.
+2. **A normal-priority thread** (it gets the 50 ms a second that the
+   real-time limit leaves) sees the canary stalled after 10–20 s, logs, and
+   starts the **salvage**: a separate process that finds the storming
+   interrupt and sets its thread just below the canary. The HAL then runs:
+   its stuck transfer times out after 32 ms and the driver resets the
+   controller, which should end this storm; if the bus still fails, the
+   HAL's own recovery escalates to reloading the driver (unbind/bind; the
+   HAL closes the bus itself, docs/hal.md 7.6) and power cycles.
+3. **If the canary still hasn't run 15 s later**, the thread syncs and
+   reboots; the hardware watchdog resets the board 60 s after the last pet if
+   even that can't run.
+
+Why not simply run the interrupt thread below the HAL all the time: every
+I2C completion would then wait behind all of the HAL's threads (they share
+FIFO 40), a permanent latency cost for a rare failure, and the kernel sets
+50 again whenever the driver is re-bound. The salvage lowers it only during
+a storm.
+
+Until the watchdog is deployed and tested (unplugging a reactor on
+purpose): stop the stack before unplugging a reactor's power.
 
 To find out which bit is stuck next time: read `I2C_IRQSTATUS_RAW`
 (0x4819C024), `I2C_IRQSTATUS` (0x4819C028) and `I2C_IRQENABLE_SET`

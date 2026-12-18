@@ -89,6 +89,11 @@ pub mod prio {
     /// `coordinator`, the lanes but `lifecycle`, `script-completions`,
     /// `script-monitor`, `measure:<script>`, `shutdown`, `release` and the scripts' `script:<name>` threads.
     pub const REACTOR: Sched = Sched::Fifo(30);
+    /// The supervisor's starvation canary (`sup-canary`): just below the
+    /// lowest priority above, so it runs only when no real-time thread of
+    /// the stack, or above it, wants the CPU (design.md 11.7). A new
+    /// priority below [`REACTOR`] moves it below that one.
+    pub const CANARY: Sched = Sched::Fifo(29);
 }
 
 /// Whether the process changes priorities.
