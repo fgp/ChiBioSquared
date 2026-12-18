@@ -32,8 +32,9 @@ function useSparkHistory(r, names) {
 }
 
 /** Tiny inline SVG polyline of variable `name` over the last SPAN_S: its
- *  history, then the live updates after the history's `last_seq`. */
-function Spark({ hist, updates, name, color, now }) {
+ *  history, then the live updates after the history's `last_seq`. The
+ *  y range `range` ([lo, hi], the variable's declared one) is shown at least. */
+function Spark({ hist, updates, name, range, color, now }) {
   const pts = [];
   const s = hist?.series.find((x) => x.name === name);
   for (const p of s?.points || []) if (Number.isFinite(p.mean)) pts.push([p.t_exp, p.mean]);
@@ -47,6 +48,7 @@ function Spark({ hist, updates, name, color, now }) {
   const xs = use.map((p) => p[0]), ys = use.map((p) => p[1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs);
   let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (range) { y0 = Math.min(y0, range[0]); y1 = Math.max(y1, range[1]); }
   if (y1 - y0 < 1e-9) { y0 -= 0.5; y1 += 0.5; }
   const d = use.map(([x, y]) =>
     `${(x1 > x0 ? ((x - x0) / (x1 - x0)) * W : 0).toFixed(1)},${(H - 2 - ((y - y0) / (y1 - y0)) * (H - 4)).toFixed(1)}`).join(' ');
@@ -74,7 +76,7 @@ function ReactorCard({ r }) {
           ${values.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
         </div>
         ${(hist || (r.updates || []).length > 0) && lines.length > 0 && html`<div class="ov-sparks">
-          ${lines.map((m, i) => html`<div key=${m.name}><${Spark} hist=${hist} updates=${r.updates} name=${m.name} now=${tExpNow(r)} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
+          ${lines.map((m, i) => html`<div key=${m.name}><${Spark} hist=${hist} updates=${r.updates} name=${m.name} range=${m.range} now=${tExpNow(r)} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
         </div>`}`}
       ${ctl.length > 0 && html`<div class="row ov-ctl">${ctl.map((c) => html`
         <span class="ov-dot-label" title=${c.lastRunFailed ? ('last run failed: ' + (c.error || '')) : scriptLabel(c.state)}>

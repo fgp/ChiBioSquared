@@ -343,6 +343,10 @@ pub struct VarMeta {
     /// same name share one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plot: Option<String>,
+    /// The y range `[lo, hi]` that its chart shows at least (it grows to
+    /// values outside); without one the chart scales to the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<[f64; 2]>,
     /// One of the few values that sum up the reactor (the overview page, the
     /// top of the dashboard).
     #[serde(default, skip_serializing_if = "is_false")]

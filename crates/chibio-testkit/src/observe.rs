@@ -328,6 +328,7 @@ pub fn vars_from_keys(entries: &[chibio_api::stream::Entry]) -> VarSnapshot {
                 step: m.step,
                 precision: m.precision,
                 plot: m.plot,
+                range: m.range,
                 overview: m.overview,
             },
             value,

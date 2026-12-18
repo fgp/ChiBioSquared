@@ -58,6 +58,7 @@ fn big_entry() -> Entry {
         label: Some("l".repeat(32)),
         group: Some("g".repeat(32)),
         plot: Some("p".repeat(32)),
+        range: Some([f64::MIN, f64::MAX]),
         min: Some(f64::MIN),
         max: Some(f64::MAX),
         step: Some(0.1),

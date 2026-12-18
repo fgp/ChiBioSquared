@@ -415,6 +415,9 @@ pub struct Meta {
     /// The chart that shows the variable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plot: Option<String>,
+    /// The y range its chart shows at least.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<[f64; 2]>,
     /// Inclusive range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
@@ -454,6 +457,7 @@ impl Meta {
             label: None,
             group: None,
             plot: None,
+            range: None,
             min: None,
             max: None,
             step: None,
@@ -485,6 +489,7 @@ impl Meta {
             label: m.label.clone(),
             group: m.group.clone(),
             plot: m.plot.clone(),
+            range: m.range,
             min: m.min,
             max: m.max,
             step: m.step,

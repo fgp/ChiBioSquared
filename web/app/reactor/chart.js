@@ -15,7 +15,9 @@ export function noteSeen(seen, rows) {
 }
 
 /** The charts of the variables `metas`, one per value of the key `plot`:
- *  [{title, unit, series}]. First those with a variable of the overview. */
+ *  [{title, unit, range, series}], `range` the union of the variables'
+ *  declared `range`s (the y range shown at least). First those with a
+ *  variable of the overview. */
 export function chartsOf(metas) {
   const charts = new Map();
   for (const m of metas) {
@@ -24,6 +26,7 @@ export function chartsOf(metas) {
     if (!c) charts.set(m.plot, (c = { title: m.plot, unit: '', first: false, series: [] }));
     c.unit ||= m.unit || '';
     c.first ||= m.overview;
+    if (m.range) c.range = c.range ? [Math.min(c.range[0], m.range[0]), Math.max(c.range[1], m.range[1])] : m.range;
     c.series.push({ name: m.name, label: m.label || m.name, color: COLORS[c.series.length % COLORS.length] });
   }
   return [...charts.values()].sort((a, b) => !!b.first - !!a.first || a.title.localeCompare(b.title));
@@ -49,7 +52,7 @@ function nearestValue(u, si, idx) {
   return b < xs.length && xs[b] - x < x - xs[a] ? b : a;
 }
 
-export function Chart({ title, unit, series, rows, height = 220, xRange, onZoom }) {
+export function Chart({ title, unit, range, series, rows, height = 220, xRange, onZoom }) {
   const el = useRef();
   const plot = useRef();
   const key = series.map((s) => s.name).join('|');
@@ -58,6 +61,7 @@ export function Chart({ title, unit, series, rows, height = 220, xRange, onZoom 
   dataRef.current = data;
   const xr = useRef(xRange);
   xr.current = xRange;
+  const [ylo, yhi] = range || [];
   const zoomCb = useRef(onZoom);
   zoomCb.current = onZoom;
   const [hover, setHover] = useState(null); // {t, values} at the pointer
@@ -68,7 +72,12 @@ export function Chart({ title, unit, series, rows, height = 220, xRange, onZoom 
     const opts = {
       width: Math.max(box.clientWidth, 200),
       height,
-      scales: { x: { time: false, range: (u, mn, mx) => (xr.current ? xr.current : [mn, mx]) } },
+      scales: {
+        x: { time: false, range: (u, mn, mx) => (xr.current ? xr.current : [mn, mx]) },
+        // A declared range is shown at least; values outside widen it.
+        ...(range && { y: { range: (u, mn, mx) => [
+          mn == null ? ylo : Math.min(ylo, mn), mx == null ? yhi : Math.max(yhi, mx)] } }),
+      },
       // Titles only: live values would move them (they are shown below).
       legend: { live: false },
       cursor: {
@@ -111,7 +120,7 @@ export function Chart({ title, unit, series, rows, height = 220, xRange, onZoom 
     });
     ro.observe(box);
     return () => { ro.disconnect(); u.destroy(); plot.current = null; };
-  }, [key, unit, height]);
+  }, [key, unit, height, ylo, yhi]);
 
   const lo = xRange ? xRange[0] : null;
   const hi = xRange ? xRange[1] : null;

@@ -646,6 +646,7 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
             "step",
             "precision",
             "plot",
+            "range",
             "overview",
         ]
         .contains(&k.as_str())
@@ -743,6 +744,21 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
     if plot.is_some() && !matches!(ty, VarType::Float | VarType::Int) {
         return Err(bad("'plot' is only allowed for numbers".into()));
     }
+    let range = match m.get("range") {
+        None => None,
+        Some(r) => {
+            let xs: Option<Vec<f64>> = r.clone().into_typed_array::<Dynamic>().ok().and_then(|a| {
+                a.iter().map(|x| num(x).filter(|x| x.is_finite())).collect()
+            });
+            match xs.as_deref() {
+                Some(&[lo, hi]) if lo < hi => Some([lo, hi]),
+                _ => return Err(bad("'range' must be [lo, hi], two finite numbers with lo < hi".into())),
+            }
+        }
+    };
+    if range.is_some() && !matches!(ty, VarType::Float | VarType::Int) {
+        return Err(bad("'range' is only allowed for numbers".into()));
+    }
     let kind = if event {
         VarKind::Event
     } else {
@@ -779,6 +795,7 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
         step,
         precision,
         plot,
+        range,
         overview: get_bool("overview", false)?,
     })
 }

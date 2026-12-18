@@ -150,6 +150,6 @@ export function Dashboard({ r }) {
     ${hist === null && html`<p class="muted">Loading history…</p>`}
     ${hist !== null && !charts.length && html`<p class="muted">No recorded data in this range. Charts appear when the reactor has recorded samples.</p>`}
     <div class="rp-charts" ref=${(el) => { if (el && el.clientWidth) width.current = el.clientWidth / 2; }}>
-      ${charts.map((c) => html`<${Chart} key=${c.title} title=${c.title} unit=${c.unit} series=${c.series} rows=${rows} xRange=${xRange} onZoom=${onZoom} />`)}
+      ${charts.map((c) => html`<${Chart} key=${c.title} title=${c.title} unit=${c.unit} range=${c.range} series=${c.series} rows=${rows} xRange=${xRange} onZoom=${onZoom} />`)}
     </div>`;
 }

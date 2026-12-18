@@ -253,6 +253,7 @@ pub fn var_snapshot() -> VarSnapshot {
         step: Some(0.5),
         precision: Some(1),
         plot: Some("Temperature".into()),
+        range: None,
         overview: true,
     };
     VarSnapshot {
@@ -304,6 +305,7 @@ pub fn script_info() -> ScriptInfo {
         step: None,
         precision: None,
         plot: None,
+        range: None,
         overview: false,
     };
     ScriptInfo {

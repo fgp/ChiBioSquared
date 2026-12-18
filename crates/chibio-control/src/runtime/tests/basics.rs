@@ -464,7 +464,7 @@ needs(["other", "third"]);
 own(["stir"]);
 export("mode", #{ direction: "input", default: "a", choices: ["a", "b"], label: "Mode", group: "Main" });
 export("gain", #{ direction: "input", default: 3, choices: [1, 3, 5], advanced: true });
-export("x", #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, step: 0.05, precision: 2, unit: "OD", plot: "OD", overview: true });
+export("x", #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, step: 0.05, precision: 2, unit: "OD", plot: "OD", range: [0, 1.5], overview: true });
 export("n", #{ default: 0, label: "Count", group: "Status", advanced: true });
 "##,
         )])
@@ -484,6 +484,7 @@ export("n", #{ default: 0, label: "Count", group: "Status", advanced: true });
     assert!(v("n").advanced);
     assert_eq!((v("x").plot.as_deref(), v("x").overview), (Some("OD"), true));
     assert_eq!((v("n").plot.as_deref(), v("n").overview), (None, false));
+    assert_eq!((v("x").range, v("n").range), (Some([0.0, 1.5]), None));
     h.host.start(StartOptions::default()).unwrap();
     // The store enforces the choices.
     let w = |n: &str, v: Value| h.store.write(n, v, Writer::Api);
@@ -527,6 +528,10 @@ fn bad_presentation_metadata_is_a_load_error() {
         (r#"export("a", #{ direction: "input", default: 1.0, step: 0.0 });"#, "must be positive"),
         (r#"export("a", #{ direction: "input", default: 1.0, precision: 12 });"#, "0..9"),
         (r#"export("a", #{ direction: "input", default: "x", plot: "OD" });"#, "only allowed for numbers"),
+        (r#"export("a", #{ direction: "input", default: "x", range: [0, 1] });"#, "only allowed for numbers"),
+        (r#"export("a", #{ default: 1.0, range: [1, 0] });"#, "'range' must be"),
+        (r#"export("a", #{ default: 1.0, range: [0] });"#, "'range' must be"),
+        (r#"export("a", #{ default: 1.0, range: 1 });"#, "'range' must be"),
         (r#"export("a", #{ type: "button" });"#, "'type' must be"),
         (r#"export("a", #{ type: "event", default: 1.0 });"#, "does not go with an event"),
         (r#"export("a", #{ default: 1.0, direction: "in" });"#, "'direction' must be"),

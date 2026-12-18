@@ -50,6 +50,7 @@ fn export(name: &str, ty: VarType, default: Value, owner: &str) -> VarMeta {
         step: None,
         precision: None,
         plot: None,
+        range: None,
         overview: false,
     }
 }

@@ -48,6 +48,7 @@ fn meta(name: &str, kind: VarKind, ty: VarType, default: Value) -> VarMeta {
         step: None,
         precision: None,
         plot: None,
+        range: None,
         overview: false,
     }
 }
@@ -173,6 +174,7 @@ pub fn standard_vars(safety: &SafetyConfig, dev: &DeviceFacts) -> Vec<VarMeta> {
             record: true,
             label: Some(label.into()),
             plot: Some("Temperature".into()),
+            range: None,
             overview: n == "ir",
             ..sensor(&format!("hw.temp.{n}"), "°C", d)
         });

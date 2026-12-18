@@ -969,7 +969,7 @@ view of 6.10 carries it.
 | `role` | `temperature_setpoint` triggers the set-point cap |
 | `controlled_by` | the script that owns this variable of another script, if any ([controlscripts.md](controlscripts.md), "Ownership") |
 | `owner` | who may write it now: `runtime`, `none`, `script:<name>`, `manual:<session>` |
-| `unit`, `label`, `group`, `description`, `advanced`, `step`, `precision`, `plot`, `overview` | presentation: the UI generates its controls, charts and overview from these |
+| `unit`, `label`, `group`, `description`, `advanced`, `step`, `precision`, `plot`, `range`, `overview` | presentation: the UI generates its controls, charts and overview from these |
 
 | Kind | Examples | Written by |
 |---|---|---|

@@ -89,6 +89,7 @@ function varMeta(name, m) {
     label: m.label,
     group: m.group,
     plot: m.plot,
+    range: m.range,
     advanced: !!m.advanced,
     overview: !!m.overview,
     // The scripts' inputs are what the UI writes (`set_value`).

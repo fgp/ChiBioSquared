@@ -28,7 +28,7 @@ describe(#{ title: "Stirring monitor",
 needs(["chemostat", "od"]);
 own(["chemostat.stir_override"]);        // pulse trains while it holds `chemostat.stirring`
 export("stirring_stuck", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Stirring stuck", group: "Stirring monitor",
-                            plot: "Stirring", overview: true, precision: 2,
+                            plot: "Stirring", range: [0.0, 1.0], overview: true, precision: 2,
                             description: "how much the monitor believes that the stir bar is stuck (0 to 1)" });
 export("detectable", #{ default: 0.0, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
                         description: "how much a stuck reading tells (nats); below about 0.3 the monitor is nearly blind" });

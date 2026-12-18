@@ -161,9 +161,10 @@ time it needs it.
 | `step` | number > 0 | none | step of a numeric input, numbers only |
 | `precision` | int 0..9 | none | decimals shown, numbers only |
 | `plot` | string | none | the Dashboard chart that shows the variable (`"OD"`, `"Pumps"`), numbers only. Variables of the same chart should have the same unit. Only variables with `record: true` are plotted, from their history. The charts `"Temperature"` and `"Heater"` show the device's own values; a script can add its set-point |
+| `range` | `[lo, hi]`, numbers, `lo < hi` | none | the y range that the variable's chart always shows (`[0, 1]` for a probability); values outside widen it. Without one the chart scales to the data. Numbers only. Not `min`/`max`, which limit writes |
 | `overview` | bool | `false` | one of the few values that sum up the reactor: shown on the Overview page and at the top of the Dashboard |
 
-`label`, `group`, `advanced`, `step`, `precision`, `plot` and `overview` do
+`label`, `group`, `advanced`, `step`, `precision`, `plot`, `range` and `overview` do
 not affect the runtime; they exist so that the web UI can build a script's controls from
 its declarations alone. The UI holds no knowledge of a particular script.
 The standard scripts give every export a `label` and a `group`.
