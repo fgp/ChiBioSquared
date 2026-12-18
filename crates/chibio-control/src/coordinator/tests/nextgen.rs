@@ -436,6 +436,45 @@ fn nextgen_chemostat_alone_pumps_at_the_set_rates() {
     r.finish();
 }
 
+/// The chemostat with `pump3_manual` and `pump4_manual`.
+const MANUAL_PUMPS: Set = &[
+    ("thermostat", THERMOSTAT),
+    ("chemostat", include_str!("../../../../../scripts/std/chemostat.rhai")),
+    ("pump3_manual", include_str!("../../../../../scripts/std/pump3_manual.rhai")),
+    ("pump4_manual", include_str!("../../../../../scripts/std/pump4_manual.rhai")),
+];
+
+/// Pumps 3 and 4 run for their set times in every cycle, starting together
+/// with the chemostat's pumps; at 0 s they stay off.
+#[test]
+fn manual_pumps_run_their_time_per_cycle_with_the_chemostat() {
+    let r = Run::new(MANUAL_PUMPS, 0.5, 0.0);
+    let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
+    r.rig.run_for(120.0);
+    assert_eq!((on(PumpId::P3), on(PumpId::P4)), (0.0, 0.0));
+    for (name, v) in [("chemostat.pump1_rate", 4.8), ("chemostat.pump2_rate", 36.0), ("pump3_manual.on_time", 5.0), ("pump4_manual.on_time", 2.0)] {
+        r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
+    }
+    // The first pumping after the change: pump 3 starts with pump 2.
+    let (p2, p3) = (on(PumpId::P2), on(PumpId::P3));
+    while on(PumpId::P2) == p2 {
+        r.rig.run_for(1.0);
+    }
+    r.rig.run_for(2.0);
+    assert!(on(PumpId::P3) > p3, "pump 3 did not start with pump 2");
+    let (p3, p4) = (on(PumpId::P3), on(PumpId::P4));
+    r.rig.run_for(10.0 * 60.0);
+    let (d3, d4) = (on(PumpId::P3) - p3, on(PumpId::P4) - p4);
+    eprintln!("manual pumps, 10 min: pump 3 {d3:.1} s, pump 4 {d4:.1} s");
+    assert!((d3 - 50.0).abs() < 6.0 && (d4 - 20.0).abs() < 3.0, "{d3} s, {d4} s");
+    r.set("pump3_manual.on_time", Value::Float(0.0));
+    r.rig.run_for(70.0);
+    let p3 = on(PumpId::P3);
+    r.rig.run_for(5.0 * 60.0);
+    assert_eq!(on(PumpId::P3), p3, "pump 3 ran at 0 s");
+    r.finish();
+}
+
 /// A waste pump rate too low for the medium pump rate is raised, with one warning.
 #[test]
 fn nextgen_chemostat_raises_a_low_waste_rate() {

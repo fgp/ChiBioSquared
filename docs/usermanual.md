@@ -639,6 +639,7 @@ first: a file of your own with the same path as a shipped one is not used
 | `std/zigzag.rhai` | Zigzag (standard set) |
 | `std/fluorescence.rhai` | Fluorescence (standard set) |
 | `std/legacy_control.rhai` | Legacy control |
+| `std/pump3_manual.rhai`, `std/pump4_manual.rhai` | Pump 3 (manual), Pump 4 (manual) |
 
 To add a script of your own, copy a `.rhai` file anywhere under the user
 script directory, for example `<data directory>/scripts/mine/pulse.rhai`. The file
@@ -689,6 +690,13 @@ being measured or stirred. How this is ensured is in
 | Flow rate when pumping | What a pump delivers while it runs (default 4 ml/s). To measure it, run a pump from the Manual tab for a known time into a measuring cylinder. |
 | Idle stirring level (Advanced) | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
 | Stirring override (Advanced) | Used by the stirring monitor to pulse the stirrer; −1 (off) otherwise. It has an effect only while the monitor measures. |
+
+**Pumps 3 and 4.** The controllers *Pump 3 (manual)* and *Pump 4 (manual)*
+(under *More controllers*; they need the chemostat) run their pump for a fixed
+time in every cycle, starting together with pumps 1 and 2. Their one setting,
+*On time per cycle*, is in seconds (0, the default: the pump stays off; at
+most 300). At the default flow of 4 ml/s, 1 s per one-minute cycle is about
+4 ml/min.
 
 ### 4.4 OD
 

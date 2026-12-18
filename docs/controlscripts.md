@@ -1520,6 +1520,7 @@ flowchart LR
 | `zigzag` | | `od`, `turbidostat` | `turbidostat.od_updated` |
 | `fluorescence` | | `chemostat` | `chemostat.settled` |
 | `stirring_monitor` (not standard) | | `chemostat`, `od` | `chemostat.stirring`, `chemostat.settled`, updates of `od.spread` |
+| `pump3_manual`, `pump4_manual` (not standard) | `pump3`, `pump4` | `chemostat` | `chemostat.pumping` |
 
 A normal experiment: the user sets `thermostat.target`, fills the vial with
 medium, activates `thermostat`, `chemostat` and `od`, and presses `od`'s
@@ -1576,7 +1577,7 @@ measure the stirred culture hold it, and the stirrer does not stop while it is
 held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
 pumps start: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
-for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
+for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. As they start, the script emits the event `chemostat.pumping` (every cycle, also when neither pump runs), for scripts that run pumps 3 and 4 at the same time (section 10.7b). When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
 dropped (`clear_events`, section 3.7). While a script still holds the
 condition when the next cycle should begin, that begins a minute later.
 
@@ -1787,6 +1788,20 @@ reading (OD, LED C), with d = ln(reading) − ln(settled reference):
 
 The dark reading is taken with whatever light is on; with an LED kept on by
 another script the scatter is wrong.
+
+### 10.7b `pump3_manual` and `pump4_manual`
+
+Run pump 3 (or 4) for a fixed time in every chemostat cycle, starting
+together with the chemostat's pumps (its event `chemostat.pumping`). Not in
+the standard set; each needs `chemostat` and owns its pump.
+
+| Variable | Kind | Default | Meaning |
+|---|---|---|---|
+| `on_time` | input, recorded | 0 s | how long the pump runs per cycle, forward; 0: it stays off. At most 300 s (the HAL's limit for one run); longer than the cycle keeps it running |
+
+| Deviation from legacy | Reason |
+|---|---|
+| A time per cycle (legacy: Pump3/Pump4 `target`, the share of the cycle, −1 to 1) | simpler; forward only |
 
 ### 10.8 `legacy_control`
 

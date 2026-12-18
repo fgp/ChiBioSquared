@@ -5,7 +5,9 @@
 // hold it). Every cycle (`cycle` minutes) the stirrer stops, once nobody holds
 // `stirring` any more. Once the culture has settled, other scripts may measure (they
 // hold `chemostat.settled`). Then waste is pumped out, the
-// stirrer starts again, and medium is pumped in.
+// stirrer starts again, and medium is pumped in. When the pumps start, the script
+// emits the event `chemostat.pumping` (every cycle, also when it pumps nothing),
+// for scripts that run further pumps at the same time (`pump3_manual`, `pump4_manual`).
 // With `stir_idle` above 0 the stirrer does not stop but slows to that level
 // (too slow for a vortex), so the bar never has to start from rest.
 //
@@ -34,6 +36,7 @@ export("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min",
 declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
 declare_event("pumped_out");             // the waste pump is done (its `done` event)
+declare_event("pumping");                // the pumps start (every cycle)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
@@ -125,6 +128,7 @@ fn handle_measured(info) {
     }
 
     state.drained = now() + waste;
+    emit("pumping");
     if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
     if medium > 0.0 { pump_run("pump1", run_time(medium)); }
 }
