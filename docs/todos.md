@@ -136,7 +136,7 @@ they show in the log and the live view. (User, 2026-12-16.)
 The web UI has no events tab: the UI holds no business logic and does not
 read records or event logs (CLAUDE.md, "Design assumptions"). A view of a
 reactor's non-sample records (events) is wanted later; script logs and
-warnings show on the Log page. The manager's `records` call already filters by kind, event name and
+warnings show under System → Log. The manager's `records` call already filters by kind, event name and
 source and pages backwards (`RecordQuery.before_seq`, `RecordFilter`,
 `crates/chibio-api/src/control.rs`); `chibioctl` uses it. Missing
 for a display API: an HTTP route in `chibio-web`, a live tail, and the list

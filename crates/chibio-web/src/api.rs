@@ -31,6 +31,8 @@
 //! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
 //! | `GET  /experiments/{folder}/scripts` | the experiment's copy of the library (`experiment_scripts`, without the text), as `/reactors/{id}/library` lists the library: what `POST /reactors/{id}/scripts` can add |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
+//! | `GET  /defaults` | the settings of the library's scripts with their system defaults ([`crate::library::defaults`]: manager `scripts`, `get_default`) |
+//! | `PUT  /defaults/{name}` `{"value": v or null}` | manager `set_default` (`null` removes it) |
 //! | `GET  /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | manager `logs` (a `LogQuery`; `wait_ms` its `max_wait`, then on a connection of its own) |
 //!
 //! `{folder}` may be `current`. Errors: see [`crate::error`].
@@ -77,6 +79,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/reactors/{id}/restart", post(restart))
         .route("/reactors/{id}/reset_fault", post(reset_fault))
         .route("/reactors/{id}/reset_heater_lock", post(reset_heater_lock))
+        .route("/defaults", get(list_defaults))
+        .route("/defaults/{name}", put(set_default))
         .route("/logs", get(logs))
         .route("/time", get(time_status))
         .route("/time/confirm", post(confirm_time))
@@ -393,6 +397,21 @@ async fn release_manual(
 
 /// The library is the same for every reactor; the device only has to be a
 /// valid ID (the route stays as the set-up page knows it).
+async fn list_defaults(State(s): S) -> ApiResult<Json<Vec<crate::library::DefaultRow>>> {
+    Ok(Json(crate::library::defaults(&s.backend).await?))
+}
+
+#[derive(Deserialize)]
+struct SetDefault {
+    value: Option<Value>,
+}
+
+async fn set_default(State(s): S, Path(name): Path<String>, Json(b): Json<SetDefault>) -> ApiResult<Json<Json_>> {
+    let name = VarName::new(&name).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    s.backend.sup().await?.set_default(name, b.value).await?;
+    Ok(ok())
+}
+
 async fn library(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Vec<crate::library::LibraryScript>>> {
     device_id(&id)?;
     Ok(Json(crate::library::listing(&s.backend).await?))

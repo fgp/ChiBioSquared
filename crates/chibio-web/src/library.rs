@@ -4,7 +4,7 @@
 //! page has always read.
 
 use chibio_api::control::ControlResult;
-use chibio_api::vars::VarMeta;
+use chibio_api::vars::{Value, VarKind, VarMeta};
 use serde::Serialize;
 
 use crate::backend::Backend;
@@ -62,4 +62,35 @@ pub async fn experiment_listing(backend: &Backend, folder: &str) -> ControlResul
             error: f.info.error,
         })
         .collect())
+}
+
+/// One row of `GET /defaults`: a setting (an `input` or `bidirectional`
+/// export) of a library script and its system default (design.md 7.13).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DefaultRow {
+    /// The script's name (the namespace) and its title.
+    pub script: String,
+    pub title: String,
+    /// The variable's metadata (its `default`: the script's own).
+    pub meta: VarMeta,
+    /// The system default, if one is set.
+    pub value: Option<Value>,
+}
+
+/// Every setting of the library's scripts, once per variable name (the
+/// first script that declares it), with the manager's `get_default`.
+pub async fn defaults(backend: &Backend) -> ControlResult<Vec<DefaultRow>> {
+    let sup = backend.sup().await?;
+    let mut rows: Vec<DefaultRow> = Vec::new();
+    for s in sup.scripts().await? {
+        for meta in s.info.exports {
+            if matches!(meta.kind, VarKind::Input | VarKind::Bidirectional) && !rows.iter().any(|r| r.meta.name == meta.name) {
+                rows.push(DefaultRow { script: s.name.clone(), title: s.info.title.clone(), meta, value: None });
+            }
+        }
+    }
+    for r in &mut rows {
+        r.value = sup.get_default(r.meta.name.clone()).await?;
+    }
+    Ok(rows)
 }

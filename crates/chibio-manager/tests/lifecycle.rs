@@ -58,6 +58,8 @@ struct St {
     stops: u32,
     /// `add_script` calls: experiment, generation, row.
     adds: Vec<(String, u64, ScriptRow)>,
+    /// `set_value` calls while running: key, value.
+    sets: Vec<(String, PlainValue)>,
     /// Where a first start commits its state (the datalogger's sockets)
     /// and the device; `None`: the commit is lost (a crash before it).
     commit_to: Option<(std::path::PathBuf, DeviceId)>,
@@ -91,8 +93,17 @@ impl ReactorControl for LcReactor {
     fn ping(&self) -> ControlResult<PingInfo> {
         Ok(ping_info())
     }
-    fn set_value(&self, _: &str, _: PlainValue) -> ControlResult<PlainValue> {
-        no()
+    fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        let mut s = self.st();
+        if s.phase != Some(LifecyclePhase::Running) {
+            return Err(ControlError::InvalidState { message: "not running".into() });
+        }
+        // A variable this reactor's scripts do not declare.
+        if key.ends_with(".refused") {
+            return Err(ControlError::NotFound { what: format!("key {key}") });
+        }
+        s.sets.push((key.to_string(), value.clone()));
+        Ok(value)
     }
     fn manual_set(&self, _: &ManualSession, _: &VarName, _: Value) -> ControlResult<Value> {
         no()
@@ -948,4 +959,69 @@ fn add_script_goes_to_the_running_member() {
     // No experiment.
     rig.c().end_experiment().unwrap();
     assert!(matches!(rig.c().add_script(m0(), zigzag()), Err(ControlError::NoExperiment)));
+}
+
+/// System defaults of script settings (design.md 7.13): `set_default`
+/// accepts only `input` and `bidirectional` exports of a library script
+/// with a fitting value and keeps them in `state/script_defaults.json`;
+/// a first start writes the defaults of the member's scripts as
+/// `set_value`s before the join is confirmed; a resume writes none.
+#[test]
+fn system_defaults_are_set_at_a_first_start() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let c = rig.c();
+    let name = |n: &str| VarName::new(n).unwrap();
+    let refused = |n: &str, v: Value| {
+        let r = c.set_default(name(n), Some(v));
+        assert!(matches!(r, Err(ControlError::InvalidArgument { .. })), "{n}: {r:?}");
+    };
+    refused("thermostat.thermalized", Value::Bool(true)); // an output
+    refused("thermostat.nope", Value::Float(1.0)); // not declared
+    refused("nowhere.x", Value::Float(1.0)); // no such script
+    refused("hw.stir.level", Value::Float(0.5)); // not a script's
+    refused("od.calibrate", Value::Bool(true)); // an event
+    refused("thermostat.target", Value::Float(70.0)); // above the cap
+    refused("chemostat.flow", Value::String("4".into())); // wrong type
+    refused("chemostat.cycle", Value::Float(1.5)); // not an int
+    assert_eq!(c.get_default(name("thermostat.target")).unwrap(), None);
+    c.set_default(name("thermostat.target"), Some(Value::Int(30))).unwrap();
+    c.set_default(name("chemostat.flow"), Some(Value::Float(3.5))).unwrap();
+    c.set_default(name("chemostat.cycle"), Some(Value::Float(2.0))).unwrap();
+    assert_eq!(c.get_default(name("thermostat.target")).unwrap(), Some(Value::Float(30.0)), "stored as a float");
+    assert_eq!(c.get_default(name("chemostat.cycle")).unwrap(), Some(Value::Int(2)), "stored as an int");
+    c.set_default(name("chemostat.cycle"), None).unwrap();
+    c.set_default(name("chemostat.cycle"), None).unwrap(); // removing nothing is fine
+    assert_eq!(c.get_default(name("chemostat.cycle")).unwrap(), None);
+    let file = rig.h.data.path().join("state/script_defaults.json");
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"chemostat.flow": 3.5, "thermostat.target": 30.0}));
+    assert!(!chibio_manager::storage::io::tmp_path(&file).exists());
+
+    // A default the reactor refuses is skipped (the start goes on).
+    let mut all: BTreeMap<String, serde_json::Value> = serde_json::from_value(stored).unwrap();
+    all.insert("thermostat.refused".into(), serde_json::json!(1.0));
+    std::fs::write(&file, serde_json::to_vec(&all).unwrap()).unwrap();
+
+    let r0 = rig.r(&m0()).clone();
+    rig.present(&m0());
+    let folder = rig.create(&[m0()]).file.folder;
+    wait_for("M0's first start with the defaults", || !r0.st().sets.is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    // Only the member's scripts (thermostat), not chemostat's.
+    assert_eq!(r0.st().sets, vec![("var/thermostat.target".to_string(), PlainValue::Float(30.0))]);
+
+    // A resume writes nothing; later edits do not reach the reactor.
+    c.set_default(name("thermostat.target"), Some(Value::Float(25.0))).unwrap();
+    let (generation, entries) = {
+        let s = r0.st();
+        (s.generation.unwrap(), config_entries(&s.joins[0]))
+    };
+    rig.reactor_sent(&m0(), &folder, generation, entries);
+    r0.restart();
+    rig.present(&m0());
+    wait_for("M0's resume", || r0.phase() == LifecyclePhase::Running);
+    assert!(r0.st().runs.last().unwrap().chunks > 0, "a resume");
+    assert_eq!(r0.st().sets.len(), 1);
+    rig.stop_manager();
 }

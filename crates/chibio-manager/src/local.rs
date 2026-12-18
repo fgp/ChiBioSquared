@@ -219,6 +219,21 @@ impl Local {
         self.lifecycle.set_name(device, name).await
     }
 
+    pub async fn get_default(&self, _d: MonoNs, name: chibio_api::vars::VarName) -> ControlResult<Option<chibio_api::vars::Value>> {
+        let lc = self.lifecycle.clone();
+        blocking(move || lc.defaults().get(&name)).await
+    }
+
+    pub async fn set_default(
+        &self,
+        _d: MonoNs,
+        name: chibio_api::vars::VarName,
+        value: Option<chibio_api::vars::Value>,
+    ) -> ControlResult<()> {
+        let (lc, lib) = (self.lifecycle.clone(), self.library.clone());
+        blocking(move || lc.defaults().set(&lib, name, value)).await
+    }
+
     pub async fn experiments(&self, _d: MonoNs) -> ControlResult<Vec<ExperimentEntry>> {
         self.lifecycle.experiments().await
     }

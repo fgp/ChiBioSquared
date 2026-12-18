@@ -314,6 +314,17 @@ chibio_cq::supervisor_methods!(
             set_name(device: DeviceId, name: Option<String>) -> () [Local, always, DEFAULT]
         }
         local {
+            /// The system default of a script setting (design.md 7.13), if
+            /// one is set.
+            get_default(name: VarName) -> Option<Value> [Local, read, DEFAULT]
+        }
+        local {
+            /// Sets (`Some`) or removes (`None`) the system default of a
+            /// script setting; only `input` and `bidirectional` exports of
+            /// a library script (`InvalidArgument` else).
+            set_default(name: VarName, value: Option<Value>) -> () [Local, always, DEFAULT]
+        }
+        local {
             /// Every experiment with its condition, newest first.
             experiments() -> Vec<ExperimentEntry> [Local, read, DEFAULT]
         }

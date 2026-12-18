@@ -395,12 +395,14 @@ limit: a reactor's status and variables are read from the manager's
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |
+| `set_default(name: VarName, value: Option<Value>) -> ()` | DEFAULT | sets (`Some`) or removes (`None`, always accepted) the system default of a script setting (design.md 7.13) in `<root>/state/script_defaults.json` (temporary file, fsync, rename, fsync of the directory). `InvalidArgument` (nothing changes) unless some library script of that name declares the variable as `input` or `bidirectional` and the value fits every such declaration as a write would (type, `choices`, range, set-point cap). Running reactors are not affected; each reactor's next first start gets it |
 
 **Queries** (`control.json.sock`):
 
 | Method | Deadline | Meaning |
 |---|---|---|
 | `sysconfig() -> SysConfig` | DEFAULT | `{data_root, library_root, system_library_root, library: Vec<LibraryEntry>}`, system-wide only |
+| `get_default(name: VarName) -> Option<Value>` | DEFAULT | the system default of a script setting (design.md 7.13), if one is set |
 | `scripts() -> Vec<LibraryScript>` | DEFAULT | the library's scripts `{path, name, info: ScriptInfo or error}`, parsed on every call (an in-process cache by modification time at most) |
 | `experiment_scripts(experiment: Option<String>, include_sources: bool) -> Vec<ExperimentScriptFile>` | DEFAULT | `{path, sha256, info, source: Option<String>}` as stored at creation; sources from the copy, a warning comment line on top on a hash mismatch |
 | `experiment_config(experiment: Option<String>) -> ExperimentConfig` | DEFAULT | `{folder, database, scripts_dir, scripts: Vec<{path, sha256}>}` |

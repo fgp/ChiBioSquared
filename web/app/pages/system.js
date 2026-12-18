@@ -1,11 +1,14 @@
-// System page: HAL health, slots, processes, clock, actions (the system
-// state's `hal/…` and `system/…` keys).
+// System page: sub-tabs on the left (#/system/<tab>): Health (HAL, slots,
+// processes, clock, actions: the system state's `hal/…` and `system/…`
+// keys), Default Settings (./defaults.js) and Log (./logs.js).
 import { html, useState } from '../lib.js';
 import { health, healthError, reactorList, deviceNow } from '../store.js';
 import { Action, Badge, Banner, Card, KV, useTicker } from '../ui.js';
 import { post } from '../api.js';
 import { duration, dateTime, ago, num, reactorName, words } from '../format.js';
-import { confirmTimeDialog } from '../main.js';
+import { confirmTimeDialog, href } from '../main.js';
+import { DefaultSettings } from './defaults.js';
+import { LogView } from './logs.js';
 
 function procBadge(p) {
   const s = p?.state;
@@ -119,15 +122,32 @@ function Actions({ h }) {
   </div><//>`;
 }
 
-export function System() {
+const TABS = [
+  ['health', 'Health'],
+  ['defaults', 'Default Settings'],
+  ['log', 'Log'],
+];
+
+/** The System tab: its sub-tabs on the left, the selected one next to them. */
+export function System({ tab }) {
+  const t = TABS.some(([k]) => k === tab) ? tab : 'health';
+  const body = t === 'defaults' ? html`<${DefaultSettings} />` : t === 'log' ? html`<${LogView} />` : html`<${Health} />`;
+  return html`<div class="rs">
+    <div class="rs-side"><nav class="rs-tabs" aria-label="System">
+      ${TABS.map(([k, label]) => html`<a key=${k} class=${'rs-tab ' + (k === t ? 'active' : '')}
+          href=${href('system', k)} aria-current=${k === t ? 'page' : undefined}>${label}</a>`)}
+    </nav></div>
+    <div class="stack"><h1>${TABS.find(([k]) => k === t)[1]}</h1>${body}</div>
+  </div>`;
+}
+
+function Health() {
   const h = health.value;
   const err = healthError.value;
   if (!h) {
-    return html`<div class="stack"><h1>System</h1>
-      ${err ? html`<${Banner} tone="bad">${err.message || String(err)}<//>` : html`<p class="muted">Loading…</p>`}</div>`;
+    return err ? html`<${Banner} tone="bad">${err.message || String(err)}<//>` : html`<p class="muted">Loading…</p>`;
   }
   return html`<div class="stack sys-page">
-    <h1>System</h1>
     ${err && html`<${Banner} tone="bad">${err.message || String(err)}<//>`}
     ${!h.hal && html`<${Banner} tone="bad">The HAL is down: no hardware access, no slot information.<//>`}
     <div class="grid sys-grid">

@@ -162,7 +162,7 @@ The bar at the top is on every page:
 | Element | Meaning |
 |---|---|
 | Chi.Bio logo | Goes to the Dashboard. |
-| Dashboard, Reactors, Experiments, Log, System | The main pages. |
+| Dashboard, Reactors, Experiments, System | The main pages. |
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
@@ -441,7 +441,10 @@ Within *joined*, each controller is independently inactive or on.
 
 ### 2.12 System page
 
-The System page is for the health of the device itself.
+The System page has its own tabs on the left: **Health** (below),
+**Default Settings** (section 2.12a) and **Log** (section 2.13).
+
+**Health** is for the health of the device itself.
 
 | Card | Shows |
 |---|---|
@@ -453,9 +456,37 @@ The System page is for the health of the device itself.
 
 Banners at the top say when the HAL is down.
 
-### 2.13 Log page
+### 2.12a Default settings (System → Default Settings)
 
-The Log page shows the system log (the journal), newest entries on top:
+Settings you use in every experiment, such as *Flow rate when pumping*
+or *Idle stirring level* of the chemostat, can be given **system
+defaults**: every new experiment then starts each reactor's controllers
+with these values instead of the controllers' own defaults.
+
+The page is one table with a row for each option of every controller in
+the script directory (section 4.1): *Script*, *Variable*, *Label*, *Set
+default* and *Default value*. An unticked row shows the controller's own
+default, greyed. Tick *Set default* to make it a default (it starts at
+the controller's own value) and enter a value of your own; it is saved
+when you leave the field or press Enter. Untick it to go back to the
+controller's default. A value outside the option's range or choices is
+refused.
+
+* The system sets these values in each reactor when it starts in a new
+  experiment, as if you had set them on the Controllers tab (section
+  2.7), where you can still change them. A reactor added to the
+  experiment later gets the defaults as they are then.
+* Changing the defaults never affects a reactor that runs already.
+* A controller added to a running reactor later (section 2.7) starts with
+  its own defaults.
+* A value that no longer fits a controller (its script was changed after
+  the default was set) is skipped, with a warning in the log.
+* There are no defaults per reactor: a value set here applies to every
+  reactor.
+
+### 2.13 Log (System → Log)
+
+The Log tab of the System page shows the system log (the journal), newest entries on top:
 time, level, process, reactor, script and message. Errors are shown on a
 red background, warnings on a yellow one; long messages wrap.
 
@@ -471,7 +502,7 @@ red background, warnings on a yellow one; long messages wrap.
 | Load older | The next 200 older entries; "Start of the log" when there are no more. |
 
 Each reactor has a **Log** tab with the same view, limited to that
-reactor. The page keeps the newest 5000 entries; beyond that, the oldest
+reactor. The view keeps the newest 5000 entries; beyond that, the oldest
 go (change a filter to page back again).
 
 ## 3. chibioctl
@@ -1128,7 +1159,7 @@ daemon-reload`) unless you want it. For a local change to a unit, use
 
 ### 8.3 Logs: a capped journal instead of rsyslog
 
-The services log to journald (the web interface shows it on its Log page, section 2.13): `journalctl -u chibiosq` (the whole
+The services log to journald (the web interface shows it under System → Log, section 2.13): `journalctl -u chibiosq` (the whole
 control stack: supervisor, HAL, datalogger, reactors and manager),
 `journalctl -u chibiosq-web`.
 Every line carries fields to filter by: a reactor's lines carry its

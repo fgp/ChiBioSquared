@@ -139,7 +139,9 @@ event. A variable has a `direction`:
 There are no per-run initial values. A variable starts at its `default`
 (or, after a restart, at its saved value); the user sets inputs while the
 script is inactive or active, and the script reads the current value each
-time it needs it.
+time it needs it. The manager may set some inputs right after a reactor's
+first start, as the user would: the installation's system defaults
+(docs/design.md 7.13).
 
 `meta` is a map with these keys; an unknown key is a load error.
 
@@ -1453,7 +1455,7 @@ of the hardware or the biology that is not written down anywhere.
   script keeps working, and log them **once**, not on every tick: keep a
   flag in `state` (`state.faults == 1` in the thermostat). The flag resets with the
   activation.
-* A condition the user must see continuously is an export (`od.status`), since the UI shows variables continuously and logs only on the Log page.
+* A condition the user must see continuously is an export (`od.status`), since the UI shows variables continuously and logs only under System → Log.
 * Unknown input values cannot occur when `choices` is declared; do not
   re-validate what the store enforces.
 

@@ -1360,6 +1360,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
   state/
     current_experiment.json      # pointer (the manager's); absent = no current experiment
     time_confirmation.json       # a user's time confirmation in this boot (the supervisor's, 8.3)
+    script_defaults.json         # the system defaults of script settings (the manager's, 7.13)
   experiments/
     2026-12-08T15-30-00_glucose-pulse/   # <created UTC>_<sanitised name>[-n]
       experiment.sqlite          # the experiment database
@@ -1892,7 +1893,8 @@ start (6.2):
    the time base (8.1) and opens the experiment in the datalogger again;
    every `join` carries the row's offset and segment. Without `run/joined` in
    the stored state it is a first start (`join` with the member's scripts
-   and the ones to switch on, `run` with no chunks), then the join is
+   and the ones to switch on, `run` with no chunks, the system defaults
+   of script settings as writes, 7.13), then the join is
    confirmed: a `flush`, and `run/joined` in the stored state. A failed
    confirmation fails the join: the manager restarts the reactor through
    the supervisor (it comes back `idle`, nothing more is sent) and
@@ -1997,6 +1999,57 @@ datalogger fails, and the manager clears the pointer again: the folder is
 left half-created, for the user to delete. The manager at its start re-opens the
 current experiment at the datalogger (`open_experiment`, idempotent), and
 the datalogger itself reads the pointer at its start.
+
+### 7.13 System defaults of script settings
+
+Settings that hold for the whole installation (the pumps' flow
+`chemostat.flow`, the idle stirring `chemostat.stir_idle`) need not be
+set again in each experiment: the manager keeps **system defaults** of
+script settings and sets them in each reactor when it starts in an
+experiment, just as if the user had set them. They are system-wide; there
+are none per device (the user's decision of 2026-12-18). Only the manager
+and the web UI know them: scripts, reactors and the command queue are
+unchanged, and the scripts' own `default`s stay as they are.
+
+* **What.** One value per variable name `<script>.<name>`, for every
+  script attached under that name. Only `input` and `bidirectional`
+  exports, the variables a user sets.
+* **Where.** `<root>/state/script_defaults.json`, a JSON object from name
+  to value (`{"chemostat.flow": 3.5}`), the manager's alone, written as a
+  whole (temporary file, fsync, rename, fsync of the directory). A
+  missing file: no defaults.
+* **Editing** (the manager's `get_default(name)` and `set_default(name,
+  value)`, docs/rpc-methods.md; the web UI's System → Default Settings
+  uses them through `/defaults`). A `set_default` with a value is checked
+  against the script library as `scripts()` lists it: some library script
+  of that name must declare the variable as `input` or `bidirectional`,
+  and the value must fit every such declaration as a write would (type,
+  `choices`, range, the set-point cap); else `InvalidArgument` and nothing
+  changes. The value is stored as the variable's type (an int for a float
+  becomes a float). `None` removes the default.
+* **Applied at a first start.** In a first start (7.10, step 2) the
+  manager sends the reactor, after its `run` and before the join is
+  confirmed, one `set_value("var/<name>", value)` per default of a
+  script among the member's scripts, as a user's write. A refused write
+  (the experiment's copy of a script does not declare it, or the value no
+  longer fits) is logged as a warning and skipped; the start goes on. So
+  every reactor gets the defaults at the creation of the experiment, and
+  a device added later gets them as they are then. A resume writes
+  nothing (its values are restored), and nothing is written into a
+  running reactor: changing the defaults never affects one.
+
+Limits, accepted: scripts switched on at the first start itself
+(`MemberSpec::activate`) run `lifecycle(check)` and `lifecycle(enabled)`
+with the scripts' own defaults (the web UI starts every controller off);
+the scripts' own defaults stay the values a variable with `persist:
+false` returns to; a script added later with `add_script` gets no
+defaults; and the writes are recorded like a user's (`variable_set` events,
+history rows). The reactor commits the join itself at the `run`, so
+should the manager or the reactor stop between the `run` and the last
+write, the next sequence confirms or resumes that join and the missing
+defaults are not written: the reactor keeps the scripts' own values for
+them (a warning is logged for each write that failed), and the user
+sets them on the Controllers tab.
 
 ---
 
@@ -2345,8 +2398,9 @@ import map in `index.html`.
 | `app/reactor/setup.js` | choosing scripts from the library and joining the experiment |
 | `app/pages/experiments.js` | create, end, delete, notes, download, past experiments |
 | `app/pages/experiment.js` | one experiment: its reactors' scripts and saved variables |
-| `app/pages/system.js` | HAL and process health, clock, faults, heater lock |
-| `app/pages/logs.js` | the Log page and each reactor's Log tab: the journal through `/logs`, filters, load older, follow (a long poll) |
+| `app/pages/system.js` | the System page with its tabs on the left (`#/system/<tab>`): Health (HAL and process health, clock, faults, heater lock), Default Settings, Log |
+| `app/pages/defaults.js` | System → Default Settings: the settings of the library's scripts with their system defaults (`/defaults`, 7.13) |
+| `app/pages/logs.js` | System → Log and each reactor's Log tab: the journal through `/logs`, filters, load older, follow (a long poll) |
 | `app/ui.js`, `format.js`, `states.js`, `lib.js` | shared widgets, formatting, state names, re-exports of the libraries |
 
 Pages read signals and call `api.js`; there is no other state. The user's

@@ -182,3 +182,39 @@ async fn logs_pages_and_follows() {
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(msgs(&p), ["new"]);
 }
+
+/// System → Default Settings: `GET /defaults` lists the settings of the
+/// library's scripts (inputs and bidirectional variables only) with their
+/// system defaults; `PUT /defaults/{name}` sets one (`null` removes it)
+/// through the manager, which refuses what is not a setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn default_settings() {
+    let s = Stack::new();
+    let row = |rows: &serde_json::Value, name: &str| rows.as_array().unwrap().iter().find(|r| r["meta"]["name"] == name).cloned();
+    let (st, rows) = s.get("/api/v2/defaults").await;
+    assert_eq!(st, StatusCode::OK, "{rows}");
+    let flow = row(&rows, "chemostat.flow").expect("chemostat.flow is a setting");
+    assert_eq!(flow["script"], "chemostat");
+    assert_eq!(flow["meta"]["label"], "Flow rate when pumping");
+    assert_eq!(flow["meta"]["default"], 4.0);
+    assert!(flow["value"].is_null());
+    assert!(row(&rows, "od.value").is_none(), "an output is no setting");
+    assert!(row(&rows, "od.calibrate").is_none(), "an event is no setting");
+
+    let (st, v) = s.put("/api/v2/defaults/chemostat.flow", json!({"value": 3.5})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, rows) = s.get("/api/v2/defaults").await;
+    assert_eq!(row(&rows, "chemostat.flow").unwrap()["value"], 3.5);
+
+    let (st, e) = s.put("/api/v2/defaults/chemostat.flow", json!({"value": 99.0})).await;
+    assert_eq!((st, e["error"]["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_argument")), "{e}");
+    let (st, _) = s.put("/api/v2/defaults/od.value", json!({"value": 1.0})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = s.put("/api/v2/defaults/bad%20name", json!({"value": 1.0})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = s.put("/api/v2/defaults/chemostat.flow", json!({"value": null})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, rows) = s.get("/api/v2/defaults").await;
+    assert!(row(&rows, "chemostat.flow").unwrap()["value"].is_null());
+}

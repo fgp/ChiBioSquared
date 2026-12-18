@@ -5,3 +5,18 @@
 .sys-hint { margin-left: 6px; }
 .sys-page .btn { min-height: 38px; }
 .sys-page .btn.small { min-height: 38px; }
+
+/* System → Default Settings */
+.df-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.df-table { width: 100%; border-collapse: collapse; }
+.df-table th, .df-table td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.df-table th { position: sticky; top: 0; background: var(--panel); font-weight: 600; }
+.df-table tbody tr:last-child td { border-bottom: none; }
+.df-table tr.df-set { background: var(--accent-2); }
+.df-var { font-family: ui-monospace, monospace; }
+.df-check { text-align: center; }
+.df-value { white-space: nowrap; }
+.df-num { width: 7rem; }
+.df-range { font-size: .85rem; }
+.df-note { margin: 0; }
+.df-value input:disabled, .df-value select:disabled { color: var(--muted); background: transparent; border-color: transparent; }

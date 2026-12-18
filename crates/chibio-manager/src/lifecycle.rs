@@ -205,6 +205,8 @@ pub struct Lifecycle {
     live: Arc<Live>,
     /// The `manager/name/<device>` keys set.
     names: Mutex<BTreeMap<DeviceId, String>>,
+    /// The system defaults of script settings (design.md 7.13).
+    defaults: Arc<crate::defaults::DefaultsFile>,
 }
 
 impl Lifecycle {
@@ -218,7 +220,9 @@ impl Lifecycle {
         live: Arc<Live>,
     ) -> Arc<Lifecycle> {
         let clock: Arc<dyn Clock> = Arc::new(BootIdClock { inner: chibio_clock::SystemClock::shared(), boot_id: boot_id.clone() });
+        let defaults = Arc::new(crate::defaults::DefaultsFile::new(&data_root));
         Arc::new(Lifecycle {
+            defaults,
             store: ExperimentStore::new(Layout::new(data_root), Io::new(), clock.clone()),
             library,
             fwd,
@@ -231,6 +235,34 @@ impl Lifecycle {
             live,
             names: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// The system defaults of script settings.
+    pub fn defaults(&self) -> &Arc<crate::defaults::DefaultsFile> {
+        &self.defaults
+    }
+
+    /// Sets the system defaults of the scripts `scripts` in `device`, which
+    /// just made its first start (design.md 7.13), as a user's writes. A
+    /// write the reactor refuses, or that fails, is logged and skipped:
+    /// the start goes on.
+    async fn write_defaults(&self, device: &DeviceId, scripts: &[String]) {
+        let defaults = self.defaults.clone();
+        let all = match blocking(move || defaults.all()).await {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(%device, "the system defaults cannot be read, none set: {e}");
+                return;
+            }
+        };
+        use reactor_wire::set_value as m;
+        for (name, value) in crate::defaults::for_scripts(&all, scripts) {
+            let req = m::Request { key: keys::var(name), value: PlainValue::from(value.clone()) };
+            match self.reactor::<_, PlainValue>(device, m::NAME, m::ID, false, &req, self.timing.call).await {
+                Ok(_) => tracing::info!(%device, %name, %value, "system default set"),
+                Err(e) => tracing::warn!(%device, %name, %value, "system default not set: {e}"),
+            }
+        }
     }
 
     /// The store (read-only uses: the script calls).
@@ -969,6 +1001,7 @@ impl Lifecycle {
             // commit): a first start, with `lifecycle(check)` and
             // `lifecycle(enabled)` of the scripts switched on at the start.
             use reactor_wire::{join, run};
+            let scripts = member.scripts.clone();
             let req = JoinRequest {
                 experiment,
                 generation,
@@ -982,6 +1015,8 @@ impl Lifecycle {
             let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
             self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE)
                 .await?;
+            let names: Vec<String> = scripts.iter().map(|r| r.name.clone()).collect();
+            self.write_defaults(device, &names).await;
             self.confirm(device, &c.folder, generation, dj, true).await?;
             return Ok(format!("first start in {}", c.folder));
         }

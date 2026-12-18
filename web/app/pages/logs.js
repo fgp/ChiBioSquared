@@ -1,4 +1,4 @@
-// Log page and a reactor's Log tab: the journal through the manager's `logs`
+// System → Log and a reactor's Log tab: the journal through the manager's `logs`
 // (GET /api/v2/logs; docs/rpc-methods.md). Newest entries on top; "Load
 // older" pages back, "Follow" long-polls for new ones.
 
@@ -200,9 +200,4 @@ export function LogView({ device }) {
       ${trimmed && html`<span class="muted">Only the newest ${KEEP} entries are kept here; change a filter to page back.</span>`}
     </div>
   <//>`;
-}
-
-/** The Log page. */
-export function Logs() {
-  return html`<div class="stack"><h1>Log</h1><${LogView} /></div>`;
 }
