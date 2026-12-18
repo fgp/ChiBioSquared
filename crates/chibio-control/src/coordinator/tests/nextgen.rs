@@ -918,13 +918,14 @@ fn chemostat_ignores_the_stir_override_without_a_hold() {
     r.c.deactivate_script("stirring_monitor").unwrap();
     r.rig.run_for(65.0);
     r.set("chemostat.stir_override", Value::Float(0.0));
+    let level = r.var("chemostat.stir_level");
     let mut levels = Vec::new();
     for _ in 0..180 {
         r.rig.run_for(1.0);
         levels.push(r.var("hw.stir.level"));
     }
-    assert!(levels.contains(&0.5), "the override moved the stirrer: {levels:?}");
-    assert!(levels.iter().all(|l| *l == 0.5 || *l == 0.0), "{levels:?}");
+    assert!(levels.contains(&level), "the override moved the stirrer: {levels:?}");
+    assert!(levels.iter().all(|l| *l == level || *l == 0.0), "{levels:?}");
     r.finish();
 }
 
@@ -946,11 +947,12 @@ fn stirring_monitor_deactivated_while_wiggling_releases_the_override() {
     r.c.deactivate_script("stirring_monitor").unwrap();
     r.rig.run_for(1.0);
     assert_eq!(r.var("chemostat.stir_override"), -1.0);
+    let level = r.var("chemostat.stir_level");
     let mut levels = Vec::new();
     for _ in 0..120 {
         r.rig.run_for(1.0);
         levels.push(r.var("hw.stir.level"));
     }
-    assert!(levels.iter().all(|l| *l == 0.5 || *l == 0.0), "still pulsing: {levels:?}");
+    assert!(levels.iter().all(|l| *l == level || *l == 0.0), "still pulsing: {levels:?}");
     r.finish_expecting(&["the stir bar is stuck"]);
 }

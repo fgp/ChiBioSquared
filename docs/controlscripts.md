@@ -1583,8 +1583,8 @@ condition when the next cycle should begin, that begins a minute later.
 
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
-| `stir_level` | input | 0.5 | the stirrer's level |
-| `stir_idle` | input, advanced | 0 | the level the stirrer slows to while the culture settles, is measured and is pumped, instead of stopping; it stays too slow for a vortex (0.17 for the stir bars of the 2026-12 tests, whose lowest turning level is 0.14), so the bar never starts from rest. 0: it stops, as in legacy. Going back up from it has no HAL spin-up (that starts only from 0) |
+| `stir_level` | input | 0.9 | the stirrer's level (legacy's default is 0.5) |
+| `stir_idle` | input | 0 | the level the stirrer slows to while the culture settles, is measured and is pumped, instead of stopping; it stays too slow for a vortex (0.17 for the stir bars of the 2026-12 tests, whose lowest turning level is 0.14), so the bar never starts from rest. 0: it stops, as in legacy. Going back up from it has no HAL spin-up (that starts only from 0) |
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
@@ -1643,7 +1643,7 @@ one, then stays. A calibration can be repeated at any time.
 | `true_od` | input, recorded | 0 | the OD of what is in the vial; used by the calibration only |
 | `calibrate` | event | | starts the calibration |
 | `max_error` | input | 0.01 OD | the largest allowed `error` |
-| `max_drift` | input | 0.0005 OD/min | the largest allowed `drift`, up or down |
+| `max_drift` | input | 0.001 OD/min | the largest allowed `drift`, up or down |
 | `window` | input | 20 | how many readings are taken for the calibration |
 | `value` | output, recorded | 0 | the OD |
 | `raw` | output, recorded | 0 | the mean raw reading of the last measurement, every cycle, also before the calibration (while calibrating only once the temperature is right); other scripts, e.g. the stirring monitor, use it |

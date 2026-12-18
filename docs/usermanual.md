@@ -689,11 +689,11 @@ being measured or stirred. How this is ensured is in
 
 | Setting | Meaning |
 |---|---|
-| Stirring level | Default 0.5. |
+| Stirring level | Default 0.9 (legacy: 0.5). |
+| Idle stirring level | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
 | Medium pump rate, waste pump rate | How much pumps 1 and 2 pump, in ml/min. Set them yourself for a chemostat; while the turbidostat is on, it sets them. If the waste pump rate is too low for the medium pump rate, the chemostat raises it (to 4 × the medium pump rate + 4.2 s of pumping per cycle), so that the waste pump keeps up. The rates are not limited, but keep the waste pump below about 45 s per cycle (180 ml/min with the default settings; the medium pump below 40 ml/min): above that it does not finish in time, the culture is not stirred, and with a cycle of a minute the OD is measured while it pumps. |
 | Cycle time | How often to measure and pump, in whole minutes (default 1). With a longer cycle the pumps run less often, and for longer. |
 | Flow rate when pumping | What a pump delivers while it runs (default 4 ml/s). To measure it, run a pump from the Manual tab for a known time into a measuring cylinder. |
-| Idle stirring level (Advanced) | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
 | Stirring override (Advanced) | Used by the stirring monitor to pulse the stirrer; −1 (off) otherwise. It has an effect only while the monitor measures. |
 
 **Pumps 3 and 4.** The controllers *Pump 3 (manual)* and *Pump 4 (manual)*
@@ -708,7 +708,7 @@ most 300). At the default flow of 4 ml/s, 1 s per one-minute cycle is about
 Measures the OD every minute (the mean of 4 laser readings); the OD is shown
 once it is calibrated (button *Calibrate*, section 2.6), the raw reading
 from the start. Needs the chemostat and the
-thermostat. Options: *True OD in the vial* (default 0), and in *Advanced*: *Maximal error* (0.01), *Maximal drift/min* (0.0005) and
+thermostat. Options: *True OD in the vial* (default 0), and in *Advanced*: *Maximal error* (0.01), *Maximal drift/min* (0.001) and
 *Readings taken for calibration* (20). *Drifting* shows whether the readings
 change significantly (p < 0.01); calibration goes on while they do. The result of the calibration lives for the
 whole experiment, including restarts.

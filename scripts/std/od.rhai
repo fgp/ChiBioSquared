@@ -17,7 +17,7 @@ export("calibrate",  #{ type: "event", label: "Calibrate", group: "Calibration",
                         description: "takes 20 minutes or more; set the true OD first" });
 export("max_error", #{ direction: "input", default: 0.01, min: 0.0001, max: 1.0, unit: "OD", label: "Maximal error", group: "Calibration", precision: 4, advanced: true,
                        description: "the standard error of the mean of the readings must not exceed this" });
-export("max_drift", #{ direction: "input", default: 0.0005, min: 0.00001, max: 1.0, unit: "OD/min", label: "Maximal drift/min", group: "Calibration", precision: 5, advanced: true,
+export("max_drift", #{ direction: "input", default: 0.001, min: 0.00001, max: 1.0, unit: "OD/min", label: "Maximal drift/min", group: "Calibration", precision: 5, advanced: true,
                        description: "the readings must not drift faster than this, up or down" });
 export("window",    #{ direction: "input", default: 20, min: 3, max: 200, label: "Readings taken for calibration", group: "Calibration", advanced: true });
 export("value",      #{ default: 0.0, unit: "OD", record: true, label: "OD", group: "OD", plot: "OD", overview: true, precision: 3 });
