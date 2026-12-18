@@ -188,7 +188,7 @@ reactors"). Problems appear as coloured banners above the cards:
 Each card shows the reactor's name and slot, badges for its device and run
 state, the culture temperature and the values that the controllers choose
 for the overview (with the standard ones: OD, OD target and temperature
-target), small trend lines of the measured ones, a dot per controller
+target), small trend lines of the measured ones (the last 6 hours), a dot per controller
 (green: on, red: its last run failed), the last two alerts and, at the
 bottom, the controllers' status lines (with the standard ones: the OD
 calibration status). Clicking a card opens the reactor; a reactor that is not in the
