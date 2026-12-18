@@ -672,3 +672,8 @@ looked still (belief 0.0011), the next too, then one wiggle of 1.24 s
 (belief back to 0). No give-ups, no script errors, no false alarms
 elsewhere: M0 (26.5 °C) and M7 (37 °C) never wiggled, M7 also not at
 idle 0 (periods 1 and 4).
+
+**Ended 12-18 10:35 JST** (user): all scripts off, experiment ended (data
+kept). Total 12.6 h: 2 wiggles (M3, idle 0, 37 °C), each freed the bar at
+the first try with one 1.24 s train; no give-ups, no false alarms, no
+script errors.
