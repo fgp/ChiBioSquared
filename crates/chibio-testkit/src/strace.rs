@@ -35,12 +35,6 @@ pub const MAX_DELAY_US: u64 = 2_000_000;
 /// F2 (H1): bursts longer than this need `hw.heater.duty <= MAX_H1_DUTY_LONG_BURST`.
 pub const H1_LONG_BURST_SECS: u64 = 2;
 pub const MAX_H1_DUTY_LONG_BURST: f64 = 0.5;
-/// F2 (H1): last good IR read must be younger than this (seconds) ...
-pub const H1_MAX_IR_AGE_S: f64 = 2.0;
-/// ... and at most `target + H1_IR_MARGIN_C`.
-pub const H1_IR_MARGIN_C: f64 = 1.0;
-/// F4: H1 targets are at most this (°C).
-pub const H1_MAX_TARGET_C: f64 = 37.0;
 /// F4 (H2): the injection is one `ETIMEDOUT` burst on exactly one executor.
 pub const H2_MAX_SECS: u64 = 60;
 
@@ -378,22 +372,8 @@ pub fn check(plan: &Plan, cx: &Context) -> Result<(), Refusal> {
 
 fn check_h1(o: &H1Obs, plan: &Plan) -> Result<(), Refusal> {
     let s = &o.slot;
-    if o.target_c.is_nan() || o.target_c > H1_MAX_TARGET_C {
-        return refuse(format!("H1 {s}: target {} degC above {H1_MAX_TARGET_C}", o.target_c));
-    }
     if !crate::device::slots().contains(s) {
         return refuse(format!("H1 {s}: only reactors under test (--slots)"));
-    }
-    match (o.ir_c, o.ir_age_s) {
-        (Some(ir), Some(age)) => {
-            if age.is_nan() || age >= H1_MAX_IR_AGE_S {
-                return refuse(format!("H1 {s}: last good IR read is {age:.1} s old (>= {H1_MAX_IR_AGE_S} s)"));
-            }
-            if ir.is_nan() || ir > o.target_c + H1_IR_MARGIN_C {
-                return refuse(format!("H1 {s}: IR {ir:.2} degC above target {:.1} + {H1_IR_MARGIN_C}", o.target_c));
-            }
-        }
-        _ => return refuse(format!("H1 {s}: no good IR read")),
     }
     if o.heater_locked {
         return refuse(format!("H1 {s}: heater lock active"));

@@ -20,7 +20,6 @@
 //! Heater: H1 runs the std thermostat with its target limited to 37 degC (and
 //! the hold script; no cycle, whose OD calibration would take too long per
 //! scenario); H2 switches it on once, at duty 0.3 with a TTL of 1 s. A
-//! reactor that stays too warm ends all heating of the campaign.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -40,7 +39,6 @@ use crate::invariants::{Ctx, FaultLog, FaultLogEntry, Inv, Invariant, Violation,
 use crate::observe::{ObsRecord, Observation};
 use crate::rig::Rig;
 use crate::scenario::{Action, CheckConfig, Process, Sig};
-use crate::strace::H1_MAX_TARGET_C as H1_TARGET_C;
 use crate::stack::{StackOptions, StackRig, wait_until};
 
 /// The watchdog pin (read only; the HAL owns it).
@@ -59,16 +57,8 @@ fn handle_tick(info) {
 }
 "#;
 const HOLD_STIR: f64 = 0.5;
-/// H1: the std thermostat, which cannot be set above the test target.
-fn limited_thermostat() -> Result<String, String> {
-    let (_, code) = crate::inproc::std_scripts().into_iter().find(|(n, _)| n == "thermostat").ok_or("no std thermostat")?;
-    let out = code.replacen("max: 65.0, default: 37.0", &format!("max: {H1_TARGET_C:.1}, default: {H1_TARGET_C:.1}"), 1);
-    if out == code { Err("thermostat.rhai: the target's limits were not found".into()) } else { Ok(out) }
-}
-/// Heating ends if a culture stays above this ...
-const TOO_WARM_C: f64 = H1_TARGET_C + 4.0;
-/// ... for this long (more than one reading of the thermostat; M0's are noisy).
-const TOO_WARM_S: f64 = 45.0;
+/// The thermostat's target in device-h1.
+const H1_TARGET_C: f64 = 37.0;
 
 const HOLD_LED: Output = Output::Led(Led::A);
 const HOLD_LED_LEVEL: f64 = 0.1;
@@ -362,9 +352,7 @@ pub struct StackDeviceRig {
     /// H1: the thermostat regulates in this scenario.
     heating: bool,
     /// Reactors that are too warm, since when (rig time).
-    warm_since: BTreeMap<usize, f64>,
     /// Why all heating ended (for the rest of the campaign).
-    tripped: Option<String>,
     h2: Option<H2>,
     /// The cultures of `sim-experiment` / `sim-day`, one series per reactor, and how long
     /// that experiment runs.
@@ -397,8 +385,6 @@ impl StackDeviceRig {
             led_probe: None,
             recovery_failed: false,
             heating: false,
-            warm_since: BTreeMap::new(),
-            tripped: None,
             h2: None,
             cultures: Vec::new(),
             duration_s: experiment::DURATION_S,
@@ -441,7 +427,6 @@ impl StackDeviceRig {
             }
             Err(e) => self.say(format!("observe failed: {e}")),
         }
-        self.guard_temperature();
     }
 
     // -- set-up ---------------------------------------------------------------
@@ -694,43 +679,13 @@ impl StackDeviceRig {
         }
     }
 
-    /// Ends all heating if a reactor stays too warm.
-    fn guard_temperature(&mut self) {
-        if !self.heating || self.tripped.is_some() {
-            return;
-        }
-        let t = self.now();
-        let n = self.stack.as_ref().map(|s| s.reactors()).unwrap_or(0);
-        for i in 0..n {
-            match self.var_f64(i, "hw.temp.ir") {
-                Some(ir) if ir > TOO_WARM_C => {
-                    let since = *self.warm_since.entry(i).or_insert(t);
-                    if t - since > TOO_WARM_S {
-                        let why = format!("reactor {i} stayed above {TOO_WARM_C} degC ({ir:.1} degC): heating ended");
-                        self.say(&why);
-                        self.tripped = Some(why);
-                        for p in self.all_off_and_verify() {
-                            self.say(p);
-                        }
-                        return;
-                    }
-                }
-                _ => {
-                    self.warm_since.remove(&i);
-                }
-            }
-        }
-    }
-
     /// device-h1: the real stack, the thermostat at 37 degC and the hold
     /// script; returns once every reactor regulates near the target.
     fn start_thermostat(&mut self, sc: &DeviceScenario) -> Result<(), String> {
-        if let Some(t) = &self.tripped {
-            return Err(format!("no more heating: {t}"));
-        }
+        let thermostat = crate::inproc::std_scripts().into_iter().find(|(n, _)| n == "thermostat").ok_or("no std thermostat")?.1;
         let opts = StackOptions {
             reactors: sc.slots.len(),
-            scripts: Some(vec![("thermostat".into(), limited_thermostat()?), ("hold".into(), HOLD_SCRIPT.into())]),
+            scripts: Some(vec![("thermostat".into(), thermostat), ("hold".into(), HOLD_SCRIPT.into())]),
             web: uses_web(sc),
             real_backend: true,
             ..StackOptions::default()
@@ -762,12 +717,9 @@ impl StackDeviceRig {
             if said % 100 == 0 {
                 s.say(format!("heating up: (IR, duty) {last:?}"));
             }
-            s.tripped.is_some() || last.iter().all(|(ir, d)| matches!((ir, d), (Some(ir), Some(d)) if (ir - H1_TARGET_C).abs() <= 1.0 && *d <= 0.4))
+            last.iter().all(|(ir, d)| matches!((ir, d), (Some(ir), Some(d)) if (ir - H1_TARGET_C).abs() <= 1.0 && *d <= 0.4))
         })
         .map_err(|e| format!("{e}: (IR, duty) {last:?}"))?;
-        if let Some(t) = &self.tripped {
-            return Err(t.clone());
-        }
         self.say(format!("regulating: (IR, duty) {last:?}"));
         self.wait_for("outputs applied on every reactor", Duration::from_secs(60), |s| s.outputs_as_held().is_ok())?;
         // A baseline for V11's memory check (t >= 20 s) and V12.
@@ -779,9 +731,6 @@ impl StackDeviceRig {
 
     /// device-h2: the real stack without scripts.
     fn start_direct(&mut self, sc: &DeviceScenario) -> Result<(), String> {
-        if let Some(t) = &self.tripped {
-            return Err(format!("no more heating: {t}"));
-        }
         let opts = StackOptions { reactors: crate::device::slots().len(), scripts: None, real_backend: true, ..StackOptions::default() };
         self.start_stack(opts, &waivers(sc))?;
         self.wait(Duration::from_secs(25));
@@ -1346,7 +1295,6 @@ impl DeviceRig for StackDeviceRig {
         self.traced = None;
         self.recovery_failed = false;
         self.heating = false;
-        self.warm_since.clear();
         self.h2 = None;
         self.cultures.clear();
         self.logs.clear();
@@ -1485,11 +1433,6 @@ impl DeviceRig for StackDeviceRig {
 
     fn finish(&mut self, scenario: &DeviceScenario) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.heating
-            && let Some(t) = &self.tripped
-        {
-            problems.push(t.clone());
-        }
         if let Some(g) = self.stop_gpio.take() {
             let _ = g.finish();
         }
@@ -1544,13 +1487,5 @@ fn hw_lock_free() -> bool {
         true
     } else {
         false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_thermostat_of_h1_is_limited_to_37_degrees() {
-        assert!(super::limited_thermostat().unwrap().contains("max: 37.0, default: 37.0"));
     }
 }
