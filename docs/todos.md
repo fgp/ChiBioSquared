@@ -276,6 +276,25 @@ cause. The supervisor could also send a system event to the datalogger
 respawning"), for every death of a stack process, so the experiment's own
 record explains the gap.
 
+### A resume records every variable's declared default before the stored value
+
+On the resume of an open experiment, a variable's declared default reaches
+the datalogger before the stored value is restored, so the history of every
+recorded variable gains one spurious sample at the restart. Seen on M0 in
+the 2026-12-18 run when the stack was upgraded under it (2026-12-19 17:45):
+the history bucket at `t_exp` 96617.2 holds two `od.value` samples, 0.0 and
+4.4967, so its mean plots as 2.2484 — a dip to half, in `od.raw`
+(0 and 216.0) and `od.zero` (0 and 20305.2) alike. No measurement dipped:
+the readings either side are 4.4967 and 4.4926. Nothing acted on the zero
+here (the turbidostat was inactive on that reactor, and an OD below the band
+means grow, not dilute), but a controller that reads a variable on the cycle
+of the restart would see the default rather than the stored value, which is
+the part worth fixing. Only M0 of the four showed it, the last reactor to
+rejoin, which fits the earlier writes falling before the datalogger was
+listening — not confirmed. Restore the stored state before the recorder
+sees the script's variables, or suppress the write of a default that a
+stored value is about to replace.
+
 ### A join compiles every script twice
 The reactor's join loads the scripts twice: `load` validates them
 (`ScriptHost::validate`, compiling and running every top level), then
