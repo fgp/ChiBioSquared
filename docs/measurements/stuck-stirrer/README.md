@@ -701,3 +701,27 @@ M3 and M7 alternated between idle 0 and 0.25 hourly, 18:06–21:06.
   culture on M3 and M0 (M0 4 → 17 from 18:00 to 21:08, always idle 0.25);
   whether a turbid culture shrinks the stirred : settled gap is open.
 - From 21:13 the user set idle 0.25 on all reactors.
+
+**Watching ended 12-19 19:53 JST** (user; the experiment itself keeps
+running, untouched). From 21:13 on all four reactors idled at 0.25. Totals
+and ODs (watcher log, every 5 min):
+
+| Time  | M0 OD | M0 wiggles | M3 OD | M3 wiggles | M4 OD | M4 wiggles | M7 OD | M7 wiggles |
+|-------|-------|-----------|-------|-----------|-------|-----------|-------|-----------|
+| 01:50 | 0.46  | 50        | 0.46  | 114       | ≈0    | 1         | ≈0    | 0         |
+| 05:50 | 0.59  | 68        | 0.46  | 175       | ≈0    | 1         | ≈0    | 0         |
+| 09:56 | 2.81  | 77        | 2.43  | 232       | 0.05  | 1         | 0.05  | 0         |
+| 13:57 | 3.98  | 80        | 3.79  | 279       | 0.07  | 1         | 0.07  | 0         |
+| 19:53 | 4.71  | 83        | 4.75  | 316       | 0.05  | 1         | 0.06  | 0         |
+
+No give-ups, no failed OD readings, no script errors. Wiggles per hour on
+M3 stayed at 13–16 from 01:50 to 11:56 while its OD rose from 0.5 to 3, then
+fell to about 5–8; on M0 they fell from about 4–5 to 0–1. In the
+stuck-looking phases (from the 8-s poll of M3 and M0) OD and LED both read
+within about 0.06 log units of the settled culture, with a spread within the
+phase of at most 0.03; of 134 phases, 99 showed the full vortex, 32 none, 3
+in between. Whether those phases mean a missing vortex or a vortex that
+wanders off the light path for the whole phase (the user has seen it move
+chaotically, on a time scale like that of the readings) is open. The logs
+and analysis scripts are in the session notes folder
+(`stirring-monitor-experiment-2026-12-18/`).
