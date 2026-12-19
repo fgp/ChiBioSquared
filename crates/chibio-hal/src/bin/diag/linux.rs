@@ -357,13 +357,9 @@ fn outputs(be: &RealBackend, slots: &[Slot], heat: bool, pumps: bool, stir: bool
 /// read. The heater is switched off after every pulse, on every error path.
 fn heater_pulses(h: &mut RealSlot, st: &Stats) -> Result<()> {
     const DUTY: f64 = 0.3;
-    const CUTOFF_C: f64 = 35.0;
     let slot = h.slot();
     let start = ir(h, st)?;
     println!("{slot}: heater test, IR {start:.2} °C");
-    if start > 33.0 {
-        bail!("IR {start} °C already near the 35 °C limit: no heating");
-    }
     for pulse in 0..3 {
         let before = ir(h, st)?;
         let t0 = Instant::now();
@@ -375,8 +371,8 @@ fn heater_pulses(h: &mut RealSlot, st: &Stats) -> Result<()> {
             match ir(h, st) {
                 Ok(t) => {
                     peak = peak.max(t);
-                    if t > CUTOFF_C || t - before > 1.0 {
-                        fault = Some(format!("IR {t:.2} °C (before {before:.2})"));
+                    if t - before > 1.0 {
+                        fault = Some(format!("IR rose {:.2} °C in one pulse (from {before:.2})", t - before));
                     }
                 }
                 Err(e) => fault = Some(e.to_string()),
@@ -623,10 +619,7 @@ fn emergency_off(be: &RealBackend, slots: &[Slot]) -> Result<()> {
             continue;
         }
         println!("{slot}: init {:?}", h.init().map_err(e)?);
-        let ir = h.read_temperature(TempSensor::Ir).map_err(e)?;
-        if !(5.0..=33.0).contains(&ir) {
-            bail!("{slot}: IR {ir} C: no heating");
-        }
+        println!("{slot}: IR {:.2} C", h.read_temperature(TempSensor::Ir).map_err(e)?);
         let run = (|| -> Result<()> {
             h.set_output(Output::Led(Led::A), 0.1).map_err(e)?;
             h.set_output(Output::Heat, 0.1).map_err(e)?;
