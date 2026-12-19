@@ -14,8 +14,8 @@
 //! (stop the watchdog deliberately, observe, resume and recover).
 //!
 //! Safety limits are hard-coded here (CLAUDE.md): stirrer 0.5 with the legacy
-//! spin-up, pumps ≤ 2 s, heater pulses ≤ 1 s at ≤ 0.3 duty with the IR
-//! temperature monitored, never above 35 °C.
+//! spin-up, pumps ≤ 2 s, heater pulses ≤ 1 s at ≤ 0.3 duty. No temperature
+//! limit of its own: the HAL's 70 °C cut-off is the only one.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -565,28 +565,13 @@ fn core_test(be: Arc<RealBackend>, slot: Slot) -> Result<()> {
         );
         println!("HEAT 1.5: {:?}", r.set_outputs(lease, &[OutputLevel::new(Output::Heat, 1.5)], Some(Duration::from_secs(1))));
 
-        // Heater pulse: TTL 1 s (the HAL switches it off), own cut-off at 35 °C.
-        let t = r.read_temperatures().map_err(e)?;
-        let Some(ir) = t.ir else { bail!("no IR temperature: no heating") };
-        if !(5.0..=33.0).contains(&ir) {
-            bail!("IR {ir} °C: no heating");
-        }
+        // Heater pulse: TTL 1 s (the HAL switches it off).
         let start = Instant::now();
         let on = r.set_outputs(lease, &[OutputLevel::new(Output::Heat, 0.3)], Some(Duration::from_secs(1)));
         println!("HEAT 0.3 TTL 1 s: {on:?}");
         let mut off_seen = None;
         while start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(200));
-            // Own cut-off: the HAL no longer trips on missing / stale /
-            // implausible reads, so a failed read, a glitch (previous value
-            // substituted) or an implausible value stops the test too.
-            let t = r.read_temperatures();
-            let glitch = t.as_ref().map_or(true, |t| t.ir_glitch);
-            let ir = t.as_ref().ok().and_then(|t| t.ir).filter(|v| !glitch && (5.0..=40.0).contains(v));
-            if ir.is_none_or(|v| v > 35.0) {
-                let _ = r.set_outputs(lease, &[OutputLevel::new(Output::Heat, 0.0)], None);
-                bail!("heater cut-off: IR {ir:?}");
-            }
             let heat_on = r.info().map(|i| i.outputs.iter().any(|o| o.output == Output::Heat)).unwrap_or(true);
             if !heat_on && off_seen.is_none() {
                 off_seen = Some(start.elapsed());

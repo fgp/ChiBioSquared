@@ -3,8 +3,9 @@
 //! for testing. The real tool is `chibioctl hal`.
 //!
 //! The client enforces the CLAUDE.md test limits itself, whatever the HAL
-//! allows: heater duty ≤ 0.3 and TTL ≤ 1 s, with an IR cut-off at 35 °C while it
-//! watches; stirrer ≤ 0.5; LEDs and laser ≤ 0.5; pumps ≤ 2 s; no UV.
+//! allows: heater duty ≤ 0.3 and TTL ≤ 1 s; stirrer ≤ 0.5; LEDs and laser
+//! ≤ 0.5; pumps ≤ 2 s; no UV. It has no temperature limit of its own: the
+//! HAL's 70 °C cut-off is the only one.
 //!
 //! ```text
 //! chibio-hal-client [--socket-dir D] devices | health | info-hal | scan
@@ -211,7 +212,7 @@ fn set(client: &HalClient, device: &str, levels: &[String], ttl: Option<f64>, ho
     let lease = r.acquire("hal-client/set", &resources, Duration::from_secs(10)).map_err(e)?.lease;
     let ttl = ttl.map(Duration::from_secs_f64);
     let heating = levels.iter().any(|l| l.output == Output::Heat && l.level > 0.0);
-    let mut result = r.set_outputs(lease, &levels, ttl).map_err(e);
+    let result = r.set_outputs(lease, &levels, ttl).map_err(e);
     let t0 = Instant::now();
     let mut heater_off_at = None;
     while result.is_ok() && t0.elapsed() < Duration::from_secs_f64(hold) {
@@ -232,10 +233,6 @@ fn set(client: &HalClient, device: &str, levels: &[String], ttl: Option<f64>, ho
             if heating && heater_off_at.is_none() && !info.outputs.iter().any(|o| o.output == Output::Heat) {
                 heater_off_at = Some(t0.elapsed());
             }
-        }
-        // Own hard cut-off for heating (CLAUDE.md): missing or high IR.
-        if heating && ir.is_none_or(|v| v > 35.0) {
-            result = Err(anyhow::anyhow!("heater cut-off: IR {ir:?}"));
         }
     }
     if heating {

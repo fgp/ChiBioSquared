@@ -1853,9 +1853,9 @@ held for some seconds, then off and released), `pump`, `all-off`,
 device for a given time; prints error counts and latency).
 
 It enforces conservative test limits by itself, whatever the HAL would
-allow: heater duty ≤ 0.3 and TTL ≤
-1 s with its own IR cut-off at 35 °C; stirrer, LEDs and laser ≤ 0.5; pumps
-≤ 2 s; no UV.
+allow: heater duty ≤ 0.3 and TTL ≤ 1 s; stirrer, LEDs and laser ≤ 0.5;
+pumps ≤ 2 s; no UV. It has no temperature limit of its own: the HAL's
+cut-off is the only one.
 
 ### 11.4 `chibio-hal-diag`
 
