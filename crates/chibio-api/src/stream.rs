@@ -872,6 +872,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_variables_sub_key_is_not_the_variable() {
+        // What keeps a variable's metadata out of the history and out of
+        // every "is this a variable" test (design.md 7.14).
+        assert_eq!(keys::var_name("var/od.spread"), Some("od.spread"));
+        assert_eq!(keys::var_name("var/od.spread/meta.record"), None);
+        assert_eq!(keys::var_name("var/"), None);
+        assert_eq!(keys::var_name("script/od/x"), None);
+    }
+
+    #[test]
+    fn metadata_keys_qualify_the_key_before_them() {
+        assert_eq!(keys::meta("var/od.spread", "record"), "var/od.spread/meta.record");
+        assert_eq!(keys::meta_key("var/od.spread/meta.record"), Some(("var/od.spread", "record")));
+        // A script field's metadata would parse the same way.
+        assert_eq!(keys::meta_key("script/od/hist/meta.record"), Some(("script/od/hist", "record")));
+        // Never a variable, never a history row, never qualified itself.
+        assert!(keys::is_meta("var/od.spread/meta.record"));
+        assert!(!keys::is_meta("var/od.spread"));
+        assert_eq!(keys::meta_key("var/od.spread"), None);
+        assert_eq!(keys::meta_key("var/od.spread/meta.record/meta.record"), None);
+        assert_eq!(keys::meta_key("/meta.record"), None);
+        assert_eq!(keys::meta_key("var/od.spread/meta."), None);
+    }
+
+    #[test]
     fn keys_and_namespaces() {
         let v = VarName::new("thermostat.target").unwrap();
         assert_eq!(keys::var(&v), "var/thermostat.target");

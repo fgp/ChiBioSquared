@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use chibio_api::stream::{ListenRequest, PlainValue, StreamItem, keys};
-use chibio_api::vars::Value;
+use chibio_api::data::RecordBody;
+use chibio_api::vars::{Value, VarName};
 use chibio_cq::services::datalogger::{DataloggerListen, ext_socket_path};
 
 use super::*;
@@ -67,6 +68,100 @@ fn the_view_with_history_and_events_reaches_the_database() {
     }
     assert_eq!(events(&recs, "joined").len(), 1);
     assert_eq!(events(&recs, "script_activated").len(), 1);
+}
+
+/// A variable its script did not declare `record` for gets a history once
+/// the user overrides its metadata, and stops getting one when that is
+/// taken back (design.md 7.14). The override is state, never a history row,
+/// and a declared `record: true` cannot be taken away.
+#[test]
+fn the_user_can_record_a_variable_the_script_does_not_declare() {
+    const QUIET: &str = r#"
+export("n", #{ default: 0 });
+export("kept", #{ default: 0, record: true });
+on(every(60.0), "tick");
+persist.n = 0;
+fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
+"#;
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    rig.start(&c, &[("quiet", QUIET)]);
+    rig.flush();
+    rig.run_for(65.0);
+    rig.flush();
+    let recs = all_records(&rig, &c);
+    assert!(history(&recs, "quiet.n").is_empty(), "not declared: no history");
+    assert_eq!(history(&recs, "quiet.kept").len(), 3, "declared: the first row and the ticks at 0 and 60 s");
+
+    // Recording it writes its current value as its first row at the next
+    // checkpoint, not only at its next change.
+    let key = keys::meta(&keys::var(&VarName::new("quiet.n").unwrap()), "record");
+    assert_eq!(c.set_value(&key, PlainValue::Bool(true)).unwrap(), PlainValue::Bool(true));
+    rig.run_for(1.0);
+    rig.flush();
+    let recs = all_records(&rig, &c);
+    assert_eq!(values_of(&recs, "quiet.n"), [Value::Int(2)], "the value it has now");
+    // The override is ordinary state; it is never a history row itself.
+    // (SQLite has no booleans: the stored `true` reads back as 1, which is
+    // why a resume accepts either.)
+    assert!(matches!(db_state(&rig)[&key], PlainValue::Bool(true) | PlainValue::Int(1)));
+    assert!(all_records(&rig, &c).iter().all(|r| !matches!(&r.body,
+        RecordBody::Sample { values } if values.keys().any(|k| k.contains("meta.")))), "no metadata in the history");
+
+    rig.run_for(60.0);
+    rig.flush();
+    assert_eq!(values_of(&all_records(&rig, &c), "quiet.n"), [Value::Int(2), Value::Int(3)]);
+
+    // Taken back, the rows stop; the variable keeps its value.
+    assert_eq!(c.set_value(&key, PlainValue::Bool(false)).unwrap(), PlainValue::Bool(false));
+    rig.run_for(60.0);
+    rig.flush();
+    assert_eq!(values_of(&all_records(&rig, &c), "quiet.n"), [Value::Int(2), Value::Int(3)], "no rows once it is off");
+    assert_eq!(db_state(&rig)["var/quiet.n"], PlainValue::Int(4), "it still has its value");
+
+    // What is refused.
+    let kept = keys::meta(&keys::var(&VarName::new("quiet.kept").unwrap()), "record");
+    assert!(c.set_value(&kept, PlainValue::Bool(false)).is_err(), "a declaration is never taken away");
+    assert!(c.set_value("var/quiet.n/meta.plot", PlainValue::Bool(true)).is_err(), "unknown field");
+    assert!(c.set_value("var/quiet.nope/meta.record", PlainValue::Bool(true)).is_err(), "no such variable");
+    assert!(c.set_value("var/quiet.n/meta.record", PlainValue::Int(1)).is_err(), "not a bool");
+    assert!(c.set_value("var/quiet.n/meta.record/meta.record", PlainValue::Bool(true)).is_err(), "never qualified itself");
+}
+
+/// A resume restores the overrides: they travel in the ordinary chunks, so
+/// the reactor records the variable again from its first checkpoint without
+/// the manager saying anything (design.md 7.14).
+#[test]
+fn a_resume_restores_what_the_user_records() {
+    const QUIET: &str = r#"
+export("n", #{ default: 0 });
+on(every(60.0), "tick");
+persist.n = 0;
+fn tick(info) { persist.n += 1; quiet.n = persist.n; }
+"#;
+    let rig = Rig::new();
+    let c = rig.coordinator();
+    rig.start(&c, &[("quiet", QUIET)]);
+    let key = keys::meta(&keys::var(&VarName::new("quiet.n").unwrap()), "record");
+    c.set_value(&key, PlainValue::Bool(true)).unwrap();
+    rig.run_for(65.0);
+    rig.flush();
+    assert_eq!(values_of(&all_records(&rig, &c), "quiet.n"), [Value::Int(1), Value::Int(2)]);
+    rig.crash(c);
+
+    // A new reactor process, resumed from the stored state alone.
+    let c = rig.coordinator();
+    rig.resume(&c);
+    rig.run_for(60.0);
+    rig.flush();
+    let vals = values_of(&all_records(&rig, &c), "quiet.n");
+    assert_eq!(vals.last(), Some(&Value::Int(3)), "still recorded after the resume: {vals:?}");
+    assert!(matches!(db_state(&rig)[&key], PlainValue::Bool(true) | PlainValue::Int(1)));
+}
+
+/// The history values of one variable, in order.
+fn values_of(recs: &[chibio_api::data::Record], var: &str) -> Vec<Value> {
+    history(recs, var).into_iter().map(|(_, v)| v).collect()
 }
 
 #[test]
