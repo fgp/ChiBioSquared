@@ -231,7 +231,7 @@ pub enum VarKind {
     /// A script's variable with `direction: "bidirectional"`: set by the user
     /// and by every script of the reactor.
     Bidirectional,
-    /// Declared by a script with `export(.., #{ type: "event" })`: no variable,
+    /// Declared by a script with `declare_variable(.., #{ type: "event" })`: no variable,
     /// but a button. Writing `true` through the API publishes the event of
     /// this name, if the script is active; nothing is stored.
     Event,
@@ -366,7 +366,7 @@ pub const META_RECORD: &str = "record";
 /// fields are all `None` is no override at all.
 ///
 /// Only `record` can be overridden today. An unknown key is refused, as it
-/// is in a script's own `export(..)` metadata.
+/// is in a script's own `declare_variable(..)` metadata.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetaOverride {

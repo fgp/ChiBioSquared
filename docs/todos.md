@@ -49,7 +49,7 @@ decision:
 * Legacy's CSV logged every cycle the set-points of all LEDs, the laser
   and UV, `zigzag_target`, `media_vol` and `od_zero_setpoint`. Ours:
   `led_*.level`, `hw.laser.level` and `hw.uv.level` have `record: false`;
-  the zigzag target, the volume and the OD zero are exports without
+  the zigzag target, the volume and the OD zero are controller variables without
   `record`. An analysis that needs the light levels over time can't get
   them from the history.
 * Legacy features without a counterpart: `CharacteriseDevice` (spectra of
@@ -143,7 +143,7 @@ resume need an order. (User, 2026-12-18.)
 ### Removing a script during an experiment
 `add_script` adds a script to a running reactor (design.md 7.4); there is
 no removal: a script once added stays, and can only be switched off. A
-`remove_script` would take only an inactive script, drop its exports and
+`remove_script` would take only an inactive script, drop its controller variables and
 its `run/config` key. Not wanted for now (user, 2026-12-18). Also left
 out: adding a library script that was added after the experiment was
 created (the manager would copy the new file into the experiment's

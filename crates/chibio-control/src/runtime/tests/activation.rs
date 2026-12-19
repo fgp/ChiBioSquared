@@ -5,9 +5,9 @@ use super::*;
 use chibio_api::control::ControlError;
 
 const CHECKED: &str = r#"
-export("ok", #{ direction: "input", default: false });
+declare_variable("ok", #{ direction: "input", default: false });
 own(["stir"]);
-on(lifecycle(check), "check");
+on(lifecycle("check"), "check");
 on(every(10.0), "tick");
 fn check(info) { if !chk.ok { throw "not ready: set ok"; } }
 fn tick(info) { hw.stir.level = 0.3; }
@@ -49,8 +49,8 @@ fn the_activation_check_is_read_only() {
         ("a measurement", "measure(#{ od: 1 }, \"tick\");"),
     ] {
         let src = format!(
-            r#"export("x", #{{ default: 0.0 }}); own(["stir"]); state.n = 0; persist.m = 0;
-               on(lifecycle(check), "check"); on(every(10.0), "tick");
+            r#"declare_variable("x", #{{ default: 0.0 }}); own(["stir"]); state.n = 0; persist.m = 0;
+               on(lifecycle("check"), "check"); on(every(10.0), "tick");
                fn check(info) {{ {body} }} fn tick(info) {{ }}"#
         );
         let h = harness();
@@ -67,7 +67,7 @@ fn the_activation_check_is_read_only() {
     let h = harness();
     h.load(&[(
         "c",
-        r#"on(lifecycle(check), "check"); on(every(10.0), "tick");
+        r#"on(lifecycle("check"), "check"); on(every(10.0), "tick");
            fn check(info) { let t = now(); let o = hw.temp.ir; }
            fn tick(info) { }"#,
     )])
@@ -80,7 +80,7 @@ fn the_activation_check_is_read_only() {
 /// A resume restores the active set without running the check again.
 #[test]
 fn resume_does_not_run_the_activation_check() {
-    let src = r#"on(lifecycle(check), "check"); on(every(10.0), "tick");
+    let src = r#"on(lifecycle("check"), "check"); on(every(10.0), "tick");
         persist.n = 0;
         fn check(info) { if now() > 50.0 { throw "too late"; } }
         fn tick(info) { persist.n += 1; }"#;
@@ -130,8 +130,8 @@ fn self_deactivation_commits_the_run_first() {
 }
 
 const MEMORY: &str = r#"
-export("shown", #{ default: 0, persist: false });
-export("kept", #{ default: 0 });
+declare_variable("shown", #{ default: 0, persist: false });
+declare_variable("kept", #{ default: 0 });
 persist.p = 0;
 state.s = 0;
 on(every(10.0), "tick");
@@ -282,7 +282,7 @@ fn events_for_inactive_scripts_are_dropped() {
 const MEASURER: &str = r#"
 own(["stir"]);
 persist.done = 0;
-on(lifecycle(check), "check");
+on(lifecycle("check"), "check");
 on(every(10.0), "run");
 fn check(info) { if hw.stir.level > 5.0 { throw "never"; } }
 fn run(info) { measure(#{ od: 16 }, "measured"); }
@@ -364,7 +364,7 @@ fn a_stale_stop_does_not_leak_into_the_next_activation() {
     let one_shot = r#"
 own(["stir"]);
 persist.late = 0;
-on(lifecycle(check), "check");
+on(lifecycle("check"), "check");
 on(every(20.0), "kick");
 fn check(info) { let x = hw.stir.level; }
 fn kick(info) { on(after(5.0), "later"); }
@@ -387,11 +387,11 @@ fn later(info) { persist.late = 1; hw.stir.level = 0.2; }
 
 const LIFECYCLE: &str = r#"
 own(["stir"]);
-export("fail", #{ direction: "input", default: false });
+declare_variable("fail", #{ direction: "input", default: false });
 persist.log = [];
-on(lifecycle(check), "check");
-on(lifecycle(enabled), "enabled");
-on(lifecycle(started), "started");
+on(lifecycle("check"), "check");
+on(lifecycle("enabled"), "enabled");
+on(lifecycle("started"), "started");
 on(every(10.0), "tick");
 on(event("other.ping"), "ping");
 fn check(info) { if hw.stir.level > 5.0 { throw "never"; } }
@@ -400,7 +400,7 @@ fn started(info) { persist.log.push("started"); }
 fn tick(info) { persist.log.push("tick"); }
 fn ping(info) { persist.log.push("ping"); }
 "#;
-const OTHER: &str = r#"declare_event("ping"); on(lifecycle(enabled), "kickoff"); fn kickoff(info) { emit("ping"); }"#;
+const OTHER: &str = r#"declare_event("ping"); on(lifecycle("enabled"), "kickoff"); fn kickoff(info) { emit("ping"); }"#;
 
 fn log(h: &H) -> Vec<String> {
     h.state("l")["log"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
@@ -498,7 +498,7 @@ fn a_resume_runs_only_started_and_waits_for_the_pause_to_end() {
 #[test]
 fn lifecycle_declarations_are_checked() {
     for (src, want) in [
-        (r#"on(lifecycle(started), "a"); on(lifecycle(started), "a"); fn a(info) {}"#, "declared twice"),
+        (r#"on(lifecycle("started"), "a"); on(lifecycle("started"), "a"); fn a(info) {}"#, "declared twice"),
         (r#"on(after(1.0), "a"); fn a(info) {}"#, "not allowed at the top level"),
         (r#"on(lifecycle(nothing), "a"); fn a(info) {}"#, "nothing"),
     ] {
@@ -506,6 +506,6 @@ fn lifecycle_declarations_are_checked() {
         assert!(e.to_string().contains(want), "{src}: {e}");
     }
     let h = harness();
-    h.run(&[("t", r#"on(lifecycle(started), "a"); fn a(info) { on(lifecycle(enabled), "a"); }"#)]);
+    h.run(&[("t", r#"on(lifecycle("started"), "a"); fn a(info) { on(lifecycle("enabled"), "a"); }"#)]);
     assert!(h.errors("t")[0].contains("only allowed at the top level"), "{:?}", h.errors("t"));
 }

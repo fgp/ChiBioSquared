@@ -34,7 +34,7 @@ watchdog behave as the simulator assumes.
 
 ## 2. Corner cases per std script (T1 unless noted)
 
-Observation in every case: the exported variables (`H::get` / `ReactorClient`
+Observation in every case: the controller variables (`H::get` / `ReactorClient`
 vars), records and events (`MemoryRecorder` / `records`), script status
 (`status`, `last_error`), the log (scripts' failed runs and `log_warn` /
 `log_error` lines: captured in-process, the processes' log output in a

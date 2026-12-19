@@ -44,7 +44,7 @@ fn thread_cpu(tid: i32) -> Duration {
 }
 
 const SPIN: &str = r#"
-export("go", #{ direction: "input", default: true });
+declare_variable("go", #{ direction: "input", default: true });
 on(every(100.0), "run");
 fn run(info) { while rtspin.go { } }
 "#;

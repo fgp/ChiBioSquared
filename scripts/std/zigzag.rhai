@@ -9,9 +9,9 @@ describe(#{ title: "Zigzag", standard: true,
             description: "Lets the OD rise and fall around the target, to estimate the growth rate. It sets the turbidostat's OD target while it is on." });
 needs(["od", "turbidostat"]);
 own(["turbidostat.target"]);
-export("target", #{ direction: "input", default: 0.5, min: 0.01, max: 5.0, unit: "OD", label: "OD target", group: "Zigzag", step: 0.05, precision: 3 });
-export("width",  #{ direction: "input", default: 0.04, min: 0.0, max: 1.0, unit: "OD", label: "Width", group: "Zigzag", step: 0.01, precision: 3, description: "how far the OD goes above and below the target" });
-export("growth_rate", #{ default: 2.0, unit: "1/h", record: true, label: "Growth rate", group: "Growth", plot: "Growth rate", precision: 3 });   // 2: as in legacy
+declare_variable("target", #{ direction: "input", default: 0.5, min: 0.01, max: 5.0, unit: "OD", label: "OD target", group: "Zigzag", step: 0.05, precision: 3 });
+declare_variable("width",  #{ direction: "input", default: 0.04, min: 0.0, max: 1.0, unit: "OD", label: "Width", group: "Zigzag", step: 0.01, precision: 3, description: "how far the OD goes above and below the target" });
+declare_variable("growth_rate", #{ default: 2.0, unit: "1/h", record: true, label: "Growth rate", group: "Growth", plot: "Growth rate", precision: 3 });   // 2: as in legacy
 
 state.growing = true;                    // else diluting
 state.readings = 0;

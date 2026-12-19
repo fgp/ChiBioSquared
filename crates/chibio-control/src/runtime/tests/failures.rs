@@ -86,7 +86,7 @@ fn try_catch_cannot_swallow_termination() {
 fn failing_script_stays_active_and_recovers_with_its_next_good_run() {
     let h = harness();
     h.run(&[
-        ("f", r#"own(["pump1"]); export("fail", #{ direction: "input", default: true }); on(every(10.0), "run");
+        ("f", r#"own(["pump1"]); declare_variable("fail", #{ direction: "input", default: true }); on(every(10.0), "run");
                  fn run(info) { hw.pump1.dir = 1; if f.fail { throw "boom"; } }"#),
         ("good", STEADY),
     ]);
@@ -228,7 +228,7 @@ fn a_timed_action_that_fails_to_start_stops_the_later_ones_of_its_run() {
     h.reactor.fail_next("run_pump", HalError::invalid("rejected for the test"));
     h.run(&[(
         "c",
-        r#"own(["pump1", "pump2"]); declare_event("waste"); declare_event("medium"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "start_pumps"); } on(event("c.waste"), "waste"); on(event("c.medium"), "medium");
+        r#"own(["pump1", "pump2"]); declare_event("waste"); declare_event("medium"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "start_pumps"); } on(event("c.waste"), "waste"); on(event("c.medium"), "medium");
            state.waste = 0; state.medium = 0;
            fn start_pumps(info) { pump_run("pump2", 5.0, #{ done: "waste" }); pump_run("pump1", 1.0, #{ done: "medium" }); }
            fn waste(info) { state.waste += 1; }
@@ -262,7 +262,7 @@ fn a_run_waiting_for_the_hal_to_start_a_pump_is_not_wedged() {
     h.reactor.set_pump_delay(Duration::from_secs(45));
     h.run(&[(
         "c",
-        r#"own(["pump2"]); declare_event("waste"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "start"); } on(event("c.waste"), "waste");
+        r#"own(["pump2"]); declare_event("waste"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "start"); } on(event("c.waste"), "waste");
            state.waste = 0;
            fn start(info) { pump_run("pump2", 5.0, #{ done: "waste" }); }
            fn waste(info) { state.waste += 1; }"#,

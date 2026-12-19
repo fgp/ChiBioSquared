@@ -11,27 +11,27 @@
 describe(#{ title: "OD", standard: true,
             description: "Measures the OD whenever the culture has settled. Calibrate it first." });
 needs(["chemostat", "thermostat"]);
-export("true_od",   #{ direction: "input", default: 0.0, record: true, min: 0.0, max: 10.0, unit: "OD", label: "True OD in the vial", group: "Calibration", precision: 3,
+declare_variable("true_od",   #{ direction: "input", default: 0.0, record: true, min: 0.0, max: 10.0, unit: "OD", label: "True OD in the vial", group: "Calibration", precision: 3,
                        description: "used by the calibration only" });
-export("calibrate",  #{ type: "event", label: "Calibrate", group: "Calibration",
+declare_variable("calibrate",  #{ type: "event", label: "Calibrate", group: "Calibration",
                         description: "takes 20 minutes or more; set the true OD first" });
-export("max_error", #{ direction: "input", default: 0.01, min: 0.0001, max: 1.0, unit: "OD", label: "Maximal error", group: "Calibration", precision: 4, advanced: true,
+declare_variable("max_error", #{ direction: "input", default: 0.01, min: 0.0001, max: 1.0, unit: "OD", label: "Maximal error", group: "Calibration", precision: 4, advanced: true,
                        description: "the standard error of the mean of the readings must not exceed this" });
-export("max_drift", #{ direction: "input", default: 0.001, min: 0.00001, max: 1.0, unit: "OD/min", label: "Maximal drift/min", group: "Calibration", precision: 5, advanced: true,
+declare_variable("max_drift", #{ direction: "input", default: 0.001, min: 0.00001, max: 1.0, unit: "OD/min", label: "Maximal drift/min", group: "Calibration", precision: 5, advanced: true,
                        description: "the readings must not drift faster than this, up or down" });
-export("window",    #{ direction: "input", default: 20, min: 3, max: 200, label: "Readings taken for calibration", group: "Calibration", advanced: true });
-export("value",      #{ default: 0.0, unit: "OD", record: true, label: "OD", group: "OD", plot: "OD", overview: true, precision: 3 });
-export("raw",        #{ default: 0.0, record: true, label: "Raw reading", group: "OD", precision: 0,
+declare_variable("window",    #{ direction: "input", default: 20, min: 3, max: 200, label: "Readings taken for calibration", group: "Calibration", advanced: true });
+declare_variable("value",      #{ default: 0.0, unit: "OD", record: true, label: "OD", group: "OD", plot: "OD", overview: true, precision: 3 });
+declare_variable("raw",        #{ default: 0.0, record: true, label: "Raw reading", group: "OD", precision: 0,
                         description: "the mean of the last measurement's raw readings" });
-export("calibrated", #{ default: false, label: "Calibrated", group: "Calibration" });
-export("zero",       #{ default: 0.0, record: true, label: "Zero (raw reading at OD 0)", group: "Calibration", precision: 0 });
-export("spread",     #{ default: 0.0, persist: false, label: "Spread of the raw readings", group: "OD", advanced: true, precision: 0,
+declare_variable("calibrated", #{ default: false, label: "Calibrated", group: "Calibration" });
+declare_variable("zero",       #{ default: 0.0, record: true, label: "Zero (raw reading at OD 0)", group: "Calibration", precision: 0 });
+declare_variable("spread",     #{ default: 0.0, persist: false, label: "Spread of the raw readings", group: "OD", advanced: true, precision: 0,
                        description: "the standard deviation of the last measurement's raw readings" });
-export("status",     #{ default: "", persist: false, label: "OD status", group: "OD", overview: true });
-export("readings",   #{ default: 0, persist: false, label: "Readings", group: "Calibration" });
-export("error",      #{ default: 0.0, persist: false, unit: "OD", label: "Error", group: "Calibration", precision: 4 });
-export("drift",      #{ default: 0.0, persist: false, unit: "OD/min", label: "Drift/min", group: "Calibration", precision: 5 });
-export("drifting",   #{ default: false, persist: false, label: "Drifting", group: "Calibration",
+declare_variable("status",     #{ default: "", persist: false, label: "OD status", group: "OD", overview: true });
+declare_variable("readings",   #{ default: 0, persist: false, label: "Readings", group: "Calibration" });
+declare_variable("error",      #{ default: 0.0, persist: false, unit: "OD", label: "Error", group: "Calibration", precision: 4 });
+declare_variable("drift",      #{ default: 0.0, persist: false, unit: "OD/min", label: "Drift/min", group: "Calibration", precision: 5 });
+declare_variable("drifting",   #{ default: false, persist: false, label: "Drifting", group: "Calibration",
                         description: "the drift differs significantly from zero (p < 0.01)" });
 
 // The OD curve: OD = CAL_B r + CAL_A r^2, r = log10(zero / raw).

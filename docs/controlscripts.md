@@ -23,7 +23,7 @@ Rhai itself is documented at <https://rhai.rs/book/>.
   (`thermostat` for `std/thermostat.rhai`); it must match
   `[a-z][a-z0-9_]{0,31}` and must not be a reserved namespace (section 4).
   The name is also the namespace of the script's variables: the script
-  writes its export `target` as `thermostat.target`, so it must be attached
+  writes its controller variable `target` as `thermostat.target`, so it must be attached
   under the name it uses for itself.
 * A reactor **joins** an experiment with a set of scripts, named by path
   in the experiment's copy of the library: when an experiment is created,
@@ -48,7 +48,7 @@ Rhai itself is documented at <https://rhai.rs/book/>.
   whatever comes later is another handler, started by a timer, an event
   or the result of a measurement (section 9, "continuation-passing style").
 * Each active script runs on its own thread. Handlers of one script never
-  overlap; different scripts run in parallel and talk through exported
+  overlap; different scripts run in parallel and talk through controller
   variables and named events.
 * A handler run is a transaction: all its effects apply together when it
   returns, or not at all (section 3).
@@ -57,8 +57,8 @@ Rhai itself is documented at <https://rhai.rs/book/>.
 // A minimal script, attached as `blink`: LED D on for 10 s every minute.
 describe(#{ title: "Blink", description: "LED D for 10 s every minute." });
 own(["led_d"]);
-export("level", #{ direction: "input", default: 0.1, min: 0.0, max: 1.0, label: "Intensity" });
-export("pulses", #{ default: 0, record: true, label: "Pulses given" });
+declare_variable("level", #{ direction: "input", default: 0.1, min: 0.0, max: 1.0, label: "Intensity" });
+declare_variable("pulses", #{ default: 0, record: true, label: "Pulses given" });
 persist.pulses = 0;
 on(every(60.0), "handle_tick");
 
@@ -71,7 +71,7 @@ fn handle_tick(info) {
 
 ---
 
-## 2. Declarations (export, describe, needs)
+## 2. Declarations (declare_variable, describe, needs)
 
 The top level of a script may contain only the following. It runs when the
 script is loaded: for the library listing, for the validation of a
@@ -83,7 +83,7 @@ process.
 | `describe(#{ title, description, standard })` | what the script is, for the script library (2.2) |
 | `needs(["name", ...])` | scripts that must be attached together with this one (2.2) |
 | `own(["ns", ...])` | the raw resource namespaces, and the variables of other scripts, that the script controls while it is active (section 4.3) |
-| `export("name", meta)` | declares the variable or event `<script>.<name>` (2.1) |
+| `declare_variable("name", meta)` | declares the variable or event `<script>.<name>` (2.1) |
 | `declare_event("name")` | an event `<script>.<name>` that this script emits, with `emit` / `emit_after` or as the `done` event of a timed action (section 3.1) |
 | `declare_condition("name")` | an event of this script that other scripts can hold (section 3.6) |
 | `on(event, "handler")` | registers a handler for a timer or an event (section 3) |
@@ -112,7 +112,7 @@ Rules; a violation is a load error, reported with line and column:
 * `needs` takes script names; a script cannot need itself.
 * `import` resolves nothing and `eval` is disabled: a script is one file.
 
-### 2.1 `export(name, meta)`
+### 2.1 `declare_variable(name, meta)`
 
 Declares a variable `<script>.<name>` in the reactor's variable store,
 visible to the web UI, `chibioctl` and all scripts of the reactor, or an
@@ -124,7 +124,7 @@ event. A variable has a `direction`:
 | `"input"` | the user (web UI, `chibioctl reactor <dev> set`); for every script it is read-only | settings | `turbidostat.volume`, `chemostat.stir_level` |
 | `"bidirectional"` | the user and every script of the reactor | set-points that scripts may change too | `thermostat.target`, `chemostat.pump1_rate` |
 
-* An export with `type: "event"` is not a variable but an **event** of the
+* A declaration with `type: "event"` is not a variable but an **event** of the
   script that the user triggers: the web UI shows a button,
   `chibioctl reactor M0 set od.calibrate true` does the same. Scripts
   subscribe to it as to any other event (section 3.1). It can only be
@@ -132,9 +132,35 @@ event. A variable has a `direction`:
   `description` and `advanced` go with it:
 
   ```rhai
-  export("calibrate", #{ type: "event", label: "Calibrate" });
+  declare_variable("calibrate", #{ type: "event", label: "Calibrate" });
   on(event("od.calibrate"), "handle_calibrate");
   ```
+
+**Reading and writing it.** A controller variable is not a Rhai variable:
+it lives in the reactor's variable store, and a script reaches it by its
+full name `<script>.<name>` — its own as well as another script's. Within
+the script that declares it that is plain assignment, as to a local:
+
+```rhai
+declare_variable("value", #{ default: 0.0, unit: "OD" });
+// ... in a handler:
+od.value = x;                      // write
+let e = od.value - od.zero;        // read
+```
+
+There is no setter call and no special prefix for a script's own
+variables: the namespace *is* the script's name, so `od.value` means the
+variable `value` of the script `od`, written the same way inside `od` and
+in any other script. Section 10 has the whole namespace table — the other
+scripts' variables, the device's `hw.*`, and what each `direction` allows a
+script to write.
+
+A write within a handler is **not** applied at once: the run is a
+transaction, and its writes take effect together when it returns (section
+3.4). Reading the variable again in the same run gives what that run
+wrote; other scripts see it only once the run has returned. A write the
+variable's `direction` does not allow is an error of that run, not a
+silent no-op.
 
 There are no per-run initial values. A variable starts at its `default`
 (or, after a restart, at its saved value); the user sets inputs while the
@@ -169,7 +195,7 @@ first start, as the user would: the installation's system defaults
 `label`, `group`, `advanced`, `step`, `precision`, `plot`, `range` and `overview` do
 not affect the runtime; they exist so that the web UI can build a script's controls from
 its declarations alone. The UI holds no knowledge of a particular script.
-The standard scripts give every export a `label` and a `group`.
+The standard scripts give every controller variable a `label` and a `group`.
 
 ### 2.2 `describe`, `needs` and the script library
 
@@ -191,7 +217,7 @@ levels, hidden files skipped. A library path is looked up in the system
 directory first; a user file with the path of a system file is not listed
 and never used (nor copied into an experiment). Each file is loaded alone
 and without side effects. An entry carries the path, title, description,
-`standard`, `needs`, the owned resources, and the exports with
+`standard`, `needs`, the owned resources, and the controller variables with
 their full metadata. A file that does not load is listed with its error.
 The standard scripts come first, the rest by path.
 
@@ -207,7 +233,7 @@ experiment was created refuses the join.
 | no scripts; a name used twice | error |
 | a script that cannot be read or does not load (syntax, top-level rules, invalid name); a library path that is absolute or contains `..` | error |
 | a `needs` entry that is not in the set | error |
-| `on(event("<s>.<name>"), ..)` for a script `s` in the set that declares no such event (with `declare_event`, `declare_condition` or an event export); `on(expired("<s>.<name>"), ..)` where `name` is not a condition of `s` | error |
+| `on(event("<s>.<name>"), ..)` for a script `s` in the set that declares no such event (with `declare_event`, `declare_condition` or a `declare_variable` of type `"event"`); `on(expired("<s>.<name>"), ..)` where `name` is not a condition of `s` | error |
 | two or more scripts own the same resource | warning: only one of them can be active at a time |
 
 A join with errors is refused. Ownership conflicts are warnings because
@@ -225,8 +251,8 @@ registered with `on(<event>, "<handler>")`.
 ```rhai
 on(every(60.0), "handle_tick");                  // top level: a repeating timer
 on(event("chemostat.settled"), "handle_settled"); // top level: a named event
-on(lifecycle(check), "check_calibrated");        // top level: may refuse the switch-on
-on(lifecycle(started), "handle_started");        // top level: each time the script starts running
+on(lifecycle("check"), "check_calibrated");        // top level: may refuse the switch-on
+on(lifecycle("started"), "handle_started");        // top level: each time the script starts running
 
 fn handle_started(info) {
     on(after(10.0), "handle_warmed_up");         // in a handler: a one-shot
@@ -248,12 +274,12 @@ stand out from helpers. The runtime does not enforce this.
 | `on(updated("<variable>"), h)` | top level only | `h(info, value)` runs after every write of the variable, whoever writes it (a script, the user, the runtime) and also if the value stays the same. The full name (`hw.temp.ir`, `od.value`; section 4) of an existing variable is expected. A script that writes several variables in one run causes one event each; a failed run causes none |
 | `on(released("<name>"), h)` | top level only | `h` runs when a condition of this script is released (section 3.6) |
 | `on(expired("<script>.<name>"), h)` | top level only | `h` runs when this script's hold of a condition runs out (section 3.6) |
-| `on(lifecycle(check), h)`, `on(lifecycle(enabled), h)`, `on(lifecycle(started), h)` | top level only | the script's lifecycle events (section 3.8) |
+| `on(lifecycle("check"), h)`, `on(lifecycle("enabled"), h)`, `on(lifecycle("started"), h)` | top level only | the script's lifecycle events (section 3.8) |
 
 A one-shot is never declared at the top level (`on(after(..))` there is
 an error): it would be re-armed or lost when the reactor restarts. A
 sequence that starts when the script starts begins in
-`on(lifecycle(started), ..)`.
+`on(lifecycle("started"), ..)`.
 
 Named events come from three places:
 
@@ -262,10 +288,10 @@ Named events come from three places:
 | a script | `emit("name")`, `emit("name", args..)` | the start of the run |
 | a script | `emit_after(d, "name")`, `emit_after(d, "name", args..)`, 0 ≤ `d` ≤ 86 400 | the start of the run plus `d` |
 | the end of a timed action | `pump_run(.., #{ done: "name" })`, `pulse(.., #{ done: "name" })`, with `args: [..]` if wanted (section 5) | when the HAL stopped the action |
-| the user | the button of an `export("name", #{ type: "event" })` (section 2.1) | when it is pressed |
+| the user | the button of an event declared with `declare_variable("name", #{ type: "event" })` (section 2.1) | when it is pressed |
 
 In all cases the event is called `<script>.<name>` after the script that
-made the call or the export. `name` matches `[a-z][a-z0-9_]{0,31}`; `failed` and
+made the call or the declaration. `name` matches `[a-z][a-z0-9_]{0,31}`; `failed` and
 `stopped` are reserved. `emit` and `emit_after` are available in handlers
 only.
 
@@ -279,7 +305,7 @@ declare_condition("settled");     // an event that others can hold (section 3.6)
 
 Emitting an undeclared name, or naming one as `done`, is an error of
 that run. A name is declared once: as an event, a condition or an event
-export (`export("name", #{ type: "event" })`, the user's buttons; those are
+event (`declare_variable("name", #{ type: "event" })`, the user's buttons; those are
 visible in the UI, declared events are not). Subscriptions are checked
 at the join: `on(event("<s>.<name>"), ..)` for a script `s` in the set
 that declares no such event is an error (section 2.2), so a typo does not
@@ -304,7 +330,7 @@ fn handle_dosed(info, seconds, dose) { log(`dose ${dose}: ${seconds} s`); }
   reactor process loses both (section 3.3).
 
 The standard scripts' events carry none: what happened is read from
-exported variables. Those are the current values, not a snapshot.
+controller variables. Those are the current values, not a snapshot.
 
 Events are scoped to one reactor, and they are not written to the
 experiment's records.
@@ -369,7 +395,7 @@ fields with `dt` 0 and `missed` 0.
   queued events and measurements are dropped too, so a freshly activated script never sees
   anything stale.
 * **Re-activation.** Timers start afresh (`every` handlers due at once,
-  after `lifecycle(started)`, section 3.8).
+  after `lifecycle("started")`, section 3.8).
   `info.dt` covers the inactive time, `info.missed` is 0, and `info.first` is
   true only if the handler has never run in this experiment.
 * **Pause** (the device is faulted or absent, or the HAL is down): no new
@@ -381,7 +407,7 @@ fields with `dt` 0 and `missed` 0.
   are part of the checkpoint (section 6.2) and keep their schedule; a
   timer that became due in the meantime runs once. Pending one-shots
   and queued events live only in the reactor's memory and are **lost**;
-  `lifecycle(started)` runs first (section 3.8), so a script restarts
+  `lifecycle("started")` runs first (section 3.8), so a script restarts
   its chains there. After a reboot or a crash of the datalogger the state rolls back to
   the last commit anyway, so scripts must cope with lost links
   regardless (section 3.5).
@@ -398,7 +424,7 @@ fields with `dt` 0 and `missed` 0.
 
 A handler run is a transaction. Its **effects** are
 
-* writes to device variables (raw outputs and the script's exports),
+* writes to device variables (raw outputs and the script's controller variables),
 * changes to `persist` and `state`,
 * one-shots scheduled with `on(after(..))`,
 * events from `emit` / `emit_after`,
@@ -567,9 +593,9 @@ steps run late as usual.
 ### 3.8 Lifecycle events
 
 ```rhai
-on(lifecycle(check), "check_calibrated");   // may refuse the switch-on
-on(lifecycle(enabled), "handle_enabled");   // once per switch-on
-on(lifecycle(started), "handle_started");   // each time the script starts running
+on(lifecycle("check"), "check_calibrated");   // may refuse the switch-on
+on(lifecycle("enabled"), "handle_enabled");   // once per switch-on
+on(lifecycle("started"), "handle_started");   // each time the script starts running
 ```
 
 A script can handle three steps of its own life, each with at most one
@@ -613,7 +639,7 @@ Scripts read and write them directly, in handlers and in helper functions:
 ```rhai
 let e = thermostat.target - hw.temp.ir;   // read
 hw.heater.duty = 0.3;                     // write (the script must own "heater")
-od.value = x;                          // write an export of the script itself
+od.value = x;                          // write a controller variable of this script
 let x = hw["led_a"].level;             // index form, for computed names
 ```
 
@@ -628,7 +654,7 @@ before the local is declared.
 | `hw.heater`, `hw.stir`, `hw.uv`, `hw.laser`, `hw.led_a` … `hw.led_i`, `hw.led_v`, `hw.pump1` … `hw.pump4` | raw actuator resources | the owning script, or a manual-control session, or nobody |
 | `hw.temp` | temperature sensors | the runtime |
 | `hw.id`, `hw.slot`, … | device information | the runtime |
-| `<script>` | the exports of each attached script | depends on the `direction` (section 2.1) |
+| `<script>` | the controller variables of each attached script | depends on the `direction` (section 2.1) |
 | `persist`, `state` | the running script's private memory (section 6) | the script |
 
 Reserved names, not usable as script names: `hw`, `persist`, `state`, `info`,
@@ -637,7 +663,7 @@ Reserved names, not usable as script names: `hw`, `persist`, `state`, `info`,
 
 Every script can **read** every variable of the reactor: the sensors, the
 raw outputs of other scripts (a script can see that the stirrer is on from `hw.stir.level`), and the
-exports of the other attached scripts.
+controller variables of the other attached scripts.
 
 ### 4.2 Raw variables
 
@@ -721,7 +747,7 @@ sample is a script error; a sensor that fails later keeps its last value
 (measuring the temperatures reports a missing reading as `()`).
 
 The OD zero is not a device variable: it is measured per experiment by the
-`od` script and exported as `od.zero` (section 10).
+`od` script and declared as `od.zero` (section 10).
 
 ### 4.5 Checked writes
 
@@ -884,7 +910,7 @@ Pass a string to `log`: `log(x)` with a *number* is Rhai's logarithm.
 
 **Recording.** A variable's history comes from its declaration: every
 variable with `record: true` (the temperatures, the recorded raw outputs,
-recorded exports) has one. There is no recording call, and a script cannot
+recorded controller variables) has one. There is no recording call, and a script cannot
 change this while it runs.
 
 The user can record a variable a script did not declare, and stop recording
@@ -905,7 +931,7 @@ it recorded.
   change gets no row, and readers carry its last value forward.
 * So record what has a meaning at any time (a set-point, a status, a
   controller output) and the results of a step, each as its own
-  exported variable written in the step's run. Results written in one
+  controller variable written in the step's run. Results written in one
   run land in the same row.
 
 The history plots of the web UI and the CSV export read these rows
@@ -918,10 +944,10 @@ The history plots of the web UI and the CSV export read these rows
 A script has three kinds of data. Choosing the right one for each value is
 most of the design of a script.
 
-| | Exports | `persist.x` | `state.x` |
+| | Controller variables | `persist.x` | `state.x` |
 |---|---|---|---|
 | Visible to | everyone: UI, `chibioctl`, other scripts | the script only (readable through the API for debugging) | the script only (likewise) |
-| Declared by | `export(..)` with metadata | `persist.x = default;` at the top level | `state.x = default;` at the top level |
+| Declared by | `declare_variable(..)` with metadata | `persist.x = default;` at the top level | `state.x = default;` at the top level |
 | Types | float, int, bool, string | those, plus arrays and maps of plain data | the same |
 | Written by | the script or the user, by `direction` | the script | the script |
 | Recorded | if `record: true` | no | no |
@@ -934,7 +960,7 @@ In short: what others should see is an output; what the user sets is an
 input; what the controller must remember for the whole experiment is
 `persist`; what describes "where am I right now" is `state`. A value that
 the script computes and that should also be shown or plotted is kept in
-`persist` or `state` *and* copied to an export when it changes.
+`persist` or `state` *and* copied to a controller variable when it changes.
 
 `state` is not lost at a restart of the reactor process: the scripts that
 were active continue where the last checkpoint left them. It is lost at
@@ -977,7 +1003,7 @@ each ([design.md](design.md) 6.10):
 * each field of each script's committed `persist` and `state`;
 * the timers of the active scripts, and when each handler last ran
   (for `info.dt` and `info.first`);
-* the values of all variables with `persist: true`: exports, the
+* the values of all variables with `persist: true`: controller variables, the
   raw outputs and their configuration.
 
 Pending one-shots and queued events are not part of it: they live
@@ -1056,8 +1082,8 @@ events, even if every run fails, and its ownership, outputs, `state`,
 count and do not survive a restart. Other scripts are not affected, and
 a script that depends on one whose last run failed (`needs`) is not
 affected either: a script is a dependency as long as it is active. A script
-that wants a permanent failed state implements it itself (an
-export it checks, and `deactivate()`); the runtime may later give scripts
+that wants a permanent failed state implements it itself (a
+controller variable it checks, and `deactivate()`); the runtime may later give scripts
 more power over their own activation.
 
 **A wedged script.** A script thread that makes no progress for 30 s (in a
@@ -1118,10 +1144,12 @@ wrong can ruin an experiment; it cannot overheat a reactor.
 
 Notes on Rhai as configured here:
 
-* `export` (a Rhai keyword) and `default` (a reserved word) work as shown
-  in this document. Other words that Rhai reserves (`go`, `match`, `case`,
-  `new`, `var`, `null`, …) can be used as variable names and map keys, but
-  not as function names. Keywords such as `switch` and `if` cannot be
+* `default` (a word Rhai reserves) works as a map key as shown in this
+  document. Other words that Rhai reserves (`go`, `match`, `case`, `new`,
+  `var`, `null`, …) can be used as variable names and map keys, but not as
+  function names. `export` and `import` stay Rhai's own keywords — modules
+  are disabled here, so neither does anything, and neither can be used as a
+  name. Keywords such as `switch` and `if` cannot be
   unquoted map keys.
 * Scripts cannot access files, the network or a clock other than through
   the functions of section 5. A panic in a native function is caught and
@@ -1152,28 +1180,28 @@ cleared by the next successful one or by an activation).
 
 1. **Join.** Once per experiment and reactor: the configuration is
    validated, the scripts are loaded from the experiment's copy of the
-   library (section 2.2), each top level runs, the exports are declared in the store. Every script
+   library (section 2.2), each top level runs, the controller variables are declared in the store. Every script
    is inactive. Experiment time runs from here. The scripts chosen to be
    switched on at the start are then activated (item 3); the join counts
    once that is done and committed (section 3.8). A script **added** to
    the running reactor later (design.md 7.4) goes through the same: its
    file is checked, the set validated with it, its top level run, its
-   exports declared; it is inactive, and the others are not touched.
+   controller variables declared; it is inactive, and the others are not touched.
 2. **Settings.** Inputs and bidirectional variables can be written at any
    time from the join on, also while the script is inactive. A script
    reads its inputs when it uses them, so a change takes effect at the
    next handler run.
 3. **Activation** (switch-on).
-   * `lifecycle(check)` runs first, if declared (section 3.8): read-only;
+   * `lifecycle("check")` runs first, if declared (section 3.8): read-only;
      if it throws, the activation is refused with the thrown message and
      nothing changes.
    * Then ownership is taken (an error names the script that holds a
      resource; a manual session yields). The owned outputs start at their
      defaults.
-   * Then `lifecycle(enabled)` runs; an error in it refuses the
+   * Then `lifecycle("enabled")` runs; an error in it refuses the
      activation (its effects are discarded, the resources released). A
      `script_activated` event is written.
-   * Then `lifecycle(started)` runs, and the timers start: every `every`
+   * Then `lifecycle("started")` runs, and the timers start: every `every`
      handler is due at once.
    * Activation is possible only while the reactor is joined and not
      paused. Activating an active script does nothing.
@@ -1188,15 +1216,15 @@ cleared by the next successful one or by an activation).
    effects (after `deactivate()` the run's effects are applied first),
    one-shots, queued events and the completions of running timed actions
    are dropped, the resources are released and go to their defaults,
-   `state` and the `persist: false` exports are reset. `persist` and the
-   other exports are kept. A `script_deactivated` event records who did it
+   `state` and the `persist: false` controller variables are reset. `persist` and the
+   other controller variables are kept. A `script_deactivated` event records who did it
    (`user`, `self`, `experiment_end`). Deactivation is accepted
    in every state of a joined reactor, also while paused.
 7. **Restart of the reactor process** (crash, update between experiments,
    reboot): the scripts are loaded again, memory and variables are
    restored from the checkpoint, and the scripts that were active are
-   activated again **without** `lifecycle(check)` and
-   `lifecycle(enabled)`: only `lifecycle(started)` runs, first. Their
+   activated again **without** `lifecycle("check")` and
+   `lifecycle("enabled")`: only `lifecycle("started")` runs, first. Their
    outputs are re-applied, their timers continue (pending one-shots and
    queued events are lost), and a timer that became due during the
    downtime runs once, with `info.dt` covering the downtime (after a
@@ -1218,11 +1246,11 @@ waits. The rules below are the ones they follow.
 
 1. A header comment: what the script does and which legacy function it
    ports (with the `app.py` line range), what it owns and needs, its
-   exports, events and private memory, the legacy quirks it
+   controller variables, events and private memory, the legacy quirks it
    keeps, and its **intended deviations from legacy**, each with its
    reason.
 2. `describe`, `needs`, `own`.
-3. The exports, each with `label` and `group`, a `unit` where
+3. The controller variables, each with `label` and `group`, a `unit` where
    there is one, `min` / `max` for every number the user can set, and
    `choices` for every string input.
 4. Constants, then the `on(..)` registrations.
@@ -1443,12 +1471,12 @@ of the hardware or the biology that is not written down anywhere.
   Decide which scripts are alternatives (`legacy_control` and the
   others). Better: one script owns the resource and lets the others
   control it through bidirectional variables (`chemostat.pump1_rate`).
-* A precondition for running belongs in `lifecycle(check)` with a
+* A precondition for running belongs in `lifecycle("check")` with a
   message the user can act on, not in a handler that fails later.
 * What must happen once when the script is switched on (e.g. a first
-  set-point, an initial dose) belongs in `lifecycle(enabled)`; what must
+  set-point, an initial dose) belongs in `lifecycle("enabled")`; what must
   happen every time it starts running, also after a restart of the
-  reactor (e.g. starting a chain of one-shots), in `lifecycle(started)`.
+  reactor (e.g. starting a chain of one-shots), in `lifecycle("started")`.
 
 **Failing versus alerting**
 
@@ -1464,7 +1492,7 @@ of the hardware or the biology that is not written down anywhere.
   script keeps working, and log them **once**, not on every tick: keep a
   flag in `state` (`state.faults == 1` in the thermostat). The flag resets with the
   activation.
-* A condition the user must see continuously is an export (`od.status`), since the UI shows variables continuously and logs only under System → Log.
+* A condition the user must see continuously is a controller variable (`od.status`), since the UI shows variables continuously and logs only under System → Log.
 * Unknown input values cannot occur when `choices` is declared; do not
   re-validate what the store enforces.
 
@@ -1474,10 +1502,10 @@ of the hardware or the biology that is not written down anywhere.
   name of a duration input (`interval_s`) and declare
   `unit: "s"`. Temperatures are °C. Levels and duties are 0 to 1. A pump
   rate is the fraction of its period, signed.
-* Exports are named for what they are, in snake case, without
+* Controller variables are named for what they are, in snake case, without
   the script's name (`turbidostat.target`, not `turbidostat.turbidostat_target`).
   Groups of related variables share a prefix (`pump1_rate`, `pump2_rate`).
-* An export that only reports status or progress gets `persist: false`,
+* A controller variable that only reports status or progress gets `persist: false`,
   so that it does not show an old value while the script is off.
 * Constants that legacy hard-codes stay constants (`const PERIOD = 30.0`),
   with the legacy name in a comment. Make an input only of what legacy
@@ -1668,10 +1696,10 @@ one, then stays. A calibration can be repeated at any time.
 | `window` | input | 20 | how many readings are taken for the calibration |
 | `value` | output, recorded | 0 | the OD |
 | `raw` | output, recorded | 0 | the mean raw reading of the last measurement, every cycle, also before the calibration (while calibrating only once the temperature is right); other scripts, e.g. the stirring monitor, use it |
-| `calibrated`, `zero` | exports (`zero` recorded) | false, 0 | the result of the calibration |
+| `calibrated`, `zero` | controller variables (`zero` recorded) | false, 0 | the result of the calibration |
 | `status` | output | | what it is doing, in words |
 | `spread` | output | 0 | the standard deviation of the last measurement's raw readings, with `raw` |
-| `readings`, `error`, `drift`, `drifting` | exports | | the progress of the calibration |
+| `readings`, `error`, `drift`, `drifting` | controller variables | | the progress of the calibration |
 
 `raw`, `zero` and `true_od` are recorded, so the raw readings and each
 calibration are in the history.
@@ -2015,7 +2043,7 @@ host, coordinator, storage in a temporary directory) on the simulator
 backend of the HAL with its default safety limits and a trusted clock. It joins the scripts, applies `--init`,
 activates **every** attached script in the order library scripts, then
 the script under test, runs for the given time and prints the records, the
-state of each script with its last error, the script's exported variables
+state of each script with its last error, the script's controller variables
 and the alerts. The options come after the file name; `chibioctl script
 test` passes them on to `chibio-script-test`, installed next to
 `chibioctl` (its `--help` lists them; the global `chibioctl --json` is not

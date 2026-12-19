@@ -88,6 +88,14 @@ pub enum Lifecycle {
 }
 
 impl Lifecycle {
+    /// The three names `lifecycle(..)` takes, in order.
+    pub const ALL: [Lifecycle; 3] = [Lifecycle::Check, Lifecycle::Enabled, Lifecycle::Started];
+
+    /// The kind of a name, or `None` for anything else.
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == s)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Lifecycle::Check => "check",
@@ -252,7 +260,7 @@ pub struct ScriptCtx {
     pub stop_sig: Signal,
     /// Wakes the idle thread (stop, resume, new timers, time shift).
     pub wake: Signal,
-    /// A `lifecycle(check)` run: the script may only read (no
+    /// A `lifecycle("check")` run: the script may only read (no
     /// hardware, no writes, no events, no `state` changes).
     check_mode: AtomicBool,
     pub run: Mutex<RunInfo>,
@@ -443,7 +451,7 @@ impl ScriptCtx {
         self.check_stop()?;
         if self.in_check() && what != "now" {
             return Err(rt(format!(
-                "{what}() is not allowed in lifecycle(check) (it may only read variables)"
+                "{what}() is not allowed in lifecycle(\"check\") (it may only read variables)"
             )));
         }
         if self.is_loading() {
@@ -547,7 +555,7 @@ fn ns_set(h: &mut NsHandle, key: &str, value: Dynamic) -> RResult<()> {
     }
     if h.ctx.in_check() {
         return Err(rt(format!(
-            "writing '{full}' is not allowed in lifecycle(check) (it may only read variables)"
+            "writing '{full}' is not allowed in lifecycle(\"check\") (it may only read variables)"
         )));
     }
     if h.ctx.is_loading() {
@@ -591,7 +599,7 @@ fn state_get(h: &mut StateHandle, key: &str) -> RResult<Dynamic> {
 fn state_set(h: &mut StateHandle, key: &str, value: Dynamic) -> RResult<()> {
     h.0.check_stop()?;
     if h.0.in_check() {
-        return Err(rt("state and persist cannot be changed in lifecycle(check)"));
+        return Err(rt("state and persist cannot be changed in lifecycle(\"check\")"));
     }
     lock(&h.0.state).set(h.1, key, value).map_err(rt)
 }
@@ -601,7 +609,7 @@ fn state_set(h: &mut StateHandle, key: &str, value: Dynamic) -> RResult<()> {
 // ---------------------------------------------------------------------------
 
 fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
-    let what = "export";
+    let what = "declare_variable";
     if !is_identifier(name) {
         return Err(format!(
             "{what}(\"{name}\"): names must match [a-z][a-z0-9_]{{0,31}}"
@@ -803,7 +811,7 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
 fn declare_var(ctx: &ScriptCtx, name: &str, meta: &Map) -> RResult<()> {
     ctx.check_stop()?;
     if !ctx.is_loading() {
-        return Err(rt("export() is only allowed at the top level"));
+        return Err(rt("declare_variable() is only allowed at the top level"));
     }
     let m = meta_from_map(&ctx.name, name, meta).map_err(rt)?;
     let mut d = lock(&ctx.decl);
@@ -930,7 +938,7 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
 
     // ---- declarations ----
     let c = ctx.clone();
-    engine.register_fn("export", move |name: &str, meta: Map| {
+    engine.register_fn("declare_variable", move |name: &str, meta: Map| {
         declare_var(&c, name, &meta)
     });
     let c = ctx.clone();
@@ -1025,8 +1033,17 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             _ => Err(rt(format!("after(d): d must be a number ≥ 0, got {d}"))),
         }
     });
-    engine.register_type_with_name::<Lifecycle>("Lifecycle");
-    engine.register_fn("lifecycle", |k: Lifecycle| -> EventSpec { EventSpec::Lifecycle(k) });
+    let c = ctx.clone();
+    engine.register_fn("lifecycle", move |k: &str| -> RResult<EventSpec> {
+        c.check_stop()?;
+        match Lifecycle::from_name(k) {
+            Some(k) => Ok(EventSpec::Lifecycle(k)),
+            None => Err(rt(format!(
+                "lifecycle(\"{k}\"): one of {} is expected",
+                Lifecycle::ALL.map(|k| format!("\"{}\"", k.name())).join(", ")
+            ))),
+        }
+    });
     let c = ctx.clone();
     engine.register_fn("event", move |full: &str| -> RResult<EventSpec> {
         c.check_stop()?;
@@ -1064,7 +1081,7 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
         }
         let full = format!("{}.{name}", c.name);
         if d.vars.iter().any(|v| v.kind == VarKind::Event && v.name.as_str() == full) {
-            return Err(rt(format!("{what}(\"{name}\"): '{full}' is an exported event already")));
+            return Err(rt(format!("{what}(\"{name}\"): '{full}' is a declared event already")));
         }
         if condition {
             d.conditions.push(name.to_string());
@@ -1308,23 +1325,23 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
             }
             if let EventSpec::After(_) = ev {
                 // A one-shot at the top level would be re-armed or lost at
-                // a restart: a sequence starts in `lifecycle(started)`.
+                // a restart: a sequence starts in `lifecycle("started")`.
                 return Err(rt(format!(
                     "on(after(..), \"{handler}\") is not allowed at the top level (only in a handler): \
-                     start a sequence in on(lifecycle(started), ..)"
+                     start a sequence in on(lifecycle(\"started\"), ..)"
                 )));
             }
             let mut d = lock(&c.decl);
             if let EventSpec::Lifecycle(k) = ev {
                 if d.events.iter().any(|(e, _)| *e == ev) {
-                    return Err(rt(format!("on(lifecycle({}), ..) is declared twice", k.name())));
+                    return Err(rt(format!("on(lifecycle(\"{}\"), ..) is declared twice", k.name())));
                 }
             }
             d.events.push((ev, handler.to_string()));
             return Ok(());
         }
         if c.in_check() {
-            return Err(rt("on(..) is not allowed in lifecycle(check)"));
+            return Err(rt("on(..) is not allowed in lifecycle(\"check\")"));
         }
         match ev {
             EventSpec::Lifecycle(_) => Err(rt("on(lifecycle(..), ..) is only allowed at the top level")),
@@ -1421,13 +1438,13 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     // No file access: `import` resolves nothing; no `eval`.
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.disable_symbol("eval");
-    // `export` is a Rhai keyword and `default` (also `go`, `match`, …) are
-    // reserved for future use; the script API needs them as plain names
-    // (`export(name, #{ default: … })`). Modules are disabled, so map them
-    // to identifiers in the tokenizer (needs rhai's `internals` feature).
+    // `default` (also `go`, `match`, …) is reserved in Rhai for future use;
+    // the script API needs it as a plain name
+    // (`declare_variable(name, #{ default: … })`). Modules are disabled, so
+    // map those words to identifiers in the tokenizer (needs rhai's
+    // `internals` feature).
     #[allow(deprecated)] // "volatile", not deprecated (pinned rhai).
     engine.on_parse_token(|token, _, _| match token {
-        rhai::Token::Export => rhai::Token::Identifier(Box::new("export".into())),
         rhai::Token::Reserved(s) if FREED_WORDS.contains(&s.as_str()) => {
             rhai::Token::Identifier(s)
         }
@@ -1445,13 +1462,6 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     if let Some(extend) = ctx.env.extend {
         extend(&mut engine, ctx);
     }
-    // `on(lifecycle(check), "handler")`: the bare words `check`, `enabled`
-    // and `started`.
-    let mut m = Module::new();
-    for k in [Lifecycle::Check, Lifecycle::Enabled, Lifecycle::Started] {
-        m.set_var(k.name(), k);
-    }
-    engine.register_global_module(m.into());
     engine
 }
 

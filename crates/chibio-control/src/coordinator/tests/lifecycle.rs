@@ -212,9 +212,9 @@ fn bad_scripts_are_refused_without_side_effects() {
 #[test]
 fn a_first_start_counts_once_its_switch_ons_ran_and_it_is_committed() {
     const EN: &str = r#"
-export("fail", #{ direction: "input", default: true });
+declare_variable("fail", #{ direction: "input", default: true });
 persist.n = 0;
-on(lifecycle(enabled), "en");
+on(lifecycle("enabled"), "en");
 fn en(info) { persist.n += 1; if en.fail { throw "not now"; } }
 "#;
     let rig = Rig::new();

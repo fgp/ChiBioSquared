@@ -7,7 +7,7 @@ the device behind its choices, and what is still open. The script is the
 source of truth; where this document and the script disagree, the script
 is right and this document is out of date.
 
-The user's view (exports, status texts) is in
+The user's view (controller variables, status texts) is in
 [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor). The
 measurements behind the design are in
 [measurements/stuck-stirrer/README.md](measurements/stuck-stirrer/README.md),
@@ -51,11 +51,11 @@ The user's priorities, in order:
 |---|---|---|
 | condition `chemostat.stirring` | `chemostat` | emitted 5 s after the stirrer starts (the HAL's spin-up takes at most 3 s). The monitor holds it while it measures or pulses. While anybody holds it the stirrer does not stop, as `chemostat.settled` holds off the pumping. The hold has a limit (section 5.3), so a stalled monitor delays the cycle by at most that |
 | condition `chemostat.settled` | `chemostat` | emitted 5 s after the stirrer stops. The monitor holds it (at most 10 s) for one dark and one LED C reading |
-| `chemostat.stir_override` | `chemostat` exports it; the monitor claims it with `own(["chemostat.stir_override"])` | −1: none. 0 to 1: the stirrer runs at this level instead of `stir_level`, at once, but only while somebody holds `stirring`. Without a holder the chemostat ignores it, and the release of `stirring` returns the stirrer to `stir_level`. Because the monitor owns it, the runtime sets it back to −1 when the monitor is deactivated, so a pulse train cut off in the middle cannot leave the stirrer pulsing (test `stirring_monitor_deactivated_while_wiggling_releases_the_override`) |
+| `chemostat.stir_override` | `chemostat` declares it; the monitor claims it with `own(["chemostat.stir_override"])` | −1: none. 0 to 1: the stirrer runs at this level instead of `stir_level`, at once, but only while somebody holds `stirring`. Without a holder the chemostat ignores it, and the release of `stirring` returns the stirrer to `stir_level`. Because the monitor owns it, the runtime sets it back to −1 when the monitor is deactivated, so a pulse train cut off in the middle cannot leave the stirrer pulsing (test `stirring_monitor_deactivated_while_wiggling_releases_the_override`) |
 | `chemostat.stir_level` | `chemostat` | read at each settled phase; a new level starts a new model |
 | `od.raw`, `od.spread` | `od` | the mean and the SD of the 4 settled OD readings. `od` publishes them every cycle, also before its calibration and, once the temperature is right, during it (run 11 measured nothing for 20 minutes because `od` then only published calibrated values). The monitor reacts to `updated("od.spread")` |
 | LED C, band `CLEAR` | HAL (`measure`) | the monitor's own measurements: LED C at 0.1, gain index 9 (256×), 255 steps; minus a dark reading with the same settings |
-| exports `stirring_stuck`, `armed`, `detectable`, `status`, `wiggles`, `wiggle_s`, `wiggle_on`, event `relearn` | monitor | section 4.8 and [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor) |
+| controller variables `stirring_stuck`, `armed`, `detectable`, `status`, `wiggles`, `wiggle_s`, `wiggle_on`, event `relearn` | monitor | section 4.8 and [controlscripts.md 10.7a](controlscripts.md#107a-stirring_monitor) |
 
 **The ordering guarantee the chemostat relies on.** The chemostat's minute
 tick uses `clear_events`
@@ -355,7 +355,7 @@ $$
 with mean
 $M = \tfrac12[(n-1)\ln\tfrac{W^1}{W^0} + \ln\tfrac{S_1}{S_0}] - \tfrac{g(n-1)}{2} + a + c$
 and variance $V = \tfrac{g^2(n-1)}{2} + 2a^2 + b^2$, summed over the kinds.
-It is exported up to 99 (advanced, not recorded). Below 0.3 the status says
+It is declared up to 99 (advanced, not recorded). Below 0.3 the status says
 that the monitor cannot tell a stuck bar at this level.
 
 **`armed`** is the probability that a bar stuck from now on is believed
@@ -420,7 +420,7 @@ better.
 A false wiggle costs a second or two of pulses. On the device M4 was freed
 by a single 1.65 s wiggle in 7 of 11 episodes (run 16).
 
-Each wiggle updates three recorded exports: `wiggles` (a count since the
+Each wiggle updates three recorded controller variables: `wiggles` (a count since the
 activation, so that every wiggle has a history row), `wiggle_s` (its length)
 and `wiggle_on` (the pulse time of each train, to the ms).
 
@@ -457,7 +457,7 @@ does not help where wiggles do not, and dropped it (2026-12-16).
   in a stirring phase: a newer `measure` replaces a pending one, and a
   restart of the reactor process loses it, so a stale result can only come
   when none is pending.
-* At a switch-on and after a restart (`lifecycle(started)`) the monitor
+* At a switch-on and after a restart (`lifecycle("started")`) the monitor
   starts with no phase in progress and the override at −1, and a phase
   without a wiggle sets the override to −1 as well: a value left from a
   pulse is never applied.

@@ -2,8 +2,8 @@
 
 describe(#{ title: "Fluorescence", description: "Measures the fluorescence whenever the culture has settled." });
 needs(["stirring"]);
-export("base",     #{ default: 0.0, record: true, label: "Base" });
-export("emission", #{ default: 0.0, record: true, label: "Emission" });
+declare_variable("base",     #{ default: 0.0, record: true, label: "Base" });
+declare_variable("emission", #{ default: 0.0, record: true, label: "Emission" });
 on(event("stirring.settled"), "handle_settled");
 
 fn handle_settled(info) {

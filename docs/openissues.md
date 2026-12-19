@@ -25,11 +25,11 @@ would switch the heater off while pumping; our thermostat has no such term;
 `legacy_control` does.
 (Thermostat convergence test, 2026-12-10; code re-checked 2026-12-10.)
 
-### Exports of a switched-off script keep their last value
-Only exports declared `persist: false` are reset at deactivation
+### Controller variables of a switched-off script keep their last value
+Only controller variables declared `persist: false` are reset at deactivation
 (`crates/chibio-control/src/runtime/host.rs`, `reset_memory`); `persist`
 defaults to true (`crates/chibio-script/src/stdvars.rs`, `crates/chibio-script/src/engine.rs`). So e.g. `od.value` keeps its last value after the script was
-switched off. Such exports are often `record: true`, so every later sample row repeats the stale
+switched off. Such variables are often `record: true`, so every later sample row repeats the stale
 value. (UI backend spec review, minor 4, 2026-12-09.)
 
 ## Reactor process and script runtime
@@ -281,7 +281,7 @@ epoch changes; the charts stay empty. (Post-merge review, 2026-12-10.)
 
 ### Web UI: overview shows defaults as measurements
 `web/app/pages/overview.js:44`, `web/app/reactor/dashboard.js` (the metric
-row): exports are never null, so the default of an `overview` variable
+row): controller variables are never null, so the default of an `overview` variable
 (the OD: 0.000) shows before the first measurement. Use
 `vars[name].updated == null`. (Post-merge review, 2026-12-10.)
 

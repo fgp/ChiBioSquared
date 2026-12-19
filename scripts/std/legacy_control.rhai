@@ -96,7 +96,7 @@ const THERMOSTAT_S = 30.0;    // Thermostat.cycleTime
 // DEVIATION: legacy has nothing like it; its threads lose no steps.
 const LOST_S = 120.0;         // a step this late is lost: the tick restarts the chain
 
-on(lifecycle(started), "handle_start");
+on(lifecycle("started"), "handle_start");
 // DEVIATION: not in legacy, see `handle_tick`.
 on(every(30.0), "handle_tick");
 for name in ["thermostat_on", "od_on", "zigzag_on", "light_on", "calibrate_od"] {
@@ -111,94 +111,94 @@ declare_event("pumped_out");             // the waste pump is done
 // ---- settings and set-points (the controls of the legacy UI) ----
 
 // DEVIATION: legacy's "Experiment start" switches the thermostat on; here this input decides.
-export("thermostat_on", #{ direction: "input", default: true, label: "Thermostat", group: "Temperature" });
+declare_variable("thermostat_on", #{ direction: "input", default: true, label: "Thermostat", group: "Temperature" });
 // DEVIATION: up to 65 deg C; legacy 50.
-export("thermostat_target", #{ unit: "°C", min: 0.0, max: 65.0, default: 37.0, direction: "bidirectional", record: true,
+declare_variable("thermostat_target", #{ unit: "°C", min: 0.0, max: 65.0, default: 37.0, direction: "bidirectional", record: true,
                                role: "temperature_setpoint", label: "Target temperature", group: "Temperature", plot: "Temperature", overview: true,
                                step: 0.5, precision: 1 });
 
 // DEVIATION: legacy's "Experiment stop" also switches this off; a script cannot write its inputs.
-export("od_on", #{ direction: "input", default: false, label: "OD regulation", group: "Regulation",
+declare_variable("od_on", #{ direction: "input", default: false, label: "OD regulation", group: "Regulation",
                    description: "turbidostat, or chemostat if that is on too; off: pumps off" });
-export("od_target", #{ record: true, unit: "OD", min: 0.0, max: 10.0, default: 0.5, direction: "bidirectional", label: "OD target", plot: "OD", overview: true,
+declare_variable("od_target", #{ record: true, unit: "OD", min: 0.0, max: 10.0, default: 0.5, direction: "bidirectional", label: "OD target", plot: "OD", overview: true,
                        group: "Regulation", step: 0.05, precision: 3 });
 // DEVIATION: at least 1 ml; legacy accepted 0 and crashed (division by zero).
-export("volume", #{ direction: "input", unit: "ml", min: 1.0, max: 50.0, default: 20.0, label: "Culture volume", group: "Regulation", step: 1.0 });
-export("chemostat_on", #{ direction: "input", default: false, label: "Chemostat", group: "Regulation",
+declare_variable("volume", #{ direction: "input", unit: "ml", min: 1.0, max: 50.0, default: 20.0, label: "Culture volume", group: "Regulation", step: 1.0 });
+declare_variable("chemostat_on", #{ direction: "input", default: false, label: "Chemostat", group: "Regulation",
                           description: "pump 1 at a fixed rate; needs OD regulation on" });
-export("chemostat_p1", #{ direction: "input", min: 0.0, max: 1.0, default: 0.0, label: "Chemostat pump 1 rate", group: "Regulation",
+declare_variable("chemostat_p1", #{ direction: "input", min: 0.0, max: 1.0, default: 0.0, label: "Chemostat pump 1 rate", group: "Regulation",
                           step: 0.01, precision: 3 });
 // DEVIATION: legacy's "Experiment start" resets both to 1; a script cannot write its inputs.
-export("pump1_direction", #{ direction: "input", default: 1, choices: [1, -1], label: "Pump 1 direction", group: "Regulation", advanced: true });
-export("pump2_direction", #{ direction: "input", default: 1, choices: [1, -1], label: "Pump 2 direction", group: "Regulation", advanced: true });
+declare_variable("pump1_direction", #{ direction: "input", default: 1, choices: [1, -1], label: "Pump 1 direction", group: "Regulation", advanced: true });
+declare_variable("pump2_direction", #{ direction: "input", default: 1, choices: [1, -1], label: "Pump 2 direction", group: "Regulation", advanced: true });
 
-export("zigzag_on", #{ direction: "input", default: false, label: "Zigzag", group: "Zigzag",
+declare_variable("zigzag_on", #{ direction: "input", default: false, label: "Zigzag", group: "Zigzag",
                        description: "dither the OD and estimate the growth rate" });
-export("zigzag_width", #{ direction: "input", min: 0.0, max: 1.0, default: 0.04, label: "Zigzag width", group: "Zigzag", step: 0.01, precision: 3 });
+declare_variable("zigzag_width", #{ direction: "input", min: 0.0, max: 1.0, default: 0.04, label: "Zigzag width", group: "Zigzag", step: 0.01, precision: 3 });
 
 // legacy: "Stirring is initiated at a high speed for a couple of seconds to prevent the stir
 // motor from stalling (e.g. if it is started at an initial power of 0.3)". The HAL does this.
-export("stir_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.5, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
+declare_variable("stir_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.5, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
 
-export("od_zero", #{ record: true, min: 0.0, max: 100000.0, default: 65000.0, direction: "bidirectional", label: "OD zero (raw)", group: "OD calibration",
+declare_variable("od_zero", #{ record: true, min: 0.0, max: 100000.0, default: 65000.0, direction: "bidirectional", label: "OD zero (raw)", group: "OD calibration",
                      precision: 0, description: "raw reading at OD 0" });
-export("calibrate_od", #{ unit: "OD", min: -1.0, max: 100.0, default: -1.0, direction: "bidirectional", persist: false,
+declare_variable("calibrate_od", #{ unit: "OD", min: -1.0, max: 100.0, default: -1.0, direction: "bidirectional", persist: false,
                           label: "Calibrate: OD now in the vial", group: "OD calibration", precision: 3,
                           description: "write the OD of the vial's content: od_zero is set from the last reading (then back to -1)" });
 
-export("light_on", #{ record: true, direction: "input", default: false, label: "Light", group: "Light",
+declare_variable("light_on", #{ record: true, direction: "input", default: false, label: "Light", group: "Light",
                       description: "on from the measurement to the end of the cycle" });
-export("light_led", #{ direction: "input", default: "LEDD", label: "LED", group: "Light",
+declare_variable("light_led", #{ direction: "input", default: "LEDD", label: "LED", group: "Light",
                        choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LEDV", "LASER650"] });
-export("light_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Intensity", group: "Light", step: 0.05, precision: 2 });
+declare_variable("light_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Intensity", group: "Light", step: 0.05, precision: 2 });
 
-export("fp1_on", #{ direction: "input", default: false, label: "FP 1", group: "FP 1" });
-export("fp1_led", #{ direction: "input", default: "LEDB", label: "Excitation", group: "FP 1", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
-export("fp1_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 1", advanced: true,
+declare_variable("fp1_on", #{ direction: "input", default: false, label: "FP 1", group: "FP 1" });
+declare_variable("fp1_led", #{ direction: "input", default: "LEDB", label: "Excitation", group: "FP 1", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
+declare_variable("fp1_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 1", advanced: true,
                        description: "legacy: the LED's own level, 0.1 (laser: 0.5)" });
-export("fp1_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 1", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp1_emit1_band", #{ direction: "input", default: "nm510", label: "Emission band 1", group: "FP 1", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp1_emit2_band", #{ direction: "input", default: "nm550", label: "Emission band 2", group: "FP 1", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp1_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 1" });
+declare_variable("fp1_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 1", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp1_emit1_band", #{ direction: "input", default: "nm510", label: "Emission band 1", group: "FP 1", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp1_emit2_band", #{ direction: "input", default: "nm550", label: "Emission band 2", group: "FP 1", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp1_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 1" });
 
-export("fp2_on", #{ direction: "input", default: false, label: "FP 2", group: "FP 2" });
-export("fp2_led", #{ direction: "input", default: "LEDD", label: "Excitation", group: "FP 2", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
-export("fp2_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 2", advanced: true,
+declare_variable("fp2_on", #{ direction: "input", default: false, label: "FP 2", group: "FP 2" });
+declare_variable("fp2_led", #{ direction: "input", default: "LEDD", label: "Excitation", group: "FP 2", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
+declare_variable("fp2_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 2", advanced: true,
                        description: "legacy: the LED's own level, 0.1 (laser: 0.5)" });
-export("fp2_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 2", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp2_emit1_band", #{ direction: "input", default: "nm583", label: "Emission band 1", group: "FP 2", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp2_emit2_band", #{ direction: "input", default: "nm620", label: "Emission band 2", group: "FP 2", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp2_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 2" });
+declare_variable("fp2_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 2", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp2_emit1_band", #{ direction: "input", default: "nm583", label: "Emission band 1", group: "FP 2", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp2_emit2_band", #{ direction: "input", default: "nm620", label: "Emission band 2", group: "FP 2", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp2_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 2" });
 
-export("fp3_on", #{ direction: "input", default: false, label: "FP 3", group: "FP 3" });
-export("fp3_led", #{ direction: "input", default: "LEDE", label: "Excitation", group: "FP 3", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
-export("fp3_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 3", advanced: true,
+declare_variable("fp3_on", #{ direction: "input", default: false, label: "FP 3", group: "FP 3" });
+declare_variable("fp3_led", #{ direction: "input", default: "LEDE", label: "Excitation", group: "FP 3", choices: ["LEDA", "LEDB", "LEDC", "LEDD", "LEDE", "LEDF", "LEDG", "LEDH", "LEDI", "LASER650"] });
+declare_variable("fp3_level", #{ direction: "input", min: 0.0, max: 1.0, default: 0.1, label: "Excitation intensity", group: "FP 3", advanced: true,
                        description: "legacy: the LED's own level, 0.1 (laser: 0.5)" });
-export("fp3_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 3", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp3_emit1_band", #{ direction: "input", default: "nm620", label: "Emission band 1", group: "FP 3", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp3_emit2_band", #{ direction: "input", default: "nm670", label: "Emission band 2", group: "FP 3", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
-export("fp3_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 3" });
+declare_variable("fp3_base_band", #{ direction: "input", default: "CLEAR", label: "Base band", group: "FP 3", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp3_emit1_band", #{ direction: "input", default: "nm620", label: "Emission band 1", group: "FP 3", choices: ["CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp3_emit2_band", #{ direction: "input", default: "nm670", label: "Emission band 2", group: "FP 3", choices: ["OFF", "CLEAR", "nm410", "nm440", "nm470", "nm510", "nm550", "nm583", "nm620", "nm670", "NIR"] });
+declare_variable("fp3_gain", #{ direction: "input", min: 0, max: 10, default: 10, label: "Gain", group: "FP 3" });
 
 // ---- results ----
 // DEVIATION: the history of a cycle comes from the variables marked `record: true` (the results,
 // the OD target, the OD zero and the light), not from legacy's CSV row (csvData, app.py:1809).
 
-export("od", #{ default: 0.0, record: true, unit: "OD", label: "OD", group: "Measurements", plot: "OD", overview: true, precision: 3 });
-export("od_raw", #{ default: 65000.0, label: "OD raw reading", group: "Measurements", precision: 0 });
-export("growth_rate", #{ default: 2.0, record: true, unit: "1/h", label: "Growth rate", plot: "Growth rate", group: "Measurements", precision: 3,
+declare_variable("od", #{ default: 0.0, record: true, unit: "OD", label: "OD", group: "Measurements", plot: "OD", overview: true, precision: 3 });
+declare_variable("od_raw", #{ default: 65000.0, label: "OD raw reading", group: "Measurements", precision: 0 });
+declare_variable("growth_rate", #{ default: 2.0, record: true, unit: "1/h", label: "Growth rate", plot: "Growth rate", group: "Measurements", precision: 3,
                          description: "zigzag estimate" });
-export("pump1_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 1 rate", plot: "Pumps", group: "Measurements", precision: 4 });
-export("pump2_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 2 rate", plot: "Pumps", group: "Measurements", precision: 4 });
-export("cycles", #{ default: 0, record: true, label: "Cycles", group: "Measurements" });
-export("fp1_base", #{ default: 0.0, record: true, label: "FP 1 base", group: "FP 1", precision: 1 });
-export("fp1_emit1", #{ default: 0.0, record: true, label: "FP 1 emission 1", group: "FP 1", plot: "Fluorescence", precision: 4 });
-export("fp1_emit2", #{ default: 0.0, record: true, label: "FP 1 emission 2", group: "FP 1", plot: "Fluorescence", precision: 4 });
-export("fp2_base", #{ default: 0.0, record: true, label: "FP 2 base", group: "FP 2", precision: 1 });
-export("fp2_emit1", #{ default: 0.0, record: true, label: "FP 2 emission 1", group: "FP 2", plot: "Fluorescence", precision: 4 });
-export("fp2_emit2", #{ default: 0.0, record: true, label: "FP 2 emission 2", group: "FP 2", plot: "Fluorescence", precision: 4 });
-export("fp3_base", #{ default: 0.0, record: true, label: "FP 3 base", group: "FP 3", precision: 1 });
-export("fp3_emit1", #{ default: 0.0, record: true, label: "FP 3 emission 1", group: "FP 3", plot: "Fluorescence", precision: 4 });
-export("fp3_emit2", #{ default: 0.0, record: true, label: "FP 3 emission 2", group: "FP 3", plot: "Fluorescence", precision: 4 });
+declare_variable("pump1_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 1 rate", plot: "Pumps", group: "Measurements", precision: 4 });
+declare_variable("pump2_rate", #{ default: 0.0, record: true, persist: false, label: "Pump 2 rate", plot: "Pumps", group: "Measurements", precision: 4 });
+declare_variable("cycles", #{ default: 0, record: true, label: "Cycles", group: "Measurements" });
+declare_variable("fp1_base", #{ default: 0.0, record: true, label: "FP 1 base", group: "FP 1", precision: 1 });
+declare_variable("fp1_emit1", #{ default: 0.0, record: true, label: "FP 1 emission 1", group: "FP 1", plot: "Fluorescence", precision: 4 });
+declare_variable("fp1_emit2", #{ default: 0.0, record: true, label: "FP 1 emission 2", group: "FP 1", plot: "Fluorescence", precision: 4 });
+declare_variable("fp2_base", #{ default: 0.0, record: true, label: "FP 2 base", group: "FP 2", precision: 1 });
+declare_variable("fp2_emit1", #{ default: 0.0, record: true, label: "FP 2 emission 1", group: "FP 2", plot: "Fluorescence", precision: 4 });
+declare_variable("fp2_emit2", #{ default: 0.0, record: true, label: "FP 2 emission 2", group: "FP 2", plot: "Fluorescence", precision: 4 });
+declare_variable("fp3_base", #{ default: 0.0, record: true, label: "FP 3 base", group: "FP 3", precision: 1 });
+declare_variable("fp3_emit1", #{ default: 0.0, record: true, label: "FP 3 emission 1", group: "FP 3", plot: "Fluorescence", precision: 4 });
+declare_variable("fp3_emit2", #{ default: 0.0, record: true, label: "FP 3 emission 2", group: "FP 3", plot: "Fluorescence", precision: 4 });
 
 // ---- private memory: `persist` is what legacy kept in sysData across a stop and start ----
 

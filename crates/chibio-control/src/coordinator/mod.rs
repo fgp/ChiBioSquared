@@ -892,7 +892,7 @@ impl Inner {
             self.sink.send_run_keys();
         }
         // Paused until the join (or the resume) is committed: no handler
-        // runs before, but the switch-ons' `lifecycle(enabled)`.
+        // runs before, but the switch-ons' `lifecycle("enabled")`.
         if let Err(e) = self.host.start(StartOptions { t_exp, restore, paused: true }) {
             self.joined.store(false, Ordering::SeqCst);
             self.sink.set_run(None);
@@ -907,7 +907,7 @@ impl Inner {
         if first {
             // The run keys first (the datalogger keeps a device's rows
             // only while its state names the open experiment), then the
-            // switch-ons: `lifecycle(check)` and `lifecycle(enabled)` of
+            // switch-ons: `lifecycle("check")` and `lifecycle("enabled")` of
             // each script. A refusal or an error fails the join: nothing is
             // committed as joined, the next join starts afresh.
             self.sink.send(Scope::all(), None, true);

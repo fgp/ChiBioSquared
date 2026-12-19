@@ -49,12 +49,13 @@ and follow it. The non-negotiable core, in case you read nothing else:
   only between experiments, so in-flight state (checkpoints, timers, script
   state) never needs to survive a version change, even later.
 
-- **The web UI holds no business logic.** It shows exported variables
+- **The web UI holds no business logic.** It shows controller variables
   (current values, and their history for plotting) and acts only through
   the same control API that scripts and `chibioctl` use. It does not read
   event logs or records to derive state. Anything it wants to show must be
-  exported by a script or the backend; a feature that needs more is
-  proposed as a backend extension (a todo), not worked around in the UI.
+  declared by a script or published by the backend; a feature that needs
+  more is proposed as a backend extension (a todo), not worked around in
+  the UI.
 
 - **Keep legacy quirks, drop our own fuss.** Control loops and device
   handling stay close to the legacy code (thermostat, OD regulation, pump

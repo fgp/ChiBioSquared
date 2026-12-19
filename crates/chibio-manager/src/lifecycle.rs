@@ -33,7 +33,7 @@
 //!   restarted, it comes back idle; the next sequence starts it afresh
 //!   unless the join was committed after all). A stored state without
 //!   `run/joined` is no join: the reactor starts afresh, running
-//!   `lifecycle(check)` and `lifecycle(enabled)` again. A reactor found
+//!   `lifecycle("check")` and `lifecycle("enabled")` again. A reactor found
 //!   running whose join this manager has not confirmed yet (after a
 //!   restart of the manager) is confirmed the same way.
 //!
@@ -1108,8 +1108,8 @@ impl Lifecycle {
         lock(&dj.status).generation = Some(generation);
         if !state.contains_key(keys::RUN_JOINED) {
             // No join was committed (none yet, or one that failed before its
-            // commit): a first start, with `lifecycle(check)` and
-            // `lifecycle(enabled)` of the scripts switched on at the start.
+            // commit): a first start, with `lifecycle("check")` and
+            // `lifecycle("enabled")` of the scripts switched on at the start.
             use reactor_wire::{join, run};
             let scripts = member.scripts.clone();
             let req = JoinRequest {

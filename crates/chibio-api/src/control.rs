@@ -177,7 +177,7 @@ pub struct JoinRequest {
     pub generation: u64,
     pub scripts: Vec<ScriptRow>,
     /// Used only at a first start (`run` with `chunks = 0`): switched on
-    /// (`lifecycle(check)`, `lifecycle(enabled)`) before the join is
+    /// (`lifecycle("check")`, `lifecycle("enabled")`) before the join is
     /// committed; a refusal fails the `run`.
     pub activate: Vec<String>,
     /// The experiment's current boot (its `time_base` row): experiment
@@ -763,11 +763,11 @@ pub trait ReactorControl: Send + Sync {
     /// `Loaded` → `Running` (design.md 6.3): a first start (`chunks = 0`) or a
     /// resume from chunks `0..chunks`, each received exactly once (else
     /// `InvalidState`, staying `Loaded`). A first start switches the join's
-    /// `activate` scripts on; a refusal of one (`lifecycle(check)`,
-    /// `lifecycle(enabled)`, resources) fails it (`Script`) and the reactor
+    /// `activate` scripts on; a refusal of one (`lifecycle("check")`,
+    /// `lifecycle("enabled")`, resources) fails it (`Script`) and the reactor
     /// goes back to `Idle` without a commit. Ends with a commit checkpoint
     /// (a first start's carries `run/joined`); then handlers start, each
-    /// script with its `lifecycle(started)`.
+    /// script with its `lifecycle("started")`.
     fn run(&self, request: RunRequest) -> ControlResult<()>;
 
     /// From any phase to `Idle` (design.md 6.3): scripts stopped, manual
@@ -792,12 +792,12 @@ pub trait ReactorControl: Send + Sync {
 
     /// Switches a script on. Only while running and not paused
     /// (`InvalidState`); unknown name → `NotFound`. Runs the script's
-    /// `lifecycle(check)` (a refusal is `ControlError::Script` with the
+    /// `lifecycle("check")` (a refusal is `ControlError::Script` with the
     /// script's message), then takes its resources (`ResourceBusy` naming
     /// the owner if another active script holds one; `manual` yields), then
-    /// starts it and runs its `lifecycle(enabled)` (an error refuses the
+    /// starts it and runs its `lifecycle("enabled")` (an error refuses the
     /// switch-on: `ControlError::Script`, nothing kept but what its
-    /// hardware did); then `lifecycle(started)`, and `every` handlers are
+    /// hardware did); then `lifecycle("started")`, and `every` handlers are
     /// due at once. The switch-on counts once it is committed: a crash of
     /// the reactor before brings the script back off. Clears a failure.
     /// Idempotent for an active script.

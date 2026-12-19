@@ -55,7 +55,7 @@ reactor has a heater, a stirrer, four peristaltic pumps, LEDs, a UV LED, a
 | The web UI is separate from experiment control | The web service is a separate, stateless process. It holds no hardware and no experiment state, and can be restarted at any time |
 | Robust to failures | Every reactor and every control loop is its own fault domain. The HAL bounds every output in time (leases, TTLs). Experiment state is committed regularly and resumed after any restart |
 | No fragile locking around the hardware | One process owns the bus. Inside it, one serial executor per slot and a bus lock that covers one transfer burst |
-| Control loops are easy to change | Control loops are scripts (Rhai), attached per reactor. They own actuators, export variables and react to events. Rust provides the HAL, the runtime and the safety |
+| Control loops are easy to change | Control loops are scripts (Rhai), attached per reactor. They own actuators, declare controller variables and react to events. Rust provides the HAL, the runtime and the safety |
 | Testable without hardware | The hardware sits behind traits. A simulator with a physics model, a fake I2C bus and a deterministic virtual clock replace it in tests |
 
 Not goals: authentication (the device is assumed to be on a trusted
@@ -130,7 +130,7 @@ the clients.
 | `chibio-manager` | supervisor | 1 | The experiment lifecycle (create, end, names, notes, clean-up, export), the joins and resumes of the reactors, all other database work, the live data for clients (`state`, `watch_next`, `history`, `records`, `query`), the journal (`logs`). The one door for the web and `chibioctl`; forwards their calls to the HAL, the reactors and the supervisor. Not real time |
 | `chibio-web` | systemd (`chibiosq-web.service`) | 1 | HTTP API and static files of the web app. Forwards requests to the manager and relays its live data to the browsers. No business logic, no data |
 | `chibioctl` | the user | on demand | Command-line client of the manager; runs scripts on the built-in simulator (`script test`, through `chibio-script-test`); offline reads and export (through `chibio-manager --offline`) |
-| browser | the user | any number | The web app: displays what the backend exports, sends commands |
+| browser | the user | any number | The web app: displays the controller variables the backend publishes, sends commands |
 
 ### 2.2 Crates
 
@@ -172,7 +172,7 @@ does not know which one it has.
 | Limits on outputs (heater cut-off, duty and level caps, longest pump run, TTLs) | `chibio-hal` (`SafetyConfig`, from its configuration file) | the reactor process reads it from the HAL's `hal_info` and derives the ranges of the raw variables from it. The set-point cap is hard-coded |
 | Which slot a device is in | `chibio-hal` (scan) | everybody else addresses reactors by device ID |
 | Who may drive an actuator now | the reactor's variable store (owner per resource) | mirrored into HAL leases by the adapters; the HAL enforces the lease |
-| Desired values of actuators, sensor values, script variables | the reactor's variable store | scripts and API calls read and write through it; the UI shows what the reactor exports |
+| Desired values of actuators, sensor values, script variables | the reactor's variable store | scripts and API calls read and write through it; the UI shows the reactor's controller variables |
 | Control algorithms | the scripts of a reactor | the runtime only schedules them and applies their effects |
 | What a reactor sends (its keyed state, its events) | that reactor's process | the datalogger receives it |
 | Numbers, times, history rows and the stored state of a reactor; commits to the experiment database; the WAL checkpoint | the datalogger | readers open the database read-only |
@@ -802,7 +802,7 @@ holds nothing. The supervisor tells the manager that it is present; the
 manager asks its `lifecycle_state` and, for a member of the current
 experiment, flushes the datalogger, reads the device's stored state and
 sends `join`, the state as resume chunks and `run` (section 7.10). `run`
-starts the scripts that were active (only their `lifecycle(started)`
+starts the scripts that were active (only their `lifecycle("started")`
 runs, not `check` and `enabled`),
 restores their memory, timers and variables, and sends `resume`. A resume
 never waits for the clock; how the gap is accounted for is described in
@@ -848,10 +848,10 @@ refused, staying `loaded`, unless every resume chunk from 0 to
   experiment's, from the offset and segment of the `join` (8.1). The
   reactor sends its keyed view with the run context
   (`run/experiment`, `run/generation`, `run/config/<script>`, ...), then switches on the scripts the join named
-  (each `lifecycle(check)` and `lifecycle(enabled)`, while handlers are
+  (each `lifecycle("check")` and `lifecycle("enabled")`, while handlers are
   still held back), then sends a `joined` event (script names and hashes)
   and a commit checkpoint with `sync` whose view carries `run/joined`.
-  Only then do handlers start (`lifecycle(started)` first). A refusal of
+  Only then do handlers start (`lifecycle("started")` first). A refusal of
   one of the scripts (its check throws, its `enabled` fails, its
   resources are taken) fails the `run` (`Script`): everything stops as at
   `stop`, nothing is committed as joined, and the reactor is `idle` with
@@ -872,7 +872,7 @@ refused, staying `loaded`, unless every resume chunk from 0 to
   scripts' fields, the timers and last runs, the active set and the time
   base from the chunks, starts the scripts that were active, and sends its
   view, a `resume` event and a commit checkpoint. Handlers start after it,
-  each script with its `lifecycle(started)`.
+  each script with its `lifecycle("started")`.
   The state before the crash is the datalogger's last commit, so a script
   may repeat what it did after it (for example a dilution step).
 
@@ -903,18 +903,18 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
 | Resources (`own([...])`) | not held | held: leases at the HAL |
 | Handlers, timers, events | none; events for it are dropped | running |
 | Inputs and bidirectional variables | writable through the API | writable through the API |
-| `persist` memory, exports with `persist: true` | kept | kept |
+| `persist` memory, controller variables with `persist: true` | kept | kept |
 | `state` memory, outputs with `persist: false` | at their defaults | live |
 
 * **Activation** (`activate_script`; only while running and not paused):
-  first the script's `lifecycle(check)` runs, if it declares one: a
+  first the script's `lifecycle("check")` runs, if it declares one: a
   read-only handler that may refuse by throwing; the caller gets the
   script's message (`ControlError::Script`). Then the script takes its
   resources: `ResourceBusy` if another active script holds one; a manual
-  session yields. Then its thread starts and runs `lifecycle(enabled)`,
+  session yields. Then its thread starts and runs `lifecycle("enabled")`,
   which the call waits for: an error refuses the activation (`Script`),
   the run's effects are discarded and the resources released. Then
-  `lifecycle(started)` runs and the timers start, with every `every`
+  `lifecycle("started")` runs and the timers start, with every `every`
   handler due at once. The keyed view shows the script active
   (`run/active/<script>`) only once `enabled` has run, so a crash before
   the next commit brings it back off (docs/controlscripts.md, "Lifecycle
@@ -1087,7 +1087,7 @@ The script author's view (the API, the rules, examples) is in
 * **Language.** Scripts are written in [Rhai](https://rhai.rs), an
   embedded scripting language without access to files, network or
   processes. Each script has its own engine.
-* **Load phase.** The top level of a script only declares: exports,
+* **Load phase.** The top level of a script only declares: controller variables,
   owned resources, event handlers, the defaults of its private
   memory. Hardware functions are not available there. Loading a script is
   therefore free of side effects, which is what makes `library()` and
@@ -1098,7 +1098,7 @@ The script author's view (the API, the rules, examples) is in
 * **One thread per active script** runs its handlers in the order they
   fall due. Handlers of one script never overlap, so a script's private
   memory needs no locking. Different scripts run in parallel and exchange
-  data only through exported variables and events.
+  data only through controller variables and events.
 * **Events.** A handler runs because a timer fired (`every(period)`,
   `after(delay)`), because a named event of this reactor occurred (emitted
   by a script, or the completion of a HAL-timed action), because a
@@ -1145,7 +1145,7 @@ The script author's view (the API, the rules, examples) is in
   restart of the reactor process, and so every resume, loses them. The
   timers of `every` handlers and the last runs are keys and are resumed.
   One-shots are scheduled only by handlers (a top-level `on(after(..))`
-  is an error); a script restarts its chains in `lifecycle(started)`,
+  is an error); a script restarts its chains in `lifecycle("started")`,
   which runs first at every resume.
   Their number is not limited: what bounds a runaway script is the
   memory limit of its reactor process (a memory cgroup limit the
@@ -1592,7 +1592,7 @@ new one as at a join (a name attached already, a missing `needs`, events
 the source does not declare, `own()` and `on(updated(..))` of unknown
 variables: refused, nothing changes), compiles it with the run's
 namespaces (from then on the other scripts can read its variables, as
-after a resume), declares its exports and adds it **switched off**; the
+after a resume), declares its controller variables and adds it **switched off**; the
 others go on undisturbed. Then it publishes `run/config/<name>` (so every
 later resume includes it), a `script_added` event, and a commit
 checkpoint with `sync`. `members` is not changed: after the first start
@@ -1639,7 +1639,7 @@ transactional events after that are dropped.
 `ControlService::experiment_state` returns the stored state of a past or
 current experiment: each device that joined, with its scripts (path in the
 experiment's copy, hash and absolute file name, but not the text; when
-they were switched on, exported variables, `state`) and its `hw.*`
+they were switched on, controller variables, `state`) and its `hw.*`
 variables. The manager reads it from the `state` table, so for a running
 reactor it is up to a commit interval old; `chibioctl experiment state`
 prints it.
@@ -1906,7 +1906,7 @@ start (6.2):
    between keys), and `run` with the number of chunks.
 4. `run` takes the time base of the `join` (8.1) and sends the run keys, restores the
    variables, script fields, timers, last runs and active set, starts the
-   scripts that were active (only `lifecycle(started)` runs), and sends the
+   scripts that were active (only `lifecycle("started")` runs), and sends the
    state, a `resume` event and a commit checkpoint. If the device is not Ready the run is paused at
    once and continues when it is (6.2); nothing waits for the clock.
 
@@ -2013,7 +2013,7 @@ and the command queue are unchanged, and the scripts' own `default`s stay as the
 
 * **What.** One value per variable name `<script>.<name>`, for every
   script attached under that name. Only `input` and `bidirectional`
-  exports, the variables a user sets.
+  controller variables, the variables a user sets.
 * **Where.** `<root>/state/defaults.json`, a JSON object from name
   to value (`{"chemostat.flow": 3.5}`), the manager's alone, written as a
   whole (temporary file, fsync, rename, fsync of the directory). A
@@ -2039,7 +2039,7 @@ and the command queue are unchanged, and the scripts' own `default`s stay as the
   running reactor: changing the defaults never affects one.
 
 Limits, accepted: scripts switched on at the first start itself
-(`MemberSpec::activate`) run `lifecycle(check)` and `lifecycle(enabled)`
+(`MemberSpec::activate`) run `lifecycle("check")` and `lifecycle("enabled")`
 with the scripts' own defaults (the web UI starts every controller off);
 the scripts' own defaults stay the values a variable with `persist:
 false` returns to; a script added later with `add_script` gets no
@@ -2304,7 +2304,7 @@ supervisor; HTTP: `GET /time`, `POST /time/confirm {"now": <epoch ms>}`;
 
 * `time_status()` returns the `TimeStatus`: `trust`, `now`,
   `unconfirmed_since`, `ntp_synchronized` and `last_confirmation` (time
-  and source). Clients show the state the backend exports; the web UI
+  and source). Clients show the state the backend publishes; the web UI
   holds no logic of its own about it.
 * `confirm_time(now)`:
   1. If the clock is already trusted, nothing changes and the status is
@@ -2335,11 +2335,11 @@ supervisor; HTTP: `GET /time`, `POST /time/confirm {"now": <epoch ms>}`;
 
 ### 9.1 Principle
 
-**The web UI holds no business logic.** It shows exported variables
+**The web UI holds no business logic.** It shows controller variables
 (current values, and their history for plotting) and acts only through the
 same control API that scripts and `chibioctl` use. It does not read event
 logs or records to derive state. Anything it wants to show must be
-exported by a script or the backend; a feature that needs more is added to
+declared by a script or published by the backend; a feature that needs more is added to
 the backend, not worked around in the UI.
 
 The consequences in the design: the web service keeps no experiment data,
@@ -2466,7 +2466,7 @@ import map in `index.html`.
 | `app/pages/overview.js` | all reactors at a glance |
 | `app/pages/reactor.js` | the reactors as tabs on the left, and one reactor with the tabs below |
 | `app/reactor/dashboard.js`, `chart.js` | charts of recorded variables |
-| `app/reactor/controllers.js` | the attached scripts: switch on and off, their exports as generated controls |
+| `app/reactor/controllers.js` | the attached scripts: switch on and off, their controller variables as generated controls |
 | `app/reactor/manual.js` | manual outputs and measurements |
 | `app/reactor/setup.js` | choosing scripts from the library and joining the experiment |
 | `app/pages/experiments.js` | create, end, delete, notes, download, past experiments |
@@ -2859,8 +2859,8 @@ guards the hardware.
 * **User code runs in two places only:** a script thread (real time,
   throttled) or a reactor's `lifecycle` lane (normal priority: `join` and
   `load` compile the scripts and run their top levels, `activate_script`
-  runs `lifecycle(check)`; also `resume`, `run`, `stop` and the
-  deactivations; `lifecycle(enabled)` and every other handler run on the
+  runs `lifecycle("check")`; also `resume`, `run`, `stop` and the
+  deactivations; `lifecycle("enabled")` and every other handler run on the
   script's thread). The lane is the one exception to one priority per
   process: nothing in it is time-critical, safety rests on the HAL's
   leases and TTLs, and legacy ran everything at normal priority. Every
@@ -3116,7 +3116,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | CSV only as an export | The stored form keeps types, events and experiment time with its time base; CSV is derived on demand |
 | Only experiment time is stored, continuous across reboots (downtime excluded); real time comes from a per-boot time base anchored when the clock is trusted | A culture must not wait for a network time server. Control uses boot time; only the translation into real time needs the wall clock, and a boot's anchor can be written whenever the clock becomes known |
 | A confirmed time sets the system clock | One notion of wall time on the device, for logs and data alike |
-| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle(check)`) runs at normal priority, where its size can't run into the limit; the libc allocator's spinning lock can livelock the one CPU |
+| One real-time priority per process (HAL above supervisor above reactors; a reactor's `lifecycle` lane at normal priority), `RLIMIT_RTTIME` in every real-time process: a spinning script is throttled, any other spinning real-time thread kills its process at 1 s; mimalloc as the allocator | The HAL's safety threads and the watchdog must not be starved by a script or a spinning lock on the one CPU; a spin in our code is a bug and a crash the tested recovery, while user code is throttled outside locks; user code outside script threads (compiling, `lifecycle("check")`) runs at normal priority, where its size can't run into the limit; the libc allocator's spinning lock can livelock the one CPU |
 | The hardware watchdog timing is the legacy one | Its trip time is a property of the hardware; the legacy values are known to work |
 | A thermal interlock and an actuator envelope in the HAL | Protection of the hardware and the cultures must not depend on any script being right. |
 | Control loops and device handling stay close to the legacy program, including its quirks | The quirks very often fix a real hardware issue. Suspected improvements are collected ([todos.md](todos.md)) rather than applied silently |

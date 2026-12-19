@@ -2,8 +2,8 @@
 
 describe(#{ title: "Fluorescence", standard: true, description: "Measures the fluorescence whenever the culture has settled." });
 needs(["chemostat"]);
-export("base",     #{ default: 0.0, record: true, label: "Base", group: "Fluorescence" });
-export("emission", #{ default: 0.0, record: true, label: "Emission / base", plot: "Fluorescence", group: "Fluorescence" });
+declare_variable("base",     #{ default: 0.0, record: true, label: "Base", group: "Fluorescence" });
+declare_variable("emission", #{ default: 0.0, record: true, label: "Emission / base", plot: "Fluorescence", group: "Fluorescence" });
 on(event("chemostat.settled"), "handle_settled");
 
 fn handle_settled(info) {

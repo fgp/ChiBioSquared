@@ -57,7 +57,7 @@ use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 
 const PROBE: &str = r#"
-export("n", #{ default: 0, record: true });
+declare_variable("n", #{ default: 0, record: true });
 on(every(1.0), "tick");
 state.n = 0;
 fn tick(info) { state.n += 1; probe.n = state.n; }
@@ -69,15 +69,15 @@ fn tick(info) { state.n += 1; probe.n = state.n; }
 const THERMOSTAT_STUB: &str = r#"
 describe(#{ title: "Stub thermostat" });
 own(["heater"]);
-export("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional", record: true,
+declare_variable("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional", record: true,
                     role: "temperature_setpoint" });
-export("thermalized", #{ default: true, persist: false });
+declare_variable("thermalized", #{ default: true, persist: false });
 "#;
 
 /// Spins in its handler while `spin.go` is set (not persisted: a resumed
 /// run doesn't spin again).
 const SPIN: &str = r#"
-export("go", #{ direction: "input", default: false, persist: false });
+declare_variable("go", #{ direction: "input", default: false, persist: false });
 on(every(1.0), "run");
 fn run(info) { while spin.go { } }
 "#;

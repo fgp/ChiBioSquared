@@ -68,8 +68,8 @@ pub mod keys {
     /// The slot.
     pub const RUN_SLOT: &str = "run/slot";
     /// The join is complete (`true`): set in the commit of a first start,
-    /// after the scripts switched on at the start ran `lifecycle(check)`
-    /// and `lifecycle(enabled)`. A stored state without it is not a join:
+    /// after the scripts switched on at the start ran `lifecycle("check")`
+    /// and `lifecycle("enabled")`. A stored state without it is not a join:
     /// the manager starts the reactor afresh (docs/controlscripts.md,
     /// "Lifecycle events").
     pub const RUN_JOINED: &str = "run/joined";

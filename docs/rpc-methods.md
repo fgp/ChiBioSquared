@@ -171,7 +171,7 @@ runs, no output driven), `running`.
   (design.md 7.4): reads the file from the experiment's copy and checks
   its SHA-256 as `join` does, checks the running set plus this script as
   `join` does (`Script` or `InvalidArgument`; nothing changes), compiles
-  it, declares its exports and adds it switched off; the other scripts go
+  it, declares its controller variables and adds it switched off; the other scripts go
   on. Then `run/config/<name>`, a `script_added` event and a commit
   checkpoint with `sync`. It keeps its own deadline check while it waits
   for the lifecycle lock. Not forwarded: clients use the manager's

@@ -153,7 +153,7 @@ pub fn check_config<T>(
             let Some((src, name)) = event.split_once('.') else { continue };
             let Some(owner) = by_name.get(src) else { continue };
             if !declares(owner, name, condition_only) {
-                let what = if condition_only { "declare_condition" } else { "declare_event, declare_condition or an exported event" };
+                let what = if condition_only { "declare_condition" } else { "declare_event, declare_condition or a declare_variable of type \"event\"" };
                 check.errors.push(ConfigIssue {
                     script: Some(i.name.clone()),
                     message: format!(

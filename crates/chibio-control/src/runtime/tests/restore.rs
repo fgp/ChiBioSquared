@@ -3,7 +3,7 @@
 use super::*;
 
 const CYCLE: &str = r#"
-export("od", #{ default: 0.0, record: true });
+declare_variable("od", #{ default: 0.0, record: true });
 own(["stir"]);
 on(every(60.0), "cycle");
 state.cycles = 0;
@@ -119,7 +119,7 @@ fn stop_and_start_continue_state_and_timers() {
 #[test]
 fn pending_items_are_lost_and_every_timers_keep_their_schedule() {
     let src = r#"declare_event("e");
-                 on(every(60.0), "tick"); on(lifecycle(enabled), "a"); on(event("cycle.e"), "ev");
+                 on(every(60.0), "tick"); on(lifecycle("enabled"), "a"); on(event("cycle.e"), "ev");
                  state.t = []; state.b = 0; state.ev = 0;
                  fn tick(info) { state.t.push(now()); }
                  fn a(info) { on(after(100.0), "b"); emit_after(100.0, "e"); }
@@ -145,7 +145,7 @@ fn options_set_while_inactive_are_seen_by_the_first_run() {
     let h = harness();
     h.load(&[(
         "t",
-        r#"export("target", #{ default: 30.0, direction: "bidirectional" }); on(every(10.0), "run");
+        r#"declare_variable("target", #{ default: 30.0, direction: "bidirectional" }); on(every(10.0), "run");
            state.seen = 0.0; fn run(info) { state.seen = t.target; }"#,
     )])
     .unwrap();

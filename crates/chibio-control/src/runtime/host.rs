@@ -9,9 +9,9 @@
 //! events. A script thread exists only while its script is active.
 //!
 //! Lifecycle events (docs/controlscripts.md, "Lifecycle events"): a
-//! switch-on runs `lifecycle(check)` (read-only, on the caller's thread),
-//! then `lifecycle(enabled)` on the new script thread (the caller waits for
-//! it: an error refuses the switch-on), then `lifecycle(started)`; a resume
+//! switch-on runs `lifecycle("check")` (read-only, on the caller's thread),
+//! then `lifecycle("enabled")` on the new script thread (the caller waits for
+//! it: an error refuses the switch-on), then `lifecycle("started")`; a resume
 //! runs only `started`. `started` runs before anything else of the script,
 //! once the runtime is not paused.
 
@@ -65,8 +65,8 @@ pub struct RestoreData {
     /// and queued events are memory only (design.md 6.3): saved ones are
     /// ignored.
     pub timers: BTreeMap<String, Vec<TimerState>>,
-    /// The active set: re-activated by `start` without `lifecycle(check)`
-    /// and `lifecycle(enabled)` (only `lifecycle(started)` runs).
+    /// The active set: re-activated by `start` without `lifecycle("check")`
+    /// and `lifecycle("enabled")` (only `lifecycle("started")` runs).
     pub active: Vec<String>,
     /// Per script and handler: experiment time of its last run (of inactive
     /// scripts too: `info.first` / `info.dt` survive a re-activation).
@@ -94,7 +94,7 @@ pub struct StartOptions {
     pub t_exp: f64,
     /// Restore (resume after a restart): state, timers, the active set.
     pub restore: Option<RestoreData>,
-    /// Start paused (no handler runs, `lifecycle(enabled)` of a switch-on
+    /// Start paused (no handler runs, `lifecycle("enabled")` of a switch-on
     /// excepted) until [`ScriptHost::resume`]: the coordinator switches the
     /// scripts of a first start on and commits the join first.
     pub paused: bool,
@@ -123,7 +123,7 @@ pub(super) struct Slot {
     /// target's `timers` lock** (an atomic, so no lock order is involved):
     /// deactivation clears it first, so no event can arrive after it.
     active: AtomicBool,
-    /// The switch-on is complete (`lifecycle(enabled)` ran; at once for a
+    /// The switch-on is complete (`lifecycle("enabled")` ran; at once for a
     /// resume): only then does the keyed view say the script is active, so
     /// a commit never holds a switch-on whose `enabled` did not run.
     switched_on: AtomicBool,
@@ -472,12 +472,12 @@ impl ScriptHost {
     /// run again; exports are declared in the store; `state` and
     /// last-run history are restored; every script is **inactive** (no
     /// thread, no ownership) except those in `restore.active`, which are
-    /// re-activated at once, without `lifecycle(check)` and
-    /// `lifecycle(enabled)` (a resume): they take ownership (`manual`
+    /// re-activated at once, without `lifecycle("check")` and
+    /// `lifecycle("enabled")` (a resume): they take ownership (`manual`
     /// yields; a script whose resources are held by another one stays
     /// inactive, with a `script_deactivated` record), their timers are
     /// restored, then restored values are written and the threads start
-    /// (each runs `lifecycle(started)` first, once not paused).
+    /// (each runs `lifecycle("started")` first, once not paused).
     ///
     /// The scripts are compiled without the host's locks: the real-time
     /// threads that read the host (`script_keys`, `press`, `status`) never
@@ -707,7 +707,7 @@ impl ScriptHost {
 
     /// Starts `slot`'s thread with `timers`; the slot becomes active.
     /// Ownership must be taken already. On an error the slot stays inactive.
-    /// `switch_on`: the thread runs `lifecycle(enabled)` first and reports
+    /// `switch_on`: the thread runs `lifecycle("enabled")` first and reports
     /// its result on the returned channel (a resume: only `started`).
     fn launch(
         &self,
@@ -773,7 +773,7 @@ impl ScriptHost {
         Ok(())
     }
 
-    /// Runs `lifecycle(check)`: a read-only run (no hardware, no writes, no
+    /// Runs `lifecycle("check")`: a read-only run (no hardware, no writes, no
     /// events, no `state` changes); a throw refuses the switch-on with the
     /// script's message. On the caller's thread, without the host's locks.
     fn run_check(&self, slot: &Slot) -> ControlResult<()> {
@@ -798,14 +798,14 @@ impl ScriptHost {
     }
 
     /// Switches a script on (docs/controlscripts.md, "Lifecycle events"):
-    /// `lifecycle(check)` runs first (nothing changes if it throws), then
+    /// `lifecycle("check")` runs first (nothing changes if it throws), then
     /// ownership is taken (`ResourceBusy` naming the owner, `manual`
     /// yields), then the script's thread starts with fresh timers (`every`
     /// handlers due at once; `state` and exports carry over) and runs
-    /// `lifecycle(enabled)`, which this waits for: an error in it refuses
+    /// `lifecycle("enabled")`, which this waits for: an error in it refuses
     /// the switch-on (its effects are discarded as for any failed run, the
     /// resources released). Then a `script_activated` record is written;
-    /// `lifecycle(started)` follows on the thread, before anything else. A
+    /// `lifecycle("started")` follows on the thread, before anything else. A
     /// failed script is activated again, clearing the failure. Idempotent
     /// for an active one.
     ///
@@ -851,18 +851,18 @@ impl ScriptHost {
                 return Err(ControlError::Internal { message });
             }
         };
-        // `lifecycle(enabled)`: the thread undoes the switch-on if it fails.
+        // `lifecycle("enabled")`: the thread undoes the switch-on if it fails.
         match rx.map(|rx| rx.recv()) {
             Some(Ok(Ok(()))) | None => {}
             Some(Ok(Err(e))) => {
                 return Err(ControlError::Script {
                     script: name.to_string(),
-                    message: format!("lifecycle(enabled): {}", e.message),
+                    message: format!("lifecycle(\"enabled\"): {}", e.message),
                 });
             }
             Some(Err(_)) => {
                 return Err(ControlError::Internal {
-                    message: format!("script '{name}': its thread ended before lifecycle(enabled) did"),
+                    message: format!("script '{name}': its thread ended before lifecycle(\"enabled\") did"),
                 });
             }
         }
@@ -904,7 +904,7 @@ impl ScriptHost {
             .collect()
     }
 
-    /// Publishes the exported event `<script>.<event>` (the user pressed its
+    /// Publishes the declared event `<script>.<event>` (the user pressed its
     /// button). Like every event it waits while the runtime is paused.
     pub fn press(&self, script: &str, event: &str) -> ControlResult<()> {
         // (Deactivation takes `inner`, too: the script stays active meanwhile.)
@@ -1423,7 +1423,7 @@ fn script_thread(
     // The script is handed back to the slot when the thread ends, so it can
     // be activated again.
     let Some(mut c) = lock(&slot.compiled).take() else { return };
-    // A switch-on: `lifecycle(enabled)` at once (also while paused: it is
+    // A switch-on: `lifecycle("enabled")` at once (also while paused: it is
     // part of the switch-on the caller waits for).
     if let Some(tx) = switch_on {
         let all = snapshot_of(&live);
@@ -1448,7 +1448,7 @@ fn script_thread(
             return;
         }
     }
-    // `lifecycle(started)`: before anything else, once not paused.
+    // `lifecycle("started")`: before anything else, once not paused.
     let mut started = slot.ctx.lifecycle_handler(Lifecycle::Started);
     loop {
         slot.set_phase(Phase::Busy(env.clock.now()), &monitor);
@@ -1563,7 +1563,7 @@ fn lifecycle_fire(env: &Env, slot: &Slot, handler: String) -> Fire {
     }
 }
 
-/// A switch-on whose `lifecycle(enabled)` failed: the script goes back off
+/// A switch-on whose `lifecycle("enabled")` failed: the script goes back off
 /// as if it had never been switched on (no `script_deactivated` record; the
 /// run's effects were discarded already). Called by its own thread, which
 /// then ends.
@@ -1589,7 +1589,7 @@ fn undo_switch_on(env: &Env, slot: &Slot, all: &[Arc<Slot>]) {
         lock(&hw.actions).pending.retain(|_, p| p.script != slot.info.name);
     }
     lock(&slot.ctx.state).reset_session();
-    tracing::info!(script = %slot.info.name, "switch-on refused by lifecycle(enabled)");
+    tracing::info!(script = %slot.info.name, "switch-on refused by lifecycle(\"enabled\")");
 }
 
 /// The arguments of the handler: `info` and what it was sent, as many as it
@@ -1795,7 +1795,7 @@ fn completion_thread(
 }
 
 /// One handler run and its effects. `enabling`: the run of
-/// `lifecycle(enabled)`; once it succeeded, the switch-on is complete
+/// `lifecycle("enabled")`; once it succeeded, the switch-on is complete
 /// (before the run's keys are sent).
 fn run_handler(
     env: &Arc<Env>,

@@ -34,24 +34,24 @@ describe(#{ title: "Stirring monitor",
             description: "Learns how the stirred culture differs from the settled one, and from that whether the stir bar is stuck." });
 needs(["chemostat", "od"]);
 own(["chemostat.stir_override"]);        // pulse trains while it holds `chemostat.stirring`
-export("stirring_stuck", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Stirring stuck", group: "Stirring monitor",
+declare_variable("stirring_stuck", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Stirring stuck", group: "Stirring monitor",
                             plot: "Stirring", overview: true, precision: 2,
                             description: "how much the monitor believes that the stir bar is stuck (0 to 1)" });
-export("detectable", #{ default: 0.0, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
+declare_variable("detectable", #{ default: 0.0, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
                         description: "how much a stuck reading tells (nats); below about 0.3 the monitor is nearly blind" });
-export("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
+declare_variable("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
                    overview: true, precision: 2,
                    description: "the chance that a bar stuck from now on is noticed within 3 cycles (0: learning, or blind at this level)" });
-export("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
-export("wiggles", #{ default: 0, record: true, label: "Wiggles", group: "Stirring monitor", advanced: true,
+declare_variable("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
+declare_variable("wiggles", #{ default: 0, record: true, label: "Wiggles", group: "Stirring monitor", advanced: true,
                      description: "pulse trains given to free the bar (counted since the activation)" });
-export("wiggle_s", #{ default: 0.0, record: true, label: "Last wiggle", group: "Stirring monitor", advanced: true, unit: "s", precision: 2,
+declare_variable("wiggle_s", #{ default: 0.0, record: true, label: "Last wiggle", group: "Stirring monitor", advanced: true, unit: "s", precision: 2,
                       description: "the length of the last wiggle, pauses included" });
-export("wiggle_on", #{ default: "", record: true, label: "Last wiggle's pulse times", group: "Stirring monitor", advanced: true,
+declare_variable("wiggle_on", #{ default: "", record: true, label: "Last wiggle's pulse times", group: "Stirring monitor", advanced: true,
                        description: "the pulse time of each of its trains (s)" });
-export("wiggle_floor", #{ default: 0.0, record: true, label: "Last wiggle's off level", group: "Stirring monitor", advanced: true,
+declare_variable("wiggle_floor", #{ default: 0.0, record: true, label: "Last wiggle's off level", group: "Stirring monitor", advanced: true,
                           description: "run 24: the level of the last wiggle's off half (0 or stir_idle)" });
-export("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
+declare_variable("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
                      description: "forget what was learned; the bar must turn for the next 20 cycles" });
 
 // LED C: no light below 460 nm (shorter wavelengths may be mutagenic).
@@ -69,7 +69,7 @@ on(expired("chemostat.stirring"), "handle_expired");
 on(event("chemostat.settled"), "handle_settled");
 on(updated("od.spread"), "handle_od");
 on(event("stirring_monitor.relearn"), "handle_relearn");
-on(lifecycle(started), "handle_started");
+on(lifecycle("started"), "handle_started");
 
 // The learner. Kinds of reading: o (OD, the laser), c (LED C's scatter).
 const KINDS = ["o", "c"];

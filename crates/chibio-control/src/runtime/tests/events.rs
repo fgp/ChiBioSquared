@@ -7,7 +7,7 @@ const SRC: &str = r#"
 declare_event("ticked");
 declare_event("later");
 on(every(60.0), "handle_tick");
-export("fail", #{ direction: "input", default: false });
+declare_variable("fail", #{ direction: "input", default: false });
 state.n = 0;
 fn handle_tick(info) {
     state.n += 1;
@@ -92,15 +92,15 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     let h = harness();
     for (src, err) in [
         (r#"declare_event("x"); declare_condition("x"); on(released("x"), "h"); fn h(info) {}"#, "declared twice"),
-        (r#"declare_event("x"); export("x", #{ type: "event" });"#, "declared event already"),
-        (r#"export("x", #{ type: "event" }); declare_event("x");"#, "exported event already"),
+        (r#"declare_event("x"); declare_variable("x", #{ type: "event" });"#, "declared event already"),
+        (r#"declare_variable("x", #{ type: "event" }); declare_event("x");"#, "declared event already"),
     ] {
         let e = h.load(&[("w", src)]).unwrap_err().to_string();
         assert!(e.contains(err), "{src}: {e}");
     }
     h.run(&[(
         "z",
-        r#"own(["led_d"]); on(every(100.0), "handle_tick"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(50.0), "handle_pulse"); }
+        r#"own(["led_d"]); on(every(100.0), "handle_tick"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(50.0), "handle_pulse"); }
            fn handle_tick(info) { emit("undeclared"); }
            fn handle_pulse(info) { pulse("led_d", 0.1, 1.0, #{ done: "lit" }); }"#,
     )]);
@@ -108,7 +108,7 @@ fn a_script_receives_its_own_events_and_names_are_checked() {
     let e = h.errors("z");
     assert!(e.len() == 2 && e[0].contains("'undeclared' is not declared") && e[1].contains("'lit' is not declared"), "{e:?}");
     let h = harness();
-    h.run(&[("v", r#"on(lifecycle(started), "h"); fn h(info) { declare_event("x"); }"#)]);
+    h.run(&[("v", r#"on(lifecycle("started"), "h"); fn h(info) { declare_event("x"); }"#)]);
     h.adv(2.0);
     assert!(h.errors("v")[0].contains("top level"), "{:?}", h.errors("v"));
 }
@@ -147,7 +147,7 @@ const ARGS: &str = r#"
 declare_event("full");
 declare_event("empty");
 declare_event("late");
-on(lifecycle(started), "handle_start");
+on(lifecycle("started"), "handle_start");
 on(event("src.full"), "handle_full");
 on(event("src.full"), "handle_plain");
 on(event("src.full"), "handle_one");
@@ -193,7 +193,7 @@ fn events_and_one_shots_carry_arguments() {
 fn event_arguments_reach_other_scripts() {
     let h = harness();
     h.load(&[
-        ("src", r#"declare_event("x"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
+        ("src", r#"declare_event("x"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } fn fire(info) { emit("x", #{ od: 0.5 }); }"#),
         ("sub", r#"on(event("src.x"), "got"); state.od = 0.0; fn got(info, m) { state.od = m.od; }"#),
     ])
     .unwrap();
@@ -240,7 +240,7 @@ fn time_stands_still_during_a_run() {
     let h = harness_with(limits);
     h.run(&[(
         "t",
-        r#"declare_event("x"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "run"); } on(event("t.x"), "x"); state.log = [];
+        r#"declare_event("x"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "run"); } on(event("t.x"), "x"); state.log = [];
            fn run(info) {
                let a = now();
                test_block(5.0);
@@ -274,10 +274,10 @@ fn a_write_of_a_variable_is_an_event() {
         (
             "src",
             r#"own(["stir"]);
-               export("x", #{ default: 0.0, direction: "bidirectional" });
-               export("y", #{ default: 0.0 });
-               export("o", #{ direction: "input", default: "a" });
-               on(lifecycle(started), "kickoff");
+               declare_variable("x", #{ default: 0.0, direction: "bidirectional" });
+               declare_variable("y", #{ default: 0.0 });
+               declare_variable("o", #{ direction: "input", default: "a" });
+               on(lifecycle("started"), "kickoff");
                fn kickoff(info) { on(after(1.0), "handle_one"); on(after(2.0), "handle_fail"); }
                fn handle_one(info)  { src.x = 2; src.y = 1.0; hw.stir.level = 0.5; }
                fn handle_fail(info) { src.x = 3.0; throw "x"; }"#,
@@ -324,7 +324,7 @@ fn a_measurement_updates_its_variables() {
     let h = harness();
     h.run(&[(
         "t",
-        r#"on(updated("hw.temp.ir"), "handle_ir"); on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } state.v = 0.0;
+        r#"on(updated("hw.temp.ir"), "handle_ir"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "fire"); } state.v = 0.0;
            fn fire(info) { measure(#{ temperatures: true }, "handle_t"); }
            fn handle_t(info, result) {}
            fn handle_ir(info, value) { state.v = value; }"#,
@@ -346,7 +346,7 @@ fn updated_names_an_existing_variable() {
     }
 }
 
-/// An exported event (a button): reaches every active script that subscribes
+/// A declared event (a button): reaches every active script that subscribes
 /// to it, with no variable behind it; refused while its script is off.
 #[test]
 fn exported_events_are_published_when_pressed() {
@@ -354,7 +354,7 @@ fn exported_events_are_published_when_pressed() {
     h.run(&[
         (
             "a",
-            r#"export("go", #{ type: "event", label: "Go" });
+            r#"declare_variable("go", #{ type: "event", label: "Go" });
                on(event("a.go"), "handle_go"); state.n = 0;
                fn handle_go(info) { state.n += 1; }"#,
         ),

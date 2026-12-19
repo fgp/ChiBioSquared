@@ -14,11 +14,11 @@
 
 describe(#{ title: "Unstick (test)", description: "Tries to free a stuck stir bar." });
 own(["stir"]);
-export("check_level", #{ direction: "input", default: 0.9, min: 0.1, max: 1.0, label: "Level of the check", group: "Unstick" });
-export("drop", #{ direction: "input", default: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Unstick" });
-export("spread_factor", #{ direction: "input", default: 5.0, min: 1.0, max: 100.0, label: "Least spread factor", group: "Unstick" });
-export("attempt", #{ default: "", persist: false, label: "Attempt", group: "Unstick" });
-export("freed", #{ default: false, label: "Freed", group: "Unstick" });
+declare_variable("check_level", #{ direction: "input", default: 0.9, min: 0.1, max: 1.0, label: "Level of the check", group: "Unstick" });
+declare_variable("drop", #{ direction: "input", default: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Unstick" });
+declare_variable("spread_factor", #{ direction: "input", default: 5.0, min: 1.0, max: 100.0, label: "Least spread factor", group: "Unstick" });
+declare_variable("attempt", #{ default: "", persist: false, label: "Attempt", group: "Unstick" });
+declare_variable("freed", #{ default: false, label: "Freed", group: "Unstick" });
 
 const SETTLE_S = 5.0;
 const CHECK_S = 8.0;                     // spin-up (3 s) and some steady stirring

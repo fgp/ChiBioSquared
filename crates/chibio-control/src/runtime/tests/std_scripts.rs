@@ -557,8 +557,8 @@ fn timed_actions_report_their_end() {
     let src = r#"
         own(["led_d", "uv", "pump3"]);
         declare_event("lit"); declare_event("dosed"); declare_event("bad");
-        export("log", #{ default: "" });
-        on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }   // after the adapters took the lease
+        declare_variable("log", #{ default: "" });
+        on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }   // after the adapters took the lease
         on(event("t.lit"), "handle_lit");
         on(event("t.dosed"), "handle_dosed");
         on(event("t.bad"), "handle_bad");
@@ -628,8 +628,8 @@ fn a_timed_action_ending_early_warns() {
         r#"
         own(["led_d"]);
         declare_event("lit");
-        export("n", #{ default: 0 });
-        on(lifecycle(started), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }
+        declare_variable("n", #{ default: 0 });
+        on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }
         on(event("t.lit"), "handle_lit");
         fn handle_tick(info) { pulse("led_d", 0.2, 10.0, #{ done: "lit" }); }
         fn handle_lit(info)  { t.n += 1; }
@@ -806,8 +806,8 @@ fn legacy_control_regulation_matches_legacy_vectors() {
 /// legacy's `Zigzag`.
 #[test]
 fn zigzag_matches_legacy_vectors() {
-    let od = r#"export("value", #{ default: 0.0, direction: "bidirectional" });"#;
-    let turbidostat = r#"export("target", #{ default: 0.5, direction: "bidirectional" });
+    let od = r#"declare_variable("value", #{ default: 0.0, direction: "bidirectional" });"#;
+    let turbidostat = r#"declare_variable("target", #{ default: 0.5, direction: "bidirectional" });
         declare_condition("od_updated");
         on(updated("od.value"), "od"); on(released("od_updated"), "done");
         fn od(info, v) { emit("od_updated", v); } fn done(info) {}"#;

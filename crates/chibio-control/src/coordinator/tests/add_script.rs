@@ -7,8 +7,8 @@ use chibio_api::control::{ControlError, ScriptState};
 /// Counts its runs (every 30 s) and reads `probe.n`, another script's
 /// variable.
 const COUNTER: &str = r#"
-export("k", #{ default: 0, record: true });
-export("seen", #{ default: 0, record: true });
+declare_variable("k", #{ default: 0, record: true });
+declare_variable("seen", #{ default: 0, record: true });
 on(every(30.0), "tick");
 fn tick(info) {
     counter.k += 1;
@@ -95,7 +95,7 @@ fn an_added_script_survives_a_crash() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
-    let rows = rig.scripts(&[("counter", COUNTER), ("light", "export(\"x\", #{ default: 0 });")]);
+    let rows = rig.scripts(&[("counter", COUNTER), ("light", "declare_variable(\"x\", #{ default: 0 });")]);
     add(&c, rows[0].clone()).unwrap();
     add(&c, rows[1].clone()).unwrap();
     c.activate_script("counter").unwrap();
@@ -136,13 +136,13 @@ fn bad_additions_are_refused_without_side_effects() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
-    let needy = rig.scripts(&[("needy", "needs([\"absent\"]); export(\"y\", #{ default: 0 });")]).remove(0);
+    let needy = rig.scripts(&[("needy", "needs([\"absent\"]); declare_variable(\"y\", #{ default: 0 });")]).remove(0);
     match add(&c, needy) {
         Err(ControlError::InvalidArgument { message }) => assert!(message.contains("absent"), "{message}"),
         r => panic!("{r:?}"),
     }
     // A name attached already (another file).
-    let clash = rig.scripts(&[("probe", "export(\"other\", #{ default: 0 });")]).remove(0);
+    let clash = rig.scripts(&[("probe", "declare_variable(\"other\", #{ default: 0 });")]).remove(0);
     match add(&c, clash) {
         Err(ControlError::Script { script, message }) => {
             assert_eq!(script, "probe");
@@ -153,7 +153,7 @@ fn bad_additions_are_refused_without_side_effects() {
     let owner = rig.scripts(&[("owner", "own([\"nobody.x\"]);")]).remove(0);
     assert!(matches!(add(&c, owner), Err(ControlError::Script { .. })), "own() of an unknown variable");
     // A file that differs from its hash.
-    let mut altered = rig.scripts(&[("altered", "export(\"z\", #{ default: 0 });")]).remove(0);
+    let mut altered = rig.scripts(&[("altered", "declare_variable(\"z\", #{ default: 0 });")]).remove(0);
     altered.sha256 = "0".repeat(64);
     assert!(matches!(add(&c, altered), Err(ControlError::Script { .. })));
     // A script that does not compile.
@@ -171,9 +171,9 @@ fn bad_additions_are_refused_without_side_effects() {
     let configs: Vec<&String> = st.keys().filter(|k| k.starts_with("run/config/")).collect();
     assert_eq!(configs, vec!["run/config/probe"]);
     // With what it needs attached, it can be added.
-    let absent = rig.scripts(&[("absent", "export(\"w\", #{ default: 0 });")]).remove(0);
+    let absent = rig.scripts(&[("absent", "declare_variable(\"w\", #{ default: 0 });")]).remove(0);
     add(&c, absent).unwrap();
-    let needy = rig.scripts(&[("needy", "needs([\"absent\"]); export(\"y\", #{ default: 0 });")]).remove(0);
+    let needy = rig.scripts(&[("needy", "needs([\"absent\"]); declare_variable(\"y\", #{ default: 0 });")]).remove(0);
     add(&c, needy).unwrap();
 }
 

@@ -9,16 +9,16 @@
 
 describe(#{ title: "Pulse sweep (test)", description: "Sweeps pulse-train frequencies over a stuck stir bar." });
 own(["stir"]);
-export("from_s", #{ direction: "input", default: 0.02, min: 0.01, max: 1.0, label: "Shortest half-period", unit: "s", group: "Sweep" });
-export("to_s", #{ direction: "input", default: 1.0, min: 0.01, max: 2.0, label: "Longest half-period", unit: "s", group: "Sweep" });
-export("n", #{ direction: "input", default: 1000, min: 2, max: 10000, label: "Number of frequencies", group: "Sweep" });
-export("each_s", #{ direction: "input", default: 2.0, min: 0.5, max: 20.0, label: "Length of each train", unit: "s", group: "Sweep" });
-export("check_every", #{ direction: "input", default: 25, min: 1, max: 1000, label: "Trains between checks", group: "Sweep" });
-export("check_level", #{ direction: "input", default: 0.9, min: 0.1, max: 1.0, label: "Level of the check", group: "Sweep" });
-export("drop", #{ direction: "input", default: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Sweep" });
-export("index", #{ default: 0, persist: false, label: "Train", group: "Sweep" });
-export("half_s", #{ default: 0.0, persist: false, label: "Half-period", unit: "s", group: "Sweep" });
-export("freed", #{ default: false, label: "Freed", group: "Sweep" });
+declare_variable("from_s", #{ direction: "input", default: 0.02, min: 0.01, max: 1.0, label: "Shortest half-period", unit: "s", group: "Sweep" });
+declare_variable("to_s", #{ direction: "input", default: 1.0, min: 0.01, max: 2.0, label: "Longest half-period", unit: "s", group: "Sweep" });
+declare_variable("n", #{ direction: "input", default: 1000, min: 2, max: 10000, label: "Number of frequencies", group: "Sweep" });
+declare_variable("each_s", #{ direction: "input", default: 2.0, min: 0.5, max: 20.0, label: "Length of each train", unit: "s", group: "Sweep" });
+declare_variable("check_every", #{ direction: "input", default: 25, min: 1, max: 1000, label: "Trains between checks", group: "Sweep" });
+declare_variable("check_level", #{ direction: "input", default: 0.9, min: 0.1, max: 1.0, label: "Level of the check", group: "Sweep" });
+declare_variable("drop", #{ direction: "input", default: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Sweep" });
+declare_variable("index", #{ default: 0, persist: false, label: "Train", group: "Sweep" });
+declare_variable("half_s", #{ default: 0.0, persist: false, label: "Half-period", unit: "s", group: "Sweep" });
+declare_variable("freed", #{ default: false, label: "Freed", group: "Sweep" });
 
 const SETTLE_S = 5.0;
 const CHECK_S = 6.0;                     // spin-up (3 s) and some steady stirring
