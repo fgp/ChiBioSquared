@@ -224,6 +224,16 @@ impl Local {
         blocking(move || lc.defaults().get(&name)).await
     }
 
+    pub async fn set_variable_meta(
+        &self,
+        _d: MonoNs,
+        name: chibio_api::vars::VarName,
+        field: String,
+        value: chibio_api::vars::Value,
+    ) -> ControlResult<Vec<DeviceId>> {
+        self.lifecycle.set_variable_meta(name, field, value).await
+    }
+
     pub async fn set_default(
         &self,
         _d: MonoNs,

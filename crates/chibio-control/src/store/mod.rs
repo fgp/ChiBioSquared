@@ -314,6 +314,16 @@ impl Store {
         Ok(())
     }
 
+    /// Takes a new write version without changing anything, so that the next
+    /// send of the keyed view reads the variables afresh. Used when something
+    /// outside the store changes what a variable's key looks like (a metadata
+    /// override, design.md 7.14): the view re-sends only the keys whose value
+    /// or metadata really differs, so this costs one comparison per variable.
+    pub fn bump_version(&self) {
+        let mut g = self.lock();
+        g.version = chibio_api::stream::next_version();
+    }
+
     /// Removes every variable of namespace `ns` (a script's exports at the end
     /// of a run). The device's namespace cannot be removed.
     pub fn remove_namespace(&self, ns: &str) -> ControlResult<()> {

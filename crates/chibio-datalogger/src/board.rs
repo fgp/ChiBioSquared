@@ -792,10 +792,18 @@ impl Board {
         let all = d.hist_all;
         d.hist_all = false;
         let is_record = |s: &KeyState| s.meta.as_ref().is_some_and(|m| m.record);
+        // Only a variable's own key can be a history row: never a key that
+        // carries another's metadata (`var/<v>/meta.record`, design.md 7.14).
+        // `var_name` answers `None` for those, so the rule is structural and
+        // does not depend on what metadata they carry.
         let candidates: Vec<String> = if all {
-            d.state.iter().filter(|(k, s)| k.starts_with(keys::VAR) && is_record(s) && s.value.is_some()).map(|(k, _)| k.clone()).collect()
+            d.state
+                .iter()
+                .filter(|(k, s)| keys::var_name(k).is_some() && is_record(s) && s.value.is_some())
+                .map(|(k, _)| k.clone())
+                .collect()
         } else {
-            changed.iter().filter(|e| e.key.starts_with(keys::VAR)).map(|e| e.key.clone()).collect()
+            changed.iter().filter(|e| keys::var_name(&e.key).is_some()).map(|e| e.key.clone()).collect()
         };
         let mut values = Vec::new();
         for k in candidates {

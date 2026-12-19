@@ -32,8 +32,9 @@ use chibio_api::vars::{VarMeta, VarName};
 pub struct KeyValue {
     /// The value.
     pub value: PlainValue,
-    /// Its metadata.
-    pub meta: Meta,
+    /// Its metadata. `None` for a key that has none and never will: the
+    /// metadata of another key (`<key>/meta.<field>`, design.md 7.14).
+    pub meta: Option<Meta>,
     /// Its version ([`next_version`]).
     pub version: u64,
 }
@@ -141,7 +142,7 @@ impl Scope {
 struct Known {
     /// `None`: removed (a tombstone, so a stale read doesn't bring it back).
     value: Option<PlainValue>,
-    meta: Meta,
+    meta: Option<Meta>,
     version: u64,
 }
 
@@ -173,14 +174,14 @@ impl View {
                     old.version = kv.version;
                 }
                 Some(old) => {
-                    let meta = (old.value.is_none() || old.meta != kv.meta).then(|| kv.meta.clone());
+                    let meta = (old.value.is_none() || old.meta != kv.meta).then(|| kv.meta.clone()).flatten();
                     old.version = kv.version;
                     old.value = Some(kv.value.clone());
                     old.meta = kv.meta;
                     out.push(Entry { key: k, value: Some(kv.value), version: kv.version, meta });
                 }
                 None => {
-                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), version: kv.version, meta: Some(kv.meta.clone()) });
+                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), version: kv.version, meta: kv.meta.clone() });
                     self.known.insert(k, Known { value: Some(kv.value), meta: kv.meta, version: kv.version });
                 }
             }
@@ -193,7 +194,7 @@ impl View {
         self.known
             .iter()
             .filter_map(|(k, v)| {
-                Some(Entry { key: k.clone(), value: Some(v.value.clone()?), version: v.version, meta: Some(v.meta.clone()) })
+                Some(Entry { key: k.clone(), value: Some(v.value.clone()?), version: v.version, meta: v.meta.clone() })
             })
             .collect()
     }
@@ -204,7 +205,7 @@ impl View {
         self.known
             .iter()
             .map(|(k, v)| match &v.value {
-                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: Some(v.meta.clone()) },
+                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: v.meta.clone() },
                 None => Entry::remove(k.clone()).at(v.version),
             })
             .collect()
@@ -245,7 +246,7 @@ mod tests {
     use chibio_api::stream::KeyKind;
 
     fn kv(v: i64, version: u64) -> KeyValue {
-        KeyValue { value: PlainValue::Int(v), meta: Meta::new(KeyKind::Run), version }
+        KeyValue { value: PlainValue::Int(v), meta: Some(Meta::new(KeyKind::Run)), version }
     }
 
     fn col(keys: Vec<(&str, KeyValue)>, read_at: u64) -> Collected {
@@ -281,7 +282,7 @@ mod tests {
         assert!(v.full().iter().all(|e| e.key != "run/timer/od/t"));
         assert!(!s.covers("script/odx/a") && s.covers("run/active/od"));
         // NaN is no change.
-        let n = KeyValue { value: PlainValue::Float(f64::NAN), meta: Meta::new(KeyKind::Run), version: 8 };
+        let n = KeyValue { value: PlainValue::Float(f64::NAN), meta: Some(Meta::new(KeyKind::Run)), version: 8 };
         let all = Scope::all();
         assert_eq!(v.update(&all, col(vec![("script/od/a", kv(1, 1)), ("x", n.clone())], 8)).len(), 1);
         let n2 = KeyValue { version: 9, ..n };

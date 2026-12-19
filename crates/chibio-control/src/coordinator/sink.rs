@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::stream::{CheckpointArgs, EventRecord, KeyKind, Meta, PlainValue, keys};
-use chibio_api::vars::VarName;
+use chibio_api::vars::{MetaOverride, VarName};
 use chibio_clock::Clock;
 use chibio_cq::Poster;
 use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions, Sent};
@@ -104,6 +104,10 @@ struct Fast {
     run: Option<RunCtx>,
     /// The write version of the run context (each change takes one).
     version: u64,
+    /// The run's metadata overrides, by variable (design.md 7.14): the
+    /// manager sends them, the coordinator applies them where it builds the
+    /// keyed view. Dropped with the run context.
+    meta: Arc<BTreeMap<VarName, MetaOverride>>,
 }
 
 type Collector = Box<dyn Fn(&Scope) -> Collected + Send + Sync>;
@@ -239,9 +243,44 @@ impl DataSink {
         let mut f = lock(&self.fast);
         if run.is_none() {
             f.time = None;
+            // The overrides belong to the run (design.md 7.14).
+            f.meta = Arc::default();
         }
         f.run = run;
         f.version = next_version();
+    }
+
+    /// The run's metadata overrides, for the keyed view.
+    pub fn meta_overrides(&self) -> Arc<BTreeMap<VarName, MetaOverride>> {
+        lock(&self.fast).meta.clone()
+    }
+
+    /// Replaces every override (a resume, design.md 7.14).
+    pub fn set_meta_overrides(&self, meta: BTreeMap<VarName, MetaOverride>) {
+        lock(&self.fast).meta = Arc::new(meta);
+    }
+
+    /// Sets or, with an empty override, removes one variable's override.
+    /// Returns whether anything changed.
+    pub fn set_meta_override(&self, name: &VarName, meta: MetaOverride) -> bool {
+        let mut f = lock(&self.fast);
+        let cur = f.meta.get(name);
+        if meta.is_empty() {
+            if cur.is_none() {
+                return false;
+            }
+            let mut m = (*f.meta).clone();
+            m.remove(name);
+            f.meta = Arc::new(m);
+        } else {
+            if cur == Some(&meta) {
+                return false;
+            }
+            let mut m = (*f.meta).clone();
+            m.insert(name.clone(), meta);
+            f.meta = Arc::new(m);
+        }
+        true
     }
 
     pub fn run(&self) -> Option<RunCtx> {
@@ -286,7 +325,7 @@ impl DataSink {
         let version = f.version;
         let mut out = BTreeMap::new();
         let mut put = |k: String, v: PlainValue| {
-            out.insert(k, KeyValue { value: v, meta: Meta::new(KeyKind::Run), version });
+            out.insert(k, KeyValue { value: v, meta: Some(Meta::new(KeyKind::Run)), version });
         };
         if let Some(slot) = f.slot {
             put(keys::RUN_SLOT.into(), PlainValue::String(slot.to_string()));

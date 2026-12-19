@@ -2051,6 +2051,79 @@ defaults are not written: the reactor keeps the scripts' own values for
 them (a warning is logged for each write that failed), and the user
 sets them on the Controllers tab.
 
+### 7.14 Recording a variable the script did not declare
+
+A variable's history comes from its declaration (`record: true`,
+docs/controlscripts.md 2.1). That is fixed by whoever wrote the script, and
+an experiment keeps its own frozen copy of the library, so without this
+section a variable cannot be given a history once a culture is growing —
+which has already cost diagnostic work (the raw optics of a reactor whose
+OD behaved oddly overnight).
+
+The user may therefore **override a variable's metadata** for the running
+experiment. Only `record` can be overridden today.
+
+* **Where it lives.** One key per overridden field, in the keyed view
+  (6.10), qualifying the key it belongs to:
+  `var/<variable>/meta.record`. The suffix is read as "a key ending in
+  `/meta.<field>` qualifies the key before it", with no namespace of its
+  own, so `script/<script>/<field>/meta.record` would work unchanged should
+  script fields ever become recordable. The dot qualifies the name
+  `record` as metadata, as the dot in `hw.heater.duty` qualifies `duty`; the
+  slash stays the only structural separator.
+* **Metadata keys carry no metadata.** Their `Entry.meta` is always `None`,
+  and a key containing `/meta.` can never itself be qualified: one suffix,
+  bounded depth, one parse. `keys::var_name` therefore answers `None` for
+  any remainder containing a slash, and everything that asks "is this a
+  variable key" asks it.
+* **Per reactor.** Reactors of one experiment may run different versions of
+  a script, so a variable need not exist on all of them, and its type or
+  label may differ. The override is a set of keys per reactor; storage
+  already copes, since `variables` is `UNIQUE (name, type)` and
+  `sample_values` is keyed `(dev, seq, var)`.
+* **No new message.** The override is set with `set_value` (6.10), which is
+  how it reaches a reactor; the reactor is the authority and accepts or
+  refuses. Because it is ordinary keyed state it is committed to `state`,
+  travels in the normal resume chunks, and is covered by `run`'s chunk
+  completeness check — unlike metadata, which never travels on the resume
+  path at all (`Entry::set` leaves it `None`). `stop` drops the overrides
+  with the run.
+* **What a reactor refuses.** `record: false` for a variable whose script
+  declares `record: true`: `InvalidArgument`. A declaration is never taken
+  away. A variable the reactor does not have: `NotFound`.
+* **The effect.** The coordinator applies the overrides where it builds the
+  keyed view, so the variable's own key carries the new `record` in the next
+  set of values. The datalogger caches each key's metadata and tests it in
+  `is_record`, so the variable then gets history rows like a declared one;
+  because the key was re-sent while nothing of it was given yet, its current
+  value is written as a full first row at that checkpoint. Switching
+  recording off simply stops the rows; readers carry the last value forward.
+* **History never logs metadata.** `history()` takes a candidate only
+  through `keys::var_name`, so no sub-namespace of `var/<variable>` can ever
+  become a history row, whatever metadata it carries. One that arrives
+  claiming `record: true` is a sender breaking the rule: an error in the log,
+  naming the key.
+
+**The API** (`set_variable_meta(variable, field, value)`, the manager's;
+docs/rpc-methods.md). One field per call, at the same grain as one key per
+message. The manager checks that the variable exists, sets the key on every
+reactor that has it, and answers with the reactors it was applied on: a
+partial application is a success, not an error, since a reactor that lacks
+the variable is not a failure. The web UI's Variables tab and `chibioctl`
+use it.
+
+**Scripts and reactors added later.** When a script is added to a running
+reactor (7.4), or a device is added to the experiment and starts, the
+manager gives the new one `record: true` for every variable that is
+recorded on **any** reactor of the experiment — declared or overridden
+alike, since what matters is that the reactors agree. It reads the stored
+metadata of its live view (6.6): if any reactor's copy of the variable has
+`record: true`, it sets the override. It keeps no list of its own, and
+nothing of this appears on the wire or in the web UI.
+
+This is a rule for `record` alone, not a policy for metadata in general:
+another field, should one ever appear, may want a different default.
+
 ---
 
 ## 8. Time

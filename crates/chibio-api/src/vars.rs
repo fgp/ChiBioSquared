@@ -357,6 +357,33 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// The only metadata field a user may override today (design.md 7.14).
+pub const META_RECORD: &str = "record";
+
+/// A user's override of one variable's metadata, on top of what its script
+/// declared (design.md 7.14). The experiment keeps one per variable; a
+/// field that is `None` leaves the declaration alone, and an override whose
+/// fields are all `None` is no override at all.
+///
+/// Only `record` can be overridden today. An unknown key is refused, as it
+/// is in a script's own `export(..)` metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaOverride {
+    /// Give the variable a history although its script does not
+    /// (`record: true`). `Some(false)` is refused for a variable whose
+    /// script declares `record: true`: a declaration is never taken away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<bool>,
+}
+
+impl MetaOverride {
+    /// Nothing is overridden: the entry can be dropped.
+    pub fn is_empty(&self) -> bool {
+        self == &MetaOverride::default()
+    }
+}
+
 /// `"must be between 6 and 3600 s"`, `"must be at least 0 °C"`,
 /// `"must be at most 35 °C"` (the unit is left out when unknown or empty).
 pub fn range_text(min: Option<f64>, max: Option<f64>, unit: Option<&str>) -> String {

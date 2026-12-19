@@ -314,6 +314,14 @@ chibio_cq::supervisor_methods!(
             set_name(device: DeviceId, name: Option<String>) -> () [Local, always, DEFAULT]
         }
         local {
+            /// Overrides one metadata field of a variable of the current
+            /// experiment (design.md 7.14); today only `record`. Answers
+            /// with the reactors the setting was applied on — a reactor
+            /// that refuses is not an error, and an empty answer means
+            /// every one of them did.
+            set_variable_meta(name: VarName, field: String, value: Value) -> Vec<DeviceId> [Local, always, DEFAULT]
+        }
+        local {
             /// The system default of a script setting (design.md 7.13), if
             /// one is set.
             get_default(name: VarName) -> Option<Value> [Local, read, DEFAULT]

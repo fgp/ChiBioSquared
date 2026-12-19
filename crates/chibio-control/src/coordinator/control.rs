@@ -145,6 +145,10 @@ impl super::Inner {
         }
         let not_found = || ControlError::NotFound { what: format!("key {key}") };
         let split = |rest: &str| rest.split_once('/').map(|(a, b)| (a.to_string(), b.to_string()));
+        // A key's metadata, before the key itself (design.md 7.14).
+        if let Some((base, field)) = keys::meta_key(key) {
+            return self.set_meta(base, field, value);
+        }
         if let Some(name) = keys::var_name(key) {
             return self.set_var(name, value);
         }
@@ -179,6 +183,44 @@ impl super::Inner {
         self.sink.event("manual", events::VARIABLE_SET, json!({"key": key, "value": value.to_json()}));
         self.sink.send(super::keyed::Scope { script: Some(script), ..Default::default() }, None, false);
         Ok(value)
+    }
+
+    /// `<key>/meta.<field>` (design.md 7.14): the user's override of what a
+    /// script declared. Only a variable's `record` can be overridden, and
+    /// `record: true` that a script declares is never taken away.
+    fn set_meta(&self, base: &str, field: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        let bad = |message: String| ControlError::InvalidArgument { message };
+        let Some(name) = keys::var_name(base) else {
+            return Err(bad(format!("{base} has no metadata to set; only a variable's has")));
+        };
+        if field != chibio_api::vars::META_RECORD {
+            return Err(bad(format!(
+                "{field} is not a metadata field that can be set (only {})",
+                chibio_api::vars::META_RECORD
+            )));
+        }
+        let record = match value.as_scalar() {
+            Some(Value::Bool(b)) => b,
+            _ => return Err(bad(format!("{base}/meta.{field}: true or false is expected"))),
+        };
+        // The variable must be this reactor's: its scripts may differ from
+        // another reactor's, so the manager asks only those that have it.
+        let meta = self.store.meta(name)?;
+        if !record && meta.record {
+            return Err(bad(format!("{name} is recorded by its script: that cannot be taken away")));
+        }
+        let var = VarName::new(name).map_err(|e| bad(e.to_string()))?;
+        let over = chibio_api::vars::MetaOverride { record: Some(record) };
+        if self.sink.set_meta_override(&var, over) {
+            // The variable's own key must be sent again with its new
+            // metadata: the store keeps one version for all variables, and
+            // the view then re-sends only what really changed.
+            self.store.bump_version();
+            tracing::info!(%name, record, "set_value: record set");
+            self.sink.event("manual", events::VARIABLE_SET, json!({"key": format!("{base}/meta.{field}"), "value": record}));
+            self.sink.send(super::keyed::Scope::all(), None, false);
+        }
+        Ok(PlainValue::Bool(record))
     }
 
     fn set_var(&self, name: &str, value: PlainValue) -> ControlResult<PlainValue> {

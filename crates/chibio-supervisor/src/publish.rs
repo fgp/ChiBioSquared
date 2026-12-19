@@ -140,7 +140,7 @@ fn cut(s: &str) -> String {
 /// A system-state entry (shown, never resumed); [`SystemStream::publish`]
 /// gives it its version.
 pub fn kv(value: PlainValue) -> KeyValue {
-    KeyValue { value, meta: Meta::new(KeyKind::Status), version: 0 }
+    KeyValue { value, meta: Some(Meta::new(KeyKind::Status)), version: 0 }
 }
 
 /// Any serialisable value as plain data (`null` as an empty map).

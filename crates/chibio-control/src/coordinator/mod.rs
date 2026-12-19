@@ -95,7 +95,7 @@ use chibio_api::data::{TimerState, events};
 use chibio_api::hal::{Controller, LedVersion, Reactor, ReactorInfo, ReactorState};
 use chibio_api::ids::DeviceId;
 use chibio_api::stream::{Entry, PlainValue, keys};
-use chibio_api::vars::{Owner, Value, VarName};
+use chibio_api::vars::{MetaOverride, Owner, Value, VarName};
 use chibio_clock::{Clock, EpochMs, MonoTime, Signal};
 use serde_json::json;
 
@@ -862,12 +862,13 @@ impl Inner {
         }
         let first = req.chunks == 0;
         let time = j.time.clone();
-        let restore = if first {
-            None
+        let (restore, overrides) = if first {
+            (None, BTreeMap::new())
         } else {
             // Copied, not taken: a start that fails leaves the chunks for a
             // repeated `run`.
-            Some(restored(j.chunks.values().flatten().cloned()))
+            let (r, o) = restored(j.chunks.values().flatten().cloned());
+            (Some(r), o)
         };
         let segment = time.segment;
         self.sink.set_run(Some(RunCtx {
@@ -876,6 +877,9 @@ impl Inner {
             config: j.scripts.iter().map(|r| (r.name.clone(), (r.path.clone(), r.sha256.clone()))).collect(),
         }));
         self.sink.set_time(Some(time));
+        // Before anything is sent, so the first state of a resume already
+        // carries the overridden metadata (design.md 7.14).
+        self.sink.set_meta_overrides(overrides);
         let t_exp = self.sink.t_exp().unwrap_or(0.0);
         if !first {
             // A stored state with `run/joined` (the manager resumes only
@@ -1170,11 +1174,20 @@ impl Inner {
         use keyed::Source;
         let mut c = keyed::Collected::default();
         let out = &mut c.keys;
+        // The run's metadata overrides (design.md 7.14): what the script
+        // declared, with the user's `record` on top.
+        let over = self.sink.meta_overrides();
+        let mut store_version = 0;
         let mut var = |name: &VarName, value: Value, meta: &chibio_api::vars::VarMeta, version: u64| {
-            out.insert(keys::var(name), KeyValue { value: PlainValue::from(value), meta: keyed::var_meta(meta), version });
+            let mut m = keyed::var_meta(meta);
+            if let Some(r) = over.get(name).and_then(|o| o.record) {
+                m.record = r;
+            }
+            out.insert(keys::var(name), KeyValue { value: PlainValue::from(value), meta: Some(m), version });
         };
         if scope.all {
             let snap = self.store.snapshot();
+            store_version = snap.version;
             for e in snap.vars {
                 var(&e.meta.name, e.value, &e.meta, snap.version);
             }
@@ -1202,11 +1215,11 @@ impl Inner {
             c.read_at.insert((Source::Fields, Some(s.name.clone())), s.fields_version);
             c.read_at.insert((Source::Timers, Some(s.name.clone())), s.timers_version);
             let out = &mut c.keys;
-            let run = |v: PlainValue| KeyValue { value: v, meta: Meta::new(KeyKind::Run), version: s.timers_version };
+            let run = |v: PlainValue| KeyValue { value: v, meta: Some(Meta::new(KeyKind::Run)), version: s.timers_version };
             for (f, v, persist) in s.fields {
                 if let Some(v) = keyed::plain(&v) {
                     let kind = if persist { KeyKind::Persist } else { KeyKind::State };
-                    out.insert(keys::script(&s.name, &f), KeyValue { value: v, meta: Meta::new(kind), version: s.fields_version });
+                    out.insert(keys::script(&s.name, &f), KeyValue { value: v, meta: Some(Meta::new(kind)), version: s.fields_version });
                 }
             }
             if s.active {
@@ -1228,11 +1241,21 @@ impl Inner {
             }
         }
         if scope.all {
+            // The overrides as their own keys, which carry no metadata of
+            // their own and are never history rows (design.md 7.14). Their
+            // version is the store's, which `set_value` bumps, so a change
+            // and a removal both reach the datalogger.
+            for (name, o) in over.iter() {
+                if let Some(r) = o.record {
+                    let key = keys::meta(&keys::var(name), chibio_api::vars::META_RECORD);
+                    c.keys.insert(key, KeyValue { value: PlainValue::Bool(r), meta: None, version: store_version });
+                }
+            }
             let (run, v) = self.sink.run_keys();
             c.keys.extend(run);
             if self.joined.load(Ordering::SeqCst) {
                 let meta = Meta::new(KeyKind::Run);
-                c.keys.insert(keys::RUN_JOINED.into(), KeyValue { value: PlainValue::Bool(true), meta, version: v });
+                c.keys.insert(keys::RUN_JOINED.into(), KeyValue { value: PlainValue::Bool(true), meta: Some(meta), version: v });
             }
             c.read_at.insert((Source::Run, None), v);
             let (status, v) = self.status_keys();
@@ -1264,7 +1287,7 @@ impl Inner {
                     continue;
                 }
                 if let Some(v) = keyed::plain(&v) {
-                    out.insert(keys::status(&k), KeyValue { value: v, meta: meta.clone(), version });
+                    out.insert(keys::status(&k), KeyValue { value: v, meta: Some(meta.clone()), version });
                 }
             }
         }
@@ -1278,14 +1301,14 @@ impl Inner {
         };
         for (k, v) in [("paused", paused), ("join_error", join_error)] {
             if let Some(v) = v {
-                out.insert(keys::status(k), KeyValue { value: PlainValue::String(v), meta: meta.clone(), version });
+                out.insert(keys::status(k), KeyValue { value: PlainValue::String(v), meta: Some(meta.clone()), version });
             }
         }
         for mut sc in scripts {
             sc.timers.clear();
             sc.last_run = None;
             if let Some(v) = serde_json::to_value(&sc).ok().as_ref().and_then(keyed::plain) {
-                out.insert(keys::status(&format!("script/{}", sc.name)), KeyValue { value: v, meta: meta.clone(), version });
+                out.insert(keys::status(&format!("script/{}", sc.name)), KeyValue { value: v, meta: Some(meta.clone()), version });
             }
         }
         (out, version)
@@ -1295,12 +1318,26 @@ impl Inner {
 /// What a resume restores from the keyed map of its chunks (design.md 6.3):
 /// the active scripts, their fields, `every` timers and last runs, the
 /// variables. `status/` and unknown keys are ignored.
-fn restored(entries: impl Iterator<Item = Entry>) -> RestoreData {
+fn restored(entries: impl Iterator<Item = Entry>) -> (RestoreData, BTreeMap<VarName, MetaOverride>) {
     let mut r = RestoreData::default();
+    let mut over: BTreeMap<VarName, MetaOverride> = BTreeMap::new();
     let mut timers: BTreeMap<String, BTreeMap<String, TimerState>> = BTreeMap::new();
     for e in entries {
         let Some(v) = e.value else { continue };
         let k = e.key.as_str();
+        // A key's metadata before the key itself (design.md 7.14): the
+        // overrides are restored like any other state.
+        if let Some((base, field)) = keys::meta_key(k) {
+            match (keys::var_name(base).map(VarName::new), field, v.as_scalar()) {
+                (Some(Ok(n)), chibio_api::vars::META_RECORD, Some(x)) => {
+                    // (SQLite has no booleans: a stored `true` reads back as 1.)
+                    let b = matches!(x, Value::Bool(true) | Value::Int(1));
+                    over.insert(n, MetaOverride { record: Some(b) });
+                }
+                _ => tracing::warn!(key = k, "resume: not a metadata value, skipped"),
+            }
+            continue;
+        }
         if let Some(name) = keys::var_name(k) {
             match (VarName::new(name), v.as_scalar()) {
                 (Ok(n), Some(x)) => {
@@ -1348,7 +1385,7 @@ fn restored(entries: impl Iterator<Item = Entry>) -> RestoreData {
         }
     }
     r.timers = timers.into_iter().map(|(s, t)| (s, t.into_values().collect())).collect();
-    r
+    (r, over)
 }
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {

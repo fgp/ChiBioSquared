@@ -74,6 +74,10 @@ pub mod keys {
     /// "Lifecycle events").
     pub const RUN_JOINED: &str = "run/joined";
 
+    /// What separates a key from its metadata field: `<key>/meta.<field>`
+    /// (design.md 7.14).
+    pub const META: &str = "/meta.";
+
     /// `var/<name>`.
     pub fn var(name: &VarName) -> String {
         format!("{VAR}{name}")
@@ -146,8 +150,32 @@ pub mod keys {
     }
 
     /// The variable name of a `var/` key.
+    /// The variable of `var/<name>`, `None` for anything else — a key with
+    /// more after the name included (`var/<name>/meta.record`, design.md
+    /// 7.14). Everything that asks "is this a variable's key" asks it this
+    /// way, so no sub-key of a variable is ever taken for the variable.
     pub fn var_name(key: &str) -> Option<&str> {
-        key.strip_prefix(VAR)
+        key.strip_prefix(VAR).filter(|rest| !rest.is_empty() && !rest.contains('/'))
+    }
+
+    /// `<key>/meta.<field>`: the metadata of the key it is appended to
+    /// (design.md 7.14).
+    pub fn meta(key: &str, field: &str) -> String {
+        format!("{key}{META}{field}")
+    }
+
+    /// The key a metadata key qualifies and the field it carries, `None` if
+    /// `key` is not one. A metadata key is never itself qualified, so a
+    /// second suffix makes the key invalid rather than nesting.
+    pub fn meta_key(key: &str) -> Option<(&str, &str)> {
+        let (base, field) = key.split_once(META)?;
+        (!base.is_empty() && !field.is_empty() && !field.contains('/')).then_some((base, field))
+    }
+
+    /// Whether `key` is metadata of another key, and so never a variable,
+    /// never a history row, and never qualified itself.
+    pub fn is_meta(key: &str) -> bool {
+        key.contains(META)
     }
 
 }

@@ -41,7 +41,7 @@
 //! its own: a caller that gives up (its deadline, a closed connection)
 //! does not cut an operation in half.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -261,6 +261,105 @@ impl Lifecycle {
             match self.reactor::<_, PlainValue>(device, m::NAME, m::ID, false, &req, self.timing.call).await {
                 Ok(_) => tracing::info!(%device, %name, %value, "system default set"),
                 Err(e) => tracing::warn!(%device, %name, %value, "system default not set: {e}"),
+            }
+        }
+    }
+
+    /// `set_variable_meta` (design.md 7.14): overrides one metadata field of
+    /// a variable of the current experiment. The variable must exist on some
+    /// reactor (`NotFound` else); the key is set on every reactor that has
+    /// it, and the answer names the reactors that took it. A reactor that
+    /// refuses is not an error — reactors may run different versions of a
+    /// script, and one whose script declares `record: true` refuses to have
+    /// it taken away. An empty answer means every reactor refused.
+    pub async fn set_variable_meta(
+        &self,
+        name: chibio_api::vars::VarName,
+        field: String,
+        value: chibio_api::vars::Value,
+    ) -> ControlResult<Vec<DeviceId>> {
+        let c = self.current_file().await?.ok_or(ControlError::NoExperiment)?;
+        let (store, folder) = (self.store.clone(), c.folder.clone());
+        let members = blocking(move || store.members(&folder).map_err(io_err)).await?;
+        let var_key = keys::var(&name);
+        let mut have: Vec<DeviceId> = Vec::new();
+        for m in &members {
+            let entries = self.live.state(Some(&m.device), &var_key)?;
+            if entries.iter().any(|e| e.key == var_key && e.value.is_some()) {
+                have.push(m.device.clone());
+            }
+        }
+        if have.is_empty() {
+            return Err(ControlError::NotFound {
+                what: format!("variable {name} on a reactor of {}", c.folder),
+            });
+        }
+        let key = keys::meta(&var_key, &field);
+        let mut applied = Vec::new();
+        use reactor_wire::set_value as m;
+        for device in have {
+            let req = m::Request { key: key.clone(), value: PlainValue::from(value.clone()) };
+            match self.reactor::<_, PlainValue>(&device, m::NAME, m::ID, false, &req, self.timing.call).await {
+                Ok(_) => {
+                    tracing::info!(%device, %key, "variable metadata set");
+                    applied.push(device);
+                }
+                Err(e) => tracing::info!(%device, %key, "variable metadata refused: {e}"),
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Every variable that is recorded on some reactor of the experiment,
+    /// declared or overridden alike (design.md 7.14). Read from the live
+    /// view, so a reactor whose state has not arrived yet contributes
+    /// nothing — this is a convenience, not a guarantee.
+    fn recorded_anywhere(&self, members: &[crate::storage::db::Member]) -> BTreeSet<chibio_api::vars::VarName> {
+        let mut out = BTreeSet::new();
+        for m in members {
+            let Ok(entries) = self.live.state(Some(&m.device), keys::VAR) else { continue };
+            for e in entries {
+                let Some(n) = keys::var_name(&e.key) else { continue };
+                if e.meta.as_ref().is_some_and(|x| x.record)
+                    && let Ok(v) = chibio_api::vars::VarName::new(n)
+                {
+                    out.insert(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Gives `device` `record: true` for every variable that is recorded on
+    /// some other reactor of the experiment and that `device` has without
+    /// recording it already (design.md 7.14). Called after a first start and
+    /// after `add_script`. Failures are logged and skipped, like the system
+    /// defaults.
+    async fn write_meta_overrides(&self, device: &DeviceId, members: &[crate::storage::db::Member]) {
+        let recorded = self.recorded_anywhere(members);
+        if recorded.is_empty() {
+            return;
+        }
+        let Ok(entries) = self.live.state(Some(device), keys::VAR) else {
+            tracing::warn!(%device, "the live state cannot be read: no metadata propagated");
+            return;
+        };
+        let mine: BTreeMap<&str, bool> = entries
+            .iter()
+            .filter(|e| e.value.is_some())
+            .filter_map(|e| Some((keys::var_name(&e.key)?, e.meta.as_ref().is_some_and(|x| x.record))))
+            .collect();
+        use reactor_wire::set_value as m;
+        for name in &recorded {
+            // Not this reactor's variable, or already recorded there.
+            if mine.get(name.as_str()) != Some(&false) {
+                continue;
+            }
+            let key = keys::meta(&keys::var(name), chibio_api::vars::META_RECORD);
+            let req = m::Request { key: key.clone(), value: PlainValue::Bool(true) };
+            match self.reactor::<_, PlainValue>(device, m::NAME, m::ID, false, &req, self.timing.call).await {
+                Ok(_) => tracing::info!(%device, %key, "recorded like the other reactors"),
+                Err(e) => tracing::warn!(%device, %key, "metadata not propagated: {e}"),
             }
         }
     }
@@ -696,6 +795,9 @@ impl Lifecycle {
             let req = m::Request { experiment: c.folder.clone(), generation, script: row };
             me.reactor::<_, ()>(&device, m::NAME, m::ID, false, &req, m::DEADLINE).await?;
             tracing::info!(%device, script = %script.name, path = %script.path, folder = %c.folder, "script added");
+            // The new script's variables are recorded like the others
+            // (design.md 7.14).
+            me.write_meta_overrides(&device, &members).await;
             Ok(())
         })
         .await
@@ -984,6 +1086,7 @@ impl Lifecycle {
         let store = self.store.clone();
         let folder = c.folder.clone();
         let members = blocking(move || store.members(&folder).map_err(io_err)).await?;
+        let all_members = members.clone();
         let Some(member) = members.into_iter().find(|m| &m.device == device) else {
             return Ok("nothing".into());
         };
@@ -1017,6 +1120,7 @@ impl Lifecycle {
                 .await?;
             let names: Vec<String> = scripts.iter().map(|r| r.name.clone()).collect();
             self.write_defaults(device, &names).await;
+            self.write_meta_overrides(device, &all_members).await;
             self.confirm(device, &c.folder, generation, dj, true).await?;
             return Ok(format!("first start in {}", c.folder));
         }
