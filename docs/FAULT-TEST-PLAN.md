@@ -387,7 +387,10 @@ combines a HAL lock-up with a heater that may be on.
   and `HEAT == 0` asserted before each injection): every fault of this plan
   that F2 permits, and every signal, any duration.
 * **H1, regulated heating** (std thermostat, target
-  ≤ 37 °C; on every connected reactor): allowed are
+  ≤ 37 °C — the scenario sets it, and no campaign runs above it; the only
+  temperature limit in code is the HAL's 70 °C cut-off, so keeping this one
+  is the plan's business, not the harness's; on every connected reactor):
+  allowed are
   (a) every `strace` pattern of F2, including bursts, emulated slot
   outages / jams and whole-bus outages (wrong-data sensor faults, incl. a
   stuck or low-reading IR sensor, are sim-only: TH4);

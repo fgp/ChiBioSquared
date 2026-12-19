@@ -377,8 +377,9 @@ report (`fault-report.md`, `campaign.stderr`, per-scenario process logs in
 report directory) and stops it with SIGTERM at the end of the scenario, so
 nothing else may use the bus meanwhile. The sets `device-h2` and `device-h1`
 heat (H2: duty 0.3 with a TTL of 1 s through a direct HAL lease; H1: the std
-thermostat with its target limited to 37 °C): the heater rules of the skill
-and of docs/FAULT-TEST-PLAN.md §5 apply.
+thermostat with its target set to 37 °C): the heater rules of the skill
+and of docs/FAULT-TEST-PLAN.md §5 apply. Nothing in the harness caps the
+target below the HAL's 70 °C cut-off; the 37 °C is the plan's rule.
 
 ## Running the HAL server (`chibio-hal`)
 
