@@ -17,7 +17,7 @@ fn run(code: &str, file: &str, sim: &str) -> std::process::Output {
 fn a_probe_script_runs_for_ten_simulated_minutes() {
     let o = run(
         r#"
-declare_variable("n", #{ default: 0, record: true });
+declare_variable("n", #{ defaultvalue: 0, record: true });
 on(every(60.0), "tick");
 state.n = 0;
 fn tick(info) { state.n += 1; probe.n = state.n; }

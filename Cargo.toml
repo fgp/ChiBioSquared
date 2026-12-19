@@ -60,7 +60,7 @@ toml = "1.2"
 
 # --- scripting. Pinned exactly: the device-variable resolver relies on
 #     subtle Rhai semantics (docs/controlscripts.md, "Device variables"). ---
-rhai = { version = "=1.27.0", features = ["sync", "internals"] }
+rhai = { version = "=1.27.0", features = ["sync"] }
 
 # --- errors, logging ---
 thiserror = "2.0.21"

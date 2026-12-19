@@ -36,7 +36,7 @@ use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_sim::SimBuilder;
 
 const PROBE: &str = r#"
-declare_variable("n", #{ default: 0, record: true });
+declare_variable("n", #{ defaultvalue: 0, record: true });
 on(every(1.0), "tick");
 state.n = 0;
 fn tick(info) { state.n += 1; probe.n = state.n; }

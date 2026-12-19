@@ -27,19 +27,19 @@
 describe(#{ title: "Chemostat", standard: true,
             description: "Stirs, and exchanges medium at the given pump rates." });
 own(["stir", "pump1", "pump2"]);
-declare_variable("stir_level", #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
-declare_variable("pump1_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
+declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.5, min: 0.0, max: 1.0, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
+declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("pump2_rate", #{ default: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
+declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("flow", #{ direction: "input", default: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
-declare_variable("stir_idle", #{ direction: "input", default: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2, advanced: true,
+declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+declare_variable("stir_idle", #{ direction: "input", defaultvalue: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2, advanced: true,
                        description: "the level the stirrer runs at while the culture settles and is pumped, instead of stopping (0: it stops, as in legacy)" });
-declare_variable("stir_override", #{ direction: "bidirectional", default: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
+declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
-declare_variable("stir_s", #{ direction: "input", default: 0.0, min: 0.0, max: 60.0, unit: "s", label: "Stir for", group: "Test", description: "test only: > 0 stops the stirrer this long after each start instead of once a minute" });
-declare_variable("fake_stuck", #{ direction: "input", default: false, label: "Fake a stuck bar", group: "Test" });
-declare_variable("cycle", #{ direction: "input", default: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
+declare_variable("stir_s", #{ direction: "input", defaultvalue: 0.0, min: 0.0, max: 60.0, unit: "s", label: "Stir for", group: "Test", description: "test only: > 0 stops the stirrer this long after each start instead of once a minute" });
+declare_variable("fake_stuck", #{ direction: "input", defaultvalue: false, label: "Fake a stuck bar", group: "Test" });
+declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
 declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
 declare_event("pumped_out");             // the waste pump is done (its `done` event)

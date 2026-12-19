@@ -15,11 +15,11 @@
 
 describe(#{ title: "Freeing protocols (test)", description: "Tries freeing protocols on a stuck stir bar." });
 own(["stir"]);
-declare_variable("d_min", #{ direction: "input", default: 0.3, min: 0.05, max: 1.0, label: "Lowest level that keeps the fan turning", group: "Protocols" });
-declare_variable("drop", #{ direction: "input", default: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Protocols" });
-declare_variable("only", #{ direction: "input", default: "", label: "Run only this protocol (empty: all)", group: "Protocols" });
-declare_variable("step", #{ default: "", persist: false, label: "Step", group: "Protocols" });
-declare_variable("freed", #{ default: false, label: "Freed", group: "Protocols" });
+declare_variable("d_min", #{ direction: "input", defaultvalue: 0.3, min: 0.05, max: 1.0, label: "Lowest level that keeps the fan turning", group: "Protocols" });
+declare_variable("drop", #{ direction: "input", defaultvalue: 0.2, min: 0.01, max: 1.0, label: "Least relative drop of the OD reading", group: "Protocols" });
+declare_variable("only", #{ direction: "input", defaultvalue: "", label: "Run only this protocol (empty: all)", group: "Protocols" });
+declare_variable("step", #{ defaultvalue: "", persist: false, label: "Step", group: "Protocols" });
+declare_variable("freed", #{ defaultvalue: false, label: "Freed", group: "Protocols" });
 
 const SETTLE_S = 5.0;
 const CHECK_S = 6.0;

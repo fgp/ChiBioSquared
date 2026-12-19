@@ -5,7 +5,7 @@ use super::*;
 use chibio_api::control::ControlError;
 
 const CHECKED: &str = r#"
-declare_variable("ok", #{ direction: "input", default: false });
+declare_variable("ok", #{ direction: "input", defaultvalue: false });
 own(["stir"]);
 on(lifecycle("check"), "check");
 on(every(10.0), "tick");
@@ -49,7 +49,7 @@ fn the_activation_check_is_read_only() {
         ("a measurement", "measure(#{ od: 1 }, \"tick\");"),
     ] {
         let src = format!(
-            r#"declare_variable("x", #{{ default: 0.0 }}); own(["stir"]); state.n = 0; persist.m = 0;
+            r#"declare_variable("x", #{{ defaultvalue: 0.0 }}); own(["stir"]); state.n = 0; persist.m = 0;
                on(lifecycle("check"), "check"); on(every(10.0), "tick");
                fn check(info) {{ {body} }} fn tick(info) {{ }}"#
         );
@@ -130,8 +130,8 @@ fn self_deactivation_commits_the_run_first() {
 }
 
 const MEMORY: &str = r#"
-declare_variable("shown", #{ default: 0, persist: false });
-declare_variable("kept", #{ default: 0 });
+declare_variable("shown", #{ defaultvalue: 0, persist: false });
+declare_variable("kept", #{ defaultvalue: 0 });
 persist.p = 0;
 state.s = 0;
 on(every(10.0), "tick");
@@ -387,7 +387,7 @@ fn later(info) { persist.late = 1; hw.stir.level = 0.2; }
 
 const LIFECYCLE: &str = r#"
 own(["stir"]);
-declare_variable("fail", #{ direction: "input", default: false });
+declare_variable("fail", #{ direction: "input", defaultvalue: false });
 persist.log = [];
 on(lifecycle("check"), "check");
 on(lifecycle("enabled"), "enabled");

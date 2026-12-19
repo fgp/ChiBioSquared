@@ -33,11 +33,11 @@ describe(#{ title: "Thermostat", standard: true,
             description: "Keeps the culture at the target temperature (heater)." });
 own(["heater"]);
 
-declare_variable("target", #{ unit: "°C", min: 0.0, max: 65.0, default: 37.0,
+declare_variable("target", #{ unit: "°C", min: 0.0, max: 65.0, defaultvalue: 37.0,
                     direction: "bidirectional", record: true, role: "temperature_setpoint",
                     label: "Target temperature", group: "Temperature", plot: "Temperature", overview: true, step: 0.5, precision: 1,
                     description: "Culture temperature set-point" });
-declare_variable("thermalized", #{ default: false, persist: false, label: "At target", group: "Status",
+declare_variable("thermalized", #{ defaultvalue: false, persist: false, label: "At target", group: "Status",
                          description: "the temperature has reached the target" });
 
 const PERIOD = 30.0;         // control period = legacy `Thermostat.cycleTime` (s)

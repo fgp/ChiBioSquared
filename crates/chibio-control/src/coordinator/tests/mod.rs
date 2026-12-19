@@ -44,10 +44,10 @@ pub(super) const T0: EpochMs = EpochMs(1_796_743_800_000);
 
 /// A script that records what its handler sees.
 pub(super) const PROBE: &str = r#"
-declare_variable("n", #{ default: 0, record: true });
-declare_variable("dt", #{ default: 0.0, record: true });
-declare_variable("missed", #{ default: 0, record: true });
-declare_variable("first", #{ default: false, record: true });
+declare_variable("n", #{ defaultvalue: 0, record: true });
+declare_variable("dt", #{ defaultvalue: 0.0, record: true });
+declare_variable("missed", #{ defaultvalue: 0, record: true });
+declare_variable("first", #{ defaultvalue: false, record: true });
 on(every(60.0), "tick");
 persist.n = 0;
 fn tick(info) {
@@ -62,9 +62,9 @@ fn tick(info) {
 /// Thermostat (target ≤ 35 °C) with a 1 s heater TTL-safe
 /// output written every 30 s.
 pub(super) const THERMOSTAT: &str = r#"
-declare_variable("target", #{ unit: "°C", min: 0.0, max: 50.0, default: 33.0, direction: "bidirectional",
+declare_variable("target", #{ unit: "°C", min: 0.0, max: 50.0, defaultvalue: 33.0, direction: "bidirectional",
                     record: true, role: "temperature_setpoint" });
-declare_variable("temp", #{ unit: "°C", default: 0.0, record: true });
+declare_variable("temp", #{ unit: "°C", defaultvalue: 0.0, record: true });
 own(["heater"]);
 on(every(30.0), "control");
 state.integral = 0.0;
@@ -84,8 +84,8 @@ fn measured(info, result) {
 /// OD measurement cycle.
 pub(super) const CYCLE: &str = r#"
 own(["stir", "pump1", "pump2"]);
-declare_variable("od", #{ default: 0.0, record: true });
-declare_variable("od_target", #{ default: 0.5, min: 0.0, max: 10.0, direction: "bidirectional", record: true });
+declare_variable("od", #{ defaultvalue: 0.0, record: true });
+declare_variable("od_target", #{ defaultvalue: 0.5, min: 0.0, max: 10.0, direction: "bidirectional", record: true });
 on(every(60.0), "cycle");
 state.cycles = 0;
 fn cycle(info) {

@@ -86,7 +86,7 @@ fn try_catch_cannot_swallow_termination() {
 fn failing_script_stays_active_and_recovers_with_its_next_good_run() {
     let h = harness();
     h.run(&[
-        ("f", r#"own(["pump1"]); declare_variable("fail", #{ direction: "input", default: true }); on(every(10.0), "run");
+        ("f", r#"own(["pump1"]); declare_variable("fail", #{ direction: "input", defaultvalue: true }); on(every(10.0), "run");
                  fn run(info) { hw.pump1.dir = 1; if f.fail { throw "boom"; } }"#),
         ("good", STEADY),
     ]);

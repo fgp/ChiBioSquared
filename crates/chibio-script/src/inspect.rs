@@ -125,7 +125,7 @@ mod tests {
 describe(#{ title: "T", standard: true });
 own(["heater"]);
 needs(["other"]);
-declare_variable("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional" });
+declare_variable("target", #{ defaultvalue: 30.0, min: 0.0, max: 50.0, direction: "bidirectional" });
 const MAX = hw.heater.duty + 1.0;
 on(every(5), "tick");
 on(updated("other.x"), "tick");

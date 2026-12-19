@@ -84,7 +84,7 @@ fn device_variables_are_in_hw() {
     h.load(&[
         (
             "stir",
-            r#"own(["stir", "led_a", "led_b"]); on(every(5.0), "run"); declare_variable("level", #{ default: 3.0 });
+            r#"own(["stir", "led_a", "led_b"]); on(every(5.0), "run"); declare_variable("level", #{ defaultvalue: 3.0 });
                state.v = 0.0;
                fn run(info) {
                    for x in ["a", "b"] { hw["led_" + x].level = 0.1; }

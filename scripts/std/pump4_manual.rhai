@@ -9,7 +9,7 @@ describe(#{ title: "Pump 4 (manual)",
             description: "Runs pump 4 for a set time in every chemostat cycle, while the chemostat pumps." });
 needs(["chemostat"]);
 own(["pump4"]);
-declare_variable("on_time", #{ direction: "input", default: 0.0, min: 0.0, max: 300.0, unit: "s", record: true,
+declare_variable("on_time", #{ direction: "input", defaultvalue: 0.0, min: 0.0, max: 300.0, unit: "s", record: true,
                      label: "On time per cycle", group: "Pump 4", precision: 1 });
 
 on(event("chemostat.pumping"), "handle_pumping");

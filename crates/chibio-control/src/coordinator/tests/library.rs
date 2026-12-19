@@ -90,7 +90,7 @@ fn no_command_queue_message_carries_script_text() {
     const MARKER: &str = "source_text_marker_7c1e";
     let lib = tempfile::tempdir().unwrap();
     std::fs::create_dir(lib.path().join("lab")).unwrap();
-    let source = format!("// {MARKER}\ndeclare_variable(\"x\", #{{ default: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
+    let source = format!("// {MARKER}\ndeclare_variable(\"x\", #{{ defaultvalue: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
     std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
     let rig = Rig::with_library(lib.path());
     let c = rig.coordinator();

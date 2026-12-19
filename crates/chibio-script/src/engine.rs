@@ -638,7 +638,7 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
     for k in m.keys() {
         if ![
             "type",
-            "default",
+            "defaultvalue",
             "unit",
             "min",
             "max",
@@ -691,12 +691,12 @@ fn meta_from_map(script: &str, name: &str, m: &Map) -> Result<VarMeta, String> {
     };
     let no = Dynamic::from_bool(false);
     let d = m
-        .get("default")
+        .get("defaultvalue")
         .or(event.then_some(&no))
-        .ok_or_else(|| bad("'default' is required".into()))?;
+        .ok_or_else(|| bad("'defaultvalue' is required".into()))?;
     let mut default = dynamic_to_value(d).ok_or_else(|| {
         bad(format!(
-            "'default' must be a float, int, bool or string, not a {}",
+            "'defaultvalue' must be a float, int, bool or string, not a {}",
             type_name(d)
         ))
     })?;
@@ -1423,13 +1423,6 @@ fn register_api(engine: &mut Engine, ctx: &Arc<ScriptCtx>) {
     engine.register_fn("measure", move |r: Map, h: &str| measure(&c, r, h));
 }
 
-/// Words Rhai reserves for future use that scripts may use as names.
-const FREED_WORDS: &[&str] = &[
-    "default", "go", "goto", "use", "case", "async", "await", "yield", "public", "protected",
-    "package", "super", "var", "spawn", "thread", "sync", "shared", "static", "new", "match",
-    "with", "module", "void", "null", "nil",
-];
-
 fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     let mut engine = Engine::new_raw();
     for m in packages() {
@@ -1438,18 +1431,6 @@ fn build_engine(ctx: &Arc<ScriptCtx>) -> Engine {
     // No file access: `import` resolves nothing; no `eval`.
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.disable_symbol("eval");
-    // `default` (also `go`, `match`, …) is reserved in Rhai for future use;
-    // the script API needs it as a plain name
-    // (`declare_variable(name, #{ default: … })`). Modules are disabled, so
-    // map those words to identifiers in the tokenizer (needs rhai's
-    // `internals` feature).
-    #[allow(deprecated)] // "volatile", not deprecated (pinned rhai).
-    engine.on_parse_token(|token, _, _| match token {
-        rhai::Token::Reserved(s) if FREED_WORDS.contains(&s.as_str()) => {
-            rhai::Token::Identifier(s)
-        }
-        t => t,
-    });
     let lim = &ctx.env.limits;
     engine.set_max_operations(0); // counted by the progress callback
     engine.set_max_call_levels(lim.max_call_depth);

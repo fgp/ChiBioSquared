@@ -34,22 +34,22 @@ describe(#{ title: "Stirring monitor",
             description: "Learns how the stirred culture differs from the settled one, and from that whether the stir bar is stuck." });
 needs(["chemostat", "od"]);
 own(["chemostat.stir_override"]);        // pulse trains while it holds `chemostat.stirring`
-declare_variable("stirring_stuck", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Stirring stuck", group: "Stirring monitor",
+declare_variable("stirring_stuck", #{ defaultvalue: 0.0, min: 0.0, max: 1.0, record: true, label: "Stirring stuck", group: "Stirring monitor",
                             plot: "Stirring", overview: true, precision: 2,
                             description: "how much the monitor believes that the stir bar is stuck (0 to 1)" });
-declare_variable("detectable", #{ default: 0.0, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
+declare_variable("detectable", #{ defaultvalue: 0.0, label: "Detectability", group: "Stirring monitor", advanced: true, precision: 2,
                         description: "how much a stuck reading tells (nats); below about 0.3 the monitor is nearly blind" });
-declare_variable("armed", #{ default: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
+declare_variable("armed", #{ defaultvalue: 0.0, min: 0.0, max: 1.0, record: true, label: "Monitor armed", group: "Stirring monitor",
                    overview: true, precision: 2,
                    description: "the chance that a bar stuck from now on is noticed within 3 cycles (0: learning, or blind at this level)" });
-declare_variable("status", #{ default: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
-declare_variable("wiggles", #{ default: 0, record: true, label: "Wiggles", group: "Stirring monitor", advanced: true,
+declare_variable("status", #{ defaultvalue: "", persist: false, label: "Monitor status", group: "Stirring monitor" });
+declare_variable("wiggles", #{ defaultvalue: 0, record: true, label: "Wiggles", group: "Stirring monitor", advanced: true,
                      description: "pulse trains given to free the bar (counted since the activation)" });
-declare_variable("wiggle_s", #{ default: 0.0, record: true, label: "Last wiggle", group: "Stirring monitor", advanced: true, unit: "s", precision: 2,
+declare_variable("wiggle_s", #{ defaultvalue: 0.0, record: true, label: "Last wiggle", group: "Stirring monitor", advanced: true, unit: "s", precision: 2,
                       description: "the length of the last wiggle, pauses included" });
-declare_variable("wiggle_on", #{ default: "", record: true, label: "Last wiggle's pulse times", group: "Stirring monitor", advanced: true,
+declare_variable("wiggle_on", #{ defaultvalue: "", record: true, label: "Last wiggle's pulse times", group: "Stirring monitor", advanced: true,
                        description: "the pulse time of each of its trains (s)" });
-declare_variable("wiggle_floor", #{ default: 0.0, record: true, label: "Last wiggle's off level", group: "Stirring monitor", advanced: true,
+declare_variable("wiggle_floor", #{ defaultvalue: 0.0, record: true, label: "Last wiggle's off level", group: "Stirring monitor", advanced: true,
                           description: "run 24: the level of the last wiggle's off half (0 or stir_idle)" });
 declare_variable("relearn", #{ type: "event", label: "Relearn", group: "Stirring monitor",
                      description: "forget what was learned; the bar must turn for the next 20 cycles" });
@@ -489,10 +489,10 @@ fn armed(m) {
         e1 += GH_W[i] * L;
         e2 += GH_W[i] * L * L;
     }
-    let var = max(e2 - e1 * e1, 0.0);
+    let variance = max(e2 - e1 * e1, 0.0);
     let need = (0.9 / 0.1).ln() - EPS.ln() - ARMED_CYCLES * (1.0 - DELTA).ln();
     let n_c = ARMED_CYCLES.to_float();
-    phi((n_c * e1 - need) / (n_c * var + 0.01).sqrt())
+    phi((n_c * e1 - need) / (n_c * variance + 0.01).sqrt())
 }
 
 // The standard normal distribution function (Abramowitz and Stegun 7.1.26).

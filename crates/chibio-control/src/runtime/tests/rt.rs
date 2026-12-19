@@ -44,9 +44,9 @@ fn thread_cpu(tid: i32) -> Duration {
 }
 
 const SPIN: &str = r#"
-declare_variable("go", #{ direction: "input", default: true });
+declare_variable("running", #{ direction: "input", defaultvalue: true });
 on(every(100.0), "run");
-fn run(info) { while rtspin.go { } }
+fn run(info) { while rtspin.running { } }
 "#;
 
 #[test]
@@ -71,7 +71,7 @@ fn a_flagged_script_thread_pauses_counts_and_runs_on() {
     }
 
     // The run ends normally.
-    h.set_api("rtspin.go", false);
+    h.set_api("rtspin.running", false);
     wait("the end of the run", || h.status("rtspin").last_run.is_some());
     assert_eq!(h.status("rtspin").rt_throttles, 2);
     assert!(h.errors("rtspin").is_empty(), "{:?}", h.errors("rtspin"));
@@ -128,7 +128,7 @@ fn kernel_throttles_a_script_spinning_at_real_time_priority() {
     std::thread::sleep(Duration::from_secs(5));
     let (cpu, wall) = (thread_cpu(tid) - c0, t0.elapsed());
     let in_run = matches!(h.status("rtspin").state, ScriptState::InHandler { .. });
-    h.set_api("rtspin.go", false);
+    h.set_api("rtspin.running", false);
     wait("the end of the run", || h.status("rtspin").last_run.is_some());
     let n = h.status("rtspin").rt_throttles;
     rt::init(rt::Mode::Off);

@@ -8,7 +8,7 @@ use chibio_api::control::{ControlError, ControlResult};
 /// Fields that encode to more than 4 KiB together (each below 2 KiB),
 /// arrays and maps, a timer, handlers' last runs.
 const BIG: &str = r#"
-declare_variable("count", #{ default: 0, record: true });
+declare_variable("count", #{ defaultvalue: 0, record: true });
 on(every(60.0), "tick");
 on(every(300.0), "slow");
 persist.a = [];
@@ -187,8 +187,8 @@ fn a_restart_loses_pending_items_and_keeps_the_timers() {
 }
 
 const OUT: &str = r#"
-declare_variable("out", #{ default: 0.0, persist: false });
-declare_variable("kept", #{ default: 0.0 });
+declare_variable("out", #{ defaultvalue: 0.0, persist: false });
+declare_variable("kept", #{ defaultvalue: 0.0 });
 on(every(60.0), "t");
 state.x = 0; persist.y = 0;
 fn t(info) { o.out = 5.0; o.kept = 5.0; state.x = 3; persist.y = 4; }

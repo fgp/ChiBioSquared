@@ -23,7 +23,7 @@ use chibio_testkit::*;
 /// Switches two more outputs on.
 const LAMP: &str = r#"
 own(["led_d", "uv"]);
-declare_variable("level", #{ direction: "input", default: 0.2, min: 0.0, max: 1.0 });
+declare_variable("level", #{ direction: "input", defaultvalue: 0.2, min: 0.0, max: 1.0 });
 on(every(5.0), "tick");
 fn tick(info) { hw.led_d.level = lamp.level; hw.uv.level = 0.05; }
 "#;

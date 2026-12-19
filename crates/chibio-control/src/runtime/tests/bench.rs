@@ -10,7 +10,7 @@ use super::*;
 fn script(i: usize) -> String {
     format!(
         r#"
-declare_variable("target", #{{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional" }});
+declare_variable("target", #{{ defaultvalue: 30.0, min: 0.0, max: 50.0, direction: "bidirectional" }});
 own(["{res}"]);
 on(every(1.0), "control");
 state.integral = 0.0;

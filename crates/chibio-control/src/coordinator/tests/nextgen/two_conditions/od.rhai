@@ -2,8 +2,8 @@
 
 describe(#{ title: "OD", description: "Measures the OD whenever the culture has settled." });
 needs(["stirring"]);
-declare_variable("zero", #{ direction: "input", default: 20000.0, min: 1.0, label: "Zero (raw reading of the blank)" });
-declare_variable("value", #{ default: 0.0, unit: "OD", record: true, label: "OD", precision: 3 });
+declare_variable("zero", #{ direction: "input", defaultvalue: 20000.0, min: 1.0, label: "Zero (raw reading of the blank)" });
+declare_variable("value", #{ defaultvalue: 0.0, unit: "OD", record: true, label: "OD", precision: 3 });
 declare_event("measured");               // a new OD (od.value)
 // The OD curve: OD = CAL_B r + CAL_A r^2, r = log10(zero / raw).
 const CAL_A = 0.226;                    // legacy LASERa

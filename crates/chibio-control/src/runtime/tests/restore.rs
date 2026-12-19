@@ -3,7 +3,7 @@
 use super::*;
 
 const CYCLE: &str = r#"
-declare_variable("od", #{ default: 0.0, record: true });
+declare_variable("od", #{ defaultvalue: 0.0, record: true });
 own(["stir"]);
 on(every(60.0), "cycle");
 state.cycles = 0;
@@ -145,7 +145,7 @@ fn options_set_while_inactive_are_seen_by_the_first_run() {
     let h = harness();
     h.load(&[(
         "t",
-        r#"declare_variable("target", #{ default: 30.0, direction: "bidirectional" }); on(every(10.0), "run");
+        r#"declare_variable("target", #{ defaultvalue: 30.0, direction: "bidirectional" }); on(every(10.0), "run");
            state.seen = 0.0; fn run(info) { state.seen = t.target; }"#,
     )])
     .unwrap();

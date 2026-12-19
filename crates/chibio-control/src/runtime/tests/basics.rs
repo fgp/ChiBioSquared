@@ -4,10 +4,10 @@ use crate::adapters::testutil::sess;
 use super::*;
 
 const COUNTER: &str = r#"
-declare_variable("n", #{ default: 0, record: true });
-declare_variable("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional",
+declare_variable("n", #{ defaultvalue: 0, record: true });
+declare_variable("target", #{ defaultvalue: 30.0, min: 0.0, max: 50.0, direction: "bidirectional",
                     role: "temperature_setpoint" });
-declare_variable("mode", #{ direction: "input", default: "on" });
+declare_variable("mode", #{ direction: "input", defaultvalue: "on" });
 own(["heater"]);
 on(every(10.0), "tick");
 state.count = 0;
@@ -133,7 +133,7 @@ fn write_checks_become_script_errors() {
         .collect();
     let go: String = (0..cases.len()).map(|i| format!("on(after({i}.0), \"h{i}\"); ")).collect();
     let src = format!(
-        "own([\"heater\"]);\ndeclare_variable(\"mode\", #{{ direction: \"input\", default: \"a\" }});\nstate.n = 0;\nstate.f = 0;\n\
+        "own([\"heater\"]);\ndeclare_variable(\"mode\", #{{ direction: \"input\", defaultvalue: \"a\" }});\nstate.n = 0;\nstate.f = 0;\n\
          on(lifecycle(\"started\"), \"kickoff\");\nfn kickoff(info) {{ {go} }}\n{src}"
     );
     let h2 = harness();
@@ -200,9 +200,9 @@ fn top_level_rules() {
         ("on(every(0.5), \"x\"); fn x(info) {}", "every(p): p must be a number ≥ 1"),
         ("own([\"temp\"]);", "'temp' is not a raw resource namespace"),
         ("own([\"led_v\"]);", "owning 'led_v' requires owning 'led_b'"),
-        ("declare_variable(\"a\", #{ min: 0.0 });", "'default' is required"),
-        ("declare_variable(\"a\", #{ default: 1, colour: 2 });", "unknown key 'colour'"),
-        ("declare_variable(\"a\", #{ default: 1 }); declare_variable(\"a\", #{ direction: \"input\", default: 2 });", "declared twice"),
+        ("declare_variable(\"a\", #{ min: 0.0 });", "'defaultvalue' is required"),
+        ("declare_variable(\"a\", #{ defaultvalue: 1, colour: 2 });", "unknown key 'colour'"),
+        ("declare_variable(\"a\", #{ defaultvalue: 1 }); declare_variable(\"a\", #{ direction: \"input\", defaultvalue: 2 });", "declared twice"),
         ("state.f = Fn(\"x\");", "not plain data"),
         ("fn f( {", "syntax error"),
     ];
@@ -247,7 +247,7 @@ fn ownership_conflicts_are_rejected_at_activation() {
 #[test]
 fn a_variable_has_one_owner() {
     let h = harness();
-    let a = "declare_variable(\"x\", #{ default: 0.0, direction: \"bidirectional\" }); declare_variable(\"y\", #{ default: 0.0 });";
+    let a = "declare_variable(\"x\", #{ defaultvalue: 0.0, direction: \"bidirectional\" }); declare_variable(\"y\", #{ defaultvalue: 0.0 });";
     let own = |v: &str| format!("own([\"{v}\"]);");
     for (v, want) in [
         ("a.y", "not bidirectional"),
@@ -462,10 +462,10 @@ describe(#{ title: "W", description: "does w", standard: true });
 needs(["other"]);
 needs(["other", "third"]);
 own(["stir"]);
-declare_variable("mode", #{ direction: "input", default: "a", choices: ["a", "b"], label: "Mode", group: "Main" });
-declare_variable("gain", #{ direction: "input", default: 3, choices: [1, 3, 5], advanced: true });
-declare_variable("x", #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, step: 0.05, precision: 2, unit: "OD", plot: "OD", range: [0, 1.5], overview: true });
-declare_variable("n", #{ default: 0, label: "Count", group: "Status", advanced: true });
+declare_variable("mode", #{ direction: "input", defaultvalue: "a", choices: ["a", "b"], label: "Mode", group: "Main" });
+declare_variable("gain", #{ direction: "input", defaultvalue: 3, choices: [1, 3, 5], advanced: true });
+declare_variable("x", #{ direction: "input", defaultvalue: 0.5, min: 0.0, max: 1.0, step: 0.05, precision: 2, unit: "OD", plot: "OD", range: [0, 1.5], overview: true });
+declare_variable("n", #{ defaultvalue: 0, label: "Count", group: "Status", advanced: true });
 "##,
         )])
         .unwrap();
@@ -500,9 +500,9 @@ fn the_direction_of_a_variable_decides_who_sets_it() {
     let h = harness();
     h.run(&[(
         "a",
-        r#"declare_variable("inp", #{ direction: "input", default: 1.0 });
-           declare_variable("outp", #{ default: 1.0 });
-           declare_variable("both", #{ type: "variable", direction: "bidirectional", default: 1.0 });"#,
+        r#"declare_variable("inp", #{ direction: "input", defaultvalue: 1.0 });
+           declare_variable("outp", #{ defaultvalue: 1.0 });
+           declare_variable("both", #{ type: "variable", direction: "bidirectional", defaultvalue: 1.0 });"#,
     )]);
     let ok = |n: &str, w: Writer| h.store.write(n, Value::Float(2.0), w).is_ok();
     for (name, user, owner, other) in
@@ -519,29 +519,29 @@ fn the_direction_of_a_variable_decides_who_sets_it() {
 fn bad_presentation_metadata_is_a_load_error() {
     let h = harness();
     for (decl, want) in [
-        (r#"declare_variable("a", #{ direction: "input", default: "x", choices: [] });"#, "must not be empty"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", choices: ["y"] });"#, "invalid default"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", choices: [1] });"#, "variable's type"),
-        (r#"declare_variable("a", #{ direction: "input", default: true, choices: [true] });"#, "variable's type"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", choices: "x" });"#, "must be an array"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", step: 1.0 });"#, "only allowed for numbers"),
-        (r#"declare_variable("a", #{ direction: "input", default: 1.0, step: 0.0 });"#, "must be positive"),
-        (r#"declare_variable("a", #{ direction: "input", default: 1.0, precision: 12 });"#, "0..9"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", plot: "OD" });"#, "only allowed for numbers"),
-        (r#"declare_variable("a", #{ direction: "input", default: "x", range: [0, 1] });"#, "only allowed for numbers"),
-        (r#"declare_variable("a", #{ default: 1.0, range: [1, 0] });"#, "'range' must be"),
-        (r#"declare_variable("a", #{ default: 1.0, range: [0] });"#, "'range' must be"),
-        (r#"declare_variable("a", #{ default: 1.0, range: 1 });"#, "'range' must be"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", choices: [] });"#, "must not be empty"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", choices: ["y"] });"#, "invalid default"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", choices: [1] });"#, "variable's type"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: true, choices: [true] });"#, "variable's type"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", choices: "x" });"#, "must be an array"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", step: 1.0 });"#, "only allowed for numbers"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: 1.0, step: 0.0 });"#, "must be positive"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: 1.0, precision: 12 });"#, "0..9"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", plot: "OD" });"#, "only allowed for numbers"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: "x", range: [0, 1] });"#, "only allowed for numbers"),
+        (r#"declare_variable("a", #{ defaultvalue: 1.0, range: [1, 0] });"#, "'range' must be"),
+        (r#"declare_variable("a", #{ defaultvalue: 1.0, range: [0] });"#, "'range' must be"),
+        (r#"declare_variable("a", #{ defaultvalue: 1.0, range: 1 });"#, "'range' must be"),
         (r#"declare_variable("a", #{ type: "button" });"#, "'type' must be"),
-        (r#"declare_variable("a", #{ type: "event", default: 1.0 });"#, "does not go with an event"),
-        (r#"declare_variable("a", #{ default: 1.0, direction: "in" });"#, "'direction' must be"),
+        (r#"declare_variable("a", #{ type: "event", defaultvalue: 1.0 });"#, "does not go with an event"),
+        (r#"declare_variable("a", #{ defaultvalue: 1.0, direction: "in" });"#, "'direction' must be"),
         (r#"declare_variable("a", #{ type: "event", direction: "input" });"#, "does not go with an event"),
         (r#"declare_variable("stopped", #{ type: "event" });"#, "reserved"),
         (r#"declare_variable("a", #{ type: "event" }); declare_condition("a"); on(released("a"), "h"); fn h(i) {}"#, "declared event already"),
         (r#"declare_condition("a"); declare_variable("a", #{ type: "event" }); on(released("a"), "h"); fn h(i) {}"#, "declared event already"),
-        (r#"declare_variable("a", #{ direction: "input", default: 1.0, overview: 1 });"#, "must be a bool"),
-        (r#"declare_variable("a", #{ direction: "input", default: 1.0, label: 3 });"#, "must be a string"),
-        (r#"declare_variable("a", #{ direction: "input", default: 1.0, advanced: 1 });"#, "must be a bool"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: 1.0, overview: 1 });"#, "must be a bool"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: 1.0, label: 3 });"#, "must be a string"),
+        (r#"declare_variable("a", #{ direction: "input", defaultvalue: 1.0, advanced: 1 });"#, "must be a bool"),
         (r#"needs(["w"]);"#, "cannot need itself"),
         (r#"needs(["Bad"]);"#, "not a script name"),
         (r#"describe(#{ colour: "x" });"#, "unknown key"),

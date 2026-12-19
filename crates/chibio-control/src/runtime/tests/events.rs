@@ -7,7 +7,7 @@ const SRC: &str = r#"
 declare_event("ticked");
 declare_event("later");
 on(every(60.0), "handle_tick");
-declare_variable("fail", #{ direction: "input", default: false });
+declare_variable("fail", #{ direction: "input", defaultvalue: false });
 state.n = 0;
 fn handle_tick(info) {
     state.n += 1;
@@ -274,9 +274,9 @@ fn a_write_of_a_variable_is_an_event() {
         (
             "src",
             r#"own(["stir"]);
-               declare_variable("x", #{ default: 0.0, direction: "bidirectional" });
-               declare_variable("y", #{ default: 0.0 });
-               declare_variable("o", #{ direction: "input", default: "a" });
+               declare_variable("x", #{ defaultvalue: 0.0, direction: "bidirectional" });
+               declare_variable("y", #{ defaultvalue: 0.0 });
+               declare_variable("o", #{ direction: "input", defaultvalue: "a" });
                on(lifecycle("started"), "kickoff");
                fn kickoff(info) { on(after(1.0), "handle_one"); on(after(2.0), "handle_fail"); }
                fn handle_one(info)  { src.x = 2; src.y = 1.0; hw.stir.level = 0.5; }
@@ -354,27 +354,27 @@ fn exported_events_are_published_when_pressed() {
     h.run(&[
         (
             "a",
-            r#"declare_variable("go", #{ type: "event", label: "Go" });
-               on(event("a.go"), "handle_go"); state.n = 0;
-               fn handle_go(info) { state.n += 1; }"#,
+            r#"declare_variable("signal", #{ type: "event", label: "Go" });
+               on(event("a.signal"), "handle_signal"); state.n = 0;
+               fn handle_signal(info) { state.n += 1; }"#,
         ),
         (
             "b",
-            r#"on(event("a.go"), "handle_go"); on(every(60.0), "press"); state.source = "";
-               fn handle_go(info) { state.source = info.source; }
-               fn press(info) { a.go = true; }"#,
+            r#"on(event("a.signal"), "handle_signal"); on(every(60.0), "press"); state.source = "";
+               fn handle_signal(info) { state.source = info.source; }
+               fn press(info) { a.signal = true; }"#,
         ),
     ]);
     h.adv(0.0);
     assert!(h.errors("b")[0].contains("an event"), "{:?}", h.errors("b"));
-    let go = h.store.meta("a.go").unwrap();
-    assert!(go.kind == chibio_api::vars::VarKind::Event && go.writable && !go.persist);
-    assert!(h.store.write("a.go", Value::Bool(true), Writer::Api).is_err(), "not a variable");
-    h.host.press("a", "go").unwrap();
-    h.host.press("a", "go").unwrap();
+    let ev = h.store.meta("a.signal").unwrap();
+    assert!(ev.kind == chibio_api::vars::VarKind::Event && ev.writable && !ev.persist);
+    assert!(h.store.write("a.signal", Value::Bool(true), Writer::Api).is_err(), "not a variable");
+    h.host.press("a", "signal").unwrap();
+    h.host.press("a", "signal").unwrap();
     h.adv(0.0);
     assert_eq!(h.state("a")["n"], 2);
     assert_eq!(h.state("b")["source"], "a");
     h.host.deactivate("a", "user").unwrap();
-    assert!(matches!(h.host.press("a", "go"), Err(chibio_api::control::ControlError::InvalidState { .. })));
+    assert!(matches!(h.host.press("a", "signal"), Err(chibio_api::control::ControlError::InvalidState { .. })));
 }

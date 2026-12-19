@@ -133,7 +133,7 @@ fn it_starts_after_the_runs_writes_and_only_if_the_run_succeeds() {
     let h = harness();
     h.run(&[(
         "m",
-        r#"own(["stir"]); on(every(60.0), "run"); declare_variable("fail", #{ direction: "input", default: false });
+        r#"own(["stir"]); on(every(60.0), "run"); declare_variable("fail", #{ direction: "input", defaultvalue: false });
            fn run(info) {
                measure(#{ od: 1 }, "done");
                hw.stir.level = 0.5;                  // (the order in the handler does not matter)

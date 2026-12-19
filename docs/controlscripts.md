@@ -57,8 +57,8 @@ Rhai itself is documented at <https://rhai.rs/book/>.
 // A minimal script, attached as `blink`: LED D on for 10 s every minute.
 describe(#{ title: "Blink", description: "LED D for 10 s every minute." });
 own(["led_d"]);
-declare_variable("level", #{ direction: "input", default: 0.1, min: 0.0, max: 1.0, label: "Intensity" });
-declare_variable("pulses", #{ default: 0, record: true, label: "Pulses given" });
+declare_variable("level", #{ direction: "input", defaultvalue: 0.1, min: 0.0, max: 1.0, label: "Intensity" });
+declare_variable("pulses", #{ defaultvalue: 0, record: true, label: "Pulses given" });
 persist.pulses = 0;
 on(every(60.0), "handle_tick");
 
@@ -142,7 +142,7 @@ full name `<script>.<name>` — its own as well as another script's. Within
 the script that declares it that is plain assignment, as to a local:
 
 ```rhai
-declare_variable("value", #{ default: 0.0, unit: "OD" });
+declare_variable("value", #{ defaultvalue: 0.0, unit: "OD" });
 // ... in a handler:
 od.value = x;                      // write
 let e = od.value - od.zero;        // read
@@ -174,7 +174,7 @@ first start, as the user would: the installation's system defaults
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `type` | `"variable"` or `"event"` | `"variable"` | a variable, or an event that the user triggers (see above) |
-| `default` | float, int, bool or string | **required** (except for an event) | the initial value; it also fixes the variable's type |
+| `defaultvalue` | float, int, bool or string | **required** (except for an event) | the initial value; it also fixes the variable's type |
 | `unit` | string | none | display unit (`"°C"`, `"s"`, `"OD"`); also used in range error messages |
 | `min`, `max` | number | none | inclusive range, numbers only; enforced on every write |
 | `direction` | `"input"`, `"output"` or `"bidirectional"` | `"output"` | who sets the variable, see above |
@@ -1144,13 +1144,15 @@ wrong can ruin an experiment; it cannot overheat a reactor.
 
 Notes on Rhai as configured here:
 
-* `default` (a word Rhai reserves) works as a map key as shown in this
-  document. Other words that Rhai reserves (`go`, `match`, `case`, `new`,
-  `var`, `null`, …) can be used as variable names and map keys, but not as
-  function names. `export` and `import` stay Rhai's own keywords — modules
-  are disabled here, so neither does anything, and neither can be used as a
-  name. Keywords such as `switch` and `if` cannot be
-  unquoted map keys.
+* Rhai's keywords and the words it reserves for future use (`default`,
+  `go`, `match`, `case`, `new`, `var`, `thread`, `null`, …) cannot be used
+  as plain names: not as variables, not as function names, not as unquoted
+  map keys (quoted, `#{ "if": 1 }` is fine). The script API avoids them
+  throughout — that is why the metadata key is `defaultvalue` and not
+  `default`. `export` and `import` are Rhai's own keywords too; modules are
+  disabled here, so neither does anything. Such a word is also a poor
+  **name for a controller variable**: `declare_variable("go", …)` loads,
+  but no script can then read it, since reading one is `<script>.<name>`.
 * Scripts cannot access files, the network or a clock other than through
   the functions of section 5. A panic in a native function is caught and
   becomes a script error.

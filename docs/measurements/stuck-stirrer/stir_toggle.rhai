@@ -26,16 +26,16 @@
 describe(#{ title: "Stir toggle (experiment)",
             description: "Stirrer on and off in turn; the OD while stirring and once settled." });
 own(["stir"]);
-declare_variable("level",    #{ direction: "input", default: 0.5, min: 0.0, max: 1.0, label: "Stirring level" });
-declare_variable("sweep",    #{ direction: "input", default: false, label: "Sweep the levels" });
-declare_variable("readings", #{ direction: "input", default: 4, min: 1, max: 16, label: "OD readings per measurement" });
-declare_variable("spectra",  #{ direction: "input", default: false, label: "Full spectra under each light" });
-declare_variable("led_gain", #{ direction: "input", default: 10, min: 0, max: 10, label: "Spectrometer gain index under the LEDs and dark" });
-declare_variable("cycles",   #{ direction: "input", default: 15, min: 1, max: 1000, label: "Cycles, then stop" });
-declare_variable("cycle",    #{ default: 0, persist: false, label: "Cycle" });
-declare_variable("phase",    #{ default: "", persist: false, label: "Phase" });
-declare_variable("raw_on",   #{ default: 0.0, persist: false, label: "Raw OD, stirring", plot: "Raw", precision: 0 });
-declare_variable("raw_off",  #{ default: 0.0, persist: false, label: "Raw OD, settled", plot: "Raw", precision: 0 });
+declare_variable("level",    #{ direction: "input", defaultvalue: 0.5, min: 0.0, max: 1.0, label: "Stirring level" });
+declare_variable("sweep",    #{ direction: "input", defaultvalue: false, label: "Sweep the levels" });
+declare_variable("readings", #{ direction: "input", defaultvalue: 4, min: 1, max: 16, label: "OD readings per measurement" });
+declare_variable("spectra",  #{ direction: "input", defaultvalue: false, label: "Full spectra under each light" });
+declare_variable("led_gain", #{ direction: "input", defaultvalue: 10, min: 0, max: 10, label: "Spectrometer gain index under the LEDs and dark" });
+declare_variable("cycles",   #{ direction: "input", defaultvalue: 15, min: 1, max: 1000, label: "Cycles, then stop" });
+declare_variable("cycle",    #{ defaultvalue: 0, persist: false, label: "Cycle" });
+declare_variable("phase",    #{ defaultvalue: "", persist: false, label: "Phase" });
+declare_variable("raw_on",   #{ defaultvalue: 0.0, persist: false, label: "Raw OD, stirring", plot: "Raw", precision: 0 });
+declare_variable("raw_off",  #{ defaultvalue: 0.0, persist: false, label: "Raw OD, settled", plot: "Raw", precision: 0 });
 
 const STIR_S = 10.0;
 const SETTLE_S = 5.0;                    // as in legacy

@@ -77,8 +77,8 @@ fn the_view_with_history_and_events_reaches_the_database() {
 #[test]
 fn the_user_can_record_a_variable_the_script_does_not_declare() {
     const QUIET: &str = r#"
-declare_variable("n", #{ default: 0 });
-declare_variable("kept", #{ default: 0, record: true });
+declare_variable("n", #{ defaultvalue: 0 });
+declare_variable("kept", #{ defaultvalue: 0, record: true });
 on(every(60.0), "tick");
 persist.n = 0;
 fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
@@ -137,7 +137,7 @@ fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
 #[test]
 fn a_resume_restores_what_the_user_records() {
     const QUIET: &str = r#"
-declare_variable("n", #{ default: 0 });
+declare_variable("n", #{ defaultvalue: 0 });
 on(every(60.0), "tick");
 persist.n = 0;
 fn tick(info) { persist.n += 1; quiet.n = persist.n; }

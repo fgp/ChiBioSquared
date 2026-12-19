@@ -4,10 +4,10 @@ describe(#{ title: "Turbidostat", standard: true,
             description: "Keeps the OD at the target by setting the chemostat's pump rates." });
 needs(["chemostat", "od"]);
 own(["chemostat.pump1_rate", "chemostat.pump2_rate"]);
-declare_variable("target", #{ direction: "bidirectional", default: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
-declare_variable("volume", #{ direction: "input", default: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
+declare_variable("target", #{ direction: "bidirectional", defaultvalue: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
+declare_variable("volume", #{ direction: "input", defaultvalue: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
 // At most 5 ml (legacy: 4.8): against overflows when the OD is wrong.
-declare_variable("dose_limit", #{ direction: "input", default: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
+declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
                         description: "the most medium pumped per cycle" });
 
 state.last_od = 0.0;

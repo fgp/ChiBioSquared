@@ -57,7 +57,7 @@ use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 
 const PROBE: &str = r#"
-declare_variable("n", #{ default: 0, record: true });
+declare_variable("n", #{ defaultvalue: 0, record: true });
 on(every(1.0), "tick");
 state.n = 0;
 fn tick(info) { state.n += 1; probe.n = state.n; }
@@ -69,17 +69,17 @@ fn tick(info) { state.n += 1; probe.n = state.n; }
 const THERMOSTAT_STUB: &str = r#"
 describe(#{ title: "Stub thermostat" });
 own(["heater"]);
-declare_variable("target", #{ default: 30.0, min: 0.0, max: 50.0, direction: "bidirectional", record: true,
+declare_variable("target", #{ defaultvalue: 30.0, min: 0.0, max: 50.0, direction: "bidirectional", record: true,
                     role: "temperature_setpoint" });
-declare_variable("thermalized", #{ default: true, persist: false });
+declare_variable("thermalized", #{ defaultvalue: true, persist: false });
 "#;
 
-/// Spins in its handler while `spin.go` is set (not persisted: a resumed
+/// Spins in its handler while `spin.running` is set (not persisted: a resumed
 /// run doesn't spin again).
 const SPIN: &str = r#"
-declare_variable("go", #{ direction: "input", default: false, persist: false });
+declare_variable("running", #{ direction: "input", defaultvalue: false, persist: false });
 on(every(1.0), "run");
-fn run(info) { while spin.go { } }
+fn run(info) { while spin.running { } }
 "#;
 
 /// On the device (no cargo, no build tree) `CHIBIO_BIN_DIR` (as in the testkit) names the
@@ -1158,7 +1158,7 @@ fn a_script_thread_at_its_soft_limit_is_throttled_and_shows_it() {
     let (up, r0) = spin_experiment(&st);
     let tid = wait_for("the script thread", Duration::from_secs(10), || thread_of(up.pid, "script:spin"));
     assert_eq!(spin_status(&r0).map(|s| s.rt_throttles), Some(0));
-    set(&r0, "spin.go", Value::Bool(true));
+    set(&r0, "spin.running", Value::Bool(true));
     std::thread::sleep(Duration::from_millis(300));
     // SAFETY: tgkill to a thread of a child of this test.
     assert_eq!(unsafe { libc::syscall(libc::SYS_tgkill, up.pid as i32, tid, libc::SIGXCPU) }, 0);
@@ -1167,6 +1167,6 @@ fn a_script_thread_at_its_soft_limit_is_throttled_and_shows_it() {
     });
     assert!(alive(up.pid), "the reactor survives its soft limit");
     wait_for("the pause logged", Duration::from_secs(10), || st.log(1).contains("paused for 1s").then_some(()));
-    set(&r0, "spin.go", Value::Bool(false));
+    set(&r0, "spin.running", Value::Bool(false));
     st.stop();
 }

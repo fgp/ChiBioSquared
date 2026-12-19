@@ -557,7 +557,7 @@ fn timed_actions_report_their_end() {
     let src = r#"
         own(["led_d", "uv", "pump3"]);
         declare_event("lit"); declare_event("dosed"); declare_event("bad");
-        declare_variable("log", #{ default: "" });
+        declare_variable("log", #{ defaultvalue: "" });
         on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }   // after the adapters took the lease
         on(event("t.lit"), "handle_lit");
         on(event("t.dosed"), "handle_dosed");
@@ -628,7 +628,7 @@ fn a_timed_action_ending_early_warns() {
         r#"
         own(["led_d"]);
         declare_event("lit");
-        declare_variable("n", #{ default: 0 });
+        declare_variable("n", #{ defaultvalue: 0 });
         on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "handle_tick"); }
         on(event("t.lit"), "handle_lit");
         fn handle_tick(info) { pulse("led_d", 0.2, 10.0, #{ done: "lit" }); }
@@ -759,7 +759,7 @@ fn replay_legacy_control(file: &str) -> (usize, usize) {
             put("persist.zigzag_target = 0.0;", format!("persist.zigzag_target = {:?};", f("Zigzag.target")));
             put("persist.zigzag_switch = 0;", format!("persist.zigzag_switch = {};", f("Zigzag.SwitchPoint") as i64));
             put("persist.zigzag_was_on = false;", format!("persist.zigzag_was_on = {};", on("Zigzag.ON")));
-            put("growth_rate\", #{ default: 2.0,", format!("growth_rate\", #{{ default: {:?},", f("GrowthRate.current")));
+            put("growth_rate\", #{ defaultvalue: 2.0,", format!("growth_rate\", #{{ defaultvalue: {:?},", f("GrowthRate.current")));
             put("let od_now = mean_od(readings);", format!("let od_now = {:?};", f("OD.current")));
 
             let h = harness();
@@ -806,8 +806,8 @@ fn legacy_control_regulation_matches_legacy_vectors() {
 /// legacy's `Zigzag`.
 #[test]
 fn zigzag_matches_legacy_vectors() {
-    let od = r#"declare_variable("value", #{ default: 0.0, direction: "bidirectional" });"#;
-    let turbidostat = r#"declare_variable("target", #{ default: 0.5, direction: "bidirectional" });
+    let od = r#"declare_variable("value", #{ defaultvalue: 0.0, direction: "bidirectional" });"#;
+    let turbidostat = r#"declare_variable("target", #{ defaultvalue: 0.5, direction: "bidirectional" });
         declare_condition("od_updated");
         on(updated("od.value"), "od"); on(released("od_updated"), "done");
         fn od(info, v) { emit("od_updated", v); } fn done(info) {}"#;
@@ -830,7 +830,7 @@ fn zigzag_matches_legacy_vectors() {
             put("state.readings = 0;", format!("state.readings = {};", f("Experiment.cycles") as i64 - 1));
             put("state.growing = true;", format!("state.growing = {};", f("Zigzag.target") == 5.0));
             put("state.switched = 0;", format!("state.switched = {};", f("Zigzag.SwitchPoint") as i64));
-            put("growth_rate\", #{ default: 2.0,", format!("growth_rate\", #{{ default: {:?},", f("GrowthRate.current")));
+            put("growth_rate\", #{ defaultvalue: 2.0,", format!("growth_rate\", #{{ defaultvalue: {:?},", f("GrowthRate.current")));
             let h = harness();
             h.load(&[("od", od), ("turbidostat", turbidostat), ("zigzag", &code)]).unwrap();
             h.host.start(StartOptions::default()).unwrap();

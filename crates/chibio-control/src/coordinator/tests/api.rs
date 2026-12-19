@@ -21,13 +21,13 @@ fn c(info) { hw.stir.level = 0.5; }
 "#;
 
 const SLEEPER: &str = r#"
-declare_variable("knob", #{ default: 1.0, min: 0.0, max: 10.0, direction: "bidirectional", record: true });
+declare_variable("knob", #{ defaultvalue: 1.0, min: 0.0, max: 10.0, direction: "bidirectional", record: true });
 on(every(120.0), "s");
 fn s(info) { sleeper.knob; test_block(100.0); }
 "#;
 
 const MEASURER: &str = r#"
-declare_variable("od", #{ default: 0.0, record: true });
+declare_variable("od", #{ defaultvalue: 0.0, record: true });
 on(every(120.0), "m");
 fn m(info) { measure(#{ od: 16 }, "measured"); }
 fn measured(info, result) { measurer.od = result.od[0]; }
