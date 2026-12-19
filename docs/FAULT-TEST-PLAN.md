@@ -401,8 +401,8 @@ combines a HAL lock-up with a heater that may be on.
 * **H2, the 1-second rule** (direct HAL client, no script; duty ≤ 0.3, TTL
   ≤ 1 s, IR < 30 °C before start): only for "heater on + emulated slot jam →
   emergency off / controlled power cycle" (hal.md 7.5, the one path that
-  matters most and has only been checked electrically with
-  `chibio-hal-diag emergency-off`). With the jam emulated (`ETIMEDOUT` on every ioctl of that slot's
+  matters most and whose only electrical check was the removed
+  `chibio-hal-diag emergency-off`, so nothing re-checks it now). With the jam emulated (`ETIMEDOUT` on every ioctl of that slot's
   executor), the HAL cannot write the off itself, so the heater may stay on until the
   emulated jam ends, up to ≈ 30 s. This exceeds the letter of the 1-s
   rule; **approved by the user** for exactly this scenario (on every
@@ -424,8 +424,10 @@ checks are the runner's own, and on any abort the runner and
 **F6 — Pumps.** Runs ≤ 2 s (a test script with `pump_run(…, 2.0)`), no pump-board
 injection (F2). A HAL lock-up while a pump runs is allowed only after HW-0b has
 shown that the pump board also loses power with the reactor (pump-board
-MODE1 back at its power-on default after a 5 s HAL stop, read by
-`chibio-hal-diag`); until then pumps are off during HAL lock-ups. No
+MODE1 back at its power-on default after a 5 s HAL stop). Its two hooks are
+skipped — MODE1 is not readable while the HAL owns the bus, and the
+`chibio-hal-diag` that could read it directly is gone — so HW-0b cannot
+show this and pumps stay off during HAL lock-ups. No
 scenario may be able to add up to more than 30 s of pumping per reactor.
 
 **F7 — Other actuators.** Stirrer 0.5 with the HAL's spin-up; not more than

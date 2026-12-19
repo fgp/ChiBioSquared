@@ -16,12 +16,6 @@ path = "src/lib.rs"
 name = "chibio-hal"
 path = "src/main.rs"
 
-# On-device diagnostics for the real backend: probe, outputs test,
-# stress and jam tests. Takes the hardware lock itself.
-[[bin]]
-name = "chibio-hal-diag"
-path = "src/bin/diag/main.rs"
-
 # A small test client of the running HAL server (the real tool is `chibioctl hal`).
 [[bin]]
 name = "chibio-hal-client"

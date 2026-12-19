@@ -180,7 +180,7 @@ These are the ones the manager forwards for outside clients (its ordinary
 and urgent connections are not ordered against each other), so a
 `chibioctl` or web manual command can in principle still overtake a newer
 off on the same lease if the HAL stalls between them. In-process callers
-(tests, `chibio-hal-diag`) send 0 as well. The effect is bounded: the next request of the lease's holder supersedes it, and the
+(tests) send 0 as well. The effect is bounded: the next request of the lease's holder supersedes it, and the
 lease and the TTL bound it in time. Closing the gap needs one counter for
 all of the manager's connections.
 (Concurrency review C4, interleaving B, 2026-12-09.)

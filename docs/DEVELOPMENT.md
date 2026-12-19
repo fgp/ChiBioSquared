@@ -32,7 +32,7 @@ crates/
   chibio-hal-core/      backend-independent HAL logic: leases, interlock,
                         envelope, fault model, watchdog policy             (lib)
   chibio-hal/           real backend and drivers; bins `chibio-hal`,
-                        `chibio-hal-client`, `chibio-hal-diag`             (lib + bins)
+                        `chibio-hal-client`                               (lib + bins)
   chibio-sim/           simulator backend with fault injection             (lib)
   chibio-store-read/    read-only access to experiment databases (records,
                         history, stored state)                             (lib)
@@ -109,7 +109,7 @@ deploy/build.sh -p chibioctl    # one package
 Output: `$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release/<bin>`
 (default `target/`); the script prints the sizes of the binaries
 `deploy.sh` copies (`CHIBIO_STACK_BINS` in `deploy/env.sh`: the stack, the
-web, `chibioctl`, `chibio-hal-client`, `chibio-hal-diag`; about 38 MB).
+web, `chibioctl`, `chibio-hal-client`; about 38 MB).
 `chibio-script-test` is not deployed: `chibioctl script test` is for the
 development machine. `chibioctl --offline` runs `chibio-manager` next to
 `chibioctl`, so both are deployed. Release
@@ -161,9 +161,8 @@ header; in short:
   `/lib/systemd/system/` the two units (deploy/'s, with `/root/chibio/bin/`
   rewritten to `/usr/lib/chibiosq/`); `/etc/default/chibiosq` (conffile);
   `/usr/share/doc/chibiosq/`. The user manual, section 8.2, has the table.
-* Not packaged: `chibio-hal-client`, `chibio-hal-diag` (bring-up and
-  development tools; `deploy.sh` still deploys them),
-  `chibio-script-test`, the fault-campaign tools.
+* Not packaged: `chibio-hal-client` (a development tool; `deploy.sh` still
+  deploys it), `chibio-script-test`, the fault-campaign tools.
 * Maintainer scripts: postinst creates `/var/lib/chibiosq`, enables and
   starts the units, and warns about unit files in `/etc/systemd/system/`; prerm stops the units on
   removal and before an upgrade (a running stack never mixes versions);
@@ -422,10 +421,8 @@ pump M0 P1 forward 1.5 | all-off M0 | all-off-everywhere | reprobe M2 |
 reset-fault M0 | stress --secs 300 M0 M2`.
 A device is a slot name or a device ID. The client itself enforces the
 CLAUDE.md test limits (heater ≤ 0.3 duty and
-≤ 1 s TTL with an IR cut-off; stirrer, LEDs, laser ≤ 0.5; pumps ≤ 2 s; no UV).
-`chibio-hal-diag` (`probe`, `outputs`, `stress`, `jam`, `core`,
-`emergency-off`) exercises the real backend directly, under the lock and
-with its own watchdog; see [hal.md](hal.md), "Tools".
+≤ 1 s TTL; stirrer, LEDs, laser ≤ 0.5; pumps ≤ 2 s; no UV). It has no
+temperature limit of its own: the HAL's cut-off is the only one.
 
 Tests: `cargo test -p chibio-hal --test server_sim` starts the binary and the
 in-process server on the simulator.

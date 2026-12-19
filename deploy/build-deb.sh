@@ -24,9 +24,8 @@
 #     /usr/share/doc/chibiosq/    copyright, changelog, journald example
 #   Maintainer scripts and control file: deploy/debian/. /var/lib/chibiosq is
 #   created by postinst (and kept on purge).
-# * Not packaged: chibio-hal-client, chibio-hal-diag (development and
-#   bring-up tools; deploy.sh still deploys them), chibio-script-test and the
-#   fault-campaign tools.
+# * Not packaged: chibio-hal-client (a development tool; deploy.sh still
+#   deploys it), chibio-script-test and the fault-campaign tools.
 # * Needs dpkg-deb >= 1.19 (--root-owner-group). Compression: xz (Debian 10's
 #   dpkg cannot read zstd, Ubuntu's default). Timestamps: SOURCE_DATE_EPOCH,
 #   default the time of the last commit, so a rebuild of the same commit gives

@@ -26,10 +26,10 @@ fi
 # the HAL's diagnosis tools. Not chibio-script-test (`chibioctl script
 # test`): a development tool, too big for the device's disk.
 # The Debian package (build-deb.sh) has its own list, CHIBIO_DEB_LIB_BINS
-# and CHIBIO_DEB_USER_BINS: without the HAL's diagnosis tools.
+# and CHIBIO_DEB_USER_BINS: without the HAL's test client.
 # shellcheck disable=SC2034  # used by the scripts that source this file
 CHIBIO_STACK_BINS=(chibio-supervisor chibio-hal chibio-datalogger chibio-reactor chibio-manager
-    chibio-web chibioctl chibio-hal-client chibio-hal-diag)
+    chibio-web chibioctl chibio-hal-client)
 # The Debian package: the programs systemd and the supervisor start, in
 # /usr/lib/chibiosq/ (the supervisor starts its children from its own
 # directory), and the user's commands, in /usr/bin/ (chibioctl finds

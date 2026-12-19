@@ -202,7 +202,7 @@ bus is dead while the power is cut, ours behaves like V1.2
 |---|---|
 | `chibio-api` | The contracts: `hal.rs` (traits `Controller`, `Reactor`, `HalAdmin`, DTOs, `HalError`, `HalConfig`), `safety.rs` (`SafetyConfig`, hard limits, legacy constants), `backend.rs` (`Backend`, `SlotBackend`, `BackendError`), `ids.rs` (`DeviceId`, `Slot`, `Output`, `PumpId`, `Resource`, `Band`), `fault.rs` (`FaultSpec`, `SimSnapshot`: the simulator's fault and ground-truth calls) |
 | `chibio-hal-core` | The one implementation of everything above the chips, generic over a backend: `HalCore<B: Backend>`. Routing, scans, executors, leases, TTLs, envelope, interlock, fault state machine, watchdog policy |
-| `chibio-hal` | The real backend (Linux I2C and GPIO, multiplexed bus, chip drivers), `FakeBus` for host tests, the server (`HalCore` on the command queue, `hal.sock` and `hal.ext.sock`) and the binaries `chibio-hal`, `chibio-hal-client`, `chibio-hal-diag` |
+| `chibio-hal` | The real backend (Linux I2C and GPIO, multiplexed bus, chip drivers), `FakeBus` for host tests, the server (`HalCore` on the command queue, `hal.sock` and `hal.ext.sock`) and the binaries `chibio-hal` and `chibio-hal-client` |
 | `chibio-sim` | The simulator backend: physics on a clock and fault injection |
 | `chibio-manager` | the HAL's table over tarpc for outside clients (`hal.json.sock`, forwarded on the command queue); the stack itself calls the HAL on the command queue (`chibio-cq`) |
 
@@ -1731,7 +1731,6 @@ that touches them holds an exclusive `flock` on `/tmp/chibio-hw.lock`:
 
 * `chibio-hal --backend real` takes it without waiting at start-up, refuses
   to start if it is held, and keeps it for its whole lifetime;
-* `chibio-hal-diag` waits up to 10 minutes for it;
 * hardware tests run under `flock` ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
 Both programs also refuse to run while the legacy `app.py` is running,
@@ -1856,19 +1855,3 @@ It enforces conservative test limits by itself, whatever the HAL would
 allow: heater duty ≤ 0.3 and TTL ≤ 1 s; stirrer, LEDs and laser ≤ 0.5;
 pumps ≤ 2 s; no UV. It has no temperature limit of its own: the HAL's
 cut-off is the only one.
-
-### 11.4 `chibio-hal-diag`
-
-On-device diagnostics of the real backend **without** a HAL server. Every
-subcommand refuses to run while legacy runs, takes the hardware lock,
-toggles the watchdog itself and waits 3 s before touching the bus, and
-switches everything off at the end.
-
-| Subcommand | Does |
-|---|---|
-| `probe` | read-only: probe, ID, temperatures, a dark spectrum; `--init` also runs the chip initialisation |
-| `outputs` | exercises LEDs and laser; with `--stir`, `--pumps`, `--heat` also those, within the same test limits as the client |
-| `stress` | interleaved reads and PWM writes on several slots, one thread per slot |
-| `jam` | stops the watchdog for some seconds, keeps operating (the backend refuses, 7.7), resumes and recovers |
-| `core` | runs `HalCore` on the real backend through a fixed set of checks |
-| `emergency-off` | verifies the emergency-off burst electrically by reading the PWM registers back |
