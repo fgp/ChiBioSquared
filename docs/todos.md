@@ -295,6 +295,53 @@ listening — not confirmed. Restore the stored state before the recorder
 sees the script's variables, or suppress the write of a default that a
 stored value is about to replace.
 
+### A send lost on one connection is not re-sent by any other
+
+`DataSink` keeps one keyed `View` but one data-stream connection per thread.
+`View::update` (`crates/chibio-cq/src/keyed.rs:158`) folds the new values in
+and returns only what changed, and `DataSink::send` updates the view *before*
+it sends. So when a send comes back `Sent::Lost` (EAGAIN) or
+`Sent::NotConnected` (`crates/chibio-cq/src/services/datalogger.rs:316-335`),
+the entries are gone while the view already holds them: no other thread will
+produce them again, and the coordinator's 1 s sweep diffs against the same
+view and finds nothing. The values return only at that thread's next send, at
+any thread's reconnect, or at the next commit. A variable written once from
+the API lane and then left alone can therefore stay stale in the datalogger's
+state — and the `state` rows are what a resume restores, so a restart would
+silently revert it. Fix: in `DataSink::label_and_send`, when a non-coordinator
+thread gets `Lost` or `NotConnected`, raise the `hung_up` flag and wake the
+coordinator (the `set_hangup_watch`/`take_hangup` path), so it reconnects and
+re-sends the whole view within a second. (Review of message loss and
+convergence, 2026-12-19.)
+
+### Lost data-stream sends are invisible
+`Sent::Lost` and `Sent::NotConnected` are only `tracing::debug!` lines
+(`crates/chibio-control/src/coordinator/sink.rs:361-362`). There is no
+counter, no `status/` key and no event, so nobody can tell after a run whether
+the stream dropped anything: events have `records_lost`, values have nothing.
+Export a per-reactor count of lost and not-connected sends as a `status/` key.
+(Review of message loss and convergence, 2026-12-19.)
+
+### Claiming a namespace before restoring its values
+`ScriptHost::start` claims the active slots before `store.restore`
+(`crates/chibio-control/src/runtime/host.rs:616-648`), and a claim resets the
+namespace's raw values — the code says so itself. The adapter thread applies
+desired `hw.*` values for healthy owners, so there may be a sub-second window
+at every resume in which a declared default is applied to hardware before the
+stored value arrives. The defaults are 0, the safe direction, and the HAL had
+safed the outputs across a restart, so this is a glitch rather than a hazard:
+confirm it on the simulator and, if it is real, claim after restoring. (Found
+while reviewing the resume-defaults entry above, 2026-12-19.)
+
+### `send_oneway` can be ignored silently
+`CqClient::send_oneway` (`crates/chibio-cq/src/client.rs:282`) returns
+`NotDelivered(Busy)` and keeps the connection; one-way messages carry no
+sequence number, so a caller that ignores that error loses a message with no
+resync possible. Every caller today handles it (the data stream closes and
+resyncs, presence retries), but nothing enforces it. A `#[must_use]`-style
+discipline, or a rule in design.md 3.2 that a one-way sender must either
+resync or retry. (Review of message loss and convergence, 2026-12-19.)
+
 ### A join compiles every script twice
 The reactor's join loads the scripts twice: `load` validates them
 (`ScriptHost::validate`, compiling and running every top level), then
