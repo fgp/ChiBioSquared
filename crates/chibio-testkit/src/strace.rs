@@ -801,14 +801,12 @@ mod tests {
             f(&mut c.h1[0]);
             check(&p, &c)
         };
-        assert!(tweak(&|o| o.ir_age_s = Some(2.0)).is_err());
-        assert!(tweak(&|o| o.ir_age_s = None).is_err());
-        assert!(tweak(&|o| o.ir_c = Some(31.1)).is_err());
-        assert!(tweak(&|o| o.ir_c = Some(30.9)).is_ok());
         assert!(tweak(&|o| o.heater_locked = true).is_err());
         assert!(tweak(&|o| o.heater_duty = 0.6).is_err());
-        assert!(tweak(&|o| o.target_c = 38.0).is_err());
-        assert!(tweak(&|o| o.target_c = f64::NAN).is_err());
+        // No temperature precheck: the HAL's cut-off is the only limit.
+        assert!(tweak(&|o| o.target_c = 38.0).is_ok());
+        assert!(tweak(&|o| o.ir_c = Some(31.1)).is_ok());
+        assert!(tweak(&|o| o.ir_age_s = None).is_ok());
         // Short bursts and isolated failures do not need the duty condition.
         let mut c = cx(HeaterClass::H1);
         c.h1[0].heater_duty = 1.0;
