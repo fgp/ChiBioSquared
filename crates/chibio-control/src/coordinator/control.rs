@@ -210,7 +210,14 @@ impl super::Inner {
             return Err(bad(format!("{name} is recorded by its script: that cannot be taken away")));
         }
         let var = VarName::new(name).map_err(|e| bad(e.to_string()))?;
-        let over = chibio_api::vars::MetaOverride { record: Some(record) };
+        // An override that agrees with the declaration is no override: it is
+        // removed instead of stored, so the state holds only what the user
+        // really changed. That makes asking for what a script already does a
+        // no-op rather than a redundant key, which is what the manager's
+        // propagation to a reactor joining later relies on (design.md 7.14).
+        let over = chibio_api::vars::MetaOverride {
+            record: (record != meta.record).then_some(record),
+        };
         if self.sink.set_meta_override(&var, over) {
             // The variable's own key must be sent again with its new
             // metadata: the store keeps one version for all variables, and

@@ -351,14 +351,21 @@ impl Lifecycle {
             .collect();
         use reactor_wire::set_value as m;
         for name in &recorded {
-            // Not this reactor's variable, or already recorded there.
-            if mine.get(name.as_str()) != Some(&false) {
+            // Already recorded there: nothing to do. A variable the live
+            // view does not show is still sent — at a first start the new
+            // reactor's own state has not reached the manager yet, and a
+            // reactor answers `NotFound` for a variable it does not have,
+            // which is ignored below.
+            if mine.get(name.as_str()) == Some(&true) {
                 continue;
             }
             let key = keys::meta(&keys::var(name), chibio_api::vars::META_RECORD);
             let req = m::Request { key: key.clone(), value: PlainValue::Bool(true) };
             match self.reactor::<_, PlainValue>(device, m::NAME, m::ID, false, &req, self.timing.call).await {
                 Ok(_) => tracing::info!(%device, %key, "recorded like the other reactors"),
+                // A variable this reactor does not have is the ordinary case
+                // when it runs other scripts: not a problem.
+                Err(ControlError::NotFound { .. }) => {}
                 Err(e) => tracing::warn!(%device, %key, "metadata not propagated: {e}"),
             }
         }

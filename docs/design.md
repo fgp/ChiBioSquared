@@ -2100,9 +2100,9 @@ experiment. Only `record` can be overridden today.
   recording off simply stops the rows; readers carry the last value forward.
 * **History never logs metadata.** `history()` takes a candidate only
   through `keys::var_name`, so no sub-namespace of `var/<variable>` can ever
-  become a history row, whatever metadata it carries. One that arrives
-  claiming `record: true` is a sender breaking the rule: an error in the log,
-  naming the key.
+  become a history row, whatever metadata it carries. The check is
+  structural on purpose: it does not depend on the sender having left the
+  metadata out, which is only the rule above.
 
 **The API** (`set_variable_meta(variable, field, value)`, the manager's;
 docs/rpc-methods.md). One field per call, at the same grain as one key per

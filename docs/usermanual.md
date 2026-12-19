@@ -163,7 +163,7 @@ The bar at the top is on every page:
 | Element | Meaning |
 |---|---|
 | Chi.Bio logo | Goes to the Dashboard. |
-| Dashboard, Reactors, Experiments, System | The main pages. |
+| Dashboard, Reactors, Variables, Experiments, System | The main pages. |
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
@@ -442,6 +442,41 @@ stateDiagram-v2
 
 Within *joined*, each controller is independently inactive or on.
 
+### 2.11a Variables page: what is recorded
+
+Only *recorded* variables get a history, and only a history can be plotted
+or exported (section 5.2). Which variables are recorded is normally decided
+by the controllers: each one declares it. The **Variables** page lets you
+change that while the experiment runs, when you want data a controller does
+not keep by itself — the spread of the OD readings, say, or a raw reading
+you want to look at afterwards.
+
+The page has one row per variable of the current experiment, with a column
+per reactor showing its current value:
+
+* A **red dot** next to a value means that reactor is recording the
+  variable. No dot, no history.
+* The two buttons left of the first value column record (●) and stop
+  recording (■) the variable on every reactor of the experiment that has it.
+* A dash instead of a value means that reactor has no such variable — the
+  reactors may run different controllers, or different versions of one.
+
+The dots only change once the reactors have actually applied it, so what
+you see is what is being recorded, not what was asked for. A variable whose
+controller declares it recorded cannot be switched off: pressing ■ on it
+leaves the dots as they are and says that no reactor took it.
+
+Recording starts with the variable's current value, so a variable you
+switch on has one row from that moment, not only from its next change. Data
+from *before* you switched it on does not exist and cannot be recovered —
+if a variable may matter, switch it on early. Switching recording off keeps
+what was already recorded.
+
+The setting belongs to the experiment and survives a restart of a reactor.
+A reactor that joins later, and a controller added later, start recording
+whatever is already recorded on another reactor, so the reactors stay
+comparable.
+
 ### 2.12 System page
 
 The System page has its own tabs on the left: **Health** (below),
@@ -550,6 +585,8 @@ Values are parsed as `true`/`false`, integer, number or text.
 | `status` | HAL, clock, experiment and reactors in one view | `chibioctl status` |
 | `state [DEV] [--prefix P]` | The live values as the system holds them: a reactor's (`status/`, `var/`, `script/…`) or, without `DEV`, the system's (`hal/`, `system/`, `datalogger/`) | `chibioctl state M0 --prefix var/od` |
 | `watch [DEV ...] [--prefix P] [--once]` | Print the live values as they change | `chibioctl watch M0 --prefix var/od` |
+| `record [list [--all]]` | The variables the experiment records and the reactors recording each (`--all`: every variable) | `chibioctl record list` |
+| `record on\|off VAR` | Record a variable, or stop; prints the reactors it was applied on. A variable its controller declares recorded cannot be switched off (section 2.11a) | `chibioctl record on od.spread` |
 | `rescan` | Rescan the slots now (new devices get a process) | `chibioctl rescan` |
 | `time status` | Clock trust, NTP state, last confirmation | `chibioctl time status` |
 | `time confirm TIME` | Confirm the clock (section 6) | `chibioctl time confirm $(date +%s%3N)` |

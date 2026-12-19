@@ -193,6 +193,15 @@ runs, no output driven), `running`.
   `run/generation`, …); `idle`.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
+* **`var/<variable>/meta.record`** (design.md 7.14) is the user's override
+  of a variable's `record`: a key of the reactor's state like any other, so
+  it is committed, comes back in the resume chunks and is covered by `run`'s
+  completeness check. `set_value` takes a bool for it, and refuses `false`
+  where the variable's script declares `record: true` (`InvalidArgument`: a
+  declaration is never taken away), an unknown field (`InvalidArgument`) and
+  a variable the reactor does not have (`NotFound`). A key with `/meta.` in
+  it never carries metadata of its own and is never itself qualified, and
+  the datalogger never writes one as a history row.
 * **`set_value(key, value)`** sets any key, ignoring direction and owner
   (a debugging aid), except the actuator variables (`Raw`, `RawConfig`,
   `hw.*`: `InvalidArgument`, use `manual_set`, with session and dead-man
@@ -395,6 +404,7 @@ limit: a reactor's status and variables are read from the manager's
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |
+| `set_variable_meta(name: VarName, field: String, value: Value) -> Vec<DeviceId>` | DEFAULT | overrides one metadata field of a variable of the current experiment (design.md 7.14; `field` is `record` for now). Sends `set_value` of `var/<name>/meta.<field>` to every running member that has the variable and answers with those that took it — a reactor that refuses is **not** an error, and an empty list means every one of them refused (what a declared `record: true` does). `InvalidArgument` if no reactor has the variable at all. The reactor is the authority: the manager does not pre-judge a refusal |
 | `set_default(name: VarName, value: Option<Value>) -> ()` | DEFAULT | sets (`Some`) or removes (`None`, always accepted) the system default of a script setting (design.md 7.13) in `<root>/state/defaults.json` (temporary file, fsync, rename, fsync of the directory). `InvalidArgument` (nothing changes) unless some library script of that name declares the variable as `input` or `bidirectional` and the value fits every such declaration as a write would (type, `choices`, range, set-point cap). Running reactors are not affected; each reactor's next first start gets it |
 
 **Queries** (`control.json.sock`):

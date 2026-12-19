@@ -152,7 +152,7 @@ first start, as the user would: the installation's system defaults
 | `unit` | string | none | display unit (`"°C"`, `"s"`, `"OD"`); also used in range error messages |
 | `min`, `max` | number | none | inclusive range, numbers only; enforced on every write |
 | `direction` | `"input"`, `"output"` or `"bidirectional"` | `"output"` | who sets the variable, see above |
-| `record` | bool | `false` | the variable gets a history (section 5.4, "Recording") |
+| `record` | bool | `false` | the variable gets a history (section 5.4, "Recording"). The user can record a variable declared `false`, but never un-record one declared `true` (design.md 7.14) |
 | `persist` | bool | `true` | with `false` an output or bidirectional variable goes back to its default when its script is switched off, and an input after a restart of the reactor process (section 6) |
 | `role` | string | none | only `"temperature_setpoint"`: the variable must be a float, and its range and default are clamped into the set-point cap (0 to 65 °C, hard-coded). A write above the cap is rejected, from scripts and from the API alike |
 | `description` | string | none | a sentence for the UI |
@@ -882,9 +882,18 @@ whole reactor process dies in the meantime. This is what replaces
 Pass a string to `log`: `log(x)` with a *number* is Rhai's logarithm.
 `log*` are also allowed at the top level (without the event record).
 
-**Recording.** A variable's history comes only from its declaration:
-every variable with `record: true` (the temperatures, the recorded raw
-outputs, recorded exports) has one. There is no recording call.
+**Recording.** A variable's history comes from its declaration: every
+variable with `record: true` (the temperatures, the recorded raw outputs,
+recorded exports) has one. There is no recording call, and a script cannot
+change this while it runs.
+
+The user can record a variable a script did not declare, and stop recording
+one it declared `record: false`, while the experiment runs
+([design.md](design.md) 7.14, `chibioctl record`, the web UI's Variables
+tab). A script is not told and does not notice: whether a variable has a
+history is no part of its behaviour. What the user cannot do is take away a
+`record: true` the script declares — a script that records a variable keeps
+it recorded.
 
 * The runtime marks a consistent state after the effects of one or more
   handler runs, at the latest about a second after a change (a

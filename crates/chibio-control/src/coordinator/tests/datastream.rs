@@ -118,6 +118,9 @@ fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
     rig.flush();
     assert_eq!(values_of(&all_records(&rig, &c), "quiet.n"), [Value::Int(2), Value::Int(3)], "no rows once it is off");
     assert_eq!(db_state(&rig)["var/quiet.n"], PlainValue::Int(4), "it still has its value");
+    // An override that agrees with the declaration is no override: the key is
+    // gone, not left saying `false`, so the state holds only what was changed.
+    assert!(!db_state(&rig).contains_key(&key), "the override key is removed, not set to false");
 
     // What is refused.
     let kept = keys::meta(&keys::var(&VarName::new("quiet.kept").unwrap()), "record");

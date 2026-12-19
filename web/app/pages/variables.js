@@ -21,7 +21,13 @@ import { reactorName } from '../format.js';
 function readout(m, v) {
   if (v == null) return '';
   if (typeof v === 'boolean') return v ? 'yes' : 'no';
-  if (typeof v === 'number') return `${m?.precision != null ? v.toFixed(m.precision) : String(v)}${m?.unit ? ` ${m.unit}` : ''}`;
+  // `hw.*` and other variables without a `precision` would otherwise show a
+  // float as long as it is (0.1934999999999994): whole numbers as they are,
+  // the rest to three digits unless the metadata asks for another.
+  if (typeof v === 'number') {
+    const t = m?.precision != null ? v.toFixed(m.precision) : Number.isInteger(v) ? String(v) : v.toFixed(3);
+    return `${t}${m?.unit ? ` ${m.unit}` : ''}`;
+  }
   return String(v);
 }
 

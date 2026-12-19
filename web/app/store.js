@@ -125,6 +125,10 @@ function reactorOf(id) {
   for (const [k, v] of Object.entries(d.keys)) {
     if (!k.startsWith('var/')) continue;
     const n = k.slice(4);
+    // A variable's sub-keys are not the variable: `var/od.spread/meta.record`
+    // qualifies `var/od.spread` (design.md 7.14) and is read from the
+    // variable's own metadata, not listed beside it.
+    if (n.includes('/')) continue;
     vars[n] = { meta: varMeta(n, v.meta), value: v.value, updated: null };
   }
   return {

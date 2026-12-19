@@ -1154,7 +1154,10 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             })?;
         }
         ReactorCmd::Vars { all, prefix } => {
-            let vars = keys(ctx, &id, &format!("var/{}", prefix.unwrap_or_default()))?;
+            let mut vars = keys(ctx, &id, &format!("var/{}", prefix.unwrap_or_default()))?;
+            // A variable's sub-keys are not variables: `var/od.spread/meta.record`
+            // qualifies `var/od.spread` (design.md 7.14). `record list` shows them.
+            vars.retain(|v| keys::var_name(&v.key).is_some());
             ctx.print(&vars, || {
                 for v in &vars {
                     let m = v.meta.as_ref();
