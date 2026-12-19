@@ -352,9 +352,11 @@ fn outputs(be: &RealBackend, slots: &[Slot], heat: bool, pumps: bool, stir: bool
     Ok(())
 }
 
-/// ≤ 1 s pulses at 0.3 duty, IR read every 100 ms during the pulse, hard
-/// cut-off: IR > 35 °C, a rise > 1 °C in one pulse, a failed or implausible
-/// read. The heater is switched off after every pulse, on every error path.
+/// ≤ 1 s pulses at 0.3 duty, IR read every 100 ms during the pulse. No
+/// temperature limit (the HAL's cut-off is the only one); a rise > 1 °C
+/// within one pulse or a failed read still aborts, as neither can be real
+/// heating in under a second. The heater is switched off after every pulse,
+/// on every error path.
 fn heater_pulses(h: &mut RealSlot, st: &Stats) -> Result<()> {
     const DUTY: f64 = 0.3;
     let slot = h.slot();
