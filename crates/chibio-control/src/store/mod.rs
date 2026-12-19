@@ -58,9 +58,9 @@ use chibio_api::vars::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Writer<'a> {
     /// A script (by name): may write what it owns (raw variables of owned
-    /// namespaces, its own exports).
+    /// namespaces, its own variables).
     Script(&'a str),
-    /// The API / UI (`ReactorControl::set_value`): exports, options and
+    /// The API / UI (`ReactorControl::set_value`): variables, options and
     /// calibration. Raw variables are rejected (`ReadOnly`, pointing to
     /// `manual_set`).
     Api,
@@ -324,7 +324,7 @@ impl Store {
         g.version = chibio_api::stream::next_version();
     }
 
-    /// Removes every variable of namespace `ns` (a script's exports at the end
+    /// Removes every variable of namespace `ns` (a script's variables at the end
     /// of a run). The device's namespace cannot be removed.
     pub fn remove_namespace(&self, ns: &str) -> ControlResult<()> {
         if ns == DEVICE_NAMESPACE {

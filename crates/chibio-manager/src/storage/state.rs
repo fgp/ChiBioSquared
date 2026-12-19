@@ -67,7 +67,7 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
                 Some(d) => (
                     Some(d.title.clone()),
                     Some(d.description.clone()),
-                    d.exports.iter().filter(|m| m.kind != VarKind::Event).cloned().collect(),
+                    d.variables.iter().filter(|m| m.kind != VarKind::Event).cloned().collect(),
                 ),
                 None => (None, None, Vec::new()),
             };

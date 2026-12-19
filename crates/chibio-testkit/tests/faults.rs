@@ -516,7 +516,7 @@ scenarios! {
         6.0);
 
     // S6: saturated / stuck / garbage / dark / dirty (scaled) spectrometer.
-    // Finite exports, pump1 inside [0, 5] (the bound), never a failed
+    // Finite variables, pump1 inside [0, 5] (the bound), never a failed
     // script.
     s6_spectrum_saturated => recovers(
         faulty("s6-saturated", spectrum(Spf::Saturated), 3.0).at(mins(AT), always(no_script_failed())),

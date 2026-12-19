@@ -314,7 +314,7 @@ pub fn script_info() -> ScriptInfo {
         standard: true,
         needs: vec!["od_calibration".into()],
         owns: vec!["stir".into(), "pump1".into()],
-        exports: vec![opt.clone(), VarMeta { kind: VarKind::Output, name: vn("cycle.od"), choices: Vec::new(), ..opt }],
+        variables: vec![opt.clone(), VarMeta { kind: VarKind::Output, name: vn("cycle.od"), choices: Vec::new(), ..opt }],
         error: None,
     }
 }
@@ -343,7 +343,7 @@ pub fn script_statuses() -> Vec<ScriptStatus> {
         state,
         sha256: "ab".repeat(32),
         owns: vec!["heater".into()],
-        exports: vec![vn("thermostat.error"), vn("thermostat.target")],
+        variables: vec![vn("thermostat.error"), vn("thermostat.target")],
         timers: vec![
             TimerStatus { handler: "on_timer".into(), period_s: Some(2.5), next_due_exp_s: 10.0 },
             TimerStatus { handler: "once".into(), period_s: None, next_due_exp_s: 11.5 },

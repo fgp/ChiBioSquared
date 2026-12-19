@@ -194,7 +194,7 @@ fn resume_restores_both_maps() {
         .start(StartOptions { t_exp: 25.0, restore: Some(snap), paused: false })
         .unwrap();
     h.settle();
-    // The exports are back before the next run, also the one with `persist: false`.
+    // The variables are back before the next run, also the one with `persist: false`.
     assert_eq!((h.f("m.shown"), h.f("m.kept")), (3.0, 3.0));
     h.adv(6.0); // the next run is due at 30
     let st = h.state("m");

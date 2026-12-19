@@ -582,7 +582,7 @@ fn th8_overtemperature_trip_locks_the_heater_and_heating_resumes_after_it_clears
 // The in-process rig restarts the coordinator instantly (no downtime), so this
 // covers the state handling: `persist` AND `state` survive a restart
 // (controlscripts.md §6: "`state` is not lost at a restart"; the plan row's
-// "state resets" does not hold), the exports are restored, also
+// "state resets" does not hold), the variables are restored, also
 // those with `persist: false`, and the first run after the restart reads afresh. Downtimes
 // of 10 s / 10 min / 2 h and the clock trust are T2/T3 matters (not covered).
 

@@ -71,7 +71,7 @@ pub struct RestoreData {
     /// Per script and handler: experiment time of its last run (of inactive
     /// scripts too: `info.first` / `info.dt` survive a re-activation).
     pub last_runs: BTreeMap<String, BTreeMap<String, f64>>,
-    /// Variable values to restore (the scripts' exports, desired
+    /// Variable values to restore (the scripts' variables, desired
     /// outputs), written after ownership is taken. Unknown / invalid ones are
     /// skipped with a warning.
     pub values: BTreeMap<VarName, Value>,
@@ -398,7 +398,7 @@ impl ScriptHost {
     /// `add_script`): compiled with the run's namespaces (the other scripts
     /// see its namespace from now on, as if it had been there at the
     /// start), checked with the others as at `start` (`on(updated(..))`
-    /// and `own()` of unknown variables), its exports declared, and a slot
+    /// and `own()` of unknown variables), its variables declared, and a slot
     /// added, **inactive** (its `state` at the defaults, no thread, no
     /// ownership). Nothing else changes: the other scripts go on. Only
     /// while running (`InvalidState`); a name loaded already is refused
@@ -469,7 +469,7 @@ impl ScriptHost {
     }
 
     /// Starts the host: the reactor has joined the experiment. The top levels
-    /// run again; exports are declared in the store; `state` and
+    /// run again; variables are declared in the store; `state` and
     /// last-run history are restored; every script is **inactive** (no
     /// thread, no ownership) except those in `restore.active`, which are
     /// re-activated at once, without `lifecycle("check")` and
@@ -801,7 +801,7 @@ impl ScriptHost {
     /// `lifecycle("check")` runs first (nothing changes if it throws), then
     /// ownership is taken (`ResourceBusy` naming the owner, `manual`
     /// yields), then the script's thread starts with fresh timers (`every`
-    /// handlers due at once; `state` and exports carry over) and runs
+    /// handlers due at once; `state` and variables carry over) and runs
     /// `lifecycle("enabled")`, which this waits for: an error in it refuses
     /// the switch-on (its effects are discarded as for any failed run, the
     /// resources released). Then a `script_activated` record is written;
@@ -877,7 +877,7 @@ impl ScriptHost {
     /// Switches a script off: the stop flag ends a running handler,
     /// pending one-shots and queued events are dropped (at the next
     /// activation the timers start afresh), its resources are released
-    /// (outputs go safe), its `state` and exports are kept. Never waits for
+    /// (outputs go safe), its `state` and variables are kept. Never waits for
     /// the script's thread. Returns whether it was active (idempotent). `by`
     /// is the record's `by` (`user`, `experiment_end`).
     pub fn deactivate(&self, name: &str, by: &str) -> ControlResult<bool> {
@@ -1043,7 +1043,7 @@ impl ScriptHost {
                     state: ScriptState::Loaded,
                     sha256: i.sha256.clone(),
                     owns: i.decl.owns.clone(),
-                    exports: exports_of(&i.decl),
+                    variables: exports_of(&i.decl),
                     timers: Vec::new(),
                     last_run: None,
                     last_error: None,
@@ -1061,7 +1061,7 @@ impl ScriptHost {
                     state: st.state.clone(),
                     sha256: s.info.sha256.clone(),
                     owns: s.info.decl.owns.clone(),
-                    exports: exports_of(&s.info.decl),
+                    variables: exports_of(&s.info.decl),
                     timers,
                     last_run: st.last_run.clone(),
                     last_error: st.last_error.clone(),
@@ -1269,7 +1269,7 @@ fn build_timers(c: &Compiled, saved: Option<&Vec<TimerState>>, now: f64) -> Time
 /// ownership is released (outputs go safe), pending one-shots, queued events,
 /// the completions of in-flight timed actions and the results of measurements
 /// are dropped. `state` and
-/// exports stay. Never waits for the script thread. Returns whether the
+/// variables stay. Never waits for the script thread. Returns whether the
 /// script was active.
 /// `kind`: transactional when a handler run switches its script off
 /// (`deactivate()`: part of that run's state change, committed with its

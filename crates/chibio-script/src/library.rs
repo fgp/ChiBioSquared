@@ -250,7 +250,7 @@ impl ScriptLibrary {
             standard: false,
             needs: Vec::new(),
             owns: Vec::new(),
-            exports: Vec::new(),
+            variables: Vec::new(),
             error: None,
         };
         let loaded = std::fs::read_to_string(full)
@@ -264,7 +264,7 @@ impl ScriptLibrary {
                 info.standard = d.standard;
                 info.needs = d.needs;
                 info.owns = d.owns;
-                info.exports = d.vars;
+                info.variables = d.vars;
             }
             Err(e) => info.error = Some(e),
         }
@@ -283,7 +283,7 @@ pub fn undescribed(_root: &Path, _path: &str) -> ScriptInfo {
         standard: false,
         needs: Vec::new(),
         owns: Vec::new(),
-        exports: Vec::new(),
+        variables: Vec::new(),
         error: Some("not described (test)".into()),
     }
 }
@@ -366,13 +366,13 @@ mod tests {
 
         // Every declared variable carries the presentation the UI needs.
         for (_, i) in &infos {
-            for m in &i.exports {
+            for m in &i.variables {
                 assert!(m.label.is_some() && m.group.is_some(), "{}: label/group missing", m.name);
             }
         }
         let var = |s: &str, v: &str| {
             let n = format!("{s}.{v}");
-            get(s).exports.iter().find(|m| m.name.as_str() == n).unwrap().clone()
+            get(s).variables.iter().find(|m| m.name.as_str() == n).unwrap().clone()
         };
         let led = var("legacy_control", "light_led");
         assert_eq!(led.ty, VarType::String);
@@ -383,7 +383,7 @@ mod tests {
         assert!(var("chemostat", "pump1_rate").writable);
         // Every string setting of the standard scripts with a fixed vocabulary has choices.
         for (_, i) in &infos {
-            for m in i.exports.iter().filter(|m| m.writable && m.ty == VarType::String) {
+            for m in i.variables.iter().filter(|m| m.writable && m.ty == VarType::String) {
                 assert!(!m.choices.is_empty(), "{} has no choices", m.name);
             }
         }

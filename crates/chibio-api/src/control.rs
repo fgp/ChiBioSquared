@@ -239,7 +239,7 @@ pub enum ScriptState {
     /// runtime is stopped).
     Loaded,
     /// Joined, but the script is switched off: it holds no resources, runs
-    /// no handlers and receives no events. Its `persist` and exports are kept.
+    /// no handlers and receives no events. Its `persist` and variables are kept.
     Inactive,
     /// Active and waiting for its next event.
     Idle,
@@ -268,7 +268,7 @@ pub struct ScriptStatus {
     /// Raw resource namespaces it owns (`own([...])`).
     pub owns: Vec<String>,
     /// Its variables and events, in declaration order.
-    pub exports: Vec<VarName>,
+    pub variables: Vec<VarName>,
     pub timers: Vec<TimerStatus>,
     pub last_run: Option<HandlerRun>,
     /// Diagnostic only: set while the script's last run failed (also a run
@@ -293,7 +293,7 @@ pub struct ScriptStatus {
 /// against the SHA-256 the experiment database recorded at the copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptSpec {
-    /// Script name = namespace of its exports; `[a-z][a-z0-9_]*`, not a
+    /// Script name = namespace of its variables; `[a-z][a-z0-9_]*`, not a
     /// reserved namespace.
     pub name: String,
     /// Path under `<experiment>/scripts/`.
@@ -348,7 +348,7 @@ pub struct ScriptInfo {
     /// Raw resource namespaces it owns (`own([...])`).
     pub owns: Vec<String>,
     /// Its variables and events, in declaration order, with full metadata.
-    pub exports: Vec<VarMeta>,
+    pub variables: Vec<VarMeta>,
     /// Set if the file could not be loaded (the other fields besides
     /// `title` are then empty); the message names the problem.
     #[serde(default)]
@@ -784,7 +784,7 @@ pub trait ReactorControl: Send + Sync {
     /// SHA-256 as at the join; the script is checked with the running set as
     /// at the join (a name already attached, a missing `needs`, `own()` and
     /// `on(updated(..))` of unknown variables: `Script` or
-    /// `InvalidArgument`), compiled, its exports declared. It starts
+    /// `InvalidArgument`), compiled, its variables declared. It starts
     /// **inactive**; nothing else changes: the other scripts go on as they
     /// are. Then `run/config/<name>` is published (later resumes include
     /// the script), a `script_added` event, and a commit checkpoint.
@@ -805,7 +805,7 @@ pub trait ReactorControl: Send + Sync {
 
     /// Switches a script off: its handler is interrupted, one-shots
     /// and queued events dropped, its resources released (outputs go safe);
-    /// `state` and exports are kept. Accepted while running, also while
+    /// `state` and variables are kept. Accepted while running, also while
     /// paused. Idempotent.
     fn deactivate_script(&self, name: &str) -> ControlResult<()>;
 

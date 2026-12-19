@@ -56,7 +56,7 @@ CREATE TABLE members (
 -- Paths and hashes only: the database holds no script source (user,
 -- 2026-12-15); the hash lets a reactor refuse a copy that was altered.
 -- The declarations of each copied file, loaded at the creation: `info` the
--- JSON ScriptInfo (title, description, standard, needs, owns, exports), or
+-- JSON ScriptInfo (title, description, standard, needs, owns, variables), or
 -- `error` the reason it does not load.
 CREATE TABLE scripts (
   path TEXT PRIMARY KEY,

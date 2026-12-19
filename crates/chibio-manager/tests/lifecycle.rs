@@ -962,7 +962,7 @@ fn add_script_goes_to_the_running_member() {
 }
 
 /// System defaults of script settings (design.md 7.13): `set_default`
-/// accepts only `input` and `bidirectional` exports of a library script
+/// accepts only `input` and `bidirectional` variables of a library script
 /// with a fitting value and keeps them in `state/defaults.json`;
 /// a first start writes the defaults of the member's scripts as
 /// `set_value`s before the join is confirmed; a resume writes none.

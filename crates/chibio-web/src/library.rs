@@ -19,7 +19,7 @@ pub struct LibraryScript {
     pub standard: bool,
     pub needs: Vec<String>,
     pub owns: Vec<String>,
-    pub exports: Vec<VarMeta>,
+    pub variables: Vec<VarMeta>,
     pub error: Option<String>,
 }
 
@@ -36,7 +36,7 @@ pub async fn listing(backend: &Backend) -> ControlResult<Vec<LibraryScript>> {
             standard: s.info.standard,
             needs: s.info.needs,
             owns: s.info.owns,
-            exports: s.info.exports,
+            variables: s.info.variables,
             error: s.info.error,
         })
         .collect())
@@ -58,7 +58,7 @@ pub async fn experiment_listing(backend: &Backend, folder: &str) -> ControlResul
             standard: f.info.standard,
             needs: f.info.needs,
             owns: f.info.owns,
-            exports: f.info.exports,
+            variables: f.info.variables,
             error: f.info.error,
         })
         .collect())
@@ -83,7 +83,7 @@ pub async fn defaults(backend: &Backend) -> ControlResult<Vec<DefaultRow>> {
     let sup = backend.sup().await?;
     let mut rows: Vec<DefaultRow> = Vec::new();
     for s in sup.scripts().await? {
-        for meta in s.info.exports {
+        for meta in s.info.variables {
             if matches!(meta.kind, VarKind::Input | VarKind::Bidirectional) && !rows.iter().any(|r| r.meta.name == meta.name) {
                 rows.push(DefaultRow { script: s.name.clone(), title: s.info.title.clone(), meta, value: None });
             }

@@ -2,7 +2,7 @@
 // (`ControllerTabs`, placed by pages/reactor.js; the selected one is
 // in the URL: #/reactor/<id>/controllers/<script>), and the panel of the selected
 // script with an on/off switch and its settings. Settings are options / writable
-// exports of the script, written with PUT /variables/{name}; the backend
+// controller variables of the script, written with PUT /variables/{name}; the backend
 // accepts changes while a script is on or off, so they are allowed anytime
 // (a running script picks them up at its next run).
 // "Add controller" adds a script of the experiment's copy of the library to
@@ -80,7 +80,7 @@ function readout(m, v) {
 function groupsOf(r, s, advanced, lib) {
   const out = [];
   // Declaration order comes from the library listing; the variable snapshot is sorted by name.
-  const order = (lib?.exports || []).map((m) => m.name);
+  const order = (lib?.variables || []).map((m) => m.name);
   const at = (n) => (order.includes(n) ? order.indexOf(n) : order.length);
   const metas = Object.values(r.vars || {}).map((x) => x.meta).sort((a, b) => at(a.name) - at(b.name));
   for (const m of metas) {

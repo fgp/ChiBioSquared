@@ -1,7 +1,7 @@
 //! System defaults of script settings (design.md 7.13): one value per
 //! variable name (`chemostat.flow`), kept in `<root>/state/defaults.json`
 //! and set in each reactor at its first start in an experiment, as a user's
-//! writes ([`crate::lifecycle`]). Only `input` and `bidirectional` exports of
+//! writes ([`crate::lifecycle`]). Only `input` and `bidirectional` variables of
 //! a library script may have one.
 
 use std::collections::BTreeMap;
@@ -104,7 +104,7 @@ pub fn check(library: &ScriptLibrary, name: &VarName, value: Value) -> Result<Va
     if infos.is_empty() {
         return Err(format!("{name}: there is no script {script} in the library"));
     }
-    let decls: Vec<&VarMeta> = infos.iter().flat_map(|i| i.exports.iter()).filter(|m| &m.name == name).collect();
+    let decls: Vec<&VarMeta> = infos.iter().flat_map(|i| i.variables.iter()).filter(|m| &m.name == name).collect();
     if decls.is_empty() {
         return Err(format!("{name}: the script {script} declares no such variable"));
     }

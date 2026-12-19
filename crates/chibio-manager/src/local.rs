@@ -119,7 +119,7 @@ fn failed_info(title: &str, error: String) -> ScriptInfo {
         standard: false,
         needs: Vec::new(),
         owns: Vec::new(),
-        exports: Vec::new(),
+        variables: Vec::new(),
         error: Some(error),
     }
 }

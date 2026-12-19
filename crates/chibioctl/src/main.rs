@@ -911,7 +911,7 @@ fn defaults(ctx: &Ctx, cmd: DefaultsCmd) -> Result<()> {
         DefaultsCmd::List { all } => {
             let mut rows: Vec<DefaultRow> = Vec::new();
             for s in sup.scripts()? {
-                for m in s.info.exports {
+                for m in s.info.variables {
                     if matches!(m.kind, VarKind::Input | VarKind::Bidirectional) && !rows.iter().any(|r| r.name == m.name) {
                         let value = sup.get_default(m.name.clone())?;
                         if all || value.is_some() {

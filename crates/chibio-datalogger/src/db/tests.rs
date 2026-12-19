@@ -44,7 +44,7 @@ pub(crate) fn script_files() -> Vec<ScriptFile> {
         standard: false,
         needs: vec!["od".into()],
         owns: vec!["stir".into()],
-        exports: Vec::new(),
+        variables: Vec::new(),
         error: None,
     };
     vec![

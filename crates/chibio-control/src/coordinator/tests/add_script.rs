@@ -41,7 +41,7 @@ fn add(c: &Coordinator, row: ScriptRow) -> Result<(), ControlError> {
 
 /// Added while `probe` runs: `probe` goes on exactly on its schedule (no
 /// run more or less, still on, still owning nothing new), the new script is
-/// there, off, with its exports at their defaults; switched on, it runs and
+/// there, off, with its variables at their defaults; switched on, it runs and
 /// sees `probe`'s variables. The change is in the run configuration
 /// (`run/config/counter`) and recorded (`script_added`).
 #[test]
@@ -56,7 +56,7 @@ fn adding_a_script_while_others_run_does_not_disturb_them() {
     rig.settle();
     assert_eq!(state_of(&c, "counter"), Some(ScriptState::Inactive));
     assert!(matches!(state_of(&c, "probe"), Some(ScriptState::Idle | ScriptState::InHandler { .. })));
-    assert_eq!(k(&c), 0, "its exports at their defaults");
+    assert_eq!(k(&c), 0, "its variables at their defaults");
     assert_eq!(c.host().active_scripts(), vec!["probe".to_string()]);
     // `probe` keeps its schedule (due at 180 s).
     rig.run_for(25.0);
@@ -114,7 +114,7 @@ fn an_added_script_survives_a_crash() {
     active.sort();
     assert_eq!(active, vec!["counter".to_string(), "probe".to_string()]);
     assert_eq!(state_of(&c, "light"), Some(ScriptState::Inactive));
-    assert_eq!(k(&c), 3, "its exports restored");
+    assert_eq!(k(&c), 3, "its variables restored");
     rig.run_for(30.0);
     assert_eq!(k(&c), 4, "and it goes on");
     // A second resume (the keys survived the first).

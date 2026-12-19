@@ -328,7 +328,7 @@ chibio_cq::supervisor_methods!(
         }
         local {
             /// Sets (`Some`) or removes (`None`) the system default of a
-            /// script setting; only `input` and `bidirectional` exports of
+            /// script setting; only `input` and `bidirectional` variables of
             /// a library script (`InvalidArgument` else).
             set_default(name: VarName, value: Option<Value>) -> () [Local, always, DEFAULT]
         }

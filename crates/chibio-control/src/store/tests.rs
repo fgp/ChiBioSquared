@@ -27,7 +27,7 @@ fn script(s: &str) -> Owner {
     Owner::Script(s.into())
 }
 
-fn export(name: &str, ty: VarType, default: Value, owner: &str) -> VarMeta {
+fn var_meta(name: &str, ty: VarType, default: Value, owner: &str) -> VarMeta {
     VarMeta {
         name: VarName::new(name).unwrap(),
         kind: VarKind::Bidirectional,
@@ -61,7 +61,7 @@ fn target(max: Option<f64>) -> VarMeta {
         max,
         role: Some(VarRole::TemperatureSetpoint),
         unit: Some("°C".into()),
-        ..export(
+        ..var_meta(
             "thermostat.target",
             VarType::Float,
             Value::Float(30.0),
@@ -112,7 +112,7 @@ fn type_coercion_and_range() {
         Err(ControlError::UnknownVariable { .. })
     ));
     // float -> int only when integral
-    s.declare(export("cycle.n", VarType::Int, Value::Int(0), "cycle"))
+    s.declare(var_meta("cycle.n", VarType::Int, Value::Int(0), "cycle"))
         .unwrap();
     assert_eq!(
         s.write("cycle.n", Value::Float(3.0), Writer::Script("cycle"))
@@ -130,7 +130,7 @@ fn type_coercion_and_range() {
 #[test]
 fn writer_permissions() {
     let s = std_store();
-    s.declare(export(
+    s.declare(var_meta(
         "cycle.x",
         VarType::Float,
         Value::Float(0.0),
@@ -139,13 +139,13 @@ fn writer_permissions() {
     .unwrap();
     s.declare(VarMeta {
         kind: VarKind::Input,
-        ..export("cycle.opt", VarType::Float, Value::Float(1.0), "cycle")
+        ..var_meta("cycle.opt", VarType::Float, Value::Float(1.0), "cycle")
     })
     .unwrap();
     s.declare(VarMeta {
         kind: VarKind::Output,
         writable: false,
-        ..export("cycle.hidden", VarType::Float, Value::Float(1.0), "cycle")
+        ..var_meta("cycle.hidden", VarType::Float, Value::Float(1.0), "cycle")
     })
     .unwrap();
     s.write("cycle.x", Value::Float(2.0), Writer::Script("other")).unwrap();
@@ -351,7 +351,7 @@ fn setpoint_cap_is_enforced_regardless_of_declaration() {
 fn declare_validation() {
     let s = std_store();
     assert!(
-        s.declare(export(
+        s.declare(var_meta(
             "hw.heater.duty",
             VarType::Float,
             Value::Float(0.0),
@@ -361,7 +361,7 @@ fn declare_validation() {
         "duplicate"
     );
     assert!(
-        s.declare(export("a.b", VarType::Float, Value::from("s"), "a"))
+        s.declare(var_meta("a.b", VarType::Float, Value::from("s"), "a"))
             .is_err(),
         "bad default type"
     );
@@ -369,14 +369,14 @@ fn declare_validation() {
         s.declare(VarMeta {
             min: Some(2.0),
             max: Some(1.0),
-            ..export("a.c", VarType::Float, Value::Float(1.5), "a")
+            ..var_meta("a.c", VarType::Float, Value::Float(1.5), "a")
         })
         .is_err()
     );
     assert!(
         s.declare(VarMeta {
             max: Some(1.0),
-            ..export("a.d", VarType::Float, Value::Float(5.0), "a")
+            ..var_meta("a.d", VarType::Float, Value::Float(5.0), "a")
         })
         .is_err(),
         "default out of range"
@@ -384,13 +384,13 @@ fn declare_validation() {
     // Atomic: nothing declared when one fails.
     assert!(
         s.declare_many(vec![
-            export("a.e", VarType::Float, Value::Float(0.0), "a"),
-            export("a.e", VarType::Float, Value::Float(0.0), "a")
+            var_meta("a.e", VarType::Float, Value::Float(0.0), "a"),
+            var_meta("a.e", VarType::Float, Value::Float(0.0), "a")
         ])
         .is_err()
     );
     assert!(!s.contains("a.e"));
-    s.declare(export("a.f", VarType::Float, Value::Int(2), "a"))
+    s.declare(var_meta("a.f", VarType::Float, Value::Int(2), "a"))
         .unwrap();
     assert_eq!(s.get("a.f").unwrap(), Value::Float(2.0));
     assert!(s.remove_namespace("hw").is_err());
@@ -431,9 +431,9 @@ fn snapshots_are_consistent_and_versioned() {
 #[test]
 fn concurrent_readers_and_writers() {
     let s = std_store();
-    s.declare(export("t.a", VarType::Int, Value::Int(0), "t"))
+    s.declare(var_meta("t.a", VarType::Int, Value::Int(0), "t"))
         .unwrap();
-    s.declare(export("t.b", VarType::Int, Value::Int(0), "t"))
+    s.declare(var_meta("t.b", VarType::Int, Value::Int(0), "t"))
         .unwrap();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let readers: Vec<_> = (0..4)
@@ -506,7 +506,7 @@ fn change_hooks() {
 #[test]
 fn a_script_can_own_a_variable_of_another_one() {
     let s = std_store();
-    s.declare(export("chemostat.rate", VarType::Float, Value::Float(0.0), "chemostat")).unwrap();
+    s.declare(var_meta("chemostat.rate", VarType::Float, Value::Float(0.0), "chemostat")).unwrap();
     let write = |x: f64, w: Writer<'_>| s.write("chemostat.rate", Value::Float(x), w);
     write(1.0, Writer::Api).unwrap();
     write(2.0, Writer::Script("turbidostat")).unwrap(); // free: anybody may write it
@@ -557,7 +557,7 @@ fn choices_and_readable_messages() {
     let s = std_store();
     s.declare(VarMeta {
         choices: vec![Value::from("a"), Value::from("b")],
-        ..export("cycle.mode", VarType::String, Value::from("a"), "cycle")
+        ..var_meta("cycle.mode", VarType::String, Value::from("a"), "cycle")
     })
     .unwrap();
     assert_eq!(s.write("cycle.mode", Value::from("b"), Writer::Api).unwrap(), Value::from("b"));
@@ -572,21 +572,21 @@ fn choices_and_readable_messages() {
     assert!(
         s.declare(VarMeta {
             choices: vec![Value::from("a")],
-            ..export("cycle.m2", VarType::String, Value::from("z"), "cycle")
+            ..var_meta("cycle.m2", VarType::String, Value::from("z"), "cycle")
         })
         .is_err()
     );
     assert!(
         s.declare(VarMeta {
             choices: vec![Value::Bool(true)],
-            ..export("cycle.m3", VarType::Bool, Value::Bool(true), "cycle")
+            ..var_meta("cycle.m3", VarType::Bool, Value::Bool(true), "cycle")
         })
         .is_err()
     );
     assert!(
         s.declare(VarMeta {
             choices: vec![Value::Int(1)],
-            ..export("cycle.m4", VarType::String, Value::from("a"), "cycle")
+            ..var_meta("cycle.m4", VarType::String, Value::from("a"), "cycle")
         })
         .is_err()
     );
@@ -596,14 +596,14 @@ fn choices_and_readable_messages() {
         unit: Some("s".into()),
         min: Some(6.0),
         max: Some(3600.0),
-        ..export("cycle.interval_s", VarType::Float, Value::Float(30.0), "cycle")
+        ..var_meta("cycle.interval_s", VarType::Float, Value::Float(30.0), "cycle")
     })
     .unwrap();
     let e = s.write("cycle.interval_s", Value::Float(2.0), Writer::Api).unwrap_err();
     assert_eq!(e.to_string(), "cycle.interval_s must be between 6 and 3600 s");
     s.declare(VarMeta {
         min: Some(0.0),
-        ..export("cycle.floor", VarType::Float, Value::Float(1.0), "cycle")
+        ..var_meta("cycle.floor", VarType::Float, Value::Float(1.0), "cycle")
     })
     .unwrap();
     let e = s.write("cycle.floor", Value::Float(-1.0), Writer::Api).unwrap_err();
