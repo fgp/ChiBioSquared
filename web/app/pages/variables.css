@@ -1,0 +1,22 @@
+/* The Variables tab (docs/design.md 7.14). */
+.vt-note { max-width: 60em; }
+.vt-wrap { overflow-x: auto; }
+.vt-table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+.vt-table th, .vt-table td { padding: 0.2rem 0.5rem; text-align: left; white-space: nowrap; }
+.vt-table thead th { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+.vt-table tbody tr:nth-child(even) { background: var(--bg-alt, rgba(127, 127, 127, 0.06)); }
+.vt-ns { color: var(--muted); }
+.vt-var { font-weight: 500; }
+.vt-label { color: var(--muted); max-width: 18em; overflow: hidden; text-overflow: ellipsis; }
+.vt-val { text-align: right; font-variant-numeric: tabular-nums; }
+.vt-tape { white-space: nowrap; }
+.vt-btn {
+  border: 1px solid var(--line); background: transparent; color: inherit;
+  border-radius: 3px; cursor: pointer; line-height: 1; padding: 0.1rem 0.35rem; font-size: 0.8rem;
+}
+.vt-btn:hover:not(:disabled) { background: var(--line); }
+.vt-btn:disabled { opacity: 0.4; cursor: default; }
+.vt-dot {
+  display: inline-block; width: 0.5em; height: 0.5em; border-radius: 50%;
+  background: var(--bad, #d33); margin-right: 0.4em; vertical-align: 0.1em;
+}

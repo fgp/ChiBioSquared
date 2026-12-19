@@ -33,6 +33,7 @@
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
 //! | `GET  /defaults` | the settings of the library's scripts with their system defaults ([`crate::library::defaults`]: manager `scripts`, `get_default`) |
 //! | `PUT  /defaults/{name}` `{"value": v or null}` | manager `set_default` (`null` removes it) |
+//! | `PUT  /variables/{name}/meta/{field}` `{"value": v}` | manager `set_variable_meta`; answers with the reactors it was applied on (7.14) |
 //! | `GET  /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | manager `logs` (a `LogQuery`; `wait_ms` its `max_wait`, then on a connection of its own) |
 //!
 //! `{folder}` may be `current`. Errors: see [`crate::error`].
@@ -79,6 +80,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/reactors/{id}/restart", post(restart))
         .route("/reactors/{id}/reset_fault", post(reset_fault))
         .route("/reactors/{id}/reset_heater_lock", post(reset_heater_lock))
+        .route("/variables/{name}/meta/{field}", put(set_variable_meta))
         .route("/defaults", get(list_defaults))
         .route("/defaults/{name}", put(set_default))
         .route("/logs", get(logs))
@@ -393,6 +395,21 @@ async fn release_manual(
     let r = s.backend.reactor_urgent(&device).await?;
     r.release_manual(device, session, resource).await?;
     Ok(ok())
+}
+
+/// Overrides one metadata field of a variable of the current experiment
+/// (design.md 7.14). Answers with the reactors it was applied on: a reactor
+/// that refuses is not an error, and an empty list means every one of them
+/// did. The Variables page shows the result from the live view, not from
+/// this answer.
+async fn set_variable_meta(
+    State(s): S,
+    Path((name, field)): Path<(String, String)>,
+    Json(b): Json<SetDefault>,
+) -> ApiResult<Json<Vec<chibio_api::ids::DeviceId>>> {
+    let name = VarName::new(&name).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let value = b.value.ok_or_else(|| ApiError::bad_request("a value is expected".to_string()))?;
+    Ok(Json(s.backend.sup().await?.set_variable_meta(name, field, value).await?))
 }
 
 /// The library is the same for every reactor; the device only has to be a

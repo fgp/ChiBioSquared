@@ -55,8 +55,8 @@ use chibio_api::control::{
     QueryResult, ReactorControl, RecordFilter, RecordPage, RecordQuery, RunConfig, ScriptSpec,
 };
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
-use chibio_api::stream::{Entry, PlainValue};
-use chibio_api::vars::{VarKind, VarName};
+use chibio_api::stream::{Entry, PlainValue, keys};
+use chibio_api::vars::{Value, VarKind, VarName};
 use chibio_api::watch::{WatchCursor, WatchFilter, WatchItem, WatchReply};
 use chibio_manager::api::{ControlClient, HalClient, ReactorsClient};
 use chibio_manager::facade::DeviceReactor;
@@ -151,6 +151,13 @@ enum Cmd {
     Script {
         #[command(subcommand)]
         cmd: ScriptCmd,
+    },
+    /// Recording of variables beyond what the scripts declare: a recorded
+    /// variable gets a history, which the plots and the CSV export read
+    /// (design.md 7.14; without a subcommand: `list`).
+    Record {
+        #[command(subcommand)]
+        cmd: Option<RecordCmd>,
     },
     /// System defaults of script settings: set in each reactor when it
     /// starts in a new experiment, as if the user had set them (without a
@@ -475,6 +482,34 @@ enum FaultCmd {
 }
 
 #[derive(Subcommand)]
+enum RecordCmd {
+    /// The current experiment's variables and the reactors recording each;
+    /// with `--all` those no reactor records as well.
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Record a variable (`od.spread`) on every reactor of the experiment
+    /// that has it. Prints the reactors it was applied on; none means every
+    /// reactor refused.
+    On { name: String },
+    /// Stop recording it. Refused by a reactor whose script declares
+    /// `record: true`: a declaration is never taken away.
+    Off { name: String },
+}
+
+/// One variable in `record list`.
+#[derive(serde::Serialize)]
+struct RecordRow {
+    name: VarName,
+    label: Option<String>,
+    /// The reactors that record it.
+    recorded_by: Vec<DeviceId>,
+    /// Every reactor that has it.
+    on: Vec<DeviceId>,
+}
+
+#[derive(Subcommand)]
 enum DefaultsCmd {
     /// The settings of the library's scripts that have a system default;
     /// with `--all` every setting (inputs and bidirectional variables).
@@ -788,6 +823,7 @@ fn run(cli: Cli) -> Result<bool> {
             }
         },
         Cmd::Watch { device, prefix, once } => watch(&ctx, device, prefix, once)?,
+        Cmd::Record { cmd } => record(&ctx, cmd.unwrap_or(RecordCmd::List { all: false }))?,
         Cmd::Defaults { cmd } => defaults(&ctx, cmd.unwrap_or(DefaultsCmd::List { all: false }))?,
         Cmd::Script { cmd: ScriptCmd::Test { args } } => {
             let exe = stack_program("chibio-script-test")?;
@@ -796,6 +832,74 @@ fn run(cli: Cli) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// `chibioctl record ...` (design.md 7.14): the manager's
+/// `set_variable_meta`; `list` reads the live view, where a variable's
+/// `record` is what the reactor actually applies, declaration and override
+/// together.
+fn record(ctx: &Ctx, cmd: RecordCmd) -> Result<()> {
+    let sup = ctx.sup()?;
+    let var = |n: &str| VarName::new(n).map_err(|e| anyhow!("{n:?}: {e}"));
+    match cmd {
+        RecordCmd::List { all } => {
+            let devices: Vec<DeviceId> =
+                sup.experiment_state(None)?.reactors.into_iter().map(|r| r.device).collect();
+            let mut rows: Vec<RecordRow> = Vec::new();
+            for d in &devices {
+                for e in sup.state(Some(d.clone()), keys::VAR.to_string())? {
+                    let (Some(n), Some(meta)) = (keys::var_name(&e.key), e.meta.as_ref()) else { continue };
+                    let Ok(name) = VarName::new(n) else { continue };
+                    let row = match rows.iter_mut().find(|r| r.name == name) {
+                        Some(r) => r,
+                        None => {
+                            rows.push(RecordRow { name, label: meta.label.clone(), recorded_by: Vec::new(), on: Vec::new() });
+                            rows.last_mut().expect("just pushed")
+                        }
+                    };
+                    row.on.push(d.clone());
+                    if meta.record {
+                        row.recorded_by.push(d.clone());
+                    }
+                }
+            }
+            if !all {
+                rows.retain(|r| !r.recorded_by.is_empty());
+            }
+            ctx.print(&rows, || {
+                if rows.is_empty() {
+                    println!("nothing is recorded (`record list --all` shows every variable)");
+                }
+                for r in &rows {
+                    let by = if r.recorded_by.len() == r.on.len() && !r.on.is_empty() {
+                        "all".to_string()
+                    } else if r.recorded_by.is_empty() {
+                        "-".to_string()
+                    } else {
+                        r.recorded_by.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")
+                    };
+                    println!("{:<32} {:<24} {}", r.name.as_str(), by, r.label.as_deref().unwrap_or(""));
+                }
+            })?;
+        }
+        RecordCmd::On { .. } | RecordCmd::Off { .. } => {
+            let (on, name) = match cmd {
+                RecordCmd::On { name } => (true, name),
+                RecordCmd::Off { name } => (false, name),
+                RecordCmd::List { .. } => unreachable!("matched above"),
+            };
+            let applied = sup.set_variable_meta(var(&name)?, chibio_api::vars::META_RECORD.to_string(), Value::Bool(on))?;
+            ctx.print(&applied, || {
+                if applied.is_empty() {
+                    println!("{name}: every reactor refused");
+                } else {
+                    let who = applied.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+                    println!("{name}: {} on {who}", if on { "recorded" } else { "no longer recorded" });
+                }
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// `chibioctl defaults ...`: the manager's `get_default`, `set_default`;
