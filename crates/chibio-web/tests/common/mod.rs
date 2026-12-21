@@ -16,11 +16,11 @@ use chibio_api::EpochMs;
 use chibio_api::control::*;
 use chibio_api::hal::DeviceSummary;
 use chibio_api::ids::*;
-use chibio_api::stream::{CheckpointArgs, Entry, PlainValue};
+use chibio_api::stream::{Entry, PlainValue};
 use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_api::vars::*;
 use chibio_clock::SystemClock;
-use chibio_cq::services::datalogger::{self as dl_wire, Batch, DataStream, DataStreamOptions, DataloggerClient};
+use chibio_cq::services::datalogger::{self as dl_wire, DataSink, DataSinkOptions, DataloggerClient};
 use chibio_cq::services::{reactor as reactor_wire, supervisor as supervisor_wire};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_manager::local::LocalConfig;
@@ -268,18 +268,16 @@ impl Stack {
         drop(m);
     }
 
-    /// A reactor's data stream to the datalogger.
-    pub fn stream(&self, d: &str) -> DataStream {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.sock.path()), format!("reactor-{d}"), true);
-        o.connect_interval = Duration::ZERO;
-        DataStream::new(o)
+    /// A reactor owner's sink to the datalogger (`reactor-<d>/test`).
+    pub fn stream(&self, d: &str) -> DataSink {
+        let o = DataSinkOptions::new(dl_wire::socket_path(self.sock.path()), format!("reactor-{d}"), "test");
+        DataSink::new(o, chibio_cq::timers::schedule)
     }
 
-    /// The supervisor's data stream (system state).
-    pub fn system_stream(&self) -> DataStream {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.sock.path()), "supervisor", false);
-        o.connect_interval = Duration::ZERO;
-        DataStream::new(o)
+    /// The supervisor's sink (system state).
+    pub fn system_stream(&self) -> DataSink {
+        let o = DataSinkOptions::new(dl_wire::socket_path(self.sock.path()), "supervisor", "watch");
+        DataSink::new(o, chibio_cq::timers::schedule)
     }
 
     /// Waits until the datalogger has passed on what was sent.
@@ -289,11 +287,9 @@ impl Stack {
 }
 
 /// Sends `entries` and a checkpoint on `s`.
-pub fn send_state(s: &DataStream, entries: &[(&str, PlainValue)]) {
+pub fn send_state(s: &DataSink, entries: &[(&str, PlainValue)]) {
     let es: Vec<Entry> = entries.iter().map(|(k, v)| Entry::set(*k, v.clone())).collect();
-    let all = es.clone();
-    let b = Batch { entries: es, checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
-    s.send("coordinator", b, &mut || all.clone());
+    s.report(es, Vec::new(), Some(0));
 }
 
 pub fn wait_until(what: &str, mut f: impl FnMut() -> bool) {

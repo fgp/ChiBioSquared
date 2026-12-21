@@ -383,7 +383,7 @@ impl Supervisor {
         let mono0 = Instant::now();
         let events = tracker.update(ntp.synchronized(), clock.wall(), 0);
         let hal = HalClient::new(chibio_cq::services::hal::socket_path(&cfg.socket_dir), "supervisor");
-        let stream = crate::publish::SystemStream::new(datalogger_socket(&cfg.socket_dir));
+        let stream = crate::publish::SystemStream::default();
         let datalogger = DataloggerClient::new(datalogger_socket(&cfg.socket_dir), "supervisor");
         let pipe = ParentPipe::new().map_err(|e| anyhow::anyhow!("creating the parent pipe: {e}"))?;
         let presence = Presence::new(chibio_cq::services::manager::socket_path(&cfg.socket_dir));
@@ -753,16 +753,16 @@ impl Supervisor {
     /// [`crate::publish::WATCH`]): what changed every
     /// [`SYSTEM_PUBLISH_INTERVAL`], everything after a (re)connect.
     fn publish_loop(self: Arc<Self>) {
+        let mut publisher = crate::publish::Publisher::new(datalogger_socket(&self.cfg.socket_dir));
         while !self.stopping() {
             let t0 = Instant::now();
             while t0.elapsed() < SYSTEM_PUBLISH_INTERVAL && !self.stopping() {
-                sleep_tick();
+                publisher.wait(TICK.min(SYSTEM_PUBLISH_INTERVAL.saturating_sub(t0.elapsed())));
             }
             if self.stopping() {
                 return;
             }
-            let keys = self.system_keys();
-            self.stream.publish(keys);
+            publisher.publish(self.system_keys());
         }
     }
 
@@ -1131,11 +1131,6 @@ impl Supervisor {
     // The system state on the data stream
     // -----------------------------------------------------------------
 
-    /// Lets `cq-dispatch` watch the system state's connection.
-    pub fn set_poster(&self, p: chibio_cq::Poster) {
-        self.stream.set_poster(p);
-    }
-
     fn list_reactors_now(&self) -> Vec<ReactorEntry> {
         let reactors: Vec<Arc<ReactorChild>> = lock(&self.reactors).values().cloned().collect();
         reactors.iter().map(|r| self.reactor_entry(r)).collect()
@@ -1143,8 +1138,8 @@ impl Supervisor {
 
     /// The system state as keys (design.md 6.10): `system/process/<name>`,
     /// `system/reactor/<device>`, `system/time`, and the HAL's `hal/…`.
-    fn system_keys(&self) -> BTreeMap<String, chibio_cq::keyed::KeyValue> {
-        use crate::publish::{kv, plain};
+    fn system_keys(&self) -> BTreeMap<String, chibio_api::stream::PlainValue> {
+        use crate::publish::plain;
         use chibio_api::stream::PlainValue;
         let mut out = BTreeMap::new();
         // Well inside the interval, so a hung HAL shows up as not healthy.
@@ -1155,14 +1150,14 @@ impl Supervisor {
             ("datalogger", lock(&self.ds_child).state.clone()),
             ("manager", lock(&self.mgr_child).state.clone()),
         ] {
-            out.insert(format!("system/process/{name}"), kv(plain(&st)));
+            out.insert(format!("system/process/{name}"), plain(&st));
         }
         for r in self.list_reactors_now() {
             let mut v = plain(&r);
             if let PlainValue::Map(m) = &mut v {
                 m.remove("socket");
             }
-            out.insert(format!("system/reactor/{}", r.device_id), kv(v));
+            out.insert(format!("system/reactor/{}", r.device_id), v);
         }
         let t = self.time_status_now();
         let mut v = plain(&t);
@@ -1171,7 +1166,7 @@ impl Supervisor {
             // Moves all the time.
             m.remove("now");
         }
-        out.insert("system/time".into(), kv(v));
+        out.insert("system/time".into(), v);
         out
     }
 
@@ -1520,8 +1515,9 @@ mod tests {
         use chibio_api::stream::{ListenRequest, StreamItem};
         let d = tempfile::tempdir().unwrap();
         let s = test_supervisor(d.path());
+        let mut p = crate::publish::Publisher::new(datalogger_socket(&s.cfg.socket_dir));
         let t0 = Instant::now();
-        s.stream.publish(s.system_keys());
+        p.publish(s.system_keys());
         assert!(t0.elapsed() < Duration::from_secs(2), "no datalogger: no wait");
         let (ds, server) = serve_datalogger(&s);
         let keys = |ds: &chibio_datalogger::Datalogger| -> BTreeMap<String, chibio_api::stream::PlainValue> {
@@ -1537,15 +1533,26 @@ mod tests {
         let mut k = keys(&ds);
         while !k.contains_key("system/time") {
             assert!(t0.elapsed() < Duration::from_secs(10), "{k:?}");
-            // As `sup-publish` does (reconnects are spaced out).
-            s.stream.publish(s.system_keys());
-            std::thread::sleep(Duration::from_millis(100));
+            // As `sup-publish` does (the sink reconnects on its timer).
+            p.wait(Duration::from_millis(100));
+            p.publish(s.system_keys());
             k = keys(&ds);
         }
         for key in ["system/process/hal", "system/process/datalogger", "system/process/manager", "hal/healthy"] {
             assert!(k.contains_key(key), "{key}: {k:?}");
         }
         assert_eq!(k["hal/healthy"], chibio_api::stream::PlainValue::Bool(false), "no HAL");
+        assert!(p.connected());
+        // A restarted datalogger gets the whole state again without a
+        // change: the hang-up wakes the publisher, its sink reconnects.
+        server.shutdown();
+        ds.shutdown_committer();
+        let (ds, server) = serve_datalogger(&s);
+        let t0 = Instant::now();
+        while !keys(&ds).contains_key("system/time") {
+            assert!(t0.elapsed() < Duration::from_secs(3), "the state is not back after a datalogger restart");
+            p.wait(Duration::from_millis(100));
+        }
         server.shutdown();
     }
 

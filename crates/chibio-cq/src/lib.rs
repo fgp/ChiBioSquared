@@ -81,8 +81,6 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod batch;
-#[cfg(feature = "datalogger")]
-pub mod keyed;
 pub mod client;
 pub mod codec;
 pub mod logging;
@@ -97,6 +95,7 @@ pub mod service;
 mod service_macro;
 pub mod services;
 pub mod sock;
+pub mod timers;
 pub mod wire;
 
 pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered, process_instance};

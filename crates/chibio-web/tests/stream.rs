@@ -51,9 +51,7 @@ async fn the_state_then_changes() {
     // The system state.
     let sys = s.system_stream();
     let v = chibio_api::stream::PlainValue::Map([("trusted".to_string(), true.into())].into());
-    sys.send("time", chibio_cq::services::datalogger::Batch::default(), &mut || {
-        vec![chibio_api::stream::Entry::set("system/time", v.clone())]
-    });
+    sys.report(vec![chibio_api::stream::Entry::set("system/time", v)], Vec::new(), None);
     s.flush();
     item(&mut sse, |i| i["kind"] == "system" && i["entries"].as_array().unwrap().iter().any(|e| e["key"] == "system/time")).await;
 
