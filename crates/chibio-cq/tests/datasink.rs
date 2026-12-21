@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use chibio_api::stream::{Entry, EventRecord, KeyKind, Meta, PlainValue};
-use chibio_cq::services::datalogger::{DataSink, DataSinkOptions, Reconnects};
+use chibio_api::stream::{ClearPattern, Entry, EventRecord, KeyKind, Meta, PlainValue};
+use chibio_cq::services::datalogger::{BACKOFF_FIRST, BACKOFF_MAX, DataSink, DataSinkOptions, Reconnects};
 use sinkkit::*;
 
 fn meta() -> Meta {
@@ -49,10 +49,10 @@ fn sends_entries_events_and_the_checkpoint_in_order_with_stamps() {
     let msgs = lg.read(c);
     assert_eq!(kinds(&msgs), "VEC", "{msgs:?}");
     let Msg::Values(vs) = &msgs[0] else { unreachable!() };
-    assert_eq!(vs.iter().map(|e| (e.key.as_str(), e.stamp, e.meta.is_some())).collect::<Vec<_>>(), [
-        ("var/a", 10, true),
-        ("var/b", 11, true)
-    ]);
+    assert_eq!(
+        vs.iter().map(|e| (e.key.as_str(), e.stamp, e.meta.is_some())).collect::<Vec<_>>(),
+        [("var/a", 10, true), ("var/b", 11, true)]
+    );
     let Msg::Events(es) = &msgs[1] else { unreachable!() };
     assert_eq!(es[0].stamp, 12);
     assert_eq!(es[1], tx);
@@ -76,7 +76,7 @@ fn sends_entries_events_and_the_checkpoint_in_order_with_stamps() {
 }
 
 #[test]
-fn a_full_buffer_keeps_the_rest_and_retries_after_a_second() {
+fn a_full_buffer_keeps_the_rest_and_retries_after_the_back_off() {
     let lg = FakeLogger::new();
     let lp = FakeLoop::new();
     let rc = Reconnects::new();
@@ -109,7 +109,8 @@ fn a_full_buffer_keeps_the_rest_and_retries_after_a_second() {
     assert!(kinds(&all).chars().all(|k| k == 'V'), "{}", kinds(&all));
     s.pump();
     assert!(lg.read(c).is_empty(), "sent before the retry timer");
-    lp.advance(Duration::from_millis(999));
+    // The first retry after EAGAIN: 32 ms.
+    lp.advance(BACKOFF_FIRST - Duration::from_millis(1));
     assert!(lg.read(c).is_empty());
     lp.advance(Duration::from_millis(1));
     let mut rounds = 1;
@@ -119,7 +120,7 @@ fn a_full_buffer_keeps_the_rest_and_retries_after_a_second() {
         if !s.stats().blocked {
             break;
         }
-        lp.advance(Duration::from_secs(1));
+        lp.advance(BACKOFF_MAX);
         rounds += 1;
         assert!(rounds < 30);
     }
@@ -170,11 +171,10 @@ fn a_reconnect_sends_the_shadow_overlaid_with_the_pending_changes() {
     assert_eq!(kinds(&msgs), "VEC", "{msgs:?}");
     let Msg::Values(vs) = &msgs[0] else { unreachable!() };
     let got: Vec<_> = vs.iter().map(|e| (e.key.as_str(), e.value.clone(), e.meta.is_some())).collect();
-    assert_eq!(got, [
-        ("var/a", Some(PlainValue::Int(2)), true),
-        ("var/b", Some(PlainValue::Int(3)), true),
-        ("var/c", Some(PlainValue::Int(1)), true)
-    ]);
+    assert_eq!(
+        got,
+        [("var/a", Some(PlainValue::Int(2)), true), ("var/b", Some(PlainValue::Int(3)), true), ("var/c", Some(PlainValue::Int(1)), true)]
+    );
     let Msg::Events(es) = &msgs[1] else { unreachable!() };
     // The event of the failed send's batch had been queued, not sent.
     assert_eq!(es.iter().map(|e| e.data["n"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2]);
@@ -183,20 +183,148 @@ fn a_reconnect_sends_the_shadow_overlaid_with_the_pending_changes() {
     assert_eq!(lp.pending(), 0);
 }
 
+/// A clear goes first, before the entries and the checkpoint reported
+/// after it; it is kept until a checkpoint after it went out, and goes
+/// first again on a new connection (review G2).
+#[test]
+fn a_clear_goes_first_and_again_after_a_reconnect_until_checkpointed() {
+    let lg = FakeLogger::new();
+    let lp = FakeLoop::new();
+    let rc = Reconnects::new();
+    let s = DataSink::new(opts(&lg, "adapters", &rc), lp.schedule());
+    s.report(vec![e("var/hw.a", 1, 1)], vec![], Some(1));
+    let c = lg.accept_one();
+    lg.read(c);
+    // A clear, then the step's values and its checkpoint.
+    s.clear(ClearPattern::script_keys(), 5);
+    s.report(vec![e("status/x", 1, 5)], vec![ev(1, 5)], Some(5));
+    let msgs = lg.read(c);
+    assert_eq!(kinds(&msgs), "XVEC", "{msgs:?}");
+    assert_eq!(msgs[0], Msg::Clear { pattern: ClearPattern::script_keys(), stamp: 5 });
+    // Checkpointed: not sent again on the next connection.
+    lg.kill();
+    s.report(vec![e("status/x", 2, 6)], vec![], Some(6));
+    lg.restart();
+    lp.advance(Duration::from_secs(1));
+    let c = lg.accept_one();
+    assert!(!kinds(&lg.read(c)).contains('X'));
+    // A clear whose checkpoint did not go out (no checkpoint reported, then
+    // the connection died) goes first on the new connection, and is applied
+    // at the reconnect's checkpoint before the full state.
+    s.clear(ClearPattern::script_keys(), 7);
+    assert_eq!(kinds(&lg.read(c)), "X");
+    lg.kill();
+    s.report(vec![e("status/x", 3, 8)], vec![], None);
+    lg.restart();
+    lp.advance(Duration::from_secs(1));
+    let c = lg.accept_one();
+    let msgs = lg.read(c);
+    assert_eq!(kinds(&msgs), "XVC", "{msgs:?}");
+    let m = Model::from(&msgs);
+    assert_eq!(m.cleared, vec![(ClearPattern::script_keys(), 7)]);
+    assert_eq!(m.committed["status/x"].value, Some(PlainValue::Int(3)));
+    assert_eq!(m.committed["var/hw.a"].value, Some(PlainValue::Int(1)), "hw.* is no script key");
+    // A clear while the buffer is full waits for the retry, then goes
+    // before the entries still pending (the datalogger applies it at the
+    // checkpoint before every value of the connection since the last one).
+    let big = |k: usize| {
+        let mut e = Entry::set(format!("status/k{k}"), PlainValue::String("x".repeat(900)));
+        e.stamp = 9;
+        e
+    };
+    s.report((0..400).map(big).collect(), vec![], Some(9));
+    assert!(s.stats().blocked);
+    s.clear(ClearPattern::script_keys(), 10);
+    s.report(vec![e("status/y", 1, 10)], vec![], Some(10));
+    let mut all = Vec::new();
+    for _ in 0..100 {
+        all.extend(lg.read(c));
+        lp.advance(BACKOFF_MAX);
+        if !s.stats().blocked && s.stats().pending == 0 {
+            break;
+        }
+    }
+    all.extend(lg.read(c));
+    let k = kinds(&all);
+    assert_eq!(k.matches('X').count(), 1, "{k}");
+    let x = k.find('X').unwrap();
+    assert!(k[x..].starts_with("XV") && k.ends_with('C') && !k[..x].contains('C'), "{k}");
+    let m = Model::from(&all);
+    assert_eq!(m.committed["status/y"].value, Some(PlainValue::Int(1)));
+}
+
+/// The retry after `EAGAIN` backs off (docs/datasink.md 4): 32 ms, doubled
+/// on every further `EAGAIN`, at most 4 s; back to 32 ms once a send got
+/// everything out. A reconnect keeps its 1 s.
+#[test]
+fn eagain_backs_off_from_32_ms_doubling_up_to_4_s_and_resets() {
+    let lg = FakeLogger::new();
+    let lp = FakeLoop::new();
+    let rc = Reconnects::new();
+    let s = DataSink::new(opts(&lg, "adapters", &rc), lp.schedule());
+    let fill = |stamp: u64| {
+        let entries: Vec<Entry> = (0..200)
+            .map(|k| Entry::set(format!("hw.k{k}"), PlainValue::String(format!("{stamp}{}", "x".repeat(900)))).stamped(stamp))
+            .collect();
+        s.report(entries, vec![], Some(stamp));
+    };
+    fill(1);
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST);
+    let c = lg.accept_one();
+    // The datalogger reads nothing: every retry finds the buffer full.
+    let mut want = BACKOFF_FIRST;
+    let mut seen = vec![want];
+    for _ in 0..10 {
+        lp.advance(want - Duration::from_millis(1));
+        assert_eq!(s.stats().backoff, want, "no retry before its time");
+        lp.advance(Duration::from_millis(1));
+        assert_eq!(lp.pending(), 1, "one timer");
+        want = (want * 2).min(BACKOFF_MAX);
+        assert_eq!(s.stats().backoff, want);
+        seen.push(want);
+    }
+    let ms: Vec<u128> = seen.iter().map(Duration::as_millis).collect();
+    assert_eq!(ms, [32, 64, 128, 256, 512, 1024, 2048, 4000, 4000, 4000, 4000]);
+    // The datalogger reads: the sink gets everything out at the next retry
+    // (or the ones after), and the back-off starts anew.
+    let mut all = Vec::new();
+    for _ in 0..20 {
+        all.extend(lg.read(c));
+        lp.advance(BACKOFF_MAX);
+        if !s.stats().blocked && !s.stats().checkpoint_owed {
+            break;
+        }
+    }
+    all.extend(lg.read(c));
+    assert!(!s.stats().blocked && s.stats().backoff == Duration::ZERO, "{:?}", s.stats());
+    assert_eq!(Model::from(&all).committed.len(), 200);
+    fill(2);
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST, "reset");
+    // A dead connection: the reconnect waits its 1 s, never just the
+    // back-off (the back-off timer pending then is not cancelled: the 1 s
+    // starts when it fires).
+    lg.kill();
+    s.hung_up();
+    lg.restart();
+    lp.advance(Duration::from_millis(999));
+    assert!(!s.connected());
+    lp.advance(BACKOFF_FIRST + Duration::from_millis(1));
+    assert!(s.connected());
+}
+
 #[test]
 fn a_full_state_larger_than_the_buffer_goes_out_over_several_retries() {
     let lg = FakeLogger::new();
     let lp = FakeLoop::new();
     let rc = Reconnects::new();
     let s = DataSink::new(opts(&lg, "adapters", &rc), lp.schedule());
-    let entries: Vec<Entry> =
-        (0..300).map(|k| Entry::set(format!("hw.k{k}"), PlainValue::String("y".repeat(500))).stamped(5)).collect();
+    let entries: Vec<Entry> = (0..300).map(|k| Entry::set(format!("hw.k{k}"), PlainValue::String("y".repeat(500))).stamped(5)).collect();
     s.report(entries, vec![], Some(5));
     let c = lg.accept_one();
     // Read as it comes.
     let mut all = lg.read(c);
     for _ in 0..10 {
-        lp.advance(Duration::from_secs(1));
+        lp.advance(BACKOFF_MAX);
         all.extend(lg.read(c));
     }
     assert_eq!(Model::from(&all).committed.len(), 300);
@@ -211,7 +339,7 @@ fn a_full_state_larger_than_the_buffer_goes_out_over_several_retries() {
     let mut all = lg.read(c);
     let mut rounds = 0;
     while s.stats().pending > 0 || s.stats().checkpoint_owed {
-        lp.advance(Duration::from_secs(1));
+        lp.advance(BACKOFF_MAX);
         all.extend(lg.read(c));
         rounds += 1;
         assert!(rounds < 20);
@@ -442,8 +570,7 @@ fn shutdown_makes_one_last_try_and_drops_what_does_not_fit() {
     let lp = FakeLoop::new();
     let rc = Reconnects::new();
     let s = DataSink::new(opts(&lg, "script:od", &rc), lp.schedule());
-    let entries: Vec<Entry> =
-        (0..200).map(|k| Entry::set(format!("var/k{k}"), PlainValue::String("z".repeat(900))).stamped(1)).collect();
+    let entries: Vec<Entry> = (0..200).map(|k| Entry::set(format!("var/k{k}"), PlainValue::String("z".repeat(900))).stamped(1)).collect();
     s.report(entries, vec![ev(1, 1)], Some(1));
     assert!(s.stats().blocked);
     let c = lg.accept_one();

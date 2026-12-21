@@ -9,14 +9,14 @@
 //!   thread, live sends non-blocking from the producing thread, the full
 //!   state sent blocking after a (re)connect;
 //! * [`DataloggerClient`]: `health`, `open_experiment`, `close_experiment`,
-//!   `flush`;
+//!   `flush`, `record`, `stop_recording`;
 //! * [`DataloggerListen`]: a subscription.
 //!
 //! The server side (`Ops` over the datalogger's core) is in
 //! `chibio-datalogger`, which links SQLite; the clients here don't.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,8 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chibio_api::control::ControlResult;
+use chibio_api::ids::DeviceId;
 use chibio_api::limits::MAX_UNSENT_EVENT_BYTES;
-use chibio_api::stream::{CheckpointArgs, Entry, EventRecord, RecordsLostData, SOURCE_REACTOR, SOURCE_SYSTEM};
+use chibio_api::stream::{CheckpointArgs, ClearPattern, Entry, EventRecord, RecordsLostData, SOURCE_REACTOR, SOURCE_SYSTEM};
 use serde::Serialize;
 
 use crate::client::request_header;
@@ -36,7 +37,14 @@ use crate::wire::{self, MsgKind};
 crate::datalogger_methods!(crate::service);
 
 mod sink;
-pub use sink::{DataSink, DataSinkOptions, OnConnectFd, RETRY_INTERVAL, Reconnects, Schedule, SinkStats, Waker};
+pub use sink::{
+    BACKOFF_FIRST, BACKOFF_MAX, DataSink, DataSinkOptions, OnConnectFd, RETRY_INTERVAL, Reconnects, Schedule, SinkStats, Waker,
+};
+
+/// The `clear` message of `pattern` stamped `stamp`.
+fn clear_msg(pattern: &ClearPattern, stamp: u64) -> Vec<u8> {
+    encode_msg(clear::ID, &clear::Request { pattern: pattern.clone(), stamp })
+}
 
 /// The socket of the stack's listener in `socket_dir`.
 pub fn socket_path(socket_dir: &Path) -> PathBuf {
@@ -118,7 +126,7 @@ impl std::fmt::Debug for DataStreamOptions {
 /// from a reactor, a checkpoint of its connection.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Batch {
-    /// Changed entries (removals as entries without a value).
+    /// Changed entries (nulls as entries without a value).
     pub entries: Vec<Entry>,
     /// Event records in the order made.
     pub events: Vec<EventRecord>,
@@ -164,9 +172,10 @@ struct ThreadStream {
     /// sender knows no experiment time, and sends no other: the event has
     /// no time range).
     dropped: u64,
-    /// Removals made since the connection's last checkpoint (or the last
-    /// send, without checkpoints) and while not connected: key → version.
-    kept: BTreeMap<String, u64>,
+    /// Nulls set since the connection's last checkpoint (or the last
+    /// send, without checkpoints) and while not connected (the full state
+    /// has none: they go with it).
+    kept: BTreeSet<String>,
 }
 
 thread_local! {
@@ -224,7 +233,7 @@ fn batch_parts(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option
         out.push((m, records));
     }
     if let Some(c) = checkpoint {
-        let req = checkpoint::Request { commit: c.commit, sync: c.sync, stamp: c.stamp, dropped: c.dropped };
+        let req = checkpoint::Request { stamp: c.stamp, dropped: c.dropped };
         out.push((encode_msg(checkpoint::ID, &req), Vec::new()));
     }
     out
@@ -291,7 +300,7 @@ impl DataStream {
 
     fn send_on(&self, ts: &mut ThreadStream, thread: &str, batch: Batch, full_state: &mut dyn FnMut() -> Vec<Entry>) -> Sent {
         for e in batch.entries.iter().filter(|e| e.value.is_none()) {
-            ts.kept.insert(e.key.clone(), e.version);
+            ts.kept.insert(e.key.clone());
         }
         let Some(fd) = &ts.conn else {
             return self.reconnect(ts, thread, batch, full_state);
@@ -365,7 +374,7 @@ impl DataStream {
         // when it numbers it), the update, the kept events, the checkpoint.
         let mut msgs = Vec::new();
         let mut full = full_state();
-        full.extend(ts.kept.iter().map(|(k, &v)| Entry::remove(k.clone()).at(v)));
+        full.extend(ts.kept.iter().map(|k| Entry::null(k.clone())));
         msgs.extend(batch_messages(full, Vec::new(), None));
         if ts.dropped > 0 {
             let data = RecordsLostData { count: Some(ts.dropped), ..Default::default() };
@@ -441,9 +450,21 @@ impl DataloggerClient {
         domain(self.client.close_experiment(folder.to_string(), None))
     }
 
-    /// `flush`: answers once everything received before it is committed.
-    pub fn flush(&self) -> ControlResult<()> {
-        domain(self.client.flush(None))
+    /// `flush`: answers once everything received before it is committed;
+    /// with `sync` forced to flash.
+    pub fn flush(&self, sync: bool) -> ControlResult<()> {
+        domain(self.client.flush(sync, None))
+    }
+
+    /// `record`: from now on, what `device` sends is stored in the open
+    /// experiment.
+    pub fn record(&self, device: &DeviceId) -> ControlResult<()> {
+        domain(self.client.record(device.clone(), None))
+    }
+
+    /// `stop_recording`: what `device` sends is no longer stored.
+    pub fn stop_recording(&self, device: &DeviceId) -> ControlResult<()> {
+        domain(self.client.stop_recording(device.clone(), None))
     }
 
     /// `health`.
@@ -506,9 +527,12 @@ mod tests {
                 (2, "event", OneWay),
                 (3, "value", OneWay),
                 (5, "checkpoint", OneWay),
+                (6, "clear", OneWay),
                 (12, "open_experiment", Lane("store")),
                 (13, "close_experiment", Lane("store")),
                 (14, "flush", Deferred),
+                (15, "record", Lane("store")),
+                (16, "stop_recording", Lane("store")),
                 (20, "listen", Listen),
             ]
         );
@@ -522,9 +546,9 @@ mod tests {
     fn a_batch_splits_into_values_events_and_a_checkpoint() {
         use chibio_api::stream::PlainValue;
         let entries: Vec<Entry> =
-            (0..40).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(200))).at(i)).collect();
+            (0..40).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(200))).stamped(i)).collect();
         let events = vec![EventRecord::immediate("s", "e", serde_json::json!({}))];
-        let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false, stamp: 7, dropped: 3 }));
+        let msgs = batch_messages(entries, events, Some(CheckpointArgs { stamp: 7, dropped: 3 }));
         assert!(msgs.len() >= 4);
         // An entry too large for a message is dropped, the rest stay.
         let big = Entry::set("var/s.big", PlainValue::String("x".repeat(5000)));
@@ -537,10 +561,15 @@ mod tests {
         let Ok(wire::Message::Request(h, body)) = wire::parse(last) else { panic!() };
         assert_eq!(h.command, checkpoint::ID);
         let c: checkpoint::Request = crate::codec::decode(body).unwrap();
-        assert!(c.commit && !c.sync);
         assert_eq!((c.stamp, c.dropped), (7, 3));
         // The method's arguments travel exactly as `CheckpointArgs`.
-        let a = CheckpointArgs { commit: true, sync: false, stamp: 7, dropped: 3 };
+        let a = CheckpointArgs { stamp: 7, dropped: 3 };
         assert_eq!(crate::codec::encode(&a).unwrap(), body);
+        // And `clear`'s as its pattern and stamp.
+        let m = clear_msg(&ClearPattern::script_keys(), 9);
+        let Ok(wire::Message::Request(h, body)) = wire::parse(&m) else { panic!() };
+        assert_eq!(h.command, clear::ID);
+        let c: clear::Request = crate::codec::decode(body).unwrap();
+        assert_eq!((c.pattern, c.stamp), (ClearPattern::script_keys(), 9));
     }
 }

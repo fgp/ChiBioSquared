@@ -9,8 +9,8 @@ use chibio_api::clock::EpochMs;
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::limits::{MAX_EVENT_TEXT, MAX_MESSAGE};
 use chibio_api::stream::{
-    CheckpointArgs, CheckpointItem, DataloggerLiveness, DeviceStart, Entry, EventBatch, EventRecord, HistoryItem,
-    KeyKind, ListenRequest, Meta, PlainValue, Record, StreamItem, ValueBatch,
+    CheckpointArgs, CheckpointItem, ClearPattern, DataloggerLiveness, DeviceStart, Entry, EventBatch, EventRecord, HistoryItem, KeyKind,
+    ListenRequest, Meta, PlainValue, Record, StreamItem, ValueBatch,
 };
 use chibio_api::vars::{Owner, Value, VarKind, VarName, VarRole, VarType};
 use chibio_cq::batch::{self, ITEM_BUDGET, ONE_ARG_WRAPPER, REQUEST_BUDGET};
@@ -67,7 +67,7 @@ fn big_entry() -> Entry {
         advanced: true,
         overview: true,
     };
-    Entry { key: format!("var/{}", "k".repeat(60)), value: Some(PlainValue::String("v".repeat(1000))), meta: Some(m), version: u64::MAX, stamp: u64::MAX }
+    Entry { key: format!("var/{}", "k".repeat(60)), value: Some(PlainValue::String("v".repeat(1000))), meta: Some(m), stamp: u64::MAX }
 }
 
 /// A script error with a text cut to `MAX_EVENT_TEXT`.
@@ -136,9 +136,8 @@ fn encoded_len_matches_the_codec() {
         values.push(PlainValue::Array(vec![PlainValue::Int(1); n]));
         values.push(PlainValue::Map((0..n).map(|i| (i.to_string(), PlainValue::Bool(false))).collect()));
     }
-    values.push(PlainValue::Map(
-        [("a".to_string(), PlainValue::Array(vec![PlainValue::String("é".into()), PlainValue::Float(1.0)]))].into(),
-    ));
+    values
+        .push(PlainValue::Map([("a".to_string(), PlainValue::Array(vec![PlainValue::String("é".into()), PlainValue::Float(1.0)]))].into()));
     for v in values {
         assert_eq!(v.encoded_len(), encode(&v).unwrap().len(), "{v}");
     }
@@ -161,23 +160,17 @@ fn round_trips() {
     }
     let entries = vec![
         big_entry(),
-        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), version: 1, stamp: 1 },
+        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), stamp: 1 },
         Entry::set("var/a.i", 3i64),
         Entry::set("var/a.f", f64::INFINITY),
-        Entry::set(
-            "script/a/hist",
-            PlainValue::Array(vec![PlainValue::Map([("t".to_string(), PlainValue::Float(-0.5))].into())]),
-        ),
-        Entry::remove("run/pending/3"),
+        Entry::set("script/a/hist", PlainValue::Array(vec![PlainValue::Map([("t".to_string(), PlainValue::Float(-0.5))].into())])),
+        Entry::null("status/paused"),
     ];
     round_trip(&ValueBatch { entries: entries.clone() });
-    round_trip(&EventBatch {
-        records: vec![
-            big_event(),
-            EventRecord::immediate("x", "y", serde_json::Value::Null),
-        ],
-    });
-    round_trip(&CheckpointArgs { commit: true, sync: false, stamp: 5, dropped: 1 });
+    round_trip(&EventBatch { records: vec![big_event(), EventRecord::immediate("x", "y", serde_json::Value::Null)] });
+    round_trip(&CheckpointArgs { stamp: 5, dropped: 1 });
+    round_trip(&ClearPattern::script_keys());
+    round_trip(&ClearPattern { prefixes: vec!["a/".into()], except: Vec::new() });
     round_trip(&big_record());
     round_trip(&ListenRequest { devices: Some(vec![device(1)]), after: [(device(1), 7)].into() });
     round_trip(&ListenRequest::default());
@@ -196,13 +189,8 @@ fn round_trips() {
         StreamItem::Values { device: Some(device(1)), entries },
         StreamItem::Values { device: None, entries: vec![Entry::set("hal/healthy", true)] },
         StreamItem::Events { device: Some(device(1)), records: vec![big_record()] },
-        StreamItem::Checkpoint(CheckpointItem {
-            device: device(1),
-            seq: 4,
-            t_exp: Some(2.5),
-            commit: true,
-            sync: true,
-        }),
+        StreamItem::Checkpoint(CheckpointItem { device: device(1), seq: 4, t_exp: Some(2.5) }),
+        StreamItem::Cleared { device: device(1), keys: vec!["var/od.x".into(), "run/active/od".into()] },
         StreamItem::History(HistoryItem {
             device: device(1),
             seq: 5,
@@ -238,13 +226,11 @@ fn round_trips() {
 fn checkpoint_args_travel_as_the_methods_arguments() {
     #[derive(Serialize, Deserialize)]
     struct Args {
-        commit: bool,
-        sync: bool,
         stamp: u64,
         dropped: u64,
     }
-    let a = CheckpointArgs { commit: true, sync: true, stamp: u64::MAX, dropped: u64::MAX };
-    let args = Args { commit: true, sync: true, stamp: u64::MAX, dropped: u64::MAX };
+    let a = CheckpointArgs { stamp: u64::MAX, dropped: u64::MAX };
+    let args = Args { stamp: u64::MAX, dropped: u64::MAX };
     assert_eq!(encode(&a).unwrap(), encode(&args).unwrap());
     // The method's request struct is exactly these fields (checked in
     // `services::datalogger`'s tests).
@@ -383,11 +369,7 @@ fn normal_messages_fit() {
     // join: 8 scripts with ordinary names and paths.
     let folder = format!("2026-12-16T08-00-00_{}", "n".repeat(30));
     let join = JoinRequest {
-        experiment: ExperimentRef {
-            folder: folder.clone(),
-            path: format!("/var/lib/chibiosq/experiments/{folder}"),
-            name: "n".repeat(30),
-        },
+        experiment: ExperimentRef { folder: folder.clone(), path: format!("/var/lib/chibiosq/experiments/{folder}"), name: "n".repeat(30) },
         generation: 7,
         scripts: (0..8)
             .map(|i| ScriptRow { name: format!("script{i}"), path: format!("std/script{i}.rhai"), sha256: "f".repeat(64) })
@@ -404,9 +386,7 @@ fn normal_messages_fit() {
     }
     // The reactor's `joined` event: the scripts' names and hashes.
     let scripts: BTreeMap<String, String> = (0..8).map(|i| (format!("script{i}"), "f".repeat(64))).collect();
-    let joined = EventBatch {
-        records: vec![EventRecord::immediate("runtime", "joined", serde_json::json!({ "scripts": scripts }))],
-    };
+    let joined = EventBatch { records: vec![EventRecord::immediate("runtime", "joined", serde_json::json!({ "scripts": scripts }))] };
     check("joined event (8 scripts)", request_size(&joined));
     let st = LifecycleState { phase: LifecyclePhase::Running, experiment: Some(folder.clone()), generation: Some(u64::MAX) };
     round_trip(&st);

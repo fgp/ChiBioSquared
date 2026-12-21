@@ -48,21 +48,19 @@ pub mod prelude {
 
     pub use chibio_api::clock::EpochMs;
     pub use chibio_api::control::{
-        ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-        ExportResult, JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
-        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo, ScriptRow,
+        ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest, ExportResult,
+        JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo, PresenceNotice, ReactorStatus, ResumeChunk,
+        RunConfig, RunRequest, ScriptInfo, ScriptRow,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
-        ActionEvents, ActionTag, DeviceSummary, HalError, HalHealth, HalInfo, LeaseGrant, OutputLevel, ReactorInfo,
-        SlotStatus, Spectrum, SpectrumRequest, Temperatures,
+        ActionEvents, ActionTag, DeviceSummary, HalError, HalHealth, HalInfo, LeaseGrant, OutputLevel, ReactorInfo, SlotStatus, Spectrum,
+        SpectrumRequest, Temperatures,
     };
     pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
+    pub use chibio_api::stream::{ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, PlainValue, StreamItem, ValueBatch};
     pub use chibio_api::time::TimeStatus;
-    pub use chibio_api::vars::{VarName, VarSnapshot, Value};
-    pub use chibio_api::stream::{
-        DataloggerLiveness, EventBatch, ListenRequest, PlainValue, StreamItem, ValueBatch,
-    };
+    pub use chibio_api::vars::{Value, VarName, VarSnapshot};
 
     pub use crate::service::deadlines::*;
 
@@ -283,19 +281,33 @@ macro_rules! datalogger_methods {
             /// device or times.
             2 event(batch: EventBatch) -> () [OneWay, always, DEFAULT];
             /// Changed keyed entries of the connection's sender, each with
-            /// its version.
+            /// its source stamp; per key the last received wins.
             3 value(batch: ValueBatch) -> () [OneWay, always, DEFAULT];
             /// A checkpoint of the connection it is sent on, with its
             /// source stamp and the updates the sender dropped since its
             /// last checkpoint (docs/datasink.md 5.4, 5.5).
-            5 checkpoint(commit: bool, sync: bool, stamp: u64, dropped: u64) -> () [OneWay, always, DEFAULT];
+            5 checkpoint(stamp: u64, dropped: u64) -> () [OneWay, always, DEFAULT];
+            /// Removes the keys of the sender's device that match
+            /// `pattern` and whose last update is stamped at or before
+            /// `stamp` from the live view (never from the stored state),
+            /// at the connection's next checkpoint, before its values
+            /// (docs/datasink.md, review G2).
+            6 clear(pattern: ClearPattern, stamp: u64) -> () [OneWay, always, DEFAULT];
             /// Manager: starts taking data for an experiment (idempotent).
             12 open_experiment(folder: String) -> () [Lane(store), always, DEFAULT];
             /// Manager: commits, runs a `TRUNCATE` WAL checkpoint and closes.
             13 close_experiment(folder: String) -> () [Lane(store), always, LONG];
             /// Manager: a barrier; answers once everything received before
-            /// it is committed.
-            14 flush() -> () [Deferred(cq-dispatch, committer), always, LONG];
+            /// it is committed, with `sync` also forced to flash
+            /// (`synchronous=FULL`, docs/datasink.md 5.3).
+            14 flush(sync: bool) -> () [Deferred(cq-dispatch, committer), always, LONG];
+            /// Manager: from now on store what `device` sends (its keys,
+            /// events and history rows) in the open experiment; kept in the
+            /// experiment's database (docs/datasink.md 5.2).
+            15 record(device: DeviceId) -> () [Lane(store), always, DEFAULT];
+            /// Manager: stop storing what `device` sends (it is still
+            /// relayed to the live view).
+            16 stop_recording(device: DeviceId) -> () [Lane(store), always, DEFAULT];
             /// Manager: a subscription (`Reset`, `Start`, the state, the
             /// backlog, then live items).
             20 listen(request: ListenRequest) -> StreamItem [Listen, read, DEFAULT];

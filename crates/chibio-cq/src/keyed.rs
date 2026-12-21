@@ -92,10 +92,7 @@ impl Collected {
             Source::Timers => key.split('/').nth(2),
             _ => None,
         };
-        self.read_at
-            .get(&(src, script.map(str::to_string)))
-            .or_else(|| self.read_at.get(&(src, None)))
-            .copied()
+        self.read_at.get(&(src, script.map(str::to_string))).or_else(|| self.read_at.get(&(src, None))).copied()
     }
 }
 
@@ -164,7 +161,7 @@ impl View {
             if let Some(v) = current.absent_at(k).filter(|v| *v > old.version) {
                 old.value = None;
                 old.version = v;
-                out.push(Entry::remove(k.clone()).at(v));
+                out.push(Entry::null(k.clone()));
             }
         }
         for (k, kv) in current.keys {
@@ -178,10 +175,10 @@ impl View {
                     old.version = kv.version;
                     old.value = Some(kv.value.clone());
                     old.meta = kv.meta;
-                    out.push(Entry { key: k, value: Some(kv.value), version: kv.version, meta, stamp: 0 });
+                    out.push(Entry { key: k, value: Some(kv.value), meta, stamp: 0 });
                 }
                 None => {
-                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), version: kv.version, meta: kv.meta.clone(), stamp: 0 });
+                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), meta: kv.meta.clone(), stamp: 0 });
                     self.known.insert(k, Known { value: Some(kv.value), meta: kv.meta, version: kv.version });
                 }
             }
@@ -193,9 +190,7 @@ impl View {
     pub fn full(&self) -> Vec<Entry> {
         self.known
             .iter()
-            .filter_map(|(k, v)| {
-                Some(Entry { key: k.clone(), value: Some(v.value.clone()?), version: v.version, meta: v.meta.clone(), stamp: 0 })
-            })
+            .filter_map(|(k, v)| Some(Entry { key: k.clone(), value: Some(v.value.clone()?), meta: v.meta.clone(), stamp: 0 }))
             .collect()
     }
 
@@ -205,8 +200,8 @@ impl View {
         self.known
             .iter()
             .map(|(k, v)| match &v.value {
-                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: v.meta.clone(), stamp: 0 },
-                None => Entry::remove(k.clone()).at(v.version),
+                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), meta: v.meta.clone(), stamp: 0 },
+                None => Entry::null(k.clone()),
             })
             .collect()
     }
@@ -223,9 +218,7 @@ fn same(a: &PlainValue, b: &PlainValue) -> bool {
     match (a, b) {
         (PlainValue::Float(x), PlainValue::Float(y)) => x.to_bits() == y.to_bits(),
         (PlainValue::Array(x), PlainValue::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b)),
-        (PlainValue::Map(x), PlainValue::Map(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|((ka, a), (kb, b))| ka == kb && same(a, b))
-        }
+        (PlainValue::Map(x), PlainValue::Map(y)) => x.len() == y.len() && x.iter().zip(y).all(|((ka, a), (kb, b))| ka == kb && same(a, b)),
         (a, b) => a == b,
     }
 }
@@ -266,7 +259,7 @@ mod tests {
         assert!(e.iter().all(|e| e.meta.is_some()));
         let e2 = v.update(&s, col(vec![("script/od/a", kv(1, 1)), ("run/timer/od/t", kv(3, 5))], 5));
         assert_eq!(e2.len(), 1);
-        assert!(e2[0].meta.is_none() && e2[0].version == 5);
+        assert!(e2[0].meta.is_none());
         // A stale read (a slower thread, lower version) is dropped.
         assert!(v.update(&s, col(vec![("script/od/a", kv(1, 1)), ("run/timer/od/t", kv(2, 4))], 4)).is_empty());
         assert_eq!(v.get("run/timer/od/t"), Some(&PlainValue::Int(3)));
@@ -276,7 +269,7 @@ mod tests {
         assert!(v.update(&other, Collected::default()).is_empty());
         let e3 = v.update(&s, col(vec![("script/od/a", kv(1, 1))], 7));
         assert_eq!(e3.len(), 1);
-        assert_eq!((e3[0].key.as_str(), e3[0].value.as_ref(), e3[0].version), ("run/timer/od/t", None, 7));
+        assert_eq!((e3[0].key.as_str(), e3[0].value.as_ref()), ("run/timer/od/t", None));
         // An older read that still saw it doesn't bring it back.
         assert!(v.update(&s, col(vec![("script/od/a", kv(1, 1)), ("run/timer/od/t", kv(3, 6))], 6)).is_empty());
         assert!(v.full().iter().all(|e| e.key != "run/timer/od/t"));

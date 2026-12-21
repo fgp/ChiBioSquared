@@ -2,9 +2,11 @@
 //! 6.10, 7.7; docs/rpc-methods.md, "Datalogger" and "Key types"):
 //!
 //! * what the senders send: keyed [`Entry`]s in a [`ValueBatch`] (method
-//!   `value`), [`EventRecord`]s in an [`EventBatch`] (method `event`) and
-//!   [`CheckpointArgs`] (method `checkpoint`). The senders number, stamp
-//!   and name nothing: no device, `seq` or times;
+//!   `value`), [`EventRecord`]s in an [`EventBatch`] (method `event`),
+//!   [`CheckpointArgs`] (method `checkpoint`) and a [`ClearPattern`]
+//!   (method `clear`, docs/datasink.md, review G2). Each value, event and
+//!   checkpoint carries its source stamp (boot time, docs/datasink.md
+//!   5.5); the senders number and name nothing: no device or `seq`;
 //! * what the datalogger stores and streams: the numbered and stamped
 //!   [`Record`], the [`StreamItem`]s of a subscription ([`ListenRequest`]),
 //!   and [`DataloggerLiveness`];
@@ -21,7 +23,8 @@
 //!   docs/design.md "Time"): nothing between the stack's processes knows
 //!   the mapping to real time, which the manager adds for its clients
 //!   (`t_real`, always `None` here);
-//! * `t_exp` is `Option`: an idle reactor's items have none;
+//! * `t_exp` is `Option`: the items of a device that is not recorded
+//!   have none (docs/datasink.md 5.2);
 //! * a `Values` / `Events` stream item carries its entries / records
 //!   directly, not a nested batch.
 
@@ -73,6 +76,11 @@ pub mod keys {
     /// the manager starts the reactor afresh (docs/controlscripts.md,
     /// "Lifecycle events").
     pub const RUN_JOINED: &str = "run/joined";
+
+    /// The datalogger's sum of the updates its senders dropped
+    /// (`CheckpointArgs::dropped`) since its start, in memory only
+    /// (docs/datasink.md 5.4).
+    pub const DATALOGGER_DROPPED_UPDATES: &str = "datalogger/dropped_updates";
 
     /// What separates a key from its metadata field: `<key>/meta.<field>`
     /// (design.md 7.14).
@@ -186,8 +194,8 @@ pub mod keys {
 
 /// A value of the keyed state: plain data, a scalar, an array or a map
 /// (design.md 6.10). Serialised untagged, so MessagePack and JSON carry it as
-/// the plain value; there is no null (an [`Entry`] without a value removes
-/// its key).
+/// the plain value. Null is not a `PlainValue`: an [`Entry`] without a value
+/// sets its key to null (docs/datasink.md 1, review B3).
 ///
 /// MessagePack carries non-finite floats; JSON doesn't (`serde_json`
 /// writes them as `null`). On its tarpc side the manager refuses them with
@@ -546,25 +554,25 @@ static WRITE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// The next write version of this process (one counter for all its
 /// structures, never 0): taken where a value is written, under the lock
-/// that guards it, so that a later write of a key always has the higher
-/// [`Entry::version`].
+/// that guards it, so that a later write always has the higher version
+/// (the reactor's store, [`VarSnapshot`](crate::vars::VarSnapshot)). It
+/// never travels on the data stream: there, per key, the last value
+/// received wins (docs/datasink.md 5.1).
 pub fn next_version() -> u64 {
     WRITE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
 /// One keyed entry of a reactor's state or of the system state (design.md
-/// 6.10). Without a value it removes the key.
+/// 6.10). Each key has one sender, its owner; per key, the last value
+/// received wins (docs/datasink.md 5.1). Without a value the key is null:
+/// it stays, with no value (review B3); keys are never removed, except
+/// from the live view by a [`ClearPattern`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// The key ([`keys`]).
     pub key: String,
-    /// The value; `None` removes the key.
+    /// The value; `None` is null (the key stays, without a value).
     pub value: Option<PlainValue>,
-    /// The sender's store write version (one counter per process, removals
-    /// included): the datalogger keeps the entry with the highest version
-    /// per key. 0 where nothing numbers (a resume chunk's stored entries).
-    #[serde(default)]
-    pub version: u64,
     /// The metadata, in the first set after a new connection and when it
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,20 +585,14 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// An entry setting `key` to `value`, version 0, without metadata.
+    /// An entry setting `key` to `value`, without metadata or stamp.
     pub fn set(key: impl Into<String>, value: impl Into<PlainValue>) -> Entry {
-        Entry { key: key.into(), value: Some(value.into()), version: 0, meta: None, stamp: 0 }
+        Entry { key: key.into(), value: Some(value.into()), meta: None, stamp: 0 }
     }
 
-    /// An entry removing `key`, version 0.
-    pub fn remove(key: impl Into<String>) -> Entry {
-        Entry { key: key.into(), value: None, version: 0, meta: None, stamp: 0 }
-    }
-
-    /// The same entry with `version`.
-    pub fn at(mut self, version: u64) -> Entry {
-        self.version = version;
-        self
+    /// An entry setting `key` to null, without metadata or stamp.
+    pub fn null(key: impl Into<String>) -> Entry {
+        Entry { key: key.into(), value: None, meta: None, stamp: 0 }
     }
 
     /// The same entry with source stamp `stamp` (boot time, µs).
@@ -609,16 +611,15 @@ pub struct ValueBatch {
     pub entries: Vec<Entry>,
 }
 
-/// The arguments of `checkpoint(commit, sync, stamp, dropped)`:
-/// everything sent before it gives a consistent state.
+/// The arguments of `checkpoint(stamp, dropped)`: everything sent before
+/// it on its connection gives a consistent state. A checkpoint never
+/// commits: only the datalogger decides when (docs/datasink.md 5.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointArgs {
-    /// Commit exactly this state now.
-    pub commit: bool,
-    /// Also force it to flash; implies `commit`.
-    pub sync: bool,
     /// When the state became consistent, stamped by the sender: boot time
-    /// in microseconds (docs/datasink.md 5.5). 0 where nothing stamps.
+    /// in microseconds (docs/datasink.md 5.5); the time of the history row
+    /// it makes and of its transactional events. 0 where nothing stamps
+    /// (then the time the datalogger read it).
     #[serde(default)]
     pub stamp: u64,
     /// The updates the sender dropped since the last checkpoint that went
@@ -628,11 +629,33 @@ pub struct CheckpointArgs {
     pub dropped: u64,
 }
 
-impl CheckpointArgs {
-    /// Whether the datalogger commits at this checkpoint (`commit` or
-    /// `sync`).
-    pub fn commits(self) -> bool {
-        self.commit || self.sync
+/// The keys a `clear` removes from a device's live view
+/// (docs/datasink.md, review G2): every key that starts with one of
+/// `prefixes` and with none of `except`. Simple prefixes serve both uses
+/// of the design (all script keys of a device: [`script_keys`](Self::script_keys)).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearPattern {
+    /// A key matches if it starts with one of these.
+    pub prefixes: Vec<String>,
+    /// ... and with none of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
+}
+
+impl ClearPattern {
+    /// Whether `key` matches.
+    pub fn matches(&self, key: &str) -> bool {
+        self.prefixes.iter().any(|p| key.starts_with(p.as_str())) && !self.except.iter().any(|p| key.starts_with(p.as_str()))
+    }
+
+    /// Every script key of a device: the variables of every script
+    /// (`var/<script>.*`, with their metadata keys: every `var/` key but
+    /// `var/hw.`), `script/`, `run/timer/`, `run/last_run/`, `run/active/`,
+    /// `status/script/`, `status/stalled/` (sent at a reactor process's
+    /// start and at `stop`, review G2).
+    pub fn script_keys() -> ClearPattern {
+        let prefixes = [keys::VAR, keys::SCRIPT, "run/timer/", "run/last_run/", "run/active/", "status/script/", "status/stalled/"];
+        ClearPattern { prefixes: prefixes.iter().map(|p| p.to_string()).collect(), except: vec![format!("{}hw.", keys::VAR)] }
     }
 }
 
@@ -739,9 +762,10 @@ pub struct Record {
     /// As sent.
     #[serde(default)]
     pub data: serde_json::Value,
-    /// Experiment time (s) when the datalogger read the event; `None`
-    /// for a device that runs no experiment (or before the experiment's
-    /// time base of this boot was written).
+    /// Experiment time (s) of the event's source stamp (a transactional
+    /// one: its checkpoint's), from the current boot's `time_base` row;
+    /// `None` for a device that is not recorded (or before the
+    /// experiment's time base of this boot was written).
     pub t_exp: Option<f64>,
     /// Real time of `t_exp`: only in the manager's answers to its clients
     /// (translated from the experiment's `time_base` table); always `None`
@@ -792,21 +816,18 @@ pub struct DeviceStart {
     pub covered: bool,
 }
 
-/// A checkpoint as the datalogger relays it: the values before it are
-/// consistent.
+/// A checkpoint of one of a device's connections as the datalogger relays
+/// it: that connection's values before it are applied (each owner's part
+/// is consistent as of its own last checkpoint, docs/datasink.md 5.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointItem {
     /// The device.
     pub device: DeviceId,
     /// The highest `seq` given to the device before it.
     pub seq: u64,
-    /// Experiment time when the datalogger read the checkpoint; `None`
-    /// without a run.
+    /// Experiment time of the checkpoint's stamp; `None` for a device
+    /// that is not recorded.
     pub t_exp: Option<f64>,
-    /// As sent.
-    pub commit: bool,
-    /// As sent.
-    pub sync: bool,
 }
 
 /// One history value: a `record` variable changed at a checkpoint.
@@ -816,7 +837,8 @@ pub struct HistoryItem {
     pub device: DeviceId,
     /// The history row's `seq` (the datalogger's).
     pub seq: u64,
-    /// The checkpoint's experiment time.
+    /// The experiment time of the checkpoint that made the row (its
+    /// sender's stamp).
     pub t_exp: Option<f64>,
     /// Real time of `t_exp`: only in the manager's answers (see
     /// [`Record::t_real`]).
@@ -826,8 +848,8 @@ pub struct HistoryItem {
     pub slot: Option<Slot>,
     /// The variable.
     pub var: VarName,
-    /// Its value; `None` where its key was removed (readers stop filling
-    /// forward).
+    /// Its value; `None` where it was set to null (a gap: readers stop
+    /// filling forward).
     pub value: Option<Value>,
 }
 
@@ -864,6 +886,15 @@ pub enum StreamItem {
     },
     /// A device's checkpoint.
     Checkpoint(CheckpointItem),
+    /// Keys a `clear` removed from the device's live view (relayed at the
+    /// clearing connection's checkpoint, before its values): only the live
+    /// view, never the stored state (docs/datasink.md, review G2).
+    Cleared {
+        /// The device.
+        device: DeviceId,
+        /// Split between keys.
+        keys: Vec<String>,
+    },
     /// One history value.
     History(HistoryItem),
     /// Everything of the device up to `committed_seq` is in the database.
@@ -873,8 +904,9 @@ pub enum StreamItem {
         /// The highest committed `seq`.
         committed_seq: u64,
     },
-    /// The device's reactor connected (its state starts over: a full set
-    /// and a checkpoint follow) or its link dropped (stale).
+    /// The device's first sender connection opened (none was open), or its
+    /// last one ended (its state is stale). Nothing starts over: each
+    /// owner's keys stay until it sends them again (docs/datasink.md 5.1).
     Connection {
         /// The device.
         device: DeviceId,
@@ -947,10 +979,23 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_sync_implies_commit() {
-        assert!(!CheckpointArgs::default().commits());
-        assert!(CheckpointArgs { commit: false, sync: true, ..Default::default() }.commits());
-        assert!(CheckpointArgs { commit: true, sync: false, ..Default::default() }.commits());
+    fn the_script_keys_pattern() {
+        let p = ClearPattern::script_keys();
+        for k in [
+            "var/od.x",
+            "var/od.x/meta.record",
+            "script/od/integral",
+            "run/timer/od/t",
+            "run/last_run/od/tick",
+            "run/active/od",
+            "status/script/od",
+            "status/stalled/od",
+        ] {
+            assert!(p.matches(k), "{k}");
+        }
+        for k in ["var/hw.temp.ir", "var/hw.led_v.scale/meta.record", "run/slot", "status/hal_state", "status/paused", "hal/x"] {
+            assert!(!p.matches(k), "{k}");
+        }
     }
 
     #[test]
@@ -962,14 +1007,14 @@ mod tests {
         m.min = Some(0.0);
         m.choices = vec![Value::Int(1)];
         let entries = vec![
-            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), version: 7, meta: Some(m), stamp: 12 },
+            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), meta: Some(m), stamp: 12 },
             Entry::set(
                 "script/a/h",
                 PlainValue::Map(
                     [("x".to_string(), PlainValue::Array(vec![PlainValue::Int(-3), PlainValue::Bool(true)]))].into(),
                 ),
             ),
-            Entry::remove("run/timer/a/t"),
+            Entry::null("status/paused"),
         ];
         let b = ValueBatch { entries };
         let j = serde_json::to_string(&b).unwrap();

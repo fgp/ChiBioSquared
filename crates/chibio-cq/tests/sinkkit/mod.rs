@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use chibio_api::stream::{Entry, EventRecord};
-use chibio_cq::services::datalogger::{checkpoint, event, value};
+use chibio_api::stream::{ClearPattern, Entry, EventRecord};
+use chibio_cq::services::datalogger::{checkpoint, clear, event, value};
 use chibio_cq::sock;
 use chibio_cq::wire::{self, Hello, HelloReply, MAX_MESSAGE, Message, MsgKind, ReplyHeader, Status};
 
@@ -92,6 +92,7 @@ pub enum Msg {
     Values(Vec<Entry>),
     Events(Vec<EventRecord>),
     Checkpoint { stamp: u64, dropped: u64 },
+    Clear { pattern: ClearPattern, stamp: u64 },
 }
 
 /// `V`, `E`, `C` per message.
@@ -101,6 +102,7 @@ pub fn kinds(msgs: &[Msg]) -> String {
             Msg::Values(_) => 'V',
             Msg::Events(_) => 'E',
             Msg::Checkpoint { .. } => 'C',
+            Msg::Clear { .. } => 'X',
         })
         .collect()
 }
@@ -112,6 +114,10 @@ pub struct Model {
     pub staged: BTreeMap<String, Entry>,
     pub committed: BTreeMap<String, Entry>,
     pub events: Vec<EventRecord>,
+    /// The clears since the last checkpoint.
+    pub clears: Vec<(ClearPattern, u64)>,
+    /// The clears applied at checkpoints, in order.
+    pub cleared: Vec<(ClearPattern, u64)>,
     /// (stamp, dropped) of each checkpoint.
     pub checkpoints: Vec<(u64, u64)>,
     /// Value messages.
@@ -130,8 +136,14 @@ impl Model {
                 }
             }
             Msg::Events(es) => self.events.extend(es.iter().cloned()),
+            Msg::Clear { pattern, stamp } => self.clears.push((pattern.clone(), *stamp)),
             Msg::Checkpoint { stamp, dropped } => {
                 self.checkpoints.push((*stamp, *dropped));
+                // Clears first, then the values (as the datalogger).
+                for (p, s) in std::mem::take(&mut self.clears) {
+                    self.committed.retain(|k, e| !(p.matches(k) && e.stamp <= s));
+                    self.cleared.push((p, s));
+                }
                 let staged = std::mem::take(&mut self.staged);
                 self.committed.extend(staged);
             }
@@ -159,8 +171,11 @@ pub fn decode(buf: &[u8]) -> Result<Msg, String> {
         c if c == event::ID => Msg::Events(chibio_cq::decode::<event::Request>(body).unwrap().batch.records),
         c if c == checkpoint::ID => {
             let r: checkpoint::Request = chibio_cq::decode(body).unwrap();
-            assert!(!r.commit && !r.sync, "a sink never commits");
             Msg::Checkpoint { stamp: r.stamp, dropped: r.dropped }
+        }
+        c if c == clear::ID => {
+            let r: clear::Request = chibio_cq::decode(body).unwrap();
+            Msg::Clear { pattern: r.pattern, stamp: r.stamp }
         }
         other => panic!("command {other}"),
     })
@@ -228,12 +243,7 @@ impl FakeLogger {
     }
 
     fn make(backlog: Option<i32>) -> FakeLogger {
-        let lg = FakeLogger {
-            dir: tempfile::tempdir().unwrap(),
-            backlog,
-            listener: RefCell::new(None),
-            conns: RefCell::new(Vec::new()),
-        };
+        let lg = FakeLogger { dir: tempfile::tempdir().unwrap(), backlog, listener: RefCell::new(None), conns: RefCell::new(Vec::new()) };
         lg.restart();
         lg
     }

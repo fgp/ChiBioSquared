@@ -114,6 +114,8 @@ impl Server {
                 v.dropped_reported += dropped;
                 v.checkpoints += 1;
             }
+            // The owners here send no clears.
+            Msg::Clear { .. } => {}
         }
         if let Some(e) = err {
             sh.event_order_errors.push(e);
