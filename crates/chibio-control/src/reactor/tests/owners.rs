@@ -279,3 +279,112 @@ fn the_hal_poll_never_blocks_the_adapters_thread() {
         drop(c);
     }
 }
+
+/// A datalogger that accepts connections and never reads them (a stopped
+/// one: the kernel queues what is sent until the socket buffers are full).
+struct Stalled {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    accepted: Arc<Mutex<Vec<std::os::fd::OwnedFd>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stalled {
+    fn start(path: &std::path::Path) -> Stalled {
+        use std::os::fd::AsFd;
+        let listener = chibio_cq::sock::bind(path).unwrap();
+        let stop: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let accepted: Arc<Mutex<Vec<std::os::fd::OwnedFd>>> = Arc::default();
+        let (s, a) = (stop.clone(), accepted.clone());
+        let thread = std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                while let Ok(Some(fd)) = chibio_cq::sock::accept(listener.as_fd()) {
+                    a.lock().unwrap().push(fd);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Stalled { stop, accepted, thread: Some(thread) }
+    }
+}
+
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.accepted.lock().unwrap().clear();
+    }
+}
+
+/// A script that writes a recorded variable and a field every second.
+const LOUD: &str = r#"
+declare_variable("n", #{ defaultvalue: 0, record: true });
+declare_variable("m", #{ defaultvalue: 0.0, record: true });
+on(every(1.0), "tick");
+state.n = 0;
+fn tick(info) { state.n += 1; loud.n = state.n; loud.m = state.n * 0.5; }
+"#;
+
+/// A datalogger that stops reading (docs/datasink.md 4, 5.3: the reactor
+/// never waits for it): for 3 virtual minutes every owner's socket is full
+/// and its sends back off; meanwhile the scripts keep their schedule, the
+/// adapters thread polls the HAL every 2 s and renews a manual output's
+/// lease, virtual time never waits for an owner, and each owner keeps its
+/// one connection (no reconnect loop). A datalogger reading again gets
+/// every owner's current state, and the updates lost meanwhile are counted.
+#[test]
+fn a_stalled_datalogger_blocks_no_owner() {
+    let mut rig = Rig::new();
+    let polls: Arc<Mutex<u32>> = Arc::default();
+    let mut cfg = rig.config();
+    let (hal, clock, p) = (rig.hal.clone() as Arc<dyn Controller>, rig.clock.clone() as Arc<dyn Clock>, polls.clone());
+    let id = rig.id.clone();
+    cfg.hal_poll = Some(Arc::new(move || {
+        Box::new(SlowPoll { reactor: hal.reactor(&id), hal: hal.clone(), clock: clock.clone(), delay: Some(Duration::ZERO), started: None, polls: p.clone() }) as Box<dyn HalPoll>
+    }));
+    let c = Reactor::new(cfg, rig.clock.clone(), rig.hal.clone(), rig.link()).unwrap();
+    rig.settle();
+    rig.join_and_run(&c, rig.scripts(&[("loud", LOUD), ("probe", PROBE), ("quiet", QUIET)]), &["loud", "probe"]);
+    rig.run_for(5.0);
+    assert!(live_state(&rig).contains_key("var/loud.n"));
+    // The datalogger stops reading.
+    rig.server.take().unwrap().shutdown();
+    rig.ds.shutdown_committer();
+    let stalled = Stalled::start(&rig.link());
+    let s = ManualSession::new("m").unwrap();
+    c.manual_set(&s, &VarName::new("hw.stir.level").unwrap(), Value::Float(0.5)).unwrap();
+    let (polls0, n0) = (*polls.lock().unwrap(), c.store().get("loud.n").unwrap());
+    let mut slowest = Duration::ZERO;
+    for _ in 0..72 {
+        let t = Instant::now();
+        rig.run_for(2.5);
+        slowest = slowest.max(t.elapsed());
+        c.manual_keepalive(&s).unwrap();
+        assert!(rig.sim.output_level(Slot::M0, Output::Stir).unwrap() > 0.0, "the manual output's lease renewed");
+    }
+    let polls_n = *polls.lock().unwrap() - polls0;
+    assert!((85..=95).contains(&polls_n), "the HAL polled every 2 s: {polls_n} in 180 s");
+    let Value::Int(n0) = n0 else { panic!() };
+    assert_eq!(c.store().get("loud.n").unwrap(), Value::Int(n0 + 180), "the script kept its schedule");
+    assert!(slowest < Duration::from_secs(2), "2.5 s of virtual time took {slowest:?}: an owner waited");
+    let conns = stalled.accepted.lock().unwrap().len();
+    assert!(conns <= 8, "every owner keeps its connection: {conns} accepted");
+    // It reads again (a new one, as after SIGCONT the old one would).
+    drop(stalled);
+    let (ds, server) = serve_datalogger(&rig.clock, rig.dir.path(), &rig.sock_dir, &rig.exp.folder);
+    rig.ds = ds;
+    rig.server = Some(server);
+    for _ in 0..4 {
+        rig.run_for(2.5);
+        c.manual_keepalive(&s).unwrap();
+    }
+    let Value::Int(n) = c.store().get("loud.n").unwrap() else { panic!() };
+    let live = live_state(&rig);
+    assert_eq!(live.get("var/loud.n"), Some(&PlainValue::Int(n)), "the current state back");
+    assert_eq!(live.get("var/hw.stir.level"), Some(&PlainValue::Float(0.5)));
+    let dropped = rig.ds.inspect(|b| b.state_of(&None)).get(chibio_api::stream::keys::DATALOGGER_DROPPED_UPDATES).cloned().flatten();
+    assert!(matches!(dropped, Some(PlainValue::Int(d)) if d > 0), "the lost updates counted: {dropped:?}");
+    c.release_manual(&s, "stir").unwrap();
+    rig.crash(c);
+}
