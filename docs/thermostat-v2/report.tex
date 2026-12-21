@@ -158,6 +158,7 @@ slowly whenever $\kappa$ or $T_m$ change. Set-point handling is as in legacy
 (\path{crates/chibio-control/src/runtime/tests/thermostat_variants/pi_ff.rhai}).
 
 \subsection{Extended Kalman filter}
+\label{sec:ekf}
 State $x = (T, h, d, g, \eta, s)$. $d$ is the heat loss at $T_{\mathrm{ref}} =
 \SI{37}{\celsius}$ in duty units, $\eta$ the heater's efficiency relative to the
 nominal $a$, and $s = \ln\tau_h$. The model is
@@ -400,9 +401,13 @@ chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
 \[
   q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
 \]
-It publishes $q_k$ (\texttt{pump1\_dosed}) and its plan $q_{k+1},\dots,q_{k+N-1}$ for
-an unchanged request (\texttt{pump1\_plan}, a comma-separated string: controller
-variables hold no lists). The thermostat evaluates its medium feed-forward at the rate
+It publishes $q_k$ (\texttt{pump1\_dosed}). Whoever sets the requests may publish the
+ones it expects next, $r_{k+1}, r_{k+2}, \dots$ (\texttt{pump1\_plan}, a comma-separated
+string, as controller variables hold no lists; a forecast, revised as rarely as
+possible; empty: the request stays). The chemostat does not use the plan. The
+thermostat keeps the requests it has seen, extends them with the plan (then the last
+request), and runs them through $S$ to get the coming doses $q_{k+1}, q_{k+2}, \dots$;
+It evaluates its medium feed-forward at the rate
 one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$: with
 $a = \tau_h/(60\,c)$ cycles ($c$ the cycle in minutes) and $i = \lfloor a \rfloor$,
 \[
@@ -476,32 +481,20 @@ cool the vial six times less, and the turbidostat reactors are unchanged. The zi
 take a little longer, because their dilution now ramps in, and the growth estimate after
 3 h is 2.3/h instead of 2.6/h (true 2.8/h; it starts at 2.0 and converges per zigzag).
 
-\subsection{A delay before the ramp}
-The chemostat can also start a request $k$ cycles late (\texttt{pump1\_delay}; the first
-$k$ FIR coefficients are 0). The thermostat then learns of a train one cycle before its
-first dose. \texttt{pump1\_plan} ($N + k - 1$ rates) and \texttt{pump1\_pending}
-include the delay.
-Ramp $N = 4$, rms [min, max] of the 1-minute means (\si{\celsius}):
-
-\begin{center}\small
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{lcccc}
-\toprule
-& no ramp & $k = 0$ & $k = 1$ & $k = 2$\\
-\midrule
-trains (lag \SI{40}{s}) & 0.22 [$-0.72$, $+0.81$] & 0.12 [$-0.56$, $+0.43$] & 0.12 [$-0.42$, $+0.38$] & 0.13 [$-0.56$, $+0.38$]\\
-turbidostat-like & 0.30 [$-1.59$, $+1.06$] & 0.13 [$-0.54$, $+0.34$] & 0.13 [$-0.70$, $+0.36$] & 0.15 [$-0.86$, $+0.39$]\\
-lag 30$\to$\SI{75}{s} & 0.29 [$-1.24$, $+1.24$] & 0.16 [$-0.62$, $+0.61$] & 0.16 [$-0.55$, $+0.56$] & 0.16 [$-0.68$, $+0.63$]\\
-trains, lag \SI{85}{s}: rms / worst & 0.27 / 0.79 & 0.12 / 0.48 & 0.11 / 0.39 & --\\
-\bottomrule
-\end{tabular}}
-\end{center}
-
-A delay helps only when the heater lag is longer than a cycle; with the ramp, what
-remains is mostly the per-dose sawtooth, pump scatter and the learning of $g$, which no
-delay changes. A delay of $k$ cycles also delays every dilution. With fast growth that
-lets the OD overshoot: with a doubling time of \SI{20}{min}, $e^{\ln 2 \cdot 3/20}$, about
-11\,\% in 3 minutes. The delay therefore defaults to 0.
+\subsection{No delay before the ramp}
+We also tried starting each request $k$ cycles late (the first $k$ FIR coefficients
+0), so that the thermostat learns of a train before its first dose. Ramp $N = 4$, worst
+1-minute mean: trains with a heater lag of \SI{85}{s} 0.48 (no delay) and
+\SI{0.39}{\celsius} ($k = 1$); for the scenarios with a lag of 30--\SI{75}{s} it made no
+clear difference (trains rms 0.12 for $k = 0, 1, 2$; turbidostat-like 0.13, 0.13, 0.15).
+With the ramp, what remains is mostly the per-dose sawtooth, pump scatter and the
+learning of $g$, which no delay changes. A delay also postpones every dilution, which
+lets the OD overshoot with fast growth: with a doubling time of \SI{20}{min} about
+$e^{\ln 2 \cdot 3/20} - 1 \approx 11\,\%$ in 3 minutes. A turbidostat that plans ahead
+gives the thermostat the same lead through \texttt{pump1\_plan} without that cost, so
+the delay was dropped. Announcing the next two requests in \texttt{pump1\_plan} gives
+the same result as the delay (lag \SI{85}{s}: worst 1-minute mean 0.48 $\to$
+\SI{0.39}{\celsius}, rms 0.12 either way).
 
 \begin{figure}[p]
 \centering
@@ -511,6 +504,126 @@ lets the OD overshoot: with a doubling time of \SI{20}{min}, $e^{\ln 2 \cdot 3/2
 chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
 \end{figure}
 \clearpage
+\section{A planning turbidostat, and the limit of the loop}
+\label{sec:planning}
+The ramp lets the thermostat see a change of the medium rate coming. It cannot help
+with what it does not know: when the turbidostat will ask for a change at all. A
+turbidostat that estimates the culture instead of reacting to it can say so in advance,
+which is what \texttt{pump1\_plan} is for.
+
+\subsection{The controller}
+The prototype (\texttt{kf\_turbidostat.rhai}) keeps, per cycle,
+\[
+  l = \ln \mathrm{OD}, \qquad \mu\ \text{(growth rate, 1/h)}, \qquad
+  \kappa\ \text{(ml really delivered per nominal ml)},
+\]
+with
+\[
+  l \;\to\; l + \mu\,\Delta t/3600 - \kappa\,v/V, \qquad \mu,\kappa:\ \text{random walks},
+\]
+where $v$ is the nominal volume dosed and $V$ the culture volume. A reading of the OD
+updates all three (an extended Kalman filter, as in section~\ref{sec:ekf}): the growth
+between doses identifies $\mu$, the drop at a dose identifies $\kappa$. Neither is known
+to legacy's PI controller, which only reacts.
+
+With the culture known, the rate that holds the OD is $r^\ast = \mu V/(60\kappa)$
+nominal ml/min; the controller asks for $r^\ast$ plus what brings the OD back to the
+target over \texttt{horizon} cycles, and publishes the rates it expects to ask for in
+the next \texttt{plan\_cycles} cycles.
+
+\subsection{Results}
+The whole loop in the simulator (OD, chemostat, turbidostat, Kalman thermostat), a
+culture doubling in \SI{20}{min}, the device-like pump, medium at \SI{29}{\celsius},
+heater lag \SI{40}{s}, ramp $N = 4$; \SI{6}{h}, measured from the first hour on. The OD
+is compared with its target, \SI{10}{min} after each change on.
+
+\begin{center}\small
+\begin{tabular}{llcccc}
+\toprule
+& & \multicolumn{2}{c}{$T$, 1-min mean (\si{\celsius})} & \multicolumn{2}{c}{OD}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+scenario & turbidostat & rms & worst & rms & worst\\
+\midrule
+steady & legacy PI & 0.092 & 0.27 & 0.061 & 0.145\\
+steady & Kalman, no plan & 0.090 & 0.26 & 0.010 & 0.032\\
+steady & Kalman, plan 1--5 & 0.091 & 0.26 & 0.010 & 0.032\\
+\midrule
+OD target step & legacy PI & 0.094 & 0.27 & 0.063 & 0.145\\
+OD target step & Kalman, no plan & 0.087 & 0.26 & 0.010 & 0.050\\
+OD target step & Kalman, plan 3 & 0.087 & 0.26 & 0.010 & 0.050\\
+\midrule
+step, lag \SI{85}{s} & legacy PI & 0.091 & 0.32 & 0.065 & 0.152\\
+step, lag \SI{85}{s} & Kalman, plan 3 & 0.095 & 0.27 & 0.010 & 0.051\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The OD is held six times closer (rms 0.061 $\to$ \SI{0.010}{OD}), and the long-lag case
+is the only one where the temperature improves much (worst 0.32 $\to$
+\SI{0.27}{\celsius}). \emph{The planning length makes no difference} (identical to two
+decimals for 1, 3 and 5 cycles; a test asserts that the plan really is published, so
+this is not a plumbing failure). The reason is that the planning controller doses a
+little every cycle instead of in bursts: with the dosing already smooth, there is
+nothing left for the thermostat to anticipate. Planning earns its keep on the OD side,
+not the temperature side.
+
+\subsection{How far from the physically ideal controller}
+\label{sec:ideal}
+An ideal controller knows the true temperature, the exact heater lag and every dose in
+advance. It still cannot undo a dose: cold medium cools the culture by $(v/V)(T -
+T_{\mathrm{med}})$ \emph{at once}, while the heater warms at most at $A \approx
+\SI{0.032}{\kelvin\per\second}$. The best it can do is centre that sawtooth on the
+target, leaving a worst deviation of half the step.
+
+Removing, one at a time, what the controller does not know (same run, \SI{5}{h}):
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{1-min mean} & \multicolumn{2}{c}{\SI{10}{s} samples}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+plant & rms & worst & rms & worst\\
+\midrule
+as the device & 0.085 & 0.24 & 0.111 & 0.37\\
+no IR noise & 0.047 & 0.18 & 0.085 & 0.31\\
+no IR noise, no pump scatter & 0.005 & 0.01 & 0.069 & 0.11\\
+\quad and medium at \SI{33}{\celsius} & 0.002 & 0.01 & 0.035 & 0.06\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two things follow.
+
+\emph{The controller is essentially optimal.} Given a plant it knows, it holds the
+1-minute mean to \SI{0.01}{\celsius}. What is left in the \SI{10}{s} samples, worst
+\SI{0.11}{\celsius}, agrees with the analytic bound of half the dose step
+(\SI{0.12}{\celsius} for these runs), and halving the medium's temperature deficit
+halves it again (\SI{0.06}{\celsius}). So the instantaneous deviation is set by the dose
+size and the medium temperature, not by the controller, and no control law can go below
+it.
+
+\emph{What is left is the pump, then the sensor.} Of the \SI{0.24}{\celsius} worst
+1-minute mean on the device-like plant, the IR noise accounts for 0.24 $\to$ 0.18 and
+the pump's run-to-run scatter (15\,\%) and drift (25\,\%) for 0.18 $\to$ 0.01. The
+filter learns the pump's mean strength ($g$, and $\kappa$ in the turbidostat), but
+scatter is by definition unpredictable: how much a given run delivers is only known
+afterwards, from the temperature drop it causes. A tighter temperature therefore needs
+better hardware knowledge (a calibrated or metered pump, or warmer medium), not a better
+control law.
+
+\subsection{Open questions}
+\begin{itemize}
+\item The planning turbidostat replaces legacy's \texttt{RegulateOD}, a larger departure
+  than the ramp, and is so far a prototype beside the standard script, not a
+  replacement for it.
+\item The zigzag sets the OD target beyond the bounds it wants, because it cannot tell
+  the turbidostat what it will want next. With a published OD prediction it could write
+  an \texttt{od\_plan} instead, and trade a small, bounded excursion past its bounds
+  against revising a plan. Not implemented.
+\item Robustness of the OD filter against artefacts (bubbles, a stirring change) and
+  against a growth rate that changes abruptly (lag phase, diauxie) is untested.
+\end{itemize}
+
 \section{Implementation and deviations}
 \begin{itemize}
 \item \path{scripts/std/thermostat.rhai}: the EKF and the control law, with
@@ -520,7 +633,8 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
   re-activations. $T$ and $h$ start afresh after a gap of more than \SI{5}{min} or a
   new activation.
 \item Medium signal: \texttt{on(event("chemostat.pumping"))}, reading the chemostat's
-  \texttt{pump1\_dosed}, \texttt{pump1\_plan}, \texttt{cycle} and \texttt{flow}. This works with whatever
+  \texttt{pump1\_dosed}, \texttt{pump1\_rate}, \texttt{pump1\_plan},
+  \texttt{pump1\_smoothing}, \texttt{cycle} and \texttt{flow}. This works with whatever
   sets \texttt{pump1\_rate} (the turbidostat, the user). Without an attached
   chemostat the handler never runs and the thermostat works without the medium term.
 \item Departure from legacy: the control law replaces the PI controller. The legacy
@@ -529,9 +643,8 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
   those vectors could be replayed against \texttt{legacy\_control} instead.
   \texttt{thermalized} is unchanged.
 \item Medium ramp (section~\ref{sec:ramp}): the chemostat variables
-  \texttt{pump1\_smoothing} (default 4; 1: off, as in legacy), \texttt{pump1\_delay}
-  (default 0), \texttt{pump1\_dosed},
-  \texttt{pump1\_next} and \texttt{pump1\_pending}. The turbidostat uses the pending volume, and the
+  \texttt{pump1\_smoothing} (default 4; 1: off, as in legacy), \texttt{pump1\_dosed},
+  \texttt{pump1\_plan} (written by the turbidostat, if it plans) and \texttt{pump1\_pending}. The turbidostat uses the pending volume, and the
   thermostat heats ahead of the ramp. Both are unchanged while the ramp is off.
 \item Simulator: heater lag, mixing-in of medium at \texttt{medium\_c}, device-fitted
   $K$ and $\tau$, pump scatter and drift (default 0), and \texttt{set\_physics} for

@@ -381,9 +381,15 @@ mod tests {
         assert!(!var("od", "true_od").advanced);
         assert_eq!(var("thermostat", "target").unit.as_deref(), Some("°C"));
         assert!(var("chemostat", "pump1_rate").writable);
-        // Every string setting of the standard scripts with a fixed vocabulary has choices.
+        // Every string setting of the standard scripts with a fixed vocabulary has
+        // choices. `chemostat.pump1_plan` is free-form (a list of rates one script
+        // writes for another), not a setting picked from a vocabulary.
+        const FREE_FORM: &[&str] = &["chemostat.pump1_plan"];
         for (_, i) in &infos {
             for m in i.variables.iter().filter(|m| m.writable && m.ty == VarType::String) {
+                if FREE_FORM.contains(&m.name.as_str()) {
+                    continue;
+                }
                 assert!(!m.choices.is_empty(), "{} has no choices", m.name);
             }
         }

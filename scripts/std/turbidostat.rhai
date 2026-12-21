@@ -3,7 +3,10 @@
 describe(#{ title: "Turbidostat", standard: true,
             description: "Keeps the OD at the target by setting the chemostat's pump rates." });
 needs(["chemostat", "od"]);
-own(["chemostat.pump1_rate", "chemostat.pump2_rate"]);
+// pump1_plan: the rates it expects to request after this cycle. This turbidostat does not
+// plan ahead and leaves it empty (the rate stays); owning it keeps others from writing
+// it, and switching the turbidostat off clears it.
+own(["chemostat.pump1_rate", "chemostat.pump2_rate", "chemostat.pump1_plan"]);
 declare_variable("target", #{ direction: "bidirectional", defaultvalue: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
 declare_variable("volume", #{ direction: "input", defaultvalue: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
 // At most 5 ml (legacy: 4.8): against overflows when the OD is wrong.

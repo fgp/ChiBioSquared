@@ -21,12 +21,15 @@
 //
 // With `pump1_smoothing` above 1 the medium pump doses the mean of the last that many
 // requested rates (`pump1_rate`), so a change of the rate ramps in over that many
-// cycles; with `pump1_delay` above 0 it starts that many cycles after the request. What it doses this cycle is `pump1_dosed`, what it will dose in the next one
-// in the coming cycles if the request stays as it is `pump1_plan` (comma-separated, one
-// rate per cycle, as far as the ramp and delay have fixed them; then the request): the
-// thermostat heats ahead with it. What
-// the ramp will still pump of the requests so far is `pump1_pending`: the turbidostat
-// counts it as pumped.
+// cycles. What it doses this cycle is `pump1_dosed`. What the ramp will still pump of the requests
+// so far is `pump1_pending`: the turbidostat counts it as pumped.
+//
+// `pump1_plan` is for whoever sets `pump1_rate` (the turbidostat) to say which rates it
+// expects to request in the cycles after this one (ml/min, comma-separated; empty: the
+// request stays as it is). The writer may revise it every cycle, but should keep
+// revisions rare and small: others act on it. It is purely informational: the chemostat
+// neither reads nor writes it. The thermostat runs `pump1_rate` and the plan through the ramp to heat
+// ahead of the coming doses.
 
 describe(#{ title: "Chemostat", standard: true,
             description: "Stirs, and exchanges medium at the given pump rates." });
@@ -42,13 +45,9 @@ declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
 // thermostat can heat ahead of it (docs/thermostat-v2/report.tex, section 5). Legacy: 1.
 declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 4, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
                              description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
-// 0: in the simulator a delay helped the temperature only for heater lags longer than a
-// cycle, and it delays every dilution (docs/thermostat-v2/report.tex, section 5).
-declare_variable("pump1_delay", #{ direction: "input", defaultvalue: 0, min: 0, max: 5, label: "Medium delay", group: "Pumps", unit: "cycles",
-                         description: "a requested medium rate starts to be pumped this many cycles later (then ramps in over the medium ramp)" });
 declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("pump1_plan", #{ defaultvalue: "", label: "Medium plan", group: "Pumps",
-                        description: "what the medium pump will dose in the next cycles (ml/min, comma-separated) if the request stays as it is" });
+declare_variable("pump1_plan", #{ defaultvalue: "", direction: "bidirectional", label: "Medium plan", group: "Pumps",
+                        description: "the medium pump rates expected to be requested in the cycles after this one (ml/min, comma-separated; empty: the rate stays). A forecast, revised as rarely as possible. Informational: the chemostat does not use it" });
 declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
                            description: "what the ramp will still pump of the rates requested so far (nominal)" });
 declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
@@ -136,38 +135,21 @@ fn handle_settled(info) { emit("settled"); }
 // the waste pump also runs in the 10 cycles after the last medium, and every fifth
 // cycle for longer, to keep its tubes clear.
 fn handle_measured(info) {
-    // The medium ramp: a request is pumped in n shares, one per cycle, starting k cycles
-    // after it was made (an FIR filter whose first k coefficients are 0). Requests
-    // missing at the start count as 0.
+    // The medium ramp: a request is pumped in n shares, one per cycle, from the cycle it
+    // was made in (an FIR moving average). Requests missing at the start count as 0.
     let n = max(chemostat.pump1_smoothing, 1);
-    let k = max(chemostat.pump1_delay, 0);
     state.requests.push(chemostat.pump1_rate);
-    while state.requests.len() > n + k { state.requests.remove(0); }
+    while state.requests.len() > n { state.requests.remove(0); }
     let len = state.requests.len();
     let medium = 0.0;
     let pending = 0.0;
     for i in 0..len {
         let age = len - 1 - i;           // 0: this cycle's request
-        let r = state.requests[i];
-        if age >= k && age < k + n { medium += r; }
-        // The shares still to come: at the ages after this one, up to k + n - 1.
-        pending += r * max(k + n - 1 - max(age, k - 1), 0);
+        medium += state.requests[i];
+        pending += state.requests[i] * (n - 1 - age);   // the shares still to come
     }
     medium /= n;
     chemostat.pump1_dosed = medium;
-    // The plan: the dose j cycles from now takes the requests that will then be k to
-    // k + n - 1 cycles old; those not made yet are taken to be this one.
-    let plan = "";
-    for j in 1..max(k + n, 2) {
-        let v = 0.0;
-        for m in k..(k + n) {
-            let age = m - j;
-            v += if age < 0 { chemostat.pump1_rate } else if age < len { state.requests[len - 1 - age] } else { 0.0 };
-        }
-        if j > 1 { plan += ","; }
-        plan += `${(v / n * 10000.0).round() / 10000.0}`;
-    }
-    chemostat.pump1_plan = plan;
     chemostat.pump1_pending = pending / n * chemostat.cycle;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
     let slack = 0.06 * chemostat.flow / chemostat.cycle;

@@ -94,7 +94,8 @@ state.prev_out = false;      // the last innovation was beyond CLIP sigma
 state.prev_nu = 0.0;         // and its value
 state.dose_t = -1.0e9;       // the last `chemostat.pumping`: when,
 state.dose_v = 0.0;          //   the nominal volume of medium (ml),
-state.plan_v = [];           //   those planned for the next cycles (chemostat.pump1_plan),
+state.plan_v = [];           //   those of the next cycles' doses, as far as known,
+state.reqs = [];             //   the requested rates (chemostat.pump1_rate), newest last,
 state.dose_cycle = 1.0;      //   the chemostat cycle (min)
 state.ir_smooth = 0.0;       // the filtered IR temperature (valid once last_good_t >= 0)
 state.in_tolerance = 0;      // consecutive readings with ir_smooth within the tolerance of the target
@@ -131,13 +132,34 @@ fn handle_pumping(info) {
     let most = min(60.0 * cycle, 300.0);
     state.dose_t = now();
     state.dose_v = min(chemostat.pump1_dosed * cycle / chemostat.flow, most) * chemostat.flow;
-    // The chemostat's plan: the nominal volumes of the next cycles' doses.
-    state.plan_v = [];
+    // The next cycles' doses: the requests so far and those planned (chemostat.pump1_plan;
+    // after it, or without one, the request stays), through the chemostat's ramp.
+    state.reqs.push(chemostat.pump1_rate);
+    while state.reqs.len() > 16 { state.reqs.remove(0); }
+    let planned = [];
     let plan = chemostat.pump1_plan;     // a copy: a method call on the variable writes it back
     if plan != "" {
-        for x in plan.split(",") {
-            state.plan_v.push(min(parse_float(x) * cycle / chemostat.flow, most) * chemostat.flow);
+        try {
+            for x in plan.split(",") { planned.push(max(parse_float(x), 0.0)); }
+        } catch (e) {
+            planned = [];                // not a list of numbers: as if there were none
         }
+    }
+    let n = max(chemostat.pump1_smoothing, 1);
+    let len = state.reqs.len();
+    let last = if planned.len() > 0 { planned[planned.len() - 1] } else { chemostat.pump1_rate };
+    state.plan_v = [];
+    for j in 1..(max(n, 2) + planned.len()) {
+        let v = 0.0;
+        for m in 0..n {
+            let i = j - m;               // the request i cycles from now (0: this one)
+            v += if i > 0 {
+                if i <= planned.len() { planned[i - 1] } else { last }
+            } else {
+                state.reqs[max(len - 1 + i, 0)]   // before the first one seen: as that one
+            };
+        }
+        state.plan_v.push(min(v / n * cycle / chemostat.flow, most) * chemostat.flow);
     }
     state.dose_cycle = cycle;
     if persist.x.len() == 0 || state.stale || state.blind >= 0.0 { return; }
@@ -322,9 +344,9 @@ fn update(ir) {
 
 // The nominal medium rate (ml/min) of the current chemostat cycle, 0 if it is over.
 // The medium rate (nominal ml/min) one heater lag ahead: the heat sent now arrives then.
-// The chemostat ramps a change of the rate in (`pump1_smoothing`, `pump1_delay`) and
-// publishes its plan for the next cycles; between the doses the rate is interpolated,
-// after the plan it stays at its last value.
+// The doses of the next cycles are known from the requests so far, the plan of whoever
+// sets them, and the chemostat's ramp (`handle_pumping`); between the doses the rate is
+// interpolated, after them it stays at the last one.
 fn medium_rate() {
     if now() - state.dose_t > DOSE_TIMEOUT * 60.0 * state.dose_cycle { return 0.0; }
     let ahead = persist.x[5].exp() / (60.0 * state.dose_cycle);   // in cycles
