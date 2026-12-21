@@ -125,7 +125,10 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
   at the next checkpoint, and dropped if the connection ends without one. A key is
   marked sent only once its message was queued. `SOCK_SEQPACKET`: a message goes whole or not at
   all, so EAGAIN can only stop a batch between messages.
-* **EAGAIN:** keep the rest, retry once per second.
+* **EAGAIN:** keep the rest, retry with a progressive back-off (user): 32 ms after the first
+  EAGAIN, doubled on every further one, at most 4 s; back to 32 ms once a send got everything out
+  (the sink is no longer blocked). Only one timer is pending at a time; a back-off timer ends a
+  block, never the wait for a reconnect.
 * **Disconnected** (peer gone, connect failed): wait 1 s, then try to connect once per second.
   After a connect: the hello, **every key it holds** (the shadow overlaid with the pending
   changes: the sink keeps the newest value of each changed key anyway, to coalesce and to retry,
@@ -133,9 +136,9 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
   events, then a checkpoint. Everything non-blocking; a full state
   that does not fit goes out over several pumps. This happens at `run` too: the adapters thread's
   `hw.*` with metadata (some 10–30 KiB, plus the kernel's per-message overhead) may not fit the
-  32 KiB socket buffer, and the rest goes out at the next retry (1 s), possibly after the
-  manager's `flush`(sync) confirmed the join. Harmless and intended: at a join no script is
-  active, so what a crash in that second loses is declared defaults, which a resume restores
+  32 KiB socket buffer, and the rest goes out at the next retries (32 ms, 64 ms, …, while the
+  datalogger reads), possibly after the manager's `flush`(sync) confirmed the join. Harmless and
+  intended: at a join no script is active, so what a crash in that moment loses is declared defaults, which a resume restores
   anyway.
 * **Re-entrancy:** a call from inside a send (a store hook firing during a send) queues and does
   not send.
@@ -506,7 +509,7 @@ Each item: the problem in short, and how it was resolved.
   set in datalogger.rs 339) goes from 1 MiB to 32 KiB (user), so a sink holds at most 64 KiB
   (32 KiB socket + 32 KiB unsent events): a message is at most 4 KiB, a typical value message
   under ~500 bytes, so a few hundred messages fit; a full state that does not fit goes out over
-  several pumps (section 4). Measure the threads' stacks on the BeagleBone.
+  several retries with the EAGAIN back-off (32 ms doubling to 4 s, section 4). Measure the threads' stacks on the BeagleBone.
 * **M4. No loss record in the experiment.** With the reactors' `records_lost` gone, reactor-side
   loss shows only in `datalogger/dropped_updates` (memory only, not recorded by default); the
   experiment database and export keep no trace. *Agreed:* fine; users who care switch on the
@@ -538,7 +541,7 @@ Each item: the problem in short, and how it was resolved.
 | `chibio-control` `runtime/host.rs` | a thread per loaded script, started at `run` after the restore; activation without spawn/reap; the timer in the loop; source stamps at the end of a handler run; script errors out of the alerts; the monitor owns the stall key; resume ignores timers of inactive scripts |
 | `chibio-control` `adapters/` | HAL poll, pause/resume, manual expiry; owns `hw.*`, `run/slot` and the HAL status keys; its `DataSink` with checkpoints at most once a second; no temperature sampler |
 | `chibio-cq` `services/datalogger.rs`, `keyed.rs` | `DataStream`'s per-thread connection logic becomes the per-owner `DataSink` (non-blocking, timer-driven); `View` goes (or becomes the per-owner shadow) |
-| `chibio-cq` `sock.rs`, `services/datalogger.rs` | the data stream's send buffer 1 MiB → 32 KiB, its own constant (`STREAM_BUFFER` also sizes multiplexed connections and subscriptions, not decided here) (M3) |
+| `chibio-cq` `sock.rs`, `services/datalogger.rs` | the data stream's send buffer 1 MiB → 32 KiB, its own constant (`STREAM_BUFFER` also sizes multiplexed connections and subscriptions, not decided here) (M3); the sink's EAGAIN back-off 32 ms → 4 s |
 | `chibio-api` `limits.rs` | `MAX_UNSENT_EVENT_BYTES` 256 KiB → 32 KiB |
 | `chibio-cq` `client.rs` | split call (send now, reply later by id), replies to outstanding split calls kept; the calling thread's connection fd exposed (M1) |
 | `chibio-cq` `server.rs` | `Lane::run` with a timed wait on a per-thread timer list; `Poster::watch_hangup` goes (no users left) |

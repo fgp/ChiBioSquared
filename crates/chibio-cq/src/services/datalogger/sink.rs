@@ -9,19 +9,22 @@
 //!   per key, with its stamp); an ordered queue of unsent events capped at
 //!   [`MAX_UNSENT_EVENT_BYTES`]; a checkpoint owed; the count of dropped
 //!   updates (5.4).
-//! * **Send order on a connection:** changed entries, then events, then
-//!   the checkpoint, all under that one checkpoint. A key is marked sent
+//! * **Send order on a connection:** a `clear` if any (review G2), then
+//!   changed entries, then events, then the checkpoint, all under that one
+//!   checkpoint. A key is marked sent
 //!   (moved to the shadow) only once its message was queued; an event
 //!   leaves the queue the same way. `SOCK_SEQPACKET`: a message goes whole
 //!   or not at all, so `EAGAIN` stops a batch only between messages.
-//! * **`EAGAIN`:** the rest stays; the next try is the retry timer's, one
-//!   [`RETRY_INTERVAL`] later.
+//! * **`EAGAIN`:** the rest stays; the next try is the retry timer's,
+//!   after a progressive back-off: [`BACKOFF_FIRST`] after the first
+//!   `EAGAIN`, doubled on every further one, at most [`BACKOFF_MAX`]; back
+//!   to the first once a send got everything out.
 //! * **Disconnected** (the peer gone, a connect failed): the next connect
-//!   is the retry timer's. After a connect: the hello, every key the sink
+//!   is the retry timer's, one [`RETRY_INTERVAL`] later. After a connect: the hello, every key the sink
 //!   holds (the shadow overlaid with the pending changes, with their
 //!   metadata), the queued events, then a checkpoint carrying the dropped
 //!   count. A full state that does not fit the socket buffer goes out over
-//!   several retries.
+//!   several retries (with the back-off).
 //! * **A dead connection** (a failed send, an end of file, or
 //!   [`hung_up`](DataSink::hung_up)) raises the process-wide
 //!   [`Reconnects`] counter, unless a newer connection generation began
@@ -36,9 +39,12 @@
 //!   non-blocking try on the open connection; what does not go is dropped.
 //!   No commit checkpoint: the end of the connection commits what was
 //!   checkpointed.
-//!
-//! Later (stage 2): a `clear(pattern)` goes first in the send order,
-//! before the entries, under the same checkpoint (see [`Inner::send_all`]).
+//! * **Clears** ([`clear`](DataSink::clear)) are applied by the datalogger
+//!   at the connection's next checkpoint, before its values; the sink keeps
+//!   a clear until a checkpoint after it went out, and sends it again first
+//!   on a new connection (harmless: it removes only keys stamped at or
+//!   before it, and the full state that follows sends the owner's keys
+//!   again).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -50,15 +56,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chibio_api::limits::MAX_UNSENT_EVENT_BYTES;
-use chibio_api::stream::{Entry, EventBatch, EventRecord, ValueBatch};
+use chibio_api::stream::{ClearPattern, Entry, EventBatch, EventRecord, ValueBatch};
 
-use super::{SERVICE, checkpoint, encode_msg, event, value};
+use super::{SERVICE, checkpoint, clear_msg, encode_msg, event, value};
 use crate::sock::{self, SendError};
 use crate::wire::{self, MAX_MESSAGE, Message, MsgKind};
 
-/// How long a sink waits before it retries after `EAGAIN`, and before it
-/// connects again after a dead connection or a failed connect.
+/// How long a sink waits before it connects again after a dead connection
+/// or a failed connect.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The first retry after `EAGAIN` (docs/datasink.md 4): each further
+/// `EAGAIN` doubles the wait, up to [`BACKOFF_MAX`].
+pub const BACKOFF_FIRST: Duration = Duration::from_millis(32);
+
+/// The longest wait after `EAGAIN`.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(4);
 
 /// The sink's one required callback (docs/datasink.md 4, "Scheduling"):
 /// `schedule(delay, f)` registers a one-shot timer that runs `f` on the
@@ -97,11 +110,7 @@ pub struct Reconnects {
 impl Reconnects {
     /// A counter of its own (tests: one per simulated process).
     pub fn new() -> Arc<Reconnects> {
-        Arc::new(Reconnects {
-            counter: AtomicU64::new(0),
-            next_waker: AtomicU64::new(1),
-            wakers: Mutex::new(Vec::new()),
-        })
+        Arc::new(Reconnects { counter: AtomicU64::new(0), next_waker: AtomicU64::new(1), wakers: Mutex::new(Vec::new()) })
     }
 
     /// The process's counter (the default of [`DataSinkOptions`]).
@@ -132,14 +141,8 @@ impl Reconnects {
         if self.counter.compare_exchange(seen, seen + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return false;
         }
-        let wakers: Vec<Waker> = self
-            .wakers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(i, _)| *i != except)
-            .map(|(_, w)| w.clone())
-            .collect();
+        let wakers: Vec<Waker> =
+            self.wakers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(i, _)| *i != except).map(|(_, w)| w.clone()).collect();
         for w in wakers {
             w();
         }
@@ -169,8 +172,12 @@ pub struct DataSinkOptions {
     /// reconnect of the same owner replaces its old connection in the
     /// datalogger.
     pub owner: String,
-    /// The retry and reconnect interval ([`RETRY_INTERVAL`]).
+    /// The reconnect interval ([`RETRY_INTERVAL`]).
     pub retry_interval: Duration,
+    /// The first wait after `EAGAIN` ([`BACKOFF_FIRST`]).
+    pub backoff_first: Duration,
+    /// The longest wait after `EAGAIN` ([`BACKOFF_MAX`]).
+    pub backoff_max: Duration,
     /// The unsent events kept, in encoded bytes
     /// ([`MAX_UNSENT_EVENT_BYTES`]).
     pub max_unsent_event_bytes: usize,
@@ -195,6 +202,8 @@ impl DataSinkOptions {
             base: base.into(),
             owner: owner.into(),
             retry_interval: RETRY_INTERVAL,
+            backoff_first: BACKOFF_FIRST,
+            backoff_max: BACKOFF_MAX,
             max_unsent_event_bytes: MAX_UNSENT_EVENT_BYTES,
             send_buffer: sock::DATA_SINK_BUFFER,
             instance_id: crate::client::process_instance(),
@@ -211,10 +220,7 @@ impl DataSinkOptions {
 
 impl std::fmt::Debug for DataSinkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DataSinkOptions")
-            .field("path", &self.path)
-            .field("name", &self.connection_name())
-            .finish_non_exhaustive()
+        f.debug_struct("DataSinkOptions").field("path", &self.path).field("name", &self.connection_name()).finish_non_exhaustive()
     }
 }
 
@@ -225,6 +231,9 @@ pub struct SinkStats {
     pub connected: bool,
     /// The last send found the buffer full; the retry timer sends next.
     pub blocked: bool,
+    /// The wait of the retry after the last `EAGAIN` (zero: none since a
+    /// send last got everything out).
+    pub backoff: Duration,
     /// Keys changed and not sent yet (a full state counts every key).
     pub pending: usize,
     /// Events not sent yet.
@@ -263,6 +272,7 @@ pub struct DataSink {
 
 enum Op {
     Report { entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64> },
+    Clear { pattern: ClearPattern, stamp: u64 },
     Pump,
     Timer,
     HungUp,
@@ -289,13 +299,24 @@ struct State {
     wait_connect: bool,
     /// A send found the buffer full: no send before the retry timer fires.
     blocked: bool,
+    /// The wait before the next retry after `EAGAIN` (zero: no `EAGAIN`
+    /// since a send last got everything out).
+    backoff: Duration,
     timer_pending: bool,
+    /// The pending timer is a back-off's (after `EAGAIN`), not a
+    /// reconnect's: it ends a block, never the wait for a connect.
+    timer_backoff: bool,
     closed: bool,
     /// What was sent per key, with its full metadata.
     shadow: HashMap<String, Entry>,
     pending: BTreeMap<String, Pending>,
     events: VecDeque<(EventRecord, usize)>,
     event_bytes: usize,
+    /// Clears not sent yet on the current connection, in order.
+    clears: Vec<(ClearPattern, u64)>,
+    /// Clears sent on the current connection, with no checkpoint after
+    /// them yet: sent again on a new connection.
+    clears_sent: Vec<(ClearPattern, u64)>,
     /// The owed checkpoint's stamp.
     checkpoint: Option<u64>,
     /// The newest stamp reported: a reconnect's own checkpoint has it.
@@ -364,6 +385,18 @@ impl DataSink {
     /// already has at the datalogger is not sent again.
     pub fn report(&self, entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>) {
         Inner::submit(&self.inner, Op::Report { entries, events, checkpoint });
+    }
+
+    /// Removes the keys of the owner's device that match `pattern` and
+    /// whose last update is stamped at or before `stamp` from the
+    /// datalogger's live view, never from the stored state (review G2).
+    /// Sent at once, before anything reported later; the datalogger
+    /// applies it at this sink's next checkpoint, before the values sent
+    /// with that checkpoint (clear, values, checkpoint: the live view is
+    /// never half cleared). So report the step's values and its checkpoint
+    /// right after; a clear owes no checkpoint by itself.
+    pub fn clear(&self, pattern: ClearPattern, stamp: u64) {
+        Inner::submit(&self.inner, Op::Clear { pattern, stamp });
     }
 
     /// One changed key ([`report`](Self::report)).
@@ -457,6 +490,7 @@ impl Inner {
         let mut stats = st.stats;
         stats.connected = st.conn.is_some();
         stats.blocked = st.blocked;
+        stats.backoff = st.backoff;
         stats.pending = st.pending.len();
         stats.unsent_events = st.events.len();
         stats.unsent_event_bytes = st.event_bytes;
@@ -484,11 +518,19 @@ impl Inner {
                 }
                 true
             }
+            Op::Clear { pattern, stamp } => {
+                st.latest_stamp = st.latest_stamp.max(stamp);
+                st.clears.push((pattern, stamp));
+                true
+            }
             Op::Pump => true,
             Op::Timer => {
                 st.timer_pending = false;
-                st.wait_connect = false;
-                st.blocked = false;
+                if st.timer_backoff {
+                    st.blocked = false;
+                } else {
+                    st.wait_connect = false;
+                }
                 true
             }
             Op::HungUp => {
@@ -567,8 +609,10 @@ impl Inner {
         }
         st.timer_pending = true;
         let weak: Weak<Inner> = Rc::downgrade(this);
+        st.timer_backoff = st.blocked;
+        let delay = if st.blocked { st.backoff } else { self.opts.retry_interval };
         (self.schedule)(
-            self.opts.retry_interval,
+            delay,
             Box::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     Inner::submit(&inner, Op::Timer);
@@ -611,7 +655,7 @@ impl Inner {
         if st.conn.is_some() && !st.blocked {
             self.send_all(st);
         }
-        let idle = st.pending.is_empty() && st.events.is_empty() && st.checkpoint.is_none();
+        let idle = st.clears.is_empty() && st.pending.is_empty() && st.events.is_empty() && st.checkpoint.is_none();
         if st.blocked || (st.conn.is_none() && (st.wait_connect || !idle)) {
             self.ensure_timer(this, st);
         }
@@ -669,10 +713,15 @@ impl Inner {
         }
         st.conn = Some(Conn { fd, at });
         st.blocked = false;
+        st.backoff = Duration::ZERO;
         st.stats.connects += 1;
         for (k, e) in st.shadow.drain() {
             st.pending.entry(k).or_insert(Pending { entry: e, resend: true });
         }
+        // Clears the old connection may have lost go first again.
+        let mut clears = std::mem::take(&mut st.clears_sent);
+        clears.append(&mut st.clears);
+        st.clears = clears;
         st.checkpoint = Some(st.checkpoint.unwrap_or(0).max(st.latest_stamp));
     }
 
@@ -685,6 +734,8 @@ impl Inner {
             Ok(()) => Ok(()),
             Err(SendError::Busy | SendError::NoMemory | SendError::TooLarge) => {
                 st.blocked = true;
+                // The progressive back-off (docs/datasink.md 4).
+                st.backoff = if st.backoff.is_zero() { self.opts.backoff_first } else { (st.backoff * 2).min(self.opts.backoff_max) };
                 Err(Failed::Busy)
             }
             Err(e @ (SendError::PeerGone | SendError::Other(_))) => {
@@ -695,19 +746,34 @@ impl Inner {
         }
     }
 
-    /// Sends in order — (stage 2: a clear,) the pending entries, the
-    /// events, the checkpoint — until done or a send fails.
+    /// Sends in order — the clears, the pending entries, the events, the
+    /// checkpoint — until done or a send fails.
     fn send_all(&self, st: &mut State) {
-        if self.send_entries(st).is_err() || self.send_events(st).is_err() {
+        // The clears first (review G2): the datalogger applies them at the
+        // checkpoint before the values sent with it.
+        if self.send_clears(st).is_err() || self.send_entries(st).is_err() || self.send_events(st).is_err() {
             return;
         }
         if let Some(stamp) = st.checkpoint {
-            let req = checkpoint::Request { commit: false, sync: false, stamp, dropped: st.dropped };
-            if self.send_msg(st, &encode_msg(checkpoint::ID, &req)).is_ok() {
-                st.checkpoint = None;
-                st.dropped = 0;
+            let req = checkpoint::Request { stamp, dropped: st.dropped };
+            if self.send_msg(st, &encode_msg(checkpoint::ID, &req)).is_err() {
+                return;
             }
+            st.checkpoint = None;
+            st.dropped = 0;
+            st.clears_sent.clear();
         }
+        // Everything went out: the next EAGAIN starts the back-off anew.
+        st.backoff = Duration::ZERO;
+    }
+
+    fn send_clears(&self, st: &mut State) -> Result<(), Failed> {
+        while let Some((pattern, stamp)) = st.clears.first().cloned() {
+            self.send_msg(st, &clear_msg(&pattern, stamp))?;
+            st.clears.remove(0);
+            st.clears_sent.push((pattern, stamp));
+        }
+        Ok(())
     }
 
     fn send_entries(&self, st: &mut State) -> Result<(), Failed> {

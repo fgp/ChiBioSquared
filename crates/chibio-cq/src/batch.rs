@@ -37,11 +37,7 @@ const ARRAY_HEADER_GROWTH: usize = 4;
 /// `make(Vec::new())` is the envelope; the items must be encoded inside it
 /// as one MessagePack array, each exactly as encoded alone (true for a
 /// `Vec<T>` field).
-pub fn split_into<T: Serialize, M: Serialize>(
-    items: Vec<T>,
-    budget: usize,
-    make: impl Fn(Vec<T>) -> M,
-) -> Result<Vec<M>, CodecError> {
+pub fn split_into<T: Serialize, M: Serialize>(items: Vec<T>, budget: usize, make: impl Fn(Vec<T>) -> M) -> Result<Vec<M>, CodecError> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -85,6 +81,12 @@ pub fn events_items(device: Option<DeviceId>, records: Vec<Record>) -> Result<Ve
     split_into(records, ITEM_BUDGET, |records| StreamItem::Events { device: device.clone(), records })
 }
 
+/// `Cleared` stream items for one device: the keys a `clear` removed from
+/// its live view.
+pub fn cleared_items(device: DeviceId, keys: Vec<String>) -> Result<Vec<StreamItem>, CodecError> {
+    split_into(keys, ITEM_BUDGET, |keys| StreamItem::Cleared { device: device.clone(), keys })
+}
+
 /// The `resume` chunks of `entries` (design.md 6.3), in order and numbered
 /// from 0, each a request below `MAX_MESSAGE` and at most `max` bytes
 /// encoded (at least one entry each).
@@ -112,8 +114,7 @@ mod tests {
 
     #[test]
     fn splits_greedily_and_keeps_order() {
-        let entries: Vec<Entry> =
-            (0..200).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(100)))).collect();
+        let entries: Vec<Entry> = (0..200).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(100)))).collect();
         let batches = value_batches(entries.clone()).unwrap();
         assert!(batches.len() > 1);
         let mut all = Vec::new();
