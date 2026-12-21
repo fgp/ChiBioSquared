@@ -569,22 +569,33 @@ pub struct Entry {
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
+    /// When the value was written, stamped by the key's owner: boot time
+    /// (`CLOCK_BOOTTIME`, [`Clock::boot_ns`](chibio_clock::Clock::boot_ns))
+    /// in microseconds (docs/datasink.md 5.5). 0 where nothing stamps.
+    #[serde(default)]
+    pub stamp: u64,
 }
 
 impl Entry {
     /// An entry setting `key` to `value`, version 0, without metadata.
     pub fn set(key: impl Into<String>, value: impl Into<PlainValue>) -> Entry {
-        Entry { key: key.into(), value: Some(value.into()), version: 0, meta: None }
+        Entry { key: key.into(), value: Some(value.into()), version: 0, meta: None, stamp: 0 }
     }
 
     /// An entry removing `key`, version 0.
     pub fn remove(key: impl Into<String>) -> Entry {
-        Entry { key: key.into(), value: None, version: 0, meta: None }
+        Entry { key: key.into(), value: None, version: 0, meta: None, stamp: 0 }
     }
 
     /// The same entry with `version`.
     pub fn at(mut self, version: u64) -> Entry {
         self.version = version;
+        self
+    }
+
+    /// The same entry with source stamp `stamp` (boot time, µs).
+    pub fn stamped(mut self, stamp: u64) -> Entry {
+        self.stamp = stamp;
         self
     }
 }
@@ -598,14 +609,23 @@ pub struct ValueBatch {
     pub entries: Vec<Entry>,
 }
 
-/// The arguments of `checkpoint(commit, sync)`: everything sent before it
-/// gives a consistent state.
+/// The arguments of `checkpoint(commit, sync, stamp, dropped)`:
+/// everything sent before it gives a consistent state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointArgs {
     /// Commit exactly this state now.
     pub commit: bool,
     /// Also force it to flash; implies `commit`.
     pub sync: bool,
+    /// When the state became consistent, stamped by the sender: boot time
+    /// in microseconds (docs/datasink.md 5.5). 0 where nothing stamps.
+    #[serde(default)]
+    pub stamp: u64,
+    /// The updates the sender dropped since the last checkpoint that went
+    /// out: events beyond its cap and values overwritten before they
+    /// could be sent (docs/datasink.md 5.4).
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 impl CheckpointArgs {
@@ -655,17 +675,27 @@ pub struct EventRecord {
     /// script's `deactivate()`; the run ends with a checkpoint), every
     /// other event (logs and script errors included) is immediate.
     pub transactional: bool,
+    /// When it happened, stamped by its sender: boot time in microseconds
+    /// (docs/datasink.md 5.5). 0 where nothing stamps.
+    #[serde(default)]
+    pub stamp: u64,
 }
 
 impl EventRecord {
     /// An immediate event.
     pub fn immediate(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
-        EventRecord { source: source.into(), event: event.into(), data, transactional: false }
+        EventRecord { source: source.into(), event: event.into(), data, transactional: false, stamp: 0 }
     }
 
     /// A transactional event (part of a handler run's state change).
     pub fn transactional(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
-        EventRecord { source: source.into(), event: event.into(), data, transactional: true }
+        EventRecord { source: source.into(), event: event.into(), data, transactional: true, stamp: 0 }
+    }
+
+    /// The same event with source stamp `stamp` (boot time, µs).
+    pub fn stamped(mut self, stamp: u64) -> EventRecord {
+        self.stamp = stamp;
+        self
     }
 }
 
@@ -919,8 +949,8 @@ mod tests {
     #[test]
     fn checkpoint_sync_implies_commit() {
         assert!(!CheckpointArgs::default().commits());
-        assert!(CheckpointArgs { commit: false, sync: true }.commits());
-        assert!(CheckpointArgs { commit: true, sync: false }.commits());
+        assert!(CheckpointArgs { commit: false, sync: true, ..Default::default() }.commits());
+        assert!(CheckpointArgs { commit: true, sync: false, ..Default::default() }.commits());
     }
 
     #[test]
@@ -932,7 +962,7 @@ mod tests {
         m.min = Some(0.0);
         m.choices = vec![Value::Int(1)];
         let entries = vec![
-            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), version: 7, meta: Some(m) },
+            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), version: 7, meta: Some(m), stamp: 12 },
             Entry::set(
                 "script/a/h",
                 PlainValue::Map(

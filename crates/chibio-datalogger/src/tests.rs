@@ -193,7 +193,7 @@ impl Tx<'_> {
 
     /// A commit checkpoint, with the other connections "read" at once.
     pub fn commit(&self, sync: bool) -> &Self {
-        let others = self.ds.checkpoint(self.conn, CheckpointArgs { commit: true, sync });
+        let others = self.ds.checkpoint(self.conn, CheckpointArgs { commit: true, sync, ..Default::default() });
         if !others.is_empty() {
             self.ds.finish_checkpoint(self.conn);
         }
@@ -309,7 +309,7 @@ fn the_consistent_state_combines_the_connections_checkpoints() {
     assert_eq!((s["var/a.x"].clone(), s["var/b.y"].clone()), (PlainValue::Int(1), PlainValue::Int(2)));
     // A commit checkpoint on `a` asks for `b` to be read first.
     b.set(5, "var/b.y", 3i64).checkpoint();
-    assert_eq!(rig.ds.checkpoint(10, CheckpointArgs { commit: true, sync: false }), vec![11]);
+    assert_eq!(rig.ds.checkpoint(10, CheckpointArgs { commit: true, sync: false, ..Default::default() }), vec![11]);
     // What `b` sent before (read now) goes in; then the commit checkpoint.
     b.set(6, "var/b.y", 4i64).checkpoint();
     rig.ds.finish_checkpoint(10);

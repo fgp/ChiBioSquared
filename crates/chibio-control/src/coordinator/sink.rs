@@ -432,7 +432,7 @@ impl DataSink {
             }
             None => lock(&self.view).all(),
         };
-        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: Some(CheckpointArgs { commit: true, sync }) })
+        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: Some(CheckpointArgs { commit: true, sync, ..Default::default() }) })
     }
 
     /// The calling thread's full state: the whole keyed view as last seen

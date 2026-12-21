@@ -292,7 +292,7 @@ impl Stack {
 pub fn send_state(s: &DataStream, entries: &[(&str, PlainValue)], v0: u64) {
     let es: Vec<Entry> = entries.iter().enumerate().map(|(i, (k, v))| Entry::set(*k, v.clone()).at(v0 + i as u64)).collect();
     let all = es.clone();
-    let b = Batch { entries: es, checkpoint: Some(CheckpointArgs { commit: false, sync: false }), ..Batch::default() };
+    let b = Batch { entries: es, checkpoint: Some(CheckpointArgs { commit: false, sync: false, ..Default::default() }), ..Batch::default() };
     s.send("coordinator", b, &mut || all.clone());
 }
 

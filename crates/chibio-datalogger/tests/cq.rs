@@ -163,7 +163,7 @@ fn event(name: &str) -> EventRecord {
 }
 
 fn commit() -> Option<CheckpointArgs> {
-    Some(CheckpointArgs { commit: true, sync: false })
+    Some(CheckpointArgs { commit: true, sync: false, ..Default::default() })
 }
 
 #[test]

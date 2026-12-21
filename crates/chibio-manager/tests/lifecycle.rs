@@ -324,7 +324,7 @@ fn send_state_with(dir: &Path, d: &DeviceId, folder: &str, generation: u64, entr
         Entry::set(keys::RUN_JOINED, true).at(4),
     ];
     full.extend(entries.into_iter().enumerate().map(|(i, e)| e.at(10 + i as u64)));
-    let b = Batch { events, checkpoint: Some(CheckpointArgs { commit: true, sync: false }), ..Batch::default() };
+    let b = Batch { events, checkpoint: Some(CheckpointArgs { commit: true, sync: false, ..Default::default() }), ..Batch::default() };
     s.send("coordinator", b, &mut || full.clone());
     // The datalogger may be down (a test stops it): then nothing is stored.
     let _ = DataloggerClient::new(dl_wire::ext_socket_path(dir), "test").flush();
