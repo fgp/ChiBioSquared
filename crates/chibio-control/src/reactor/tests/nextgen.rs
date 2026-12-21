@@ -1192,5 +1192,8 @@ fn standard_scripts_added_during_a_run() {
     assert_eq!(active, want);
     let r = Run { rig, c };
     r.rig.run_for(10.0 * 60.0);
-    r.finish();
+    // The emulated crash (the reactor dropped in-process) releases the
+    // HAL leases before the script threads stop: one waiting for a pump
+    // run still sees it end. (A real crash leaves no thread to see it.)
+    r.finish_expecting(&["ended early (lease_lost)"]);
 }
