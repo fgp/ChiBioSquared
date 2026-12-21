@@ -4,11 +4,11 @@ use crate::adapters::testutil::sess;
 use super::*;
 use chibio_api::control::{ControlError, ScriptState};
 
-fn n(c: &Coordinator) -> i64 {
+fn n(c: &Reactor) -> i64 {
     c.store().get("probe.n").unwrap().as_f64().unwrap() as i64
 }
 
-fn phase(c: &Coordinator) -> LifecyclePhase {
+fn phase(c: &Reactor) -> LifecyclePhase {
     c.lifecycle_state().unwrap().phase
 }
 
@@ -68,7 +68,7 @@ fn reactivation_within_experiment() {
     assert_eq!(n(&c), 3, "nothing runs while inactive");
     // Joining twice is refused: the scripts are fixed.
     assert!(matches!(
-        c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]), &[])),
+        c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]))),
         Err(ControlError::InvalidState { .. })
     ));
     // Times from the clock, not fixed numbers: `rig.stop` advances virtual
@@ -89,12 +89,12 @@ fn reactivation_within_experiment() {
     assert!((0.0..2.0).contains(&(last.t_exp - t_on)), "last row at {}, switched on at {t_on}", last.t_exp);
 
     // `stop` deactivates every script, shuts them down and commits the
-    // final state, with the empty active set.
+    // final state, every script off.
     rig.leave(&c);
     assert_eq!(phase(&c), LifecyclePhase::Idle);
     assert_eq!(c.status().unwrap().run_state, RunState::Idle);
     let st = db_state(&rig);
-    assert!(!st.keys().any(|k| k.starts_with("run/active/")), "{st:?}");
+    assert!(st.iter().filter(|(k, _)| k.starts_with("run/active/")).all(|(_, v)| *v == PlainValue::Int(0)), "{st:?}");
     assert_eq!(st.get("script/probe/n"), Some(&PlainValue::Int(4)), "{st:?}");
     let recs = db_records(&rig);
     let off = events(&recs, "script_deactivated");
@@ -167,19 +167,21 @@ fn faulted_device_pauses_and_resumes() {
     assert!(running(&c), "{:?}", c.status().unwrap());
 }
 
+/// A first start switches no script on (docs/datasink.md 5.3): every
+/// script is loaded inactive and sends `run/active = false`.
 #[test]
-fn a_first_start_activates_only_the_listed_scripts() {
+fn a_first_start_switches_nothing_on() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("other", OTHER)]), &["other"]);
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("other", OTHER)]), &[]);
     assert_eq!(phase(&c), LifecyclePhase::Running);
-    assert_eq!(c.host().active_scripts(), vec!["other".to_string()]);
-    assert_eq!(c.status().unwrap().scripts[0].state, ScriptState::Inactive);
+    assert!(c.host().active_scripts().is_empty());
+    assert!(c.status().unwrap().scripts.iter().all(|s| s.state == ScriptState::Inactive));
+    let st = db_state(&rig);
+    assert_eq!(st.get("run/active/probe"), Some(&PlainValue::Int(0)), "{st:?}");
+    assert_eq!(st.get("run/active/other"), Some(&PlainValue::Int(0)), "{st:?}");
     rig.leave(&c);
     assert_eq!(phase(&c), LifecyclePhase::Idle);
-    // A join may name only its own scripts to activate.
-    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["nope"]);
-    assert!(matches!(c.join(req), Err(ControlError::InvalidArgument { .. })));
 }
 
 #[test]
@@ -188,57 +190,18 @@ fn bad_scripts_are_refused_without_side_effects() {
     let c = rig.coordinator();
     // Syntax error.
     assert!(matches!(
-        c.join(rig.join_request(rig.scripts(&[("a", "fn (")]), &[])),
+        c.join(rig.join_request(rig.scripts(&[("a", "fn (")]))),
         Err(ControlError::Script { .. })
     ));
     // A script that is not in the experiment's copy.
     let missing = ScriptRow { name: "x".into(), path: "std/missing.rhai".into(), sha256: "00".repeat(32) };
-    assert!(matches!(c.join(rig.join_request(vec![missing], &[])), Err(ControlError::Script { .. })));
+    assert!(matches!(c.join(rig.join_request(vec![missing])), Err(ControlError::Script { .. })));
     assert_eq!(phase(&c), LifecyclePhase::Idle);
-    // The refusal is published under `status/` (live: an idle reactor's
-    // state is not written).
-    let st = live_state(&rig);
-    assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("missing")), "{st:?}");
+    // (The manager records the refusal, docs/datasink.md 3: no key.)
+    assert!(!live_state(&rig).contains_key("status/join_error"));
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "joined").len(), 1);
-    assert!(!live_state(&rig).contains_key("status/join_error"));
-}
-
-/// A first start switches the join's scripts on (check, enabled) before
-/// the join's commit, which carries `run/joined`; a refusal (here: an
-/// error in `enabled`) fails the `run`, the reactor goes back to `Idle`
-/// with the error, and nothing is committed as joined.
-#[test]
-fn a_first_start_counts_once_its_switch_ons_ran_and_it_is_committed() {
-    const EN: &str = r#"
-declare_variable("fail", #{ direction: "input", defaultvalue: true });
-persist.n = 0;
-on(lifecycle("enabled"), "en");
-fn en(info) { persist.n += 1; if en.fail { throw "not now"; } }
-"#;
-    let rig = Rig::new();
-    let c = rig.coordinator();
-    let req = rig.join_request(rig.scripts(&[("en", EN)]), &["en"]);
-    let generation = req.generation;
-    c.join(req).unwrap();
-    let r = c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0 });
-    assert!(matches!(&r, Err(ControlError::Script { message, .. }) if message.contains("not now")), "{r:?}");
-    assert_eq!(phase(&c), LifecyclePhase::Idle);
-    let st = live_state(&rig);
-    assert!(st.get("status/join_error").is_some_and(|v| v.to_string().contains("not now")), "{st:?}");
-    assert!(!db_state(&rig).contains_key(chibio_api::stream::keys::RUN_JOINED));
-    assert!(events(&db_records(&rig), "joined").is_empty());
-
-    // The script fixed (its default changed): the join goes through.
-    let fixed = EN.replace("defaultvalue: true", "defaultvalue: false");
-    rig.join_and_run(&c, rig.scripts(&[("en", &fixed)]), &["en"]);
-    assert_eq!(phase(&c), LifecyclePhase::Running);
-    let st = db_state(&rig);
-    assert!(st.contains_key(chibio_api::stream::keys::RUN_JOINED), "{st:?}");
-    assert!(st.contains_key("run/active/en"), "{st:?}");
-    assert!(matches!(st.get("script/en/n"), Some(PlainValue::Int(1)) | Some(PlainValue::Float(1.0))), "{st:?}");
-    assert_eq!(events(&db_records(&rig), "joined").len(), 1);
 }
 
 /// Activation is refused when a resource has another owner; the owner is
@@ -328,7 +291,11 @@ fn a_run_without_a_ready_device_starts_paused() {
     let key = rig.sim.unplug(Slot::M0).unwrap();
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
-    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &["probe"]);
+    // (A switch-on while paused is refused: a resume with `probe` on.)
+    let scripts = rig.scripts(&[("probe", PROBE)]);
+    let state = BTreeMap::from([("run/active/probe".to_string(), PlainValue::Int(1))]);
+    resume_stored(&c, rig.exp.clone(), scripts, state, usize::MAX);
+    rig.settle();
     assert!(matches!(c.status().unwrap().run_state, RunState::Paused { .. }));
     assert_eq!(phase(&c), LifecyclePhase::Running);
     rig.sim.plug_existing(key, Slot::M0);
@@ -345,7 +312,7 @@ fn cycle_without_od_calibration_is_refused_at_join() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
-    match c.join(rig.join_request(cfg, &[])) {
+    match c.join(rig.join_request(cfg)) {
         Err(ControlError::InvalidArgument { message }) => {
             assert!(message.contains("od_calibration"), "{message}")
         }
@@ -354,6 +321,6 @@ fn cycle_without_od_calibration_is_refused_at_join() {
     assert_eq!(phase(&c), LifecyclePhase::Idle);
     // With it, the join works (the activation check of the real cycle is the script's).
     let cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);"), ("od_calibration", "own([]);")]);
-    c.join(rig.join_request(cfg, &[])).unwrap();
+    c.join(rig.join_request(cfg)).unwrap();
     assert_eq!(phase(&c), LifecyclePhase::Loaded);
 }

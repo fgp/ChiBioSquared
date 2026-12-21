@@ -134,7 +134,7 @@ fn spawn_failure_leaves_no_threads_and_no_ownership() {
     ])
     .unwrap();
     let base = h.clock.participant_count();
-    // `start` spawns the monitor (0).
+    // `start` spawns the monitor (0), then a thread per script (1, 2).
     {
         *h.host.fail_spawn.lock().unwrap() = Some(0);
         let e = h.host.start(StartOptions::default()).unwrap_err();
@@ -143,17 +143,18 @@ fn spawn_failure_leaves_no_threads_and_no_ownership() {
         h.settle();
         assert_eq!(h.clock.participant_count(), base, "{}", h.clock.describe());
     }
-    // A failing script thread at activation: nothing is owned afterwards.
-    h.host.start(StartOptions::default()).unwrap();
-    h.settle();
-    let base = h.clock.participant_count();
-    *h.host.fail_spawn.lock().unwrap() = Some(0);
-    let e = h.host.activate("a").unwrap_err();
+    // A failing script thread (spawned by `start`, after the monitor): no
+    // thread is left, nothing is owned.
+    *h.host.fail_spawn.lock().unwrap() = Some(2);
+    let e = h.host.start(StartOptions::default()).unwrap_err();
     assert!(format!("{e:?}").contains("injected"), "{e:?}");
-    h.settle();
+    assert!(!h.host.is_running());
+    // (The detached completion poller ends after its long poll.)
+    h.adv(3.0);
     assert_eq!(h.clock.participant_count(), base, "{}", h.clock.describe());
     assert_eq!(h.store.owner_of("heater"), Some(Owner::None));
-    assert_eq!(h.status("a").state, ScriptState::Inactive);
+    h.host.start(StartOptions::default()).unwrap();
+    h.settle();
     // The host is still usable.
     h.activate("a");
     assert_eq!(h.f("hw.heater.duty"), 0.3);

@@ -498,7 +498,7 @@ impl StackRig {
             Some(c) => rig
                 .devices
                 .iter()
-                .map(|d| chibio_api::control::MemberSpec { device: d.clone(), scripts: c.scripts.clone(), activate: vec![] })
+                .map(|d| chibio_api::control::MemberSpec { device: d.clone(), scripts: c.scripts.clone() })
                 .collect(),
             None => Vec::new(),
         };

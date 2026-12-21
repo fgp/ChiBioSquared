@@ -33,7 +33,7 @@ fn standard_experiment_48h() {
     // latest.
     let st = db_state(&rig);
     assert_eq!(st["var/thermostat.target"], chibio_api::stream::PlainValue::Float(33.0));
-    assert_eq!(st.keys().filter(|k| k.starts_with("run/config/")).count(), 2);
+    assert_eq!(st.keys().filter(|k| k.starts_with("run/active/")).count(), 2);
 
     rig.stop(&c);
     assert_eq!(c.status().unwrap().run_state, RunState::Running);
@@ -72,7 +72,8 @@ fn standard_experiment_48h() {
     // `stop` flushes everything and writes the final checkpoint (no
     // script active: they were switched off before).
     rig.leave(&c);
-    assert!(!db_state(&rig).keys().any(|k| k.starts_with("run/active/")));
+    let st = db_state(&rig);
+    assert!(st.iter().filter(|(k, _)| k.starts_with("run/active/")).all(|(_, v)| *v == PlainValue::Int(0)), "{st:?}");
 
     // The database has every record (plus the end-of-experiment ones).
     assert!(db_records(&rig).starts_with(&recs));

@@ -29,7 +29,7 @@ const CHEMOSTAT: Set = &[
 
 struct Run {
     rig: Rig,
-    c: Arc<Coordinator>,
+    c: Arc<Reactor>,
 }
 
 impl Run {
@@ -731,7 +731,7 @@ fn nextgen_owned_variables_go_back() {
         ("zigzag", include_str!("../../../../../scripts/std/zigzag.rhai")),
     ];
     let Run { rig, c } = Run::new(SCRIPTS, 0.6, 4.0);
-    let f = |c: &Coordinator, n: &str| c.store().get_f64(n).unwrap();
+    let f = |c: &Reactor, n: &str| c.store().get_f64(n).unwrap();
     for s in ["zigzag", "turbidostat"] {
         c.deactivate_script(s).unwrap();
     }
@@ -963,7 +963,7 @@ fn stirring_monitor_does_not_learn_a_bar_stuck_from_the_start() {
 }
 
 /// The experiment time of the newest record.
-fn now_exp(rig: &Rig, c: &Coordinator) -> f64 {
+fn now_exp(rig: &Rig, c: &Reactor) -> f64 {
     all_records(rig, c).iter().map(|r| r.t_exp).fold(0.0, f64::max)
 }
 
@@ -1165,6 +1165,7 @@ fn standard_scripts_added_during_a_run() {
         (l.experiment.unwrap(), l.generation.unwrap())
     };
     for row in r.rig.library_rows(&[("zigzag", "std/zigzag.rhai"), ("stirring_monitor", "std/stirring_monitor.rhai")]) {
+        r.rig.added(&row);
         r.c.add_script(&e, g, row).unwrap();
     }
     r.rig.run_for(5.0 * 60.0);

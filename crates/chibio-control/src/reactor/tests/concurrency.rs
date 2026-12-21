@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use chibio_api::control::ControlError;
 use chibio_api::hal::{
-    Controller, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor, ReactorInfo, Spectrum,
+    Controller, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor as HalReactor, ReactorInfo, Spectrum,
     SpectrumRequest, Temperatures,
 };
 use chibio_api::ids::{DeviceId, Direction, LeaseId, PumpId, Resource};
@@ -62,7 +62,7 @@ struct GatedHal {
 }
 
 struct GatedReactor {
-    inner: Arc<dyn Reactor>,
+    inner: Arc<dyn HalReactor>,
     gate: Arc<Gate>,
 }
 
@@ -70,7 +70,7 @@ impl Controller for GatedHal {
     fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.devices()
     }
-    fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
+    fn reactor(&self, id: &DeviceId) -> Arc<dyn HalReactor> {
         Arc::new(GatedReactor {
             inner: self.inner.reactor(id),
             gate: self.gate.clone(),
@@ -87,7 +87,7 @@ impl Controller for GatedHal {
     }
 }
 
-impl Reactor for GatedReactor {
+impl HalReactor for GatedReactor {
     fn device_id(&self) -> &DeviceId {
         self.inner.device_id()
     }
@@ -156,7 +156,7 @@ fn status_does_not_wait_for_a_hal_call() {
         inner: rig.hal.clone(),
         gate: gate.clone(),
     });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.link()).unwrap();
+    let c = Reactor::new(rig.config(), rig.clock.clone(), hal, rig.link()).unwrap();
     rig.settle();
 
     gate.close();
@@ -251,7 +251,7 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
     rig.crash(c);
     // The final checkpoint was not overwritten with an idle one.
     let st = db_state(&rig);
-    assert!(st.contains_key("run/active/probe") && st.contains_key("run/experiment"), "{st:?}");
+    assert!(st.contains_key("run/active/probe"), "{st:?}");
 }
 
 /// A lifecycle call whose deadline passed while it waited for the lock
@@ -260,7 +260,7 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
 fn expired_lifecycle_calls_do_nothing() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["probe"]);
+    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]));
 
     let guard = c.inner.life.lock().unwrap();
     let by = Instant::now() + Duration::from_millis(50);

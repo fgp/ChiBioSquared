@@ -1,8 +1,8 @@
 //! The reactor process wiring over real RPC, in real time: a simulated HAL
 //! (`HalCore<SimBackend>`, watchdog off) served on the command queue
-//! (`chibio_hal::ops::HalServer`), the coordinator using it through the
+//! (`chibio_hal::ops::HalServer`), the reactor using it through the
 //! command queue's `HalClient`, the reactor's table served on the command
-//! queue through `Served` (`coordinator::serve`) and called with the cq
+//! queue through `Served` (`reactor::serve`) and called with the cq
 //! `ReactorClient` on the external socket, and the datalogger
 //! served on the command queue (`chibio-datalogger`) with the reactor's
 //! threads streaming to it — as `chibio-reactor` does it. Includes calls
@@ -28,7 +28,7 @@ use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path, socket_
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_api::stream::PlainValue;
 use chibio_store_read::DbReader;
-use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
+use chibio_control::reactor::{Reactor, ReactorConfig};
 use chibio_manager::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_cq::services::hal::{self as hal_wire, HalClient};
@@ -63,7 +63,7 @@ struct Rig {
     e: chibio_api::data::ExperimentFile,
     ds: Arc<Datalogger>,
     ds_srv: chibio_cq::Server,
-    c: Arc<Coordinator>,
+    c: Arc<Reactor>,
     srv: chibio_cq::Server,
     client: ReactorClient,
     id: chibio_api::ids::DeviceId,
@@ -124,11 +124,10 @@ fn rig(files: &[(&str, &str)]) -> Rig {
     let ds_srv = chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock_dir), ds.clone()).unwrap();
 
     let hal_client: Arc<dyn Controller> = Arc::new(HalClient::new(&hal_sock, "reactor"));
-    let mut ccfg = CoordinatorConfig::new(id.clone());
+    let mut ccfg = ReactorConfig::new(id.clone());
     ccfg.poll_interval = Duration::from_millis(100);
-    let c = Coordinator::new(ccfg, clock.clone(), hal_client, socket_path(&sock_dir)).unwrap();
-    let srv = chibio_control::coordinator::serve(&sock_dir, &id, c.clone()).unwrap();
-    c.set_poster(srv.poster());
+    let c = Reactor::new(ccfg, clock.clone(), hal_client, socket_path(&sock_dir)).unwrap();
+    let srv = chibio_control::reactor::serve(&sock_dir, &id, c.clone()).unwrap();
     assert!(reactor_wire::socket_path(&sock_dir, &id).exists());
     let client = ReactorClient::new(reactor_wire::ext_socket_path(&sock_dir, &id), "test");
 
@@ -146,12 +145,13 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         name: e.name.clone(),
     };
     let sha256 = chibio_store_read::sha256_hex(PROBE.as_bytes());
+    // The manager's part: the device is recorded (docs/datasink.md 5.2).
+    DataloggerClient::new(ext_socket_path(&sock_dir), "test").record(&id).unwrap();
     client
         .join(JoinRequest {
             experiment,
             generation,
             scripts: vec![ScriptRow { name: "probe".into(), path: "probe.rhai".into(), sha256 }],
-            activate: vec!["probe".into()],
             time_offset_s: 0.0,
             segment: 0,
         })
@@ -159,6 +159,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Loaded);
     client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0 }).unwrap();
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Running);
+    client.activate_script("probe").unwrap();
     wait_for("three runs", || {
         c.store().get_f64("probe.n").unwrap_or(0.0) >= 3.0
     });
@@ -190,7 +191,6 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     };
     let db = DbReader::open(&db_path).unwrap();
     let st = state(&db);
-    assert_eq!(st["run/experiment"], PlainValue::String(e.folder.clone()));
     let n = st["var/probe.n"].as_scalar().unwrap().as_f64().unwrap();
     assert!(n >= 3.0, "{st:?}");
     let recs = db.records(&id, 0, None).unwrap();
@@ -249,7 +249,6 @@ fn a_join_of_the_largest_library_script_runs_at_normal_priority() {
         experiment,
         generation: 0x5eed_u64 << 40,
         scripts: vec![ScriptRow { name: "legacy_control".into(), path: "legacy_control.rhai".into(), sha256 }],
-        activate: vec![],
         time_offset_s: 0.0,
         segment: 0,
     });

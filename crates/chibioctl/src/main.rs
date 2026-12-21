@@ -1287,7 +1287,7 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
                 }
             }
             let cfg = cfg.unwrap_or_else(RunConfig::standard);
-            ctx.sup()?.add_device(MemberSpec { device: id, scripts: cfg.scripts, activate: Vec::new() })?;
+            ctx.sup()?.add_device(MemberSpec { device: id, scripts: cfg.scripts })?;
             println!("added; the manager joins it");
         }
         ReactorCmd::AddScript { path, name } => {

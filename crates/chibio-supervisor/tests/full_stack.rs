@@ -529,7 +529,7 @@ fn wait_calibrated(r: &Rx) {
 
 /// The test's member: its scripts at the first start, nothing active.
 fn member(d: &DeviceId) -> MemberSpec {
-    MemberSpec { device: d.clone(), scripts: run_config().scripts, activate: vec![] }
+    MemberSpec { device: d.clone(), scripts: run_config().scripts }
 }
 
 /// Sets the options of the test's scripts (the manager joined the reactor
@@ -863,11 +863,13 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
                     ScriptSpec { name: "thermostat".into(), path: "test/thermostat.rhai".into() },
                     ScriptSpec { name: "probe".into(), path: "test/probe.rhai".into() },
                 ],
-                activate: vec!["thermostat".into(), "probe".into()],
             }],
         })
         .unwrap();
     wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
+    // (The join switches nothing on, docs/datasink.md 5.3.)
+    r0.activate_script("thermostat").unwrap();
+    r0.activate_script("probe").unwrap();
     probe_advances(&r0, 3, "M0's probe");
 
     // Every record follows the one before it.
@@ -932,7 +934,6 @@ fn a_reactor_killed_after_a_checkpoint_resumes_its_state() {
             members: vec![MemberSpec {
                 device: m0.clone(),
                 scripts: vec![ScriptSpec { name: "thermostat".into(), path: "test/thermostat.rhai".into() }],
-                activate: vec![],
             }],
         })
         .unwrap();
@@ -1133,7 +1134,6 @@ fn spin_experiment(st: &Stack) -> (Up, Rx) {
             members: vec![MemberSpec {
                 device: up.device_id.clone(),
                 scripts: vec![ScriptSpec { name: "spin".into(), path: "test/spin.rhai".into() }],
-                activate: vec![],
             }],
         })
         .unwrap();

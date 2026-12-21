@@ -136,7 +136,7 @@ fn api_calls_do_not_block_while_scripts_sleep_or_measure() {
     rig.run_for(1.0);
     // One script is inside a (hanging) handler now, the other between the
     // readings of a measurement.
-    let in_handler = |c: &Arc<Coordinator>| {
+    let in_handler = |c: &Arc<Reactor>| {
         let st = c.status().unwrap();
         let s = st.scripts.iter().find(|s| s.name == "sleeper").unwrap();
         matches!(s.state, chibio_api::control::ScriptState::InHandler { .. })
@@ -192,7 +192,7 @@ fn status_reports_the_run() {
     assert_eq!(l.phase, LifecyclePhase::Running);
     assert_eq!(l.experiment.as_deref(), Some(rig.exp.folder.as_str()));
     // The status keys carry no phase, experiment or join flag.
-    c.send_view();
+    rig.run_for(1.1);
     let st = db_state(&rig);
     assert!(st.keys().filter(|k| k.starts_with("status/")).all(|k| !k.contains("run_state") && !k.contains("experiment") && !k.contains("joined")), "{st:?}");
 }
