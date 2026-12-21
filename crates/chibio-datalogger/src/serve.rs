@@ -91,7 +91,7 @@ impl Ops for DataloggerService {
 
     fn checkpoint(&self, call: Call<wire::checkpoint::Request>) {
         let conn = call.conn;
-        let args = CheckpointArgs { commit: call.args.commit, sync: call.args.sync };
+        let args = CheckpointArgs { commit: call.args.commit, sync: call.args.sync, stamp: call.args.stamp, dropped: call.args.dropped };
         let others = self.ds.checkpoint(conn, args);
         if !others.is_empty() {
             let ds = self.ds.clone();

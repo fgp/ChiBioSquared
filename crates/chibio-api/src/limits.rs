@@ -25,8 +25,8 @@ pub const MAX_ACTIVE_FAULTS: usize = 16;
 
 /// The unsent events a data-stream sender keeps while it can't send, in
 /// encoded bytes (per sender). Beyond it new events are dropped and
-/// counted (`records_lost`).
-pub const MAX_UNSENT_EVENT_BYTES: usize = 256 * 1024;
+/// counted (docs/datasink.md 4, 5.4).
+pub const MAX_UNSENT_EVENT_BYTES: usize = 32 * 1024;
 
 /// The datalogger's one byte bound: its queue, every device's held items
 /// and everything not yet committed. When full it keeps reading the

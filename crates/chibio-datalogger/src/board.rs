@@ -1042,7 +1042,7 @@ impl Board {
             return;
         }
         self.own_version += 1;
-        let mut e = Entry { key, value, version: self.own_version, meta: None };
+        let mut e = Entry { key, value, version: self.own_version, meta: None, stamp: 0 };
         if !sys.state.contains_key(&e.key) {
             e.meta = Some(Meta::new(KeyKind::Status));
         }
@@ -1370,7 +1370,7 @@ impl Board {
                 .state
                 .iter()
                 .filter_map(|(k, s)| {
-                    s.value.as_ref().map(|v| Entry { key: k.clone(), value: Some(v.clone()), version: s.version, meta: s.meta.clone() })
+                    s.value.as_ref().map(|v| Entry { key: k.clone(), value: Some(v.clone()), version: s.version, meta: s.meta.clone(), stamp: 0 })
                 })
                 .collect();
             if !entries.is_empty() {

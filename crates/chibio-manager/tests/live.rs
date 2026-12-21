@@ -95,7 +95,7 @@ fn send(s: &DataStream, entries: &[(&str, PlainValue)], v0: u64, checkpoint: boo
     }
     let b = Batch {
         entries: es,
-        checkpoint: checkpoint.then_some(CheckpointArgs { commit: false, sync: false }),
+        checkpoint: checkpoint.then_some(CheckpointArgs { commit: false, sync: false, ..Default::default() }),
         ..Batch::default()
     };
     let snapshot = full.clone();
@@ -174,7 +174,7 @@ fn live_state_and_watch_next() {
     };
     std::thread::sleep(Duration::from_millis(100));
     let t = Instant::now();
-    s.send("coordinator", Batch { checkpoint: Some(CheckpointArgs { commit: false, sync: false }), ..Batch::default() }, &mut || full.clone());
+    s.send("coordinator", Batch { checkpoint: Some(CheckpointArgs { commit: false, sync: false, ..Default::default() }), ..Batch::default() }, &mut || full.clone());
     let (item, cursor) = poller.join().unwrap();
     assert!(t.elapsed() < CHECKPOINT_DELAY, "{:?}", t.elapsed());
     let st = state_item(&item, &m0()).unwrap();

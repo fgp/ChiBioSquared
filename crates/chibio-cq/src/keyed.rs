@@ -178,10 +178,10 @@ impl View {
                     old.version = kv.version;
                     old.value = Some(kv.value.clone());
                     old.meta = kv.meta;
-                    out.push(Entry { key: k, value: Some(kv.value), version: kv.version, meta });
+                    out.push(Entry { key: k, value: Some(kv.value), version: kv.version, meta, stamp: 0 });
                 }
                 None => {
-                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), version: kv.version, meta: kv.meta.clone() });
+                    out.push(Entry { key: k.clone(), value: Some(kv.value.clone()), version: kv.version, meta: kv.meta.clone(), stamp: 0 });
                     self.known.insert(k, Known { value: Some(kv.value), meta: kv.meta, version: kv.version });
                 }
             }
@@ -194,7 +194,7 @@ impl View {
         self.known
             .iter()
             .filter_map(|(k, v)| {
-                Some(Entry { key: k.clone(), value: Some(v.value.clone()?), version: v.version, meta: v.meta.clone() })
+                Some(Entry { key: k.clone(), value: Some(v.value.clone()?), version: v.version, meta: v.meta.clone(), stamp: 0 })
             })
             .collect()
     }
@@ -205,7 +205,7 @@ impl View {
         self.known
             .iter()
             .map(|(k, v)| match &v.value {
-                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: v.meta.clone() },
+                Some(x) => Entry { key: k.clone(), value: Some(x.clone()), version: v.version, meta: v.meta.clone(), stamp: 0 },
                 None => Entry::remove(k.clone()).at(v.version),
             })
             .collect()

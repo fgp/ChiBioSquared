@@ -25,6 +25,11 @@ pub const CALL_BUFFER: usize = 256 * 1024;
 /// Send buffer of multiplexed connections, one-way streams and
 /// subscriptions.
 pub const STREAM_BUFFER: usize = 1024 * 1024;
+/// Send buffer of a data sink's connection to the datalogger
+/// (docs/datasink.md 4, review M3): with the sink's unsent events
+/// ([`MAX_UNSENT_EVENT_BYTES`](chibio_api::limits::MAX_UNSENT_EVENT_BYTES))
+/// what one owner holds at most.
+pub const DATA_SINK_BUFFER: usize = 32 * 1024;
 
 const LISTEN_BACKLOG: libc::c_int = 256;
 
@@ -241,6 +246,42 @@ pub fn connect(path: &Path, timeout: Duration, send_buffer: usize) -> io::Result
     let fd = connect_raw(path, timeout)?;
     set_send_buffer(fd.as_fd(), send_buffer)?;
     Ok(fd)
+}
+
+/// Connects to the server at `path` without waiting: a full backlog is an
+/// error of kind `WouldBlock`. Sets the send buffer to `send_buffer` bytes.
+/// The socket is non-blocking.
+pub fn try_connect(path: &Path, send_buffer: usize) -> io::Result<OwnedFd> {
+    let fd = new_socket(true)?;
+    let (addr, len) = sockaddr(path)?;
+    loop {
+        // SAFETY: connect with a valid sockaddr_un and its length.
+        let rc = unsafe { libc::connect(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), len) };
+        if rc == 0 {
+            break;
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // An interrupted connect that completed meanwhile.
+            Some(libc::EISCONN) => break,
+            Some(libc::EAGAIN) | Some(libc::EINPROGRESS) => {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "connect: the server's backlog is full"));
+            }
+            _ => return Err(e),
+        }
+    }
+    set_send_buffer(fd.as_fd(), send_buffer)?;
+    Ok(fd)
+}
+
+/// Whether the peer of `fd` has hung up (`POLLRDHUP`, `POLLHUP` or
+/// `POLLERR` now), without waiting.
+pub fn hung_up(fd: BorrowedFd<'_>) -> bool {
+    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+    // SAFETY: poll on one live pollfd, not waiting.
+    let rc = unsafe { libc::poll(&mut p, 1, 0) };
+    rc > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Accepts one connection from a non-blocking listener: `Ok(None)` when

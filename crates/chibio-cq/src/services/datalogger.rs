@@ -2,6 +2,8 @@
 //! [`datalogger_methods!`](crate::datalogger_methods!), the data-stream
 //! sender and the clients of its other callers:
 //!
+//! * [`DataSink`]: one owner's side of the data stream (docs/datasink.md
+//!   4): non-blocking, timer-driven, one connection per owner;
 //! * [`DataStream`]: the senders' side of the data stream (design.md 6.10):
 //!   `event`, `value` and `checkpoint` on one connection per sending
 //!   thread, live sends non-blocking from the producing thread, the full
@@ -32,6 +34,9 @@ use crate::sock::{self, SendError};
 use crate::wire::{self, MsgKind};
 
 crate::datalogger_methods!(crate::service);
+
+mod sink;
+pub use sink::{DataSink, DataSinkOptions, OnConnectFd, RETRY_INTERVAL, Reconnects, Schedule, SinkStats, Waker};
 
 /// The socket of the stack's listener in `socket_dir`.
 pub fn socket_path(socket_dir: &Path) -> PathBuf {
@@ -219,7 +224,8 @@ fn batch_parts(entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option
         out.push((m, records));
     }
     if let Some(c) = checkpoint {
-        out.push((encode_msg(checkpoint::ID, &checkpoint::Request { commit: c.commit, sync: c.sync }), Vec::new()));
+        let req = checkpoint::Request { commit: c.commit, sync: c.sync, stamp: c.stamp, dropped: c.dropped };
+        out.push((encode_msg(checkpoint::ID, &req), Vec::new()));
     }
     out
 }
@@ -518,7 +524,7 @@ mod tests {
         let entries: Vec<Entry> =
             (0..40).map(|i| Entry::set(format!("var/s.v{i}"), PlainValue::String("x".repeat(200))).at(i)).collect();
         let events = vec![EventRecord::immediate("s", "e", serde_json::json!({}))];
-        let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false }));
+        let msgs = batch_messages(entries, events, Some(CheckpointArgs { commit: true, sync: false, stamp: 7, dropped: 3 }));
         assert!(msgs.len() >= 4);
         // An entry too large for a message is dropped, the rest stay.
         let big = Entry::set("var/s.big", PlainValue::String("x".repeat(5000)));
@@ -532,5 +538,9 @@ mod tests {
         assert_eq!(h.command, checkpoint::ID);
         let c: checkpoint::Request = crate::codec::decode(body).unwrap();
         assert!(c.commit && !c.sync);
+        assert_eq!((c.stamp, c.dropped), (7, 3));
+        // The method's arguments travel exactly as `CheckpointArgs`.
+        let a = CheckpointArgs { commit: true, sync: false, stamp: 7, dropped: 3 };
+        assert_eq!(crate::codec::encode(&a).unwrap(), body);
     }
 }

@@ -1,0 +1,772 @@
+//! One owner's side of the data stream (docs/datasink.md 4): [`DataSink`].
+//!
+//! Every key has exactly one owner thread, and only the owner sends it,
+//! on its own connection to the datalogger, through its own sink. The sink
+//! lives on the owner's thread: no lock on the send path, never a wait.
+//!
+//! * **State:** the connection (or none); a shadow of what was sent per
+//!   key (value, metadata, stamp); the pending changes (the newest value
+//!   per key, with its stamp); an ordered queue of unsent events capped at
+//!   [`MAX_UNSENT_EVENT_BYTES`]; a checkpoint owed; the count of dropped
+//!   updates (5.4).
+//! * **Send order on a connection:** changed entries, then events, then
+//!   the checkpoint, all under that one checkpoint. A key is marked sent
+//!   (moved to the shadow) only once its message was queued; an event
+//!   leaves the queue the same way. `SOCK_SEQPACKET`: a message goes whole
+//!   or not at all, so `EAGAIN` stops a batch only between messages.
+//! * **`EAGAIN`:** the rest stays; the next try is the retry timer's, one
+//!   [`RETRY_INTERVAL`] later.
+//! * **Disconnected** (the peer gone, a connect failed): the next connect
+//!   is the retry timer's. After a connect: the hello, every key the sink
+//!   holds (the shadow overlaid with the pending changes, with their
+//!   metadata), the queued events, then a checkpoint carrying the dropped
+//!   count. A full state that does not fit the socket buffer goes out over
+//!   several retries.
+//! * **A dead connection** (a failed send, an end of file, or
+//!   [`hung_up`](DataSink::hung_up)) raises the process-wide
+//!   [`Reconnects`] counter, unless a newer connection generation began
+//!   since this sink connected; raising it wakes every other owner
+//!   ([`DataSinkOptions::waker`]), whose sink then reconnects and sends
+//!   its full state at its next call ([`pump`](DataSink::pump)), even
+//!   with nothing new (review B6).
+//! * **Re-entrancy:** a call from inside the sink (from its callbacks: the
+//!   scheduler, the connection callback, a waker) queues and does not send;
+//!   the outer call sends it before it returns.
+//! * **Shutdown** ([`close`](DataSink::close), drop): one last
+//!   non-blocking try on the open connection; what does not go is dropped.
+//!   No commit checkpoint: the end of the connection commits what was
+//!   checkpointed.
+//!
+//! Later (stage 2): a `clear(pattern)` goes first in the send order,
+//! before the entries, under the same checkpoint (see [`Inner::send_all`]).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use chibio_api::limits::MAX_UNSENT_EVENT_BYTES;
+use chibio_api::stream::{Entry, EventBatch, EventRecord, ValueBatch};
+
+use super::{SERVICE, checkpoint, encode_msg, event, value};
+use crate::sock::{self, SendError};
+use crate::wire::{self, MAX_MESSAGE, Message, MsgKind};
+
+/// How long a sink waits before it retries after `EAGAIN`, and before it
+/// connects again after a dead connection or a failed connect.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The sink's one required callback (docs/datasink.md 4, "Scheduling"):
+/// `schedule(delay, f)` registers a one-shot timer that runs `f` on the
+/// owner's thread after `delay`. Not cancellable (the sink ignores a timer
+/// it no longer needs); the sink has at most one pending at a time.
+pub type Schedule = Box<dyn Fn(Duration, Box<dyn FnOnce()>)>;
+
+/// Wakes an owner from any thread, through the wake path it has for store
+/// writes; the woken owner calls [`DataSink::pump`] on its thread.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// The optional connection callback: called on the owner's thread with
+/// each new connection's socket, before anything but the hello is sent on
+/// it (e.g. to add it to an `epoll` set for `POLLRDHUP`; the socket leaves
+/// the set by itself when the sink closes it).
+pub type OnConnectFd = Box<dyn Fn(BorrowedFd<'_>)>;
+
+// ---------------------------------------------------------------------------
+// The process-wide reconnect counter
+// ---------------------------------------------------------------------------
+
+/// The process-wide reconnect counter (docs/datasink.md 4, review B6). All
+/// sinks of a process talk to the same datalogger: whichever finds its
+/// connection dead raises the counter and wakes every owner, and a sink
+/// whose connection is older than the counter reconnects.
+///
+/// A sink raises it only if the value at which it connected is still
+/// current, so the sinks that find their old connections dead one after
+/// another after a datalogger restart raise it once, not once each.
+pub struct Reconnects {
+    counter: AtomicU64,
+    next_waker: AtomicU64,
+    wakers: Mutex<Vec<(u64, Waker)>>,
+}
+
+impl Reconnects {
+    /// A counter of its own (tests: one per simulated process).
+    pub fn new() -> Arc<Reconnects> {
+        Arc::new(Reconnects {
+            counter: AtomicU64::new(0),
+            next_waker: AtomicU64::new(1),
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The process's counter (the default of [`DataSinkOptions`]).
+    pub fn process() -> Arc<Reconnects> {
+        static P: OnceLock<Arc<Reconnects>> = OnceLock::new();
+        P.get_or_init(Reconnects::new).clone()
+    }
+
+    /// The current value.
+    pub fn current(&self) -> u64 {
+        self.counter.load(Ordering::SeqCst)
+    }
+
+    fn register(&self, w: Waker) -> u64 {
+        let id = self.next_waker.fetch_add(1, Ordering::Relaxed);
+        self.wakers.lock().unwrap_or_else(|e| e.into_inner()).push((id, w));
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        self.wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(i, _)| *i != id);
+    }
+
+    /// Raises the counter from `seen` if that is still its value, and then
+    /// wakes every registered owner but `except`. Returns whether it
+    /// raised.
+    fn raise(&self, seen: u64, except: u64) -> bool {
+        if self.counter.compare_exchange(seen, seen + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return false;
+        }
+        let wakers: Vec<Waker> = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(i, _)| *i != except)
+            .map(|(_, w)| w.clone())
+            .collect();
+        for w in wakers {
+            w();
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for Reconnects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reconnects").field("counter", &self.current()).finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options and stats
+// ---------------------------------------------------------------------------
+
+/// How a [`DataSink`] connects.
+#[derive(Clone)]
+pub struct DataSinkOptions {
+    /// The datalogger's stack socket (`datalogger.sock`).
+    pub path: PathBuf,
+    /// The sender: `reactor-<device>` or `supervisor`.
+    pub base: String,
+    /// The owner, stable for its life: `script:<s>`, `adapters`,
+    /// `lifecycle`, … The connection is named `<base>/<owner>`, so a
+    /// reconnect of the same owner replaces its old connection in the
+    /// datalogger.
+    pub owner: String,
+    /// The retry and reconnect interval ([`RETRY_INTERVAL`]).
+    pub retry_interval: Duration,
+    /// The unsent events kept, in encoded bytes
+    /// ([`MAX_UNSENT_EVENT_BYTES`]).
+    pub max_unsent_event_bytes: usize,
+    /// `SO_SNDBUF` of the connection ([`sock::DATA_SINK_BUFFER`]).
+    pub send_buffer: usize,
+    /// The instance id of the hellos (default
+    /// [`process_instance`](crate::client::process_instance)).
+    pub instance_id: u64,
+    /// The reconnect counter (default [`Reconnects::process`]).
+    pub reconnects: Arc<Reconnects>,
+    /// Wakes the owner when another sink of the process found the
+    /// datalogger gone; `None` for an owner that needs no wake (it pumps
+    /// often anyway).
+    pub waker: Option<Waker>,
+}
+
+impl DataSinkOptions {
+    /// Options for owner `owner` of `base` at `path`, with the defaults.
+    pub fn new(path: impl Into<PathBuf>, base: impl Into<String>, owner: impl Into<String>) -> DataSinkOptions {
+        DataSinkOptions {
+            path: path.into(),
+            base: base.into(),
+            owner: owner.into(),
+            retry_interval: RETRY_INTERVAL,
+            max_unsent_event_bytes: MAX_UNSENT_EVENT_BYTES,
+            send_buffer: sock::DATA_SINK_BUFFER,
+            instance_id: crate::client::process_instance(),
+            reconnects: Reconnects::process(),
+            waker: None,
+        }
+    }
+
+    /// The connection's name in its hello: `<base>/<owner>`.
+    pub fn connection_name(&self) -> String {
+        format!("{}/{}", self.base, self.owner)
+    }
+}
+
+impl std::fmt::Debug for DataSinkOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataSinkOptions")
+            .field("path", &self.path)
+            .field("name", &self.connection_name())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A sink's state, as of the end of its last call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SinkStats {
+    /// A connection is open.
+    pub connected: bool,
+    /// The last send found the buffer full; the retry timer sends next.
+    pub blocked: bool,
+    /// Keys changed and not sent yet (a full state counts every key).
+    pub pending: usize,
+    /// Events not sent yet.
+    pub unsent_events: usize,
+    /// Their encoded size.
+    pub unsent_event_bytes: usize,
+    /// A checkpoint is owed.
+    pub checkpoint_owed: bool,
+    /// Dropped updates not reported in a checkpoint yet.
+    pub dropped: u64,
+    /// Events dropped beyond the cap, in the sink's life.
+    pub dropped_events_total: u64,
+    /// Value updates overwritten before they could be sent (and entries
+    /// or events too large for a message), in the sink's life.
+    pub dropped_values_total: u64,
+    /// Connections made, in the sink's life.
+    pub connects: u64,
+    /// Times this sink raised the reconnect counter.
+    pub raised: u64,
+}
+
+// ---------------------------------------------------------------------------
+// The sink
+// ---------------------------------------------------------------------------
+
+/// One owner's sink (docs/datasink.md 4; see the module docs).
+///
+/// Lives on the owner's thread (not `Send`); every method takes `&self`
+/// and may be called from the sink's own callbacks (then it only queues).
+/// Report a consistent step (a handler run: its changed keys, its events,
+/// its checkpoint) in one [`report`](Self::report), so a reconnect never
+/// checkpoints half of it.
+pub struct DataSink {
+    inner: Rc<Inner>,
+}
+
+enum Op {
+    Report { entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64> },
+    Pump,
+    Timer,
+    HungUp,
+    Close,
+}
+
+struct Conn {
+    fd: OwnedFd,
+    /// The reconnect counter's value when it was made.
+    at: u64,
+}
+
+struct Pending {
+    entry: Entry,
+    /// From a full state: the value went out before, on an earlier
+    /// connection; overwriting it loses nothing.
+    resend: bool,
+}
+
+#[derive(Default)]
+struct State {
+    conn: Option<Conn>,
+    /// No connect before the retry timer fires.
+    wait_connect: bool,
+    /// A send found the buffer full: no send before the retry timer fires.
+    blocked: bool,
+    timer_pending: bool,
+    closed: bool,
+    /// What was sent per key, with its full metadata.
+    shadow: HashMap<String, Entry>,
+    pending: BTreeMap<String, Pending>,
+    events: VecDeque<(EventRecord, usize)>,
+    event_bytes: usize,
+    /// The owed checkpoint's stamp.
+    checkpoint: Option<u64>,
+    /// The newest stamp reported: a reconnect's own checkpoint has it.
+    latest_stamp: u64,
+    dropped: u64,
+    stats: SinkStats,
+}
+
+struct Inner {
+    opts: DataSinkOptions,
+    name: String,
+    schedule: Schedule,
+    on_connect: Option<OnConnectFd>,
+    waker_id: u64,
+    state: RefCell<State>,
+    /// Calls not applied yet (re-entrant ones wait here).
+    queue: RefCell<VecDeque<Op>>,
+    stats: Cell<SinkStats>,
+}
+
+impl DataSink {
+    /// A sink with `opts`, its timers registered through `schedule`.
+    /// Doesn't connect yet: the first call does.
+    pub fn new(opts: DataSinkOptions, schedule: impl Fn(Duration, Box<dyn FnOnce()>) + 'static) -> DataSink {
+        DataSink::build(opts, Box::new(schedule), None)
+    }
+
+    /// Like [`new`](Self::new), with the connection callback.
+    pub fn with_on_connect(
+        opts: DataSinkOptions,
+        schedule: impl Fn(Duration, Box<dyn FnOnce()>) + 'static,
+        on_connect: impl Fn(BorrowedFd<'_>) + 'static,
+    ) -> DataSink {
+        DataSink::build(opts, Box::new(schedule), Some(Box::new(on_connect)))
+    }
+
+    fn build(opts: DataSinkOptions, schedule: Schedule, on_connect: Option<OnConnectFd>) -> DataSink {
+        let waker_id = opts.waker.clone().map_or(0, |w| opts.reconnects.register(w));
+        let name = opts.connection_name();
+        DataSink {
+            inner: Rc::new(Inner {
+                opts,
+                name,
+                schedule,
+                on_connect,
+                waker_id,
+                state: RefCell::default(),
+                queue: RefCell::default(),
+                stats: Cell::default(),
+            }),
+        }
+    }
+
+    /// The options.
+    pub fn options(&self) -> &DataSinkOptions {
+        &self.inner.opts
+    }
+
+    /// A step: changed keys (each the key's current value, metadata and
+    /// stamp), events (each with its stamp and its immediate or
+    /// transactional kind), and a checkpoint with its stamp (`None`: no
+    /// checkpoint now). Sends at once, non-blocking.
+    ///
+    /// A key's metadata goes out with the first value on a connection and
+    /// whenever it changes; a key reported with the value and metadata it
+    /// already has at the datalogger is not sent again.
+    pub fn report(&self, entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>) {
+        Inner::submit(&self.inner, Op::Report { entries, events, checkpoint });
+    }
+
+    /// One changed key ([`report`](Self::report)).
+    pub fn update(&self, entry: Entry) {
+        self.report(vec![entry], Vec::new(), None);
+    }
+
+    /// One event ([`report`](Self::report)).
+    pub fn event(&self, event: EventRecord) {
+        self.report(Vec::new(), vec![event], None);
+    }
+
+    /// A checkpoint stamped `stamp` ([`report`](Self::report)).
+    pub fn checkpoint(&self, stamp: u64) {
+        self.report(Vec::new(), Vec::new(), Some(stamp));
+    }
+
+    /// Sends what can go now: after a wake by the reconnect counter (the
+    /// sink then reconnects and sends its full state), or any time.
+    pub fn pump(&self) {
+        Inner::submit(&self.inner, Op::Pump);
+    }
+
+    /// The owner's poll saw `POLLRDHUP` on the connection it got from the
+    /// connection callback. A stale report (the connection was replaced
+    /// meanwhile) is ignored.
+    pub fn hung_up(&self) {
+        Inner::submit(&self.inner, Op::HungUp);
+    }
+
+    /// Shuts the sink down: one last non-blocking try to send on the open
+    /// connection, then it closes; later calls do nothing. Also on drop.
+    pub fn close(&self) {
+        Inner::submit(&self.inner, Op::Close);
+    }
+
+    /// The state as of the end of the last call.
+    pub fn stats(&self) -> SinkStats {
+        self.inner.stats.get()
+    }
+
+    /// Whether a connection is open.
+    pub fn connected(&self) -> bool {
+        self.stats().connected
+    }
+}
+
+impl Drop for DataSink {
+    fn drop(&mut self) {
+        self.close();
+        if self.inner.waker_id != 0 {
+            self.inner.opts.reconnects.unregister(self.inner.waker_id);
+        }
+    }
+}
+
+impl std::fmt::Debug for DataSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataSink").field("name", &self.inner.name).field("stats", &self.stats()).finish()
+    }
+}
+
+/// What a failed send means.
+enum Failed {
+    /// The buffer is full: retry later.
+    Busy,
+    /// The connection is dead.
+    Dead,
+}
+
+impl Inner {
+    fn submit(this: &Rc<Inner>, op: Op) {
+        this.queue.borrow_mut().push_back(op);
+        // Re-entrant: the outer call applies and sends it.
+        let Ok(mut st) = this.state.try_borrow_mut() else {
+            return;
+        };
+        loop {
+            let ops: Vec<Op> = this.queue.borrow_mut().drain(..).collect();
+            if ops.is_empty() {
+                break;
+            }
+            let mut send = false;
+            for op in ops {
+                send |= this.apply(&mut st, op);
+            }
+            if send && !st.closed {
+                this.flush(this, &mut st);
+            }
+        }
+        let mut stats = st.stats;
+        stats.connected = st.conn.is_some();
+        stats.blocked = st.blocked;
+        stats.pending = st.pending.len();
+        stats.unsent_events = st.events.len();
+        stats.unsent_event_bytes = st.event_bytes;
+        stats.checkpoint_owed = st.checkpoint.is_some();
+        stats.dropped = st.dropped;
+        this.stats.set(stats);
+    }
+
+    /// Applies one call; returns whether to try sending.
+    fn apply(&self, st: &mut State, op: Op) -> bool {
+        if st.closed {
+            return false;
+        }
+        match op {
+            Op::Report { entries, events, checkpoint } => {
+                for e in entries {
+                    self.apply_entry(st, e);
+                }
+                for e in events {
+                    self.apply_event(st, e);
+                }
+                if let Some(stamp) = checkpoint {
+                    st.latest_stamp = st.latest_stamp.max(stamp);
+                    st.checkpoint = Some(st.checkpoint.map_or(stamp, |s| s.max(stamp)));
+                }
+                true
+            }
+            Op::Pump => true,
+            Op::Timer => {
+                st.timer_pending = false;
+                st.wait_connect = false;
+                st.blocked = false;
+                true
+            }
+            Op::HungUp => {
+                if st.conn.as_ref().is_some_and(|c| sock::hung_up(c.fd.as_fd())) {
+                    tracing::debug!(conn = %self.name, "data sink: the datalogger hung up");
+                    self.dead(st);
+                }
+                true
+            }
+            Op::Close => {
+                // One last try, never a connect.
+                if st.conn.is_some() {
+                    st.blocked = false;
+                    st.wait_connect = true;
+                    self.send_all(st);
+                }
+                if let Some(c) = st.conn.take() {
+                    sock::shutdown(c.fd.as_fd());
+                }
+                st.closed = true;
+                false
+            }
+        }
+    }
+
+    /// Whether what is reported now has to wait (and an overwrite of a
+    /// pending value is a loss, 5.4).
+    fn cannot_send(st: &State) -> bool {
+        st.conn.is_none() || st.blocked
+    }
+
+    fn apply_entry(&self, st: &mut State, e: Entry) {
+        st.latest_stamp = st.latest_stamp.max(e.stamp);
+        let cannot_send = Self::cannot_send(st);
+        match st.pending.get_mut(&e.key) {
+            Some(p) => {
+                if p.entry.value == e.value && p.entry.meta == e.meta {
+                    return;
+                }
+                if cannot_send && !p.resend {
+                    st.dropped += 1;
+                    st.stats.dropped_values_total += 1;
+                }
+                *p = Pending { entry: e, resend: false };
+            }
+            None => {
+                if st.shadow.get(&e.key).is_some_and(|s| s.value == e.value && s.meta == e.meta) {
+                    return;
+                }
+                st.pending.insert(e.key.clone(), Pending { entry: e, resend: false });
+            }
+        }
+    }
+
+    fn apply_event(&self, st: &mut State, e: EventRecord) {
+        st.latest_stamp = st.latest_stamp.max(e.stamp);
+        let len = crate::codec::encode(&e).map_or(usize::MAX, |b| b.len());
+        let over = |st: &State| st.event_bytes.saturating_add(len) > self.opts.max_unsent_event_bytes;
+        if over(st) && !Self::cannot_send(st) {
+            // A burst larger than the cap while the connection takes it:
+            // send what is queued first.
+            self.send_all(st);
+        }
+        if over(st) {
+            st.dropped += 1;
+            st.stats.dropped_events_total += 1;
+            return;
+        }
+        st.event_bytes += len;
+        st.events.push_back((e, len));
+    }
+
+    fn ensure_timer(&self, this: &Rc<Inner>, st: &mut State) {
+        if st.timer_pending {
+            return;
+        }
+        st.timer_pending = true;
+        let weak: Weak<Inner> = Rc::downgrade(this);
+        (self.schedule)(
+            self.opts.retry_interval,
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    Inner::submit(&inner, Op::Timer);
+                }
+            }),
+        );
+    }
+
+    /// The connection is dead: closed; the counter raised if no newer
+    /// generation began since it was made; the next connect waits for the
+    /// retry timer. What was sent on it stays in the shadow (the full state
+    /// sends it again).
+    fn dead(&self, st: &mut State) {
+        let Some(c) = st.conn.take() else { return };
+        sock::shutdown(c.fd.as_fd());
+        drop(c.fd);
+        st.blocked = false;
+        st.wait_connect = true;
+        if self.opts.reconnects.raise(c.at, self.waker_id) {
+            st.stats.raised += 1;
+        }
+    }
+
+    fn flush(&self, this: &Rc<Inner>, st: &mut State) {
+        // Older than the counter: another sink found the datalogger gone.
+        if st.conn.as_ref().is_some_and(|c| c.at != self.opts.reconnects.current()) {
+            tracing::debug!(conn = %self.name, "data sink: the datalogger went away; reconnecting");
+            if let Some(c) = st.conn.take() {
+                sock::shutdown(c.fd.as_fd());
+            }
+            st.blocked = false;
+            st.wait_connect = true;
+        }
+        if st.conn.is_some() {
+            self.read_incoming(st);
+        }
+        if st.conn.is_none() && !st.wait_connect {
+            self.connect(st);
+        }
+        if st.conn.is_some() && !st.blocked {
+            self.send_all(st);
+        }
+        let idle = st.pending.is_empty() && st.events.is_empty() && st.checkpoint.is_none();
+        if st.blocked || (st.conn.is_none() && (st.wait_connect || !idle)) {
+            self.ensure_timer(this, st);
+        }
+    }
+
+    /// Reads what the datalogger sent (the hello's answer), without
+    /// waiting: an end of file or a refusal ends the connection.
+    fn read_incoming(&self, st: &mut State) {
+        let Some(c) = &st.conn else { return };
+        let mut buf = [0u8; MAX_MESSAGE + 1];
+        let dead = loop {
+            match sock::recv(c.fd.as_fd(), &mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    if let Ok(Message::Reply(h, body)) = wire::parse(&buf[..n]) {
+                        if h.request_id == 0 && h.kind == MsgKind::Reply {
+                            if let Err(e) = crate::client::hello_answer(&h, body) {
+                                tracing::warn!(conn = %self.name, "data sink: the datalogger refused the hello: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break false,
+                Err(e) if e.raw_os_error() == Some(libc::ECONNRESET) => continue,
+                Err(_) => break true,
+            }
+        };
+        if dead {
+            tracing::debug!(conn = %self.name, "data sink: the datalogger closed the connection");
+            self.dead(st);
+        }
+    }
+
+    /// Connects without waiting and sends the hello; on success every key
+    /// becomes pending (the full state) and a checkpoint is owed.
+    fn connect(&self, st: &mut State) {
+        let at = self.opts.reconnects.current();
+        let mut hello = crate::ClientOptions::new(SERVICE, self.name.clone(), crate::service::BUILD_VERSION);
+        hello.instance_id = self.opts.instance_id;
+        let fd = match sock::try_connect(&self.opts.path, self.opts.send_buffer) {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::debug!(conn = %self.name, "data sink: connect failed: {e}");
+                st.wait_connect = true;
+                return;
+            }
+        };
+        if let Err(e) = sock::send(fd.as_fd(), &hello.hello_message()) {
+            tracing::debug!(conn = %self.name, "data sink: hello not sent: {e}");
+            st.wait_connect = true;
+            return;
+        }
+        if let Some(f) = &self.on_connect {
+            f(fd.as_fd());
+        }
+        st.conn = Some(Conn { fd, at });
+        st.blocked = false;
+        st.stats.connects += 1;
+        for (k, e) in st.shadow.drain() {
+            st.pending.entry(k).or_insert(Pending { entry: e, resend: true });
+        }
+        st.checkpoint = Some(st.checkpoint.unwrap_or(0).max(st.latest_stamp));
+    }
+
+    /// Sends a message; `Err` says why it did not go.
+    fn send_msg(&self, st: &mut State, m: &[u8]) -> Result<(), Failed> {
+        let Some(c) = &st.conn else {
+            return Err(Failed::Dead);
+        };
+        match sock::send(c.fd.as_fd(), m) {
+            Ok(()) => Ok(()),
+            Err(SendError::Busy | SendError::NoMemory | SendError::TooLarge) => {
+                st.blocked = true;
+                Err(Failed::Busy)
+            }
+            Err(e @ (SendError::PeerGone | SendError::Other(_))) => {
+                tracing::debug!(conn = %self.name, "data sink: {e}");
+                self.dead(st);
+                Err(Failed::Dead)
+            }
+        }
+    }
+
+    /// Sends in order — (stage 2: a clear,) the pending entries, the
+    /// events, the checkpoint — until done or a send fails.
+    fn send_all(&self, st: &mut State) {
+        if self.send_entries(st).is_err() || self.send_events(st).is_err() {
+            return;
+        }
+        if let Some(stamp) = st.checkpoint {
+            let req = checkpoint::Request { commit: false, sync: false, stamp, dropped: st.dropped };
+            if self.send_msg(st, &encode_msg(checkpoint::ID, &req)).is_ok() {
+                st.checkpoint = None;
+                st.dropped = 0;
+            }
+        }
+    }
+
+    fn send_entries(&self, st: &mut State) -> Result<(), Failed> {
+        if st.pending.is_empty() {
+            return Ok(());
+        }
+        // On the wire, metadata only where the datalogger lacks it.
+        let wire: Vec<Entry> = st
+            .pending
+            .values()
+            .map(|p| {
+                let mut e = p.entry.clone();
+                if st.shadow.get(&e.key).is_some_and(|s| s.meta == e.meta) {
+                    e.meta = None;
+                }
+                e
+            })
+            .collect();
+        for batch in crate::batch::value_batches(wire).expect("entries encode") {
+            let keys: Vec<String> = batch.entries.iter().map(|e| e.key.clone()).collect();
+            let m = encode_msg(value::ID, &value::Request { batch: ValueBatch { entries: batch.entries } });
+            if m.len() > MAX_MESSAGE {
+                tracing::warn!(conn = %self.name, key = %keys[0], len = m.len(), "data sink: an entry too large for a message; dropped");
+                st.pending.remove(&keys[0]);
+                st.dropped += 1;
+                st.stats.dropped_values_total += 1;
+                continue;
+            }
+            self.send_msg(st, &m)?;
+            for k in keys {
+                if let Some(p) = st.pending.remove(&k) {
+                    st.shadow.insert(k, p.entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_events(&self, st: &mut State) -> Result<(), Failed> {
+        if st.events.is_empty() {
+            return Ok(());
+        }
+        let all: Vec<EventRecord> = st.events.iter().map(|(e, _)| e.clone()).collect();
+        for batch in crate::batch::event_batches(all).expect("events encode") {
+            let n = batch.records.len();
+            let m = encode_msg(event::ID, &event::Request { batch: EventBatch { records: batch.records } });
+            if m.len() > MAX_MESSAGE {
+                tracing::warn!(conn = %self.name, len = m.len(), "data sink: an event too large for a message; dropped");
+                st.dropped += 1;
+                st.stats.dropped_events_total += 1;
+            } else {
+                self.send_msg(st, &m)?;
+            }
+            for _ in 0..n {
+                if let Some((_, len)) = st.events.pop_front() {
+                    st.event_bytes -= len;
+                }
+            }
+        }
+        Ok(())
+    }
+}
