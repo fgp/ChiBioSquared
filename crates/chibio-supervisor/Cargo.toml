@@ -26,6 +26,7 @@ tracing = { workspace = true }
 chibio-datalogger = { workspace = true }
 chibio-manager = { workspace = true }
 chibio-store-read = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

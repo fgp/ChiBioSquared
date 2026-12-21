@@ -400,6 +400,7 @@ dependencies = [
  "chibio-store-read",
  "clap",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
