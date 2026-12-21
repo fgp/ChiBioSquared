@@ -133,7 +133,7 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
   events, then a checkpoint. Everything non-blocking; a full state
   that does not fit goes out over several pumps. This happens at `run` too: the adapters thread's
   `hw.*` with metadata (some 10–30 KiB, plus the kernel's per-message overhead) may not fit the
-  32 KiB socket buffer, and the rest goes out at the next retry (1 s), possibly after the
+  128 KiB socket buffer, and the rest goes out at the next retry (1 s), possibly after the
   manager's `flush`(sync) confirmed the join. Harmless and intended: at a join no script is
   active, so what a crash in that second loses is declared defaults, which a resume restores
   anyway.
@@ -503,9 +503,9 @@ Each item: the problem in short, and how it was resolved.
   thread exists only while its script is active. New: a thread and a connection per *inactive*
   loaded script too; the coordinator's go. With the standard set (6 scripts, ~3 active) about 3
   more per reactor, ~24 for 8 reactors; they sleep. The data stream's send buffer (today `STREAM_BUFFER`, sock.rs 27,
-  set in datalogger.rs 339) goes from 1 MiB to 32 KiB (user), so a sink holds at most 64 KiB
-  (32 KiB socket + 32 KiB unsent events): a message is at most 4 KiB, a typical value message
-  under ~500 bytes, so a few hundred messages fit; a full state that does not fit goes out over
+  set in datalogger.rs 339) goes from 1 MiB to 128 KiB (user), so a sink holds at most 160 KiB
+  (128 KiB socket + 32 KiB unsent events): a message is at most 4 KiB, a typical value message
+  under ~500 bytes, so several hundred messages fit; a full state that does not fit goes out over
   several pumps (section 4). Measure the threads' stacks on the BeagleBone.
 * **M4. No loss record in the experiment.** With the reactors' `records_lost` gone, reactor-side
   loss shows only in `datalogger/dropped_updates` (memory only, not recorded by default); the
@@ -538,7 +538,7 @@ Each item: the problem in short, and how it was resolved.
 | `chibio-control` `runtime/host.rs` | a thread per loaded script, started at `run` after the restore; activation without spawn/reap; the timer in the loop; source stamps at the end of a handler run; script errors out of the alerts; the monitor owns the stall key; resume ignores timers of inactive scripts |
 | `chibio-control` `adapters/` | HAL poll, pause/resume, manual expiry; owns `hw.*`, `run/slot` and the HAL status keys; its `DataSink` with checkpoints at most once a second; no temperature sampler |
 | `chibio-cq` `services/datalogger.rs`, `keyed.rs` | `DataStream`'s per-thread connection logic becomes the per-owner `DataSink` (non-blocking, timer-driven); `View` goes (or becomes the per-owner shadow) |
-| `chibio-cq` `sock.rs`, `services/datalogger.rs` | the data stream's send buffer 1 MiB → 32 KiB, its own constant (`STREAM_BUFFER` also sizes multiplexed connections and subscriptions, not decided here) (M3) |
+| `chibio-cq` `sock.rs`, `services/datalogger.rs` | the data stream's send buffer 1 MiB → 128 KiB, its own constant (`STREAM_BUFFER` also sizes multiplexed connections and subscriptions, not decided here) (M3) |
 | `chibio-api` `limits.rs` | `MAX_UNSENT_EVENT_BYTES` 256 KiB → 32 KiB |
 | `chibio-cq` `client.rs` | split call (send now, reply later by id), replies to outstanding split calls kept; the calling thread's connection fd exposed (M1) |
 | `chibio-cq` `server.rs` | `Lane::run` with a timed wait on a per-thread timer list; `Poster::watch_hangup` goes (no users left) |

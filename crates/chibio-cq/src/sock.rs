@@ -29,7 +29,7 @@ pub const STREAM_BUFFER: usize = 1024 * 1024;
 /// (docs/datasink.md 4, review M3): with the sink's unsent events
 /// ([`MAX_UNSENT_EVENT_BYTES`](chibio_api::limits::MAX_UNSENT_EVENT_BYTES))
 /// what one owner holds at most.
-pub const DATA_SINK_BUFFER: usize = 32 * 1024;
+pub const DATA_SINK_BUFFER: usize = 128 * 1024;
 
 const LISTEN_BACKLOG: libc::c_int = 256;
 
