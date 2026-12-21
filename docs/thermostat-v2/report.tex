@@ -575,7 +575,9 @@ T_{\mathrm{med}})$ \emph{at once}, while the heater warms at most at $A \approx
 \SI{0.032}{\kelvin\per\second}$. The best it can do is centre that sawtooth on the
 target, leaving a worst deviation of half the step.
 
-Removing, one at a time, what the controller does not know (same run, \SI{5}{h}):
+Removing, one at a time, what the controller does not know. Four seeds of \SI{4}{h}
+each; the rms is their mean, the worst the worst of all four (a single run's worst case
+scatters far too much to compare).
 
 \begin{center}\small
 \begin{tabular}{lcccc}
@@ -584,10 +586,10 @@ Removing, one at a time, what the controller does not know (same run, \SI{5}{h})
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
 plant & rms & worst & rms & worst\\
 \midrule
-as the device & 0.085 & 0.24 & 0.111 & 0.37\\
-no IR noise & 0.047 & 0.18 & 0.085 & 0.31\\
-no IR noise, no pump scatter & 0.005 & 0.01 & 0.069 & 0.11\\
-\quad and medium at \SI{33}{\celsius} & 0.002 & 0.01 & 0.035 & 0.06\\
+as the device & 0.082 & 0.25 & 0.109 & 0.38\\
+no IR noise & 0.049 & 0.19 & 0.086 & 0.32\\
+no IR noise, no pump scatter & 0.006 & 0.01 & 0.069 & 0.12\\
+\quad and medium at \SI{33}{\celsius} & 0.003 & 0.01 & 0.035 & 0.06\\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -596,20 +598,49 @@ Two things follow.
 
 \emph{The controller is essentially optimal.} Given a plant it knows, it holds the
 1-minute mean to \SI{0.01}{\celsius}. What is left in the \SI{10}{s} samples, worst
-\SI{0.11}{\celsius}, agrees with the analytic bound of half the dose step
+\SI{0.12}{\celsius}, agrees with the analytic bound of half the dose step
 (\SI{0.12}{\celsius} for these runs), and halving the medium's temperature deficit
 halves it again (\SI{0.06}{\celsius}). So the instantaneous deviation is set by the dose
 size and the medium temperature, not by the controller, and no control law can go below
 it.
 
-\emph{What is left is the pump, then the sensor.} Of the \SI{0.24}{\celsius} worst
-1-minute mean on the device-like plant, the IR noise accounts for 0.24 $\to$ 0.18 and
-the pump's run-to-run scatter (15\,\%) and drift (25\,\%) for 0.18 $\to$ 0.01. The
+\emph{What is left is the pump, then the sensor.} Of the \SI{0.25}{\celsius} worst
+1-minute mean on the device-like plant, the IR noise accounts for 0.25 $\to$ 0.19 and
+the pump's run-to-run scatter (15\,\%) and drift (25\,\%) for 0.19 $\to$ 0.01. The
 filter learns the pump's mean strength ($g$, and $\kappa$ in the turbidostat), but
 scatter is by definition unpredictable: how much a given run delivers is only known
 afterwards, from the temperature drop it causes. A tighter temperature therefore needs
 better hardware knowledge (a calibrated or metered pump, or warmer medium), not a better
 control law.
+
+\subsection{Looking more often}
+Since a run's real delivery is only visible afterwards, in the temperature it leaves,
+the thermostat could catch it sooner by looking more often. Its control period is
+legacy's \SI{30}{s}; over the same four seeds:
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{1-min mean} & \multicolumn{2}{c}{\SI{10}{s} samples}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+period & rms & worst & rms & worst\\
+\midrule
+\SI{30}{s} (as now) & 0.082 & 0.25 & 0.109 & 0.39\\
+\SI{20}{s} & 0.076 & 0.28 & 0.104 & 0.42\\
+\SI{15}{s} & 0.071 & 0.21 & 0.101 & 0.32\\
+\SI{10}{s} & 0.063 & 0.23 & 0.095 & 0.36\\
+\SI{5}{s} & 0.056 & 0.19 & 0.091 & 0.34\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The rms falls by a third from \SI{30}{s} to \SI{5}{s}, steadily and as expected: more
+readings average the IR noise down and catch a mis-delivered dose sooner. The worst case
+does not follow (it is not even monotonic, so what moves there is still mostly seed
+noise): it is set by the dose sawtooth, which more readings cannot touch. Six times the
+I2C traffic for a third of the rms and no better worst case is a poor trade, so the
+period stays at legacy's \SI{30}{s}; \SI{15}{s} would be the one to try if the average
+mattered more than the bus.
 
 \subsection{Open questions}
 \begin{itemize}

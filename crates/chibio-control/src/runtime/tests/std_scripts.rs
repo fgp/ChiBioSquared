@@ -1118,13 +1118,13 @@ struct LoopRow {
 /// simulator; the OD is calibrated by hand (as the testkit's preamble does) so that the
 /// run starts at once.
 #[allow(clippy::too_many_arguments)]
-fn loop_run(turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
+fn loop_run_with(thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
     // Calibrate on the medium (as in the lab), then inoculate: a growing culture drifts
     // too fast for the calibration.
     let s = sim(physics, 0.0, seed);
     s.sim.set_temp(Slot::M0, 37.0);
     let v = vec![
-        ("thermostat".to_string(), THERMOSTAT.to_string()),
+        ("thermostat".to_string(), thermo.to_string()),
         ("chemostat".to_string(), CHEMOSTAT.to_string()),
         ("od".to_string(), OD.to_string()),
         ("turbidostat".to_string(), turbi.to_string()),
@@ -1182,6 +1182,53 @@ fn loop_run(turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed
     // The plan must reach the thermostat, or the comparison measures nothing.
     assert_eq!(plan > 0, plans > 0, "pump1_plan published in {plans} of {} samples, plan_cycles {plan}", rows.len());
     rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_run(turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
+    loop_run_with(THERMOSTAT, turbi, plan, smoothing, physics, seed, od0, target, secs)
+}
+
+/// The thermostat with another control period (`PERIOD`, s).
+fn thermostat_every(secs: f64) -> String {
+    let from = "const PERIOD = 30.0;";
+    assert!(THERMOSTAT.contains(from));
+    THERMOSTAT.replacen(from, &format!("const PERIOD = {secs:?};"), 1)
+}
+
+/// One plant over several seeds: the mean rms and the worst case of the 1-minute means,
+/// and of the 10-s samples. A single run's worst case is far too noisy to compare.
+fn loop_stats(thermo: &str, turbi: &str, plan: i64, phys: &PhysicsParams, seeds: &[u64], hours: f64) -> (f64, f64, f64, f64) {
+    let steady = |_: f64| 0.5;
+    let (mut r1, mut w1, mut r10, mut w10) = (0.0, 0.0f64, 0.0, 0.0f64);
+    for &seed in seeds {
+        let rows = loop_run_with(thermo, turbi, plan, 4, phys.clone(), seed, 0.3, &steady, hours * 3600.0);
+        let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 3600.0).collect();
+        let means: Vec<f64> = late.chunks(6).map(|c| c.iter().map(|r| r.temp - 37.0).sum::<f64>() / c.len() as f64).collect();
+        let raw: Vec<f64> = late.iter().map(|r| r.temp - 37.0).collect();
+        r1 += rms(&means) / seeds.len() as f64;
+        w1 = w1.max(means.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+        r10 += rms(&raw) / seeds.len() as f64;
+        w10 = w10.max(raw.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+    }
+    (r1, w1, r10, w10)
+}
+
+/// The pump's run-to-run scatter is only visible after a dose, in the temperature it
+/// leaves: how much the thermostat gains by looking more often.
+/// `cargo test --release -p chibio-control --lib -- control_period --ignored --nocapture`
+#[test]
+#[ignore]
+fn control_period_against_pump_scatter() {
+    let h = 3600.0;
+    let steady = |_: f64| 0.5;
+    let phys = PhysicsParams { mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0, ..dosing_physics(40.0) };
+    let seeds = [21u64, 22, 23, 24];
+    for period in [30.0, 20.0, 15.0, 10.0, 5.0] {
+        let code = thermostat_every(period);
+        let (r1, w1, r10, w10) = loop_stats(&code, KF_TURBIDOSTAT, 3, &phys, &seeds, 4.0);
+        eprintln!("period {period:4.0} s: 1-min mean rms {r1:.3} worst {w1:.2}; 10-s rms {r10:.3} worst {w10:.2}");
+    }
 }
 
 /// The whole loop with the legacy turbidostat and with the Kalman one at several
@@ -1256,22 +1303,17 @@ fn against_the_ideal_controller() {
         ("no IR noise, no pump scatter", PhysicsParams { ir_noise_c: 0.0, pump_flow_jitter_rel: 0.0, pump_flow_drift_rel: 0.0, ..base.clone() }),
         ("+ warm medium (33 C)", PhysicsParams { ir_noise_c: 0.0, pump_flow_jitter_rel: 0.0, pump_flow_drift_rel: 0.0, medium_c: Some(33.0), ..base.clone() }),
     ];
+    let seeds = [21u64, 22, 23, 24];
     for (name, phys) in &cases {
-        let rows = loop_run(KF_TURBIDOSTAT, 3, 4, phys.clone(), 21, 0.3, &steady, 5.0 * h);
-        let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > h).collect();
-        let means: Vec<f64> = late.chunks(6).map(|c| c.iter().map(|r| r.temp - 37.0).sum::<f64>() / c.len() as f64).collect();
-        let worst = means.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        let raw: Vec<f64> = late.iter().map(|r| r.temp - 37.0).collect();
-        let raw_worst = raw.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let (r1, w1, r10, w10) = loop_stats(THERMOSTAT, KF_TURBIDOSTAT, 3, phys, &seeds, 4.0);
         // The step a dose makes: the delivered volume per cycle over the vial, times the
-        // temperature deficit of the medium. Its half is the best a controller can do.
+        // medium's temperature deficit. Half of it is the best any controller can do.
+        let rows = loop_run(KF_TURBIDOSTAT, 3, 4, phys.clone(), 21, 0.3, &steady, 2.0 * h);
+        let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > h).collect();
         let dosed: f64 = late.iter().map(|r| r.dosed).sum::<f64>() / late.len() as f64;
         let delivered = dosed * phys.pump_flow_ml_s[0] / 4.0;      // the chemostat assumes 4 ml/s
         let step = delivered / phys.volume_ml * (37.0 - phys.medium_c.unwrap_or(37.0));
-        eprintln!(
-            "{name}: 1-min mean rms {:.3} worst {worst:.2}; 10-s rms {:.3} worst {raw_worst:.2}; dose step {step:.2} (ideal worst {:.2})",
-            rms(&means), rms(&raw), step / 2.0
-        );
+        eprintln!("{name}: 1-min mean rms {r1:.3} worst {w1:.2}; 10-s rms {r10:.3} worst {w10:.2}; dose step {step:.2} (ideal worst {:.2})", step / 2.0);
     }
 }
 
