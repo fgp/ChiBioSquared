@@ -17,6 +17,7 @@ mod nextgen;
 mod owners;
 mod phases;
 mod standard;
+mod stop_race;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
