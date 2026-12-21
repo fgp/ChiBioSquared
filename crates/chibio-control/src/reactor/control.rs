@@ -1,7 +1,7 @@
-//! `impl ReactorControl for Coordinator` (docs/rpc-methods.md, "Reactor").
+//! `impl ReactorControl for Reactor` (docs/rpc-methods.md, "Reactor").
 //!
-//! Read-only calls are served from memory (status cell, store snapshot,
-//! sink) without the lifecycle lock; writes go straight to the store or the
+//! Read-only calls are served from memory (status cell, store snapshot)
+//! without the lifecycle lock; writes go straight to the store or the
 //! script's structures; manual measurements run on the calling thread
 //! directly against the HAL. Nothing here waits for a script thread but
 //! `stop`.
@@ -16,13 +16,13 @@ use chibio_api::stream::{PlainValue, keys};
 use chibio_api::vars::{Value, VarKind, VarName, VarSnapshot};
 use serde_json::json;
 
-use super::Coordinator;
+use super::{Reactor, lock};
 use crate::runtime::ScriptKey;
 use crate::store::Writer;
 
 /// In-process reads (tests, `chibio-script-test`): no longer calls of the
 /// reactor's table (design.md 7.8: clients read the manager's `state`).
-impl Coordinator {
+impl Reactor {
     /// The status as the `status/…` keys publish it, as one struct.
     pub fn status(&self) -> ControlResult<ReactorStatus> {
         Ok(self.inner.status_now())
@@ -39,7 +39,7 @@ impl Coordinator {
     }
 }
 
-impl ReactorControl for Coordinator {
+impl ReactorControl for Reactor {
     fn ping(&self) -> ControlResult<PingInfo> {
         let i = &self.inner;
         Ok(PingInfo {
@@ -56,18 +56,22 @@ impl ReactorControl for Coordinator {
 
 
     fn manual_set(&self, session: &ManualSession, name: &VarName, value: Value) -> ControlResult<Value> {
+        let _l = self.lane();
         self.inner.manual_set(session, name, value)
     }
 
     fn manual_keepalive(&self, session: &ManualSession) -> ControlResult<Vec<String>> {
+        let _l = self.lane();
         self.inner.manual_keepalive(session)
     }
 
     fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
+        let _l = self.lane();
         self.inner.set_value(key, value)
     }
 
     fn release_manual(&self, session: &ManualSession, resource: &str) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.release_manual(session, resource)
     }
 
@@ -76,38 +80,47 @@ impl ReactorControl for Coordinator {
     }
 
     fn join(&self, request: JoinRequest) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.join(request, None)
     }
 
     fn resume(&self, chunk: ResumeChunk) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.resume(chunk, None)
     }
 
     fn run(&self, request: RunRequest) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.run(request)
     }
 
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.stop(experiment, generation)
     }
 
     fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.add_script(experiment, generation, script, None)
     }
 
     fn activate_script(&self, name: &str) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.activate(name)
     }
 
     fn deactivate_script(&self, name: &str) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.deactivate(Some(name))
     }
 
     fn deactivate_all(&self) -> ControlResult<()> {
+        let _l = self.lane();
         self.inner.deactivate(None)
     }
 
     fn measure(&self, request: MeasureRequest) -> ControlResult<MeasureResult> {
+        let _l = self.lane();
         let i = &self.inner;
         if i.is_loaded() {
             return Err(ControlError::InvalidState {
@@ -133,8 +146,8 @@ impl super::Inner {
     /// `set_value(key, value)` (design.md 6.3): any key, ignoring direction
     /// and owner, but the actuator variables (`InvalidArgument`: use
     /// `manual_set`) and keys no writer stands behind (`status/…`:
-    /// `NotFound`). The run's identity and time (`run/experiment`, …,
-    /// `run/active`) are the lifecycle's: `InvalidArgument`. Refused while
+    /// `NotFound`). `run/active` and `run/slot` are the lifecycle's and
+    /// the device's: `InvalidArgument`. Refused while
     /// `loaded`.
     pub(crate) fn set_value(&self, key: &str, value: PlainValue) -> ControlResult<PlainValue> {
         let bad = |message: String| ControlError::InvalidArgument { message };
@@ -171,17 +184,15 @@ impl super::Inner {
             self.host.set_script_key(&s, ScriptKey::LastRun(&h, at))?;
             (s, "last run")
         } else if key.starts_with("run/") {
-            // The run context, the time base, `run/joined` and the active
-            // set are the reactor's own: they change only through the
-            // lifecycle, which keeps them consistent with the running
-            // scripts (docs/rpc-methods.md, `set_value`).
-            return Err(bad(format!("{key} is set by the lifecycle (join, run, activate_script)")));
+            // The active set and the slot are the reactor's own: they
+            // change only through the lifecycle and the device
+            // (docs/rpc-methods.md, `set_value`).
+            return Err(bad(format!("{key} is set by the lifecycle (run, activate_script) or the device")));
         } else {
             return Err(not_found());
         };
         tracing::info!(%script, key, "set_value: {what} set");
-        self.sink.event("manual", events::VARIABLE_SET, json!({"key": key, "value": value.to_json()}));
-        self.sink.send(super::keyed::Scope { script: Some(script), ..Default::default() }, None, false);
+        self.event("manual", events::VARIABLE_SET, json!({"key": key, "value": value.to_json()}));
         Ok(value)
     }
 
@@ -205,27 +216,22 @@ impl super::Inner {
         };
         // The variable must be this reactor's: its scripts may differ from
         // another reactor's, so the manager asks only those that have it.
-        let meta = self.store.meta(name)?;
-        if !record && meta.record {
+        let declared = self.store.declared_record(name)?;
+        if !record && declared {
             return Err(bad(format!("{name} is recorded by its script: that cannot be taken away")));
         }
-        let var = VarName::new(name).map_err(|e| bad(e.to_string()))?;
+        let before = self.store.meta(name)?.record;
         // An override that agrees with the declaration is no override: it is
         // removed instead of stored, so the state holds only what the user
         // really changed. That makes asking for what a script already does a
         // no-op rather than a redundant key, which is what the manager's
         // propagation to a reactor joining later relies on (design.md 7.14).
-        let over = chibio_api::vars::MetaOverride {
-            record: (record != meta.record).then_some(record),
-        };
-        if self.sink.set_meta_override(&var, over) {
-            // The variable's own key must be sent again with its new
-            // metadata: the store keeps one version for all variables, and
-            // the view then re-sends only what really changed.
-            self.store.bump_version();
+        // The variable's owner sends the change (its key with the new
+        // metadata, and `<key>/meta.record`; docs/datasink.md 2).
+        self.store.set_record_override(name, (record != declared).then_some(record))?;
+        if before != record {
             tracing::info!(%name, record, "set_value: record set");
-            self.sink.event("manual", events::VARIABLE_SET, json!({"key": format!("{base}/meta.{field}"), "value": record}));
-            self.sink.send(super::keyed::Scope::all(), None, false);
+            self.event("manual", events::VARIABLE_SET, json!({"key": format!("{base}/meta.{field}"), "value": record}));
         }
         Ok(PlainValue::Bool(record))
     }
@@ -247,14 +253,12 @@ impl super::Inner {
                 });
             }
             self.host.press(script, event)?;
-            self.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": value}));
-            self.sink.send(super::keyed::Scope::default(), None, false);
+            self.event("manual", events::VARIABLE_SET, json!({"name": name, "value": value}));
             return Ok(PlainValue::from(value));
         }
         let old = self.store.get(name).ok();
         let stored = self.store.write(name, value, Writer::Runtime)?;
-        self.sink.event("manual", events::VARIABLE_SET, json!({"name": name, "value": stored, "old": old}));
-        self.sink.send(super::keyed::Scope::default(), None, false);
+        self.event("manual", events::VARIABLE_SET, json!({"name": name, "value": stored, "old": old}));
         Ok(PlainValue::from(stored))
     }
 
@@ -265,9 +269,10 @@ impl super::Inner {
         // is collected first, and the cell is only cloned.
         let adapter_epoch = i.adapters.status().boot_epoch;
         let scripts = i.host.status();
-        let t_exp = i.sink.t_exp();
-        let segment = i.sink.segment();
-        let alerts = i.sink.alerts();
+        let time = lock(&i.time).clone();
+        let t_exp = time.as_ref().map(|t| t.t_exp(&*i.clock));
+        let segment = time.map(|t| t.segment);
+        let alerts = i.alerts();
         let st = i.status.read().unwrap_or_else(|e| e.into_inner());
         let info = st.info.as_ref();
         ReactorStatus {

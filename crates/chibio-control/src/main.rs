@@ -9,15 +9,16 @@
 //! * Serves its method table on the command queue:
 //!   `<socket-dir>/reactor-<device-id>.sock` (the supervisor) and
 //!   `reactor-<device-id>.ext.sock` (outside clients), with the lanes
-//!   `api`, `lifecycle` and `measure` (`coordinator::serve`).
-//! * Streams its keyed state, events and checkpoints to the datalogger
-//!   (`<socket-dir>/datalogger.sock`), each thread on its own connection.
+//!   `api`, `lifecycle` and `measure` (`reactor::serve`).
+//! * Streams its keys, events and checkpoints to the datalogger
+//!   (`<socket-dir>/datalogger.sock`), each owner thread on its own
+//!   connection (docs/datasink.md).
 //! * `--parent-pipe 3` (from the supervisor): end of file there is a
 //!   SIGTERM (`chibio_cq::parent_pipe`).
-//! * SIGTERM / SIGINT: stop serving, stop the scripts, send their last
-//!   values and a commit checkpoint (the run resumes after a restart), release the
-//!   leases, exit 0. Bounded: a second signal, or 25 s, releases the leases
-//!   and exits 1 without the final checkpoint. Signals are counted by a
+//! * SIGTERM / SIGINT: stop serving, stop the scripts (each sends its last
+//!   values; the run resumes from what each owner last checkpointed),
+//!   release the leases, exit 0. Bounded: a second signal, or 25 s, releases
+//!   the leases and exits 1. Signals are counted by a
 //!   plain handler; the process links no tokio.
 
 use std::io::Write as _;
@@ -30,7 +31,7 @@ use anyhow::Context;
 use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
-use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
+use chibio_control::reactor::{CqHalPoll, Reactor, ReactorConfig};
 use chibio_cq::service::CallOptions;
 use chibio_cq::services::datalogger::socket_path;
 use chibio_cq::services::hal::HalClient;
@@ -70,9 +71,9 @@ struct Args {
     parent_pipe: Option<i32>,
 }
 
-/// A panic of the coordinator's maintenance thread or the adapter thread
-/// would leave a process that still serves RPCs but no longer expires manual
-/// sessions, checkpoints, flushes records or drives the outputs: abort, so
+/// A panic of the adapters thread would leave a process that still serves
+/// RPCs but no longer polls the HAL, expires manual sessions, sends the
+/// device's keys or drives the outputs: abort, so
 /// the supervisor restarts the reactor (the same rule as the HAL's threads).
 /// Panics elsewhere (RPC handlers, script threads) are caught where they
 /// happen and not affected.
@@ -83,7 +84,7 @@ fn install_panic_hook() {
         let name = thread.name().unwrap_or("<unnamed>").to_string();
         tracing::error!(thread = %name, "panic: {info}");
         default(info);
-        if name == "coordinator" || name == "adapters" {
+        if name == "adapters" {
             // (Not `eprintln!`, which panics if stderr cannot be written.)
             let _ = writeln!(std::io::stderr(), "chibio-reactor: panic in thread {name}: aborting");
             std::process::abort();
@@ -157,18 +158,19 @@ fn main() -> anyhow::Result<()> {
             .collect(),
         ..Default::default()
     };
-    let hal: Arc<dyn Controller> =
-        Arc::new(HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options));
+    let client = HalClient::new(&hal_socket, format!("reactor-{device}")).with_options(hal_options);
+    let hal: Arc<dyn Controller> = Arc::new(client.clone());
     let ds_socket = args.datalogger_socket.clone().unwrap_or_else(|| socket_path(&socket_dir));
-    let cfg = CoordinatorConfig::new(device.clone());
-    let coordinator = Coordinator::new(cfg, SystemClock::shared(), hal, ds_socket)
-        .map_err(|e| anyhow::anyhow!("starting the coordinator: {e}"))?;
+    let mut cfg = ReactorConfig::new(device.clone());
+    // The adapters thread polls with split calls, never waiting
+    // (docs/datasink.md 3).
+    cfg.hal_poll = Some(CqHalPoll::factory(client, device.clone()));
+    let reactor = Reactor::new(cfg, SystemClock::shared(), hal, ds_socket)
+        .map_err(|e| anyhow::anyhow!("starting the reactor: {e}"))?;
 
-    let server = chibio_control::coordinator::serve(&socket_dir, &device, coordinator.clone())
+    let server = chibio_control::reactor::serve(&socket_dir, &device, reactor.clone())
         .with_context(|| format!("serving in {}", socket_dir.display()))?;
     tracing::info!(paths = ?server.paths(), "serving");
-    // `cq-dispatch` watches the coordinator's data-stream connection.
-    coordinator.set_poster(server.poster());
 
     // Wait for a signal; then shut down on a helper thread, bounded: a second
     // signal or `SHUTDOWN_BOUND` ends the wait. Either way the leases are
@@ -179,13 +181,13 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("SIGTERM or SIGINT: shutting down");
 
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let c = coordinator.clone();
+    let c = reactor.clone();
     std::thread::Builder::new()
         .name("shutdown".into())
         .spawn(move || {
             chibio_cq::rt::set_current("shutdown", chibio_cq::rt::prio::REACTOR);
             // Stop serving first (a lane busy with a measurement is waited
-            // for, within the bound below), then the coordinator's shutdown.
+            // for, within the bound below), then the reactor's shutdown.
             server.shutdown();
             c.shutdown();
             let _ = done_tx.send(());
@@ -208,13 +210,13 @@ fn main() -> anyhow::Result<()> {
         }
     };
     if clean {
-        tracing::info!("checkpoint written; exiting");
+        tracing::info!("shut down; exiting");
         return Ok(());
     }
     // Hurried exit: all-off through the lease release (bounded: it waits for
-    // the adapter's current HAL call), then out. The run resumes from the
-    // last checkpoint.
-    let c = coordinator.clone();
+    // the adapter's current HAL call), then out. The run resumes from what
+    // each owner last checkpointed.
+    let c = reactor.clone();
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let _ = std::thread::Builder::new().name("release".into()).spawn(move || {
         chibio_cq::rt::set_current("release", chibio_cq::rt::prio::REACTOR);
@@ -222,6 +224,6 @@ fn main() -> anyhow::Result<()> {
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(RELEASE_BOUND);
-    tracing::error!("exiting without a final checkpoint");
+    tracing::error!("exiting without a clean shutdown");
     std::process::exit(1);
 }

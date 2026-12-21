@@ -153,12 +153,8 @@ pub fn resolve_member(spec: &MemberSpec, hashes: &BTreeMap<String, String>, adde
             Ok(ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256 })
         })
         .collect::<Result<Vec<_>>>()?;
-    for a in &spec.activate {
-        if !scripts.iter().any(|s| s.name == *a) {
-            return Err(StorageError::Invalid(format!("{}: {a} is activated but not attached", spec.device)));
-        }
-    }
-    Ok(Member { device: spec.device.clone(), scripts, activate: spec.activate.clone(), added_at })
+    // (Stage 3: `MemberSpec::activate` is gone; the column stays empty.)
+    Ok(Member { device: spec.device.clone(), scripts, activate: Vec::new(), added_at })
 }
 
 impl ExperimentStore {

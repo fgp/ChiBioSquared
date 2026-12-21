@@ -208,12 +208,12 @@ fn step_returns_the_next_wakeup() {
     h.set("hw.heater.duty", 0.3, &o);
     let t0 = h.clock.now();
     let next = h.ad.step();
-    // Lease renewal in 10 s (sampler in 10 s too).
-    assert_eq!(next, t0 + 10 * SEC);
-    // Unhealthy: only the sampler remains due.
+    // Lease renewal in 10 s.
+    assert_eq!(next, Some(t0 + 10 * SEC));
+    // Unhealthy: nothing is due (no sampler, docs/datasink.md 3).
     h.health.set_healthy(&o, false);
     h.advance(1.0);
-    assert_eq!(h.ad.step(), t0 + 10 * SEC);
+    assert_eq!(h.ad.step(), None);
 }
 
 #[test]
@@ -439,9 +439,9 @@ fn boot_epoch_seen_by_info_or_spectrum_also_reapplies() {
     m.measure_spectrum(&[Band::Clear], 1, 10, &[]).unwrap();
     h.reactor.take_calls();
     assert_eq!(outs(&h.step()), vec![(vec![(Output::Stir, 0.5)], None)]);
-    // info() path (sampler tick).
+    // info() path (the reactor's HAL poll).
     h.reactor.set_boot_epoch(6);
-    h.advance(10.0);
+    h.ad.apply_info(&h.reactor.info().unwrap());
     let c = h.step();
     assert!(
         outs(&c).contains(&(vec![(Output::Stir, 0.5)], None)),
@@ -549,35 +549,28 @@ fn manual_owner_is_always_healthy_and_leased() {
     assert_eq!(count(&c, |c| matches!(c, Call::Release { .. })), 1);
 }
 
+/// No periodic sampling (docs/datasink.md 3, review G10): the adapters read
+/// the temperatures only on demand; a sensor never read keeps its default
+/// in the store (it is sent as null).
 #[test]
-fn sampler_refreshes_every_10s_and_on_demand() {
+fn temperatures_are_read_only_on_demand() {
     let h = harness();
     let reads = |h: &H| count(&h.reactor.take_calls(), |c| *c == Call::ReadTemperatures);
-    h.ad.step();
-    assert_eq!(h.store.get("hw.temp.ir").unwrap(), Value::Float(26.0));
-    assert_eq!(h.store.get("hw.temp.internal").unwrap(), Value::Float(25.0));
-    assert_eq!(h.store.get("hw.temp.external").unwrap(), Value::Float(24.0));
-    assert_eq!(h.store.get("hw.slot").unwrap(), Value::from("M0"));
-    assert_eq!(h.store.get("hw.led_version").unwrap(), Value::Int(1));
-    let _ = reads(&h);
-    h.advance(9.0);
-    h.ad.step();
+    for _ in 0..5 {
+        h.ad.step();
+        h.advance(10.0);
+    }
     assert_eq!(reads(&h), 0);
+    assert_eq!(h.store.get_entry("hw.temp.ir").unwrap().1, false, "never written");
     h.reactor.set_temps(Temperatures {
         internal: Some(30.0),
         external: None,
         ir: Some(31.0),
         ir_glitch: false,
     });
-    h.advance(1.0);
-    h.ad.step();
-    assert_eq!(reads(&h), 1);
+    h.ad.read_temperatures().unwrap();
     assert_eq!(h.store.get("hw.temp.ir").unwrap(), Value::Float(31.0));
-    assert_eq!(
-        h.store.get("hw.temp.external").unwrap(),
-        Value::Float(24.0),
-        "a failed sensor keeps its last value"
-    );
+    assert_eq!(h.store.get_entry("hw.temp.external").unwrap().1, false, "a failed sensor is not written");
     // On demand.
     h.reactor.set_temps(Temperatures {
         internal: Some(30.0),

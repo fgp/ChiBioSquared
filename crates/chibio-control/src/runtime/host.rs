@@ -3,14 +3,21 @@
 //! docs/controlscripts.md).
 //!
 //! `start` loads every script as **inactive** (slots with their `state`, no
-//! thread, no ownership); [`activate`](ScriptHost::activate) /
+//! ownership); [`activate`](ScriptHost::activate) /
 //! [`deactivate`](ScriptHost::deactivate) switch scripts on and off one by
 //! one. Only an active script owns resources, runs handlers and receives
-//! events. A script thread exists only while its script is active.
+//! events.
+//!
+//! **Every loaded script has a thread** from `start` until `stop`, active
+//! or not (docs/datasink.md 2): it owns the script's keys and sends them
+//! through its own sink ([`outlet`](super::outlet)), one report per step
+//! (a handler run, a wake by a write of another thread). An inactive
+//! script's thread runs no handlers; activation sets a flag and wakes it.
+//! The script monitor owns `status/stalled/<s>`.
 //!
 //! Lifecycle events (docs/controlscripts.md, "Lifecycle events"): a
 //! switch-on runs `lifecycle("check")` (read-only, on the caller's thread),
-//! then `lifecycle("enabled")` on the new script thread (the caller waits for
+//! then `lifecycle("enabled")` on the script thread (the caller waits for
 //! it: an error refuses the switch-on), then `lifecycle("started")`; a resume
 //! runs only `started`. `started` runs before anything else of the script,
 //! once the runtime is not paused.
@@ -25,6 +32,7 @@ use chibio_api::control::{
     ControlError, ControlResult, HandlerRun, ScriptErrorInfo, ScriptState, ScriptStatus,
 };
 use chibio_api::data::{TimerState, events};
+use chibio_api::stream::{Entry, KeyKind, Meta, PlainValue, keys};
 use chibio_api::vars::{Owner, Value, VarKind, VarMeta, VarName};
 use crate::store::{reset_when_off, StoreEvent, Writer};
 use chibio_clock::Signal;
@@ -38,9 +46,10 @@ use chibio_script::inspect::{ScriptInfo, inspect, script_err, sha256_hex};
 use chibio_script::convert::json_to_dynamic;
 use super::conditions;
 use super::timers::{EPS, Emitted, Fire, Timers};
+use super::outlet::{LoopTimers, Outlet, open_sink, stamp_of};
 use super::{Env, EventKind, RuntimeEnv};
 
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -127,10 +136,17 @@ pub(super) struct Slot {
     /// resume): only then does the keyed view say the script is active, so
     /// a commit never holds a switch-on whose `enabled` did not run.
     switched_on: AtomicBool,
-    /// The loaded script, while no thread owns it (taken under `op`).
+    /// The loaded script. Its thread holds the lock during a handler run;
+    /// a switch-on's `lifecycle("check")` takes it on the caller's thread.
     compiled: Mutex<Option<Compiled>>,
-    /// The running thread; it hands the script back to `compiled` when it ends (`op`).
+    /// The script's thread (from `start` until `stop`).
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The thread ends (`stop`).
+    end: AtomicBool,
+    /// A switch-on waits for `lifecycle("enabled")`: its result goes here.
+    switch_on: Mutex<Option<std::sync::mpsc::Sender<Result<(), ScriptError>>>>,
+    /// `lifecycle("started")` is due (after a switch-on or a resume).
+    start_pending: AtomicBool,
     /// The script thread's throttle record (design.md 11.6): its pauses,
     /// shown in the status.
     rt: Arc<chibio_cq::rt::Throttle>,
@@ -178,9 +194,44 @@ impl Slot {
         self.active.load(Ordering::SeqCst)
     }
 
-    /// Active, and its switch-on complete: what the keyed view reports.
-    fn is_on(&self) -> bool {
+    /// Active, and its switch-on complete: what `run/active` says.
+    pub(super) fn is_on(&self) -> bool {
         self.is_active() && self.switched_on.load(Ordering::SeqCst)
+    }
+
+    fn new(info: ScriptInfo, c: Compiled, timers: Timers) -> Slot {
+        Slot {
+            rt: chibio_cq::rt::Throttle::new(format!("script:{}", info.name)),
+            info,
+            ctx: c.ctx.clone(),
+            timers: Mutex::new(timers),
+            phase: Mutex::new(Phase::Waiting(None)),
+            status: Mutex::new(SlotStatus { state: ScriptState::Inactive, last_run: None, last_error: None }),
+            active: AtomicBool::new(false),
+            switched_on: AtomicBool::new(false),
+            compiled: Mutex::new(Some(c)),
+            thread: Mutex::new(None),
+            end: AtomicBool::new(false),
+            switch_on: Mutex::new(None),
+            start_pending: AtomicBool::new(false),
+        }
+    }
+
+    /// The script's status (timers only while active).
+    pub(super) fn status(&self) -> ScriptStatus {
+        let st = lock(&self.status);
+        let timers = if self.is_active() { lock(&self.timers).status() } else { Vec::new() };
+        ScriptStatus {
+            name: self.info.name.clone(),
+            state: st.state.clone(),
+            sha256: self.info.sha256.clone(),
+            owns: self.info.decl.owns.clone(),
+            variables: exports_of(&self.info.decl),
+            timers,
+            last_run: st.last_run.clone(),
+            last_error: st.last_error.clone(),
+            rt_throttles: self.rt.throttles(),
+        }
     }
 }
 
@@ -243,10 +294,21 @@ impl ScriptHost {
         // Every write of a variable is an event (`on(updated(..))`). The
         // hook lives as long as the store: weak references.
         let (e, l) = (Arc::downgrade(&env), Arc::downgrade(&live));
+        // A write, an ownership or metadata change of a script's variable
+        // wakes the script's thread, which sends the key (docs/datasink.md
+        // 2: a non-owner writes only the store).
         env.store.subscribe(Arc::new(move |ev: &StoreEvent| {
-            let StoreEvent::Value { name, new, .. } = ev else { return };
             let (Some(env), Some(live)) = (e.upgrade(), l.upgrade()) else { return };
             let all = lock(&live).clone();
+            let owner_ns = match ev {
+                StoreEvent::Value { name, .. } | StoreEvent::Meta { name } => Some(name.namespace().to_string()),
+                StoreEvent::Owner { namespace, .. } => namespace.split_once('.').map(|(s, _)| s.to_string()),
+                StoreEvent::Layout => None,
+            };
+            if let Some(slot) = owner_ns.and_then(|ns| all.iter().find(|s| s.info.name == ns)) {
+                slot.ctx.wake.raise();
+            }
+            let StoreEvent::Value { name, new, .. } = ev else { return };
             if all.iter().any(|s| s.is_active()) {
                 let value = serde_json::to_value(new).unwrap_or_default();
                 publish(&all, &updated_event(name.as_str()), env.timeline.exp_now(), &[value]);
@@ -438,27 +500,22 @@ impl ScriptHost {
             .declare_many(info.decl.vars.clone())
             .map_err(|e| undo(script_err(name, var_error(&e))))?;
         lock(&c.ctx.state).reset_session();
-        let slot = Arc::new(Slot {
-            rt: chibio_cq::rt::Throttle::new(format!("script:{name}")),
-            info: info.clone(),
-            ctx: c.ctx.clone(),
-            timers: Mutex::new(Timers::default()),
-            phase: Mutex::new(Phase::Waiting(None)),
-            status: Mutex::new(SlotStatus { state: ScriptState::Inactive, last_run: None, last_error: None }),
-            active: AtomicBool::new(false),
-            switched_on: AtomicBool::new(false),
-            compiled: Mutex::new(Some(c)),
-            thread: Mutex::new(None),
-        });
+        let slot = Arc::new(Slot::new(info.clone(), c, Timers::default()));
         let mut g = lock(&self.inner);
         g.declared.insert(name.to_string(), info.decl.vars.clone());
         g.loaded.push((info.clone(), src.to_string()));
         let mut all: Vec<Arc<Slot>> = g.slots.iter().cloned().collect();
-        all.push(slot);
+        all.push(slot.clone());
         g.slots = Arc::new(all);
         *lock(&self.live) = g.slots.clone();
-        if let Some((m, _)) = &g.monitor {
+        let monitor = g.monitor.as_ref().map(|(m, _)| m.clone());
+        drop(g);
+        if let Some(m) = monitor {
             m.sig.raise();
+            // Its thread (inactive) sends its keys.
+            if let Err(message) = self.spawn_slot(&m, &slot) {
+                tracing::error!(script = %name, "{message}");
+            }
         }
         Ok(info)
     }
@@ -550,22 +607,7 @@ impl ScriptHost {
                 let e = timers.last_run.entry(h).or_insert(l);
                 *e = e.max(l);
             }
-            slots.push(Arc::new(Slot {
-                rt: chibio_cq::rt::Throttle::new(format!("script:{}", info.name)),
-                info,
-                ctx: c.ctx.clone(),
-                timers: Mutex::new(timers),
-                phase: Mutex::new(Phase::Waiting(None)),
-                status: Mutex::new(SlotStatus {
-                    state: ScriptState::Inactive,
-                    last_run: None,
-                    last_error: None,
-                }),
-                active: AtomicBool::new(false),
-                switched_on: AtomicBool::new(false),
-                compiled: Mutex::new(Some(c)),
-                thread: Mutex::new(None),
-            }));
+            slots.push(Arc::new(Slot::new(info, c, timers)));
         }
         let slots = Arc::new(slots);
 
@@ -651,7 +693,13 @@ impl ScriptHost {
         store.restore_saved(&restore.saved);
         for slot in &claimed {
             let t = self.make_timers(slot, restore.timers.get(&slot.info.name), opts.t_exp);
-            if let Err(message) = self.launch(&monitor, slot, t, false) {
+            // A resume: only `started` runs.
+            self.set_active(slot, t, true);
+        }
+        // Every script's thread, after the restore: the first thing each
+        // sends is its full state (docs/datasink.md 2).
+        for slot in slots.iter() {
+            if let Err(message) = self.spawn_slot(&monitor, slot) {
                 self.stop_locked();
                 return Err(ControlError::Internal { message });
             }
@@ -693,8 +741,13 @@ impl ScriptHost {
         saved: Option<&Vec<TimerState>>,
         now: f64,
     ) -> Timers {
+        let c = lock(&slot.compiled);
+        Self::make_timers_of(c.as_ref(), slot, saved, now)
+    }
+
+    fn make_timers_of(c: Option<&Compiled>, slot: &Slot, saved: Option<&Vec<TimerState>>, now: f64) -> Timers {
         let history = lock(&slot.timers).last_run.clone();
-        let mut t = match lock(&slot.compiled).as_ref() {
+        let mut t = match c {
             Some(c) => build_timers(c, saved, now),
             None => Timers::default(),
         };
@@ -705,18 +758,10 @@ impl ScriptHost {
         t
     }
 
-    /// Starts `slot`'s thread with `timers`; the slot becomes active.
-    /// Ownership must be taken already. On an error the slot stays inactive.
-    /// `switch_on`: the thread runs `lifecycle("enabled")` first and reports
-    /// its result on the returned channel (a resume: only `started`).
-    fn launch(
-        &self,
-        monitor: &Arc<Monitor>,
-        slot: &Arc<Slot>,
-        timers: Timers,
-        switch_on: bool,
-    ) -> Result<Option<std::sync::mpsc::Receiver<Result<(), ScriptError>>>, String> {
-        slot.ctx.reset_for_activation();
+    /// `slot` becomes active with `timers` (ownership is taken already);
+    /// `resumed`: its switch-on is complete (a resume), else its thread
+    /// runs `lifecycle("enabled")` first.
+    fn set_active(&self, slot: &Slot, timers: Timers, resumed: bool) {
         *lock(&slot.phase) = Phase::Waiting(None);
         {
             // `status` before `timers`.
@@ -724,66 +769,64 @@ impl ScriptHost {
             st.state = ScriptState::Idle;
             st.last_error = None;
             *lock(&slot.timers) = timers;
-            slot.switched_on.store(!switch_on, Ordering::SeqCst);
+            slot.switched_on.store(resumed, Ordering::SeqCst);
+            slot.start_pending.store(true, Ordering::SeqCst);
             slot.active.store(true, Ordering::SeqCst);
         }
         self.env.health.set_healthy(&slot.ctx.owner, true);
+        slot.ctx.wake.raise();
+    }
+
+    /// Starts `slot`'s thread (from `start`, or `add` while running).
+    fn spawn_slot(&self, monitor: &Arc<Monitor>, slot: &Arc<Slot>) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let (on_tx, on_rx) = std::sync::mpsc::channel::<Result<(), ScriptError>>();
-        let on_tx = switch_on.then_some(on_tx);
         let (env, sl, all, monitor) = (self.env.clone(), slot.clone(), self.live.clone(), monitor.clone());
         let name = format!("script:{}", slot.info.name);
-        match self.spawn_thread(name, move || script_thread(env, sl, all, monitor, tx, on_tx)) {
+        match self.spawn_thread(name, move || script_thread(env, sl, all, monitor, tx)) {
             Ok(h) => {
                 *lock(&slot.thread) = Some(h);
                 let _ = rx.recv();
-                Ok(switch_on.then_some(on_rx))
+                Ok(())
             }
             Err(e) => {
-                slot.active.store(false, Ordering::SeqCst);
-                slot.switched_on.store(false, Ordering::SeqCst);
-                slot.ctx.request_stop();
-                self.env.health.set_healthy(&slot.ctx.owner, false);
-                self.env.store.release_all(&slot.ctx.owner);
+                if slot.active.swap(false, Ordering::SeqCst) {
+                    slot.switched_on.store(false, Ordering::SeqCst);
+                    slot.ctx.request_stop();
+                    self.env.health.set_healthy(&slot.ctx.owner, false);
+                    self.env.store.release_all(&slot.ctx.owner);
+                }
                 lock(&slot.status).state = ScriptState::Inactive;
                 Err(format!("spawning a script thread: {e}"))
             }
         }
     }
 
-    /// Waits (briefly) for the previous thread of `slot` to end: a script
-    /// that was switched off may still be unwinding a handler.
-    fn reap(&self, slot: &Slot) -> ControlResult<()> {
-        let h = lock(&slot.thread).take();
-        let Some(h) = h else { return Ok(()) };
+    /// The loaded script, waited for briefly: the thread of a script that
+    /// was switched off may still be unwinding its last run.
+    fn compiled_of<'a>(&self, slot: &'a Slot) -> ControlResult<MutexGuard<'a, Option<Compiled>>> {
         let t0 = std::time::Instant::now();
-        while !h.is_finished() {
+        loop {
+            match slot.compiled.try_lock() {
+                Ok(g) => return Ok(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
             if t0.elapsed() > Duration::from_secs(2) {
-                *lock(&slot.thread) = Some(h);
                 return Err(ControlError::InvalidState {
-                    message: format!(
-                        "script '{}' is still stopping (it is in a HAL call); try again",
-                        slot.info.name
-                    ),
+                    message: format!("script '{}' is still stopping (it is in a HAL call); try again", slot.info.name),
                 });
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = h.join();
-        Ok(())
     }
 
     /// Runs `lifecycle("check")`: a read-only run (no hardware, no writes, no
     /// events, no `state` changes); a throw refuses the switch-on with the
     /// script's message. On the caller's thread, without the host's locks.
-    fn run_check(&self, slot: &Slot) -> ControlResult<()> {
+    fn run_check(&self, slot: &Slot, c: &mut Compiled) -> ControlResult<()> {
         let Some(handler) = slot.ctx.lifecycle_handler(Lifecycle::Check) else {
             return Ok(());
         };
-        let mut cg = lock(&slot.compiled);
-        let c = cg.as_mut().ok_or_else(|| ControlError::Internal {
-            message: format!("script '{}' is not available (its thread died)", slot.info.name),
-        })?;
         let f = lifecycle_fire(&self.env, slot, handler.clone());
         let ctx = &slot.ctx;
         ctx.set_check_mode(true);
@@ -836,31 +879,45 @@ impl ScriptHost {
             })?;
             (slot, monitor)
         };
-        // The old thread may need to end its last run first.
-        self.reap(&slot)?;
+        // The thread may still end the last run of a deactivation.
+        let mut cg = self.compiled_of(&slot)?;
+        let c = cg.as_mut().ok_or_else(|| ControlError::Internal {
+            message: format!("script '{}' is not available", slot.info.name),
+        })?;
         // The stop of the last deactivation must not reach the check below
         // (it would die at its first `check_stop`) or the new handlers.
         slot.ctx.reset_for_activation();
-        self.run_check(&slot)?;
+        self.run_check(&slot, c)?;
         self.claim_for(&slot)?;
-        let t = self.make_timers(&slot, None, self.env.timeline.exp_now());
-        let rx = match self.launch(&monitor, &slot, t, true) {
-            Ok(rx) => rx,
-            Err(message) => {
-                self.env.store.release_all(&slot.ctx.owner);
-                return Err(ControlError::Internal { message });
+        let t = Self::make_timers_of(Some(c), &slot, None, self.env.timeline.exp_now());
+        drop(cg);
+        let thread_alive = || lock(&slot.thread).as_ref().is_some_and(|h| !h.is_finished());
+        if !thread_alive() {
+            self.env.store.release_all(&slot.ctx.owner);
+            return Err(ControlError::Internal { message: format!("script '{name}': its thread is gone") });
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), ScriptError>>();
+        *lock(&slot.switch_on) = Some(tx);
+        self.set_active(&slot, t, false);
+        let _ = monitor;
+        // `lifecycle("enabled")` on the thread, which undoes the switch-on
+        // if it fails.
+        let r = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => break Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if thread_alive() => {}
+                Err(_) => break None,
             }
         };
-        // `lifecycle("enabled")`: the thread undoes the switch-on if it fails.
-        match rx.map(|rx| rx.recv()) {
-            Some(Ok(Ok(()))) | None => {}
-            Some(Ok(Err(e))) => {
+        match r {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
                 return Err(ControlError::Script {
                     script: name.to_string(),
                     message: format!("lifecycle(\"enabled\"): {}", e.message),
                 });
             }
-            Some(Err(_)) => {
+            None => {
                 return Err(ControlError::Internal {
                     message: format!("script '{name}': its thread ended before lifecycle(\"enabled\") did"),
                 });
@@ -961,9 +1018,11 @@ impl ScriptHost {
             // store's owner check.
             let mut threads = Vec::new();
             for s in g.slots.iter() {
+                s.end.store(true, Ordering::SeqCst);
                 s.ctx.request_stop();
                 self.env.store.release_all(&s.ctx.owner);
                 lock(&s.timers).cancel_measurements();
+                s.ctx.wake.raise();
                 threads.extend(lock(&s.thread).take());
             }
             (threads, g.monitor.take(), g.slots.clone())
@@ -981,15 +1040,20 @@ impl ScriptHost {
         }
     }
 
-    /// Waits until the threads of the inactive scripts have ended. For tests and clean shutdowns;
-    /// `deactivate` itself never waits.
+    /// Waits until the threads of the inactive scripts have ended their
+    /// last run (they wait, idle). For tests; `deactivate` itself never
+    /// waits.
     #[cfg(test)]
     pub(crate) fn join_inactive(&self) {
         let slots = lock(&self.inner).slots.clone();
+        let t0 = std::time::Instant::now();
         for s in slots.iter().filter(|s| !s.is_active()) {
-            let t = lock(&s.thread).take();
-            if let Some(t) = t {
-                let _ = t.join();
+            while t0.elapsed() < Duration::from_secs(20) {
+                let idle = s.compiled.try_lock().is_ok() && matches!(*lock(&s.phase), Phase::Waiting(_) | Phase::Ended);
+                if idle {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
     }
@@ -1051,24 +1115,7 @@ impl ScriptHost {
                 })
                 .collect();
         }
-        g.slots
-            .iter()
-            .map(|s| {
-                let st = lock(&s.status);
-                let timers = if s.is_active() { lock(&s.timers).status() } else { Vec::new() };
-                ScriptStatus {
-                    name: s.info.name.clone(),
-                    state: st.state.clone(),
-                    sha256: s.info.sha256.clone(),
-                    owns: s.info.decl.owns.clone(),
-                    variables: exports_of(&s.info.decl),
-                    timers,
-                    last_run: st.last_run.clone(),
-                    last_error: st.last_error.clone(),
-                    rt_throttles: s.rt.throttles(),
-                }
-            })
-            .collect()
+        g.slots.iter().map(|s| s.status()).collect()
     }
 
     /// The committed `state` of `script` (read-only, for the API).
@@ -1160,70 +1207,6 @@ impl ScriptHost {
     }
 }
 
-/// One script's part of the reactor's keyed view (design.md 6.10): its
-/// committed fields, its periodic timers, its handlers' last runs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScriptKeys {
-    pub name: String,
-    pub active: bool,
-    /// Field, committed value, `persist` (else `state`).
-    pub fields: Vec<(String, serde_json::Value, bool)>,
-    /// The fields' write version (the committed state's).
-    pub fields_version: u64,
-    /// The version of the read of `active`, `timers` and `last_runs`
-    /// (taken under the slot's timers lock).
-    pub timers_version: u64,
-    /// The `every` timers (pending one-shots and queued events are memory
-    /// only, design.md 6.3).
-    pub timers: Vec<TimerState>,
-    pub last_runs: BTreeMap<String, f64>,
-}
-
-impl ScriptHost {
-    /// The keyed view's script parts, of every loaded script or of `only`,
-    /// and the version of the read of the loaded scripts (a script not
-    /// loaded has no keys as of then).
-    pub fn script_keys(&self, only: Option<&str>) -> (Vec<ScriptKeys>, u64) {
-        // Each slot under its own locks (held briefly by its thread), not
-        // under the host's.
-        // From `live`, not `inner`: the callers are real-time threads
-        // (the coordinator, script threads after a run), and `start` /
-        // `activate` hold `inner` on the lifecycle lane.
-        let (slots, loaded_version) = {
-            let l = lock(&self.live);
-            (l.clone(), chibio_api::stream::next_version())
-        };
-        let mut out = Vec::new();
-        for s in slots.iter() {
-            if only.is_some_and(|n| n != s.info.name) {
-                continue;
-            }
-            let t = lock(&s.timers);
-            let timers_version = chibio_api::stream::next_version();
-            let st = lock(&s.ctx.state);
-            let fields = st
-                .committed_json()
-                .into_iter()
-                .map(|(k, v)| {
-                    let persist = st.kind_of(&k) == Some(chibio_script::state::Kind::Persist);
-                    (k, v, persist)
-                })
-                .collect();
-            let active = s.is_on();
-            out.push(ScriptKeys {
-                name: s.info.name.clone(),
-                active,
-                fields,
-                fields_version: st.version(),
-                timers_version,
-                timers: if active { t.persist().into_iter().filter(|x| x.period_s.is_some() && x.event.is_none()).collect() } else { Vec::new() },
-                last_runs: t.last_run.clone(),
-            });
-        }
-        (out, loaded_version)
-    }
-}
-
 impl Drop for ScriptHost {
     fn drop(&mut self) {
         self.stop();
@@ -1304,6 +1287,8 @@ fn deactivate_slot(env: &Env, slot: &Slot, all: &[Arc<Slot>], by: &str, kind: Ev
         events::SCRIPT_DEACTIVATED,
         serde_json::json!({"script": slot.info.name, "by": by, "released": released}),
     );
+    // Its thread sends `run/active = false` and the reset values.
+    slot.ctx.wake.raise();
     true
 }
 
@@ -1322,9 +1307,10 @@ fn reset_memory(env: &Env, slot: &Slot) {
 }
 
 /// A failed run: the diagnostic "last run failed" on the script's status
-/// (cleared by its next successful run), a warning in the log (with the
-/// script, handler, message, line and column as fields) and the alert. No
-/// record: a failed run changes no state. The script stays active; nothing
+/// (cleared by its next successful run; `status/script/<s>`) and a warning
+/// in the log (with the script, handler, message, line and column as
+/// fields). No record, no alert (docs/datasink.md 2): a failed run changes
+/// no state. The script stays active; nothing
 /// is released or reset.
 fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
     // Texts are cut where they are made (design.md 3.2).
@@ -1349,7 +1335,6 @@ fn report_failure(env: &Env, slot: &Slot, handler: &str, e: &ScriptError) {
         column = e.column,
         "handler failed: {e}"
     );
-    env.recorder.alert(format!("script {} error: {e}", slot.info.name));
 }
 
 /// The monitor's verdict on one script thread in `phase` at `now`: why it
@@ -1414,65 +1399,71 @@ fn script_thread(
     live: LiveSlots,
     monitor: Arc<Monitor>,
     registered: std::sync::mpsc::Sender<()>,
-    switch_on: Option<std::sync::mpsc::Sender<Result<(), ScriptError>>>,
 ) {
     let _rt = chibio_cq::rt::attach(&slot.rt, chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant(&format!("script:{}", slot.info.name));
     let _end = EndGuard(&slot, &monitor);
-    let _ = registered.send(());
-    // The script is handed back to the slot when the thread ends, so it can
-    // be activated again.
-    let Some(mut c) = lock(&slot.compiled).take() else { return };
-    // A switch-on: `lifecycle("enabled")` at once (also while paused: it is
-    // part of the switch-on the caller waits for).
-    if let Some(tx) = switch_on {
-        let all = snapshot_of(&live);
-        let r = match slot.ctx.lifecycle_handler(Lifecycle::Enabled) {
-            Some(h) => {
-                let f = lifecycle_fire(&env, &slot, h);
-                run_guarded(&env, &slot, &all, &mut c, f, &monitor, true)
-            }
-            None => {
-                slot.switched_on.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        };
-        let failed = r.is_err();
-        if failed {
-            undo_switch_on(&env, &slot, &all);
-        }
-        conditions::check(&env, &all);
-        let _ = tx.send(r);
-        if failed {
-            *lock(&slot.compiled) = Some(c);
-            return;
-        }
+    let out = Outlet::open(&env, &slot);
+    {
+        // `in_handler` of a long run (review G9).
+        let (o, e, s) = (out.clone(), env.clone(), slot.clone());
+        super::set_progress_hook(Some(Box::new(move || o.progress(&e, &s))));
     }
-    // `lifecycle("started")`: before anything else, once not paused.
-    let mut started = slot.ctx.lifecycle_handler(Lifecycle::Started);
+    let _ = registered.send(());
+    // Its first report: the script's whole state (restored, at a resume).
+    out.report(&env, &slot, None);
     loop {
         slot.set_phase(Phase::Busy(env.clock.now()), &monitor);
         slot.ctx.wake.clear();
-        let all = snapshot_of(&live);
-        if slot.ctx.stopped() || !slot.is_active() {
+        if slot.end.load(Ordering::SeqCst) {
             break;
         }
-        if !env.paused.load(Ordering::SeqCst) {
-            if let Some(h) = started.take() {
+        out.timers.run_due();
+        let all = snapshot_of(&live);
+        let paused = env.paused.load(Ordering::SeqCst);
+        // A switch-on: `lifecycle("enabled")` at once (also while paused: it
+        // is part of the switch-on the caller waits for).
+        let switch_on = lock(&slot.switch_on).take();
+        if let Some(tx) = switch_on.filter(|_| slot.is_active()) {
+            let r = match slot.ctx.lifecycle_handler(Lifecycle::Enabled) {
+                Some(h) => {
+                    let f = lifecycle_fire(&env, &slot, h);
+                    run_compiled(&env, &slot, &all, f, &monitor, true, &out)
+                }
+                None => {
+                    slot.switched_on.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            };
+            if r.is_err() {
+                undo_switch_on(&env, &slot, &all);
+            }
+            conditions::check(&env, &all);
+            out.report(&env, &slot, None);
+            let _ = tx.send(r);
+            continue;
+        }
+        if slot.is_active() && !paused && slot.start_pending.swap(false, Ordering::SeqCst) {
+            // `lifecycle("started")`: before anything else, once not paused.
+            if let Some(h) = slot.ctx.lifecycle_handler(Lifecycle::Started) {
                 let f = lifecycle_fire(&env, &slot, h);
-                let _ = run_guarded(&env, &slot, &all, &mut c, f, &monitor, false);
+                let _ = run_compiled(&env, &slot, &all, f, &monitor, false, &out);
                 conditions::check(&env, &all);
+                out.report(&env, &slot, None);
                 continue;
             }
         }
         let mut cleared = false;
-        let next = {
+        let next = if !slot.is_active() || slot.ctx.stopped() {
+            // An inactive script runs nothing: it sends its keys when woken.
+            Next::Wait(None)
+        } else {
             let mut t = lock(&slot.timers);
             let now = env.timeline.exp_now();
             let check = t.next_check();
             let clearing = t.due_clearing(now).is_some();
             match t.earliest() {
-                _ if env.paused.load(Ordering::SeqCst) => Next::Wait(None),
+                _ if paused => Next::Wait(None),
                 _ if check.is_some_and(|c| c <= now + EPS) => Next::Check,
                 // `clear_events` (docs/controlscripts.md, "Starting afresh"): what is
                 // older is dropped, not run.
@@ -1502,17 +1493,44 @@ fn script_thread(
         }
         match next {
             Next::Run(f) => {
-                let _ = run_guarded(&env, &slot, &all, &mut c, f, &monitor, false);
+                let _ = run_compiled(&env, &slot, &all, f, &monitor, false, &out);
                 conditions::check(&env, &all);
+                out.report(&env, &slot, None);
             }
-            Next::Check => conditions::check(&env, &all),
+            Next::Check => {
+                conditions::check(&env, &all);
+                out.report(&env, &slot, None);
+            }
             Next::Wait(at) => {
+                // What other threads changed (a write, an ownership).
+                out.report(&env, &slot, None);
                 slot.set_phase(Phase::Waiting(at), &monitor);
-                env.clock.wait_until(at, Some(&slot.ctx.wake));
+                env.clock.wait_until(out.timers.until(at), Some(&slot.ctx.wake));
             }
         }
     }
-    *lock(&slot.compiled) = Some(c);
+    out.close(&env, &slot);
+    super::set_progress_hook(None);
+}
+
+/// [`run_guarded`] with the loaded script (held for the run).
+fn run_compiled(
+    env: &Arc<Env>,
+    slot: &Arc<Slot>,
+    all: &[Arc<Slot>],
+    f: Fire,
+    monitor: &Monitor,
+    enabling: bool,
+    out: &Outlet,
+) -> Result<(), ScriptError> {
+    let mut cg = lock(&slot.compiled);
+    let Some(c) = cg.as_mut() else {
+        return Err(ScriptError::plain("the script is not loaded"));
+    };
+    out.begin_run();
+    let r = run_guarded(env, slot, all, c, f, monitor, enabling);
+    out.end_run();
+    r
 }
 
 /// One handler run; a panic outside the native functions (those are
@@ -1588,6 +1606,7 @@ fn undo_switch_on(env: &Env, slot: &Slot, all: &[Arc<Slot>]) {
     if let Some(hw) = &env.hardware {
         lock(&hw.actions).pending.retain(|_, p| p.script != slot.info.name);
     }
+    slot.start_pending.store(false, Ordering::SeqCst);
     lock(&slot.ctx.state).reset_session();
     tracing::info!(script = %slot.info.name, "switch-on refused by lifecycle(\"enabled\")");
 }
@@ -1675,6 +1694,8 @@ fn publish(all: &[Arc<Slot>], name: &str, time: f64, args: &[serde_json::Value])
 /// occurs at once.
 fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<chibio_script::engine::ActionReq>) {
     let Some(hw) = &env.hardware else { return };
+    // The run may wait for the HAL here: its `in_handler` first (G9).
+    super::progress_now();
     let script = &slot.info.name;
     let mut failed: Option<String> = None;
     for a in actions {
@@ -1869,8 +1890,9 @@ fn run_handler(
         };
         let own = if publish { me.unwrap_or(0) } else { 0 };
         if !ctx.stopped() {
+            // One stamp for the run's writes (docs/datasink.md 5.5).
             env.store
-                .write_many(effects.writes, crate::store::Writer::Script(&ctx.name))
+                .write_many_stamped(effects.writes, crate::store::Writer::Script(&ctx.name), stamp_of(&*env.clock))
                 .map_err(|e| ScriptError::plain(format!("applying the run's writes: {e}")))?;
         }
         let mut ts = lock_timers();
@@ -1991,6 +2013,10 @@ fn run_handler(
 /// starved, the script thread with it. It then gets [`STALL_GRACE`] from
 /// now to show progress before it counts as wedged (soak finding,
 /// 2026-12-16: a `SIGSTOP` of 30 s or more restarted the reactor).
+///
+/// It owns `status/stalled/<s>` (docs/datasink.md 2: a stalled script
+/// cannot report its own stall): null, or why the script is wedged, sent
+/// before the wedge hook runs.
 fn monitor_thread(
     env: Arc<Env>,
     live: LiveSlots,
@@ -1999,8 +2025,27 @@ fn monitor_thread(
 ) {
     chibio_cq::rt::set_current("script-monitor", chibio_cq::rt::prio::REACTOR);
     let _p = env.clock.participant("script-monitor");
+    let timers = LoopTimers::new(env.clock.clone());
+    let sink = open_sink(&env, "monitor", &m.sig, &timers);
     let _ = registered.send(());
     let stall = env.limits.stall;
+    // Per slot: why it is stalled (`None`: it isn't).
+    let mut stalled: Vec<Option<String>> = Vec::new();
+    let report = |slots: &[Arc<Slot>], stalled: &[Option<String>]| {
+        let Some(sink) = &sink else { return };
+        let stamp = stamp_of(&*env.clock);
+        let entries = slots
+            .iter()
+            .zip(stalled)
+            .map(|(s, why)| Entry {
+                key: keys::status(&format!("stalled/{}", s.info.name)),
+                value: why.clone().map(PlainValue::String),
+                meta: Some(Meta::new(KeyKind::Status)),
+                stamp,
+            })
+            .collect();
+        sink.report_changes(entries, Vec::new(), stamp);
+    };
     // Per slot (slots are only ever appended): wedged, and the phase's
     // start time and until when it is given grace.
     let mut wedged: Vec<bool> = Vec::new();
@@ -2010,9 +2055,11 @@ fn monitor_thread(
         if m.stop.load(Ordering::SeqCst) {
             break;
         }
+        timers.run_due();
         let slots = snapshot_of(&live);
         wedged.resize(slots.len(), false);
         grace.resize(slots.len(), None);
+        stalled.resize(slots.len(), None);
         let now = env.clock.now();
         let mut earliest: Option<chibio_clock::MonoTime> = None;
         let mut consider = |t: chibio_clock::MonoTime| {
@@ -2036,16 +2083,23 @@ fn monitor_thread(
                     let e = ScriptError { message: format!("script wedged: {msg}"), line: None, column: None };
                     report_failure(&env, s, &handler, &e);
                     env.health.set_healthy(&s.ctx.owner, false);
+                    stalled[k] = Some(msg.clone());
+                    report(&slots, &stalled);
                     (env.wedged)(&format!("script {}: {msg}", s.info.name));
                 }
                 None if wedged[k] => {
                     wedged[k] = false;
+                    stalled[k] = None;
                     env.health.set_healthy(&s.ctx.owner, true);
                 }
                 _ => {}
             }
         }
-        env.clock.wait_until(earliest, Some(&m.sig));
+        report(&slots, &stalled);
+        env.clock.wait_until(timers.until(earliest), Some(&m.sig));
+    }
+    if let Some(s) = &sink {
+        s.close();
     }
 }
 

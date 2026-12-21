@@ -1,4 +1,4 @@
-//! [`Served`]: the coordinator served on the command queue
+//! [`Served`]: the reactor served on the command queue
 //! (`chibio-reactor`; design.md 3.2, docs/rpc-methods.md, "Reactor").
 //!
 //! The reactor's method table names each method's class: `ping`,
@@ -26,16 +26,16 @@ use chibio_api::vars::Value;
 use chibio_cq::service::{Call, Reply, answer_sync};
 use chibio_cq::services::reactor::{self as wire, Ops};
 
-use super::Coordinator;
+use super::Reactor;
 
 use chibio_cq::rt::prio;
 
 type R<T> = Reply<T, ControlError>;
 
-/// Serves the coordinator over the command queue.
-pub struct Served(pub Arc<Coordinator>);
+/// Serves the reactor over the command queue.
+pub struct Served(pub Arc<Reactor>);
 
-/// Serves `coordinator` on `reactor-<device>.sock` (the supervisor) and
+/// Serves `reactor` on `reactor-<device>.sock` (the supervisor) and
 /// `reactor-<device>.ext.sock` (the outside clients) in `socket_dir`, with
 /// the table's lanes.
 /// Both dispatchers (`cq-dispatch` and `cq-dispatch-ext`) and the lanes
@@ -44,7 +44,7 @@ pub struct Served(pub Arc<Coordinator>);
 /// scripts and run their top levels, `activate_script` the activation
 /// check), nothing in it is time-critical, and a script's size must not
 /// run into the 1 s real-time limit.
-pub fn serve(socket_dir: &Path, device: &DeviceId, coordinator: Arc<Coordinator>) -> std::io::Result<chibio_cq::Server> {
+pub fn serve(socket_dir: &Path, device: &DeviceId, reactor: Arc<Reactor>) -> std::io::Result<chibio_cq::Server> {
     let builder = wire::server_builder()
         .listener(wire::socket_path(socket_dir, device))
         .ext_listener(wire::ext_socket_path(socket_dir, device))
@@ -52,7 +52,7 @@ pub fn serve(socket_dir: &Path, device: &DeviceId, coordinator: Arc<Coordinator>
         .lane_sched("lifecycle", chibio_cq::rt::NORMAL)
         .lane_sched("api", prio::REACTOR)
         .lane_sched("measure", prio::REACTOR);
-    wire::serve(builder, Arc::new(Served(coordinator)))
+    wire::serve(builder, Arc::new(Served(reactor)))
 }
 
 impl Ops for Served {

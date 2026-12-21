@@ -81,8 +81,12 @@ pub enum StoreEvent {
         old: Value,
         new: Value,
     },
-    /// The owner of a raw namespace changed.
+    /// The owner of a raw namespace changed, or the script that controls
+    /// a variable of another script (`namespace` is then the variable).
     Owner { namespace: String, owner: Owner },
+    /// A variable's metadata changed without a write (its `record`
+    /// override, docs/datasink.md 2).
+    Meta { name: VarName },
     /// Variables were declared or removed.
     Layout,
 }
@@ -102,6 +106,16 @@ struct Slot {
     /// only while they own it: a handler may still be ending after its
     /// script was switched off.
     claimed: Vec<String>,
+    /// When the value or metadata last changed: boot time in µs
+    /// (docs/datasink.md 5.5, review G12), the key's stamp on the stream.
+    stamp: u64,
+    /// The user's `record` override (design.md 7.14), applied to
+    /// `meta.record`; the declared value is in `declared_record`.
+    record_override: Option<bool>,
+    /// The variable had an override at some point: its
+    /// `var/<v>/meta.record` key exists (null once the override is gone).
+    override_seen: bool,
+    declared_record: bool,
 }
 
 struct Inner {
@@ -109,10 +123,27 @@ struct Inner {
     version: u64,
 }
 
+/// The source of the stores' stamps (boot time in µs).
+pub type StampSource = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// One variable as its owner sends it (docs/datasink.md 2): the effective
+/// metadata (with the `record` override), the value, whether it was ever
+/// written, its stamp and its override key.
+#[derive(Clone, Debug)]
+pub struct VarState {
+    pub meta: VarMeta,
+    pub value: Value,
+    pub written: bool,
+    pub stamp: u64,
+    /// `Some`: the `var/<v>/meta.record` key exists, with this value (`None`: null).
+    pub record_override: Option<Option<bool>>,
+}
+
 /// The variable store. See the module docs.
 pub struct Store {
     inner: RwLock<Inner>,
     hooks: Mutex<Vec<Hook>>,
+    stamps: std::sync::OnceLock<StampSource>,
 }
 
 impl std::fmt::Debug for Store {
@@ -210,7 +241,19 @@ impl Store {
                 version: 0,
             }),
             hooks: Mutex::new(Vec::new()),
+            stamps: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Sets where the stamps of writes come from (the reactor's clock,
+    /// boot time in µs). Without one every stamp is 0. Once.
+    pub fn set_stamp_source(&self, f: StampSource) {
+        let _ = self.stamps.set(f);
+    }
+
+    /// A stamp for now.
+    pub fn stamp_now(&self) -> u64 {
+        self.stamps.get().map_or(0, |f| f())
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {
@@ -290,6 +333,10 @@ impl Store {
                 written: false,
                 saved: None,
                 claimed: Vec::new(),
+                stamp: self.stamp_now(),
+                record_override: None,
+                override_seen: false,
+                declared_record: meta.record,
                 meta,
             };
             slot.cap_range();
@@ -484,6 +531,13 @@ impl Store {
     /// first; if one fails, none is applied. The values change in one step
     /// (one version increment, one batch of events). Returns the stored values.
     pub fn write_many(&self, writes: Vec<(String, Value)>, writer: Writer<'_>) -> ControlResult<Vec<Value>> {
+        let stamp = self.stamp_now();
+        self.write_many_stamped(writes, writer, stamp)
+    }
+
+    /// [`write_many`](Self::write_many) with the writes stamped `stamp`
+    /// (a handler run's writes carry the run's stamp, docs/datasink.md 5.5).
+    pub fn write_many_stamped(&self, writes: Vec<(String, Value)>, writer: Writer<'_>, stamp: u64) -> ControlResult<Vec<Value>> {
         let mut events = Vec::new();
         let mut stored = Vec::with_capacity(writes.len());
         {
@@ -513,6 +567,7 @@ impl Store {
                 let slot = g.vars.get_mut(&n).expect("checked above");
                 let old = std::mem::replace(&mut slot.value, v.clone());
                 slot.written = true;
+                slot.stamp = stamp;
                 events.push(StoreEvent::Value {
                     name: n,
                     old,
@@ -738,6 +793,7 @@ impl Store {
                     continue; // by this script
                 }
                 slot.meta.controlled_by = Some(s.clone());
+                slot.stamp = self.stamp_now();
                 slot.saved = Some(slot.value.clone());
                 if !slot.claimed.contains(s) {
                     slot.claimed.push(s.clone());
@@ -756,12 +812,14 @@ impl Store {
         owner: Owner,
         events: &mut Vec<StoreEvent>,
     ) {
+        let stamp = self.stamp_now();
         for slot in g
             .vars
             .values_mut()
             .filter(|s| resource(&s.meta.name) == ns)
         {
             slot.meta.owner = owner.clone();
+            slot.stamp = stamp;
             if slot.meta.kind == VarKind::Raw && slot.value != slot.meta.default {
                 let old = std::mem::replace(&mut slot.value, slot.meta.default.clone());
                 slot.written = true;
@@ -824,6 +882,7 @@ impl Store {
                     continue;
                 }
                 slot.meta.controlled_by = None;
+                slot.stamp = self.stamp_now();
                 let saved = slot.saved.take().and_then(|v| validate(&slot.meta, v).ok());
                 if let Some(v) = saved.filter(|v| *v != slot.value) {
                     let old = std::mem::replace(&mut slot.value, v.clone());
@@ -840,6 +899,64 @@ impl Store {
         }
         self.emit(events);
         released
+    }
+
+    // ---- the owners' view (docs/datasink.md 2) ------------------------------------
+
+    /// The variables of namespace `ns` (`hw`, a script's), as their owner
+    /// sends them, under one read lock.
+    pub fn vars_of(&self, ns: &str) -> Vec<VarState> {
+        let g = self.read();
+        g.vars
+            .values()
+            .filter(|s| s.meta.name.namespace() == ns)
+            .map(|s| VarState {
+                meta: s.meta.clone(),
+                value: s.value.clone(),
+                written: s.written,
+                stamp: s.stamp,
+                record_override: s.override_seen.then_some(s.record_override),
+            })
+            .collect()
+    }
+
+    /// Sets the user's `record` override of `name` (design.md 7.14;
+    /// `None`: back to the declaration) and wakes the variable's owner
+    /// ([`StoreEvent::Meta`]). Returns the effective `record`.
+    pub fn set_record_override(&self, name: &str, record: Option<bool>) -> ControlResult<bool> {
+        let n = Self::parse(name)?;
+        let r = {
+            let mut g = self.lock();
+            let stamp = self.stamp_now();
+            let slot = g.vars.get_mut(&n).ok_or_else(|| Self::unknown(name))?;
+            slot.record_override = record;
+            slot.override_seen |= record.is_some();
+            slot.meta.record = record.unwrap_or(slot.declared_record);
+            slot.stamp = stamp;
+            let r = slot.meta.record;
+            g.version = chibio_api::stream::next_version();
+            r
+        };
+        self.emit(vec![StoreEvent::Meta { name: n }]);
+        Ok(r)
+    }
+
+    /// The declared `record` of `name` (without the user's override).
+    pub fn declared_record(&self, name: &str) -> ControlResult<bool> {
+        let n = Self::parse(name)?;
+        self.read().vars.get(&n).map(|s| s.declared_record).ok_or_else(|| Self::unknown(name))
+    }
+
+    /// Every `record` override of namespace `ns` goes back to the
+    /// declaration (`hw.*` at `stop`, docs/datasink.md 2).
+    pub fn clear_record_overrides(&self, ns: &str) {
+        let names: Vec<VarName> = {
+            let g = self.read();
+            g.vars.values().filter(|s| s.meta.name.namespace() == ns && s.record_override.is_some()).map(|s| s.meta.name.clone()).collect()
+        };
+        for n in names {
+            let _ = self.set_record_override(n.as_str(), None);
+        }
     }
 
     // ---- persistence helpers -----------------------------------------------------

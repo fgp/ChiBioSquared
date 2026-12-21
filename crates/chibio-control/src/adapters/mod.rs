@@ -49,7 +49,7 @@
 //! new lease and re-applies the desired values.
 //!
 //! # Re-apply after `boot_epoch` changes
-//! Every lease grant, `info()` poll (sampler tick) and (optionally) spectrum
+//! Every lease grant, `info()` poll (the reactor's 2 s HAL poll, [`RawAdapters::apply_info`]) and (optionally) spectrum
 //! reports the HAL's `boot_epoch`. When it differs from the last seen one the
 //! chips were re-initialised: all outputs are off, so the adapters forget what
 //! they believe is applied and re-apply every desired output and pump.
@@ -68,10 +68,12 @@
 //!   is unknown (bus/transport error) is treated as "unknown" and re-sent.
 //!
 //! # Sensors
-//! The sampler reads the temperatures every 10 s (and on demand through
-//! [`RawAdapters::read_temperatures`]) into `hw.temp.internal/external/ir`
-//! (a sensor that failed keeps its last value). It also refreshes `hw.slot`,
-//! `hw.led_version`, `hw.boot_epoch` from `info()`.
+//! The temperatures are read only on demand ([`RawAdapters::read_temperatures`],
+//! for a measurement) into `hw.temp.internal/external/ir` (a sensor that
+//! failed keeps its last value; one never read is null on the data stream);
+//! there is no periodic sampling (docs/datasink.md 3). `hw.slot`,
+//! `hw.led_version`, `hw.boot_epoch` come from the reactor's HAL poll
+//! ([`RawAdapters::apply_info`]).
 //!
 //! Measurement functions live in [`measure`], the standard variable
 //! declarations in [`vars`].
@@ -223,8 +225,6 @@ pub struct AdapterConfig {
     pub uv_ttl: Duration,
     /// Longest single pump run the HAL accepts.
     pub max_pump_run: Duration,
-    /// Temperature sampling period (10 s).
-    pub sample_interval: Duration,
     /// Delay before retrying a failed HAL operation (2 s).
     pub retry_interval: Duration,
 }
@@ -237,7 +237,6 @@ impl AdapterConfig {
             heat_ttl: s.max_heat_ttl.min(cap30),
             uv_ttl: s.max_uv_ttl.min(cap30),
             max_pump_run: s.max_pump_run,
-            sample_interval: Duration::from_secs(10),
             retry_interval: Duration::from_secs(2),
         }
     }
@@ -304,10 +303,6 @@ const PUMP_RUN: Duration = Duration::from_secs(60);
 struct View {
     leases: usize,
     errors: BTreeMap<String, String>,
-}
-
-struct Sampler {
-    next_sample: MonoTime,
 }
 
 struct Desired {
@@ -385,7 +380,6 @@ pub struct RawAdapters {
     /// reads use `view`.
     st: StepLock<State>,
     view: Mutex<View>,
-    sampler: Mutex<Sampler>,
 }
 
 impl RawAdapters {
@@ -406,14 +400,13 @@ impl RawAdapters {
                     RAW_RESOURCES.iter().any(|(ns, _)| Some(*ns) == name.group())
                 }
                 StoreEvent::Owner { .. } => true,
-                StoreEvent::Layout => false,
+                StoreEvent::Layout | StoreEvent::Meta { .. } => false,
             };
             if relevant {
                 w.raise();
             }
         }));
         liveness.subscribe(wake.clone());
-        let now = clock.now();
         Arc::new(RawAdapters {
             store,
             reactor,
@@ -426,9 +419,6 @@ impl RawAdapters {
             known_epoch: Mutex::new(None),
             st: StepLock::new(State::default()),
             view: Mutex::new(View::default()),
-            sampler: Mutex::new(Sampler {
-                next_sample: now,
-            }),
         })
     }
 
@@ -527,7 +517,13 @@ impl RawAdapters {
         }
     }
 
-    // ---- sampler -------------------------------------------------------------
+    /// The signal that wakes the adapter thread (the store's hook raises it
+    /// for raw values and owners; the reactor's adapters thread waits on it).
+    pub fn wake_signal(&self) -> &Signal {
+        &self.wake
+    }
+
+    // ---- sensors and info ---------------------------------------------------------
 
     /// Reads the thermometers now (on demand) and updates `hw.temp.*`. A sensor
     /// that failed keeps its last value; an error is returned only if the HAL
@@ -554,28 +550,19 @@ impl RawAdapters {
         res
     }
 
-    fn refresh_info(&self) {
-        match self.reactor.info() {
-            Ok(info) => {
-                let slot = info.slot.map(|s| s.to_string()).unwrap_or_default();
-                let ver = match info.led_version {
-                    None => 0,
-                    Some(chibio_api::hal::LedVersion::V1) => 1,
-                    Some(chibio_api::hal::LedVersion::V2) => 2,
-                };
-                let _ = self
-                    .store
-                    .write("hw.slot", Value::String(slot), Writer::Runtime);
-                let _ = self
-                    .store
-                    .write("hw.led_version", Value::Int(ver), Writer::Runtime);
-                self.observe_boot_epoch(info.boot_epoch);
-                self.clear_err("info");
-            }
-            Err(e) => {
-                self.set_err("info", e.to_string());
-            }
-        }
+    /// The device facts of an `info()` answer (the reactor's HAL poll):
+    /// `hw.slot`, `hw.led_version`, and the boot epoch (a change re-applies
+    /// the outputs).
+    pub fn apply_info(&self, info: &chibio_api::hal::ReactorInfo) {
+        let slot = info.slot.map(|s| s.to_string()).unwrap_or_default();
+        let ver = match info.led_version {
+            None => 0,
+            Some(chibio_api::hal::LedVersion::V1) => 1,
+            Some(chibio_api::hal::LedVersion::V2) => 2,
+        };
+        let _ = self.store.write("hw.slot", Value::String(slot), Writer::Runtime);
+        let _ = self.store.write("hw.led_version", Value::Int(ver), Writer::Runtime);
+        self.observe_boot_epoch(info.boot_epoch);
     }
 
     // ---- desired state -----------------------------------------------------
@@ -741,36 +728,19 @@ impl RawAdapters {
     // ---- the step -----------------------------------------------------------------
 
     /// Does everything that is due now and returns the time of the next
-    /// wake-up (never earlier than now). Safe to call from several threads
+    /// wake-up (never earlier than now; `None`: nothing is due until the
+    /// next wake). Safe to call from several threads
     /// (calls are serialised), but normally only the adapter thread calls it.
-    pub fn step(&self) -> MonoTime {
+    pub fn step(&self) -> Option<MonoTime> {
         let now = self.clock.now();
-        let sample_due = self
-            .sampler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next_sample
-            <= now;
-        if sample_due {
-            self.refresh_info();
-            let _ = self.read_temperatures();
-            self.sampler
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .next_sample = now + self.cfg.sample_interval;
-        }
-
         let mut st = self.lock_st();
         let failed = self.apply(&mut st, now);
 
-        let mut next = self
-            .sampler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next_sample;
+        let mut next: Option<MonoTime> = None;
+        let mut at = |t: MonoTime| next = Some(next.map_or(t, |n: MonoTime| n.min(t)));
         for rec in &st.leases {
             if self.healthy(&rec.owner) {
-                next = next.min(rec.renew_at);
+                at(rec.renew_at);
             }
         }
         let owners: HashMap<Resource, &Owner> = st
@@ -781,14 +751,14 @@ impl RawAdapters {
         for (p, ps) in &st.pumps {
             if let (Some(d), Some(o)) = (ps.next_due, owners.get(&Resource::Pump(*p))) {
                 if ps.dir != 0.0 && self.healthy(o) {
-                    next = next.min(d);
+                    at(d);
                 }
             }
         }
         if failed || st.dropped {
-            next = next.min(now + self.cfg.retry_interval);
+            at(now + self.cfg.retry_interval);
         }
-        next.max(now)
+        next.map(|n| n.max(now))
     }
 
     /// Brings the HAL in line with the store now, e.g. before a measurement.
@@ -1157,30 +1127,41 @@ impl RawAdapters {
     /// The thread is registered as a clock participant before this returns
     /// (so a virtual-time driver never advances past its first step).
     pub fn spawn(self: &Arc<Self>) -> AdapterThread {
+        self.spawn_with(|this| {
+            while !this.is_stopped() {
+                // Clear first: changes made during the step raise it again.
+                this.wake.clear();
+                let next = this.step();
+                if this.is_stopped() {
+                    break;
+                }
+                this.clock.wait_until(next, Some(&this.wake));
+            }
+        })
+        .expect("spawn adapter thread")
+    }
+
+    /// Starts the adapter thread with the loop `body` (the reactor's, which
+    /// does more on the thread: docs/datasink.md 2). `body` calls
+    /// [`step`](Self::step) and waits on [`wake_signal`](Self::wake_signal)
+    /// until [`is_stopped`](Self::is_stopped). Returns once the thread is
+    /// registered with the clock.
+    pub fn spawn_with(self: &Arc<Self>, body: impl FnOnce(&Arc<RawAdapters>) + Send + 'static) -> std::io::Result<AdapterThread> {
         let this = self.clone();
         let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
-        let handle = std::thread::Builder::new()
-            .name("adapters".into())
-            .spawn(move || {
-                chibio_cq::rt::set_current("adapters", chibio_cq::rt::prio::REACTOR);
-                let _p = this.clock.participant("adapters");
-                let _ = reg_tx.send(());
-                while !this.stopped.load(Ordering::SeqCst) {
-                    // Clear first: changes made during the step raise it again.
-                    this.wake.clear();
-                    let next = this.step();
-                    if this.stopped.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    this.clock.wait_until(Some(next), Some(&this.wake));
-                }
-            })
-            .expect("spawn adapter thread");
+        let handle = std::thread::Builder::new().name("adapters".into()).spawn(chibio_cq::logging::inherit(move || {
+            chibio_cq::rt::set_current("adapters", chibio_cq::rt::prio::REACTOR);
+            let _p = this.clock.participant("adapters");
+            let _ = reg_tx.send(());
+            body(&this);
+        }))?;
         let _ = reg_rx.recv();
-        AdapterThread {
-            adapters: self.clone(),
-            handle: Some(handle),
-        }
+        Ok(AdapterThread { adapters: self.clone(), handle: Some(handle) })
+    }
+
+    /// The thread is to end ([`AdapterThread::stop`]).
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 }
 
