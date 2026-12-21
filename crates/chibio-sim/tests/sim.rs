@@ -123,23 +123,24 @@ fn temperature_rises_with_heater_and_falls_without() {
     let mut s = open(&sim, Slot::M0);
     let t0 = ir(&mut s);
     assert!((t0 - 25.0).abs() < 0.5);
-    s.set_output(Output::Heat, 0.4).unwrap();
-    c.advance(secs(120));
+    // Device-like vial: 70 K per unit duty, time constant 2200 s.
+    s.set_output(Output::Heat, 0.15).unwrap();
+    c.advance(secs(300));
     let t1 = ir(&mut s);
-    assert!(t1 > t0 + 2.0, "{t0} -> {t1}");
-    c.advance(secs(3600));
+    assert!(t1 > t0 + 1.0, "{t0} -> {t1}");
+    c.advance(secs(8 * 2200));
     let hot = ir(&mut s);
-    assert!((hot - 35.0).abs() < 0.5, "steady state {hot}");
+    assert!((hot - 35.5).abs() < 0.5, "steady state {hot}");
     // The other thermometers follow, more slowly and less far.
     let board = s.read_temperature(TempSensor::Internal).unwrap();
     let ext = s.read_temperature(TempSensor::External).unwrap();
     assert!(board > 25.5 && board < hot, "{board}");
     assert!(ext > 25.0 && ext < board, "{ext}");
     s.set_output(Output::Heat, 0.0).unwrap();
-    c.advance(secs(120));
+    c.advance(secs(600));
     let t2 = ir(&mut s);
-    assert!(t2 < hot - 2.0, "{hot} -> {t2}");
-    c.advance(secs(3600));
+    assert!(t2 < hot - 1.5, "{hot} -> {t2}");
+    c.advance(secs(8 * 2200));
     assert!((ir(&mut s) - 25.0).abs() < 0.5);
 }
 

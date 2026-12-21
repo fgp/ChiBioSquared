@@ -364,7 +364,20 @@ fn unpowered_window_stops_heater_at_the_start_and_resets_chips_at_the_end() {
     wait(&clock, secs(50));
     let later = sim.snapshot(Slot::M0).unwrap();
     assert!(later.powered);
-    assert!(later.temp_c < hot.temp_c, "cooled while unpowered: {} -> {}", hot.temp_c, later.temp_c);
+    // The heater's lag keeps warming the vial a little after the switch-off,
+    // but far less than a heater that stayed on.
+    let (clock_on, sim_on) = setup(1);
+    let mut m_on = open(&sim_on, Slot::M0);
+    m_on.init().unwrap();
+    m_on.set_output(Output::Heat, 1.0).unwrap();
+    wait(&clock_on, secs(150));
+    let heated = sim_on.snapshot(Slot::M0).unwrap().temp_c;
+    assert!(
+        later.temp_c < heated - 0.5,
+        "unpowered {} -> {}, heater on throughout {heated}",
+        hot.temp_c,
+        later.temp_c
+    );
     assert_eq!(m.power_lost(), Ok(true));
     assert_eq!(info(&sim, id).0, FaultPhase::Finished);
     // The moment of the heater switching off is the fault start, not the

@@ -61,6 +61,12 @@ pub struct PhysicsParams {
     pub thermal_tau_s: f64,
     /// Steady-state temperature rise at heater level 1 (K).
     pub heater_max_rise_c: f64,
+    /// Time constant (s) of the heater itself: the heat reaching the culture
+    /// follows the duty with this first-order lag (0: no lag).
+    pub heater_lag_s: f64,
+    /// Temperature (°C) of the medium that inflow pumps add (`None`: the
+    /// ambient temperature). The added medium mixes with the culture at once.
+    pub medium_c: Option<f64>,
     /// Time constant of the board thermometer (internal MCP9808) (s).
     pub board_tau_s: f64,
     /// Fraction of the vial's excess temperature seen by the board.
@@ -123,8 +129,12 @@ impl Default for PhysicsParams {
             pump_flow_ml_s: [4.0; 4],
             pump_roles: [PumpRole::Inflow, PumpRole::Outflow, PumpRole::Inflow, PumpRole::Inflow],
             ambient_c: 25.0,
-            thermal_tau_s: 300.0,
-            heater_max_rise_c: 25.0,
+            // Fitted on the device (docs/measurements/thermostat-convergence-2026-12-10.md:
+            // K 62-75 C per unit duty, tau 2100-2340 s; ~30 s heater lag in the dosing data).
+            thermal_tau_s: 2200.0,
+            heater_max_rise_c: 70.0,
+            heater_lag_s: 30.0,
+            medium_c: None,
             board_tau_s: 900.0,
             board_coupling: 0.35,
             ext_tau_s: 600.0,
@@ -225,6 +235,9 @@ pub struct ReactorState {
     pub ext_c: f64,
     /// Ambient temperature (°C).
     pub ambient_c: f64,
+    /// The heater's effective level in `[0, 1]`: the duty after the heater's
+    /// lag (`heater_lag_s`).
+    pub heater_eff: f64,
     /// Raw register value per output (`OFF` count for PWM, DAC code for the
     /// laser), indexed like [`Output::ALL`].
     pub raw: [u16; 13],
@@ -254,6 +267,7 @@ impl ReactorState {
             board_c: p.ambient_c + p.board_coupling * (t - p.ambient_c),
             ext_c: p.ambient_c + p.ext_coupling * (t - p.ambient_c),
             ambient_c: p.ambient_c,
+            heater_eff: 0.0,
             raw: [0; 13],
             pumps: [PumpDrive::Off; 4],
             pump_on_s: [0.0; 4],
@@ -335,6 +349,9 @@ impl ReactorState {
         if add > 0.0 {
             let v1 = self.volume_ml + add * dt;
             self.od *= self.volume_ml / v1; // sterile medium dilutes the cells
+            // ... and mixes in at its own temperature.
+            let medium = p.medium_c.unwrap_or(self.ambient_c);
+            self.temp_c = (self.temp_c * self.volume_ml + medium * add * dt) / v1;
             self.volume_ml = v1;
         }
         if rem > 0.0 {
@@ -367,7 +384,18 @@ impl ReactorState {
 
         // --- heat ---
         let duty = self.level(Output::Heat);
-        let t_inf = self.ambient_c + p.heater_max_rise_c * duty;
+        // The vial sees the heater's mean level over the step (exact for the
+        // lag; the vial's own time constant is far longer than a step).
+        let mean = if p.heater_lag_s > 0.0 {
+            let decay = (-dt / p.heater_lag_s).exp();
+            let mean = duty + (self.heater_eff - duty) * p.heater_lag_s / dt * (1.0 - decay);
+            self.heater_eff = duty + (self.heater_eff - duty) * decay;
+            mean
+        } else {
+            self.heater_eff = duty;
+            duty
+        };
+        let t_inf = self.ambient_c + p.heater_max_rise_c * mean;
         self.temp_c = t_inf + (self.temp_c - t_inf) * (-dt / p.thermal_tau_s).exp();
         let board_target = self.ambient_c + p.board_coupling * (self.temp_c - self.ambient_c);
         self.board_c = board_target + (self.board_c - board_target) * (-dt / p.board_tau_s).exp();
@@ -479,14 +507,61 @@ mod tests {
     fn heater_warms_and_cools() {
         let p = PhysicsParams::default();
         let mut s = ReactorState::new(&p, 0.1, None, t(0));
-        s.set_level(Output::Heat, 0.4);
-        s.advance(&p, t(3600));
-        // Steady state = 25 + 0.4*25 = 35.
-        assert!((s.temp_c - 35.0).abs() < 0.05, "{}", s.temp_c);
+        s.set_level(Output::Heat, 0.15);
+        s.advance(&p, t(8 * 2200));
+        // Steady state = 25 + 0.15*70 = 35.5 (8 time constants).
+        assert!((s.temp_c - 35.5).abs() < 0.05, "{}", s.temp_c);
         assert!(s.board_c > 25.5 && s.board_c < s.temp_c);
         s.set_level(Output::Heat, 0.0);
-        s.advance(&p, t(3600 + 3600));
+        s.advance(&p, t(16 * 2200));
         assert!((s.temp_c - 25.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn heater_lags_the_duty() {
+        let lagged = PhysicsParams::default();
+        let prompt = PhysicsParams { heater_lag_s: 0.0, ..PhysicsParams::default() };
+        let rise = |p: &PhysicsParams, secs: u64| {
+            let mut s = ReactorState::new(p, 0.1, None, t(0));
+            s.set_level(Output::Heat, 1.0);
+            s.advance(p, t(secs));
+            (s.temp_c - 25.0, s.heater_eff)
+        };
+        // 30 s at full duty: without the lag about 70/2200*30 = 0.95 K; with
+        // a 30 s lag about e^-1 = 37 % of that.
+        let (r0, h0) = rise(&prompt, 30);
+        let (r1, h1) = rise(&lagged, 30);
+        assert!((r0 - 0.95).abs() < 0.03, "{r0}");
+        assert!(r1 > 0.30 * r0 && r1 < 0.45 * r0, "{r1} vs {r0}");
+        assert!((h0 - 1.0).abs() < 1e-3, "{h0}");
+        assert!((h1 - (1.0 - (-1.0f64).exp())).abs() < 0.01, "{h1}");
+        // Long after, the lag no longer matters.
+        let (r0, _) = rise(&prompt, 3000);
+        let (r1, _) = rise(&lagged, 3000);
+        assert!((r0 - r1).abs() < 0.03 * r0, "{r1} vs {r0}");
+    }
+
+    #[test]
+    fn inflow_mixes_in_at_the_medium_temperature() {
+        let p = PhysicsParams { medium_c: Some(20.0), ..PhysicsParams::default() };
+        let mut s = ReactorState::new(&p, 0.5, Some(37.0), t(0));
+        // 1 s of medium: 4 ml at 20 C into 20 ml at 37 C.
+        s.pumps = [PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off, PumpDrive::Off];
+        s.advance(&p, t(1));
+        let mixed = (37.0 * 20.0 + 20.0 * 4.0) / 24.0;
+        assert!((s.temp_c - mixed).abs() < 0.02, "{} vs {mixed}", s.temp_c);
+        // The waste pump takes culture out at its own temperature: no change.
+        s.pumps = [PumpDrive::Off, PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off];
+        let before = s.temp_c;
+        s.advance(&p, t(2));
+        assert!((s.temp_c - before).abs() < 0.02, "{} vs {before}", s.temp_c);
+        // Without `medium_c` the medium is at the ambient temperature.
+        let p = PhysicsParams::default();
+        let mut s = ReactorState::new(&p, 0.5, Some(37.0), t(0));
+        s.pumps = [PumpDrive::Forward, PumpDrive::Off, PumpDrive::Off, PumpDrive::Off];
+        s.advance(&p, t(1));
+        let mixed = (37.0 * 20.0 + 25.0 * 4.0) / 24.0;
+        assert!((s.temp_c - mixed).abs() < 0.02, "{} vs {mixed}", s.temp_c);
     }
 
     #[test]
