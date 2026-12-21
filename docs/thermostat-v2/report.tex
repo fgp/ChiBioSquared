@@ -400,14 +400,15 @@ chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
 \[
   q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
 \]
-It publishes $q_k$ (\texttt{pump1\_dosed}) and $q_{k+1}$ for an unchanged request
-(\texttt{pump1\_next}). The thermostat evaluates its medium feed-forward at the rate
-one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$:
+It publishes $q_k$ (\texttt{pump1\_dosed}) and its plan $q_{k+1},\dots,q_{k+N-1}$ for
+an unchanged request (\texttt{pump1\_plan}, a comma-separated string: controller
+variables hold no lists). The thermostat evaluates its medium feed-forward at the rate
+one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$: with
+$a = \tau_h/(60\,c)$ cycles ($c$ the cycle in minutes) and $i = \lfloor a \rfloor$,
 \[
-  q_{\mathrm{ahead}} = q_k + \min\!\Bigl(\frac{\tau_h}{60\,c}, N\Bigr)(q_{k+1}-q_k),
+  q_{\mathrm{ahead}} = q_{k+i} + (a - i)(q_{k+i+1}-q_{k+i}),
 \]
-limited to the range spanned by $q_k$, $q_{k+1}$ and $r$. Here $c$ is the cycle in
-minutes; $\tau_h$ may exceed a cycle, and the ramp ends at the request. The lag used
+and the last planned rate beyond the plan. $\tau_h$ may exceed a cycle. The lag used
 is the one the filter has learnt, so a lag that is off by $\Delta\tau_h$ leaves about
 $\Delta\tau_h/(N c)$ of the bump.
 
@@ -478,7 +479,8 @@ take a little longer, because their dilution now ramps in, and the growth estima
 \subsection{A delay before the ramp}
 The chemostat can also start a request $k$ cycles late (\texttt{pump1\_delay}; the first
 $k$ FIR coefficients are 0). The thermostat then learns of a train one cycle before its
-first dose. \texttt{pump1\_next} and \texttt{pump1\_pending} include the delay.
+first dose. \texttt{pump1\_plan} ($N + k - 1$ rates) and \texttt{pump1\_pending}
+include the delay.
 Ramp $N = 4$, rms [min, max] of the 1-minute means (\si{\celsius}):
 
 \begin{center}\small
@@ -518,8 +520,7 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
   re-activations. $T$ and $h$ start afresh after a gap of more than \SI{5}{min} or a
   new activation.
 \item Medium signal: \texttt{on(event("chemostat.pumping"))}, reading the chemostat's
-  \texttt{pump1\_dosed}, \texttt{pump1\_next}, \texttt{pump1\_rate},
-  \texttt{pump1\_smoothing}, \texttt{cycle} and \texttt{flow}. This works with whatever
+  \texttt{pump1\_dosed}, \texttt{pump1\_plan}, \texttt{cycle} and \texttt{flow}. This works with whatever
   sets \texttt{pump1\_rate} (the turbidostat, the user). Without an attached
   chemostat the handler never runs and the thermostat works without the medium term.
 \item Departure from legacy: the control law replaces the PI controller. The legacy

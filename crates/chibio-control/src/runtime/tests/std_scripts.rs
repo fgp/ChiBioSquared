@@ -400,6 +400,14 @@ impl Sim {
         self.store.get_f64(name).unwrap()
     }
 
+    /// The chemostat's dose plan (`pump1_plan`), parsed.
+    fn plan(&self) -> Vec<f64> {
+        match self.store.get("chemostat.pump1_plan") {
+            Ok(Value::String(p)) if !p.is_empty() => p.split(',').map(|x| x.parse().unwrap()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn assert_healthy(&self) {
         for s in self.host.status() {
             assert!(
@@ -1118,8 +1126,8 @@ fn thermostat_compensates_the_medium() {
     }
 }
 
-/// The chemostat's medium ramp: the mean of the last 4 requests, what it will dose next,
-/// and what it still owes of the requests so far.
+/// The chemostat's medium ramp: the mean of the last 4 requests, its plan for the next
+/// cycles, and what it still owes of the requests so far.
 #[test]
 fn chemostat_ramps_the_medium_in_and_out() {
     let s = sim(PhysicsParams::default(), 0.3, 1);
@@ -1130,29 +1138,33 @@ fn chemostat_ramps_the_medium_in_and_out() {
             crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_rate", Value::Float(0.0)).unwrap();
         }
         s.run_for(60.0);
-        seen.push((s.f("chemostat.pump1_dosed"), s.f("chemostat.pump1_next"), s.f("chemostat.pump1_pending")));
+        seen.push((s.f("chemostat.pump1_dosed"), s.plan(), s.f("chemostat.pump1_pending")));
     }
     s.assert_healthy();
     // From the first dose on (the first cycle starts within a minute).
     let first = seen.iter().position(|x| x.0 > 0.0).unwrap();
     let got: Vec<_> = seen[first..first + 9].to_vec();
-    let want = [
-        (2.0, 4.0, 6.0),
-        (4.0, 6.0, 10.0),
-        (6.0, 8.0, 12.0),
-        (8.0, 8.0, 12.0),
-        (8.0, 8.0, 12.0),
+    let want: [(f64, &[f64], f64); 5] = [
+        (2.0, &[4.0, 6.0, 8.0], 6.0),
+        (4.0, &[6.0, 8.0, 8.0], 10.0),
+        (6.0, &[8.0, 8.0, 8.0], 12.0),
+        (8.0, &[8.0, 8.0, 8.0], 12.0),
+        (8.0, &[8.0, 8.0, 8.0], 12.0),
     ];
     for (g, w) in got.iter().zip(want.iter()) {
-        assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9, "{got:?}");
+        assert!(g.0 == w.0 && g.1 == w.1 && g.2 == w.2, "{got:?}");
     }
-    // After the request drops to 0: 6, 4, 2, 0, owing 6, 2, 0.
+    // After the request drops to 0: 6, 4, 2, 0, owing 6, 2, 0, with the plan to match.
     let full = got.iter().rposition(|x| x.0 == 8.0).unwrap();
-    let after: Vec<_> = seen[first + full + 1..].iter().map(|x| (x.0, x.2)).collect();
-    assert_eq!(&after[..4], &[(6.0, 6.0), (4.0, 2.0), (2.0, 0.0), (0.0, 0.0)], "{seen:?}");
+    let after: Vec<_> = seen[first + full + 1..].iter().map(|x| (x.0, x.1.clone(), x.2)).collect();
+    assert_eq!(
+        &after[..4],
+        &[(6.0, vec![4.0, 2.0, 0.0], 6.0), (4.0, vec![2.0, 0.0, 0.0], 2.0), (2.0, vec![0.0; 3], 0.0), (0.0, vec![0.0; 3], 0.0)],
+        "{seen:?}"
+    );
 
-    // With a delay of 2 cycles: nothing for 2 cycles (but all of it owed, and announced
-    // one cycle ahead), then the same ramp.
+    // With a delay of 2 cycles: nothing for 2 cycles (but all of it owed, and planned
+    // from the first cycle on), then the same ramp.
     let s = sim(PhysicsParams::default(), 0.3, 1);
     s.start(&["chemostat"], &[
         ("chemostat.pump1_rate", Value::Float(8.0)),
@@ -1162,13 +1174,20 @@ fn chemostat_ramps_the_medium_in_and_out() {
     let mut seen = Vec::new();
     for _ in 0..8 {
         s.run_for(60.0);
-        seen.push((s.f("chemostat.pump1_dosed"), s.f("chemostat.pump1_next"), s.f("chemostat.pump1_pending")));
+        seen.push((s.f("chemostat.pump1_dosed"), s.plan(), s.f("chemostat.pump1_pending")));
     }
     s.assert_healthy();
     let first = seen.iter().position(|x| x.2 > 0.0).unwrap();
-    let want = [(0.0, 0.0, 8.0), (0.0, 2.0, 16.0), (2.0, 4.0, 22.0), (4.0, 6.0, 26.0), (6.0, 8.0, 28.0), (8.0, 8.0, 28.0)];
+    let want: [(f64, &[f64], f64); 6] = [
+        (0.0, &[0.0, 2.0, 4.0, 6.0, 8.0], 8.0),
+        (0.0, &[2.0, 4.0, 6.0, 8.0, 8.0], 16.0),
+        (2.0, &[4.0, 6.0, 8.0, 8.0, 8.0], 22.0),
+        (4.0, &[6.0, 8.0, 8.0, 8.0, 8.0], 26.0),
+        (6.0, &[8.0; 5], 28.0),
+        (8.0, &[8.0; 5], 28.0),
+    ];
     for (g, w) in seen[first..].iter().zip(want.iter()) {
-        assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9, "{seen:?}");
+        assert!(g.0 == w.0 && g.1 == w.1 && g.2 == w.2, "{seen:?}");
     }
 }
 

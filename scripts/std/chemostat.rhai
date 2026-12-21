@@ -22,7 +22,9 @@
 // With `pump1_smoothing` above 1 the medium pump doses the mean of the last that many
 // requested rates (`pump1_rate`), so a change of the rate ramps in over that many
 // cycles; with `pump1_delay` above 0 it starts that many cycles after the request. What it doses this cycle is `pump1_dosed`, what it will dose in the next one
-// if the request stays as it is `pump1_next`: the thermostat heats ahead with it. What
+// in the coming cycles if the request stays as it is `pump1_plan` (comma-separated, one
+// rate per cycle, as far as the ramp and delay have fixed them; then the request): the
+// thermostat heats ahead with it. What
 // the ramp will still pump of the requests so far is `pump1_pending`: the turbidostat
 // counts it as pumped.
 
@@ -45,7 +47,8 @@ declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 4, min:
 declare_variable("pump1_delay", #{ direction: "input", defaultvalue: 0, min: 0, max: 5, label: "Medium delay", group: "Pumps", unit: "cycles",
                          description: "a requested medium rate starts to be pumped this many cycles later (then ramps in over the medium ramp)" });
 declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("pump1_next", #{ defaultvalue: 0.0, unit: "ml/min", label: "Medium next cycle", group: "Pumps", precision: 2 });
+declare_variable("pump1_plan", #{ defaultvalue: "", label: "Medium plan", group: "Pumps",
+                        description: "what the medium pump will dose in the next cycles (ml/min, comma-separated) if the request stays as it is" });
 declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
                            description: "what the ramp will still pump of the rates requested so far (nominal)" });
 declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
@@ -142,19 +145,29 @@ fn handle_measured(info) {
     while state.requests.len() > n + k { state.requests.remove(0); }
     let len = state.requests.len();
     let medium = 0.0;
-    let next = if k == 0 { chemostat.pump1_rate } else { 0.0 };   // the next request: as this one
     let pending = 0.0;
     for i in 0..len {
         let age = len - 1 - i;           // 0: this cycle's request
         let r = state.requests[i];
         if age >= k && age < k + n { medium += r; }
-        if age + 1 >= k && age + 1 < k + n { next += r; }
         // The shares still to come: at the ages after this one, up to k + n - 1.
         pending += r * max(k + n - 1 - max(age, k - 1), 0);
     }
     medium /= n;
     chemostat.pump1_dosed = medium;
-    chemostat.pump1_next = next / n;
+    // The plan: the dose j cycles from now takes the requests that will then be k to
+    // k + n - 1 cycles old; those not made yet are taken to be this one.
+    let plan = "";
+    for j in 1..max(k + n, 2) {
+        let v = 0.0;
+        for m in k..(k + n) {
+            let age = m - j;
+            v += if age < 0 { chemostat.pump1_rate } else if age < len { state.requests[len - 1 - age] } else { 0.0 };
+        }
+        if j > 1 { plan += ","; }
+        plan += `${(v / n * 10000.0).round() / 10000.0}`;
+    }
+    chemostat.pump1_plan = plan;
     chemostat.pump1_pending = pending / n * chemostat.cycle;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
     let slack = 0.06 * chemostat.flow / chemostat.cycle;
