@@ -642,15 +642,78 @@ I2C traffic for a third of the rms and no better worst case is a poor trade, so 
 period stays at legacy's \SI{30}{s}; \SI{15}{s} would be the one to try if the average
 mattered more than the bus.
 
+\subsection{Does the zigzag still earn its keep?}
+The zigzag exists to measure the growth rate: it swings the OD across a band and fits
+the rise. It does that by lying to the turbidostat, setting the target
+$\texttt{target}+\texttt{width}+0.15$ while growing (so high that nothing is pumped) and
+$\texttt{target}-1.5\,\texttt{width}$ while diluting (so low that the sluggish PI
+overshoots the band). Both numbers are workarounds for a controller that cannot plan.
+
+The Kalman turbidostat estimates $\mu$ anyway, every cycle, as part of its filter.
+Three seeds of \SI{4}{h}, measured from the second hour on, against the simulator's
+true rate at that OD and temperature:
+
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{2}{c}{growth error (1/h)} & & \multicolumn{2}{c}{$T$, 1-min mean}\\
+\cmidrule(lr){2-3}\cmidrule(lr){5-6}
+loop & filter & zigzag & OD range & rms & worst\\
+\midrule
+legacy turbidostat + zigzag & -- & 0.07 & 0.44--0.58 & 0.092 & 0.34\\
+Kalman turbidostat + zigzag & 0.03 & 0.04 & 0.43--0.58 & 0.102 & 0.36\\
+Kalman turbidostat alone & 0.06 & -- & 0.47--0.52 & 0.085 & 0.25\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Without any zigzag the filter estimates the growth rate about as well as the zigzag does
+(0.06 against \SI{0.07}{\per\hour}, on a true rate of about \SI{1.8}{\per\hour}), while
+holding the OD in a third of the range and the temperature noticeably better (worst 0.25
+against \SI{0.34}{\celsius}): the zigzag's swings are themselves dilution bursts, and
+bursts are what costs temperature. Run together, the swings do sharpen the filter
+(0.06 $\to$ \SI{0.03}{\per\hour}), because they excite $\mu$ and $\kappa$ apart.
+
+So the zigzag need not be rebuilt around plans: with an estimating turbidostat it is no
+longer needed to measure growth, and becomes a choice between a sharper growth figure
+and a steadier culture. In steady operation $\mu$ and $\kappa$ are only weakly
+separable, which is why the filter alone is the worse of the two; an occasional zigzag,
+or any other deliberate disturbance, is what separates them.
+
+\subsection{Randomized plants}
+Each run draws its own heater lag (10--\SI{90}{s}), pump flow (0.8--\SI{2.0}{\milli\
+litre\per\second} against the assumed 4), scatter (5--25\,\%), drift (10--40\,\%),
+medium temperature (18--\SI{32}{\celsius}), IR noise (0.05--\SI{0.2}{\celsius}) and
+doubling time (15--\SI{60}{min}). Twelve plants, \SI{4}{h} each, measured from the
+second hour:
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+& median & worst plant\\
+\midrule
+1-min mean rms (\si{\celsius}) & 0.085 & 0.112\\
+1-min mean worst (\si{\celsius}) & 0.23 & 0.29\\
+growth error (1/h) & 0.03 & 0.13\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+No plant diverges, and the spread is narrow: the loop behaves the same from a
+\SI{19}{s} to an \SI{82}{s} heater lag and from a 15- to a 60-minute doubling time. The
+plants that do worst are the fast-growing ones with cold medium, as the ablation
+predicts, since both enlarge the per-dose step.
+
 \subsection{Open questions}
 \begin{itemize}
 \item The planning turbidostat replaces legacy's \texttt{RegulateOD}, a larger departure
   than the ramp, and is so far a prototype beside the standard script, not a
   replacement for it.
-\item The zigzag sets the OD target beyond the bounds it wants, because it cannot tell
-  the turbidostat what it will want next. With a published OD prediction it could write
-  an \texttt{od\_plan} instead, and trade a small, bounded excursion past its bounds
-  against revising a plan. Not implemented.
+\item Whether to keep the zigzag at all, now that the filter measures growth without
+  it. If it is kept, it should state its intent (an \texttt{od\_plan} of the targets it
+  will ask for) rather than lie about the target, and trade a small, bounded excursion
+  past its bounds against revising a plan. Not implemented; the comparison above
+  suggests the simpler answer is to run it only when the growth figure must be sharp.
 \item Robustness of the OD filter against artefacts (bubbles, a stirring change) and
   against a growth rate that changes abruptly (lag phase, diauxie) is untested.
 \end{itemize}
