@@ -86,6 +86,9 @@ pub struct RestoreData {
     pub values: BTreeMap<VarName, Value>,
     /// What the variables that a script owns go back to when it is switched off.
     pub saved: BTreeMap<VarName, Value>,
+    /// The user's `record` overrides (design.md 7.14), set once the
+    /// variables are declared, before the scripts' first reports.
+    pub record: BTreeMap<VarName, bool>,
 }
 
 /// What [`ScriptHost::set_script_key`] sets.
@@ -301,7 +304,9 @@ impl ScriptHost {
             let (Some(env), Some(live)) = (e.upgrade(), l.upgrade()) else { return };
             let all = lock(&live).clone();
             let owner_ns = match ev {
-                StoreEvent::Value { name, .. } | StoreEvent::Meta { name } => Some(name.namespace().to_string()),
+                StoreEvent::Value { name, old, new } if old != new => Some(name.namespace().to_string()),
+                StoreEvent::Value { .. } => None,
+                StoreEvent::Meta { name } => Some(name.namespace().to_string()),
                 StoreEvent::Owner { namespace, .. } => namespace.split_once('.').map(|(s, _)| s.to_string()),
                 StoreEvent::Layout => None,
             };
@@ -566,6 +571,11 @@ impl ScriptHost {
                     .declare_many(info.decl.vars.clone())
                     .map_err(|e| script_err(&info.name, var_error(&e)))?;
                 lock(&self.inner).declared.insert(info.name.clone(), info.decl.vars.clone());
+            }
+        }
+        for (name, record) in &restore.record {
+            if let Err(e) = store.set_record_override(name.as_str(), Some(*record)) {
+                tracing::warn!(%name, "resume: record override not restored: {e}");
             }
         }
 
@@ -1016,12 +1026,17 @@ impl ScriptHost {
             // script's heater at its last value.
             // Late writes of a handler still unwinding are rejected by the
             // store's owner check.
-            let mut threads = Vec::new();
+            // Every release before any thread ends: a variable that goes
+            // back is sent by its declaring script's thread, which must
+            // still be there (review G5).
             for s in g.slots.iter() {
-                s.end.store(true, Ordering::SeqCst);
                 s.ctx.request_stop();
                 self.env.store.release_all(&s.ctx.owner);
                 lock(&s.timers).cancel_measurements();
+            }
+            let mut threads = Vec::new();
+            for s in g.slots.iter() {
+                s.end.store(true, Ordering::SeqCst);
                 s.ctx.wake.raise();
                 threads.extend(lock(&s.thread).take());
             }
@@ -1093,6 +1108,12 @@ impl ScriptHost {
     /// the coordinator otherwise).
     pub fn t_exp(&self) -> f64 {
         self.env.timeline.exp_now()
+    }
+
+    /// Whether `script` is switched on (what its `run/active` says).
+    #[cfg(test)]
+    pub(crate) fn is_on(&self, script: &str) -> bool {
+        lock(&self.inner).slots.iter().any(|s| s.info.name == script && s.is_on())
     }
 
     /// Status of every script (loaded scripts before the join).
@@ -1423,8 +1444,13 @@ fn script_thread(
         let paused = env.paused.load(Ordering::SeqCst);
         // A switch-on: `lifecycle("enabled")` at once (also while paused: it
         // is part of the switch-on the caller waits for).
-        let switch_on = lock(&slot.switch_on).take();
-        if let Some(tx) = switch_on.filter(|_| slot.is_active()) {
+        // (Taken only once the slot is active: `activate` sets the switch-on
+        // just before the flag, and a wake in between must not drop it.)
+        let switch_on = {
+            let mut g = lock(&slot.switch_on);
+            if slot.is_active() { g.take() } else { None }
+        };
+        if let Some(tx) = switch_on {
             let r = match slot.ctx.lifecycle_handler(Lifecycle::Enabled) {
                 Some(h) => {
                     let f = lifecycle_fire(&env, &slot, h);

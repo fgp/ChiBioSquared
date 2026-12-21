@@ -35,7 +35,7 @@ fn earliest(a: MonoTime, b: Option<MonoTime>) -> MonoTime {
 
 /// The thread's loop; ends when the adapters are stopped (or the reactor
 /// is gone).
-pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, poll: HalPollFactory) {
+pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, new_poll: HalPollFactory) {
     let Some(i) = inner.upgrade() else { return };
     let clock = i.clock.clone();
     let wake = i.wake.clone();
@@ -46,10 +46,13 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, poll: H
         let w = wake.clone();
         i.data.open("adapters", Some(Arc::new(move || w.raise())), Box::new(timers.schedule()), Some(Box::new(watch.on_connect())))
     };
-    let mut poll = poll();
+    let mut poll = new_poll();
     // A restarted reactor no longer shows the dead process's scripts
-    // (docs/datasink.md 3).
-    sink.clear(ClearPattern::script_keys(), stamp_of(&*clock));
+    // (docs/datasink.md 3). Stamped just before now: the dead process's
+    // values are older, and what this process's threads send from now on,
+    // even within the same µs (or instant of a virtual clock), is not
+    // hidden by it.
+    sink.clear(ClearPattern::script_keys(), stamp_of(&*clock).saturating_sub(1));
     drop(i);
     let mut next_poll = clock.now();
     let mut poll_out: Option<MonoTime> = None;
@@ -77,14 +80,21 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, poll: H
             poll_out = Some(now);
             next_poll = now + interval;
         }
-        if poll_out.is_some() {
+        if let Some(at) = poll_out {
             if let Some(r) = poll.poll() {
                 poll_out = None;
                 i.apply_poll(r);
+            } else if now >= at + HAL_POLL_DEADLINE + POLL_RECHECK {
+                // Never answered (not even with a timeout): a failed poll.
+                // The next one is a new poll (a late reply is dropped).
+                poll_out = None;
+                poll = new_poll();
+                let lost = || chibio_api::hal::HalError::Timeout { message: "the HAL poll got no reply".into() };
+                i.apply_poll((Err(lost()), Err(lost())));
             }
         }
         deadline = match poll_out {
-            Some(at) => deadline.min(now + POLL_RECHECK).min(at + HAL_POLL_DEADLINE + POLL_RECHECK),
+            Some(at) => deadline.min(now + POLL_RECHECK).min((at + HAL_POLL_DEADLINE + POLL_RECHECK).max(now)),
             None => deadline.min(next_poll),
         };
         if !i.housekeeping() {
