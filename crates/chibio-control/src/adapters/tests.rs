@@ -306,7 +306,7 @@ fn a_pump_runs_until_it_is_stopped() {
             _ => {}
         }
         // The adapter never asks to sleep past a due run.
-        assert!(h.ad.step() >= h.clock.now());
+        assert!(h.ad.step().is_none_or(|t| t >= h.clock.now()));
         runs.extend(pumps(&h.calls()).into_iter().map(|(_, d, s)| (f64::from(t), d, s)));
         h.advance(1.0);
     }
@@ -467,7 +467,7 @@ fn hal_errors_are_retried() {
     h.set("hw.heater.duty", 0.3, &o);
     let t0 = h.clock.now();
     let next = h.ad.step();
-    assert_eq!(next, t0 + 2 * SEC);
+    assert_eq!(next, Some(t0 + 2 * SEC));
     assert!(h.ad.status().errors.contains_key("HEAT"));
     assert_eq!(
         count(&h.calls(), |c| matches!(c, Call::SetOutputs { .. })),
@@ -561,7 +561,7 @@ fn temperatures_are_read_only_on_demand() {
         h.advance(10.0);
     }
     assert_eq!(reads(&h), 0);
-    assert_eq!(h.store.get_entry("hw.temp.ir").unwrap().1, false, "never written");
+    assert!(!h.store.get_entry("hw.temp.ir").unwrap().1, "never written");
     h.reactor.set_temps(Temperatures {
         internal: Some(30.0),
         external: None,
@@ -570,7 +570,7 @@ fn temperatures_are_read_only_on_demand() {
     });
     h.ad.read_temperatures().unwrap();
     assert_eq!(h.store.get("hw.temp.ir").unwrap(), Value::Float(31.0));
-    assert_eq!(h.store.get_entry("hw.temp.external").unwrap().1, false, "a failed sensor is not written");
+    assert!(!h.store.get_entry("hw.temp.external").unwrap().1, "a failed sensor is not written");
     // On demand.
     h.reactor.set_temps(Temperatures {
         internal: Some(30.0),

@@ -456,7 +456,7 @@ fn run_config(body: &[u8]) -> ApiResult<RunConfig> {
 async fn join(State(s): S, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Json_>> {
     let config = run_config(&body)?;
     let device = device_id(&id)?;
-    let member = MemberSpec { device, scripts: config.scripts, activate: Vec::new() };
+    let member = MemberSpec { device, scripts: config.scripts };
     s.backend.sup().await?.add_device(member).await?;
     Ok(ok())
 }

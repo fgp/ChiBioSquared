@@ -13,7 +13,7 @@ use std::time::Duration;
 use chibio_api::backend::TempSensor;
 use chibio_api::control::ReactorControl;
 use chibio_api::vars::Value;
-use chibio_control::coordinator::Coordinator;
+use chibio_control::reactor::Reactor as Coordinator;
 use chibio_testkit::*;
 
 type Map = serde_json::Map<String, serde_json::Value>;

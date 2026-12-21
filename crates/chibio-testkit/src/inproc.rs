@@ -1,6 +1,6 @@
-//! `InProcRig` (tier T1): `SimBackend` + `HalCore` + one `Coordinator` per
+//! `InProcRig` (tier T1): `SimBackend` + `HalCore` + one `Reactor` per
 //! reactor in this process, on a `VirtualClock`. Lifted from the rigs of
-//! `chibio-control` (`coordinator/tests/mod.rs::Rig`,
+//! `chibio-control` (`reactor/tests/mod.rs::Rig`,
 //! `runtime/tests/std_scripts.rs::sim`): every thread that does simulated
 //! work is a clock participant; the rig drives time with `run_until`.
 
@@ -19,7 +19,7 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_api::data::Record;
-use chibio_control::coordinator::{Coordinator, CoordinatorConfig};
+use chibio_control::reactor::{Reactor as Coordinator, ReactorConfig as CoordinatorConfig};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_manager::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
@@ -111,6 +111,8 @@ struct Unit {
     sock: std::path::PathBuf,
     db: std::path::PathBuf,
     coord: Option<Arc<Coordinator>>,
+    /// The data sinks' reconnect counter of the unit's reactor process.
+    reconnects: Arc<chibio_cq::services::datalogger::Reconnects>,
     last_seq: u64,
     unplugged: Option<ReactorKey>,
 }
@@ -258,6 +260,10 @@ impl InProcRig {
                     chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock), ds.clone())
                         .expect("serving the datalogger");
                 let db = exps.db_path(&e.folder);
+                // The manager's part: the device is recorded (docs/datasink.md 5.2).
+                chibio_cq::services::datalogger::DataloggerClient::new(chibio_cq::services::datalogger::ext_socket_path(&sock), "testkit")
+                    .record(&d.device_id)
+                    .expect("record the device");
                 let exp = ExperimentRef {
                     path: exps
                         .layout()
@@ -276,6 +282,7 @@ impl InProcRig {
                     sock,
                     db,
                     coord: None,
+                    reconnects: chibio_cq::services::datalogger::Reconnects::new(),
                     last_seq: 0,
                     unplugged: None,
                 }
@@ -335,6 +342,7 @@ impl InProcRig {
         let u = &self.units[i];
         let mut cfg = CoordinatorConfig::new(u.id.clone());
         cfg.poll_interval = self.poll;
+        cfg.reconnects = u.reconnects.clone();
         let c = Coordinator::new(
             cfg,
             self.clock.clone(),
@@ -357,17 +365,28 @@ impl InProcRig {
             .filter(|e| !e.key.starts_with("status/"))
             .map(|e| (e.key, e.value))
             .collect();
-        self.drive(|| resume_stored(c, u.exp.clone(), state)).expect("resume the stored state");
+        let scripts = self.scripts(i);
+        self.drive(|| resume_stored(c, u.exp.clone(), scripts, state)).expect("resume the stored state");
+    }
+
+    /// The run's scripts of reactor `i` (what the manager keeps): every
+    /// script of the rig's configuration, by path and hash.
+    fn scripts(&self, i: usize) -> Vec<ScriptRow> {
+        let hashes = chibio_manager::storage::db::DbReader::open(&self.units[i].db)
+            .and_then(|r| r.experiment_script_hashes())
+            .expect("the experiment's script hashes");
+        self.config
+            .scripts
+            .iter()
+            .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: hashes[&s.path].clone() })
+            .collect()
     }
 
     /// The records of `reactor` after `after`, as the web reads them: what
-    /// the coordinator produced is sent and committed first.
+    /// the reactor's owner threads sent is committed first.
     pub fn records_after(&self, reactor: usize, after: u64) -> Vec<Record> {
         use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path};
         let u = &self.units[reactor];
-        if let Some(c) = &u.coord {
-            c.send_view();
-        }
         DataloggerClient::new(ext_socket_path(&u.sock), "testkit")
             .flush(false)
             .unwrap_or_else(|e| panic!("flushing the records of reactor {reactor}: {e}"));
@@ -378,19 +397,11 @@ impl InProcRig {
 
     fn join(&mut self, i: usize) {
         let c = self.new_coordinator(i);
+        let scripts = self.scripts(i);
         let u = &self.units[i];
-        let hashes = chibio_manager::storage::db::DbReader::open(&u.db)
-            .and_then(|r| r.experiment_script_hashes())
-            .expect("the experiment's script hashes");
-        let scripts = self
-            .config
-            .scripts
-            .iter()
-            .map(|s| ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256: hashes[&s.path].clone() })
-            .collect();
         let generation = chibio_manager::random_generation();
         let (time_offset_s, segment) = boot_time(&u.db);
-        c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, activate: Vec::new(), time_offset_s, segment })
+        c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, time_offset_s, segment })
             .expect("join the run");
         c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
         self.settle();
@@ -768,34 +779,22 @@ fn boot_time(db: &std::path::Path) -> (f64, u32) {
     (row.offset(), row.segment)
 }
 
-/// The manager's resume sequence (design.md 7.10) against a coordinator in
-/// this process: `join` with the stored scripts, the state in `resume`
-/// chunks, `run`.
+/// The manager's resume sequence (design.md 7.10) against a reactor in
+/// this process: `join` with the run's scripts (the manager keeps them),
+/// the state in `resume` chunks, `run`.
 fn resume_stored(
     c: &Coordinator,
     experiment: chibio_api::control::ExperimentRef,
+    scripts: Vec<ScriptRow>,
     state: BTreeMap<String, chibio_api::stream::PlainValue>,
 ) -> chibio_api::control::ControlResult<()> {
-    use chibio_api::control::{ControlError, JoinRequest, ReactorControl, RunRequest, ScriptRow};
-    use chibio_api::stream::{Entry, PlainValue};
-    let scripts = state
-        .iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("run/config/")?;
-            let PlainValue::Map(m) = v else { return None };
-            match (m.get("path"), m.get("sha256")) {
-                (Some(PlainValue::String(path)), Some(PlainValue::String(sha256))) => {
-                    Some(ScriptRow { name: name.to_string(), path: path.clone(), sha256: sha256.clone() })
-                }
-                _ => None,
-            }
-        })
-        .collect();
+    use chibio_api::control::{ControlError, JoinRequest, ReactorControl, RunRequest};
+    use chibio_api::stream::Entry;
     let folder = experiment.folder.clone();
     let generation = chibio_manager::random_generation();
     let db = chibio_manager::storage::db::db_path(std::path::Path::new(&experiment.path));
     let (time_offset_s, segment) = boot_time(&db);
-    ReactorControl::join(c, JoinRequest { experiment, generation, scripts, activate: Vec::new(), time_offset_s, segment })?;
+    ReactorControl::join(c, JoinRequest { experiment, generation, scripts, time_offset_s, segment })?;
     let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
     let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, usize::MAX)
         .map_err(|e| ControlError::Internal { message: e.to_string() })?;

@@ -374,7 +374,6 @@ fn normal_messages_fit() {
         scripts: (0..8)
             .map(|i| ScriptRow { name: format!("script{i}"), path: format!("std/script{i}.rhai"), sha256: "f".repeat(64) })
             .collect(),
-        activate: (0..8).map(|i| format!("script{i}")).collect(),
         time_offset_s: -1.0e9,
         segment: u32::MAX,
     };

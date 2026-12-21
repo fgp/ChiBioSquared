@@ -1,8 +1,9 @@
-//! Coordinator tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
+//! Reactor tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
 //! a temporary data directory, a datalogger served in-process on a
-//! temporary socket (on the same clock), inline scripts. Every thread that does
-//! simulated work (HAL core, adapters, scripts, monitor, coordinator) is a
-//! clock participant; the test thread drives time with `run_until`.
+//! temporary socket (on the same clock) that records the rig's device (as
+//! the manager tells it, docs/datasink.md 5.2), inline scripts. Every
+//! thread that does simulated work (HAL core, adapters, scripts, monitor)
+//! is a clock participant; the test thread drives time with `run_until`.
 
 mod add_script;
 mod api;
@@ -13,6 +14,7 @@ mod library;
 mod lifecycle;
 mod manual;
 mod nextgen;
+mod owners;
 mod phases;
 mod standard;
 
@@ -35,7 +37,7 @@ use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{SimBackend, SimBuilder};
 
-use super::{Coordinator, CoordinatorConfig};
+use super::{Reactor, ReactorConfig};
 use chibio_manager::random_generation;
 use chibio_manager::storage::{ExperimentStore, Io, Layout};
 
@@ -151,9 +153,14 @@ pub(super) struct Rig {
     pub ds: Arc<Datalogger>,
     pub server: Option<chibio_cq::Server>,
     pub sock_dir: std::path::PathBuf,
-    /// The log of this rig's coordinators (their threads inherit the test
+    /// The log of this rig's reactors (their threads inherit the test
     /// thread's dispatcher).
     pub logs: chibio_cq::logging::capture::Captured,
+    /// The data sinks' reconnect counter of this rig's reactor processes.
+    pub reconnects: Arc<chibio_cq::services::datalogger::Reconnects>,
+    /// The scripts of the run, by name (what the manager keeps; a resume
+    /// joins with them).
+    pub run_scripts: std::sync::Mutex<BTreeMap<String, ScriptRow>>,
     _log: tracing::dispatcher::DefaultGuard,
 }
 
@@ -211,7 +218,10 @@ impl Rig {
         };
         let sock_dir = dir.path().join("sock");
         let (ds, server) = serve_datalogger(&clock, dir.path(), &sock_dir, &exp.folder);
+        DataloggerClient::new(ext_socket_path(&sock_dir), "test").record(&id).unwrap();
         Rig {
+            reconnects: chibio_cq::services::datalogger::Reconnects::new(),
+            run_scripts: Default::default(),
             logs,
             _log: log_guard,
             ds,
@@ -260,25 +270,36 @@ impl Rig {
             .collect()
     }
 
-    /// A join of the rig's experiment with a new generation.
-    pub fn join_request(&self, scripts: Vec<ScriptRow>, activate: &[&str]) -> JoinRequest {
+    /// A join of the rig's experiment with a new generation (the rig
+    /// keeps its scripts as the run's, for a resume).
+    pub fn join_request(&self, scripts: Vec<ScriptRow>) -> JoinRequest {
         let (time_offset_s, segment) = boot_time(&self.exp);
+        *self.run_scripts.lock().unwrap() = scripts.iter().map(|r| (r.name.clone(), r.clone())).collect();
         JoinRequest {
             experiment: self.exp.clone(),
             generation: random_generation(),
             scripts,
-            activate: activate.iter().map(|s| s.to_string()).collect(),
             time_offset_s,
             segment,
         }
     }
 
-    /// `join` and a first start (`run` with no chunks).
-    pub fn join_and_run(&self, c: &Coordinator, scripts: Vec<ScriptRow>, activate: &[&str]) -> u64 {
-        let req = self.join_request(scripts, activate);
+    /// A script added to the run (`add_script`), kept for a resume.
+    pub fn added(&self, row: &ScriptRow) {
+        self.run_scripts.lock().unwrap().insert(row.name.clone(), row.clone());
+    }
+
+    /// `join`, a first start (`run` with no chunks), then `activate` switched
+    /// on (as the user would; the join switches nothing on).
+    pub fn join_and_run(&self, c: &Reactor, scripts: Vec<ScriptRow>, activate: &[&str]) -> u64 {
+        let req = self.join_request(scripts);
         let generation = req.generation;
         c.join(req).unwrap();
         c.run(RunRequest { experiment: self.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+        self.settle();
+        for a in activate {
+            c.activate_script(a).unwrap();
+        }
         self.settle();
         generation
     }
@@ -289,25 +310,26 @@ impl Rig {
     /// chunks of at most `chunk_bytes` (encoded entries), then `run`.
     pub fn resume_with(
         &self,
-        c: &Coordinator,
+        c: &Reactor,
         chunk_bytes: usize,
         edit: impl FnOnce(&mut BTreeMap<String, PlainValue>),
     ) -> u64 {
         let mut state = db_state(self);
         state.retain(|k, _| !k.starts_with("status/"));
         edit(&mut state);
-        let generation = resume_stored(c, self.exp.clone(), state, chunk_bytes);
+        let scripts = self.run_scripts.lock().unwrap().values().cloned().collect();
+        let generation = resume_stored(c, self.exp.clone(), scripts, state, chunk_bytes);
         self.settle();
         generation
     }
 
     /// [`resume_with`](Self::resume_with) in chunks as large as a message allows.
-    pub fn resume(&self, c: &Coordinator) -> u64 {
+    pub fn resume(&self, c: &Reactor) -> u64 {
         self.resume_with(c, usize::MAX, |_| {})
     }
 
     /// `stop` with the reactor's current experiment and generation.
-    pub fn leave(&self, c: &Coordinator) {
+    pub fn leave(&self, c: &Reactor) {
         let l = c.lifecycle_state().unwrap();
         if let (Some(e), Some(g)) = (l.experiment, l.generation) {
             self.drive(|| c.stop(&e, g).unwrap());
@@ -334,15 +356,16 @@ impl Rig {
         self.server = Some(server);
     }
 
-    pub fn config(&self) -> CoordinatorConfig {
-        let mut cfg = CoordinatorConfig::new(self.id.clone());
+    pub fn config(&self) -> ReactorConfig {
+        let mut cfg = ReactorConfig::new(self.id.clone());
         cfg.poll_interval = self.poll;
+        cfg.reconnects = self.reconnects.clone();
         cfg
     }
 
-    /// A new coordinator (`idle`, as at process start).
-    pub fn coordinator(&self) -> Arc<Coordinator> {
-        let c = Coordinator::new(self.config(), self.clock.clone(), self.hal.clone(), self.link()).unwrap();
+    /// A new reactor (`idle`, as at process start).
+    pub fn coordinator(&self) -> Arc<Reactor> {
+        let c = Reactor::new(self.config(), self.clock.clone(), self.hal.clone(), self.link()).unwrap();
         self.settle();
         c
     }
@@ -376,14 +399,14 @@ impl Rig {
         })
     }
 
-    /// Simulates a crash: drops the coordinator without a shutdown.
-    pub fn crash(&self, c: Arc<Coordinator>) {
+    /// Simulates a crash: drops the reactor without a shutdown.
+    pub fn crash(&self, c: Arc<Reactor>) {
         assert_eq!(Arc::strong_count(&c), 1);
         self.drive(move || drop(c));
     }
 
     /// Clean shutdown (SIGTERM path).
-    pub fn shutdown(&self, c: Arc<Coordinator>) {
+    pub fn shutdown(&self, c: Arc<Reactor>) {
         self.drive(move || {
             c.shutdown();
             drop(c)
@@ -391,7 +414,7 @@ impl Rig {
     }
 
     /// Every script off (the reactor stays running).
-    pub fn stop(&self, c: &Coordinator) {
+    pub fn stop(&self, c: &Reactor) {
         self.drive(|| {
             c.deactivate_all().unwrap();
             c.host().join_inactive();
@@ -400,7 +423,7 @@ impl Rig {
 
     /// Joins and runs (unless running already) and switches the named
     /// scripts on.
-    pub fn start(&self, c: &Coordinator, scripts: &[(&str, &str)]) {
+    pub fn start(&self, c: &Reactor, scripts: &[(&str, &str)]) {
         if c.lifecycle_state().unwrap().phase == LifecyclePhase::Idle {
             self.join_and_run(c, self.scripts(scripts), &[]);
         }
@@ -466,8 +489,6 @@ pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainV
 }
 
 
-/// Every record of the run: the coordinator's view is sent with a
-/// checkpoint and everything is committed first.
 /// The failed handler runs in a rig's log: (script, message).
 pub(super) fn failures(rig: &Rig) -> Vec<(String, String)> {
     rig.logs
@@ -488,8 +509,10 @@ pub(super) fn script_warnings(rig: &Rig) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(super) fn all_records(rig: &Rig, c: &Coordinator) -> Vec<Record> {
-    c.send_view();
+/// Every record of the run, once every owner checkpointed what it holds
+/// (the adapters thread checkpoints at most once a second).
+pub(super) fn all_records(rig: &Rig, _c: &Reactor) -> Vec<Record> {
+    rig.run_for(1.1);
     db_records(rig)
 }
 
@@ -532,7 +555,7 @@ pub(super) fn assert_gaps_marked(recs: &[Record]) {
     }
 }
 
-pub(super) fn running(c: &Coordinator) -> bool {
+pub(super) fn running(c: &Reactor) -> bool {
     c.status().unwrap().run_state == RunState::Running
 }
 
@@ -547,42 +570,32 @@ pub(super) fn boot_time(experiment: &chibio_api::control::ExperimentRef) -> (f64
 }
 
 /// The manager's resume of a restarted reactor (design.md 7.10), as the
-/// rigs need it: `join` with the scripts of the stored `run/config/` keys,
-/// the state in `resume` chunks, `run`. Returns the generation.
+/// rigs need it: `join` with the run's `scripts` (the manager keeps
+/// them), the state in `resume` chunks, `run`. Returns the generation.
 pub(super) fn resume_stored(
-    ctl: &Coordinator,
+    ctl: &Reactor,
     experiment: chibio_api::control::ExperimentRef,
+    scripts: Vec<ScriptRow>,
     state: BTreeMap<String, PlainValue>,
     max_chunk: usize,
 ) -> u64 {
     let time = boot_time(&experiment);
-    resume_stored_at(ctl, experiment, state, max_chunk, time)
+    resume_stored_at(ctl, experiment, scripts, state, max_chunk, time)
 }
 
 /// The same with the time base row's offset and segment given.
 pub(super) fn resume_stored_at(
-    ctl: &Coordinator,
+    ctl: &Reactor,
     experiment: chibio_api::control::ExperimentRef,
+    scripts: Vec<ScriptRow>,
     state: BTreeMap<String, PlainValue>,
     max_chunk: usize,
     (time_offset_s, segment): (f64, u32),
 ) -> u64 {
-    use chibio_api::control::{JoinRequest, ReactorControl, RunRequest, ScriptRow};
-    let scripts = state
-        .iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("run/config/")?;
-            let PlainValue::Map(m) = v else { panic!("{k}: not a map") };
-            let s = |f: &str| match m.get(f) {
-                Some(PlainValue::String(x)) => x.clone(),
-                _ => panic!("{k}: no {f}"),
-            };
-            Some(ScriptRow { name: name.to_string(), path: s("path"), sha256: s("sha256") })
-        })
-        .collect();
+    use chibio_api::control::{JoinRequest, ReactorControl, RunRequest};
     let folder = experiment.folder.clone();
     let generation = random_generation();
-    let req = JoinRequest { experiment, generation, scripts, activate: Vec::new(), time_offset_s, segment };
+    let req = JoinRequest { experiment, generation, scripts, time_offset_s, segment };
     ReactorControl::join(ctl, req).unwrap();
     let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
     let chunks = chibio_cq::batch::resume_chunks(&folder, generation, entries, max_chunk).unwrap();

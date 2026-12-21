@@ -290,16 +290,13 @@ impl Recorder for Kinds {
         self.seen.lock().unwrap().push((event.to_string(), kind));
         self.inner.event(kind, source, event, data)
     }
-    fn alert(&self, msg: String) {
-        self.inner.alert(msg)
-    }
     fn run_finished(&self, script: &str, run: &chibio_api::control::HandlerRun) {
         self.inner.run_finished(script, run)
     }
 }
 
-/// Logs and failures go to the log only (failures also to the status and
-/// the alerts); the only event a handler run makes is `script_deactivated`
+/// Logs and failures go to the log only (failures also to the status; no
+/// alert, docs/datasink.md 2); the only event a handler run makes is `script_deactivated`
 /// (by: self), transactional.
 #[test]
 fn logs_and_failures_make_no_records_only_deactivate_is_transactional() {
@@ -338,8 +335,5 @@ fn logs_and_failures_make_no_records_only_deactivate_is_transactional() {
     assert_eq!(fail.field("handler"), Some("run"));
     assert!(fail.field("error").unwrap().contains("boom"), "{fail:?}");
     assert!(fail.field("line").is_some() && fail.field("column").is_some(), "{fail:?}");
-    // The alert, raised directly.
-    let alerts = h.rec.alerts();
-    assert!(alerts.iter().any(|a| a.starts_with("script f error:") && a.contains("boom")), "{alerts:?}");
     assert!(h.failed("f"));
 }

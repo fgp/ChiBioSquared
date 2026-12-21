@@ -1,4 +1,4 @@
-//! The coordinator's HAL poll: one failed `info()`
+//! The reactor's HAL poll (the adapters thread's): one failed `info()`
 //! does not pause the run; three in a row, or a refused connection, do. A HAL
 //! restart seen through `hal_info().started_at` still re-applies the outputs
 //! once.
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use chibio_api::hal::{
-    HalError, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor, ReactorInfo, Spectrum,
+    HalError, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor as HalReactor, ReactorInfo, Spectrum,
     SpectrumRequest, Temperatures,
 };
 use chibio_api::ids::{Direction, LeaseId, PumpId, Resource};
@@ -17,7 +17,7 @@ use chibio_api::safety::{HeaterLock, HeaterLockReason};
 
 use super::*;
 
-/// What the maintenance thread's next `info()` calls return.
+/// What the HAL poll's next `info()` calls return.
 #[derive(Default)]
 struct Script {
     info_errors: Mutex<VecDeque<HalError>>,
@@ -42,21 +42,25 @@ fn refused() -> HalError {
 struct FlakyHal {
     inner: Arc<dyn Controller>,
     script: Arc<Script>,
+    /// The HAL poll's: `info()` fails as scripted.
+    polls: bool,
 }
 
 struct FlakyReactor {
-    inner: Arc<dyn Reactor>,
+    inner: Arc<dyn HalReactor>,
     script: Arc<Script>,
+    polls: bool,
 }
 
 impl Controller for FlakyHal {
     fn devices(&self) -> HalResult<Vec<DeviceSummary>> {
         self.inner.devices()
     }
-    fn reactor(&self, id: &DeviceId) -> Arc<dyn Reactor> {
+    fn reactor(&self, id: &DeviceId) -> Arc<dyn HalReactor> {
         Arc::new(FlakyReactor {
             inner: self.inner.reactor(id),
             script: self.script.clone(),
+            polls: self.polls,
         })
     }
     fn scan(&self) -> HalResult<Vec<DeviceSummary>> {
@@ -72,14 +76,14 @@ impl Controller for FlakyHal {
     }
 }
 
-impl Reactor for FlakyReactor {
+impl HalReactor for FlakyReactor {
     fn device_id(&self) -> &DeviceId {
         self.inner.device_id()
     }
     fn info(&self) -> HalResult<ReactorInfo> {
-        // Only the coordinator's maintenance thread polls on the script's
-        // schedule (the adapters call `info()` too).
-        if std::thread::current().name() == Some("coordinator") {
+        // Only the HAL poll fails on the script's schedule (the adapters
+        // call `info()` too).
+        if self.polls {
             if let Some(e) = self.script.info_errors.lock().unwrap().pop_front() {
                 return Err(e);
             }
@@ -139,19 +143,18 @@ impl Reactor for FlakyReactor {
     }
 }
 
-fn flaky_run(rig: &Rig) -> (Arc<Coordinator>, Arc<Script>) {
+fn flaky_run(rig: &Rig) -> (Arc<Reactor>, Arc<Script>) {
     let script = Arc::new(Script::default());
-    let hal = Arc::new(FlakyHal {
-        inner: rig.hal.clone(),
-        script: script.clone(),
-    });
-    let c = Coordinator::new(rig.config(), rig.clock.clone(), hal, rig.link()).unwrap();
+    let flaky = |polls| Arc::new(FlakyHal { inner: rig.hal.clone(), script: script.clone(), polls });
+    let mut cfg = rig.config();
+    cfg.hal_poll = Some(crate::reactor::SyncHalPoll::factory(flaky(true), rig.id.clone()));
+    let c = Reactor::new(cfg, rig.clock.clone(), flaky(false), rig.link()).unwrap();
     rig.settle();
     rig.start(&c, &[("probe", PROBE)]);
     (c, script)
 }
 
-fn unavailable_events(rig: &Rig, c: &Coordinator) -> usize {
+fn unavailable_events(rig: &Rig, c: &Reactor) -> usize {
     events(&all_records(rig, c), "device_unavailable").len()
 }
 
@@ -231,8 +234,8 @@ fn a_hal_restart_is_reapplied_once_with_or_without_a_pause() {
     }
 }
 
-/// Fails on the old code: the alert stayed after the heater was unlocked
-/// (seen on the device, 2026-12-10).
+/// The heater lock's alert goes with the lock (the old code kept it, seen
+/// on the device, 2026-12-10).
 #[test]
 fn the_heater_lock_alert_goes_with_the_lock() {
     let rig = Rig::new();
@@ -241,11 +244,11 @@ fn the_heater_lock_alert_goes_with_the_lock() {
         let a = c.status().unwrap().alerts;
         a.iter().filter(|a| a.contains("heater locked")).count()
     };
-    // An alert about something else, which must stay.
-    script.info_errors.lock().unwrap().push_back(refused());
-    rig.run_for(10.0);
+    // (The alerts are computed from the state, docs/datasink.md 2: the
+    // heater lock and a pause. A pause needs failing polls, which report
+    // no lock, so the two are not combined here.)
     let others = c.status().unwrap().alerts;
-    assert!(others.iter().any(|a| a.contains("paused")), "{others:?}");
+    assert!(others.is_empty(), "{others:?}");
 
     for _ in 0..2 {
         *script.heater_lock.lock().unwrap() = Some(HeaterLock {

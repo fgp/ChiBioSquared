@@ -340,7 +340,6 @@ pub fn join_request() -> JoinRequest {
         experiment: experiment_ref(),
         generation: u64::MAX - 3,
         scripts: vec![ScriptRow { name: "thermostat".into(), path: "std/thermostat.rhai".into(), sha256: "ab".repeat(32) }],
-        activate: vec!["thermostat".into()],
         time_offset_s: 1234.5,
         segment: 2,
     }

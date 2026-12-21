@@ -418,7 +418,7 @@ fn a_switch_on_runs_check_enabled_started_before_anything_else() {
     // `enabled` ran (and was committed) when `activate` returned.
     assert_eq!(log(&h), ["enabled"]);
     assert_eq!(h.f("hw.stir.level"), 0.2);
-    assert!(h.host.script_keys(Some("l")).0[0].active);
+    assert!(h.host.is_on("l"));
     // An event that arrives before `started` ran waits behind it.
     h.host.activate("other").unwrap();
     h.settle();
@@ -458,7 +458,7 @@ fn an_error_in_enabled_refuses_the_switch_on() {
     assert!(log(&h).is_empty(), "the run's effects are discarded");
     assert!(h.rec.events("script_activated").is_empty());
     assert!(h.host.snapshot().active.is_empty());
-    assert!(!h.host.script_keys(Some("l")).0[0].active);
+    assert!(!h.host.is_on("l"));
     h.adv(20.0);
     assert!(log(&h).is_empty(), "nothing runs");
     // Fixed: it can be switched on.

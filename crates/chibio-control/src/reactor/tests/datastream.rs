@@ -1,7 +1,9 @@
-//! The reactor's side of the data stream (design.md 6.10, 6.3): its keyed view
-//! reaches the datalogger with checkpoints, history comes from the `record`
-//! variables, an idle reactor's state is relayed and never written, a
-//! restarted datalogger gets the whole view from the woken coordinator.
+//! The reactor's side of the data stream (docs/datasink.md): every owner's
+//! keys reach the datalogger with checkpoints, history comes from the
+//! `record` variables, an idle reactor sends no persisted state but in a
+//! manual session, the live view's script keys are cleared at a process
+//! start and at `stop`, a restarted datalogger gets every owner's state
+//! back.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -51,19 +53,19 @@ fn the_view_with_history_and_events_reaches_the_database() {
     rig.run_for(5.0);
     let recs = all_records(&rig, &c);
     let st = db_state(&rig);
-    assert_eq!(st[keys::RUN_EXPERIMENT], PlainValue::String(rig.exp.folder.clone()));
-    assert!(st.contains_key("run/active/probe"));
+    assert_eq!(st.get("run/active/probe"), Some(&PlainValue::Int(1)));
     assert_eq!(st["var/probe.n"], PlainValue::Int(4), "{st:?}");
     assert_eq!(st["script/probe/n"], PlainValue::Int(4));
     assert!(st.contains_key("run/timer/probe/tick"));
     assert!(st.keys().any(|k| k.starts_with("status/")));
-    // The first checkpoint writes every `record` variable (the default 0),
-    // then one history row per change of `probe.n` (runs at 0, 60, 120,
-    // 180 s), at its experiment time.
+    // The script's first checkpoint (at `run`) has no value yet for its
+    // `record` variables (never written: a gap, review G10), then one
+    // history row per change of `probe.n` (runs at 0, 60, 120, 180 s
+    // from the switch-on), at its experiment time.
     let n = history(&recs, "probe.n");
     let values: Vec<_> = n.iter().map(|(_, v)| v.clone()).collect();
-    assert_eq!(values, [0, 1, 2, 3, 4].map(Value::Int).to_vec(), "{n:?}");
-    for (w, k) in n[1..].windows(2).zip(0..) {
+    assert_eq!(values, [1, 2, 3, 4].map(Value::Int).to_vec(), "{n:?}");
+    for (w, k) in n.windows(2).zip(0..) {
         assert!((w[1].0 - w[0].0 - 60.0).abs() < 2.0, "row {k}: {w:?}");
     }
     assert_eq!(events(&recs, "joined").len(), 1);
@@ -91,7 +93,7 @@ fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
     rig.flush();
     let recs = all_records(&rig, &c);
     assert!(history(&recs, "quiet.n").is_empty(), "not declared: no history");
-    assert_eq!(history(&recs, "quiet.kept").len(), 3, "declared: the first row and the ticks at 0 and 60 s");
+    assert_eq!(history(&recs, "quiet.kept").len(), 2, "declared: the ticks at 0 and 60 s");
 
     // Recording it writes its current value as its first row at the next
     // checkpoint, not only at its next change.
@@ -167,39 +169,67 @@ fn values_of(recs: &[chibio_api::data::Record], var: &str) -> Vec<Value> {
     history(recs, var).into_iter().map(|(_, v)| v).collect()
 }
 
+/// Whether `key` is a persisted `hw.*` variable of `c` (a raw output,
+/// `hw.led_v.scale`).
+fn persisted_hw(c: &Reactor, key: &str) -> bool {
+    keys::var_name(key)
+        .filter(|n| n.starts_with("hw."))
+        .and_then(|n| c.store().meta(n).ok())
+        .is_some_and(|m| m.persist)
+}
+
+/// An idle reactor sends no persisted state (docs/datasink.md 5.2): the
+/// status keys, `run/slot` and the other `hw.*` (a sensor never measured is
+/// null: absent here), not the raw outputs or `hw.led_v.scale`; a manual
+/// session sends them, and a run.
 #[test]
-fn an_idle_reactors_state_is_relayed_and_never_written() {
+fn an_idle_reactor_sends_no_persisted_state_but_a_manual_session_does() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.run_for(3.0);
     let rel = relayed(&rig, Duration::from_millis(300));
-    assert!(rel.contains_key("var/hw.stir.level"), "{:?}", rel.keys().collect::<Vec<_>>());
-    assert!(!rel.contains_key(keys::RUN_EXPERIMENT));
-    rig.flush();
-    assert!(db_state(&rig).is_empty());
+    let keys_of = |m: &BTreeMap<String, PlainValue>| m.keys().cloned().collect::<Vec<_>>();
+    assert!(rel.contains_key("status/hal_state"), "{:?}", keys_of(&rel));
+    assert!(rel.contains_key(keys::RUN_SLOT), "{:?}", keys_of(&rel));
+    assert!(rel.contains_key("var/hw.id"), "{:?}", keys_of(&rel));
+    assert!(!rel.keys().any(|k| persisted_hw(&c, k)), "{:?}", keys_of(&rel));
+    assert!(!rel.contains_key("var/hw.stir.level"));
+    assert!(!rel.keys().any(|k| k.starts_with("var/hw.temp.")), "never measured: null");
+    let st = db_state(&rig);
+    assert!(!st.keys().any(|k| persisted_hw(&c, k)), "{:?}", keys_of(&st));
+
+    // A manual session: the persisted part goes out (and, the device being
+    // recorded, is stored: accepted, docs/datasink.md 5.2).
+    let s = chibio_api::ids::ManualSession::new("m").unwrap();
+    c.manual_set(&s, &VarName::new("hw.stir.level").unwrap(), Value::Float(0.5)).unwrap();
+    rig.run_for(1.5);
+    let rel = relayed(&rig, Duration::from_millis(300));
+    assert_eq!(rel.get("var/hw.stir.level"), Some(&PlainValue::Float(0.5)), "{:?}", keys_of(&rel));
+    assert!(rel.contains_key("var/hw.led_v.scale"), "{:?}", keys_of(&rel));
+    c.release_manual(&s, "stir").unwrap();
     drop(c);
 }
 
-/// `stop` deactivates every script, sends the last values and events and a
-/// commit checkpoint with `sync` before the run keys go: the final state is
-/// the committed one.
+/// `stop` deactivates every script (each thread sends its last values:
+/// `run/active = false`), then the lifecycle lane clears the script keys
+/// from the live view; the stored state keeps them.
 #[test]
-fn stop_commits_and_then_removes_the_run_keys() {
+fn stop_clears_the_live_view_and_keeps_the_stored_state() {
     let rig = Rig::new();
     let c = rig.coordinator();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
     rig.leave(&c);
+    rig.run_for(1.5);
     let st = db_state(&rig);
-    assert_eq!(st[keys::RUN_EXPERIMENT], PlainValue::String(rig.exp.folder.clone()));
     assert_eq!(st["var/probe.n"], PlainValue::Int(2), "{st:?}");
     assert_eq!(st["script/probe/n"], PlainValue::Int(2));
-    assert!(!st.contains_key("run/active/probe"), "stop's state: every script off: {st:?}");
-    // The idle state follows, relayed and never written.
-    let rel = relayed(&rig, Duration::from_millis(300));
-    assert!(!rel.contains_key(keys::RUN_EXPERIMENT), "relayed: idle");
-    assert!(!rel.contains_key("var/probe.n"));
-    assert_eq!(db_state(&rig), st);
+    assert_eq!(st.get("run/active/probe"), Some(&PlainValue::Int(0)), "stop's state: every script off: {st:?}");
+    let live = live_state(&rig);
+    let script_keys: Vec<&String> = live.keys().filter(|k| k.contains("probe")).collect();
+    assert!(script_keys.is_empty(), "cleared: {script_keys:?}");
+    assert!(live.contains_key("status/hal_state"));
+    assert_eq!(db_state(&rig).get("var/probe.n"), Some(&PlainValue::Int(2)));
     // A stale `stop` (another generation) is refused; in `idle` it is a no-op.
     assert!(c.stop(&rig.exp.folder, 1).is_ok());
 }
@@ -214,77 +244,92 @@ fn a_crash_keeps_the_last_checkpointed_state() {
     assert_eq!(db_state(&rig)["var/probe.n"], PlainValue::Int(3));
 }
 
+/// A new reactor process clears the dead one's script keys from the live
+/// view at its start (docs/datasink.md 3); the stored state keeps them (a
+/// resume reads them).
 #[test]
-fn a_restarted_datalogger_gets_the_whole_view_from_the_woken_coordinator() {
-    let mut rig = Rig::new();
+fn a_new_process_clears_the_dead_ones_script_keys() {
+    let rig = Rig::new();
     let c = rig.coordinator();
-    let server = crate::coordinator::serve(&rig.dir.path().join("reactor"), &rig.id, c.clone()).unwrap();
-    c.set_poster(server.poster());
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
-    rig.flush();
+    assert!(live_state(&rig).contains_key("var/probe.n"));
+    rig.crash(c);
+    assert!(live_state(&rig).contains_key("var/probe.n"), "a crash leaves them");
+    let c = rig.coordinator();
+    rig.run_for(1.5);
+    let live = live_state(&rig);
+    assert!(!live.keys().any(|k| k.contains("probe")), "{:?}", live.keys().collect::<Vec<_>>());
+    assert_eq!(db_state(&rig).get("var/probe.n"), Some(&PlainValue::Int(2)));
+    rig.resume(&c);
+    assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(2));
+    assert!(live_state(&rig).contains_key("var/probe.n"));
+}
+
+/// The keys every owner of a running reactor holds, as the live view
+/// should show them: the adapters thread's, both scripts' (one of them
+/// inactive and quiet), the monitor's.
+fn owners_back(rel: &BTreeMap<String, PlainValue>) -> bool {
+    ["var/probe.n", "script/probe/n", "run/active/quiet", "var/quiet.x", "status/hal_state", "var/hw.stir.level", "run/slot"]
+        .iter()
+        .all(|k| rel.contains_key(*k))
+}
+
+/// A datalogger restart (docs/datasink.md 4, review B6): every owner,
+/// quiet ones included, reconnects and sends its full state within a
+/// second or two; the run goes on undisturbed.
+#[test]
+fn a_restarted_datalogger_gets_every_owners_state_back() {
+    let mut rig = Rig::new();
+    let c = rig.coordinator();
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("quiet", "declare_variable(\"x\", #{ direction: \"input\", defaultvalue: 4 });")]), &["probe"]);
+    let s = chibio_api::ids::ManualSession::new("m").unwrap();
+    rig.run_for(65.0);
+    assert!(owners_back(&relayed(&rig, Duration::from_millis(200))));
     rig.restart_datalogger();
-    // The hang-up wakes the coordinator; while the new datalogger isn't
-    // listening yet, it tries again about once a second.
-    let until = Instant::now() + Duration::from_secs(10);
+    let t0 = rig.clock.now();
+    let until = Instant::now() + Duration::from_secs(20);
     loop {
-        rig.run_for(0.5);
+        rig.run_for(0.25);
         let rel = relayed(&rig, Duration::from_millis(100));
-        if rel.contains_key("var/probe.n") && rel.contains_key("script/probe/n") {
+        if owners_back(&rel) {
             break;
         }
-        assert!(Instant::now() < until, "the view didn't come: {:?}", rel.keys().collect::<Vec<_>>());
+        assert!(Instant::now() < until, "the state didn't come back: {:?}", rel.keys().collect::<Vec<_>>());
     }
+    let took = rig.clock.now().saturating_duration_since(t0);
+    assert!(took <= Duration::from_secs(3), "took {took:?}");
+    rig.run_for(60.0);
+    assert_eq!(c.store().get("probe.n").unwrap(), Value::Int(3), "the run went on");
     let st = db_state(&rig);
-    assert_eq!(st["var/probe.n"], PlainValue::Int(2), "{st:?}");
-    assert!(st.contains_key("script/probe/n"));
-    server.shutdown();
+    assert_eq!(st["var/probe.n"], PlainValue::Int(3), "{st:?}");
+    drop(s);
     rig.crash(c);
 }
 
-/// The coordinator closing its own watched connection (at a hang-up, here
-/// one made up by a second `set_poster`) is no hang-up of the next one: the
-/// old connection's watch fires late, and taken as the new one's hang-up it
-/// closed that one too, and so on (a reconnect loop, each connection with
-/// the full state, that filled the datalogger's queue).
+/// The owners' connections settle: no owner reconnects without a reason
+/// (a reconnect loop, each connection with the full state, once filled the
+/// datalogger's queue).
 #[test]
-fn closing_its_own_connection_is_no_hang_up_of_the_next() {
+fn the_owners_connections_settle() {
     let rig = Rig::new();
     let c = rig.coordinator();
-    let server = crate::coordinator::serve(&rig.dir.path().join("reactor"), &rig.id, c.clone()).unwrap();
-    c.set_poster(server.poster());
-    rig.run_for(2.0);
+    rig.start(&c, &[("probe", PROBE)]);
     let newest = |rig: &Rig| rig.ds.inspect(|b| b.sender_conns().into_iter().max().unwrap_or(0));
-    // The reactor's first connections (all its threads', not only the
-    // coordinator's) can come late on a loaded machine: wait until they
-    // stay put (a reconnect loop never does).
-    let until = Instant::now() + Duration::from_secs(10);
-    let (mut last, mut quiet) = (newest(&rig), 0);
-    while quiet < 10 {
-        rig.run_for(0.1);
-        std::thread::sleep(Duration::from_millis(20));
-        let now = newest(&rig);
-        if now == last && now > 0 { quiet += 1 } else { (last, quiet) = (now, 0) }
-        assert!(Instant::now() < until, "the connections never settled: {last}");
+    rig.run_for(2.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let before = newest(&rig);
+    for _ in 0..50 {
+        rig.run_for(1.0);
     }
-    for _ in 0..5 {
-        let before = newest(&rig);
-        c.set_poster(server.poster());
-        for _ in 0..10 {
-            rig.run_for(0.1);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let after = newest(&rig);
-        assert!(after - before <= 3, "connections {before} -> {after}: a reconnect loop");
-    }
-    server.shutdown();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(newest(&rig), before, "an owner reconnected");
     rig.crash(c);
 }
 
 /// Only `every` timers are keyed (`run/timer/<script>/<handler>`; a
-/// runtime `after` is not). The key goes when its script is switched off:
-/// on the datalogger's board and, after the next commit, in the stored
-/// state.
+/// runtime `after` is not). The key goes when its script is switched off
+/// (its thread sends it as null).
 #[test]
 fn a_timers_key_is_removed_with_its_script() {
     const ONCE: &str = r#"
@@ -300,13 +345,11 @@ fn fire(info) { }
     let timers = |st: &BTreeMap<String, PlainValue>| -> Vec<String> {
         st.keys().filter(|k| k.starts_with("run/timer/once/")).cloned().collect()
     };
-    c.send_view();
     assert_eq!(timers(&live_state(&rig)), ["run/timer/once/tick"], "the after() is not keyed");
     assert_eq!(timers(&db_state(&rig)), ["run/timer/once/tick"]);
     rig.run_for(30.0);
     rig.drive(|| c.deactivate_script("once").unwrap());
     rig.run_for(1.0);
-    c.send_view();
     assert_eq!(timers(&live_state(&rig)), Vec::<String>::new());
     assert_eq!(timers(&db_state(&rig)), Vec::<String>::new());
 }

@@ -13,8 +13,8 @@ fn rows(rig: &Rig, names: &[&str]) -> Vec<ScriptRow> {
     rig.library_rows(&specs)
 }
 
-fn join(rig: &Rig, c: &Coordinator, scripts: Vec<ScriptRow>) -> chibio_api::control::ControlResult<()> {
-    c.join(rig.join_request(scripts, &[]))
+fn join(rig: &Rig, c: &Reactor, scripts: Vec<ScriptRow>) -> chibio_api::control::ControlResult<()> {
+    c.join(rig.join_request(scripts))
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn join_runs_the_checks_of_the_set() {
 }
 
 /// The first error of a refused join, as (script, message).
-fn refused(rig: &Rig, c: &Coordinator, scripts: Vec<ScriptRow>) -> (String, String) {
+fn refused(rig: &Rig, c: &Reactor, scripts: Vec<ScriptRow>) -> (String, String) {
     match join(rig, c, scripts) {
         Err(ControlError::Script { script, message }) => (script, message),
         r => panic!("{r:?}"),
@@ -69,15 +69,12 @@ fn join_reads_the_experiment_copy_and_refuses_an_altered_or_missing_file() {
     assert!(message.contains("reading"), "{message}");
     assert_eq!(c.lifecycle_state().unwrap().phase, LifecyclePhase::Idle);
 
-    // Files whose hash matches join, and the run configuration records
-    // their paths and hashes.
+    // Files whose hash matches join; `joined` records their hashes.
     rig.join_and_run(&c, vec![good[0].clone()], &[]);
-    let st = db_state(&rig);
     let thermostat = std::fs::read(copy.join("std/thermostat.rhai")).unwrap();
-    let m = |k: &str| PlainValue::from(k);
-    let PlainValue::Map(rc) = &st["run/config/thermostat"] else { panic!("{st:?}") };
-    assert_eq!(rc["path"], m("std/thermostat.rhai"));
-    assert_eq!(rc["sha256"], m(&chibio_store_read::sha256_hex(&thermostat)));
+    let recs = all_records(&rig, &c);
+    let joined = events(&recs, "joined");
+    assert_eq!(event_data(joined[0])["scripts"]["thermostat"], chibio_store_read::sha256_hex(&thermostat).as_str());
 }
 
 /// Scripts never travel over the command queue (user, 2026-12-15): the
@@ -94,11 +91,13 @@ fn no_command_queue_message_carries_script_text() {
     std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
     let rig = Rig::with_library(lib.path());
     let c = rig.coordinator();
-    let join = rig.join_request(rig.library_rows(&[("v", "lab/v.rhai")]), &["v"]);
+    let join = rig.join_request(rig.library_rows(&[("v", "lab/v.rhai")]));
     let generation = join.generation;
     let mut bytes = vec![("join (request)".to_string(), chibio_cq::codec::encode(&join).unwrap())];
     c.join(join).unwrap();
     c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+    rig.settle();
+    c.activate_script("v").unwrap();
     rig.run_for(150.0);
     bytes.push(("status".into(), chibio_cq::codec::encode(&c.status().unwrap()).unwrap()));
     rig.flush();
@@ -110,10 +109,12 @@ fn no_command_queue_message_carries_script_text() {
         }
     }
     rig.shutdown(c);
-    // The run configuration did travel: by path and hash.
+    // The run configuration did travel: by path and hash in the join, by
+    // hash in `joined`.
     let sha = chibio_store_read::sha256_hex(source.as_bytes());
     let has = |b: &[u8], s: &str| b.windows(s.len()).any(|w| w == s.as_bytes());
-    assert!(bytes.iter().any(|(k, b)| k == "stream" && has(b, &sha) && has(b, "lab/v.rhai")));
+    assert!(bytes.iter().any(|(k, b)| k == "join (request)" && has(b, &sha) && has(b, "lab/v.rhai")));
+    assert!(bytes.iter().any(|(k, b)| k == "stream" && has(b, &sha)));
     for (k, b) in bytes.iter() {
         assert!(!has(b, MARKER), "{k} carries the script's text");
     }

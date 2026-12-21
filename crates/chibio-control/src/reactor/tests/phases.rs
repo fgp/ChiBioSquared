@@ -91,7 +91,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
     let scripts = rig.scripts(&[("probe", PROBE)]);
 
     // A missing chunk.
-    let req = rig.join_request(scripts.clone(), &[]);
+    let req = rig.join_request(scripts.clone());
     let g = req.generation;
     c.join(req).unwrap();
     for i in (0..n).filter(|i| *i != 1) {
@@ -102,7 +102,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
     c.stop(&folder, g).unwrap();
 
     // A repeated chunk.
-    let req = rig.join_request(scripts, &[]);
+    let req = rig.join_request(scripts);
     let g = req.generation;
     c.join(req).unwrap();
     c.resume(chunk(g, 0)).unwrap();
@@ -127,11 +127,11 @@ fn messages_of_another_generation_are_refused() {
     let rig = Rig::new();
     let c = rig.coordinator();
     let folder = rig.exp.folder.clone();
-    let old = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["probe"]);
+    let old = rig.join_request(rig.scripts(&[("probe", PROBE)]));
     let g_old = old.generation;
     c.join(old).unwrap();
     c.stop(&folder, g_old).unwrap();
-    let new = rig.join_request(rig.scripts(&[("probe", PROBE)]), &["probe"]);
+    let new = rig.join_request(rig.scripts(&[("probe", PROBE)]));
     let g = new.generation;
     c.join(new).unwrap();
     let stale = |e: ControlResult<()>| assert!(matches!(e, Err(ControlError::InvalidState { .. })), "{e:?}");
@@ -146,7 +146,7 @@ fn messages_of_another_generation_are_refused() {
     stale(c.stop(&folder, g_old));
     assert!(running(&c));
     // `join` and `resume` are refused while running.
-    assert!(matches!(c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]), &[])), Err(ControlError::InvalidState { .. })));
+    assert!(matches!(c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]))), Err(ControlError::InvalidState { .. })));
     stale(c.resume(ResumeChunk { experiment: folder.clone(), generation: g, index: 0, entries: vec![Entry::set("var/probe.n", 7)] }));
     rig.leave(&c);
 }
@@ -211,7 +211,7 @@ fn a_deactivation_sends_the_reset_fields_and_outputs() {
     assert_eq!(st["var/o.kept"], PlainValue::Float(5.0));
     assert_eq!(st["script/o/x"], PlainValue::Int(0));
     assert_eq!(st["script/o/y"], PlainValue::Int(4));
-    assert!(!st.contains_key("run/active/o"));
+    assert_eq!(st["run/active/o"], PlainValue::Int(0), "run/active = false (review M6)");
     rig.crash(c);
 }
 
@@ -226,12 +226,12 @@ fn a_resume_restores_no_status_key() {
     rig.crash(c);
     let c = rig.coordinator();
     rig.resume_with(&c, 3000, |st| {
-        st.insert("status/join_error".into(), PlainValue::from("bogus"));
+        st.insert("status/paused".into(), PlainValue::from("bogus"));
         st.insert("status/alerts".into(), PlainValue::Array(vec![PlainValue::from("bogus")]));
     });
     rig.settle();
     let st = db_state(&rig);
-    assert!(!st.contains_key("status/join_error"), "{st:?}");
+    assert!(!st.contains_key("status/paused"), "{st:?}");
     assert!(!c.status().unwrap().alerts.iter().any(|a| a == "bogus"));
     rig.crash(c);
 }
@@ -264,7 +264,7 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     assert!(matches!(err("script/probe/n", PlainValue::from("text")), ControlError::InvalidArgument { .. }));
     rig.leave(&c);
     // `loaded`: refused; `idle`: variables only.
-    let g = rig.join_request(rig.scripts(&[("probe", PROBE)]), &[]);
+    let g = rig.join_request(rig.scripts(&[("probe", PROBE)]));
     c.join(g).unwrap();
     assert!(matches!(err("var/probe.n", PlainValue::Int(1)), ControlError::InvalidState { .. }));
 }
@@ -313,7 +313,8 @@ fn a_resume_takes_the_time_base_row_it_is_given() {
     let mut state = db_state(&rig);
     state.retain(|k, _| !k.starts_with("status/"));
     let boot = rig.clock.boot_ns() as f64 / 1e9;
-    resume_stored_at(&c, rig.exp.clone(), state, 3000, (5000.0 - boot, 1));
+    let scripts = rig.run_scripts.lock().unwrap().values().cloned().collect();
+    resume_stored_at(&c, rig.exp.clone(), scripts, state, 3000, (5000.0 - boot, 1));
     rig.settle();
     let st = c.status().unwrap();
     assert!((st.t_exp.unwrap() - 5000.0).abs() < 1.0, "{:?}", st.t_exp);

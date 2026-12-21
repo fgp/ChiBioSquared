@@ -16,25 +16,25 @@ fn tick(info) {
 }
 "#;
 
-fn n(c: &Coordinator) -> i64 {
+fn n(c: &Reactor) -> i64 {
     c.store().get("probe.n").unwrap().as_f64().unwrap() as i64
 }
 
-fn k(c: &Coordinator) -> i64 {
+fn k(c: &Reactor) -> i64 {
     c.store().get("counter.k").unwrap().as_f64().unwrap() as i64
 }
 
-fn state_of(c: &Coordinator, name: &str) -> Option<ScriptState> {
+fn state_of(c: &Reactor, name: &str) -> Option<ScriptState> {
     c.status().unwrap().scripts.into_iter().find(|s| s.name == name).map(|s| s.state)
 }
 
 /// The run the coordinator is in: (experiment, generation).
-fn run_of(c: &Coordinator) -> (String, u64) {
+fn run_of(c: &Reactor) -> (String, u64) {
     let l = c.lifecycle_state().unwrap();
     (l.experiment.unwrap(), l.generation.unwrap())
 }
 
-fn add(c: &Coordinator, row: ScriptRow) -> Result<(), ControlError> {
+fn add(c: &Reactor, row: ScriptRow) -> Result<(), ControlError> {
     let (e, g) = run_of(c);
     c.add_script(&e, g, row)
 }
@@ -42,8 +42,8 @@ fn add(c: &Coordinator, row: ScriptRow) -> Result<(), ControlError> {
 /// Added while `probe` runs: `probe` goes on exactly on its schedule (no
 /// run more or less, still on, still owning nothing new), the new script is
 /// there, off, with its variables at their defaults; switched on, it runs and
-/// sees `probe`'s variables. The change is in the run configuration
-/// (`run/config/counter`) and recorded (`script_added`).
+/// sees `probe`'s variables. Its keys are stored (its thread sends them)
+/// and the addition is recorded (`script_added`).
 #[test]
 fn adding_a_script_while_others_run_does_not_disturb_them() {
     let rig = Rig::new();
@@ -74,10 +74,8 @@ fn adding_a_script_while_others_run_does_not_disturb_them() {
     assert_eq!(n(&c), 5);
 
     let st = db_state(&rig);
-    let PlainValue::Map(m) = &st["run/config/counter"] else { panic!("{st:?}") };
-    assert_eq!(m.get("path"), Some(&PlainValue::String(row.path.clone())));
-    assert_eq!(m.get("sha256"), Some(&PlainValue::String(row.sha256.clone())));
-    assert!(st.contains_key("run/config/probe"));
+    assert_eq!(st.get("run/active/counter"), Some(&PlainValue::Int(1)), "{st:?}");
+    assert_eq!(st.get("var/counter.k"), Some(&PlainValue::Int(3)), "{st:?}");
     let recs = all_records(&rig, &c);
     let added = events(&recs, "script_added");
     assert_eq!(added.len(), 1);
@@ -87,8 +85,8 @@ fn adding_a_script_while_others_run_does_not_disturb_them() {
     assert_eq!(events(&recs, "script_activated").len(), 2);
 }
 
-/// An added script is part of the run configuration: a crash and the
-/// resume bring it back, switched on as it was, with its state; added and
+/// An added script is part of the run (the manager keeps its row and
+/// joins with it at a resume): a crash and the resume bring it back, switched on as it was, with its state; added and
 /// left off, it comes back off.
 #[test]
 fn an_added_script_survives_a_crash() {
@@ -98,11 +96,11 @@ fn an_added_script_survives_a_crash() {
     let rows = rig.scripts(&[("counter", COUNTER), ("light", "declare_variable(\"x\", #{ defaultvalue: 0 });")]);
     add(&c, rows[0].clone()).unwrap();
     add(&c, rows[1].clone()).unwrap();
+    rig.added(&rows[0]);
+    rig.added(&rows[1]);
     c.activate_script("counter").unwrap();
     rig.run_for(65.0);
     assert_eq!(k(&c), 3);
-    // (A commit checkpoint with the active set: the coordinator's own,
-    // within a few seconds.)
     rig.run_for(5.0);
     rig.flush();
     rig.crash(c);
@@ -129,7 +127,7 @@ fn an_added_script_survives_a_crash() {
 
 /// A script whose `needs` are not attached, a name attached already, an
 /// `own()` of an unknown variable, an altered file: refused, and nothing
-/// changes (no slot, no variables, no `run/config` key); the running
+/// changes (no slot, no variables, no keys); the running
 /// script goes on.
 #[test]
 fn bad_additions_are_refused_without_side_effects() {
@@ -168,8 +166,8 @@ fn bad_additions_are_refused_without_side_effects() {
         assert!(c.store().get(v).is_err(), "{v} declared");
     }
     let st = db_state(&rig);
-    let configs: Vec<&String> = st.keys().filter(|k| k.starts_with("run/config/")).collect();
-    assert_eq!(configs, vec!["run/config/probe"]);
+    let actives: Vec<&String> = st.keys().filter(|k| k.starts_with("run/active/")).collect();
+    assert_eq!(actives, vec!["run/active/probe"]);
     // With what it needs attached, it can be added.
     let absent = rig.scripts(&[("absent", "declare_variable(\"w\", #{ defaultvalue: 0 });")]).remove(0);
     add(&c, absent).unwrap();
@@ -186,7 +184,7 @@ fn only_a_running_reactor_takes_a_script() {
     // Idle.
     assert!(matches!(c.add_script(&rig.exp.folder, 1, row.clone()), Err(ControlError::InvalidState { .. })));
     // Loaded.
-    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]), &[]);
+    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]));
     let generation = req.generation;
     c.join(req).unwrap();
     assert!(matches!(

@@ -141,7 +141,7 @@ impl Wrap {
         self.log.lock().unwrap().iter().map(|(_, s)| s.clone()).collect()
     }
 
-    fn coordinator(&self, r: usize) -> Arc<chibio_control::coordinator::Coordinator> {
+    fn coordinator(&self, r: usize) -> Arc<chibio_control::reactor::Reactor> {
         self.inner.coordinator(r).clone()
     }
 
