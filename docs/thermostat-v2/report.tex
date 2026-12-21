@@ -531,41 +531,60 @@ nominal ml/min; the controller asks for $r^\ast$ plus what brings the OD back to
 target over \texttt{horizon} cycles, and publishes the rates it expects to ask for in
 the next \texttt{plan\_cycles} cycles.
 
-\subsection{Results}
-The whole loop in the simulator (OD, chemostat, turbidostat, Kalman thermostat), a
-culture doubling in \SI{20}{min}, the device-like pump, medium at \SI{29}{\celsius},
-heater lag \SI{40}{s}, ramp $N = 4$; \SI{6}{h}, measured from the first hour on. The OD
-is compared with its target, \SI{10}{min} after each change on.
+\subsection{How much does a lookahead of $k$ cycles buy?}
+\label{sec:lookahead}
+The lookahead is \texttt{plan\_cycles}: the turbidostat publishes the doses of the next
+$k$ cycles, and the thermostat reads from them the rate one learnt heater lag ahead.
+$k = 0$ is no plan at all (the thermostat extrapolates the chemostat's ramp). Six seeds
+of \SI{4}{h}, measured from the second hour on; culture doubling in \SI{20}{min},
+device-like pump, medium at \SI{29}{\celsius}, heater lag \SI{40}{s}, cycle
+\SI{1}{min}, ramp $N = 4$. 1-minute means, \si{\celsius}:
 
 \begin{center}\small
-\begin{tabular}{llcccc}
+\begin{tabular}{lcccccc}
 \toprule
-& & \multicolumn{2}{c}{$T$, 1-min mean (\si{\celsius})} & \multicolumn{2}{c}{OD}\\
-\cmidrule(lr){3-4}\cmidrule(lr){5-6}
-scenario & turbidostat & rms & worst & rms & worst\\
+& & $k = 0$ & $k = 1$ & $k = 2$ & $k = 3$ & $k = 5$\\
 \midrule
-steady & legacy PI & 0.092 & 0.27 & 0.061 & 0.145\\
-steady & Kalman, no plan & 0.090 & 0.26 & 0.010 & 0.032\\
-steady & Kalman, plan 1--5 & 0.091 & 0.26 & 0.010 & 0.032\\
+steady & rms & 0.084 & 0.084 & 0.084 & 0.084 & 0.084\\
+       & worst & 0.25 & 0.25 & 0.25 & 0.25 & 0.25\\
 \midrule
-OD target step & legacy PI & 0.094 & 0.27 & 0.063 & 0.145\\
-OD target step & Kalman, no plan & 0.087 & 0.26 & 0.010 & 0.050\\
-OD target step & Kalman, plan 3 & 0.087 & 0.26 & 0.010 & 0.050\\
-\midrule
-step, lag \SI{85}{s} & legacy PI & 0.091 & 0.32 & 0.065 & 0.152\\
-step, lag \SI{85}{s} & Kalman, plan 3 & 0.095 & 0.27 & 0.010 & 0.051\\
+zigzag & rms & 0.109 & 0.097 & 0.098 & 0.103 & 0.102\\
+       & worst & 0.46 & 0.42 & 0.47 & 0.43 & 0.41\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The OD is held six times closer (rms 0.061 $\to$ \SI{0.010}{OD}), and the long-lag case
-is the only one where the temperature improves much (worst 0.32 $\to$
-\SI{0.27}{\celsius}). \emph{The planning length makes no difference} (identical to two
-decimals for 1, 3 and 5 cycles; a test asserts that the plan really is published, so
-this is not a plumbing failure). The reason is that the planning controller doses a
-little every cycle instead of in bursts: with the dosing already smooth, there is
-nothing left for the thermostat to anticipate. Planning earns its keep on the OD side,
-not the temperature side.
+\emph{Without a zigzag, no lookahead buys anything} --- the figures are identical to
+three decimals for every $k$. A planning turbidostat doses a little every cycle instead
+of in bursts, so there is nothing left to anticipate. (A test asserts that the plan
+really is published, so this is not a plumbing failure.) What the planning turbidostat
+does earn there is on the OD side: it holds the OD six times closer than the legacy PI
+(rms 0.061 $\to$ \SI{0.010}{OD}, worst 0.145 $\to$ \SI{0.032}{OD}).
+
+\emph{While zigzagging, the first cycle buys about a tenth of the rms} (0.109 $\to$
+\SI{0.097}{\celsius}) and the rest buy nothing: $k = 2, 3, 5$ are the same as $k = 1$
+within the seed noise, and the worst case does not move at all. That is not a
+disappointment but a consequence of the control law: it reads the plan at exactly one
+heater lag ahead, so it can use at most $\lceil \tau_h / c \rceil$ cycles of it --- one,
+for a \SI{40}{s} lag and a \SI{1}{min} cycle. A lag of \SI{85}{s} would use two. Buying
+more lookahead than that is buying information the controller never reads.
+
+\subsection{Is the point-sample the right strategy for a given $k$?}
+Using the plan at one point is not obviously the best use of it, so the obvious
+candidate for a better strategy is one that spends the extra cycles pre-charging the
+vial before a demand it can see coming --- which only helps if the heater would
+otherwise run out of authority. It does not: over the same runs the duty peaks at 0.45
+in steady operation and 0.81 while zigzagging, and reaches its limit in \emph{0.0\,\%}
+of the samples. There is no saturation to anticipate.
+
+Nor is the point-sample a crude approximation. For the first-order heater lag, cancelling
+a cooling rate $c(t)$ needs a duty $u = [c(t) + \tau_h\,\dot c(t)]/(A\eta)$, and
+$c(t) + \tau_h \dot c(t)$ is the first-order expansion of $c(t + \tau_h)$: sampling the
+plan one lag ahead \emph{is} the inverse of the lag, exactly for a piecewise-linear ramp
+and well-behaved at a step, where the derivative form is not. With a first-order plant
+and no saturation, there is nothing in the plan beyond that one point for the controller
+to exploit. A strategy that used more of it would have to model something this plant
+does not have.
 
 \subsection{How far from the physically ideal controller}
 \label{sec:ideal}
@@ -603,6 +622,16 @@ Two things follow.
 halves it again (\SI{0.06}{\celsius}). So the instantaneous deviation is set by the dose
 size and the medium temperature, not by the controller, and no control law can go below
 it.
+
+\emph{How close to the bound, and what is the gap made of?} Half the largest dose step is
+\SI{0.17}{\celsius} in steady operation and \SI{0.26}{\celsius} while zigzagging (the
+zigzag's dilution doses are larger). The loop reaches 0.25 and 0.41--\SI{0.46}{\celsius}
+worst 1-minute mean: a factor 1.5 to 1.7 above the bound. The gap is accounted for
+without any appeal to the control law. The pump's scatter makes a fraction of each dose
+unpredictable --- 15\,\% of a \SI{0.52}{\celsius} dilution step is
+\SI{0.08}{\celsius} that no feed-forward can place --- and the IR noise adds the rest, as
+the ablation above separates them. Both are properties of the hardware, not of the
+controller, and both are invisible until after the dose they spoil.
 
 \emph{What is left is the pump, then the sensor.} Of the \SI{0.25}{\celsius} worst
 1-minute mean on the device-like plant, the IR noise accounts for 0.25 $\to$ 0.19 and
@@ -642,43 +671,41 @@ I2C traffic for a third of the rms and no better worst case is a poor trade, so 
 period stays at legacy's \SI{30}{s}; \SI{15}{s} would be the one to try if the average
 mattered more than the bus.
 
-\subsection{Does the zigzag still earn its keep?}
-The zigzag exists to measure the growth rate: it swings the OD across a band and fits
-the rise. It does that by lying to the turbidostat, setting the target
-$\texttt{target}+\texttt{width}+0.15$ while growing (so high that nothing is pumped) and
-$\texttt{target}-1.5\,\texttt{width}$ while diluting (so low that the sluggish PI
-overshoots the band). Both numbers are workarounds for a controller that cannot plan.
-
-The Kalman turbidostat estimates $\mu$ anyway, every cycle, as part of its filter.
-Three seeds of \SI{4}{h}, measured from the second hour on, against the simulator's
-true rate at that OD and temperature:
+\subsection{What the zigzag costs the temperature}
+\label{sec:zigzag}
+The zigzag's swings are dilution bursts, and bursts are what costs temperature, because
+they make the doses --- and so the step each one causes --- several times larger than a
+steady turbidostat's. Three seeds of \SI{4}{h}:
 
 \begin{center}\small
-\begin{tabular}{lccccc}
+\begin{tabular}{lccc}
 \toprule
-& \multicolumn{2}{c}{growth error (1/h)} & & \multicolumn{2}{c}{$T$, 1-min mean}\\
-\cmidrule(lr){2-3}\cmidrule(lr){5-6}
-loop & filter & zigzag & OD range & rms & worst\\
+loop & OD range & $T$ rms & $T$ worst\\
 \midrule
-legacy turbidostat + zigzag & -- & 0.07 & 0.44--0.58 & 0.092 & 0.34\\
-Kalman turbidostat + zigzag & 0.03 & 0.04 & 0.43--0.58 & 0.102 & 0.36\\
-Kalman turbidostat alone & 0.06 & -- & 0.47--0.52 & 0.085 & 0.25\\
+legacy turbidostat + zigzag & 0.44--0.58 & 0.092 & 0.34\\
+Kalman turbidostat + zigzag & 0.43--0.58 & 0.102 & 0.36\\
+Kalman turbidostat, no zigzag & 0.47--0.52 & 0.085 & 0.25\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Without any zigzag the filter estimates the growth rate about as well as the zigzag does
-(0.06 against \SI{0.07}{\per\hour}, on a true rate of about \SI{1.8}{\per\hour}), while
-holding the OD in a third of the range and the temperature noticeably better (worst 0.25
-against \SI{0.34}{\celsius}): the zigzag's swings are themselves dilution bursts, and
-bursts are what costs temperature. Run together, the swings do sharpen the filter
-(0.06 $\to$ \SI{0.03}{\per\hour}), because they excite $\mu$ and $\kappa$ apart.
+So a zigzag costs about \SI{0.09}{\celsius} of worst-case 1-minute mean, and the
+planning turbidostat does not recover it: its plan forecasts what it will \emph{request},
+and with a legacy zigzag the switch is a decision the turbidostat learns of only once the
+OD has crossed the band. The planning zigzag (\texttt{kf\_zigzag.rhai}) closes that gap:
+it keeps legacy's phases, switched by the OD crossing, but publishes in
+\texttt{turbidostat.od\_plan} the targets the coming cycles will see, predicted from the
+turbidostat's own estimates. That is what makes the $k = 1$ gain in
+section~\ref{sec:lookahead} possible at all.
 
-So the zigzag need not be rebuilt around plans: with an estimating turbidostat it is no
-longer needed to measure growth, and becomes a choice between a sharper growth figure
-and a steadier culture. In steady operation $\mu$ and $\kappa$ are only weakly
-separable, which is why the filter alone is the worse of the two; an occasional zigzag,
-or any other deliberate disturbance, is what separates them.
+The filter is otherwise robust to what breaks estimators: a \SI{10}{min} burst of bad OD
+readings moves the OD by \SI{0.005}{OD} more than an undisturbed run and raises the
+largest dose from 2.8 to \SI{3.5}{\milli\litre\per\minute} (it does not dump medium on
+an artefact), and a pump that suddenly weakens by a third is compensated within the hour
+with the OD held throughout. Its growth figure, though, is only as good as the last
+growth phase: halve the true rate mid-run and it reports one \SI{0.44}{\per\hour} too
+high, absorbing the change into the pump's strength, while holding the OD to
+\SI{0.010}{OD}.
 
 \subsection{Randomized plants}
 Each run draws its own heater lag (10--\SI{90}{s}), pump flow (0.8--\SI{2.0}{\milli\
@@ -709,11 +736,15 @@ predicts, since both enlarge the per-dose step.
 \item The planning turbidostat replaces legacy's \texttt{RegulateOD}, a larger departure
   than the ramp, and is so far a prototype beside the standard script, not a
   replacement for it.
-\item Whether to keep the zigzag at all, now that the filter measures growth without
-  it. If it is kept, it should state its intent (an \texttt{od\_plan} of the targets it
-  will ask for) rather than lie about the target, and trade a small, bounded excursion
-  past its bounds against revising a plan. Not implemented; the comparison above
-  suggests the simpler answer is to run it only when the growth figure must be sharp.
+\item The zigzag should state its intent (an \texttt{od\_plan} of the targets it will
+  ask for) rather than lie about the target, so that the thermostat can heat into each
+  dilution phase, and should trade a small, bounded excursion past its bounds against
+  revising a plan. Not implemented. How often it must run is an experimental question:
+  between zigzags the growth figure is only as good as the pump's assumed strength
+  (section~\ref{sec:zigzag}).
+\item The turbidostat could report how much to trust its growth figure (the filter's own
+  variance for $\mu$ grows between excitations), so that a stale number does not look
+  like a fresh one.
 \item Robustness of the OD filter against artefacts (bubbles, a stirring change) and
   against a growth rate that changes abruptly (lag phase, diauxie) is untested.
 \end{itemize}

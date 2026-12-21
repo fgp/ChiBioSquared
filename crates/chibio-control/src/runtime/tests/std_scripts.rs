@@ -1099,6 +1099,7 @@ fn rms(v: &[f64]) -> f64 {
 const NO_EVENTS: &dyn Fn(&Sim, f64) = &|_, _| {};
 
 const KF_TURBIDOSTAT: &str = include_str!("thermostat_variants/kf_turbidostat.rhai");
+const KF_ZIGZAG: &str = include_str!("thermostat_variants/kf_zigzag.rhai");
 
 /// One row of a full-loop run (OD, chemostat, turbidostat, thermostat).
 #[derive(Clone, Debug)]
@@ -1113,6 +1114,8 @@ struct LoopRow {
     growth: f64,
     /// the zigzag's growth estimate, 1/h (NaN without a zigzag)
     zig_growth: f64,
+    /// the heater duty
+    duty: f64,
 }
 
 /// The whole loop in the simulator: the OD script measures, a turbidostat (`turbi`:
@@ -1122,7 +1125,13 @@ struct LoopRow {
 /// simulator; the OD is calibrated by hand (as the testkit's preamble does) so that the
 /// run starts at once.
 #[allow(clippy::too_many_arguments)]
-fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
+fn loop_run_zig(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
+    loop_run_at(zigzag, thermo, turbi, plan, smoothing, physics, seed, od0, target, secs, &|_, _| {})
+}
+
+/// As `loop_run_zig`, but `at(sim, t)` may disturb the plant as the run goes on.
+#[allow(clippy::too_many_arguments)]
+fn loop_run_at(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64, at: &dyn Fn(&Sim, f64)) -> Vec<LoopRow> {
     // Calibrate on the medium (as in the lab), then inoculate: a growing culture drifts
     // too fast for the calibration.
     let s = sim(physics, 0.0, seed);
@@ -1133,8 +1142,8 @@ fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i
         ("od".to_string(), OD.to_string()),
         ("turbidostat".to_string(), turbi.to_string()),
     ];
-    if zigzag {
-        v.push(("zigzag".to_string(), ZIGZAG.to_string()));
+    if let Some(z) = zigzag {
+        v.push(("zigzag".to_string(), z.to_string()));
     }
     s.host.load(&v).unwrap();
     s.host.start(StartOptions::default()).unwrap();
@@ -1167,7 +1176,7 @@ fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i
     );
     s.sim.set_od(Slot::M0, od0);
     s.host.activate("turbidostat").unwrap();
-    if zigzag {
+    if zigzag.is_some() {
         crate::adapters::testutil::api_write(&s.store, "zigzag.target", Value::Float(target(0.0))).unwrap();
         s.host.activate("zigzag").unwrap();
     }
@@ -1176,6 +1185,7 @@ fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i
     let mut tgt = target(0.0);
     let mut plans = 0usize;
     while t < secs {
+        at(&s, t);
         if target(t) != tgt {
             tgt = target(t);
             w("turbidostat.target", Value::Float(tgt));
@@ -1195,6 +1205,7 @@ fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i
             target: tgt,
             growth: s.store.get_f64("turbidostat.growth_rate").unwrap_or(f64::NAN),
             zig_growth: s.store.get_f64("zigzag.growth_rate").unwrap_or(f64::NAN),
+            duty: s.f("hw.heater.duty"),
         });
     }
     s.assert_healthy();
@@ -1206,7 +1217,7 @@ fn loop_run_zig(zigzag: bool, thermo: &str, turbi: &str, plan: i64, smoothing: i
 
 #[allow(clippy::too_many_arguments)]
 fn loop_run_with(thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64) -> Vec<LoopRow> {
-    loop_run_zig(false, thermo, turbi, plan, smoothing, physics, seed, od0, target, secs)
+    loop_run_zig(None, thermo, turbi, plan, smoothing, physics, seed, od0, target, secs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1219,6 +1230,103 @@ fn loop_run(turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed
 fn true_growth(phys: &PhysicsParams, od: f64, temp_c: f64) -> f64 {
     let f_temp = (1.0 - ((temp_c - phys.t_opt_c) / phys.t_width_c).powi(2)).max(0.0);
     phys.mu_max_per_h * f_temp * (1.0 - od / phys.carrying_capacity_od)
+}
+
+/// The Kalman turbidostat's filter against the things that break estimators: a burst of
+/// bad OD readings, a growth rate that changes abruptly (a temperature shift, a
+/// substrate running out) and a pump that suddenly delivers differently (a tube
+/// re-seated). It must not dump medium on an artefact, and must find the new truth.
+/// `cargo test --release -p chibio-control --lib -- filter_robustness --ignored --nocapture`
+#[test]
+#[ignore]
+fn filter_robustness() {
+    let h = 3600.0;
+    let steady = |_: f64| 0.5;
+    let phys = PhysicsParams { mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0, ..dosing_physics(40.0) };
+    // At 2 h: noisy readings for 10 min / the growth rate halves / the pump weakens by a third.
+    let noisy: &dyn Fn(&Sim, f64) = &|s, t| {
+        if (2.0 * 3600.0..2.0 * 3600.0 + 600.0).contains(&t) {
+            s.sim.set_physics(Slot::M0, |p| p.count_noise_rel = 0.08);
+        } else if t >= 2.0 * 3600.0 + 600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.count_noise_rel = 0.003);
+        }
+    };
+    let slower: &dyn Fn(&Sim, f64) = &|s, t| {
+        if t >= 2.0 * 3600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.mu_max_per_h = 60.0 * std::f64::consts::LN_2 / 40.0);
+        }
+    };
+    let weaker: &dyn Fn(&Sim, f64) = &|s, t| {
+        if t >= 2.0 * 3600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.7);
+        }
+    };
+    let none: &dyn Fn(&Sim, f64) = &|_, _| {};
+    // Each case: the hook, and the plant's mu_max after it (only `growth halves` changes it).
+    for (name, at, mu_after) in [
+        ("undisturbed", none, phys.mu_max_per_h),
+        ("bad OD readings (10 min)", noisy, phys.mu_max_per_h),
+        ("growth halves", slower, 60.0 * std::f64::consts::LN_2 / 40.0),
+        ("pump weakens by a third", weaker, phys.mu_max_per_h),
+    ] {
+        let rows = loop_run_at(None, THERMOSTAT, KF_TURBIDOSTAT, 3, 4, phys.clone(), 21, 0.3, &steady, 4.0 * h, at);
+        // After the disturbance: has the OD come back, and the growth estimate?
+        let after: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 3.0 * h).collect();
+        let during: Vec<&LoopRow> = rows.iter().filter(|r| (2.0 * h..3.0 * h).contains(&r.t)).collect();
+        let od_worst = |v: &[&LoopRow]| v.iter().fold(0.0f64, |m, r| m.max((r.od - r.target).abs()));
+        let dose_most = |v: &[&LoopRow]| v.iter().fold(0.0f64, |m, r| m.max(r.dosed));
+        let truth = |r: &LoopRow| {
+            let f_temp = (1.0 - ((r.temp - phys.t_opt_c) / phys.t_width_c).powi(2)).max(0.0);
+            mu_after * f_temp * (1.0 - r.od / phys.carrying_capacity_od)
+        };
+        let gerr: Vec<f64> = after.iter().filter(|r| r.growth.is_finite() && r.growth > 0.0).map(|r| r.growth - truth(r)).collect();
+        eprintln!(
+            "{name}: during: OD worst {:.3}, most dosed {:.1} ml/min; after: OD worst {:.3}, growth err {:+.2}",
+            od_worst(&during), dose_most(&during), od_worst(&after),
+            if gerr.is_empty() { f64::NAN } else { gerr.iter().sum::<f64>() / gerr.len() as f64 }
+        );
+    }
+}
+
+/// The research question: how much does each cycle of lookahead buy, in steady
+/// operation and while zigzagging, and how close does it get to what physics allows?
+/// The lookahead k is `plan_cycles`: the turbidostat publishes the doses of the next k
+/// cycles, the thermostat reads the rate one learnt heater lag ahead from them. k = 0
+/// is no plan at all (the thermostat extrapolates the chemostat's ramp, as before).
+/// `cargo test --release -p chibio-control --lib -- lookahead_sweep --ignored --nocapture`
+#[test]
+#[ignore]
+fn lookahead_sweep() {
+    let h = 3600.0;
+    let steady = |_: f64| 0.5;
+    let phys = PhysicsParams { mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0, ..dosing_physics(40.0) };
+    let seeds = [21u64, 22, 23, 24, 25, 26];
+    for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
+        for k in [0i64, 1, 2, 3, 5] {
+            let (mut means, mut steps, mut duties) = (Vec::new(), Vec::new(), Vec::new());
+            for seed in seeds {
+                let rows = loop_run_zig(zig, THERMOSTAT, KF_TURBIDOSTAT, k, 4, phys.clone(), seed, 0.3, &steady, 4.0 * h);
+                let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
+                means.extend(late.chunks(6).map(|c| c.iter().map(|x| x.temp - 37.0).sum::<f64>() / c.len() as f64));
+                duties.extend(late.iter().map(|r| r.duty));
+                // The step each cycle's dose makes: what the ideal controller halves.
+                for r in &late {
+                    if r.dosed > 0.0 {
+                        let delivered = r.dosed * phys.pump_flow_ml_s[0] / 4.0;
+                        steps.push(delivered / phys.volume_ml * (37.0 - phys.medium_c.unwrap_or(37.0)));
+                    }
+                }
+            }
+            let worst = means.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let step_max = steps.iter().fold(0.0f64, |m, x| m.max(*x));
+            let sat = 100.0 * duties.iter().filter(|d| **d > 0.99).count() as f64 / duties.len().max(1) as f64;
+            let dmax = duties.iter().fold(0.0f64, |m, x| m.max(*x));
+            eprintln!(
+                "{mode} k={k}: T rms {:.3} worst {worst:.2}; bound (largest dose step / 2) {:.2}; duty max {dmax:.2}, at the limit {sat:.1}% of the time",
+                rms(&means), step_max / 2.0
+            );
+        }
+    }
 }
 
 /// The whole loop on randomized plants: each run draws its own heater lag, pump flow,
@@ -1246,7 +1354,7 @@ fn randomized_plants() {
             mu_max_per_h: 60.0 * std::f64::consts::LN_2 / u(15.0, 60.0),
             ..dosing_physics(40.0)
         };
-        let rows = loop_run_zig(false, THERMOSTAT, KF_TURBIDOSTAT, 3, 4, phys.clone(), 100 + i, 0.3, &steady, 4.0 * 3600.0);
+        let rows = loop_run_zig(None, THERMOSTAT, KF_TURBIDOSTAT, 3, 4, phys.clone(), 100 + i, 0.3, &steady, 4.0 * 3600.0);
         let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * 3600.0).collect();
         let means: Vec<f64> = late.chunks(6).map(|c| c.iter().map(|x| x.temp - 37.0).sum::<f64>() / c.len() as f64).collect();
         let w = means.iter().fold(0.0f64, |m, x| m.max(x.abs()));
@@ -1294,7 +1402,7 @@ fn growth_estimate_with_and_without_a_zigzag() {
         for seed in [21u64, 22, 23] {
             // The legacy turbidostat publishes no plan.
             let plan = if std::ptr::eq(turbi, TURBIDOSTAT) { 0 } else { 3 };
-            let rows = loop_run_zig(zig, THERMOSTAT, turbi, plan, 4, phys.clone(), seed, 0.3, &steady, 4.0 * h);
+            let rows = loop_run_zig(if zig { Some(ZIGZAG) } else { None }, THERMOSTAT, turbi, plan, 4, phys.clone(), seed, 0.3, &steady, 4.0 * h);
             let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
             for r in &late {
                 let truth = true_growth(&phys, r.od, r.temp);

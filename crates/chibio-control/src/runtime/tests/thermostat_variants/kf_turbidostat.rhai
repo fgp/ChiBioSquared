@@ -37,6 +37,11 @@ declare_variable("horizon", #{ direction: "input", defaultvalue: 3.0, min: 1.0, 
                         description: "an OD off the target is brought back over this many cycles" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 3, min: 0, max: 10, label: "Planned cycles", group: "Regulation",
                         description: "how many cycles of coming rates to publish in chemostat.pump1_plan (0: none)" });
+// Written by whoever sets the target ahead of time (the planning zigzag): the OD targets
+// of the coming cycles. The planner doses against them, so a dilution phase announced
+// before it starts reaches chemostat.pump1_plan, and from there the thermostat.
+declare_variable("od_plan", #{ direction: "bidirectional", defaultvalue: "", label: "OD target plan", group: "Regulation",
+                        description: "the OD targets expected in the cycles after this one (comma-separated; empty: the target stays)" });
 declare_variable("growth_rate", #{ defaultvalue: 0.0, unit: "1/h", record: true, label: "Growth rate (estimated)", group: "Regulation", plot: "Growth", precision: 3 });
 declare_variable("flow_factor", #{ defaultvalue: 1.0, record: true, label: "Pump factor (estimated)", group: "Regulation", precision: 3,
                         description: "the medium really delivered per nominal ml" });
@@ -116,13 +121,27 @@ fn handle_regulate(info) {
     // The plan: the same law applied to the estimate rolled forward, with the rate just
     // asked for taking effect (the chemostat's ramp is not modelled here; it only
     // smooths what we ask for).
+    // The targets of the coming cycles, if somebody announced them.
+    let targets = [];
+    let announced = turbidostat.od_plan;     // a copy: a method call on the variable writes it back
+    if announced != "" {
+        try {
+            for t in announced.split(",") {
+                let v = parse_float(t);
+                if v > 0.0 { targets.push(v); }
+            }
+        } catch (e) {
+            targets = [];                    // not a list of numbers: as if there were none
+        }
+    }
     let plan = [];
     let l = x[0];
     let n = turbidostat.plan_cycles;
     let r = rate;
     for i in 0..n {
         l += x[1] * chemostat.cycle / 60.0 - x[2] * r * chemostat.cycle / turbidostat.volume;
-        let e = l - turbidostat.target.ln();
+        let tgt = if i < targets.len() { targets[i] } else if targets.len() > 0 { targets[targets.len() - 1] } else { turbidostat.target };
+        let e = l - tgt.ln();
         r = clamp(x[1] * turbidostat.volume / (60.0 * x[2]) + e * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle),
                   0.0, turbidostat.dose_limit / chemostat.cycle);
         plan.push(r);
