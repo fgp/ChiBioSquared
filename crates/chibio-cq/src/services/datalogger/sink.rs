@@ -836,3 +836,69 @@ impl Inner {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Waiting for a hang-up
+// ---------------------------------------------------------------------------
+
+/// The other half of the connection callback for an owner that waits for
+/// the datalogger's hang-up in its own `poll(2)` (docs/datasink.md 4,
+/// review B6): [`on_connect`](Self::on_connect) keeps a duplicate of each
+/// new connection's socket, [`fd`](Self::fd) is what to poll for
+/// `POLLRDHUP`, [`check`](Self::check) tells after the poll whether the
+/// peer went away (then call [`DataSink::hung_up`]). Lives on the owner's
+/// thread with its sink.
+#[derive(Clone, Default)]
+pub struct HangupWatch {
+    fd: Rc<RefCell<Option<OwnedFd>>>,
+}
+
+impl HangupWatch {
+    /// A watch without a connection yet.
+    pub fn new() -> HangupWatch {
+        HangupWatch::default()
+    }
+
+    /// The sink's connection callback: watches the new connection instead
+    /// of the old one.
+    pub fn on_connect(&self) -> impl Fn(BorrowedFd<'_>) + 'static {
+        let cell = self.fd.clone();
+        move |fd: BorrowedFd<'_>| {
+            *cell.borrow_mut() = fd.try_clone_to_owned().ok();
+        }
+    }
+
+    /// The socket to poll for `POLLRDHUP` (`None`: no connection seen yet,
+    /// or the last one hung up).
+    pub fn fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.fd.borrow().as_ref().map(|f| f.as_raw_fd())
+    }
+
+    /// Whether the watched connection hung up (a poll that does not wait);
+    /// it is then no longer watched.
+    pub fn check(&self) -> bool {
+        let Some(fd) = self.fd() else { return false };
+        let mut p = libc::pollfd { fd, events: libc::POLLRDHUP, revents: 0 };
+        // SAFETY: one valid pollfd, no wait.
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        let gone = n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        if gone {
+            *self.fd.borrow_mut() = None;
+        }
+        gone
+    }
+}
+
+/// Waits up to `timeout` for a hang-up on `watch`'s connection (if any) or
+/// a read on any of `fds` (`POLLIN`), with `poll(2)`. Returns early on
+/// either; the caller then checks what happened.
+pub fn poll_wait(watch: Option<&HangupWatch>, fds: &[std::os::fd::RawFd], timeout: Duration) {
+    let mut set: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    if let Some(fd) = watch.and_then(HangupWatch::fd) {
+        set.push(libc::pollfd { fd, events: libc::POLLRDHUP, revents: 0 });
+    }
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: valid pollfds for the call's duration.
+    unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, ms) };
+}

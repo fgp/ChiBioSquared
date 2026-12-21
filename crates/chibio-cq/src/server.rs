@@ -235,17 +235,11 @@ struct Waker {
     stop: AtomicBool,
 }
 
-/// Run once when a watched fd hangs up.
-type OnHangup = Box<dyn FnOnce() + Send>;
-
 /// Work posted to a dispatcher from another thread ([`Poster`]).
 enum Job {
     /// Read every connection, the waiting ones included, to its current
     /// end (a [`Drain`] of all), then run the closure.
     DrainAll(Box<dyn FnOnce() + Send>),
-    /// Watch `fd` for a hang-up (`EPOLLRDHUP`); run the closure once when it
-    /// comes, then close the fd.
-    Watch(OwnedFd, OnHangup),
 }
 
 impl Waker {
@@ -549,7 +543,17 @@ impl Lane {
                     if let Some(item) = q.items.pop_front() {
                         break item;
                     }
-                    q = self.cv.wait(q).unwrap();
+                    // The thread's own timers (its data sinks', docs/datasink.md
+                    // 4, "Scheduling"): run when due, without the queue's lock.
+                    match crate::timers::next_due() {
+                        Some(at) if at <= std::time::Instant::now() => {
+                            drop(q);
+                            crate::timers::run_due();
+                            q = self.queue.lock().unwrap();
+                        }
+                        Some(at) => q = self.cv.wait_timeout(q, at - std::time::Instant::now()).unwrap().0,
+                        None => q = self.cv.wait(q).unwrap(),
+                    }
                 }
             };
             // The request may have waited behind slow work: check again.
@@ -612,8 +616,6 @@ struct Dispatcher {
     reply_buffer: usize,
     conns: HashMap<ConnId, ConnState>,
     buf: Vec<u8>,
-    /// Hang-up watches ([`Job::Watch`]) by token.
-    watches: HashMap<u64, (OwnedFd, OnHangup)>,
     /// Connections being read now, outermost first (nested drains skip
     /// them).
     reading: Vec<ConnId>,
@@ -682,7 +684,6 @@ impl Dispatcher {
             reply_buffer,
             conns: HashMap::new(),
             buf: vec![0; MAX_MESSAGE + 1],
-            watches: HashMap::new(),
             reading: Vec::new(),
             close_after_read: Vec::new(),
             blocked: Vec::new(),
@@ -724,15 +725,6 @@ impl Dispatcher {
                             self.run_job(job);
                         }
                     }
-                    id if self.watches.contains_key(&id) => {
-                        let (fd, f) = self.watches.remove(&id).expect("checked");
-                        // SAFETY: EPOLL_CTL_DEL of an fd we still hold.
-                        unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd.as_raw_fd(), std::ptr::null_mut()) };
-                        drop(fd);
-                        if catch_unwind(AssertUnwindSafe(f)).is_err() {
-                            tracing::error!(dispatcher = self.label, "hang-up watch panicked");
-                        }
-                    }
                     // Shut down by a responder or a sink (`Conn::shut_down`):
                     // its hang-up; removed without reading further.
                     id if self.conns.get(&id).is_some_and(|c| c.conn.is_shut()) => self.remove(id),
@@ -749,18 +741,6 @@ impl Dispatcher {
                 // drain itself.
                 let conns: Vec<ConnId> = self.conns.iter().filter(|(_, c)| c.client.is_some()).map(|(&id, _)| id).collect();
                 self.run_drain(Drain { conns, close: false, then: Some(then) }, None);
-            }
-            Job::Watch(fd, f) => {
-                let token = self.shared.next_conn.fetch_add(1, Ordering::Relaxed);
-                match epoll_add(&self.epfd, fd.as_raw_fd(), libc::EPOLLRDHUP as u32, token) {
-                    Ok(()) => {
-                        self.watches.insert(token, (fd, f));
-                    }
-                    Err(e) => {
-                        tracing::warn!(dispatcher = self.label, "epoll_ctl for a hang-up watch: {e}; firing it now");
-                        f();
-                    }
-                }
             }
         }
     }
@@ -1186,7 +1166,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Adds a lane: one thread `cq-lane-<name>` with a FIFO queue.
+    /// Adds a lane: one thread `cq-lane-<name>` with a FIFO queue, which
+    /// also runs its [`timers`](crate::timers) (those of its data sinks).
     pub fn lane(mut self, name: &'static str) -> Self {
         self.lanes.push(name);
         self
@@ -1323,14 +1304,6 @@ impl Poster {
     /// runs `then` on the dispatcher.
     pub fn drain_all(&self, then: Box<dyn FnOnce() + Send>) {
         self.post(Job::DrainAll(then));
-    }
-
-    /// Watches `fd` (a socket of this process, typically a dup of a client
-    /// connection) for a hang-up of its peer: `on_hangup` runs once on the
-    /// dispatcher when it comes, then `fd` is closed. Nothing else is read
-    /// from it.
-    pub fn watch_hangup(&self, fd: OwnedFd, on_hangup: Box<dyn FnOnce() + Send>) {
-        self.post(Job::Watch(fd, on_hangup));
     }
 }
 

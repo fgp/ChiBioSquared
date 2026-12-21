@@ -283,8 +283,6 @@ fn main() -> anyhow::Result<()> {
     let server = wire::serve(builder, Arc::new(SyncSupervisor::new(Arc::new(Served(sup.clone())))))
         .with_context(|| format!("serving in {} (is another supervisor running?)", socket_dir.display()))?;
     tracing::info!(paths = ?server.paths(), "serving");
-    // `cq-dispatch` watches the system state's data-stream connection.
-    sup.set_poster(server.poster());
     sup.start();
 
     while SIGNALS.load(Ordering::SeqCst) == 0 {

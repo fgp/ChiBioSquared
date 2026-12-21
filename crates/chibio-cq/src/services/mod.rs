@@ -9,7 +9,7 @@
 //! | [`reactor`] | [`reactor_methods!`](crate::reactor_methods!) | [`reactor::ReactorClient`] (`ReactorControl`) | [`reactor::SyncReactor`] |
 //! | [`supervisor`] | [`supervisor_methods!`](crate::supervisor_methods!) | [`supervisor::SupervisorClient`] (`ControlService`) | [`supervisor::SyncSupervisor`] |
 //! | [`manager`] | [`manager_methods!`](crate::manager_methods!) | the generated [`manager::Client`] | the manager's (WP7) |
-//! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::DataSink` (an owner's sender), `datalogger::DataStream` (the senders), `datalogger::DataloggerClient`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
+//! | `datalogger` (feature `datalogger`) | [`datalogger_methods!`](crate::datalogger_methods!) | `datalogger::DataSink` (an owner's sender), `datalogger::DataloggerClient`, `datalogger::DataloggerListen` | served by `chibio-datalogger` |
 //!
 //! # The tables
 //!

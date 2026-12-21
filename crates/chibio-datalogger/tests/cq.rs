@@ -18,8 +18,7 @@ use chibio_api::time::ClockTrust;
 use chibio_clock::{Clock, SystemClock};
 use chibio_cq::Server;
 use chibio_cq::services::datalogger::{
-    self as wire, Batch, DataSink, DataSinkOptions, DataStream, DataStreamOptions, DataloggerClient, DataloggerListen,
-    Reconnects, Sent, SinkStats, socket_path,
+    self as wire, DataSink, DataSinkOptions, DataloggerClient, DataloggerListen, Reconnects, SinkStats, socket_path,
 };
 use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
@@ -367,24 +366,31 @@ fn flush_answers_with_an_owner_that_keeps_sending() {
     t.join().unwrap();
 }
 
-/// The supervisor still sends through the old [`DataStream`] (stage 3
-/// moves it to a sink): values and events, no checkpoints.
+/// The supervisor's sink (`supervisor/watch`, the system state): never
+/// blocks while the datalogger is down; once it is up, the state and the
+/// events arrive at the sink's retry, without checkpoints.
 #[test]
 fn the_supervisor_never_blocks_and_its_state_arrives_once_the_datalogger_is_up() {
     let mut rig = Rig::new();
     let path = rig.sock();
     rig.server.take().unwrap().shutdown();
-    let mut o = DataStreamOptions::new(&path, "supervisor", false);
-    o.connect_interval = Duration::ZERO;
-    let s = DataStream::new(o);
+    let s = DataSink::new(DataSinkOptions::new(&path, "supervisor", "watch"), chibio_cq::timers::schedule);
     let full = || vec![Entry::set("system/process/hal", "running".to_string()), Entry::set("hal/healthy", true)];
     let t0 = Instant::now();
     for _ in 0..50 {
-        assert_eq!(s.send("watch", Batch::default(), &mut full.clone()), Sent::NotConnected);
+        s.report(full(), Vec::new(), None);
+        chibio_cq::timers::run_due();
     }
     assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(!s.connected());
     rig.start();
-    assert_eq!(s.send("watch", Batch { events: vec![event("fault")], ..Batch::default() }, &mut full.clone()), Sent::Reconnected);
+    s.event(event("fault"));
+    let until = Instant::now() + WAIT;
+    while !s.connected() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+        chibio_cq::timers::run_due();
+    }
     let mut l = DataloggerListen::connect(wire::ext_socket_path(&rig.sock_dir()), "m", ListenRequest::default()).unwrap();
     let mut sys = BTreeMap::new();
     let until = Instant::now() + WAIT;

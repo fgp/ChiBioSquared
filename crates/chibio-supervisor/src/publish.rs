@@ -1,103 +1,109 @@
 //! The system state on the data stream (design.md 6.10, 5): `hal/…` (from
 //! the supervisor's poll of the HAL's `health`) and `system/…` keys,
-//! without a device and without checkpoints.
+//! without a device.
 //!
-//! The publishing thread sends on its own connection (`supervisor/watch`),
-//! directly and non-blocking: the changed keys and, after a (re)connect,
-//! the whole system state; the
-//! supervisor's `cq-dispatch` watches its connection (`EPOLLRDHUP`), so a
-//! restarted datalogger gets the state at once. Without a datalogger
+//! The publishing thread (`sup-publish`) owns these keys and sends them
+//! through its own [`DataSink`] (docs/datasink.md 4), on the connection
+//! `supervisor/watch`: what changed, non-blocking; a key that is gone (a
+//! reactor removed, the HAL unreachable) becomes null. The thread waits
+//! for its timers and for the datalogger's hang-up (`POLLRDHUP`, through
+//! the sink's connection callback) in one `poll(2)`, so a restarted
+//! datalogger gets the whole state again at once. Without a datalogger
 //! nothing blocks: a failed connect costs a quick error.
 
-use std::collections::BTreeMap;
-use std::os::fd::BorrowedFd;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chibio_api::hal::HalHealth;
 use chibio_api::limits::{MAX_EVENT_TEXT, cut_text};
-use chibio_api::stream::{KeyKind, Meta, PlainValue};
-use chibio_cq::keyed::{Collected, KeyValue, Scope, Source, View, next_version};
-use chibio_cq::Poster;
-use chibio_cq::services::datalogger::{Batch, DataStream, DataStreamOptions};
+use chibio_api::stream::{Entry, KeyKind, Meta, PlainValue};
+use chibio_cq::services::datalogger::{DataSink, DataSinkOptions, HangupWatch, poll_wait};
 
 use crate::supervisor::lock;
 
 /// The HAL's counters go at most this often.
 pub const COUNTERS_INTERVAL: Duration = Duration::from_secs(10);
-/// The publishing thread's connection.
+/// The publishing thread's connection (`supervisor/watch`).
 pub const WATCH: &str = "watch";
 
-/// See the module docs.
+/// What the system state needs besides its sender: the HAL counters'
+/// rate limit. Shared by the supervisor's threads.
+#[derive(Default)]
 pub struct SystemStream {
-    ds: DataStream,
-    view: Mutex<View>,
     counters: Mutex<Option<(Instant, PlainValue)>>,
-    hung_up: Arc<AtomicBool>,
-    poster: Arc<OnceLock<Poster>>,
+}
+
+/// The sender of the system state: lives on the publishing thread (its
+/// sink is not `Send`).
+pub struct Publisher {
+    sink: DataSink,
+    watch: HangupWatch,
+    /// The keys of the last publication (a key gone since becomes null).
+    sent: BTreeSet<String>,
+}
+
+impl Publisher {
+    /// A publisher to the datalogger's data-stream socket. Doesn't connect
+    /// yet: the first [`publish`](Self::publish) does.
+    pub fn new(socket: PathBuf) -> Publisher {
+        let watch = HangupWatch::new();
+        let opts = DataSinkOptions::new(socket, "supervisor", WATCH);
+        let sink = DataSink::with_on_connect(opts, chibio_cq::timers::schedule, watch.on_connect());
+        Publisher { sink, watch, sent: BTreeSet::new() }
+    }
+
+    /// Sends the changes of `current` (the whole system state: a key not
+    /// in it is null).
+    pub fn publish(&mut self, current: BTreeMap<String, PlainValue>) {
+        let meta = Meta::new(KeyKind::Status);
+        let mut entries: Vec<Entry> = self
+            .sent
+            .iter()
+            .filter(|k| !current.contains_key(*k))
+            .map(|k| Entry { meta: Some(meta.clone()), ..Entry::null(k.clone()) })
+            .collect();
+        self.sent = current.keys().cloned().collect();
+        entries.extend(current.into_iter().map(|(k, v)| Entry { meta: Some(meta.clone()), ..Entry::set(k, v) }));
+        self.sink.report(entries, Vec::new(), None);
+    }
+
+    /// Waits up to `timeout` for the sink's timers and the datalogger's
+    /// hang-up, and handles what came.
+    pub fn wait(&self, timeout: Duration) {
+        let timeout = chibio_cq::timers::next_due().map_or(timeout, |at| {
+            timeout.min(at.saturating_duration_since(Instant::now()))
+        });
+        poll_wait(Some(&self.watch), &[], timeout);
+        if self.watch.check() {
+            self.sink.hung_up();
+        }
+        chibio_cq::timers::run_due();
+    }
+
+    /// Whether the sink has a connection (tests).
+    #[cfg(test)]
+    pub fn connected(&self) -> bool {
+        self.sink.connected()
+    }
 }
 
 impl SystemStream {
-    pub fn new(socket: PathBuf) -> SystemStream {
-        let hung_up: Arc<AtomicBool> = Arc::default();
-        let poster: Arc<OnceLock<Poster>> = Arc::default();
-        let mut opts = DataStreamOptions::new(socket, "supervisor", false);
-        let (p, flag) = (poster.clone(), hung_up.clone());
-        opts.on_connect = Some(Arc::new(move |thread: &str, fd: BorrowedFd<'_>| {
-            if thread != WATCH {
-                return;
-            }
-            if let (Some(p), Ok(fd)) = (p.get(), fd.try_clone_to_owned()) {
-                let flag = flag.clone();
-                p.watch_hangup(fd, Box::new(move || flag.store(true, Ordering::SeqCst)));
-            }
-        }));
-        SystemStream { ds: DataStream::new(opts), view: Mutex::default(), counters: Mutex::default(), hung_up, poster }
-    }
-
-    /// The supervisor's `cq-dispatch`, which watches the publishing
-    /// thread's connection.
-    pub fn set_poster(&self, p: Poster) {
-        let _ = self.poster.set(p);
-    }
-
-    /// On the publishing thread: the changed keys of `current` (the whole
-    /// system state, read by this one thread: one new version for all of
-    /// it); reconnects when the datalogger closed the connection or it is
-    /// down.
-    pub fn publish(&self, mut current: BTreeMap<String, KeyValue>) {
-        if self.hung_up.swap(false, Ordering::SeqCst) {
-            self.ds.disconnect();
-        }
-        let version = next_version();
-        for kv in current.values_mut() {
-            kv.version = version;
-        }
-        let read = Collected { keys: current, read_at: [((Source::Status, None), version)].into() };
-        let entries = lock(&self.view).update(&Scope::all(), read);
-        if entries.is_empty() && self.ds.connected() {
-            return;
-        }
-        let batch = Batch { entries, events: Vec::new(), checkpoint: None };
-        self.ds.send(WATCH, batch, &mut || lock(&self.view).full());
-    }
-
     /// The `hal/…` keys of `h` (`None`: the HAL isn't reachable).
-    pub fn hal_keys(&self, h: Option<&HalHealth>, out: &mut BTreeMap<String, KeyValue>) {
+    pub fn hal_keys(&self, h: Option<&HalHealth>, out: &mut BTreeMap<String, PlainValue>) {
         let Some(h) = h else {
-            out.insert("hal/healthy".into(), kv(PlainValue::Bool(false)));
+            out.insert("hal/healthy".into(), PlainValue::Bool(false));
             return;
         };
-        out.insert("hal/healthy".into(), kv(PlainValue::Bool(h.healthy)));
+        out.insert("hal/healthy".into(), PlainValue::Bool(h.healthy));
         if let Some(b) = &h.bus {
             let mut m = BTreeMap::new();
             m.insert("state".to_string(), plain(&b.state));
             if let Some(e) = &b.last_error {
                 m.insert("last_error".to_string(), PlainValue::String(cut(e)));
             }
-            out.insert("hal/bus".into(), kv(PlainValue::Map(m)));
+            out.insert("hal/bus".into(), PlainValue::Map(m));
         }
         if let Some(w) = &h.watchdog {
             let mut m = BTreeMap::new();
@@ -106,10 +112,10 @@ impl SystemStream {
             if let Some(r) = &w.stopped_reason {
                 m.insert("stopped_reason".to_string(), PlainValue::String(cut(r)));
             }
-            out.insert("hal/watchdog".into(), kv(PlainValue::Map(m)));
+            out.insert("hal/watchdog".into(), PlainValue::Map(m));
         }
         for s in &h.slots {
-            out.insert(format!("hal/slot/{}", s.slot), kv(plain(s)));
+            out.insert(format!("hal/slot/{}", s.slot), plain(s));
         }
         // The counters move all the time: at most every 10 s.
         let mut c = lock(&self.counters);
@@ -126,7 +132,7 @@ impl SystemStream {
             *c = Some((Instant::now(), PlainValue::Map(m)));
         }
         if let Some((_, v)) = c.as_ref() {
-            out.insert("hal/counters".into(), kv(v.clone()));
+            out.insert("hal/counters".into(), v.clone());
         }
     }
 }
@@ -135,12 +141,6 @@ fn cut(s: &str) -> String {
     let mut s = s.to_string();
     cut_text(&mut s, MAX_EVENT_TEXT);
     s
-}
-
-/// A system-state entry (shown, never resumed); [`SystemStream::publish`]
-/// gives it its version.
-pub fn kv(value: PlainValue) -> KeyValue {
-    KeyValue { value, meta: Some(Meta::new(KeyKind::Status)), version: 0 }
 }
 
 /// Any serialisable value as plain data (`null` as an empty map).
