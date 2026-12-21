@@ -697,8 +697,8 @@ fn kill_tests() {
     let hal_down = log.find("HAL core shutting down").expect("the HAL's shutdown");
     assert!(log[hal_down..].contains("chibio-hal stopped"), "a clean HAL shutdown");
     assert!(!log.contains("all-off on shutdown incomplete"));
-    // The reactors wrote their final checkpoints.
-    assert!(log.matches("checkpoint written; exiting").count() == 2, "{log}");
+    // The reactors shut down cleanly (their owners sent their last values).
+    assert!(log.matches("shut down; exiting").count() == 2, "{log}");
     // --- the stack comes back: every process afresh, the runs resume ---
     st.start();
     let l = st.reactors_up();

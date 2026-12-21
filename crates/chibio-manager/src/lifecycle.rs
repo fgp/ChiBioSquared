@@ -461,6 +461,14 @@ impl Lifecycle {
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { sync: false }, Self::deadline(d)).await
     }
 
+    /// `record` of `device` at the datalogger (stage 3 stopgap,
+    /// docs/datasink.md 5.2: before every join; stage 4 records it once and
+    /// stops recording after `stop`).
+    async fn record(&self, device: &DeviceId, d: Duration) -> ControlResult<()> {
+        use dl_wire::record as m;
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { device: device.clone() }, Self::deadline(d)).await
+    }
+
     // -----------------------------------------------------------------
     // Reading
 
@@ -1097,6 +1105,7 @@ impl Lifecycle {
         let Some(member) = members.into_iter().find(|m| &m.device == device) else {
             return Ok("nothing".into());
         };
+        self.record(device, self.timing.call).await.map_err(|e| Fail::Retry(format!("record: {e}")))?;
         // The stored state, after everything received is committed.
         self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
         let (state, _) = self.stored_state(&c.folder, device).await?;
@@ -1134,7 +1143,12 @@ impl Lifecycle {
             return Ok(format!("first start in {}", c.folder));
         }
         let chunks = resume_sequence(device, &c.folder, generation, &state)?;
-        let scripts = stored_scripts(&state)?;
+        let mut scripts = stored_scripts(&state)?;
+        if scripts.is_empty() {
+            // (Stage 3 stopgap: `run/config` is gone; the first start's
+            // scripts. Scripts added later are lost until stage 4.)
+            scripts = member.scripts.clone();
+        }
         use reactor_wire::{join, resume, run};
         let req = JoinRequest {
             experiment,
