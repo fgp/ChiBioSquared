@@ -1,8 +1,9 @@
 //! [`ExperimentDb`]: the datalogger's writer of the device rows (design.md
 //! 7.3): every device of one commit in one transaction;
-//! its `state` rows, `state_commits` row, events and history rows.
+//! its `state` rows, `state_commits` row, events and history rows; and the
+//! recorded devices (docs/datasink.md 5.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chibio_api::ids::DeviceId;
@@ -16,7 +17,7 @@ use super::convert::value_sql;
 use super::{DbError, Result, TickReport, VType, open_rw, wal_bytes, wal_checkpoint};
 use chibio_store_read::json_err;
 
-/// When (experiment time) and where an item was read by the datalogger.
+/// When (experiment time of its source stamp) and where an item happened.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowTimes {
     pub t_exp: Option<f64>,
@@ -28,8 +29,8 @@ pub struct RowTimes {
 pub enum RowBody {
     /// An event (`kind` 1).
     Event { source: String, event: String, data: serde_json::Value },
-    /// A history row (`kind` 0): the record variables a checkpoint
-    /// changed; `None` where the key was removed.
+    /// A history row (`kind` 0): the record variables of a checkpoint;
+    /// `None` where it is null (a gap).
     History { values: Vec<(String, Option<Value>)> },
 }
 
@@ -52,12 +53,9 @@ pub struct StateCommit {
 #[derive(Clone, Debug)]
 pub struct DeviceWrite {
     pub device: DeviceId,
-    /// Delete all of the device's `state` rows first.
-    pub replace_all: bool,
-    /// Keys to write (value, metadata).
-    pub upserts: Vec<(String, PlainValue, Option<Meta>)>,
-    /// Keys to delete.
-    pub deletes: Vec<String>,
+    /// Keys to write (value, `None`: null; metadata). Rows are only ever
+    /// overwritten.
+    pub upserts: Vec<(String, Option<PlainValue>, Option<Meta>)>,
     /// Rows in `seq` order.
     pub rows: Vec<Row>,
     /// The `state_commits` row, if the state is written.
@@ -138,6 +136,28 @@ impl ExperimentDb {
         Ok(out)
     }
 
+    /// The devices recorded (the `recorded` table).
+    pub fn recorded(&self) -> Result<BTreeSet<DeviceId>> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare("SELECT device_id FROM recorded ORDER BY device_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        ids.into_iter()
+            .map(|id| DeviceId::new(&id).map_err(|e| DbError::Invalid(format!("recorded device id {id:?}: {e}"))))
+            .collect()
+    }
+
+    /// Adds `device` to the recorded devices, or (`on` false) takes it out.
+    pub fn set_recorded(&self, device: &DeviceId, on: bool) -> Result<()> {
+        if on {
+            self.conn.execute("INSERT OR IGNORE INTO recorded (device_id) VALUES (?1)", [device.as_str()])?;
+        } else {
+            self.conn.execute("DELETE FROM recorded WHERE device_id = ?1", [device.as_str()])?;
+        }
+        Ok(())
+    }
+
     /// Per device, the experiment time of its newest record that has one:
     /// a marker the datalogger adds after an unclean stop carries it, so
     /// experiment time never goes back in the stream.
@@ -206,9 +226,6 @@ impl ExperimentDb {
         for w in writes {
             let dev = Self::dev(&tx, &mut devs, &w.device, now)?;
             new_devs.push((w.device.clone(), dev));
-            if w.replace_all {
-                tx.execute("DELETE FROM state WHERE dev = ?1", [dev])?;
-            }
             {
                 let mut up = tx.prepare_cached(
                     "INSERT INTO state (dev, key, value, meta) VALUES (?1, ?2, ?3, ?4)
@@ -219,11 +236,10 @@ impl ExperimentDb {
                         Some(m) => Some(serde_json::to_string(m).map_err(json_err("meta"))?),
                         None => None,
                     };
-                    up.execute(params![dev, key, state_value_sql(value)?, meta])?;
-                }
-                let mut del = tx.prepare_cached("DELETE FROM state WHERE dev = ?1 AND key = ?2")?;
-                for key in &w.deletes {
-                    del.execute(params![dev, key])?;
+                    match value {
+                        Some(v) => up.execute(params![dev, key, state_value_sql(v)?, meta])?,
+                        None => up.execute(params![dev, key, rusqlite::types::Null, meta])?,
+                    };
                 }
             }
             insert_rows(&tx, dev, &w.rows, &self.vars, &mut new_vars)?;
@@ -332,7 +348,7 @@ fn insert_rows(
         ])?;
         if let RowBody::History { values } = &r.body {
             for (name, v) in values {
-                // A removed variable: its last type, or float.
+                // A null: the variable's last type, or float.
                 let ty = v.as_ref().map_or(VType::Float, VType::of);
                 let var = match v {
                     Some(_) => var_id(tx, name, ty, known, new_vars)?,

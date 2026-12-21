@@ -1,25 +1,26 @@
-//! The datalogger over the command queue (design.md 6.10, 7.7): the senders'
-//! [`DataStream`], `serve`, the subscriptions, and the `chibio-datalogger`
-//! binary.
+//! The datalogger over the command queue (design.md 7.7, docs/datasink.md
+//! 5): the owners' [`DataSink`]s, `serve`, the subscriptions, and the
+//! `chibio-datalogger` binary.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use chibio_api::clock::EpochMs;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
 use chibio_api::ids::DeviceId;
-use chibio_api::stream::{CheckpointArgs, Entry, EventRecord, ListenRequest, PlainValue, StreamItem, keys};
+use chibio_api::stream::{Entry, EventRecord, KeyKind, ListenRequest, Meta, PlainValue, StreamItem};
 use chibio_api::time::ClockTrust;
-use chibio_clock::SystemClock;
+use chibio_clock::{Clock, SystemClock};
+use chibio_cq::Server;
 use chibio_cq::services::datalogger::{
-    self as wire, Batch, DataStream, DataStreamOptions, DataloggerClient, DataloggerListen, RECORDS_LOST, Sent,
-    socket_path,
+    self as wire, Batch, DataSink, DataSinkOptions, DataStream, DataStreamOptions, DataloggerClient, DataloggerListen,
+    Reconnects, Sent, SinkStats, socket_path,
 };
-use chibio_cq::{Server, sock};
 use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
 use chibio_store_read::{DbReader, ExperimentMeta, TimeBaseRow};
@@ -117,10 +118,9 @@ impl Rig {
         DataloggerClient::new(wire::ext_socket_path(&self.sock_dir()), "manager-test")
     }
 
-    fn stream(&self, base: &str, checkpoints: bool) -> DataStream {
-        let mut o = DataStreamOptions::new(self.sock(), base, checkpoints);
-        o.connect_interval = Duration::ZERO;
-        DataStream::new(o)
+    /// Owner `owner` of `DEV` (its own reconnect counter: one process).
+    fn owner(&self, owner: &str) -> Owner {
+        Owner::new(self.sock(), &format!("reactor-{DEV}"), owner, Reconnects::new())
     }
 
     fn reader(&self) -> DbReader {
@@ -128,7 +128,7 @@ impl Rig {
     }
 
     fn stored(&self) -> BTreeMap<String, PlainValue> {
-        self.reader().state(&dev(DEV)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+        stored_in(&self.cfg, DEV)
     }
 
     fn events(&self, device: &str) -> Vec<(String, serde_json::Value)> {
@@ -150,80 +150,169 @@ impl Rig {
     }
 }
 
-/// The keys of a joined reactor.
-fn run_keys(v0: u64) -> Vec<Entry> {
-    vec![
-        Entry::set(keys::RUN_EXPERIMENT, FOLDER.to_string()).at(v0),
-        Entry::set(keys::RUN_GENERATION, 1i64).at(v0 + 1),
-    ]
+/// The stored state of device `d`.
+fn stored_in(cfg: &DataloggerConfig, d: &str) -> BTreeMap<String, PlainValue> {
+    DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
 }
 
 fn event(name: &str) -> EventRecord {
-    EventRecord::immediate("test", name, serde_json::json!({}))
+    EventRecord::immediate("test", name, serde_json::json!({})).stamped(now_us())
 }
 
-fn commit() -> Option<CheckpointArgs> {
-    Some(CheckpointArgs { commit: true, sync: false, ..Default::default() })
+/// The source stamp of now (boot time, µs).
+fn now_us() -> u64 {
+    (SystemClock.boot_ns() / 1000) as u64
 }
 
+/// A value with metadata, stamped now.
+fn val(key: &str, v: impl Into<PlainValue>) -> Entry {
+    let mut e = Entry::set(key, v).stamped(now_us());
+    e.meta = Some(Meta::new(KeyKind::Output { persist: true }));
+    e
+}
+
+type Cmd = Box<dyn FnOnce(&DataSink) + Send>;
+
+/// An owner: a [`DataSink`] on a thread of its own with a timer loop, the
+/// way a reactor's threads run theirs (docs/datasink.md 4).
+struct Owner {
+    tx: mpsc::Sender<Option<Cmd>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Owner {
+    fn new(path: PathBuf, base: &str, owner: &str, reconnects: Arc<Reconnects>) -> Owner {
+        let (tx, rx) = mpsc::channel::<Option<Cmd>>();
+        let mut opts = DataSinkOptions::new(path, base, owner);
+        opts.retry_interval = Duration::from_millis(20);
+        opts.reconnects = reconnects;
+        let wake = std::sync::Mutex::new(tx.clone());
+        opts.waker = Some(Arc::new(move || {
+            let _ = wake.lock().unwrap().send(Some(Box::new(|s: &DataSink| s.pump())));
+        }));
+        let thread = std::thread::spawn(move || {
+            type Timers = Rc<RefCell<Vec<(Instant, Box<dyn FnOnce()>)>>>;
+            let timers: Timers = Rc::default();
+            let t2 = timers.clone();
+            let sink = DataSink::new(opts, move |d, f| t2.borrow_mut().push((Instant::now() + d, f)));
+            loop {
+                let next = timers.borrow().iter().map(|t| t.0).min();
+                let wait = next.map_or(Duration::from_millis(50), |n| n.saturating_duration_since(Instant::now()));
+                match rx.recv_timeout(wait) {
+                    Ok(Some(cmd)) => cmd(&sink),
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let now = Instant::now();
+                let due: Vec<_> = {
+                    let mut t = timers.borrow_mut();
+                    let (due, keep) = std::mem::take(&mut *t).into_iter().partition(|x| x.0 <= now);
+                    *t = keep;
+                    due
+                };
+                for (_, f) in due {
+                    f();
+                }
+            }
+            sink.close();
+        });
+        Owner { tx, thread: Some(thread) }
+    }
+
+    /// Runs `f` on the owner's thread and returns its result.
+    fn run<T: Send + 'static>(&self, f: impl FnOnce(&DataSink) -> T + Send + 'static) -> T {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx.send(Some(Box::new(move |s| rtx.send(f(s)).unwrap()))).unwrap();
+        rrx.recv().unwrap()
+    }
+
+    /// A step: values, events, a checkpoint stamped now.
+    fn step(&self, entries: Vec<Entry>, events: Vec<EventRecord>) {
+        self.run(move |s| s.report(entries, events, Some(now_us())));
+    }
+
+    fn stats(&self) -> SinkStats {
+        self.run(|s| s.stats())
+    }
+
+    /// Waits until everything reported went out.
+    fn settle(&self) {
+        wait_until("the sink to send everything", || {
+            let s = self.stats();
+            s.connected && !s.blocked && s.pending == 0 && s.unsent_events == 0 && !s.checkpoint_owed
+        });
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(None);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Two owners of a device: their values, events and checkpoints land in the
+/// database once the manager said "record" (docs/datasink.md 5.2); before,
+/// nothing; after "stop recording", nothing new.
 #[test]
-fn values_events_and_a_commit_checkpoint_from_two_threads_land_in_the_database() {
+fn two_owners_values_events_and_checkpoints_land_in_the_database() {
     let rig = Rig::new();
-    let s = Arc::new(rig.stream(&format!("reactor-{DEV}"), true));
-    let full = run_keys(1);
-    assert_eq!(s.send("coordinator", Batch::default(), &mut || full.clone()), Sent::Reconnected);
-    // The device's state names the experiment before the script's event is
-    // read (events are kept only then, design 7.6; without the flush the
-    // script's connection may be read first: no order between connections).
-    rig.client().flush().unwrap();
-    // A script thread's last values, then the coordinator's commit
-    // checkpoint: the script's values are read first.
-    let s2 = s.clone();
-    std::thread::spawn(move || {
-        let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(10)], events: vec![event("ran")], checkpoint: None };
-        assert_eq!(s2.send("s", b, &mut Vec::new), Sent::Reconnected);
-        let b = Batch { entries: vec![Entry::set("var/s.x", 2i64).at(11)], events: vec![], checkpoint: Some(CheckpointArgs::default()) };
-        assert_eq!(s2.send("s", b, &mut Vec::new), Sent::Live);
-    })
-    .join()
-    .unwrap();
-    let b = Batch { entries: vec![], events: vec![event("stop")], checkpoint: commit() };
-    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Live);
-    rig.client().flush().unwrap();
+    let a = rig.owner("adapters");
+    let s = rig.owner("script:s");
+    a.step(vec![val("hw.id", "x")], vec![event("before")]);
+    a.settle();
+    rig.client().flush(false).unwrap();
+    assert!(rig.stored().is_empty(), "not recorded yet");
+    rig.client().record(&dev(DEV)).unwrap();
+    s.step(vec![val("var/s.x", 1i64)], vec![event("ran")]);
+    s.step(vec![val("var/s.x", 2i64)], vec![]);
+    a.step(vec![val("var/hw.t", 30.0)], vec![event("stop")]);
+    s.settle();
+    a.settle();
+    rig.client().flush(true).unwrap();
     let st = rig.stored();
-    assert_eq!(st["var/s.x"], PlainValue::Int(2), "{st:?}");
-    // Both events are in, in either order: between connections there is
-    // no order (design.md 6.10). "stop" precedes the
-    // coordinator's checkpoint on its connection, and the checkpoint's
-    // read of the other connections comes after it, so "ran" may be read
-    // after "stop".
+    assert_eq!(st.keys().cloned().collect::<Vec<_>>(), vec!["var/hw.t", "var/s.x"], "nothing sent before record: {st:?}");
+    assert_eq!(st["var/s.x"], PlainValue::Int(2));
     let mut names: Vec<String> = rig.events(DEV).into_iter().map(|e| e.0).collect();
     names.sort();
     assert_eq!(names, vec!["ran", "stop"]);
+    rig.client().stop_recording(&dev(DEV)).unwrap();
+    s.step(vec![val("var/s.x", 3i64)], vec![]);
+    s.settle();
+    rig.client().flush(false).unwrap();
+    assert_eq!(rig.stored()["var/s.x"], PlainValue::Int(2));
 }
 
+/// Full states larger than the socket buffers go out over several retries
+/// (the EAGAIN back-off); a subscription's snapshot larger than its buffer
+/// is sent with retries.
 #[test]
 fn a_full_state_larger_than_the_buffers_is_delivered_and_so_is_a_snapshot() {
     let rig = Rig::new();
-    let s = rig.stream(&format!("reactor-{DEV}"), true);
+    rig.client().record(&dev(DEV)).unwrap();
     let big = "y".repeat(1500);
-    let mut full = run_keys(1);
-    for i in 0..1200u64 {
-        full.push(Entry::set(format!("script/s/f{i}"), big.clone()).at(10 + i));
-    }
-    // ~1.8 MB: above the connection's send buffer and the datalogger's.
+    // 12 owners of ~150 KB each, ~1.8 MB in all: above the sinks' send
+    // buffers and the datalogger's. (One owner's 1.8 MB would take minutes:
+    // the back-off reaches 4 s after eight retries, 32 KiB each.)
+    let owners: Vec<Owner> = (0..12).map(|n| rig.owner(&format!("script:s{n}"))).collect();
     let t0 = Instant::now();
-    assert_eq!(s.send("coordinator", Batch::default(), &mut || full.clone()), Sent::Reconnected);
-    assert!(t0.elapsed() < WAIT);
-    rig.client().flush().unwrap();
-    assert_eq!(rig.stored().len(), 1202);
-    // A subscription whose snapshot is larger than its buffer: the start is
-    // sent with retries while the client reads slowly.
+    for (n, o) in owners.iter().enumerate() {
+        let full: Vec<Entry> = (0..100).map(|i| val(&format!("script/s{n}/f{i}"), big.clone())).collect();
+        o.step(full, vec![]);
+    }
+    assert!(t0.elapsed() < Duration::from_secs(1), "never blocks");
+    for o in &owners {
+        o.settle();
+    }
+    rig.client().flush(false).unwrap();
+    assert_eq!(rig.stored().len(), 1200);
     let mut l = DataloggerListen::connect(wire::ext_socket_path(&rig.sock_dir()), "manager-test", ListenRequest::default()).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let mut n = 0;
     let until = Instant::now() + WAIT;
-    while n < 1202 {
+    while n < 1200 {
         assert!(Instant::now() < until);
         if let Some(StreamItem::Values { device: Some(_), entries }) = l.next(Duration::from_secs(1)).unwrap() {
             n += entries.len();
@@ -231,226 +320,55 @@ fn a_full_state_larger_than_the_buffers_is_delivered_and_so_is_a_snapshot() {
     }
 }
 
-/// A raw listener in place of the datalogger: accepts, and reads only
-/// when told.
-struct Raw {
-    _tmp: tempfile::TempDir,
-    path: PathBuf,
-    fd: std::os::fd::OwnedFd,
-}
-
-impl Raw {
-    fn new() -> Raw {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("datalogger.sock");
-        let fd = sock::bind(&path).unwrap();
-        Raw { _tmp: tmp, path, fd }
-    }
-
-    fn accept(&self) -> std::os::fd::OwnedFd {
-        let until = Instant::now() + WAIT;
-        loop {
-            if let Some(c) = sock::accept(self.fd.as_fd()).unwrap() {
-                return c;
-            }
-            assert!(Instant::now() < until, "no connection");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-
-/// What a connection carried: (command, decoded body as entries/events/checkpoint).
-#[derive(Debug, PartialEq)]
-enum Msg {
-    Hello(String),
-    Values(Vec<Entry>),
-    Events(Vec<EventRecord>),
-    Checkpoint(bool),
-}
-
-fn read_all(fd: &std::os::fd::OwnedFd) -> Vec<Msg> {
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 70_000];
-    loop {
-        match sock::recv(fd.as_fd(), &mut buf) {
-            Ok(0) => return out,
-            Ok(n) => match chibio_cq::wire::parse(&buf[..n]).unwrap() {
-                chibio_cq::wire::Message::Request(h, body) => {
-                    out.push(match h.command {
-                        _ if h.kind == chibio_cq::wire::MsgKind::Hello => {
-                            let hello: chibio_cq::wire::Hello = chibio_cq::decode(body).unwrap();
-                            Msg::Hello(hello.client)
-                        }
-                        c if c == wire::value::ID => Msg::Values(chibio_cq::decode::<wire::value::Request>(body).unwrap().batch.entries),
-                        c if c == wire::event::ID => Msg::Events(chibio_cq::decode::<wire::event::Request>(body).unwrap().batch.records),
-                        c if c == wire::checkpoint::ID => Msg::Checkpoint(chibio_cq::decode::<wire::checkpoint::Request>(body).unwrap().commit),
-                        c => panic!("command {c}"),
-                    });
-                }
-                m => panic!("{m:?}"),
-            },
-            Err(_) => return out,
-        }
-    }
-}
-
+/// Soak finding (WP13b3): an owner killed right after a checkpoint, while
+/// the last periodic commit is long ago. The end of its connection commits
+/// its last checkpoint at once; what it sent after it is dropped.
 #[test]
-fn eagain_closes_the_threads_connection_and_the_next_send_reconnects_with_its_full_state() {
-    let raw = Raw::new();
-    let mut o = DataStreamOptions::new(&raw.path, format!("reactor-{DEV}"), true);
-    o.connect_interval = Duration::ZERO;
-    let s = DataStream::new(o);
-    let full = || vec![Entry::set("var/s.k", 1i64).at(1)];
-    assert_eq!(s.send("t1", Batch::default(), &mut full.clone()), Sent::Reconnected);
-    let c1 = raw.accept();
-    // A removal, then sends until the buffer is full (nobody reads).
-    let b = Batch { entries: vec![Entry::remove("var/s.gone").at(2)], ..Batch::default() };
-    assert_eq!(s.send("t1", b, &mut full.clone()), Sent::Live);
-    let pad = "z".repeat(3000);
-    let mut lost_event = None;
-    for i in 0..10_000u64 {
-        let b = Batch { entries: vec![Entry::set("var/s.pad", pad.clone()).at(3 + i)], events: vec![event(&format!("e{i}"))], checkpoint: None };
-        if s.send("t1", b, &mut full.clone()) == Sent::Lost {
-            lost_event = Some(format!("e{i}"));
-            break;
-        }
-    }
-    let lost_event = lost_event.expect("the buffer never filled");
-    assert!(!s.connected());
-    // Another thread sends meanwhile on its own connection.
-    std::thread::scope(|sc| {
-        sc.spawn(|| assert_eq!(s.send("t2", Batch::default(), &mut Vec::new), Sent::Reconnected));
-    });
-    let c2 = raw.accept();
-    // The next send of t1 reconnects: full state, kept removal, kept event,
-    // its own update, a checkpoint.
-    let b = Batch { events: vec![event("next")], ..Batch::default() };
-    assert_eq!(s.send("t1", b, &mut full.clone()), Sent::Reconnected);
-    let c3 = raw.accept();
-    drop(s);
-    let first = read_all(&c1);
-    assert!(matches!(&first[0], Msg::Hello(n) if n.ends_with("/t1")));
-    assert!(matches!(&read_all(&c2)[0], Msg::Hello(n) if n.ends_with("/t2")));
-    let m = read_all(&c3);
-    assert!(matches!(&m[0], Msg::Hello(n) if n.ends_with("/t1")));
-    let Msg::Values(es) = &m[1] else { panic!("{m:?}") };
-    assert_eq!(es[0].key, "var/s.k");
-    assert!(es.iter().any(|e| e.key == "var/s.gone" && e.value.is_none() && e.version == 2), "{es:?}");
-    let Msg::Events(ev) = &m[2] else { panic!("{m:?}") };
-    assert_eq!(ev.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), vec![lost_event.as_str(), "next"]);
-    assert_eq!(m.last(), Some(&Msg::Checkpoint(false)));
-}
-
-#[test]
-fn a_failed_connect_keeps_the_removals_for_the_next_full_state() {
-    let raw = Raw::new();
-    let mut o = DataStreamOptions::new(&raw.path, format!("reactor-{DEV}"), true);
-    o.connect_interval = Duration::ZERO;
-    let s = DataStream::new(o);
-    let full = || vec![Entry::set("var/s.k", 1i64).at(1)];
-    // The datalogger can't be reached: the removal waits.
-    let away = raw.path.with_extension("away");
-    std::fs::rename(&raw.path, &away).unwrap();
-    let b = Batch { entries: vec![Entry::remove("var/s.gone").at(2)], ..Batch::default() };
-    assert_eq!(s.send("t1", b, &mut full.clone()), Sent::NotConnected);
-    std::fs::rename(&away, &raw.path).unwrap();
-    assert_eq!(s.send("t1", Batch::default(), &mut full.clone()), Sent::Reconnected);
-    let c = raw.accept();
-    drop(s);
-    let m = read_all(&c);
-    let Msg::Values(es) = &m[1] else { panic!("{m:?}") };
-    assert!(es.iter().any(|e| e.key == "var/s.gone" && e.value.is_none() && e.version == 2), "{es:?}");
-}
-
-#[test]
-fn events_dropped_beyond_the_cap_are_reported_with_their_count() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg = data_root(tmp.path());
-    let sock_dir = tmp.path().join("sock");
-    let mut o = DataStreamOptions::new(socket_path(&sock_dir), format!("reactor-{DEV}"), true);
-    o.connect_interval = Duration::ZERO;
-    o.max_unsent_event_bytes = 200;
-    let s = DataStream::new(o);
-    let full = || run_keys(1);
-    // No datalogger: quick failures, events kept up to the cap.
-    let t0 = Instant::now();
-    for i in 0..20 {
-        let b = Batch { events: vec![event(&format!("e{i}"))], ..Batch::default() };
-        assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::NotConnected);
-    }
-    assert!(t0.elapsed() < Duration::from_secs(2), "the sender blocked");
-    let ds = Datalogger::new(SystemClock::shared(), cfg.clone());
-    ds.open_experiment(FOLDER).unwrap();
-    ds.spawn_committer().unwrap();
-    let server = serve::serve(serve::server_builder(&sock_dir), ds.clone()).unwrap();
-    assert_eq!(s.send("coordinator", Batch { checkpoint: commit(), ..Batch::default() }, &mut full.clone()), Sent::Reconnected);
-    DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m").flush().unwrap();
-    let r = DbReader::open(&cfg.db_path(FOLDER)).unwrap();
-    let names: Vec<(String, Option<String>)> = r
-        .connection()
-        .prepare("SELECT event, data FROM records WHERE kind = 1 ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(names[0].0, RECORDS_LOST);
-    let data: serde_json::Value = serde_json::from_str(names[0].1.as_ref().unwrap()).unwrap();
-    let kept = names.len() as u64 - 1;
-    assert_eq!(data["count"].as_u64().unwrap() + kept, 20, "{names:?}");
-    drop(server);
-}
-
-/// Soak finding (WP13b3): a reactor killed right after a checkpoint with
-/// changes, while the last periodic commit is long ago. The end of its
-/// connections commits its last consistent state at once, without a
-/// `flush` and without waiting for the next periodic commit.
-#[test]
-fn the_end_of_a_crashed_senders_connection_commits_its_last_checkpoint_at_once() {
+fn the_end_of_a_crashed_owners_connection_commits_its_last_checkpoint_at_once() {
     let rig = Rig::with(|c| c.commit_interval = Duration::from_secs(600));
-    let s = rig.stream(&format!("reactor-{DEV}"), true);
-    let full = run_keys(1);
-    // The first start's commit checkpoint is committed at once.
-    let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(10)], checkpoint: commit(), ..Batch::default() };
-    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Reconnected);
-    wait_until("the commit checkpoint committed", || rig.stored().get("var/s.x") == Some(&PlainValue::Int(1)));
-    // A change and a plain checkpoint: held until the next periodic commit.
-    let b = Batch { entries: vec![Entry::set("var/s.x", 2i64).at(11)], checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
-    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Live);
+    rig.client().record(&dev(DEV)).unwrap();
+    let o = rig.owner("script:s");
+    o.step(vec![val("var/s.x", 1i64)], vec![]);
+    o.settle();
+    rig.client().flush(false).unwrap();
+    o.step(vec![val("var/s.x", 2i64)], vec![]);
+    o.run(|s| s.update(val("var/s.x", 3i64)));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(rig.stored()["var/s.x"], PlainValue::Int(1), "not committed before the connection ends");
-    // The process dies: its connection ends.
-    s.disconnect();
+    drop(o);
     wait_until("the last checkpoint committed at the connection's end", || {
         rig.stored().get("var/s.x") == Some(&PlainValue::Int(2))
     });
 }
 
 #[test]
-fn flush_answers_with_a_sender_that_keeps_sending() {
+fn flush_answers_with_an_owner_that_keeps_sending() {
     let rig = Rig::new();
+    rig.client().record(&dev(DEV)).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Arc::new(rig.stream(&format!("reactor-{DEV}"), true));
-    let full = run_keys(1);
-    assert_eq!(s.send("coordinator", Batch::default(), &mut || full.clone()), Sent::Reconnected);
-    let (s2, stop2) = (s.clone(), stop.clone());
+    let sock = rig.sock();
+    let stop2 = stop.clone();
     let t = std::thread::spawn(move || {
-        let mut i = 0u64;
+        let o = Owner::new(sock, &format!("reactor-{DEV}"), "script:s", Reconnects::new());
+        let mut i = 0i64;
         while !stop2.load(Ordering::Relaxed) {
-            let b = Batch { entries: vec![Entry::set("var/s.i", i as i64).at(100 + i)], events: vec![event("tick")], checkpoint: Some(CheckpointArgs::default()) };
-            s2.send("s", b, &mut Vec::new);
+            o.step(vec![val("var/s.i", i)], vec![event("tick")]);
             i += 1;
         }
     });
     std::thread::sleep(Duration::from_millis(100));
-    let t0 = Instant::now();
-    rig.client().flush().unwrap();
-    // It answers at all (a busy machine makes it slow: 5 s was too tight).
-    assert!(t0.elapsed() < Duration::from_secs(30), "flush took {:?}", t0.elapsed());
+    for sync in [false, true] {
+        let t0 = Instant::now();
+        rig.client().flush(sync).unwrap();
+        // It answers at all (a busy machine makes it slow: 5 s was too tight).
+        assert!(t0.elapsed() < Duration::from_secs(30), "flush took {:?}", t0.elapsed());
+    }
     stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
 }
 
+/// The supervisor still sends through the old [`DataStream`] (stage 3
+/// moves it to a sink): values and events, no checkpoints.
 #[test]
 fn the_supervisor_never_blocks_and_its_state_arrives_once_the_datalogger_is_up() {
     let mut rig = Rig::new();
@@ -459,7 +377,7 @@ fn the_supervisor_never_blocks_and_its_state_arrives_once_the_datalogger_is_up()
     let mut o = DataStreamOptions::new(&path, "supervisor", false);
     o.connect_interval = Duration::ZERO;
     let s = DataStream::new(o);
-    let full = || vec![Entry::set("system/process/hal", "running".to_string()).at(1), Entry::set("hal/healthy", true).at(2)];
+    let full = || vec![Entry::set("system/process/hal", "running".to_string()), Entry::set("hal/healthy", true)];
     let t0 = Instant::now();
     for _ in 0..50 {
         assert_eq!(s.send("watch", Batch::default(), &mut full.clone()), Sent::NotConnected);
@@ -476,55 +394,48 @@ fn the_supervisor_never_blocks_and_its_state_arrives_once_the_datalogger_is_up()
             sys.extend(entries.into_iter().map(|e| (e.key, e.value)));
         }
     }
-    rig.client().flush().unwrap();
+    rig.client().flush(false).unwrap();
     assert_eq!(rig.events("system").iter().filter(|e| e.0 == "fault").count(), 1, "committed with an experiment open");
 }
 
+/// A datalogger restart: the owners reconnect (the one that sends first,
+/// the others by the wake of their process's reconnect counter) and send
+/// their full state; the recorded set comes from the database; the stored
+/// state is every owner's last checkpointed state; `flush` never waits
+/// for an owner.
 #[test]
-fn a_datalogger_restart_in_the_middle_of_a_full_set_never_stores_a_partial_set() {
+fn after_a_datalogger_restart_the_owners_full_states_are_stored() {
     let mut rig = Rig::new();
-    let s = rig.stream(&format!("reactor-{DEV}"), true);
-    let full = run_keys(1);
-    assert_eq!(s.send("coordinator", Batch { checkpoint: commit(), ..Batch::default() }, &mut || full.clone()), Sent::Reconnected);
-    rig.client().flush().unwrap();
+    rig.client().record(&dev(DEV)).unwrap();
+    let rc = Reconnects::new();
+    let owners: Vec<Owner> = ["adapters", "coordinator", "script:s"]
+        .iter()
+        .map(|o| Owner::new(rig.sock(), &format!("reactor-{DEV}"), o, rc.clone()))
+        .collect();
+    for (i, o) in owners.iter().enumerate() {
+        o.step(vec![val(&format!("var/o{i}.v"), 1i64)], vec![]);
+        o.settle();
+    }
+    rig.client().flush(false).unwrap();
     rig.crash();
-    // A script thread reconnects first with its own keys only.
-    let t = rig.stream(&format!("reactor-{DEV}"), true);
-    let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(50)], ..Batch::default() };
-    assert_eq!(t.send("s", b, &mut Vec::new), Sent::Reconnected);
-    rig.client().flush().unwrap();
-    assert!(!rig.stored().contains_key("var/s.x"), "nothing written before the coordinator's checkpoint");
-    // The coordinator's send finds the old connection gone and reconnects.
-    let b = Batch { entries: vec![Entry::set("var/c.y", 2i64).at(51)], ..Batch::default() };
-    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Reconnected);
-    rig.client().flush().unwrap();
-    let st = rig.stored();
-    assert!(st.contains_key("var/s.x") && st.contains_key("var/c.y"), "{st:?}");
-}
-
-/// `flush` after a datalogger restart (rpc-methods.md, `flush`):
-/// it doesn't wait for a device whose coordinator has not
-/// checkpointed since the datalogger's start.
-#[test]
-fn flush_after_a_datalogger_restart_never_waits_for_the_coordinators_checkpoint() {
-    let mut rig = Rig::new();
-    let s = rig.stream(&format!("reactor-{DEV}"), true);
-    let full = run_keys(1);
-    assert_eq!(s.send("coordinator", Batch { checkpoint: commit(), ..Batch::default() }, &mut || full.clone()), Sent::Reconnected);
-    rig.client().flush().unwrap();
-    rig.crash();
-    rig.client().flush().unwrap();
-    // A script thread reconnects with its own keys: no state yet.
-    let t = rig.stream(&format!("reactor-{DEV}"), true);
-    let b = Batch { entries: vec![Entry::set("var/s.x", 1i64).at(50)], ..Batch::default() };
-    assert_eq!(t.send("s", b, &mut Vec::new), Sent::Reconnected);
+    rig.client().flush(false).unwrap();
+    owners[2].step(vec![val("var/o2.v", 2i64)], vec![]);
+    for o in &owners {
+        o.settle();
+    }
     let t0 = Instant::now();
-    rig.client().flush().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(5), "flush never waits for a checkpoint");
-    // The coordinator reconnects with its full state and a checkpoint.
-    let b = Batch { checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
-    assert_eq!(s.send("coordinator", b, &mut || full.clone()), Sent::Reconnected);
-    rig.client().flush().unwrap();
+    rig.client().flush(true).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    let st = rig.stored();
+    assert_eq!(
+        (st["var/o0.v"].clone(), st["var/o1.v"].clone(), st["var/o2.v"].clone()),
+        (PlainValue::Int(1), PlainValue::Int(1), PlainValue::Int(2))
+    );
+    // The new datalogger stores them without being told again.
+    owners[0].step(vec![val("var/o0.v", 5i64)], vec![]);
+    owners[0].settle();
+    rig.client().flush(false).unwrap();
+    assert_eq!(rig.stored()["var/o0.v"], PlainValue::Int(5));
 }
 
 struct Proc(std::process::Child);
@@ -537,12 +448,17 @@ impl Drop for Proc {
 }
 
 fn spawn_binary(tmp: &Path, cfg: &DataloggerConfig) -> Proc {
+    spawn_binary_with(tmp, cfg, 3600)
+}
+
+/// The binary with a commit interval of `interval` s.
+fn spawn_binary_with(tmp: &Path, cfg: &DataloggerConfig, interval: u64) -> Proc {
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_chibio-datalogger"))
         .arg("--socket-dir")
         .arg(tmp.join("sock"))
         .arg("--data-root")
         .arg(&cfg.data_root)
-        .args(["--commit-interval", "3600"])
+        .args(["--commit-interval", &interval.to_string()])
         .env_remove("RUST_LOG")
         .env_remove("CHIBIO_SOCKET_DIR")
         .env_remove("CHIBIO_DATA_DIR")
@@ -571,8 +487,11 @@ fn set_pointer(cfg: &DataloggerConfig) {
     std::fs::write(&pointer, serde_json::to_string(&p).unwrap()).unwrap();
 }
 
+/// The binary restarted after a kill resumes the current experiment with
+/// its recorded devices before the owners reconnect (review G3); a SIGTERM
+/// stop marks a clean stop; an ended experiment is never reopened.
 #[test]
-fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopens_an_ended_one() {
+fn the_binary_resumes_the_current_experiment_with_its_recorded_devices() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
     set_pointer(&cfg);
@@ -580,15 +499,22 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     let sock_dir = tmp.path().join("sock");
     let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
     wait_until("the binary to serve", || client.health().is_ok());
-    {
-        let mut o = DataStreamOptions::new(socket_path(&sock_dir), format!("reactor-{DEV}"), true);
-        o.connect_interval = Duration::ZERO;
-        let s = DataStream::new(o);
-        let b = Batch { events: vec![event("a"), event("b")], checkpoint: commit(), ..Batch::default() };
-        assert_eq!(s.send("coordinator", b, &mut || run_keys(1)), Sent::Reconnected);
-        client.flush().unwrap();
-    }
+    client.record(&dev(DEV)).unwrap();
+    let o = Owner::new(socket_path(&sock_dir), &format!("reactor-{DEV}"), "coordinator", Reconnects::new());
+    o.step(vec![val("var/c.x", 1i64)], vec![event("a"), event("b")]);
+    o.settle();
+    client.flush(false).unwrap();
     // SAFETY: plain kill(2) of our child.
+    assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGKILL) }, 0);
+    wait_exit(&mut proc);
+    let mut proc = spawn_binary(tmp.path(), &cfg);
+    wait_until("the binary to serve", || client.health().is_ok());
+    o.step(vec![val("var/c.x", 2i64)], vec![event("c")]);
+    o.settle();
+    client.flush(true).unwrap();
+    assert_eq!(stored_in(&cfg, DEV)["var/c.x"], PlainValue::Int(2), "stored without a new record");
+    drop(o);
+    // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
     assert!(wait_exit(&mut proc).success());
     let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
@@ -604,15 +530,13 @@ fn the_binary_resumes_the_current_experiment_commits_on_sigterm_and_never_reopen
     assert!(wait_exit(&mut proc).success());
 }
 
-/// The stop under load: eight reactors keep
-/// sending while the binary gets SIGTERM; each ends with a commit
-/// checkpoint during the drain, which the shutdown writer writes (the
-/// periodic commit is an hour away), then its connection ends. Nothing is
-/// lost, and the binary exits soon after the last stream ended, with the
-/// clean-stop mark.
+/// The stop under load: eight reactors keep sending while the binary gets
+/// SIGTERM, then their connections end. Every checkpointed value and event
+/// is stored, the binary exits soon after the last connection ended, with
+/// the clean-stop mark.
 #[test]
 fn a_stop_under_load_from_eight_reactors_loses_nothing_and_ends_in_time() {
-    const N: u64 = 100;
+    const N: i64 = 100;
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
     set_pointer(&cfg);
@@ -621,73 +545,252 @@ fn a_stop_under_load_from_eight_reactors_loses_nothing_and_ends_in_time() {
     let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
     wait_until("the binary to serve", || client.health().is_ok());
     let devices: Vec<String> = (0..8).map(|i| format!("4916362302172915{i:04}")).collect();
-    let stored = |d: &str| -> BTreeMap<String, PlainValue> {
-        DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
-    };
+    for d in &devices {
+        client.record(&dev(d)).unwrap();
+    }
     let halfway = Arc::new(std::sync::Barrier::new(devices.len() + 1));
-    let committed = Arc::new(std::sync::Barrier::new(devices.len() + 1));
-    let done = Arc::new(std::sync::Barrier::new(devices.len() + 1));
     let threads: Vec<_> = devices
         .iter()
         .map(|d| {
             let (d, path) = (d.clone(), socket_path(&sock_dir));
-            let (halfway, committed, done) = (halfway.clone(), committed.clone(), done.clone());
+            let halfway = halfway.clone();
             std::thread::spawn(move || {
-                let mut o = DataStreamOptions::new(path, format!("reactor-{d}"), true);
-                o.connect_interval = Duration::ZERO;
-                let s = DataStream::new(o);
-                let full = || run_keys(1);
-                let b = Batch { checkpoint: commit(), ..Batch::default() };
-                assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Reconnected);
+                let o = Owner::new(path, &format!("reactor-{d}"), "coordinator", Reconnects::new());
                 for i in 0..N {
                     if i == N / 2 {
+                        o.settle();
                         halfway.wait();
                     }
-                    let b = Batch {
-                        entries: vec![Entry::set("var/s.i", i as i64).at(10 + i)],
-                        events: vec![event(&format!("e{i}"))],
-                        checkpoint: Some(CheckpointArgs::default()),
-                    };
-                    assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Live, "{d} at {i}");
+                    o.step(vec![val("var/s.i", i)], vec![event(&format!("e{i}"))]);
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                let b = Batch { events: vec![event("stop")], checkpoint: commit(), ..Batch::default() };
-                assert_eq!(s.send("coordinator", b, &mut full.clone()), Sent::Live);
-                committed.wait();
-                // Ends when the main thread has seen the commit written.
-                done.wait();
-                s.disconnect();
+                o.settle();
             })
         })
         .collect();
     halfway.wait();
     // SAFETY: plain kill(2) of our child.
     assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
-    committed.wait();
-    for d in &devices {
-        wait_until("the drain's commit checkpoint written by the shutdown writer", || {
-            stored(d).get("var/s.i") == Some(&PlainValue::Int(N as i64 - 1))
-        });
-    }
-    done.wait();
     let t0 = Instant::now();
     for t in threads {
         t.join().unwrap();
     }
     assert!(wait_exit(&mut proc).success());
-    assert!(t0.elapsed() < Duration::from_secs(10), "exited {:?} after the streams ended", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(15), "exited {:?} after the streams ended", t0.elapsed());
     let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
     let marks: i64 = c.query_row("SELECT count(*) FROM clean_stop", [], |r| r.get(0)).unwrap();
     assert_eq!(marks, 1, "every stream ended: the clean-stop mark");
     for d in &devices {
+        assert_eq!(stored_in(&cfg, d)["var/s.i"], PlainValue::Int(N - 1), "{d}");
         let n: i64 = c
             .query_row(
                 "SELECT count(*) FROM records r JOIN devices v ON v.dev = r.dev
-                 WHERE v.device_id = ?1 AND r.kind = 1 AND (r.event GLOB 'e[0-9]*' OR r.event = 'stop')",
+                 WHERE v.device_id = ?1 AND r.kind = 1 AND r.event GLOB 'e[0-9]*'",
                 [d],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, N as i64 + 1, "{d}: every event stored");
+        assert_eq!(n, N, "{d}: every event stored");
     }
+}
+
+/// The resident memory of process `pid` (kB), from `/proc`.
+fn rss_kb(pid: u32) -> Option<u64> {
+    let st = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    st.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
+/// A small deterministic generator for the chaos.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Stress (docs/datasink.md 4, 5; by hand): 16 owners on 4 devices, each
+/// a sink on its own thread, against the binary while it is killed and
+/// restarted at random points, stopped (SIGSTOP) for up to 3 s, and its
+/// database locked by another writer (failed commits). After the chaos:
+/// the stored state of every device is each owner's last value; per
+/// variable the history rows grow in time and value; per owner the stored
+/// events keep their order; the recorded set survived every restart; the
+/// binary never panicked and its memory stayed bounded.
+/// `STRESS_SECS` (default 60), `STRESS_SEED` (default: the time).
+#[test]
+#[ignore = "stress run, by hand"]
+fn stress_owners_against_a_killed_stalled_and_locked_binary() {
+    use std::sync::Mutex;
+    let secs: u64 = std::env::var("STRESS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = data_root(tmp.path());
+    set_pointer(&cfg);
+    let sock_dir = tmp.path().join("sock");
+    let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
+    let proc = Arc::new(Mutex::new(spawn_binary_with(tmp.path(), &cfg, 1)));
+    wait_until("the binary to serve", || client.health().is_ok());
+    let devices: Vec<String> = (0..4).map(|i| format!("4916362302172915{i:04}")).collect();
+    for d in &devices {
+        client.record(&dev(d)).unwrap();
+    }
+    let owners = ["adapters", "coordinator", "script:a", "script:b"];
+    let stop = Arc::new(AtomicBool::new(false));
+    let threads: Vec<_> = devices
+        .iter()
+        .flat_map(|d| {
+            let rc = Reconnects::new();
+            owners.iter().map(move |o| (d.clone(), o.to_string(), rc.clone()))
+        })
+        .map(|(d, o, rc)| {
+            let (path, stop) = (socket_path(&sock_dir), stop.clone());
+            std::thread::spawn(move || {
+                let own = Owner::new(path, &format!("reactor-{d}"), &o, rc);
+                let var = format!("var/{}.v", o.replace("script:", "").replace("coordinator", "c").replace("adapters", "hw"));
+                let mut rec = Meta::new(KeyKind::Output { persist: true });
+                rec.record = true;
+                let mut i = 0i64;
+                let mut longest = Duration::ZERO;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    let mut e = val(&var, i);
+                    e.meta = Some(rec.clone());
+                    let mut es = vec![e, val(&format!("status/{o}"), i)];
+                    if i % 50 == 0 {
+                        // Now and then a large value.
+                        es.push(val(&format!("script/{o}/big"), "z".repeat(3000 + i as usize % 1000)));
+                    }
+                    let ev = (i % 5 == 0).then(|| EventRecord::immediate(o.clone(), "n", serde_json::json!({ "n": i })).stamped(now_us()));
+                    let t0 = Instant::now();
+                    own.step(es, ev.into_iter().collect());
+                    longest = longest.max(t0.elapsed());
+                    std::thread::sleep(Duration::from_millis(3 + (i as u64 % 7)));
+                }
+                // Settle: the last values are the owner's state.
+                let until = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let s = own.stats();
+                    if s.connected && !s.blocked && s.pending == 0 && s.unsent_events == 0 && !s.checkpoint_owed {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "{d}/{o} did not settle: {s:?}");
+                    own.run(|s| s.pump());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let st = own.stats();
+                (d, o, var, i, longest, st)
+            })
+        })
+        .collect();
+    // The chaos.
+    let seed = std::env::var("STRESS_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| now_us() | 1);
+    eprintln!("seed {seed}");
+    let mut rng = Rng(seed);
+    let end = Instant::now() + Duration::from_secs(secs);
+    let (mut kills, mut stops, mut locks, mut max_rss) = (0, 0, 0, 0u64);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100 + rng.below(1500)));
+        let pid = proc.lock().unwrap().0.id();
+        if let Some(r) = rss_kb(pid) {
+            max_rss = max_rss.max(r);
+        }
+        match rng.below(10) {
+            0..=2 => {
+                kills += 1;
+                let mut p = proc.lock().unwrap();
+                // SAFETY: plain kill(2) of our child.
+                unsafe { libc::kill(p.0.id() as libc::pid_t, libc::SIGKILL) };
+                let st = wait_exit(&mut p);
+                assert!(st.code().is_none(), "killed, not exited: {st:?}");
+                *p = spawn_binary_with(tmp.path(), &cfg, 1);
+            }
+            3..=5 => {
+                stops += 1;
+                // SAFETY: as above.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+                std::thread::sleep(Duration::from_millis(200 + rng.below(2800)));
+                // SAFETY: as above.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+            }
+            6..=7 => {
+                locks += 1;
+                let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
+                c.busy_timeout(Duration::from_secs(5)).unwrap();
+                c.execute_batch("BEGIN IMMEDIATE").unwrap();
+                std::thread::sleep(Duration::from_millis(500 + rng.below(3000)));
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            _ => {}
+        }
+        if let Some(ex) = proc.lock().unwrap().0.try_wait().unwrap() {
+            panic!("the binary exited by itself: {ex:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    wait_until("the binary to serve", || client.health().is_ok());
+    client.flush(true).unwrap();
+    let pid = proc.lock().unwrap().0.id();
+    let rss_end = rss_kb(pid).unwrap_or(0);
+    max_rss = max_rss.max(rss_end);
+    let c = rusqlite::Connection::open(cfg.db_path(FOLDER)).unwrap();
+    let mut longest = Duration::ZERO;
+    let (mut dropped, mut lost_rows) = (0u64, 0i64);
+    for (d, o, var, last, l, st) in &results {
+        longest = longest.max(*l);
+        dropped += st.dropped_values_total + st.dropped_events_total;
+        let s = stored_in(&cfg, d);
+        assert_eq!(s.get(var), Some(&PlainValue::Int(*last)), "{d}/{o}: the last value stored");
+        assert_eq!(s.get(&format!("status/{o}")), Some(&PlainValue::Int(*last)), "{d}/{o}");
+        // History of the variable: time and value grow with seq.
+        let name = var.strip_prefix("var/").unwrap();
+        let rows: Vec<(f64, f64)> = c
+            .prepare(
+                "SELECT r.t_exp, sv.value FROM sample_values sv JOIN variables v ON v.var = sv.var
+                 JOIN records r ON r.dev = sv.dev AND r.seq = sv.seq JOIN devices x ON x.dev = sv.dev
+                 WHERE x.device_id = ?1 AND v.name = ?2 ORDER BY sv.seq",
+            )
+            .unwrap()
+            .query_map([d.as_str(), name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(!rows.is_empty(), "{d}/{o}: history rows");
+        for w in rows.windows(2) {
+            assert!(w[0].0 <= w[1].0 && w[0].1 <= w[1].1, "{d}/{o}: history out of order: {w:?}");
+        }
+        // Events of the owner: in order.
+        let ns: Vec<i64> = c
+            .prepare(
+                "SELECT json_extract(r.data, '$.n') FROM records r JOIN devices x ON x.dev = r.dev
+                 WHERE x.device_id = ?1 AND r.kind = 1 AND r.source = ?2 ORDER BY r.seq",
+            )
+            .unwrap()
+            .query_map([d.as_str(), o.as_str()], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(ns.windows(2).all(|w| w[0] < w[1]), "{d}/{o}: events out of order");
+        let lost: i64 = c
+            .query_row(
+                "SELECT count(*) FROM records r JOIN devices x ON x.dev = r.dev WHERE x.device_id = ?1 AND r.event = 'records_lost'",
+                [d.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        lost_rows = lost_rows.max(lost);
+        eprintln!("{d}/{o}: last {last}, {} history rows, {} events, sink {st:?}", rows.len(), ns.len());
+    }
+    eprintln!(
+        "{secs} s: kills {kills}, stops {stops}, locks {locks}; longest owner call {longest:?}; sinks dropped {dropped}; \
+         records_lost events per device at most {lost_rows}; datalogger RSS max {max_rss} kB, at the end {rss_end} kB"
+    );
+    assert!(longest < Duration::from_millis(100), "an owner call took {longest:?}");
+    assert!(max_rss < 200_000, "the datalogger's memory: {max_rss} kB");
+    // SAFETY: as above.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert!(wait_exit(&mut proc.lock().unwrap()).success());
 }

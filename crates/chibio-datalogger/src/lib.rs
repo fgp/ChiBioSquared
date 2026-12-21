@@ -1,28 +1,30 @@
-//! The datalogger (docs/design.md 6.10, 7.7), without its
+//! The datalogger (docs/design.md 7.7, docs/datasink.md 5), without its
 //! transport.
 //!
-//! The senders (each thread of a reactor, the supervisor) send `value`,
-//! `event` and, from a reactor, `checkpoint` one way, each thread on its own
-//! connection. The datalogger keeps per device a consistent state (the
-//! combination of its connections' last checkpoints, newest version per
-//! key) and per connection the updates since its checkpoint, numbers and
-//! stamps what it reads, derives history rows at checkpoints, and commits
-//! the consistent states with the events and history rows (the
-//! **committer**): at the interval, at a commit checkpoint (the device's
-//! later items held until it is done), at the end of a connection and at
-//! `flush`. A failed commit is never tried again: its events and history
-//! rows are dropped and reported by a `records_lost` event, the keyed
-//! state goes with the next commit. The datalogger never stops reading its
+//! The senders (each key owner of a reactor, the supervisor's publisher)
+//! send `value`, `event`, `clear` and `checkpoint` one way, each owner on
+//! its own connection. The datalogger keeps per device a state (per key the
+//! last value received, applied at its connection's checkpoint) and per
+//! connection the updates since its checkpoint, numbers what it reads,
+//! derives a history row at each checkpoint, and commits the changed keys
+//! of the recorded devices with their events and history rows (the
+//! **committer**): at the interval, at the end of a connection and at
+//! `flush` (with `sync` forced to flash). Which devices are recorded, the
+//! manager says (`record`, `stop_recording`); the set is kept in the
+//! experiment's database. A failed commit is never tried again: its events
+//! and history rows are dropped and reported by a `records_lost` event, the
+//! keys go with the next commit. The datalogger never stops reading its
 //! senders: beyond a byte bound it drops events and history rows and
 //! counts them (the [`board`](Board)). Everything is relayed to the **subscribers**
 //! ([`Datalogger::listen`]). The memory is the [`board`](Board).
 //!
 //! # Time
-//! Everything is stamped with experiment time only: boot time
-//! (`CLOCK_BOOTTIME`) plus the offset of the open experiment's row of this
-//! boot in its `time_base` table, which the manager writes (the first at
-//! the creation, one per boot at its first resume) and the datalogger reads
-//! at `open_experiment` (again at a repeated one). The datalogger
+//! Everything is stamped with experiment time only: the senders' source
+//! stamps (boot time, `CLOCK_BOOTTIME`, docs/datasink.md 5.5) plus the
+//! offset of the open experiment's row of this boot in its `time_base`
+//! table, which the manager writes (the first at the creation, one per
+//! boot at its first resume) and the datalogger reads at
+//! `open_experiment` (again at a repeated one). The datalogger
 //! *anchors* that row: while the clock is trusted (`system/time`) it sets
 //! the row's real time, back-projected to the row's instant, when the clock
 //! turns trusted and whenever the real-time clock is set
@@ -51,15 +53,15 @@ pub mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use chibio_api::ids::DeviceId;
 use chibio_api::stream::{
-    CheckpointArgs, DataloggerLiveness, EventBatch, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
+    CheckpointArgs, ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
 };
 use chibio_clock::{Clock, Signal};
 
@@ -142,6 +144,9 @@ pub enum DataloggerError {
     /// A commit failed (`flush`).
     #[error("commit failed: {0}")]
     Commit(String),
+    /// No experiment is open (`record`, `stop_recording`).
+    #[error("no experiment is open")]
+    NotOpen,
     #[error("{0}")]
     Db(#[from] DbError),
 }
@@ -171,9 +176,6 @@ pub struct Datalogger {
     /// The byte bound is reached (for the log).
     full: AtomicBool,
     committer: Mutex<Option<JoinHandle<()>>>,
-    /// Commit checkpoints waiting for their device's other connections to
-    /// be read.
-    stashed: Mutex<HashMap<ConnId, (CheckpointArgs, Stamp)>>,
 }
 
 impl Datalogger {
@@ -190,7 +192,6 @@ impl Datalogger {
             stopping: AtomicBool::new(false),
             full: AtomicBool::new(false),
             committer: Mutex::new(None),
-            stashed: Mutex::new(HashMap::new()),
         })
     }
 
@@ -269,21 +270,14 @@ impl Datalogger {
 
     // ---- the senders -------------------------------------------------------------
 
-    /// A connection's hello: the connections to read to their end and close
-    /// first, and whether the device's state starts over after them
-    /// ([`start_over`](Self::start_over)).
-    pub fn hello(&self, conn: ConnId, client: &str, instance: u64) -> (Vec<ConnId>, bool) {
+    /// A connection's hello: the old connections of the same name, to read
+    /// to their end and close first (design.md 7.7).
+    pub fn hello(&self, conn: ConnId, client: &str) -> Vec<ConnId> {
         self.with_board(|b| {
-            let r = b.hello(conn, client, instance);
+            let r = b.hello(conn, client);
             b.publish_own();
             r
         })
-    }
-
-    /// The device of `conn` starts over (a new incarnation of its sender).
-    pub fn start_over(&self, conn: ConnId) {
-        let s = self.stamp();
-        self.with_board(|b| b.input(conn, Input::StartOver, s));
     }
 
     /// `value`.
@@ -301,39 +295,28 @@ impl Datalogger {
         self.with_board(|b| b.input(conn, Input::Events(batch.records), s));
     }
 
-    /// `checkpoint`. A commit checkpoint first needs the device's other
-    /// connections read to their current end: they are returned, and the
-    /// checkpoint waits until [`finish_checkpoint`](Self::finish_checkpoint).
-    pub fn checkpoint(&self, conn: ConnId, args: CheckpointArgs) -> Vec<ConnId> {
+    /// `checkpoint`.
+    pub fn checkpoint(&self, conn: ConnId, args: CheckpointArgs) {
         let s = self.stamp();
         self.with_board(|b| {
-            if args.commit {
-                let others = b.siblings(conn);
-                if !others.is_empty() {
-                    lock(&self.stashed).insert(conn, (args, s));
-                    return others;
-                }
-            }
             b.input(conn, Input::Checkpoint(args), s);
-            Vec::new()
-        })
+            if args.dropped > 0 {
+                b.publish_own();
+            }
+        });
     }
 
-    /// The device's other connections were read: the stashed commit
-    /// checkpoint of `conn` is applied.
-    pub fn finish_checkpoint(&self, conn: ConnId) {
-        let Some((args, s)) = lock(&self.stashed).remove(&conn) else { return };
-        self.with_board(|b| b.input(conn, Input::Checkpoint(args), s));
+    /// `clear`.
+    pub fn clear(&self, conn: ConnId, pattern: ClearPattern, stamp: u64) {
+        let s = self.stamp();
+        self.with_board(|b| b.input(conn, Input::Clear(pattern, stamp), s));
     }
 
-    /// A connection ended (a sender's: a commit checkpoint for its state).
+    /// A connection ended (a sender's: what it checkpointed is committed
+    /// soon).
     pub fn closed(&self, conn: ConnId) {
         let s = self.stamp();
-        let stashed = lock(&self.stashed).remove(&conn);
         self.with_board(|b| {
-            if let Some((args, st)) = stashed {
-                b.input(conn, Input::Checkpoint(args), st);
-            }
             b.input(conn, Input::End, s);
             b.publish_own();
         });
@@ -361,9 +344,10 @@ impl Datalogger {
     }
 
     /// `flush`, once every connection was read to its current end: `done`
-    /// is called when everything read before is committed.
-    pub fn flush(&self, done: Box<dyn FnOnce(Result<()>) + Send>) {
-        self.with_board(|b| b.flush(Box::new(move |r| done(r.map_err(DataloggerError::Commit)))));
+    /// is called when everything read before is committed (with `sync`
+    /// forced to flash).
+    pub fn flush(&self, sync: bool, done: Box<dyn FnOnce(Result<()>) + Send>) {
+        self.with_board(|b| b.flush(sync, Box::new(move |r| done(r.map_err(DataloggerError::Commit)))));
     }
 
     // ---- subscriptions -------------------------------------------------------------
@@ -448,9 +432,13 @@ impl Datalogger {
         }
         let last = db.last_seqs()?;
         let exp_times = db.last_exp_times()?;
+        let recorded = db.recorded()?;
         let clean = db.take_clean_stop()?;
+        if !recorded.is_empty() {
+            tracing::info!(folder, devices = ?recorded, "recording the devices named before");
+        }
         self.with_board(|b| {
-            b.open_experiment(folder, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect());
+            b.open_experiment(folder, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect(), recorded);
             match clean {
                 Some(at) => tracing::info!("{folder}: the last stop was clean ({at:?}): nothing was lost"),
                 None if !last.is_empty() => {
@@ -493,6 +481,36 @@ impl Datalogger {
         });
         *wg = None;
         tracing::info!("experiment {folder} closed");
+        Ok(())
+    }
+
+    /// `record`: from now on what `device` sends is stored in the open
+    /// experiment (nothing it sent before); kept in its database, so a
+    /// restarted datalogger records it again (docs/datasink.md 5.2).
+    pub fn record(&self, device: &DeviceId) -> Result<()> {
+        self.set_recorded(device, true)
+    }
+
+    /// `stop_recording`: what `device` sends is no longer stored.
+    pub fn stop_recording(&self, device: &DeviceId) -> Result<()> {
+        self.set_recorded(device, false)
+    }
+
+    fn set_recorded(&self, device: &DeviceId, on: bool) -> Result<()> {
+        let wg = lock(&self.writer);
+        let Some(w) = wg.as_ref() else { return Err(DataloggerError::NotOpen) };
+        if lock(&self.board).recorded().contains(device) != on {
+            w.db.set_recorded(device, on)?;
+            tracing::info!(device = %device, folder = %w.folder, "{}", if on { "recording" } else { "recording stopped" });
+        }
+        self.with_board(|b| {
+            if on {
+                b.record(device);
+            } else {
+                b.stop_recording(device);
+            }
+            b.publish_own();
+        });
         Ok(())
     }
 
