@@ -369,7 +369,7 @@ impl InProcRig {
             c.send_view();
         }
         DataloggerClient::new(ext_socket_path(&u.sock), "testkit")
-            .flush()
+            .flush(false)
             .unwrap_or_else(|e| panic!("flushing the records of reactor {reactor}: {e}"));
         chibio_manager::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.records(&u.id, after, None))

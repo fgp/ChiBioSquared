@@ -284,15 +284,15 @@ impl Stack {
 
     /// Waits until the datalogger has passed on what was sent.
     pub fn flush(&self) {
-        DataloggerClient::new(dl_wire::ext_socket_path(self.sock.path()), "test").flush().unwrap();
+        DataloggerClient::new(dl_wire::ext_socket_path(self.sock.path()), "test").flush(false).unwrap();
     }
 }
 
-/// Sends `entries` (versions from `v0`) and a checkpoint on `s`.
-pub fn send_state(s: &DataStream, entries: &[(&str, PlainValue)], v0: u64) {
-    let es: Vec<Entry> = entries.iter().enumerate().map(|(i, (k, v))| Entry::set(*k, v.clone()).at(v0 + i as u64)).collect();
+/// Sends `entries` and a checkpoint on `s`.
+pub fn send_state(s: &DataStream, entries: &[(&str, PlainValue)]) {
+    let es: Vec<Entry> = entries.iter().map(|(k, v)| Entry::set(*k, v.clone())).collect();
     let all = es.clone();
-    let b = Batch { entries: es, checkpoint: Some(CheckpointArgs { commit: false, sync: false, ..Default::default() }), ..Batch::default() };
+    let b = Batch { entries: es, checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
     s.send("coordinator", b, &mut || all.clone());
 }
 

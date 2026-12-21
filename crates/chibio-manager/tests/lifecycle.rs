@@ -319,15 +319,15 @@ fn send_state_with(dir: &Path, d: &DeviceId, folder: &str, generation: u64, entr
     o.connect_interval = Duration::ZERO;
     let s = DataStream::new(o);
     let mut full = vec![
-        Entry::set(keys::RUN_EXPERIMENT, folder.to_string()).at(1),
-        Entry::set(keys::RUN_GENERATION, generation as i64).at(2),
-        Entry::set(keys::RUN_JOINED, true).at(4),
+        Entry::set(keys::RUN_EXPERIMENT, folder.to_string()),
+        Entry::set(keys::RUN_GENERATION, generation as i64),
+        Entry::set(keys::RUN_JOINED, true),
     ];
-    full.extend(entries.into_iter().enumerate().map(|(i, e)| e.at(10 + i as u64)));
-    let b = Batch { events, checkpoint: Some(CheckpointArgs { commit: true, sync: false, ..Default::default() }), ..Batch::default() };
+    full.extend(entries);
+    let b = Batch { events, checkpoint: Some(CheckpointArgs::default()), ..Batch::default() };
     s.send("coordinator", b, &mut || full.clone());
     // The datalogger may be down (a test stops it): then nothing is stored.
-    let _ = DataloggerClient::new(dl_wire::ext_socket_path(dir), "test").flush();
+    let _ = DataloggerClient::new(dl_wire::ext_socket_path(dir), "test").flush(false);
 }
 
 fn member(d: &DeviceId) -> MemberSpec {

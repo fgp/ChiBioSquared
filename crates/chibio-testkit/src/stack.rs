@@ -819,7 +819,7 @@ impl StackRig {
         use chibio_cq::services::datalogger::{DataloggerClient, socket_path};
         let opts = chibio_cq::service::CallOptions { deadline: Some(Duration::from_secs(30)), ..Default::default() };
         let ds = DataloggerClient::new(socket_path(self.sock.path()), "testkit").with_options(opts);
-        ds.flush().map(drop).map_err(|e| err("datalogger flush", e))
+        ds.flush(false).map(drop).map_err(|e| err("datalogger flush", e))
     }
 
     /// The datalogger's liveness (not healthy: a commit that keeps failing).

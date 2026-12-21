@@ -321,7 +321,7 @@ impl Rig {
 
     /// `flush` on the datalogger: everything sent so far is committed.
     pub fn flush(&self) {
-        DataloggerClient::new(ext_socket_path(&self.sock_dir), "test").flush().unwrap();
+        DataloggerClient::new(ext_socket_path(&self.sock_dir), "test").flush(false).unwrap();
     }
 
     /// The datalogger dies and a new one starts (nothing it held is
@@ -450,7 +450,8 @@ pub(super) fn db_records(rig: &Rig) -> Vec<Record> {
 /// when nothing is written to the database).
 pub(super) fn live_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {
     rig.flush();
-    rig.ds.inspect(|b| b.state_of(&Some(rig.id.clone())))
+    // (Nulls left out, as before stage 2 of docs/datasink.md.)
+    rig.ds.inspect(|b| b.state_of(&Some(rig.id.clone()))).into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
 }
 
 pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainValue> {

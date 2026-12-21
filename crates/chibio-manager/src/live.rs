@@ -310,6 +310,11 @@ impl Inner {
                 self.committed.insert(device.clone(), committed_seq);
                 self.push(WatchItem::Committed { device, committed_seq });
             }
+            // Stage 2 of docs/datasink.md: a clear's keys leave the view at
+            // the checkpoint that follows (stage 4 revisits nulls and clears).
+            StreamItem::Cleared { device, keys } => {
+                self.devices.entry(device).or_default().pending.extend(keys.into_iter().map(Entry::null));
+            }
             StreamItem::Connection { device, connected } => {
                 if connected {
                     let d = self.devices.entry(device.clone()).or_default();
@@ -347,7 +352,7 @@ impl Inner {
         d.t_exp = ck.t_exp;
         let entries: Vec<Entry> = if full {
             let mut v: Vec<Entry> = d.state.values().cloned().collect();
-            v.extend(old.keys().filter(|k| !d.state.contains_key(*k)).map(|k| Entry::remove(k.clone())));
+            v.extend(old.keys().filter(|k| !d.state.contains_key(*k)).map(|k| Entry::null(k.clone())));
             v
         } else {
             changed.into_values().collect()
@@ -573,7 +578,7 @@ impl Live {
                 if i.own.remove(&key).is_none() {
                     return;
                 }
-                Entry::remove(key)
+                Entry::null(key)
             }
         };
         i.push(WatchItem::System { full: false, entries: vec![e] });

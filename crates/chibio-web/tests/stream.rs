@@ -25,7 +25,7 @@ async fn item(sse: &mut Sse, f: impl Fn(&serde_json::Value) -> bool) -> serde_js
 async fn the_state_then_changes() {
     let s = Stack::new();
     let a = s.stream(A);
-    send_state(&a, &[("var/x", 1.0.into())], 1);
+    send_state(&a, &[("var/x", 1.0.into())]);
     s.flush();
     // Until the manager has it (its datalogger subscription lags the
     // flush): a stream opened before gets A's state later, as a change.
@@ -44,7 +44,7 @@ async fn the_state_then_changes() {
     assert_eq!(st["full"], true);
     assert_eq!(st["entries"][0]["key"], "var/x");
     // A change: one state item with it.
-    send_state(&a, &[("var/x", 2.0.into())], 10);
+    send_state(&a, &[("var/x", 2.0.into())]);
     s.flush();
     let st = item(&mut sse, |i| i["kind"] == "state" && i["device"] == A).await;
     assert_eq!((st["full"].as_bool(), st["entries"][0]["value"].as_f64()), (Some(false), Some(2.0)));
@@ -52,7 +52,7 @@ async fn the_state_then_changes() {
     let sys = s.system_stream();
     let v = chibio_api::stream::PlainValue::Map([("trusted".to_string(), true.into())].into());
     sys.send("time", chibio_cq::services::datalogger::Batch::default(), &mut || {
-        vec![chibio_api::stream::Entry::set("system/time", v.clone()).at(1)]
+        vec![chibio_api::stream::Entry::set("system/time", v.clone())]
     });
     s.flush();
     item(&mut sse, |i| i["kind"] == "system" && i["entries"].as_array().unwrap().iter().any(|e| e["key"] == "system/time")).await;
@@ -92,7 +92,7 @@ async fn many_streams() {
         sse.next_named("items", WAIT).await;
     }
     let a = s.stream(A);
-    send_state(&a, &[("var/y", 3.0.into())], 1);
+    send_state(&a, &[("var/y", 3.0.into())]);
     s.flush();
     for sse in &mut all {
         item(sse, |i| i["kind"] == "state" && i["device"] == A).await;
