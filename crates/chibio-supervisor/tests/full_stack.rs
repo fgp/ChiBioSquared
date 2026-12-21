@@ -56,6 +56,9 @@ use chibio_clock::{Clock, SystemClock};
 use chibio_cq::services::reactor::{self as reactor_wire, ReactorClient};
 use chibio_cq::services::supervisor::{self as supervisor_wire, SupervisorClient};
 
+#[path = "full_stack/stress.rs"]
+mod stress;
+
 const PROBE: &str = r#"
 declare_variable("n", #{ defaultvalue: 0, record: true });
 on(every(1.0), "tick");
