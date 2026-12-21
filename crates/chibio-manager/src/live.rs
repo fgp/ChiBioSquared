@@ -81,7 +81,7 @@ pub const EXPERIMENT_KEY: &str = "manager/experiment";
 /// A relayed change waiting for its checkpoint.
 enum Pending {
     /// A value (null included).
-    Set(Entry),
+    Set(Box<Entry>),
     /// A key a `clear` removed from the live view.
     Clear(String),
 }
@@ -311,7 +311,7 @@ impl Inner {
                 self.committed.insert(ds.device, ds.committed_seq);
             }
             StreamItem::Values { device: Some(d), entries } => {
-                self.devices.entry(d).or_default().pending.extend(entries.into_iter().map(Pending::Set));
+                self.devices.entry(d).or_default().pending.extend(entries.into_iter().map(|e| Pending::Set(Box::new(e))));
             }
             StreamItem::Values { device: None, entries } => {
                 // (A null is kept: an ordinary value, docs/datasink.md 1.)
@@ -347,6 +347,7 @@ impl Inner {
         for p in pending {
             match p {
                 Pending::Set(e) => {
+                    let e = *e;
                     let meta = e.meta.clone().or_else(|| d.state.get(&e.key).and_then(|o| o.meta.clone()));
                     let e = Entry { meta, ..e };
                     d.state.insert(e.key.clone(), e.clone());
