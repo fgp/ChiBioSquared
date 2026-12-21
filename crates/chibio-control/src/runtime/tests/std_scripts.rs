@@ -990,7 +990,7 @@ struct Row {
 /// A thermostat run of `secs` with the thermostat `code` and the chemostat, whose
 /// medium rate (nominal ml/min) follows `rate`; `at` is called every 10 s before the
 /// step (e.g. to change the physics). The chemostat ramps the medium rate in over
-/// `smoothing` cycles.
+/// `ramp.0` cycles, `ramp.1` cycles after the request.
 #[allow(clippy::too_many_arguments)]
 fn thermo_run(
     code: &str,
@@ -1000,7 +1000,7 @@ fn thermo_run(
     secs: f64,
     target: &dyn Fn(f64) -> f64,
     rate: &dyn Fn(f64) -> f64,
-    smoothing: i64,
+    ramp: (i64, i64),
     at: &dyn Fn(&Sim, f64),
 ) -> Vec<Row> {
     let s = sim(physics, 0.3, seed);
@@ -1011,7 +1011,8 @@ fn thermo_run(
     let w = |k: &str, x: f64| crate::adapters::testutil::api_write(&s.store, k, Value::Float(x)).unwrap();
     w("thermostat.target", target(0.0));
     w("chemostat.pump1_rate", rate(0.0));
-    crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_smoothing", Value::Int(smoothing)).unwrap();
+    crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_smoothing", Value::Int(ramp.0)).unwrap();
+    crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_delay", Value::Int(ramp.1)).unwrap();
     s.host.activate("thermostat").unwrap();
     s.host.activate("chemostat").unwrap();
     let (mut rows, mut tgt, mut r) = (Vec::new(), target(0.0), rate(0.0));
@@ -1099,7 +1100,7 @@ const NO_EVENTS: &dyn Fn(&Sim, f64) = &|_, _| {};
 fn thermostat_compensates_the_medium() {
     for (lag, seed) in [(15.0, 3), (60.0, 4), (85.0, 5)] {
         let rate = trains(12.0, 12.0, 6.0, 3600.0);
-        let run = |code| thermo_run(code, dosing_physics(lag), seed, 37.0, 6.0 * 3600.0, &|_| 37.0, &rate, 1, NO_EVENTS);
+        let run = |code| thermo_run(code, dosing_physics(lag), seed, 37.0, 6.0 * 3600.0, &|_| 37.0, &rate, (1, 0), NO_EVENTS);
         let (kf, pi, legacy) = (run(THERMOSTAT), run(PI_FF), run(LEGACY_PI));
         // From the second train on (the first one teaches the gain).
         let from = 3600.0 + 24.0 * 60.0;
@@ -1149,6 +1150,73 @@ fn chemostat_ramps_the_medium_in_and_out() {
     let full = got.iter().rposition(|x| x.0 == 8.0).unwrap();
     let after: Vec<_> = seen[first + full + 1..].iter().map(|x| (x.0, x.2)).collect();
     assert_eq!(&after[..4], &[(6.0, 6.0), (4.0, 2.0), (2.0, 0.0), (0.0, 0.0)], "{seen:?}");
+
+    // With a delay of 2 cycles: nothing for 2 cycles (but all of it owed, and announced
+    // one cycle ahead), then the same ramp.
+    let s = sim(PhysicsParams::default(), 0.3, 1);
+    s.start(&["chemostat"], &[
+        ("chemostat.pump1_rate", Value::Float(8.0)),
+        ("chemostat.pump1_smoothing", Value::Int(4)),
+        ("chemostat.pump1_delay", Value::Int(2)),
+    ]);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        s.run_for(60.0);
+        seen.push((s.f("chemostat.pump1_dosed"), s.f("chemostat.pump1_next"), s.f("chemostat.pump1_pending")));
+    }
+    s.assert_healthy();
+    let first = seen.iter().position(|x| x.2 > 0.0).unwrap();
+    let want = [(0.0, 0.0, 8.0), (0.0, 2.0, 16.0), (2.0, 4.0, 22.0), (4.0, 6.0, 26.0), (6.0, 8.0, 28.0), (8.0, 8.0, 28.0)];
+    for (g, w) in seen[first..].iter().zip(want.iter()) {
+        assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9, "{seen:?}");
+    }
+}
+
+/// With the medium ramp and delay the waste pump still runs, in every cycle, at least 4
+/// times as long as the medium pump plus 4.2 s (as in legacy): also while the ramp's
+/// tail pumps medium after the request (and the waste rate set with it) dropped to 0.
+#[test]
+fn chemostat_waste_keeps_up_with_the_ramp_in_every_cycle() {
+    let s = sim(PhysicsParams::default(), 0.3, 1);
+    s.start(&["chemostat"], &[("chemostat.pump1_smoothing", Value::Int(4)), ("chemostat.pump1_delay", Value::Int(2))]);
+    let set = |p1: f64| {
+        // As the turbidostat sets them: the waste for the request, 0 without one.
+        let p2 = if p1 > 0.0 { 4.0 * p1 + 4.2 * 4.0 } else { 0.0 };
+        crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_rate", Value::Float(p1)).unwrap();
+        crate::adapters::testutil::api_write(&s.store, "chemostat.pump2_rate", Value::Float(p2)).unwrap();
+    };
+    // Requests per minute: a train, a stop, a short one, a step down, a stop.
+    let plan = [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 3.0, 3.0, 0.0, 12.0, 12.0, 12.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let dt = 0.25;
+    let mut runs: [Vec<(f64, f64)>; 2] = [Vec::new(), Vec::new()];
+    let mut since: [Option<f64>; 2] = [None, None];
+    let mut t = 0.0;
+    for p1 in plan {
+        set(p1);
+        for _ in 0..(60.0 / dt) as usize {
+            s.run_for(dt);
+            t += dt;
+            for (i, pump) in [PumpId::P1, PumpId::P2].into_iter().enumerate() {
+                let on = s.sim.pump_drive(Slot::M0, pump) != Some(PumpDrive::Off);
+                match (on, since[i]) {
+                    (true, None) => since[i] = Some(t),
+                    (false, Some(t0)) => {
+                        runs[i].push((t0, t - t0));
+                        since[i] = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    s.assert_healthy();
+    let [medium, waste] = runs;
+    assert!(medium.len() >= 12, "medium runs: {medium:?}");
+    for (t0, d) in &medium {
+        // The waste run that starts with it.
+        let w = waste.iter().find(|(tw, _)| (tw - t0).abs() <= 2.0 * dt).map_or(0.0, |x| x.1);
+        assert!(w >= 4.0 * d + 4.2 - 2.0 * dt, "t={t0}: medium {d} s, waste {w} s\nmedium {medium:?}\nwaste {waste:?}");
+    }
 }
 
 /// With the chemostat's medium ramp (4 cycles) the thermostat heats ahead of the ramp,
@@ -1158,12 +1226,15 @@ fn chemostat_ramps_the_medium_in_and_out() {
 fn thermostat_heats_ahead_of_a_medium_ramp() {
     for (lag, seed) in [(15.0, 3), (85.0, 5)] {
         let rate = trains(12.0, 12.0, 6.0, 3600.0);
-        let run = |smoothing| thermo_run(THERMOSTAT, dosing_physics(lag), seed, 37.0, 6.0 * 3600.0, &|_| 37.0, &rate, smoothing, NO_EVENTS);
-        let (step, ramp) = (run(1), run(4));
+        let run = |ramp| thermo_run(THERMOSTAT, dosing_physics(lag), seed, 37.0, 6.0 * 3600.0, &|_| 37.0, &rate, ramp, NO_EVENTS);
+        let (step, ramp, delayed) = (run((1, 0)), run((4, 0)), run((4, 1)));
         let from = 3600.0 + 24.0 * 60.0;
-        let (ds, dr) = (minute_devs(&step, from), minute_devs(&ramp, from));
+        let (ds, dr, dd) = (minute_devs(&step, from), minute_devs(&ramp, from), minute_devs(&delayed, from));
         let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        let msg = format!("lag {lag}: rms / worst 1-min mean: no ramp {:.2} / {:.2}, ramp {:.2} / {:.2}", rms(&ds), worst(&ds), rms(&dr), worst(&dr));
+        let msg = format!(
+            "lag {lag}: rms / worst 1-min mean: no ramp {:.2} / {:.2}, ramp {:.2} / {:.2}, ramp + delay 1 {:.2} / {:.2}",
+            rms(&ds), worst(&ds), rms(&dr), worst(&dr), rms(&dd), worst(&dd)
+        );
         eprintln!("{msg}");
         assert!(rms(&dr) < 0.75 * rms(&ds) && worst(&dr) < worst(&ds), "{msg}");
     }
@@ -1206,7 +1277,7 @@ fn thermostat_survives_an_empty_medium_bottle() {
             s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.0);
         }
     };
-    let rows = thermo_run(THERMOSTAT, dosing_physics(30.0), 7, 37.0, 7.0 * 3600.0, &|_| 37.0, &rate, 1, &empty);
+    let rows = thermo_run(THERMOSTAT, dosing_physics(30.0), 7, 37.0, 7.0 * 3600.0, &|_| 37.0, &rate, (1, 0), &empty);
     let peak = rows.iter().filter(|r| r.t > 3.0 * 3600.0).fold(0.0f64, |m, r| m.max(r.temp));
     let late = minute_devs(&rows, 6.0 * 3600.0);
     eprintln!("empty bottle: peak {peak:.2}, last hour rms {:.2}", rms(&late));
@@ -1255,17 +1326,19 @@ fn thermostat_traces() {
             continue;
         }
         let dosing = *t0 >= 30.0 && *name != "steps";
-        for (cname, code, smoothing) in [
-            ("kalman", THERMOSTAT, 1),
-            ("pi_gain", PI_FF, 1),
-            ("legacy", LEGACY_PI, 1),
-            ("kalman_ramp", THERMOSTAT, 4),
-            ("pi_gain_ramp", PI_FF, 4),
+        for (cname, code, ramp) in [
+            ("kalman", THERMOSTAT, (1, 0)),
+            ("pi_gain", PI_FF, (1, 0)),
+            ("legacy", LEGACY_PI, (1, 0)),
+            ("kalman_ramp", THERMOSTAT, (4, 0)),
+            ("pi_gain_ramp", PI_FF, (4, 0)),
+            ("kalman_ramp_d1", THERMOSTAT, (4, 1)),
+            ("kalman_ramp_d2", THERMOSTAT, (4, 2)),
         ] {
-            if smoothing > 1 && !dosing {
+            if ramp != (1, 0) && !dosing {
                 continue;
             }
-            let rows = thermo_run(code, phys.clone(), 21, *t0, *secs, target, rate, smoothing, *at);
+            let rows = thermo_run(code, phys.clone(), 21, *t0, *secs, target, rate, ramp, *at);
             let mut out = String::from("t,temp,duty,target,rate,dosed\n");
             for r in &rows {
                 out += &format!("{:.0},{:.4},{:.4},{:.2},{:.3},{:.3}\n", r.t, r.temp, r.duty, r.target, r.rate, r.dosed);

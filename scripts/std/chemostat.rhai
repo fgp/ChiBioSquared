@@ -21,7 +21,7 @@
 //
 // With `pump1_smoothing` above 1 the medium pump doses the mean of the last that many
 // requested rates (`pump1_rate`), so a change of the rate ramps in over that many
-// cycles. What it doses this cycle is `pump1_dosed`, what it will dose in the next one
+// cycles; with `pump1_delay` above 0 it starts that many cycles after the request. What it doses this cycle is `pump1_dosed`, what it will dose in the next one
 // if the request stays as it is `pump1_next`: the thermostat heats ahead with it. What
 // the ramp will still pump of the requests so far is `pump1_pending`: the turbidostat
 // counts it as pumped.
@@ -40,6 +40,10 @@ declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
 // thermostat can heat ahead of it (docs/thermostat-v2/report.tex, section 5). Legacy: 1.
 declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 4, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
                              description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
+// 0: in the simulator a delay helped the temperature only for heater lags longer than a
+// cycle, and it delays every dilution (docs/thermostat-v2/report.tex, section 5).
+declare_variable("pump1_delay", #{ direction: "input", defaultvalue: 0, min: 0, max: 5, label: "Medium delay", group: "Pumps", unit: "cycles",
+                         description: "a requested medium rate starts to be pumped this many cycles later (then ramps in over the medium ramp)" });
 declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump1_next", #{ defaultvalue: 0.0, unit: "ml/min", label: "Medium next cycle", group: "Pumps", precision: 2 });
 declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
@@ -129,23 +133,29 @@ fn handle_settled(info) { emit("settled"); }
 // the waste pump also runs in the 10 cycles after the last medium, and every fifth
 // cycle for longer, to keep its tubes clear.
 fn handle_measured(info) {
+    // The medium ramp: a request is pumped in n shares, one per cycle, starting k cycles
+    // after it was made (an FIR filter whose first k coefficients are 0). Requests
+    // missing at the start count as 0.
     let n = max(chemostat.pump1_smoothing, 1);
+    let k = max(chemostat.pump1_delay, 0);
     state.requests.push(chemostat.pump1_rate);
-    while state.requests.len() > n { state.requests.remove(0); }
-    let sum = 0.0;
-    for r in state.requests { sum += r; }
-    let medium = sum / n;                // missing ones (at the start) count as 0
-    let oldest = if state.requests.len() == n { state.requests[0] } else { 0.0 };
-    chemostat.pump1_dosed = medium;
-    chemostat.pump1_next = (sum - oldest + chemostat.pump1_rate) / n;
-    // Each request is pumped in n shares, one per cycle; the newest has had one.
-    let pending = 0.0;
+    while state.requests.len() > n + k { state.requests.remove(0); }
     let len = state.requests.len();
+    let medium = 0.0;
+    let next = if k == 0 { chemostat.pump1_rate } else { 0.0 };   // the next request: as this one
+    let pending = 0.0;
     for i in 0..len {
-        let age = len - 1 - i;
-        pending += state.requests[i] * (n - 1 - age) / n;
+        let age = len - 1 - i;           // 0: this cycle's request
+        let r = state.requests[i];
+        if age >= k && age < k + n { medium += r; }
+        if age + 1 >= k && age + 1 < k + n { next += r; }
+        // The shares still to come: at the ages after this one, up to k + n - 1.
+        pending += r * max(k + n - 1 - max(age, k - 1), 0);
     }
-    chemostat.pump1_pending = pending * chemostat.cycle;
+    medium /= n;
+    chemostat.pump1_dosed = medium;
+    chemostat.pump1_next = next / n;
+    chemostat.pump1_pending = pending / n * chemostat.cycle;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
     let slack = 0.06 * chemostat.flow / chemostat.cycle;
     if medium > 0.0 && chemostat.pump2_rate < least - slack {

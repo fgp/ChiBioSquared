@@ -1627,7 +1627,7 @@ steadily, the script emits the condition `chemostat.stirring`; scripts that
 measure the stirred culture hold it, and the stirrer does not stop while it is
 held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
-pumps start: pump 1 (medium) runs for `pump1_dosed` / `flow` seconds per minute of the cycle (the mean of the last `pump1_smoothing` requested `pump1_rate`s), pump 2 (waste)
+pumps start: pump 1 (medium) runs for `pump1_dosed` / `flow` seconds per minute of the cycle (the mean of `pump1_smoothing` requested `pump1_rate`s, the newest `pump1_delay` cycles old), pump 2 (waste)
 for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. As they start, the script emits the event `chemostat.pumping` (every cycle, also when neither pump runs), for scripts that run pumps 3 and 4 at the same time (section 10.7b). When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
 dropped (`clear_events`, section 3.7). While a script still holds the
 condition when the next cycle should begin, that begins a minute later.
@@ -1639,6 +1639,7 @@ condition when the next cycle should begin, that begins a minute later.
 | `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
 | `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
 | `pump1_smoothing` | input | 4 cycles | the medium ramp: pump 1 doses the mean of the requested `pump1_rate` of this many cycles, so a change ramps in (and out) over them. The thermostat heats ahead of the ramp and the turbidostat counts what it still owes (docs/thermostat-v2/report.tex, section 5). 1: as requested, as in legacy |
+| `pump1_delay` | input | 0 cycles | a requested rate starts to be pumped this many cycles later, then ramps in over `pump1_smoothing`: the thermostat learns of a train before its first dose. Every dilution starts that much later |
 | `pump1_dosed` | output, recorded | 0 ml/min | what pump 1 doses this cycle |
 | `pump1_next` | output | 0 ml/min | what it will dose next cycle if `pump1_rate` stays |
 | `pump1_pending` | output | 0 ml | what the ramp still owes of the rates requested so far (nominal, at `flow`) |

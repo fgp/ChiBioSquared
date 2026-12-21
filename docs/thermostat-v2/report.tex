@@ -475,6 +475,32 @@ cool the vial six times less, and the turbidostat reactors are unchanged. The zi
 take a little longer, because their dilution now ramps in, and the growth estimate after
 3 h is 2.3/h instead of 2.6/h (true 2.8/h; it starts at 2.0 and converges per zigzag).
 
+\subsection{A delay before the ramp}
+The chemostat can also start a request $k$ cycles late (\texttt{pump1\_delay}; the first
+$k$ FIR coefficients are 0). The thermostat then learns of a train one cycle before its
+first dose. \texttt{pump1\_next} and \texttt{pump1\_pending} include the delay.
+Ramp $N = 4$, rms [min, max] of the 1-minute means (\si{\celsius}):
+
+\begin{center}\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+& no ramp & $k = 0$ & $k = 1$ & $k = 2$\\
+\midrule
+trains (lag \SI{40}{s}) & 0.22 [$-0.72$, $+0.81$] & 0.12 [$-0.56$, $+0.43$] & 0.12 [$-0.42$, $+0.38$] & 0.13 [$-0.56$, $+0.38$]\\
+turbidostat-like & 0.30 [$-1.59$, $+1.06$] & 0.13 [$-0.54$, $+0.34$] & 0.13 [$-0.70$, $+0.36$] & 0.15 [$-0.86$, $+0.39$]\\
+lag 30$\to$\SI{75}{s} & 0.29 [$-1.24$, $+1.24$] & 0.16 [$-0.62$, $+0.61$] & 0.16 [$-0.55$, $+0.56$] & 0.16 [$-0.68$, $+0.63$]\\
+trains, lag \SI{85}{s}: rms / worst & 0.27 / 0.79 & 0.12 / 0.48 & 0.11 / 0.39 & --\\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+A delay helps only when the heater lag is longer than a cycle; with the ramp, what
+remains is mostly the per-dose sawtooth, pump scatter and the learning of $g$, which no
+delay changes. A delay of $k$ cycles also delays every dilution. With fast growth that
+lets the OD overshoot: with a doubling time of \SI{20}{min}, $e^{\ln 2 \cdot 3/20}$, about
+11\,\% in 3 minutes. The delay therefore defaults to 0.
+
 \begin{figure}[p]
 \centering
 \rampfig{trains}{50}{300}{35.5}{38.5}{Medium trains, without and with the ramp}\\[0.5em]
@@ -502,7 +528,8 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
   those vectors could be replayed against \texttt{legacy\_control} instead.
   \texttt{thermalized} is unchanged.
 \item Medium ramp (section~\ref{sec:ramp}): the chemostat variables
-  \texttt{pump1\_smoothing} (default 4; 1: off, as in legacy), \texttt{pump1\_dosed},
+  \texttt{pump1\_smoothing} (default 4; 1: off, as in legacy), \texttt{pump1\_delay}
+  (default 0), \texttt{pump1\_dosed},
   \texttt{pump1\_next} and \texttt{pump1\_pending}. The turbidostat uses the pending volume, and the
   thermostat heats ahead of the ramp. Both are unchanged while the ramp is off.
 \item Simulator: heater lag, mixing-in of medium at \texttt{medium\_c}, device-fitted
