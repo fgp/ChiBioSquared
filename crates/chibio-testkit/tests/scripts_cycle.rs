@@ -81,7 +81,8 @@ fn ci_turbidostat_two_zigzags() {
         // The waste tube at 20 ml: after the second zigzag's two doses the OD is 0.39.
         // (One dose of 5 ml more, which the turbidostat may give, makes it 0.31.)
         .at(secs(0.0), always(truth_od_between(0.30, 0.65)))
-        .at(secs(30.0), always(truth_temp_between(29.0, 31.0)))
+        // (A zigzag's doses of medium at the ambient 25 °C cool the vial by about a degree.)
+        .at(secs(30.0), always(truth_temp_between(27.5, 31.0)))
         .bound("chemostat.pump1_rate", 0.0, 5.0)
         .bound("turbidostat.target", 0.44 - 1e-9, 0.69 + 1e-9)
         .check_interval(secs(2.0))

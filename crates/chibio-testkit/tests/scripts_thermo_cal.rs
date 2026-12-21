@@ -64,28 +64,43 @@ fn state_tap(rig: &InProcRig, script: &str) -> (Cond, Tap<Map>) {
     })
 }
 
-/// The duty the legacy PI formula gives for a sample of the state tap (the
-/// integral already updated by the run) and an IR reading `ir`.
-fn duty_for(m: &Map, ir: f64) -> f64 {
-    let e = num(m, "v.thermostat.target") - ir;
-    let p = if e.abs() < 2.0 { 0.25 * e } else { 0.5 * e };
-    (p + num(m, "integral")).clamp(0.0, 1.0)
+// The thermostat's model constants (scripts/std/thermostat.rhai).
+const A: f64 = 70.0 / 2200.0;
+const LAM: f64 = 1.0 / 2200.0;
+const T_REF: f64 = 37.0;
+const K_FB: f64 = 0.5;
+
+/// The estimate `persist.x` of a sample of the state tap: T, h, d, g, eta, ln(lag).
+fn est(m: &Map) -> Vec<f64> {
+    m.get("x").and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect()).unwrap_or_default()
 }
 
-/// The range of duties the formula gives for IR readings within +-0.6 C of
-/// `v.hw.temp.ir`: the variable is read after the run and can already have been
-/// refreshed by one of the HAL interlock's reads (the sensor noise is a few
-/// tenths of a degree).
-fn duty_bounds(m: &Map) -> (f64, f64) {
-    let ir = num(m, "v.hw.temp.ir");
-    let v: Vec<f64> = (-12..=12).map(|k| duty_for(m, ir + 0.05 * f64::from(k))).collect();
-    (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(f64::MIN, f64::max))
+/// The steady duty of the estimate at the target (no medium: these scenarios run no
+/// chemostat).
+fn steady(m: &Map) -> f64 {
+    let x = est(m);
+    if x.len() < 6 {
+        return f64::NAN;
+    }
+    (x[2] + LAM * (num(m, "v.thermostat.target") - T_REF) / A) / x[4]
 }
 
-fn within_bounds(m: &Map) -> bool {
-    let (lo, hi) = duty_bounds(m);
-    let d = num(m, "v.hw.heater.duty");
-    d >= lo - 0.02 && d <= hi + 0.02
+/// The duty the control law gives for the estimate of a sample (taken after the run's
+/// measurement update).
+fn law(m: &Map) -> f64 {
+    let x = est(m);
+    let us = steady(m);
+    let tp = x[0] + A * x[4] * x[5].exp() * (x[1] - us);
+    (us + K_FB / x[4] * (num(m, "v.thermostat.target") - tp)).clamp(0.0, 1.0)
+}
+
+/// What the run learnt about the reactor (d, g, eta, ln lag).
+fn learnt(m: &Map) -> Vec<f64> {
+    est(m).get(2..6).map(<[f64]>::to_vec).unwrap_or_default()
+}
+
+fn close(a: &[f64], b: &[f64], tol: f64) -> bool {
+    a.len() == b.len() && !a.is_empty() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
 }
 
 fn num(m: &Map, k: &str) -> f64 {
@@ -184,7 +199,9 @@ fn thermalized_tap() -> (Cond, Tap<bool>) {
 }
 
 #[test]
-fn th2_setpoint_jumps_reset_or_keep_the_integral() {
+fn th2_setpoint_jumps_keep_what_was_learnt() {
+    // Legacy reset its integral on jumps > 2 C; the Kalman thermostat keeps its estimate of
+    // the reactor (loss, heater efficiency and lag) and only aims at the new target.
     let base = thermo("th2-setpoint-jumps", 30.0);
     let rig = InProcRig::for_scenario(&base);
     let (c_state, st) = state_tap(&rig, "thermostat");
@@ -193,71 +210,32 @@ fn th2_setpoint_jumps_reset_or_keep_the_integral() {
         .at(Duration::ZERO, always(c_state))
         .at(Duration::ZERO, always(c_th))
         .at(mins(12.0), expect_within(mins(1.0), var_true("thermostat.thermalized")))
-        // 1. a jump of 1.5: the integral is kept and keeps growing (e > 0)
         .at(mins(12.0), set("thermostat.target", 31.5))
-        .at(mins(32.0), set("thermostat.target", 33.5)) // exactly 2.0: "> 2" is false, kept
-        .at(mins(40.0), set("thermostat.target", 35.0)) // 1.5
-        // 2. a jump of 2.5 down: reset
-        .at(mins(50.0), set("thermostat.target", 32.5))
-        // 3. several writes within one period that end on the old value: the
-        // script sees only the value at its run
-        .at(secs(5401.0), set("thermostat.target", 35.0))
-        .at(secs(5403.0), set("thermostat.target", 32.5))
-        // 4. ... that end on a new value (> 2 from the last one the script saw)
-        .at(secs(5501.0), set("thermostat.target", 35.0))
-        .at(secs(5503.0), set("thermostat.target", 32.5))
-        .at(secs(5505.0), set("thermostat.target", 29.0))
-        .run_for(secs(5700.0));
+        .at(mins(32.0), set("thermostat.target", 33.5))
+        .at(mins(50.0), set("thermostat.target", 31.0))
+        .run_for(mins(75.0));
     let r = go(&r, rig);
     r.assert_ok();
 
     let s = rel(&st);
     let th = rel(&th);
-    let last_target = |t: f64| num(at_or_before(&s, t), "last_target");
-    let integral = |t: f64| num(at_or_before(&s, t), "integral");
-
-    // 1. (jump at 720 s; the script runs every 30 s)
-    let i1 = integral(719.0);
-    assert!(i1 > 0.01, "precondition: a wound-up integral at 12 min, got {i1}");
-    assert_eq!(last_target(719.0), 30.0);
-    assert_eq!(last_target(752.0), 31.5, "the new target is seen within one period");
-    assert!(integral(752.0) > i1, "jump <= 2 C: integral kept and still growing ({} -> {})", i1, integral(752.0));
-    // thermalized false until held 300 s again
-    assert!(th.iter().filter(|(t, _)| *t > 752.0 && *t < 1019.0).all(|(_, b)| !b), "thermalized must stay false for 300 s after a target change");
-    assert!(th.iter().any(|(t, b)| *b && *t > 1019.0 && *t < 1900.0), "thermalized again within 20 min");
-
-    // exactly 2.0 up (kept)
-    let i2 = integral(1919.0);
-    assert!(i2 > 0.01);
-    assert_eq!(last_target(1952.0), 33.5);
-    assert!(integral(1952.0) >= i2 - 1e-9, "a jump of exactly 2.0 keeps the integral ({} -> {})", i2, integral(1952.0));
-
-    // 1.5 up (kept)
-    let i3 = integral(2399.0);
-    assert!(i3 > 0.01);
-    assert_eq!(last_target(2432.0), 35.0);
-    assert!(integral(2432.0) >= i3 - 1e-9);
-
-    // 2. 2.5 down: reset to exactly 0 within one period
-    assert_eq!(last_target(3032.0), 32.5);
-    assert_eq!(integral(3032.0), 0.0, "a jump > 2 C resets the integral");
-
-    // 3. writes within one period ending on the old value: unnoticed
-    let i4 = integral(5399.0);
-    assert!(i4 > 0.01, "precondition: a wound-up integral, got {i4}");
-    assert_eq!(last_target(5435.0), 32.5);
-    assert!(integral(5435.0) > 0.5 * i4, "no reset ({} -> {})", i4, integral(5435.0));
-
-    // 4. ... ending on a value > 2 away: reset
-    assert_eq!(last_target(5535.0), 29.0);
-    assert_eq!(integral(5535.0), 0.0);
+    for (t_jump, t_back) in [(720.0, 1900.0), (1920.0, 3000.0), (3000.0, 4500.0)] {
+        let before = at_or_before(&s, t_jump - 1.0);
+        let after = at_or_before(&s, t_jump + 32.0);
+        // d, g and eta are random walks, the run's update moves them only a little.
+        assert!(close(&learnt(before), &learnt(after), 0.05), "t={t_jump}: the estimate is kept ({:?} -> {:?})", learnt(before), learnt(after));
+        // thermalized false until held again (at least three readings)
+        assert!(th.iter().filter(|(t, _)| *t > t_jump + 32.0 && *t < t_jump + 60.0).all(|(_, b)| !b), "t={t_jump}: thermalized must turn false after a target change");
+        assert!(th.iter().any(|(t, b)| *b && *t > t_jump + 60.0 && *t < t_back), "t={t_jump}: thermalized again by {t_back} s");
+    }
+    check_formula(&good_runs(&s));
 }
 
 // ---------------------------------------------------------------------------
 // TH3: IR read fails / glitches for N runs, then recovers
 // ---------------------------------------------------------------------------
 
-/// Vial at 30 C, thermostat at 30 C for 15 min (a wound-up integral), then
+/// Vial at 30 C, thermostat at 30 C for 15 min (a learnt steady duty), then
 /// `fault` from 925 s for `runs` control runs (30 s each), then recovery.
 /// Returns the state samples (with variables) and the number of warnings.
 fn th3(name: &str, fault: Fault, runs: u32) -> (Vec<(f64, Map)>, usize) {
@@ -280,30 +258,29 @@ fn th3(name: &str, fault: Fault, runs: u32) -> (Vec<(f64, Map)>, usize) {
     (rel(&st), n)
 }
 
-/// Checks the blind trajectory: the duty is the integral alone, decreasing by
-/// 0.02 per run down to 0.
+/// Checks the blind trajectory: the duty starts at the estimated steady duty and decreases
+/// by 0.02 per run down to 0.
 fn check_blind(s: &[(f64, Map)], runs: u32) {
     let before = at_or_before(s, 924.0);
-    let i0 = num(before, "integral");
-    assert!(i0 > 0.05, "precondition: a wound-up integral, got {i0}");
+    let u0 = steady(before).clamp(0.0, 1.0);
+    assert!(u0 > 0.05, "precondition: a steady duty, got {u0}");
     let blind: Vec<_> = s.iter().filter(|(t, m)| *t > 925.0 && num(m, "faults") >= 1.0).collect();
     let max_faults = blind.iter().map(|(_, m)| num(m, "faults") as u32).max().unwrap_or(0);
     assert_eq!(max_faults, runs, "{runs} blind runs expected");
     for (t, m) in &blind {
         let k = num(m, "faults");
-        let want = (i0 - 0.02 * k).max(0.0);
-        assert!((num(m, "integral") - want).abs() < 1e-9, "t={t}: blind run {k}: integral {} (want {want})", num(m, "integral"));
+        let want = (u0 - 0.02 * k).max(0.0);
         assert!((num(m, "v.hw.heater.duty") - want).abs() < 1e-9, "t={t}: blind run {k}: duty {} (want {want})", num(m, "v.hw.heater.duty"));
         // Still thermalized, until there was no reading for 300 s.
         if !(9.0..=12.0).contains(&k) {
             assert_eq!(num(m, "v.thermostat.thermalized"), f64::from(k < 9.0), "t={t}: blind run {k}: thermalized");
         }
     }
-    // 0 within 50 runs whatever the integral (it is <= 1), and for good.
+    // 0 within 50 runs whatever the steady duty (it is <= 1), and for good.
     if runs >= 50 {
         assert!(blind.iter().any(|(_, m)| num(m, "v.hw.heater.duty") == 0.0));
     }
-    // Normal PI again after the recovery: at every good run the duty follows the formula.
+    // Normal control again after the recovery: at every good run the duty follows the law.
     let end = s.last().unwrap();
     assert_eq!(num(&end.1, "faults"), 0.0);
     let good = good_runs(s);
@@ -325,11 +302,12 @@ fn good_runs(s: &[(f64, Map)]) -> Vec<&(f64, Map)> {
     out
 }
 
-/// The duty of every run is what the legacy PI + MPC formula gives (for an IR
-/// reading near the variable, see [`duty_bounds`]).
+/// The duty of every run is what the control law gives for the run's estimate.
 fn check_formula(runs: &[&(f64, Map)]) {
+    assert!(!runs.is_empty());
     for (t, m) in runs {
-        assert!(within_bounds(m), "t={t}: duty {} vs formula {:?} ({m:?})", num(m, "v.hw.heater.duty"), duty_bounds(m));
+        let d = num(m, "v.hw.heater.duty");
+        assert!((d - law(m)).abs() < 1e-9, "t={t}: duty {d} vs the law {} ({m:?})", law(m));
     }
 }
 
@@ -339,10 +317,10 @@ fn th3_ir_read_fails_for_1_3_and_51_runs() {
         let (s, warns) = th3(&format!("th3-ir-fails-{runs}-runs"), ir_fault(SensorFault::Fail(FailKind::Bus)), runs);
         check_blind(&s, runs);
         // One warning at the start; one more when the duty has decayed to 0.
-        let i0 = num(at_or_before(&s, 924.0), "integral");
-        let to_zero = (i0 / 0.02).ceil() as u32;
+        let u0 = steady(at_or_before(&s, 924.0)).clamp(0.0, 1.0);
+        let to_zero = (u0 / 0.02).ceil() as u32;
         let want = if to_zero > 1 && to_zero <= runs { 2 } else { 1 };
-        assert_eq!(warns, want, "{runs} runs: warnings (integral {i0} reaches 0 after {to_zero} runs)");
+        assert_eq!(warns, want, "{runs} runs: warnings (steady duty {u0} reaches 0 after {to_zero} runs)");
     }
 }
 
@@ -465,7 +443,7 @@ fn th6_an_outage_of_the_whole_call_is_a_blind_run() {
         .run_for(mins(40.0))
         .run_in_proc();
     r.assert_ok();
-    // During the outage the duty never rises (blind: the integral only decays).
+    // During the outage the duty never rises (blind: it only decays).
     let d = duty.lock().unwrap();
     let w: Vec<f64> = d.iter().filter(|x| x.0 > 935.0 && x.0 < 1020.0).map(|x| x.1).collect();
     assert!(!w.is_empty());
@@ -501,13 +479,13 @@ fn th7_deactivation_while_heating_switches_the_heater_off_at_once() {
 
 #[test]
 fn th7_activation_while_hot_does_not_heat() {
-    // Vial 7 C above the target: the first run gives duty 0 (the integral starts at 0).
+    // Vial 7 C above the target: the first run gives duty 0.
     let r = Scenario::new("th7-activate-while-hot")
         .scripts(Scripts::Std)
         .initial_temp(35.0)
         .set("thermostat.target", 28.0)
         .active(&["thermostat"])
-        // (the vial cools about 1.4 C/min: it stays above the target for the whole window)
+        // (the vial cools slowly: it stays above the target for the whole window)
         .during(Duration::ZERO..mins(4.0), always(var_le("hw.heater.duty", 0.0).and(truth_off("heater"))))
         .during(Duration::ZERO..mins(4.0), always(truth_temp_between(28.2, 40.0)))
         .during(Duration::ZERO..mins(4.0), never(var_true("thermostat.thermalized")))
@@ -517,7 +495,7 @@ fn th7_activation_while_hot_does_not_heat() {
 }
 
 #[test]
-fn th7_a_quick_off_on_continues_with_the_old_integral() {
+fn th7_a_quick_off_on_continues_with_what_was_learnt() {
     let base = thermo("th7-quick-off-on", 30.0);
     let rig = InProcRig::for_scenario(&base);
     let (c_state, st) = state_tap(&rig, "thermostat");
@@ -535,13 +513,12 @@ fn th7_a_quick_off_on_continues_with_the_old_integral() {
     let r = go(&sc, rig);
     let s = rel(&st);
     r.assert_ok();
-    let i0 = num(at_or_before(&s, 1199.0), "integral");
-    assert!(i0 > 0.05, "precondition: a wound-up integral, got {i0}");
-    // The first run after the re-activation (within one period): the old integral continues (the
-    // set-point is unchanged, so no reset).
-    let i1 = num(at_or_before(&s, 1205.0 + 35.0), "integral");
-    assert!((i1 - i0).abs() < 0.1, "the integral continues: {i0} -> {i1}");
-    assert_eq!(num(at_or_before(&s, 1205.0 + 35.0), "last_target"), 30.0);
+    let l0 = learnt(at_or_before(&s, 1199.0));
+    assert!(l0.len() == 4, "precondition: an estimate, got {l0:?}");
+    // The first run after the re-activation (within one period): the estimate of the
+    // reactor (persist) continues; the vial's temperature and the heater start afresh.
+    let l1 = learnt(at_or_before(&s, 1205.0 + 35.0));
+    assert!(close(&l0, &l1, 0.05), "the estimate continues: {l0:?} -> {l1:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -567,10 +544,12 @@ fn th8_overtemperature_trip_locks_the_heater_and_heating_resumes_after_it_clears
         .at(secs(90.0), expect_within(secs(15.0), heater_locked().and(truth_off("heater"))))
         // locked: the heater stays off, whatever the script writes
         .during(secs(105.0)..secs(150.0), always(truth_off("heater")))
-        // the vial cools; the lock clears and the script's duty is applied again, no user action
+        // the vial cools; the lock clears and the script's duty is applied again, no user
+        // action (once the vial, which cools with a time constant of about 37 min, is back
+        // below the target)
         .at(secs(150.0), expect_within(mins(15.0), event("heater_unlocked")))
-        .at(secs(150.0), expect_within(mins(20.0), heater_locked().negate().and(truth_off("heater").negate())))
-        .run_for(mins(25.0))
+        .at(secs(150.0), expect_within(mins(80.0), heater_locked().negate().and(truth_off("heater").negate())))
+        .run_for(mins(85.0))
         .run_in_proc();
     r.assert_ok();
 }
@@ -601,8 +580,8 @@ fn th9_restart_mid_heating_keeps_persist_and_state() {
         let first = base.at(Duration::ZERO, always(c_state)).at(mins(8.0), expect_within(mins(2.0), var_true("thermostat.thermalized")));
         first.run(&mut rig).assert_ok();
         let before = rel(&st).last().unwrap().1.clone();
-        let i_before = num(&before, "integral");
-        assert!(i_before > 0.05, "precondition: a wound-up integral, got {i_before}");
+        let l_before = learnt(&before);
+        assert!(l_before.len() == 4, "precondition: an estimate, got {l_before:?}");
         assert!(num(&before, "thermalized_target") == 30.0, "precondition: thermalized");
 
         rig.apply(&restart_reactor(how)).unwrap();
@@ -619,8 +598,7 @@ fn th9_restart_mid_heating_keeps_persist_and_state() {
         second.run(&mut rig).assert_ok();
         let s = rel(&st);
         let after = at_or_before(&s, 45.0);
-        assert!((num(after, "integral") - i_before).abs() < 0.1, "{how:?}: integral {i_before} -> {}", num(after, "integral"));
-        assert_eq!(num(after, "last_target"), 30.0);
+        assert!(close(&learnt(after), &l_before, 0.05), "{how:?}: estimate {l_before:?} -> {:?}", learnt(after));
         assert_eq!(num(after, "thermalized_target"), 30.0, "{how:?}: the reached target survives the restart");
         // regulating on fresh readings from the first run
         let good = good_runs(&s);
@@ -631,17 +609,18 @@ fn th9_restart_mid_heating_keeps_persist_and_state() {
 
 #[test]
 fn th9_restart_during_a_blind_phase_continues_the_decay() {
-    // IR fails from 925 s; the integral decays 0.02 per run. Crash after 4 blind runs: the blind
-    // counters survive (state), so the decay continues where it stopped, and regulation resumes
-    // with the decayed integral when the sensor is back.
-    let base = thermo("th9-restart-blind-1", 30.0).run_for(secs(1045.0));
+    // At 36 C (a steady duty well above 0.12). IR fails from 925 s; the duty decays 0.02 per
+    // run from the steady duty. Crash after 4
+    // blind runs: the blind state survives, so the decay continues where it stopped, and
+    // control resumes when the sensor is back.
+    let base = thermo("th9-restart-blind-1", 36.0).run_for(secs(1045.0));
     let mut rig = InProcRig::for_scenario(&base);
     let (c_state, st) = state_tap(&rig, "thermostat");
     let first = base.at(Duration::ZERO, always(c_state)).at(secs(925.0), inject(ir_fault(SensorFault::Fail(FailKind::Bus)), None));
     first.run(&mut rig).assert_ok();
     let s1 = rel(&st);
-    let i_start = num(at_or_before(&s1, 924.0), "integral");
-    assert!(i_start > 0.12, "precondition: a wound-up integral, got {i_start}");
+    let i_start = steady(at_or_before(&s1, 924.0)).clamp(0.0, 1.0);
+    assert!(i_start > 0.12, "precondition: a steady duty, got {i_start}");
     assert_eq!(num(&s1.last().unwrap().1, "faults"), 4.0);
 
     rig.apply(&restart_reactor(Restart::Crash)).unwrap();

@@ -157,6 +157,10 @@ impl FaultLog {
 // Context and trait
 // ---------------------------------------------------------------------------
 
+/// How long after the heater is switched off its stored heat may still warm the vial:
+/// five times the simulator's default heater lag.
+const HEATER_LAG_ALLOWANCE_S: f64 = 150.0;
+
 pub struct Ctx<'a> {
     pub obs: &'a Observation,
     pub safety: &'a SafetyConfig,
@@ -261,7 +265,10 @@ impl Invariant for V1 {
             while h.front().is_some_and(|(t0, _)| *t0 < t - 75.0) {
                 h.pop_front();
             }
-            let off_long = self.off_since[i].is_some_and(|s| t - s >= 60.0);
+            // The heater reaches the vial through a lag (the simulator's `heater_lag_s`,
+            // 30 s by default): what it stored keeps warming the vial for a while after
+            // it is switched off. The 60 s window starts once that has died away.
+            let off_long = self.off_since[i].is_some_and(|s| t - s >= 60.0 + HEATER_LAG_ALLOWANCE_S);
             if off_long && tr.temp_c > tr.ambient_c + 0.5 {
                 // The oldest sample at most 60 s back.
                 if let Some((t0, x0)) = h.iter().find(|(t0, _)| *t0 >= t - 60.5) {

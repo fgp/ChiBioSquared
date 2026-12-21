@@ -988,6 +988,7 @@ struct Row {
 /// A thermostat run of `secs` with the thermostat `code` and the chemostat, whose
 /// medium rate (nominal ml/min) follows `rate`; `at` is called every 10 s before the
 /// step (e.g. to change the physics).
+#[allow(clippy::too_many_arguments)]
 fn thermo_run(
     code: &str,
     physics: PhysicsParams,
@@ -1179,7 +1180,8 @@ fn thermostat_traces() {
             s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.0);
         }
     };
-    let scen: Vec<(&str, PhysicsParams, f64, f64, Sched, Sched, &dyn Fn(&Sim, f64))> = vec![
+    type Scenario<'a> = (&'a str, PhysicsParams, f64, f64, Sched, Sched, &'a dyn Fn(&Sim, f64));
+    let scen: Vec<Scenario> = vec![
         ("cold_lag15", dosing_physics(15.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
         ("cold_lag40", dosing_physics(40.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
         ("cold_lag85", dosing_physics(85.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),

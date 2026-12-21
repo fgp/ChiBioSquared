@@ -167,9 +167,10 @@ fn thermal_interlock_with_real_dynamics() {
     let t0 = r.sim.snapshot(Slot::M0).unwrap().temp_c;
     assert!((t0 - 25.0).abs() < 0.5);
     // Heat at full power: the HAL's own IR reads trip the 70 °C cut-off.
-    // (At 55 °C ambient; at 25 °C the simulated heater reaches only 50 °C.)
+    // (At 55 °C ambient, to get there within minutes: the vial's time constant is
+    // about 2200 s.)
     r.sim.set_ambient(Slot::M0, 55.0);
-    let tripped = heat_until(&r, &*rx, g.lease, s(600), || {
+    let tripped = heat_until(&r, &*rx, g.lease, s(1500), || {
         rx.info().unwrap().heater_lock.is_some()
     });
     assert!(tripped, "cut-off reached");
@@ -178,15 +179,22 @@ fn thermal_interlock_with_real_dynamics() {
     assert_eq!(cutoff_c, 70.0);
     assert!(ir_c > 70.0 && ir_c < 70.5, "tripped promptly: {ir_c}");
     assert_eq!(r.level(Slot::M0, Output::Heat), 0.0, "heater off");
-    let peak = r.sim.snapshot(Slot::M0).unwrap().temp_c;
-    assert!(peak < 70.6, "no overshoot beyond the cut-off: {peak}");
+    // What the heater stored (its 30 s lag) still flows into the vial after the cut:
+    // about 1 °C at full duty.
+    let mut peak = r.sim.snapshot(Slot::M0).unwrap().temp_c;
+    for _ in 0..180 {
+        rx.renew(g.lease, s(60)).unwrap();
+        r.run(s(1));
+        peak = peak.max(r.sim.snapshot(Slot::M0).unwrap().temp_c);
+    }
+    assert!(peak < 71.5, "overshoot beyond the cut-off only from the heater's lag: {peak}");
     assert!(matches!(
         rx.set_outputs(g.lease, &[lv(Output::Heat, 1.0)], Some(s(30))),
         Err(HalError::HeaterLocked { .. })
     ));
     // It cools; the HAL keeps reading and unlocks below 68 °C.
     let mut unlocked_at = None;
-    for _ in 0..180 {
+    for _ in 0..1200 {
         rx.renew(g.lease, s(60)).unwrap();
         r.run(s(1));
         if rx.info().unwrap().heater_lock.is_none() {
@@ -301,7 +309,7 @@ fn jammed_heating_reactor_triggers_controlled_power_cycle() {
         }
     }
     assert!(cut, "power cut by the watchdog");
-    let t_hot = r.sim.snapshot(Slot::M0).unwrap().temp_c;
+    let mut t_hot = r.sim.snapshot(Slot::M0).unwrap().temp_c;
     assert!(!r.hal.health().unwrap().healthy);
     assert!(
         matches!(rx1.read_temperatures(), Err(HalError::Unavailable { .. })),
@@ -315,8 +323,12 @@ fn jammed_heating_reactor_triggers_controlled_power_cycle() {
     rx1.read_temperatures().unwrap();
     assert!(r.hal.health().unwrap().healthy);
     assert!(r.sim.snapshot(Slot::M1).unwrap().powered);
-    // The jammed reactor cools down (heater off) and stays quarantined with the normal back-off.
-    r.run(s(60));
+    // The jammed reactor cools down (heater off; after the heat its 30 s lag stored has
+    // reached the vial) and stays quarantined with the normal back-off.
+    for _ in 0..180 {
+        r.run(s(1));
+        t_hot = t_hot.max(r.sim.snapshot(Slot::M0).unwrap().temp_c);
+    }
     let t_now = r.sim.snapshot(Slot::M0).unwrap().temp_c;
     assert!(t_now < t_hot, "cooling: {t_hot} → {t_now}");
     let st = r

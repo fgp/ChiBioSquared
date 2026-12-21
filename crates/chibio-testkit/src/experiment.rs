@@ -204,7 +204,9 @@ pub fn judge(r: usize, all: &[Sample], duration_s: f64, faults: bool) -> (String
         let window = || all.iter().filter(|s| s.t >= until - JUDGED_S && s.t < *until);
         let (end_min, end_max) = range(&mut window().map(|s| s.od));
         let (cold, warm) = range(&mut window().map(|s| s.temp_c));
-        want(&format!("lowest temperature{when}"), cold, 36.0, 38.0);
+        // A zigzag dilutes about a third of the vial at once with medium at the ambient
+        // 25 °C: that alone drops it to about 33 °C.
+        want(&format!("lowest temperature{when}"), cold, if zigzags(r) { 32.0 } else { 36.0 }, 38.0);
         want(&format!("highest temperature{when}"), warm, 36.0, 38.0);
         if zigzags(r) {
             // A zigzag takes about as long as the judged window: it need not hold a
