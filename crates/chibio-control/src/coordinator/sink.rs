@@ -432,7 +432,10 @@ impl DataSink {
             }
             None => lock(&self.view).all(),
         };
-        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: Some(CheckpointArgs { commit: true, sync, ..Default::default() }) })
+        // Stage 2 of docs/datasink.md: checkpoints no longer commit or sync
+        // (the manager's `flush(sync)` does); stage 3 replaces this sink.
+        let _ = sync;
+        self.label_and_send(Batch { entries, events: Vec::new(), checkpoint: Some(CheckpointArgs::default()) })
     }
 
     /// The calling thread's full state: the whole keyed view as last seen

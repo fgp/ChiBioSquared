@@ -58,7 +58,7 @@ impl Rig {
         self.h.control()
     }
     fn flush(&self) {
-        DataloggerClient::new(dl_wire::ext_socket_path(self.h.dir.path()), "test").flush().unwrap();
+        DataloggerClient::new(dl_wire::ext_socket_path(self.h.dir.path()), "test").flush(false).unwrap();
     }
     /// A reactor's data stream (no experiment: an idle reactor).
     fn reactor(&self, d: &DeviceId) -> DataStream {
@@ -85,17 +85,17 @@ impl Rig {
     }
 }
 
-/// Sends `entries` (versions from `v0`) with or without a checkpoint.
-fn send(s: &DataStream, entries: &[(&str, PlainValue)], v0: u64, checkpoint: bool, full: &mut Vec<Entry>) {
+/// Sends `entries` with or without a checkpoint.
+fn send(s: &DataStream, entries: &[(&str, PlainValue)], checkpoint: bool, full: &mut Vec<Entry>) {
     let es: Vec<Entry> =
-        entries.iter().enumerate().map(|(i, (k, v))| Entry::set(*k, v.clone()).at(v0 + i as u64)).collect();
+        entries.iter().map(|(k, v)| Entry::set(*k, v.clone())).collect();
     for e in &es {
         full.retain(|f| f.key != e.key);
         full.push(e.clone());
     }
     let b = Batch {
         entries: es,
-        checkpoint: checkpoint.then_some(CheckpointArgs { commit: false, sync: false, ..Default::default() }),
+        checkpoint: checkpoint.then_some(CheckpointArgs::default()),
         ..Batch::default()
     };
     let snapshot = full.clone();
@@ -144,7 +144,7 @@ fn live_state_and_watch_next() {
     rig.wait_up();
     let s = rig.reactor(&m0());
     let mut full = Vec::new();
-    send(&s, &[("status/phase", "idle".into()), ("var/a", 1.0.into())], 1, true, &mut full);
+    send(&s, &[("status/phase", "idle".into()), ("var/a", 1.0.into())], true, &mut full);
     rig.flush();
     wait_for("the idle reactor's state", || rig.state(&m0(), "").len() == 2);
     assert_eq!(rig.state(&m0(), "var/")["var/a"], PlainValue::Float(1.0));
@@ -157,7 +157,7 @@ fn live_state_and_watch_next() {
     assert_eq!(st.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["var/a"], "only the prefix");
 
     // Values without a checkpoint: not visible.
-    send(&s, &[("var/a", 2.0.into()), ("status/phase", "busy".into())], 10, false, &mut full);
+    send(&s, &[("var/a", 2.0.into()), ("status/phase", "busy".into())], false, &mut full);
     rig.flush();
     let (its, cursor) = items(c.watch_next(cursor, filter.clone(), Duration::from_millis(300)).unwrap());
     // (System items pass any filter.)
@@ -174,12 +174,12 @@ fn live_state_and_watch_next() {
     };
     std::thread::sleep(Duration::from_millis(100));
     let t = Instant::now();
-    s.send("coordinator", Batch { checkpoint: Some(CheckpointArgs { commit: false, sync: false, ..Default::default() }), ..Batch::default() }, &mut || full.clone());
+    s.send("coordinator", Batch { checkpoint: Some(CheckpointArgs::default()), ..Batch::default() }, &mut || full.clone());
     let (item, cursor) = poller.join().unwrap();
     assert!(t.elapsed() < CHECKPOINT_DELAY, "{:?}", t.elapsed());
     let st = state_item(&item, &m0()).unwrap();
     assert!(!st.full);
-    assert_eq!(st.entries, vec![Entry::set("var/a", 2.0).at(10)]);
+    assert_eq!(st.entries, vec![Entry::set("var/a", 2.0)]);
     assert_eq!(rig.state(&m0(), "status/")["status/phase"], PlainValue::from("busy"));
 
     // An empty poll answers at its max_wait, before the call's deadline.
@@ -203,7 +203,7 @@ fn live_state_and_watch_next() {
     let many: Vec<(String, PlainValue)> =
         (0..400).map(|i| (format!("var/script.variable_number_{i:04}"), PlainValue::Float(i as f64 + 0.5))).collect();
     let refs: Vec<(&str, PlainValue)> = many.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    send(&s, &refs, 100, true, &mut full);
+    send(&s, &refs, true, &mut full);
     rig.flush();
     wait_for("400 variables", || rig.state(&m0(), "var/").len() == 401);
     let st = rig.state(&m0(), "var/");
@@ -222,13 +222,13 @@ fn system_items_and_a_datalogger_restart() {
     let sup = rig.supervisor();
     let s = rig.reactor(&m0());
     let mut full = Vec::new();
-    send(&s, &[("var/a", 1.0.into()), ("var/b", 2.0.into())], 1, true, &mut full);
+    send(&s, &[("var/a", 1.0.into()), ("var/b", 2.0.into())], true, &mut full);
     rig.flush();
     wait_for("the state", || rig.state(&m0(), "").len() == 2);
     let (_, cursor) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
 
     let v = PlainValue::Map([("trusted".to_string(), PlainValue::Bool(true))].into());
-    sup.send("time", Batch::default(), &mut || vec![Entry::set("system/time", v.clone()).at(1)]);
+    sup.send("time", Batch::default(), &mut || vec![Entry::set("system/time", v.clone())]);
     rig.flush();
     // The datalogger's own `datalogger/…` keys are system items too: wait
     // for the one carrying the supervisor's key.
@@ -250,7 +250,7 @@ fn system_items_and_a_datalogger_restart() {
     s.disconnect();
     full.retain(|e| e.key != "var/b");
     let (_, fresh) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
-    send(&s, &[("var/c", 3.0.into())], 50, true, &mut full);
+    send(&s, &[("var/c", 3.0.into())], true, &mut full);
     rig.flush();
     let (item, _) = poll_until(&c, fresh, &[], |i| state_item(i, &m0()).is_some_and(|s| s.full));
     let st = state_item(&item, &m0()).unwrap();
@@ -269,7 +269,7 @@ fn a_manager_restart_and_a_gone_device() {
     let c = rig.c();
     let s = rig.reactor(&m0());
     let mut full = Vec::new();
-    send(&s, &[("var/a", 1.0.into())], 1, true, &mut full);
+    send(&s, &[("var/a", 1.0.into())], true, &mut full);
     rig.flush();
     wait_for("the state", || rig.state(&m0(), "").len() == 1);
     let (_, cursor) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
@@ -323,7 +323,7 @@ fn many_long_polls() {
         .collect();
     std::thread::sleep(Duration::from_millis(300));
     let sup = rig.supervisor();
-    sup.send("x", Batch::default(), &mut || vec![Entry::set("system/x", 1i64).at(1)]);
+    sup.send("x", Batch::default(), &mut || vec![Entry::set("system/x", 1i64)]);
     rig.flush();
     for p in polls {
         let r = p.join().unwrap();

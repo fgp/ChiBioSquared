@@ -182,7 +182,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
 
     // Everything sent so far is committed after `flush`: the state, the
     // events, a history row per change of `probe.n`.
-    let flush = || DataloggerClient::new(ext_socket_path(&sock_dir), "test").flush().unwrap();
+    let flush = || DataloggerClient::new(ext_socket_path(&sock_dir), "test").flush(false).unwrap();
     flush();
     let db_path = ds.config().db_path(&e.folder);
     let state = |db: &DbReader| -> BTreeMap<String, PlainValue> {

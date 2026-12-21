@@ -84,12 +84,10 @@ fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, reco
     );
     let w = DeviceWrite {
         device: device.clone(),
-        replace_all: false,
         upserts: vec![
-            ("run/config/cycle".into(), config, Some(Meta::new(KeyKind::Run))),
-            ("run/experiment".into(), PlainValue::from(folder), Some(Meta::new(KeyKind::Run))),
+            ("run/config/cycle".into(), Some(config), Some(Meta::new(KeyKind::Run))),
+            ("run/experiment".into(), Some(PlainValue::from(folder)), Some(Meta::new(KeyKind::Run))),
         ],
-        deletes: vec![],
         rows,
         commit: None,
     };

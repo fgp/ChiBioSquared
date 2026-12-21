@@ -458,7 +458,7 @@ impl Lifecycle {
 
     async fn flush(&self, d: Duration) -> ControlResult<()> {
         use dl_wire::flush as m;
-        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request {}, Self::deadline(d)).await
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { sync: false }, Self::deadline(d)).await
     }
 
     // -----------------------------------------------------------------
