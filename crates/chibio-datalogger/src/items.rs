@@ -39,7 +39,9 @@ impl Item {
             StreamItem::DeviceStart(d) => Some(&d.device),
             StreamItem::Checkpoint(c) => Some(&c.device),
             StreamItem::History(h) => Some(&h.device),
-            StreamItem::Committed { device, .. } | StreamItem::Connection { device, .. } => Some(device),
+            StreamItem::Committed { device, .. }
+            | StreamItem::Connection { device, .. }
+            | StreamItem::Cleared { device, .. } => Some(device),
         }
     }
 }

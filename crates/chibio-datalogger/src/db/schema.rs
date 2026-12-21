@@ -83,10 +83,18 @@ CREATE TABLE time_base (
   boot_id TEXT NOT NULL UNIQUE
 ) STRICT;
 
+-- The devices the datalogger records (docs/datasink.md 5.2): named by the
+-- manager (`record`, `stop_recording`), read back when the datalogger opens
+-- the experiment again after its restart. Written by the datalogger.
+CREATE TABLE recorded (
+  device_id TEXT PRIMARY KEY
+) STRICT;
+
 -- The data stream (design.md 6.10): numbered per device by the
 -- datalogger. kind: 0 a history row (its values in sample_values), 1 an
--- event. The only time is the experiment time when the datalogger read it
--- (NULL without a run context); real time comes from time_base.
+-- event. The only time is the experiment time of the sender's stamp (a
+-- history row's and a transactional event's: their checkpoint's), so it
+-- need not grow with seq; real time comes from time_base.
 CREATE TABLE records (
   dev INTEGER NOT NULL REFERENCES devices,
   seq INTEGER NOT NULL,
@@ -108,10 +116,11 @@ CREATE TABLE variables (
   UNIQUE (name, type)
 ) STRICT;
 
--- History: only the record variables a checkpoint changed (all of them at
--- the first checkpoint after the device's state started over and the first
--- of a segment). Readers fill forward; a NULL value ends a variable (its key
--- was removed).
+-- History: one row per checkpoint of an owner (a connection), with the
+-- record variables it sent since its previous checkpoint (all of them at
+-- its connection's first checkpoint, and after rows were lost). Readers
+-- fill forward in t_exp order (ties by seq); a NULL value is a gap (the
+-- variable was set to null).
 CREATE TABLE sample_values (
   dev INTEGER NOT NULL,
   seq INTEGER NOT NULL,
@@ -122,10 +131,10 @@ CREATE TABLE sample_values (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX sample_values_var ON sample_values(dev, var, seq);
 
--- A device's consistent state as of its last commit (design.md 6.10): one row
--- per key. Scalars as SQLite values, arrays and maps as JSON text; meta the
--- key's metadata as JSON. All rows of a device are replaced at the first
--- write after its run/generation changed.
+-- A recorded device's state as of its last commit (docs/datasink.md 5.1):
+-- one row per key it sent while recorded, each owner's part as of its last
+-- checkpoint. Scalars as SQLite values, arrays and maps as JSON text, null
+-- as NULL; meta the key's metadata as JSON. Rows are only ever overwritten.
 CREATE TABLE state (
   dev INTEGER NOT NULL REFERENCES devices,
   key TEXT NOT NULL,
@@ -134,8 +143,8 @@ CREATE TABLE state (
   PRIMARY KEY (dev, key)
 ) STRICT, WITHOUT ROWID;
 
--- The checkpoint the stored state is from: the highest seq given before it
--- and its experiment time.
+-- The last checkpoint of the stored state: the highest seq given before it,
+-- and the highest experiment time of the device's checkpoints.
 CREATE TABLE state_commits (
   dev INTEGER PRIMARY KEY REFERENCES devices,
   seq INTEGER NOT NULL,

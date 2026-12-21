@@ -88,7 +88,7 @@ pub(crate) fn hist(seq: u64, values: &[(&str, Option<Value>)]) -> Row {
 
 /// Writes `rows` of `device`.
 pub(crate) fn write(db: &mut ExperimentDb, device: &str, rows: Vec<Row>, at: EpochMs) {
-    let w = DeviceWrite { device: dev(device), replace_all: false, upserts: vec![], deletes: vec![], rows, commit: None };
+    let w = DeviceWrite { device: dev(device), upserts: vec![], rows, commit: None };
     db.commit(&[w], at, false).unwrap();
 }
 
@@ -212,6 +212,35 @@ fn a_new_database_has_the_current_schema() {
     assert_eq!(idx, 1);
 }
 
+/// The recorded devices (docs/datasink.md 5.2) and null state values.
+#[test]
+fn the_recorded_set_and_null_values_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, _s) = new_db(tmp.path());
+    let mut w = ExperimentDb::open(&p).unwrap();
+    assert!(w.recorded().unwrap().is_empty());
+    w.set_recorded(&dev(DEV_A), true).unwrap();
+    w.set_recorded(&dev(DEV_A), true).unwrap();
+    w.set_recorded(&dev(DEV_B), true).unwrap();
+    w.set_recorded(&dev(DEV_B), false).unwrap();
+    assert_eq!(w.recorded().unwrap().into_iter().collect::<Vec<_>>(), vec![dev(DEV_A)]);
+    let up = |v: Option<chibio_api::stream::PlainValue>| DeviceWrite {
+        device: dev(DEV_A),
+        upserts: vec![("status/paused".into(), v, None)],
+        rows: vec![],
+        commit: None,
+    };
+    w.commit(&[up(Some(true.into()))], now(), false).unwrap();
+    w.commit(&[up(None)], now(), false).unwrap();
+    let n: (i64, Option<i64>) = w
+        .connection()
+        .query_row("SELECT count(*), max(value) FROM state WHERE key = 'status/paused'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(n, (1, None), "a null is a NULL row, not a deletion");
+    drop(w);
+    assert_eq!(ExperimentDb::open(&p).unwrap().recorded().unwrap().len(), 1);
+}
+
 #[test]
 fn notes_are_set_and_replaced() {
     let tmp = tempfile::tempdir().unwrap();
@@ -229,7 +258,7 @@ fn a_sync_commit_runs_with_synchronous_full() {
     let tmp = tempfile::tempdir().unwrap();
     let (p, _s) = new_db(tmp.path());
     let mut w = ExperimentDb::open(&p).unwrap();
-    let row = |seq| DeviceWrite { device: dev(DEV_A), replace_all: false, upserts: vec![], deletes: vec![], rows: vec![hist(seq, &[("x.v", Some(Value::Int(1)))])], commit: None };
+    let row = |seq| DeviceWrite { device: dev(DEV_A), upserts: vec![], rows: vec![hist(seq, &[("x.v", Some(Value::Int(1)))])], commit: None };
     w.commit(&[row(1)], now(), false).unwrap();
     assert_eq!(w.synchronous_at_commit, 1, "NORMAL");
     w.commit(&[row(2)], now(), true).unwrap();
@@ -268,9 +297,7 @@ fn a_new_boot_gets_a_row_at_the_highest_stored_time() {
     write(&mut w, DEV_A, (1..=4).map(|i| hist(i, &[("x.v", Some(Value::Int(1)))])).collect(), now());
     let commit = DeviceWrite {
         device: dev(DEV_B),
-        replace_all: false,
         upserts: vec![],
-        deletes: vec![],
         rows: vec![],
         commit: Some(StateCommit { seq: 0, t_exp: Some(7.25) }),
     };
