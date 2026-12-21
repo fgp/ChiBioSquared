@@ -40,15 +40,19 @@ CREATE TABLE devices (
   joined_at INTEGER
 ) STRICT;
 
--- The members (design.md 7.4): per chosen device, the scripts of its first
--- start (JSON [ScriptRow {name, path, sha256}]) and which to activate (JSON
--- [name]); written by the manager. No leave: a member stays one until the
--- end. In the order added (rowid).
+-- The members (design.md 7.4) and their runs, the manager's own record
+-- (docs/datasink.md 2, 5.3): per chosen device its scripts (JSON
+-- [ScriptRow {name, path, sha256}]: those of its first start and the ones
+-- `add_script` added, the scripts a resume joins with) and when its first
+-- start's join was confirmed (`run`, then the datalogger's `flush` with
+-- sync; NULL: not joined yet, the next join is a first start). Written by
+-- the manager. No leave: a member stays one until the end. In the order
+-- added (rowid).
 CREATE TABLE members (
   device_id TEXT NOT NULL UNIQUE,
   scripts TEXT NOT NULL,
-  activate TEXT NOT NULL,
-  added_at INTEGER NOT NULL
+  added_at INTEGER NOT NULL,
+  joined_at INTEGER
 ) STRICT;
 
 -- The experiment's copy of the script library (<experiment>/scripts/),

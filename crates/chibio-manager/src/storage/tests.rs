@@ -43,9 +43,9 @@ fn library() -> &'static Path {
     .path()
 }
 
-/// Writes `records` for `device` as the datalogger would from its stream:
-/// with the run configuration and the experiment in the device's state
-/// (which joins the device).
+/// Writes `records` for `device` as the datalogger would from its stream,
+/// with a key of the device's state (the datalogger's first write adds the
+/// device).
 fn write_dev(s: &ExperimentStore, folder: &str, device: &DeviceId, records: Vec<Record>) {
     write_dev_removing(s, folder, device, records, &[]);
 }
@@ -78,16 +78,9 @@ fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, reco
             }
         })
         .collect();
-    let config = PlainValue::Map(
-        [("path".to_string(), PlainValue::from("std/cycle.rhai")), ("sha256".to_string(), PlainValue::from(sha256_hex(CYCLE.as_bytes())))]
-            .into(),
-    );
     let w = DeviceWrite {
         device: device.clone(),
-        upserts: vec![
-            ("run/config/cycle".into(), Some(config), Some(Meta::new(KeyKind::Run))),
-            ("run/experiment".into(), Some(PlainValue::from(folder)), Some(Meta::new(KeyKind::Run))),
-        ],
+        upserts: vec![("status/hal_state".into(), Some(PlainValue::from("ready")), Some(Meta::new(KeyKind::Status)))],
         rows,
         commit: None,
     };
@@ -213,7 +206,19 @@ fn members_ending_and_the_listing() {
     assert_eq!(e.devices, [dev("D2")]);
     let m = s.members(&e.folder).unwrap();
     assert_eq!(m[0].scripts[0].sha256, sha256_hex(CYCLE.as_bytes()));
-    assert!(m[0].activate.is_empty());
+    assert_eq!((m[0].added_at, m[0].joined_at), (T0, None), "not joined yet");
+    // The manager's own record of the run (docs/datasink.md 2, 5.3): the
+    // join, kept at its first time; the scripts, replaced by `add_script`.
+    s.set_joined(&e.folder, &dev("D2"), EpochMs(T0.0 + 5)).unwrap();
+    s.set_joined(&e.folder, &dev("D2"), EpochMs(T0.0 + 6)).unwrap();
+    let mut scripts = m[0].scripts.clone();
+    scripts.push(chibio_api::control::ScriptRow { name: "other".into(), path: "std/cycle.rhai".into(), sha256: "x".into() });
+    s.set_member_scripts(&e.folder, &dev("D2"), &scripts).unwrap();
+    let m = s.members(&e.folder).unwrap();
+    assert_eq!(m[0].joined_at, Some(EpochMs(T0.0 + 5)));
+    assert_eq!(m[0].scripts, scripts);
+    assert!(matches!(s.set_joined(&e.folder, &dev("D9"), T0), Err(StorageError::Invalid(_))), "no member");
+    assert!(matches!(s.set_member_scripts(&e.folder, &dev("D9"), &scripts), Err(StorageError::Invalid(_))));
     // A member is not added twice; a script outside the copy is refused.
     assert!(matches!(s.add_member(&e.folder, &spec("D2"), T0), Err(StorageError::Invalid(_))));
     let mut bad = spec("D3");
@@ -444,6 +449,79 @@ fn csv_export_fills_forward_until_a_removal() {
     let filter = chibio_api::control::RecordFilter { kinds: vec!["sample".into()], ..Default::default() };
     let recs = super::db::DbReader::open(&s.db_path(&e.folder)).unwrap().query_records(&dev("D1"), 0, None, &filter, 100).unwrap();
     assert_eq!(recs.len(), 4);
+}
+
+/// Owners stamp their own history rows (docs/datasink.md G7): `seq` order
+/// is not time order. The export goes and fills forward in `t_exp` order,
+/// ties by `seq`.
+#[test]
+fn csv_export_fills_forward_in_time_order() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = vclock();
+    let s = estore(t.path(), &clock);
+    let e = s.create_experiment(&super::NewExperiment::named("exp", T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
+    s.set_current(&e.folder, T0).unwrap();
+    let row = |t_exp: f64, values: &[(&str, f64)]| Record {
+        body: RecordBody::Sample { values: values.iter().map(|(k, v)| (k.to_string(), Value::Float(*v))).collect() },
+        ..sample_at(t_exp, 0.0)
+    };
+    write_dev(
+        &s,
+        &e.folder,
+        &dev("D1"),
+        vec![row(2.0, &[("a.x", 2.0)]), row(1.0, &[("a.y", 10.0)]), row(1.0, &[("a.x", 1.0)]), row(3.0, &[("a.y", 30.0)])],
+    );
+    let res = export_csv(&s, &ExportRequest { experiment: None, devices: None }).unwrap();
+    let csv = fs::read_to_string(&res.files[0]).unwrap();
+    let cells: Vec<(String, String, String)> = csv
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let seq = l.split(',').nth(2).unwrap().to_string();
+            let c: Vec<&str> = l.rsplitn(3, ',').collect();
+            (seq, c[1].to_string(), c[0].to_string())
+        })
+        .collect();
+    let want = [("2", "", "10"), ("3", "1", "10"), ("1", "2", "10"), ("4", "2", "30")];
+    assert_eq!(cells, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())), "{csv}");
+}
+
+/// `experiment_state` names a member's scripts from the manager's own
+/// record (docs/datasink.md 2): none before its join is recorded, the
+/// first start's and those added later after; null values are no values.
+#[test]
+fn saved_state_scripts_come_from_the_members() {
+    use chibio_api::control::{MemberSpec, ScriptRow, ScriptSpec};
+    use chibio_api::stream::{KeyKind, Meta, PlainValue};
+    let t = tempfile::tempdir().unwrap();
+    let clock = vclock();
+    let s = estore(t.path(), &clock);
+    let spec = MemberSpec { device: dev("D2"), scripts: vec![ScriptSpec { name: "cycle".into(), path: "std/cycle.rhai".into() }] };
+    let new = super::NewExperiment { members: vec![spec], ..super::NewExperiment::named("m", T0, ClockTrust::Synced) };
+    let e = s.create_experiment(&new, &[library()], &chibio_script::library::undescribed).unwrap();
+    let mut db = super::db::ExperimentDb::open(&s.db_path(&e.folder)).unwrap();
+    let w = super::db::DeviceWrite {
+        device: dev("D2"),
+        upserts: vec![
+            ("var/cycle.a".into(), Some(PlainValue::Float(1.5)), Some(Meta::new(KeyKind::Output { persist: true }))),
+            ("var/cycle.b".into(), None, Some(Meta::new(KeyKind::Output { persist: true }))),
+        ],
+        rows: Vec::new(),
+        commit: None,
+    };
+    db.commit(&[w], T0, false).unwrap();
+    let st = || super::state::from_db(&s.db_path(&e.folder), &dev("D2")).unwrap();
+    let names = |st: &chibio_api::control::ReactorSavedState| st.scripts.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    assert!(st().scripts.is_empty(), "no join recorded");
+    s.set_joined(&e.folder, &dev("D2"), T0).unwrap();
+    let saved = st();
+    assert_eq!(names(&saved), ["cycle"]);
+    let vars: Vec<&str> = saved.scripts[0].variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(vars, ["cycle.a"], "the null is no value");
+    let mut scripts = s.members(&e.folder).unwrap()[0].scripts.clone();
+    scripts.push(ScriptRow { name: "added".into(), path: "std/cycle.rhai".into(), sha256: sha256_hex(CYCLE.as_bytes()) });
+    s.set_member_scripts(&e.folder, &dev("D2"), &scripts).unwrap();
+    assert_eq!(names(&st()), ["cycle", "added"]);
 }
 
 #[test]

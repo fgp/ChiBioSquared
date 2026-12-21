@@ -28,13 +28,20 @@ fn err(e: DbError) -> ControlError {
 }
 
 /// The saved state of `device`; no scripts if it did not join. The scripts
-/// are named by their file in the experiment's copy of the library; their
-/// source is not part of the state, which travels over the command queue
-/// (scripts never do).
+/// are a joined member's, from the manager's own record (`members`,
+/// docs/datasink.md 2), named by their file in the experiment's copy of the
+/// library; their source is not part of the state, which travels over the
+/// command queue (scripts never do).
 pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedState> {
     let db = DbReader::open(db_path).map_err(err)?;
     let scripts_dir = chibio_store_read::scripts_dir(db_path.parent().unwrap_or(Path::new(".")));
-    let scripts = db.run_config(device).map_err(err)?.map(|c| c.scripts).unwrap_or_default();
+    let scripts = db
+        .members()
+        .map_err(err)?
+        .into_iter()
+        .find(|m| &m.device == device && m.joined_at.is_some())
+        .map(|m| m.scripts)
+        .unwrap_or_default();
     let filter = RecordFilter {
         events: [events::JOINED, events::SCRIPT_ACTIVATED, events::SCRIPT_DEACTIVATED].map(String::from).to_vec(),
         ..Default::default()
@@ -45,12 +52,14 @@ pub fn from_db(db_path: &Path, device: &DeviceId) -> ControlResult<ReactorSavedS
     let mut values: BTreeMap<VarName, Value> = BTreeMap::new();
     let mut states: BTreeMap<String, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     for e in db.state(device).map_err(err)? {
+        // (A null value is no value: left out.)
+        let Some(value) = e.value else { continue };
         if let Some(n) = keys::var_name(&e.key) {
-            if let (Ok(n), Some(v)) = (VarName::new(n), e.value.as_scalar()) {
+            if let (Ok(n), Some(v)) = (VarName::new(n), value.as_scalar()) {
                 values.insert(n, v);
             }
         } else if let Some((script, field)) = e.key.strip_prefix(keys::SCRIPT).and_then(|r| r.split_once('/')) {
-            states.entry(script.to_string()).or_default().insert(field.to_string(), e.value.to_json());
+            states.entry(script.to_string()).or_default().insert(field.to_string(), value.to_json());
         }
     }
     // The declarations as parsed at the copy, by path.

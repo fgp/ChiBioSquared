@@ -484,7 +484,7 @@ pub(super) fn db_state(rig: &Rig) -> BTreeMap<String, chibio_api::stream::PlainV
         .state(&rig.id)
         .unwrap()
         .into_iter()
-        .map(|e| (e.key, e.value))
+        .filter_map(|e| Some((e.key, e.value?)))
         .collect()
 }
 

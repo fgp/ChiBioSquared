@@ -1138,14 +1138,19 @@ fn reactor(ctx: &Ctx, device: &str, cmd: ReactorCmd) -> Result<bool> {
             records(ctx, &id, experiment, opts, filter)?;
         }
         ReactorCmd::Status => {
-            // Its `status/` and `run/` keys, and the manager's join status.
+            // Its `status/` keys, and the manager's join status: the
+            // experiment of the run the manager confirmed (the reactor
+            // sends no run keys, docs/datasink.md 2).
             let mut st = keys(ctx, &id, "status/")?;
-            st.extend(keys(ctx, &id, "run/")?);
-            st.extend(ctx.sup()?.state(None, chibio_manager::live::join_key(&id))?);
+            let join = ctx.sup()?.state(None, chibio_manager::live::join_key(&id))?;
+            let run = join.iter().find_map(|e| match &e.value {
+                Some(PlainValue::Map(m)) => m.get("experiment").map(|x| plain(&Some(x.clone()))),
+                _ => None,
+            });
+            st.extend(join);
             ctx.print(&st, || {
-                let run = st.iter().find(|e| e.key == "run/experiment").map(|e| plain(&e.value));
-                let paused = st.iter().find(|e| e.key == "status/paused").map(|e| plain(&e.value));
-                match (run, paused) {
+                let paused = st.iter().find(|e| e.key == "status/paused" && e.value.is_some()).map(|e| plain(&e.value));
+                match (run.as_deref(), paused) {
                     (Some(e), None) => println!("{id}: running in {e}"),
                     (Some(e), Some(r)) => println!("{id}: paused in {e} ({r})"),
                     (None, _) => println!("{id}: not in an experiment"),

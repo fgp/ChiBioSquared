@@ -146,7 +146,7 @@ impl Rig {
 
     /// The stored state of `device` (without nulls).
     pub fn stored(&self, device: &str) -> BTreeMap<String, PlainValue> {
-        self.reader().state(&dev(device)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+        self.reader().state(&dev(device)).unwrap().into_iter().filter_map(|e| Some((e.key, e.value?))).collect()
     }
 
     /// The history values of `device`: (seq, var, value).

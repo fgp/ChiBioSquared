@@ -42,7 +42,7 @@ use rusqlite::{Connection, OpenFlags};
 
 // The read side lives in `chibio-store-read` (docs/design.md, "Readers").
 pub use chibio_store_read::{
-    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, RunConfig, ScriptFile, ScriptRow, TimeBase,
+    BUSY_TIMEOUT, DbError, DbReader, DeviceInfo, ExperimentMeta, Member, Result, ScriptFile, TimeBase,
     TimeBaseRow, VType, json_err,
 };
 pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};

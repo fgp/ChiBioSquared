@@ -1,8 +1,10 @@
 //! CSV export (docs/design.md, "CSV export"; `ControlService::export_csv`).
 //!
 //! One file per device, `<experiment>/export/<label>.csv`, written atomically;
-//! rows are the `sample` records (history rows), filled forward up to a
-//! variable's removal (a NULL history value). Each row carries both
+//! rows are the `sample` records (history rows) in experiment time order
+//! (ties by `seq`: the history reader's order; owners stamp their own
+//! rows, so `seq` order is not time order, docs/datasink.md G7), filled
+//! forward up to a variable's null (a NULL history value: a gap). Each row carries both
 //! times: experiment time (`t_exp_s`, `t_exp_h`) and real time (`time_utc`,
 //! `t_real_ms`), translated from the experiment's time base (empty where
 //! it can't be). The exporter
@@ -93,7 +95,8 @@ fn absolute(p: PathBuf) -> PathBuf {
 }
 
 /// Renders the CSV text of one device and returns it with the row count.
-/// `removed`: the variables each row (by `seq`) removed.
+/// `removed`: the variables each row (by `seq`) set to null. Rows go out
+/// in `t_exp` order, ties by `seq`.
 pub fn render(
     reactor: &str,
     device: &DeviceId,
@@ -107,12 +110,14 @@ pub fn render(
         keys.extend(values.keys().cloned());
         rows.push((r, values));
     }
+    // Filled forward in time (G7).
+    rows.sort_by(|(a, _), (b, _)| a.t_exp.total_cmp(&b.t_exp).then(a.seq.cmp(&b.seq)));
     let keys: Vec<String> = keys.into_iter().collect();
     let mut out = String::new();
     let header: Vec<&str> = FIXED_COLUMNS.iter().copied().chain(keys.iter().map(String::as_str)).collect();
     push_row(&mut out, header.into_iter().map(str::to_string));
     // History rows hold only the variables that changed at their
-    // checkpoint: the others are filled forward, until a row removes them.
+    // checkpoint: the others are filled forward, until a row nulls them.
     let mut last: BTreeMap<&String, &Value> = BTreeMap::new();
     for (r, values) in &rows {
         for name in removed.get(&r.seq).into_iter().flatten() {

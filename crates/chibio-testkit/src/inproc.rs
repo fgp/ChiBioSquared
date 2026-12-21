@@ -369,7 +369,7 @@ impl InProcRig {
             .expect("reading the stored state")
             .into_iter()
             .filter(|e| !e.key.starts_with("status/"))
-            .map(|e| (e.key, e.value))
+            .filter_map(|e| Some((e.key, e.value?)))
             .collect();
         let scripts = self.scripts(i);
         self.drive(|| resume_stored(c, u.exp.clone(), scripts, state)).expect("resume the stored state");

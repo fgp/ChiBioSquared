@@ -151,7 +151,7 @@ impl Rig {
 
 /// The stored state of device `d`.
 fn stored_in(cfg: &DataloggerConfig, d: &str) -> BTreeMap<String, PlainValue> {
-    DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+    DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().filter_map(|e| Some((e.key, e.value?))).collect()
 }
 
 fn event(name: &str) -> EventRecord {

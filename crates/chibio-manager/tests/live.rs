@@ -1,6 +1,6 @@
 //! The manager's live state and `watch_next` (design.md 7.8): the
-//! real datalogger in this process, reactors and the supervisor as data
-//! streams.
+//! real datalogger in this process, the reactors' owners and the
+//! supervisor as data sinks (docs/datasink.md 4).
 
 mod common;
 
@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use chibio_api::control::*;
 use chibio_api::ids::*;
 use chibio_api::limits::CHECKPOINT_DELAY;
-use chibio_api::stream::{CheckpointArgs, Entry, PlainValue, StreamItem};
+use chibio_api::stream::{ClearPattern, Entry, PlainValue, StreamItem};
 use chibio_api::watch::*;
-use chibio_clock::SystemClock;
-use chibio_cq::services::datalogger::{self as dl_wire, Batch, DataStream, DataStreamOptions, DataloggerClient};
+use chibio_clock::{Clock, SystemClock};
+use chibio_cq::services::datalogger::{self as dl_wire, DataSink, DataSinkOptions, DataloggerClient};
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_manager::live::{Live, WINDOW_ITEMS};
 use chibio_manager::server::Manager;
@@ -60,46 +60,38 @@ impl Rig {
     fn flush(&self) {
         DataloggerClient::new(dl_wire::ext_socket_path(self.h.dir.path()), "test").flush(false).unwrap();
     }
-    /// A reactor's data stream (no experiment: an idle reactor).
-    fn reactor(&self, d: &DeviceId) -> DataStream {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.h.dir.path()), format!("reactor-{d}"), true);
-        o.connect_interval = Duration::ZERO;
-        DataStream::new(o)
+    /// One of a reactor's owners (no experiment: an idle reactor).
+    fn reactor(&self, d: &DeviceId, owner: &str) -> DataSink {
+        let o = DataSinkOptions::new(dl_wire::socket_path(self.h.dir.path()), format!("reactor-{d}"), owner);
+        DataSink::new(o, chibio_cq::timers::schedule)
     }
-    fn supervisor(&self) -> DataStream {
-        let mut o = DataStreamOptions::new(dl_wire::socket_path(self.h.dir.path()), "supervisor", false);
-        o.connect_interval = Duration::ZERO;
-        DataStream::new(o)
+    fn supervisor(&self) -> DataSink {
+        let o = DataSinkOptions::new(dl_wire::socket_path(self.h.dir.path()), "supervisor", "watch");
+        DataSink::new(o, chibio_cq::timers::schedule)
     }
     /// The live state is up (the subscription is there).
     fn wait_up(&self) {
         wait_for("the live state", || self.c().state(None, String::new()).is_ok());
     }
+    /// The device's keys under `prefix` with a value.
     fn state(&self, d: &DeviceId, prefix: &str) -> BTreeMap<String, PlainValue> {
         self.c()
             .state(Some(d.clone()), prefix.into())
             .unwrap()
             .into_iter()
-            .map(|e| (e.key, e.value.unwrap()))
+            .filter_map(|e| Some((e.key, e.value?)))
             .collect()
+    }
+    /// The device's keys under `prefix`, nulls included.
+    fn keys(&self, d: &DeviceId, prefix: &str) -> BTreeMap<String, Option<PlainValue>> {
+        self.c().state(Some(d.clone()), prefix.into()).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
     }
 }
 
 /// Sends `entries` with or without a checkpoint.
-fn send(s: &DataStream, entries: &[(&str, PlainValue)], checkpoint: bool, full: &mut Vec<Entry>) {
-    let es: Vec<Entry> =
-        entries.iter().map(|(k, v)| Entry::set(*k, v.clone())).collect();
-    for e in &es {
-        full.retain(|f| f.key != e.key);
-        full.push(e.clone());
-    }
-    let b = Batch {
-        entries: es,
-        checkpoint: checkpoint.then_some(CheckpointArgs::default()),
-        ..Batch::default()
-    };
-    let snapshot = full.clone();
-    s.send("coordinator", b, &mut || snapshot.clone());
+fn send(s: &DataSink, entries: &[(&str, PlainValue)], checkpoint: bool) {
+    let es: Vec<Entry> = entries.iter().map(|(k, v)| Entry::set(*k, v.clone())).collect();
+    s.report(es, Vec::new(), checkpoint.then_some(0));
 }
 
 fn items(r: WatchReply) -> (Vec<WatchItem>, WatchCursor) {
@@ -142,9 +134,8 @@ fn state_item(i: &WatchItem, d: &DeviceId) -> Option<StateItem> {
 fn live_state_and_watch_next() {
     let rig = Rig::new();
     rig.wait_up();
-    let s = rig.reactor(&m0());
-    let mut full = Vec::new();
-    send(&s, &[("status/phase", "idle".into()), ("var/a", 1.0.into())], true, &mut full);
+    let s = rig.reactor(&m0(), "adapters");
+    send(&s, &[("status/phase", "idle".into()), ("var/a", 1.0.into())], true);
     rig.flush();
     wait_for("the idle reactor's state", || rig.state(&m0(), "").len() == 2);
     assert_eq!(rig.state(&m0(), "var/")["var/a"], PlainValue::Float(1.0));
@@ -157,7 +148,7 @@ fn live_state_and_watch_next() {
     assert_eq!(st.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["var/a"], "only the prefix");
 
     // Values without a checkpoint: not visible.
-    send(&s, &[("var/a", 2.0.into()), ("status/phase", "busy".into())], false, &mut full);
+    send(&s, &[("var/a", 2.0.into()), ("status/phase", "busy".into())], false);
     rig.flush();
     let (its, cursor) = items(c.watch_next(cursor, filter.clone(), Duration::from_millis(300)).unwrap());
     // (System items pass any filter.)
@@ -174,12 +165,12 @@ fn live_state_and_watch_next() {
     };
     std::thread::sleep(Duration::from_millis(100));
     let t = Instant::now();
-    s.send("coordinator", Batch { checkpoint: Some(CheckpointArgs::default()), ..Batch::default() }, &mut || full.clone());
+    s.checkpoint(0);
     let (item, cursor) = poller.join().unwrap();
     assert!(t.elapsed() < CHECKPOINT_DELAY, "{:?}", t.elapsed());
     let st = state_item(&item, &m0()).unwrap();
     assert!(!st.full);
-    assert_eq!(st.entries, vec![Entry::set("var/a", 2.0)]);
+    assert_eq!(st.entries.iter().map(|e| (e.key.as_str(), e.value.clone())).collect::<Vec<_>>(), [("var/a", Some(2.0.into()))]);
     assert_eq!(rig.state(&m0(), "status/")["status/phase"], PlainValue::from("busy"));
 
     // An empty poll answers at its max_wait, before the call's deadline.
@@ -203,7 +194,7 @@ fn live_state_and_watch_next() {
     let many: Vec<(String, PlainValue)> =
         (0..400).map(|i| (format!("var/script.variable_number_{i:04}"), PlainValue::Float(i as f64 + 0.5))).collect();
     let refs: Vec<(&str, PlainValue)> = many.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    send(&s, &refs, true, &mut full);
+    send(&s, &refs, true);
     rig.flush();
     wait_for("400 variables", || rig.state(&m0(), "var/").len() == 401);
     let st = rig.state(&m0(), "var/");
@@ -212,23 +203,22 @@ fn live_state_and_watch_next() {
 
 /// The system state arrives as `System` items; the datalogger down is
 /// `Datalogger {up: false}` and `state` is `Unavailable`; back up, an old
-/// cursor reloads, and the device's state is replaced at its first
-/// checkpoint (the removed keys reported).
+/// cursor reloads, and the device's state is what the new datalogger has:
+/// what the owners send again (the old keys went with the old datalogger).
 #[test]
 fn system_items_and_a_datalogger_restart() {
     let mut rig = Rig::new();
     rig.wait_up();
     let c = rig.c();
     let sup = rig.supervisor();
-    let s = rig.reactor(&m0());
-    let mut full = Vec::new();
-    send(&s, &[("var/a", 1.0.into()), ("var/b", 2.0.into())], true, &mut full);
+    let s = rig.reactor(&m0(), "adapters");
+    send(&s, &[("var/a", 1.0.into()), ("var/b", 2.0.into())], true);
     rig.flush();
     wait_for("the state", || rig.state(&m0(), "").len() == 2);
     let (_, cursor) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
 
     let v = PlainValue::Map([("trusted".to_string(), PlainValue::Bool(true))].into());
-    sup.send("time", Batch::default(), &mut || vec![Entry::set("system/time", v.clone())]);
+    sup.report(vec![Entry::set("system/time", v.clone())], Vec::new(), Some(0));
     rig.flush();
     // The datalogger's own `datalogger/…` keys are system items too: wait
     // for the one carrying the supervisor's key.
@@ -239,6 +229,7 @@ fn system_items_and_a_datalogger_restart() {
     assert!(c.state(None, "system/".into()).unwrap().iter().any(|e| e.key == "system/time"));
 
     rig.stop_datalogger();
+    drop(s);
     let (_, cursor) = poll_until(&c, cursor, &[], |i| matches!(i, WatchItem::Datalogger { up: false }));
     assert!(matches!(c.state(Some(m0()), String::new()), Err(ControlError::Unavailable { .. })));
 
@@ -246,18 +237,67 @@ fn system_items_and_a_datalogger_restart() {
     // The old cursor: reload.
     wait_for("a reload", || matches!(c.watch_next(cursor.clone(), vec![], Duration::from_millis(200)), Ok(WatchReply::Reload { .. })));
     rig.wait_up();
-    // The reactor reconnects with fewer keys: they replace its state.
-    s.disconnect();
-    full.retain(|e| e.key != "var/b");
+    assert!(rig.keys(&m0(), "").is_empty(), "the old datalogger's view is gone");
+    // The owner back (a new connection) with its keys.
+    let s = rig.reactor(&m0(), "adapters");
     let (_, fresh) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
-    send(&s, &[("var/c", 3.0.into())], true, &mut full);
+    send(&s, &[("var/a", 1.0.into()), ("var/c", 3.0.into())], true);
     rig.flush();
-    let (item, _) = poll_until(&c, fresh, &[], |i| state_item(i, &m0()).is_some_and(|s| s.full));
+    let (item, _) = poll_until(&c, fresh, &[], |i| state_item(i, &m0()).is_some());
     let st = state_item(&item, &m0()).unwrap();
     let by: BTreeMap<_, _> = st.entries.iter().map(|e| (e.key.as_str(), e.value.clone())).collect();
-    assert_eq!(by.get("var/b"), Some(&None), "the removed key: {by:?}");
-    assert_eq!(by.get("var/c"), Some(&Some(PlainValue::Float(3.0))));
+    assert_eq!(by.get("var/c"), Some(&Some(PlainValue::Float(3.0))), "{by:?}");
     assert_eq!(rig.state(&m0(), "").keys().cloned().collect::<Vec<_>>(), ["var/a", "var/c"]);
+}
+
+/// Several owners of a device (docs/datasink.md 5.1): an owner that
+/// reconnects starts nothing over (the other owners' keys and its own
+/// that it no longer sends stay); a null is a key without a value, sent
+/// in an incremental state; a `clear` removes keys, and its checkpoint is
+/// relayed as the full state (G2).
+#[test]
+fn owners_reconnect_nulls_and_clears() {
+    let rig = Rig::new();
+    rig.wait_up();
+    let c = rig.c();
+    let adapters = rig.reactor(&m0(), "adapters");
+    send(&adapters, &[("status/hal_state", "ready".into())], true);
+    let script = rig.reactor(&m0(), "script:od");
+    send(&script, &[("var/od.a", 1.0.into()), ("var/od.b", 2.0.into())], true);
+    rig.flush();
+    wait_for("both owners' keys", || rig.state(&m0(), "").len() == 3);
+    // The script's owner reconnects (a new connection of the same name)
+    // and sends only some of its keys: nothing is replaced.
+    drop(script);
+    let script = rig.reactor(&m0(), "script:od");
+    let (_, cursor) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
+    send(&script, &[("var/od.c", 3.0.into())], true);
+    rig.flush();
+    let (item, cursor) = poll_until(&c, cursor, &[], |i| state_item(i, &m0()).is_some());
+    let st = state_item(&item, &m0()).unwrap();
+    assert!(!st.full, "{st:?}");
+    assert_eq!(rig.state(&m0(), "").keys().cloned().collect::<Vec<_>>(), ["status/hal_state", "var/od.a", "var/od.b", "var/od.c"]);
+    // A null: the key stays, without a value.
+    script.report(vec![Entry::null("var/od.a")], Vec::new(), Some(0));
+    rig.flush();
+    let (item, cursor) = poll_until(&c, cursor, &[], |i| state_item(i, &m0()).is_some());
+    let st = state_item(&item, &m0()).unwrap();
+    assert!(!st.full);
+    assert_eq!(st.entries.iter().map(|e| (e.key.as_str(), e.value.clone())).collect::<Vec<_>>(), [("var/od.a", None)]);
+    assert_eq!(rig.keys(&m0(), "var/od.a").get("var/od.a"), Some(&None));
+    // A clear of the script's keys (stamped now: after every value sent
+    // so far), with a value after it: the full state, without them.
+    let now = (SystemClock.boot_ns() / 1000) as u64;
+    script.clear(ClearPattern { prefixes: vec!["var/od.".into()], except: vec![] }, now);
+    send(&script, &[("var/od.d", 4.0.into())], true);
+    rig.flush();
+    let (item, _) = poll_until(&c, cursor, &[], |i| state_item(i, &m0()).is_some());
+    let st = state_item(&item, &m0()).unwrap();
+    assert!(st.full, "{st:?}");
+    let mut keys: Vec<&str> = st.entries.iter().map(|e| e.key.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, ["status/hal_state", "var/od.d"]);
+    assert_eq!(rig.keys(&m0(), "").keys().cloned().collect::<Vec<_>>(), ["status/hal_state", "var/od.d"]);
 }
 
 /// A manager restart: an old cursor reloads; a `gone` notice drops the
@@ -267,9 +307,8 @@ fn a_manager_restart_and_a_gone_device() {
     let mut rig = Rig::new();
     rig.wait_up();
     let c = rig.c();
-    let s = rig.reactor(&m0());
-    let mut full = Vec::new();
-    send(&s, &[("var/a", 1.0.into())], true, &mut full);
+    let s = rig.reactor(&m0(), "adapters");
+    send(&s, &[("var/a", 1.0.into())], true);
     rig.flush();
     wait_for("the state", || rig.state(&m0(), "").len() == 1);
     let (_, cursor) = items(c.watch_next(WatchCursor::default(), vec![], Duration::from_secs(1)).unwrap());
@@ -323,7 +362,7 @@ fn many_long_polls() {
         .collect();
     std::thread::sleep(Duration::from_millis(300));
     let sup = rig.supervisor();
-    sup.send("x", Batch::default(), &mut || vec![Entry::set("system/x", 1i64)]);
+    sup.report(vec![Entry::set("system/x", 1i64)], Vec::new(), Some(0));
     rig.flush();
     for p in polls {
         let r = p.join().unwrap();

@@ -58,26 +58,6 @@ pub struct ScriptFile {
     pub info: std::result::Result<ScriptInfo, String>,
 }
 
-/// A script of a device's run configuration: its name and the file of the
-/// experiment's copy it runs. No source text: the database never holds
-/// scripts, and these rows travel over the command queue (user,
-/// 2026-12-15); the reactor reads the file and checks it against `sha256`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ScriptRow {
-    pub name: String,
-    /// Path under `<experiment>/scripts/`.
-    pub path: String,
-    /// Lowercase hex SHA-256 of the file (the one recorded at the copy).
-    pub sha256: String,
-}
-
-/// The run configuration of a device in the experiment: its
-/// `run/config/<script>` keys (path and SHA-256), set at the first start.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RunConfig {
-    pub scripts: Vec<ScriptRow>,
-}
-
 /// `<experiment>/scripts`: the experiment's copy of the script library.
 pub fn scripts_dir(experiment_dir: &Path) -> PathBuf {
     experiment_dir.join("scripts")
@@ -300,13 +280,6 @@ impl DbReader {
         }
     }
 
-    pub fn run_config(&self, device: &DeviceId) -> Result<Option<RunConfig>> {
-        match dev_of(&self.conn, device)? {
-            Some(dev) => load_run_config(&self.conn, dev),
-            None => Ok(None),
-        }
-    }
-
     /// The files of the experiment's copy of the script library, with the
     /// hashes and declarations recorded at the copy.
     pub fn experiment_scripts(&self) -> Result<Vec<ScriptFile>> {
@@ -381,28 +354,33 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     })
 }
 
-/// A `members` row (design.md 7.4): a device chosen for the experiment
-/// with the scripts of its first start.
+/// A `members` row (design.md 7.4): a device chosen for the experiment,
+/// its scripts and its join, the manager's own record (docs/datasink.md 2,
+/// 5.3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub device: DeviceId,
+    /// Its scripts: those of its first start and the ones `add_script`
+    /// added. A resume joins with them.
     pub scripts: Vec<chibio_api::control::ScriptRow>,
-    pub activate: Vec<String>,
     pub added_at: EpochMs,
+    /// When the manager confirmed its first start's join (`run`, then the
+    /// datalogger's `flush` with sync); `None`: not joined yet.
+    pub joined_at: Option<EpochMs>,
 }
 
 /// The `members` rows, in the order added.
 pub fn read_members(conn: &Connection) -> Result<Vec<Member>> {
-    let mut st = conn.prepare_cached("SELECT device_id, scripts, activate, added_at FROM members ORDER BY rowid")?;
-    let rows: Vec<(String, String, String, i64)> =
+    let mut st = conn.prepare_cached("SELECT device_id, scripts, added_at, joined_at FROM members ORDER BY rowid")?;
+    let rows: Vec<(String, String, i64, Option<i64>)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?;
     rows.into_iter()
-        .map(|(d, scripts, activate, at)| {
+        .map(|(d, scripts, at, joined)| {
             Ok(Member {
                 device: DeviceId::new(d).map_err(|e| DbError::Invalid(format!("members.device_id: {e}")))?,
                 scripts: serde_json::from_str(&scripts).map_err(json_err("members.scripts"))?,
-                activate: serde_json::from_str(&activate).map_err(json_err("members.activate"))?,
                 added_at: EpochMs(at),
+                joined_at: joined.map(EpochMs),
             })
         })
         .collect()
@@ -423,24 +401,6 @@ pub fn read_devices(conn: &Connection) -> Result<Vec<DeviceInfo>> {
             })
         })
         .collect()
-}
-
-pub fn load_run_config(conn: &Connection, dev: i64) -> Result<Option<RunConfig>> {
-    let mut scripts = Vec::new();
-    for e in crate::state::read_state(conn, dev)? {
-        let Some(name) = e.key.strip_prefix("run/config/") else { continue };
-        let field = |k: &str| match &e.value {
-            chibio_api::stream::PlainValue::Map(m) => match m.get(k) {
-                Some(chibio_api::stream::PlainValue::String(s)) => Some(s.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let (Some(path), Some(sha256)) = (field("path"), field("sha256")) {
-            scripts.push(ScriptRow { name: name.to_string(), path, sha256 });
-        }
-    }
-    Ok((!scripts.is_empty()).then_some(RunConfig { scripts }))
 }
 
 /// The experiment's copy of the script library as recorded at its

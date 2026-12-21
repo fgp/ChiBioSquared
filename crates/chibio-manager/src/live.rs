@@ -6,14 +6,23 @@
 //!   applies the items to [`Live`] and listens again 1 s after the
 //!   subscription ended. While it is broken the window gets
 //!   `Datalogger {up: false}` and [`Live::state`] answers `Unavailable`.
-//! * **The live state.** Per device the consistent state, built from the
-//!   subscription alone: the datalogger relays a device's `values` just
-//!   before its `checkpoint`, so they are held as pending and merged in at
-//!   the checkpoint. A `connection` item (connected) or a `reset` makes the
-//!   next checkpoint replace the device's state (the keys it no longer has
-//!   are reported removed). A `gone` presence notice drops it. The system
-//!   state (device-less `values`) applies as it arrives; the manager's own
-//!   keys (`manager/…`, [`Live::set_key`]) are part of it.
+//! * **The live state.** Per device the state of each of its owners as of
+//!   that owner's last checkpoint (docs/datasink.md 5.1), built from the
+//!   subscription alone: the datalogger relays a connection's `cleared`
+//!   keys and its `values` just before its `checkpoint`, so they are held
+//!   as pending and applied at the checkpoint, in order (the clear first:
+//!   the view is never half cleared). Nothing starts over when an owner
+//!   reconnects: its keys stay until it sends them again. A null value is
+//!   kept as a key without a value; only a `cleared` item removes keys
+//!   (G2), and a checkpoint that removed some is relayed as the device's
+//!   full state. A `reset` (a new subscription) drops every device's state:
+//!   the datalogger's opening snapshot that follows is the whole live view.
+//!   A `gone` presence notice drops the device. The device's experiment
+//!   time is the highest of its checkpoints' (G7: owners stamp their own
+//!   checkpoints), none once a checkpoint has none (not recorded) or the
+//!   experiment changes. The system state (device-less `values`) applies
+//!   as it arrives, nulls kept; the manager's own keys (`manager/…`,
+//!   [`Live::set_key`]) are part of it.
 //! * **The window**: the last items, each with a counter: at most
 //!   [`WINDOW_ITEMS`] of them and [`WINDOW_BYTES`] (their MessagePack
 //!   size: an item can carry many records or rows);
@@ -69,15 +78,25 @@ pub fn join_key(device: &DeviceId) -> String {
 /// data); absent without one.
 pub const EXPERIMENT_KEY: &str = "manager/experiment";
 
+/// A relayed change waiting for its checkpoint.
+enum Pending {
+    /// A value (null included).
+    Set(Entry),
+    /// A key a `clear` removed from the live view.
+    Clear(String),
+}
+
 #[derive(Default)]
 struct Dev {
-    /// The consistent state: entries with a value, their metadata kept.
+    /// The state: every key with its last value (`None`: null), its
+    /// metadata kept.
     state: BTreeMap<String, Entry>,
-    /// Relayed values waiting for their checkpoint.
-    pending: Vec<Entry>,
-    /// The next checkpoint replaces the state.
-    replace: bool,
+    /// Relayed changes waiting for their checkpoint, in order.
+    pending: Vec<Pending>,
+    /// The next checkpoint is relayed as the full state (after a reset).
+    full: bool,
     checkpoint: Option<CheckpointItem>,
+    /// The highest experiment time of the checkpoints (G7).
     t_exp: Option<f64>,
 }
 
@@ -245,8 +264,12 @@ impl Inner {
     }
 
     /// Another experiment: the window's records and history rows go (as if
-    /// dropped at its front: a client that continues after them reloads).
+    /// dropped at its front: a client that continues after them reloads),
+    /// and the devices' experiment times (the highest seen).
     fn drop_rows(&mut self) {
+        for d in self.devices.values_mut() {
+            d.t_exp = None;
+        }
         let dropped = &mut self.dropped;
         self.window.retain(|(_, it, _)| {
             let row = matches!(it, WatchItem::Records { device: Some(_), .. } | WatchItem::History { .. });
@@ -271,9 +294,10 @@ impl Inner {
         self.window_bytes = self.window.iter().map(|(_, _, size)| size).sum();
         self.epoch = new_epoch();
         self.system.clear();
+        // The opening snapshot that follows is the datalogger's whole live
+        // view.
         for d in self.devices.values_mut() {
-            d.pending.clear();
-            d.replace = true;
+            *d = Dev { full: true, ..Dev::default() };
         }
         self.up = true;
         self.push(WatchItem::Datalogger { up: true });
@@ -287,19 +311,13 @@ impl Inner {
                 self.committed.insert(ds.device, ds.committed_seq);
             }
             StreamItem::Values { device: Some(d), entries } => {
-                self.devices.entry(d).or_default().pending.extend(entries);
+                self.devices.entry(d).or_default().pending.extend(entries.into_iter().map(Pending::Set));
             }
             StreamItem::Values { device: None, entries } => {
+                // (A null is kept: an ordinary value, docs/datasink.md 1.)
                 for e in &entries {
-                    match &e.value {
-                        Some(_) => {
-                            let meta = e.meta.clone().or_else(|| self.system.get(&e.key).and_then(|o| o.meta.clone()));
-                            self.system.insert(e.key.clone(), Entry { meta, ..e.clone() });
-                        }
-                        None => {
-                            self.system.remove(&e.key);
-                        }
-                    }
+                    let meta = e.meta.clone().or_else(|| self.system.get(&e.key).and_then(|o| o.meta.clone()));
+                    self.system.insert(e.key.clone(), Entry { meta, ..e.clone() });
                 }
                 self.push(WatchItem::System { full: false, entries });
             }
@@ -310,53 +328,42 @@ impl Inner {
                 self.committed.insert(device.clone(), committed_seq);
                 self.push(WatchItem::Committed { device, committed_seq });
             }
-            // Stage 2 of docs/datasink.md: a clear's keys leave the view at
-            // the checkpoint that follows (stage 4 revisits nulls and clears).
+            // A clear's keys leave the view at the checkpoint that follows
+            // (G2).
             StreamItem::Cleared { device, keys } => {
-                self.devices.entry(device).or_default().pending.extend(keys.into_iter().map(Entry::null));
+                self.devices.entry(device).or_default().pending.extend(keys.into_iter().map(Pending::Clear));
             }
-            StreamItem::Connection { device, connected } => {
-                if connected {
-                    let d = self.devices.entry(device.clone()).or_default();
-                    d.replace = true;
-                    d.pending.clear();
-                }
-                self.push(WatchItem::Connection { device, connected });
-            }
+            // Nothing starts over (docs/datasink.md 5.1): only relayed.
+            StreamItem::Connection { device, connected } => self.push(WatchItem::Connection { device, connected }),
         }
     }
 
     fn checkpoint(&mut self, ck: CheckpointItem) {
         let d = self.devices.entry(ck.device.clone()).or_default();
         let pending = std::mem::take(&mut d.pending);
-        let full = std::mem::take(&mut d.replace);
-        let old = if full { std::mem::take(&mut d.state) } else { BTreeMap::new() };
+        let mut full = std::mem::take(&mut d.full);
         // Newest last: one entry per key.
         let mut changed: BTreeMap<String, Entry> = BTreeMap::new();
-        for e in pending {
-            changed.insert(e.key.clone(), e);
-        }
-        for (k, e) in &changed {
-            match &e.value {
-                Some(_) => {
-                    let meta = e.meta.clone().or_else(|| {
-                        d.state.get(k).or_else(|| old.get(k)).and_then(|o| o.meta.clone())
-                    });
-                    d.state.insert(k.clone(), Entry { meta, ..e.clone() });
+        for p in pending {
+            match p {
+                Pending::Set(e) => {
+                    let meta = e.meta.clone().or_else(|| d.state.get(&e.key).and_then(|o| o.meta.clone()));
+                    let e = Entry { meta, ..e };
+                    d.state.insert(e.key.clone(), e.clone());
+                    changed.insert(e.key.clone(), e);
                 }
-                None => {
-                    d.state.remove(k);
+                Pending::Clear(k) => {
+                    // A removed key: clients learn it from a full state.
+                    if d.state.remove(&k).is_some() {
+                        full = true;
+                    }
+                    changed.remove(&k);
                 }
             }
         }
-        d.t_exp = ck.t_exp;
-        let entries: Vec<Entry> = if full {
-            let mut v: Vec<Entry> = d.state.values().cloned().collect();
-            v.extend(old.keys().filter(|k| !d.state.contains_key(*k)).map(|k| Entry::null(k.clone())));
-            v
-        } else {
-            changed.into_values().collect()
-        };
+        // The highest seen (G7); none for a device not recorded.
+        d.t_exp = ck.t_exp.map(|t| d.t_exp.map_or(t, |m| m.max(t)));
+        let entries: Vec<Entry> = if full { d.state.values().cloned().collect() } else { changed.into_values().collect() };
         let item = StateItem {
             device: ck.device.clone(),
             seq: ck.seq,
@@ -761,5 +768,63 @@ mod tests {
         // One item larger than the bound stays, alone.
         i.push(rows(&d, 1_000_000, 30_000));
         assert_eq!(i.window.len(), 1);
+    }
+    /// A device's checkpoints (docs/datasink.md 4, G2, G7): a null stays a
+    /// key; a `Cleared` before the checkpoint's values removes keys and
+    /// makes the item the full state; a reconnecting owner (`Connection`)
+    /// replaces nothing; the device time is the highest checkpoint's.
+    #[test]
+    fn checkpoints_nulls_clears_and_the_device_time() {
+        use chibio_api::stream::CheckpointItem;
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        let d: DeviceId = "49163623021729157794".parse().unwrap();
+        let values = |entries| StreamItem::Values { device: Some(d.clone()), entries };
+        let ck = |seq, t| StreamItem::Checkpoint(CheckpointItem { device: d.clone(), seq, t_exp: t });
+        let last = || {
+            let i = live.lock();
+            match &i.window.back().unwrap().1 {
+                WatchItem::State(s) => s.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let keys = || live.state(Some(&d), "").unwrap().into_iter().map(|e| (e.key, e.value)).collect::<Vec<_>>();
+        live.apply(StreamItem::Reset);
+        live.apply(values(vec![Entry::set("var/a", 1i64), Entry::set("var/b", 2i64), Entry::null("var/n")]));
+        live.apply(ck(1, Some(5.0)));
+        let st = last();
+        assert_eq!((st.entries.len(), st.t_exp), (3, Some(5.0)), "{st:?}");
+        assert_eq!(keys(), [("var/a".into(), Some(1i64.into())), ("var/b".into(), Some(2i64.into())), ("var/n".into(), None)]);
+        // A reconnect, a change, a checkpoint with a lower time.
+        live.apply(StreamItem::Connection { device: d.clone(), connected: true });
+        live.apply(values(vec![Entry::null("var/a")]));
+        live.apply(ck(2, Some(4.0)));
+        let st = last();
+        assert!(!st.full);
+        assert_eq!(st.entries, vec![Entry::null("var/a")]);
+        assert_eq!(st.t_exp, Some(5.0), "the highest checkpoint's time");
+        assert_eq!(keys().len(), 3, "nothing replaced");
+        // A clear, then a value, then the checkpoint.
+        live.apply(StreamItem::Cleared { device: d.clone(), keys: vec!["var/a".into(), "var/b".into()] });
+        live.apply(values(vec![Entry::set("var/c", 3i64)]));
+        live.apply(ck(3, Some(6.0)));
+        let st = last();
+        assert!(st.full);
+        assert_eq!(st.t_exp, Some(6.0));
+        let mut got: Vec<&str> = st.entries.iter().map(|e| e.key.as_str()).collect();
+        got.sort();
+        assert_eq!(got, ["var/c", "var/n"]);
+        assert_eq!(keys(), [("var/c".into(), Some(3i64.into())), ("var/n".into(), None)]);
+        // A clear of nothing there: an incremental item.
+        live.apply(StreamItem::Cleared { device: d.clone(), keys: vec!["var/gone".into()] });
+        live.apply(ck(4, Some(6.5)));
+        assert!(!last().full);
+        // A new stream: the device's first item is its full state.
+        live.apply(StreamItem::Reset);
+        live.apply(values(vec![Entry::set("var/c", 3i64)]));
+        live.apply(ck(1, Some(7.0)));
+        let st = last();
+        assert!(st.full);
+        assert_eq!(keys(), [("var/c".into(), Some(3i64.into()))], "the old view is gone");
     }
 }

@@ -7,11 +7,14 @@
 //!   background, per device. If the datalogger can't open it, the create
 //!   fails and the pointer is cleared again (the folder stays,
 //!   `half_created`: delete it).
-//! * **End**: the "ending" mark; `stop` to every member and every other
-//!   reactor present (a failing one is restarted by the supervisor and
-//!   comes back idle; one that can't be reached is stopped by its next join
-//!   sequence); `flush`, again each second while the datalogger is
-//!   unavailable, up to the caller's deadline; the end written;
+//! * **End** (docs/datasink.md G8): the "ending" mark; `stop` to every
+//!   member and every other reactor present (a failing one is restarted by
+//!   the supervisor and comes back idle; a member that can't be reached is
+//!   absent: the datalogger stops recording it at once and nobody waits for
+//!   it; if its reactor comes back still running the ended experiment, its
+//!   join sequence stops it); `flush` with sync, again each second while
+//!   the datalogger is unavailable, up to the caller's deadline; "stop
+//!   recording" of the stopped members; the end written;
 //!   `close_experiment` (its own deadline, `LONG`: a large database on
 //!   slow flash); the pointer cleared. A step that fails leaves the
 //!   experiment half-ended (still current); ending it again runs the same
@@ -25,17 +28,26 @@
 //!   with back-off (1 s doubling to 60 s, reset by a success or a new
 //!   notice; unlimited); a script error waits for the next notice; a gone
 //!   reactor stops the work on its device. The join status is kept per
-//!   device ([`Lifecycle::join_status`]).
-//! * **A join counts once it is committed** (docs/controlscripts.md,
-//!   "Lifecycle events"): the reactor's first start switches its scripts on
-//!   and commits the join with `run/joined`, one-way. The manager confirms
-//!   it with a `flush`: a failed flush fails the join (the reactor is
-//!   restarted, it comes back idle; the next sequence starts it afresh
-//!   unless the join was committed after all). A stored state without
-//!   `run/joined` is no join: the reactor starts afresh, running
-//!   `lifecycle("check")` and `lifecycle("enabled")` again. A reactor found
-//!   running whose join this manager has not confirmed yet (after a
-//!   restart of the manager) is confirmed the same way.
+//!   device ([`Lifecycle::join_status`]). No RPC caller waits for a join
+//!   (docs/datasink.md G8): create and `add_device` answer at once.
+//! * **The manager's own record** (docs/datasink.md 2, 5.3): the members'
+//!   scripts (the first start's and those `add_script` added: a resume
+//!   joins with them) and whether a member's first start joined
+//!   (`members.joined_at`); the reactor sends no run keys. The error of a
+//!   refused `join`, `resume` or `run` is the join status' `join_error`.
+//! * **A join counts once it is confirmed** (docs/datasink.md 5.3): a first
+//!   start tells the datalogger "record device X" (after the boot's
+//!   `time_base` row, before `run`: G3, G4; once per member, the datalogger
+//!   keeps it across its restarts), then `join`, `run` (no script is
+//!   switched on), the system defaults, then `flush` with sync, and only
+//!   then records the join. A member without a recorded join starts afresh,
+//!   running `lifecycle("check")` and `lifecycle("enabled")` again; one
+//!   with it resumes its stored state. A resume is confirmed the same way
+//!   (`flush` with sync). A reactor found running whose run this manager
+//!   has not confirmed (a failed flush after `run`, or a restart of the
+//!   manager) is confirmed by the flush alone: a failed flush is retried
+//!   with back-off, the reactor is never restarted for it (G8; once the
+//!   datalogger is back every owner reconnects with its full state).
 //!
 //! Lifecycle operations are serialised (`op`) and each runs in a task of
 //! its own: a caller that gives up (its deadline, a closed connection)
@@ -113,6 +125,12 @@ pub struct JoinStatus {
     pub last_action: Option<String>,
     /// The generation of the last join.
     pub generation: Option<u64>,
+    /// The experiment (folder) of the run this manager confirmed; `None`
+    /// once it is stopped, or before.
+    pub experiment: Option<String>,
+    /// The error of the last refused `join`, `resume` or `run` (cleared by
+    /// a run that starts).
+    pub join_error: Option<String>,
 }
 
 /// One device's join engine.
@@ -456,16 +474,23 @@ impl Lifecycle {
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
     }
 
-    async fn flush(&self, d: Duration) -> ControlResult<()> {
+    /// The datalogger's `flush`: everything it read committed; with `sync`
+    /// also synced to disk (docs/datasink.md 5.3).
+    async fn flush(&self, sync: bool, d: Duration) -> ControlResult<()> {
         use dl_wire::flush as m;
-        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { sync: false }, Self::deadline(d)).await
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { sync }, Self::deadline(d)).await
     }
 
-    /// `record` of `device` at the datalogger (stage 3 stopgap,
-    /// docs/datasink.md 5.2: before every join; stage 4 records it once and
-    /// stops recording after `stop`).
+    /// "Record device X" (docs/datasink.md 5.2): the datalogger stores what
+    /// `device` sends from now on in the open experiment.
     async fn record(&self, device: &DeviceId, d: Duration) -> ControlResult<()> {
         use dl_wire::record as m;
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { device: device.clone() }, Self::deadline(d)).await
+    }
+
+    /// "Stop recording device X" (docs/datasink.md 5.2).
+    async fn stop_recording(&self, device: &DeviceId, d: Duration) -> ControlResult<()> {
+        use dl_wire::stop_recording as m;
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { device: device.clone() }, Self::deadline(d)).await
     }
 
@@ -554,6 +579,12 @@ impl Lifecycle {
         }
         if let Some(g) = st.generation {
             m.insert("generation".to_string(), PlainValue::String(g.to_string()));
+        }
+        if let Some(e) = &st.experiment {
+            m.insert("experiment".to_string(), PlainValue::String(e.clone()));
+        }
+        if let Some(e) = &st.join_error {
+            m.insert("join_error".to_string(), PlainValue::String(e.clone()));
         }
         self.live.set_key(join_key(device), Some(PlainValue::Map(m)));
     }
@@ -770,12 +801,15 @@ impl Lifecycle {
     /// `add_script` (design.md 7.4): a script of the experiment's copy of
     /// the library added to a member's running reactor, switched off. The
     /// current experiment (not ending), a member, its reactor running this
-    /// experiment with a join this manager confirmed (else `InvalidState`:
+    /// experiment with a run this manager confirmed (else `InvalidState`:
     /// add it once the reactor has joined), the path in the experiment's
-    /// `scripts` table (else `NotFound`); then the reactor's `add_script`
-    /// (it checks the rest, as at a join), between two join sequences of
-    /// the device. `members` stays as it is: after the first start, the
-    /// reactor's `run/config` keys are its scripts.
+    /// `scripts` table (else `NotFound`); then, between two join sequences
+    /// of the device, the script into the member's scripts (the manager's
+    /// own record, docs/datasink.md 2: a resume joins with it) and the
+    /// reactor's `add_script` (it checks the rest, as at a join). A refusal
+    /// takes the script out of the record again; a call that timed out or
+    /// could not be sent leaves it in (the reactor may have taken it: at
+    /// worst a resume has it, switched off).
     pub async fn add_script(self: &Arc<Self>, device: DeviceId, script: ScriptSpec) -> ControlResult<()> {
         self.operation(move |me| async move {
             let c = me.current_file().await?.ok_or(ControlError::NoExperiment)?;
@@ -787,9 +821,9 @@ impl Lifecycle {
                 Ok((store.members(&folder).map_err(io_err)?, store.script_hashes(&folder).map_err(io_err)?))
             })
             .await?;
-            if !members.iter().any(|m| m.device == device) {
+            let Some(member) = members.iter().find(|m| m.device == device).cloned() else {
                 return Err(invalid_state(format!("{device} is not a member of {}", c.folder)));
-            }
+            };
             let sha256 = hashes.get(&script.path).cloned().ok_or_else(|| ControlError::NotFound {
                 what: format!("script file {} in the experiment's copy of the library", script.path),
             })?;
@@ -807,8 +841,17 @@ impl Lifecycle {
             };
             use reactor_wire::add_script as m;
             let row = ScriptRow { name: script.name.clone(), path: script.path.clone(), sha256 };
+            let before = member.scripts.clone();
+            let mut after = before.clone();
+            after.push(row.clone());
+            me.set_member_scripts(&c.folder, &device, after).await?;
             let req = m::Request { experiment: c.folder.clone(), generation, script: row };
-            me.reactor::<_, ()>(&device, m::NAME, m::ID, false, &req, m::DEADLINE).await?;
+            if let Err(e) = me.reactor::<_, ()>(&device, m::NAME, m::ID, false, &req, m::DEADLINE).await {
+                if !matches!(e, ControlError::Timeout { .. } | ControlError::Unavailable { .. }) {
+                    me.set_member_scripts(&c.folder, &device, before).await?;
+                }
+                return Err(e);
+            }
             tracing::info!(%device, script = %script.name, path = %script.path, folder = %c.folder, "script added");
             // The new script's variables are recorded like the others
             // (design.md 7.14).
@@ -838,24 +881,37 @@ impl Lifecycle {
         // not yet marked present, e.g. right after a restart of the manager,
         // is asked all the same). The end goes on whatever fails: a reactor
         // that can't be stopped nor restarted now is stopped by its next
-        // join sequence (it runs in an experiment that is not current).
+        // join sequence (it runs in an experiment that is not current). A
+        // member not stopped is absent: the datalogger stops recording it
+        // now, and the end does not wait for it (docs/datasink.md G8).
         let (store, f) = (self.store.clone(), folder.to_string());
-        let mut devices: std::collections::BTreeSet<DeviceId> =
-            blocking(move || store.read_experiment(&f).map_err(io_err)).await?.devices.into_iter().collect();
+        let (file, members) = blocking(move || {
+            Ok((store.read_experiment(&f).map_err(io_err)?, store.members(&f).map_err(io_err)?))
+        })
+        .await?;
+        let members: BTreeSet<DeviceId> = members.into_iter().map(|m| m.device).collect();
+        let mut devices: BTreeSet<DeviceId> = file.devices.into_iter().collect();
         devices.extend(
             self.presence.snapshot().into_iter().filter(|(_, p)| *p == Presence::Present).map(|(d, _)| d),
         );
         let devices: Vec<DeviceId> = devices.into_iter().collect();
         let stops = devices.iter().map(|d| self.stop_for_end(d, folder));
+        let mut stopped = Vec::new();
         for (r, d) in futures::future::join_all(stops).await.into_iter().zip(&devices) {
-            if let Err(e) = r {
-                tracing::warn!(device = %d, %folder, "not stopped at the end: {e} (its next join sequence stops it)");
+            match r {
+                Ok(()) => stopped.push(d.clone()),
+                Err(e) => {
+                    tracing::warn!(device = %d, %folder, "not stopped at the end: {e} (its next join sequence stops it)");
+                    if members.contains(d) {
+                        self.end_recording(d, folder).await;
+                    }
+                }
             }
         }
-        // 3. Everything the reactors sent is committed.
+        // 3. Everything the reactors sent is committed and synced.
         loop {
             let left = deadline.remaining();
-            match self.flush(left.min(dl_wire::flush::DEADLINE)).await {
+            match self.flush(true, left.min(dl_wire::flush::DEADLINE)).await {
                 Ok(_) => break,
                 Err(e @ (ControlError::Unavailable { .. } | ControlError::Timeout { .. }))
                     if deadline.remaining() > self.timing.flush_retry =>
@@ -869,6 +925,11 @@ impl Lifecycle {
                     });
                 }
             }
+        }
+        // ... and the stopped members are no longer recorded (the close
+        // below ends every recording too; this matters only if it fails).
+        for d in stopped.iter().filter(|d| members.contains(*d)) {
+            self.end_recording(d, folder).await;
         }
         // 4. The end, durable, before the close.
         let (store, f, at) = (self.store.clone(), folder.to_string(), self.clock.wall());
@@ -898,12 +959,22 @@ impl Lifecycle {
         Ok(self.info(ended, false))
     }
 
+    /// "Stop recording" of `device` at the end (failures logged: the
+    /// close ends every recording too).
+    async fn end_recording(&self, device: &DeviceId, folder: &str) {
+        match self.stop_recording(device, self.timing.call).await {
+            Ok(()) => tracing::info!(%device, %folder, "no longer recorded"),
+            Err(e) => tracing::warn!(%device, %folder, "stop_recording at the end: {e}"),
+        }
+    }
+
     /// Stops `device`'s reactor if it runs in `folder` (after its join
     /// sequence, if one runs); a failing `stop` gets `restart_reactor` (the
     /// new process starts idle).
     async fn stop_for_end(&self, device: &DeviceId, folder: &str) -> ControlResult<()> {
         let dj = self.device(device);
         let _seq = dj.seq.lock().await;
+        self.forget_run(device, &dj);
         let r = match self.lifecycle_state(device).await {
             Ok(st) => match (st.experiment, st.generation) {
                 (Some(e), Some(g)) if e == folder => self.stop(device, &e, g).await,
@@ -1071,59 +1142,99 @@ impl Lifecycle {
         }
     }
 
+    /// The run of `device` is no longer this manager's confirmed one (it is
+    /// being stopped): the join status says so.
+    fn forget_run(&self, device: &DeviceId, dj: &DeviceJoin) {
+        *lock(&dj.confirmed) = None;
+        let st = {
+            let mut st = lock(&dj.status);
+            st.experiment = None;
+            st.clone()
+        };
+        self.publish_join(device, &st);
+    }
+
+    /// A call that starts `device`'s run (`join`, `resume`, `run`); a
+    /// refusal is kept as the join status' `join_error` (docs/datasink.md 2:
+    /// the manager keeps it, the reactor no longer publishes it).
+    async fn start_call<Req: serde::Serialize>(
+        &self,
+        device: &DeviceId,
+        dj: &DeviceJoin,
+        (name, id): (&'static str, u16),
+        req: &Req,
+        d: Duration,
+    ) -> Result<(), Fail> {
+        match self.reactor::<_, ()>(device, name, id, false, req, d).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if !matches!(e, ControlError::Timeout { .. } | ControlError::Unavailable { .. }) {
+                    lock(&dj.status).join_error = Some(format!("{name}: {e}"));
+                }
+                Err(e.into())
+            }
+        }
+    }
+
     /// The sequence of design.md 7.10 for `device`; what it did.
     async fn sequence(&self, device: &DeviceId, dj: &DeviceJoin) -> Result<String, Fail> {
         let st = self.lifecycle_state(device).await?;
         let cur = self.current_file().await?;
         let cur_folder = cur.as_ref().map(|c| c.folder.clone());
+        // The current experiment, if no end has begun.
+        let open = cur.filter(|c| c.ending.is_none() && c.ended.is_none());
         match (st.phase, st.experiment, st.generation) {
-            (LifecyclePhase::Running, Some(e), Some(g)) if cur_folder.as_deref() == Some(e.as_str()) => {
+            (LifecyclePhase::Running, Some(e), Some(g)) if open.as_ref().is_some_and(|c| c.folder == e) => {
                 if *lock(&dj.confirmed) == Some(g) {
                     return Ok("nothing".into());
                 }
-                // Running, but its join is not confirmed by this manager
-                // (its own restart, or a failed flush before).
-                self.confirm(device, &e, g, dj, false).await?;
-                return Ok(format!("confirmed the join in {e}"));
+                // Running, its run not confirmed by this manager (a failed
+                // flush after `run`, or the manager's own restart): the
+                // flush confirms it; never restarted for it (G8).
+                self.confirm(device, &e, g, dj).await?;
+                return Ok(format!("confirmed the run in {e}"));
             }
             (LifecyclePhase::Running, Some(e), Some(_)) if self.half_ended(&e, cur_folder.as_deref()).await => {
+                // The end's to stop.
                 return Ok("nothing".into());
             }
             (LifecyclePhase::Running | LifecyclePhase::Loaded, Some(e), Some(g)) => {
+                // Another experiment (an ended one: a member that was
+                // absent at its end), or a run of the current one that is
+                // not running (`loaded`): stopped, then joined afresh.
                 tracing::info!(%device, experiment = %e, phase = ?st.phase, "stopping the reactor's run");
+                self.forget_run(device, dj);
                 self.stop(device, &e, g).await?;
             }
             _ => {}
         }
-        let Some(c) = cur.filter(|c| c.ending.is_none() && c.ended.is_none()) else {
+        let Some(c) = open else {
             return Ok("nothing".into());
         };
         let store = self.store.clone();
         let folder = c.folder.clone();
         let members = blocking(move || store.members(&folder).map_err(io_err)).await?;
-        let all_members = members.clone();
-        let Some(member) = members.into_iter().find(|m| &m.device == device) else {
+        let Some(member) = members.iter().find(|m| &m.device == device).cloned() else {
             return Ok("nothing".into());
         };
-        self.record(device, self.timing.call).await.map_err(|e| Fail::Retry(format!("record: {e}")))?;
-        // The stored state, after everything received is committed.
-        self.flush(self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
-        let (state, _) = self.stored_state(&c.folder, device).await?;
+        // Everything received committed: the stored state (a resume reads
+        // it) and the highest experiment time stored (a new boot's row).
+        self.flush(false, self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
         // This boot's time base row, written before any reactor of the boot
-        // starts (the flush above committed what the datalogger held).
+        // starts.
         let row = self.boot_row(&c.folder).await?;
         let experiment = self.exp_ref(&c);
         let generation = crate::random_generation();
         lock(&dj.status).generation = Some(generation);
-        // (Stage 3 stopgap, docs/datasink.md 5.3: `run/joined` is gone; the
-        // manager's own record of the join replaces it in stage 4. Until
-        // then a stored state with a script's `run/active` key is a join.)
-        if !state.keys().any(|k| k.starts_with("run/active/")) {
-            // No join was committed (none yet, or one that failed before its
-            // commit): a first start, with `lifecycle("check")` and
-            // `lifecycle("enabled")` of the scripts switched on at the start.
-            use reactor_wire::{join, run};
-            let scripts = member.scripts.clone();
+        use reactor_wire::{join, resume, run};
+        if member.joined_at.is_none() {
+            // No join recorded (none yet, or one that was not confirmed): a
+            // first start, with `lifecycle("check")` and
+            // `lifecycle("enabled")` of the scripts switched on later.
+            // "Record device X" first: after the boot's row (G4), before
+            // `run`, whose events are the experiment's (G3).
+            self.record(device, self.timing.call).await.map_err(|e| Fail::Retry(format!("record: {e}")))?;
+            let names: Vec<String> = member.scripts.iter().map(|r| r.name.clone()).collect();
             let req = JoinRequest {
                 experiment,
                 generation,
@@ -1131,43 +1242,33 @@ impl Lifecycle {
                 time_offset_s: row.offset(),
                 segment: row.segment,
             };
-            self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
-                .await?;
+            self.start_call(device, dj, (join::NAME, join::ID), &join::Request { request: req }, self.timing.call).await?;
             let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
-            self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE)
-                .await?;
-            let names: Vec<String> = scripts.iter().map(|r| r.name.clone()).collect();
+            self.start_call(device, dj, (run::NAME, run::ID), &run::Request { request: req }, run::DEADLINE).await?;
+            lock(&dj.status).join_error = None;
             self.write_defaults(device, &names).await;
-            self.write_meta_overrides(device, &all_members).await;
-            self.confirm(device, &c.folder, generation, dj, true).await?;
+            self.write_meta_overrides(device, &members).await;
+            self.confirm(device, &c.folder, generation, dj).await?;
             return Ok(format!("first start in {}", c.folder));
         }
+        let (state, _) = self.stored_state(&c.folder, device).await?;
         let chunks = resume_sequence(device, &c.folder, generation, &state)?;
-        let mut scripts = stored_scripts(&state)?;
-        if scripts.is_empty() {
-            // (Stage 3 stopgap: `run/config` is gone; the first start's
-            // scripts. Scripts added later are lost until stage 4.)
-            scripts = member.scripts.clone();
-        }
-        use reactor_wire::{join, resume, run};
         let req = JoinRequest {
             experiment,
             generation,
-            scripts,
+            scripts: member.scripts,
             time_offset_s: row.offset(),
             segment: row.segment,
         };
-        self.reactor::<_, ()>(device, join::NAME, join::ID, false, &join::Request { request: req }, self.timing.call)
-            .await?;
+        self.start_call(device, dj, (join::NAME, join::ID), &join::Request { request: req }, self.timing.call).await?;
         let n = chunks.len() as u32;
         for chunk in chunks {
-            self.reactor::<_, ()>(device, resume::NAME, resume::ID, false, &resume::Request { chunk }, self.timing.call)
-                .await?;
+            self.start_call(device, dj, (resume::NAME, resume::ID), &resume::Request { chunk }, self.timing.call).await?;
         }
         let req = RunRequest { experiment: c.folder.clone(), generation, chunks: n };
-        self.reactor::<_, ()>(device, run::NAME, run::ID, false, &run::Request { request: req }, run::DEADLINE).await?;
-        // (A resume restores a committed join: nothing to confirm.)
-        *lock(&dj.confirmed) = Some(generation);
+        self.start_call(device, dj, (run::NAME, run::ID), &run::Request { request: req }, run::DEADLINE).await?;
+        lock(&dj.status).join_error = None;
+        self.confirm(device, &c.folder, generation, dj).await?;
         Ok(format!("resumed in {} ({n} chunks)", c.folder))
     }
 
@@ -1189,8 +1290,8 @@ impl Lifecycle {
         Ok(row)
     }
 
-    /// `device`'s stored state in `folder` (without `status/`) and its
-    /// last commit.
+    /// `device`'s stored state in `folder`, without `status/` and nulls
+    /// (a resume restores values).
     async fn stored_state(
         &self,
         folder: &str,
@@ -1203,60 +1304,39 @@ impl Lifecycle {
             Ok((r.state(&dev).map_err(internal)?, r.state_commit(&dev).map_err(internal)?))
         })
         .await?;
-        let state = rows.into_iter().filter(|e| !e.key.starts_with("status/")).map(|e| (e.key, e.value)).collect();
+        let state =
+            rows.into_iter().filter(|e| !e.key.starts_with("status/")).filter_map(|e| Some((e.key, e.value?))).collect();
         Ok((state, commit))
     }
 
-    /// Confirms that the join of `device` (generation `generation` in
-    /// `folder`) is committed: a `flush`, then `run/joined` in the stored
-    /// state. Not committed: the reactor is restarted (it comes back idle,
-    /// the next sequence starts it afresh) and the sequence is retried.
-    /// `fresh`: the join was made just now, so a failed flush fails it
-    /// too; for one found running (made before) a failed flush is only
-    /// retried, since its commit may be long done.
-    async fn confirm(&self, device: &DeviceId, folder: &str, generation: u64, dj: &DeviceJoin, fresh: bool) -> Result<(), Fail> {
-        let committed = match self.flush(self.timing.call).await {
-            // (Stage 3 stopgap: `run/joined` is gone; the flush confirms.)
-            Ok(_) => true,
-            Err(e) if !fresh => return Err(Fail::Retry(format!("confirming the join: flush: {e}"))),
-            Err(e) => {
-                tracing::warn!(%device, %folder, "the join is not confirmed (flush: {e}): restarting the reactor");
-                false
-            }
-        };
-        if committed {
-            *lock(&dj.confirmed) = Some(generation);
-            return Ok(());
-        }
-        use supervisor_wire::restart_reactor as m;
-        let r: ControlResult<()> = self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await;
-        if let Err(e) = r {
-            tracing::warn!(%device, "restarting the reactor after an unconfirmed join: {e}");
-        }
-        Err(Fail::Retry(format!("the join in {folder} was not committed; the reactor was restarted")))
+    /// Replaces the scripts of member `device` in `folder` (the manager's
+    /// own record).
+    async fn set_member_scripts(&self, folder: &str, device: &DeviceId, scripts: Vec<ScriptRow>) -> ControlResult<()> {
+        let (store, f, d) = (self.store.clone(), folder.to_string(), device.clone());
+        blocking(move || store.set_member_scripts(&f, &d, &scripts).map_err(io_err)).await
     }
-}
 
-/// The scripts of a stored state: its `run/config/<script>` keys (path and
-/// hash).
-fn stored_scripts(state: &BTreeMap<String, PlainValue>) -> Result<Vec<ScriptRow>, Fail> {
-    state
-        .iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("run/config/")?;
-            let s = |f: &str| match v {
-                PlainValue::Map(m) => match m.get(f) {
-                    Some(PlainValue::String(x)) => Some(x.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            Some(match (s("path"), s("sha256")) {
-                (Some(path), Some(sha256)) => Ok(ScriptRow { name: name.to_string(), path, sha256 }),
-                _ => Err(Fail::Retry(format!("{k}: not a script's path and hash"))),
-            })
+    /// Confirms the run of `device` (generation `generation` in `folder`):
+    /// `flush` with sync, then, for a first start, the join recorded
+    /// (docs/datasink.md 5.3). A failed flush is retried by the engine,
+    /// with back-off; the reactor runs on meanwhile (G8).
+    async fn confirm(&self, device: &DeviceId, folder: &str, generation: u64, dj: &DeviceJoin) -> Result<(), Fail> {
+        self.flush(true, self.timing.call)
+            .await
+            .map_err(|e| Fail::Retry(format!("confirming the run in {folder}: flush: {e}")))?;
+        let (store, f, d, at) = (self.store.clone(), folder.to_string(), device.clone(), self.clock.wall());
+        blocking(move || {
+            let members = store.members(&f).map_err(io_err)?;
+            if members.iter().any(|m| m.device == d && m.joined_at.is_none()) {
+                store.set_joined(&f, &d, at).map_err(io_err)?;
+            }
+            Ok(())
         })
-        .collect()
+        .await?;
+        *lock(&dj.confirmed) = Some(generation);
+        lock(&dj.status).experiment = Some(folder.to_string());
+        Ok(())
+    }
 }
 
 /// The `resume` chunks of a stored state.
