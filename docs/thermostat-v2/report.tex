@@ -396,7 +396,7 @@ $L = 1/(1+\tau_h s)$ is the heater's lag. Heat that tracks the dosing needs
 $L^{-1}$ alone is a pure lead and needs the future. $L^{-1}S$ can be built as long as
 $S$ smooths at least as much as $L$ delays: the smoothing pays for the inversion. The
 chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
-\texttt{chemostat.pump1\_smoothing}, default 1, i.e.\ off):
+\texttt{chemostat.pump1\_smoothing}, default 4; 1 is off, as in legacy):
 \[
   q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
 \]
@@ -502,7 +502,7 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
   those vectors could be replayed against \texttt{legacy\_control} instead.
   \texttt{thermalized} is unchanged.
 \item Medium ramp (section~\ref{sec:ramp}): the chemostat variables
-  \texttt{pump1\_smoothing} (default 1: off, as in legacy), \texttt{pump1\_dosed},
+  \texttt{pump1\_smoothing} (default 4; 1: off, as in legacy), \texttt{pump1\_dosed},
   \texttt{pump1\_next} and \texttt{pump1\_pending}. The turbidostat uses the pending volume, and the
   thermostat heats ahead of the ramp. Both are unchanged while the ramp is off.
 \item Simulator: heater lag, mixing-in of medium at \texttt{medium\_c}, device-fitted
@@ -515,8 +515,8 @@ chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
 \item \textbf{Not run on hardware.} A device test would first check the cold start
   (lag learning) and then a dosing train, under the heater rules: target
   $\le\SI{37}{\celsius}$, legacy actuator envelope.
-\item Whether the ramp should be on by default is open (it changes how fast dilutions
-  take effect); the zigzag's growth fit with the ramp should be checked over longer runs.
+\item The ramp is on by default (4 cycles); dilutions take effect about 2 cycles later.
+  The zigzag's growth fit with the ramp should be checked over longer runs.
 \item The per-dose sawtooth (about $g v$, roughly 0.4--\SI{0.9}{\celsius} in the
   simulator; about $\pm\SI{0.2}{\celsius}$ seen on the device) cannot be removed by a
   heater with a \SI{30}{s}+ lag. The aim centres it. Train starts and ends leave

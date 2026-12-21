@@ -185,6 +185,8 @@ fn nextgen_chemostat_turbidostat_corrects_a_wrong_flow() {
 #[test]
 fn nextgen_chemostat_turbidostat_uses_the_time_between_runs() {
     let r = Run::new(CHEMOSTAT, 0.5, 4.0);
+    // The legacy dosing: no medium ramp.
+    r.c.store().write("chemostat.pump1_smoothing", Value::Int(1), crate::store::Writer::Api).unwrap();
     r.c.deactivate_script("od").unwrap(); // the test gives the readings
     let reading = |after: f64| {
         r.rig.run_for(after);
@@ -300,7 +302,8 @@ fn nextgen_chemostat_no_medium_without_a_reading() {
     r.rig.run_for(300.0);
     assert!(on().0 > 0.3);
     r.c.deactivate_script("od").unwrap();
-    r.rig.run_for(90.0);
+    // (The medium ramp pumps what was requested before for 3 more cycles.)
+    r.rig.run_for(90.0 + 180.0);
     let before = on();
     // Pump 2 stops 10 minutes after the last medium.
     r.rig.run_for(600.0);
@@ -479,6 +482,8 @@ fn manual_pumps_run_their_time_per_cycle_with_the_chemostat() {
 #[test]
 fn nextgen_chemostat_raises_a_low_waste_rate() {
     let r = Run::new(CHEMOSTAT.split_at(2).0, 0.5, 0.0);
+    // The legacy dosing: no medium ramp.
+    r.c.store().write("chemostat.pump1_smoothing", Value::Int(1), crate::store::Writer::Api).unwrap();
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     let set = |name: &str, v| r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
     set("chemostat.pump1_rate", 12.0);
@@ -502,6 +507,8 @@ fn nextgen_chemostat_raises_a_low_waste_rate() {
 #[test]
 fn nextgen_chemostat_with_a_longer_cycle() {
     let r = Run::new(CHEMOSTAT.split_at(2).0, 0.5, 0.0);
+    // The legacy dosing: no medium ramp.
+    r.c.store().write("chemostat.pump1_smoothing", Value::Int(1), crate::store::Writer::Api).unwrap();
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     r.c.store().write("chemostat.cycle", Value::Int(3), crate::store::Writer::Api).unwrap();
     for (name, v) in [("chemostat.pump1_rate", 4.8), ("chemostat.pump2_rate", 36.0)] {

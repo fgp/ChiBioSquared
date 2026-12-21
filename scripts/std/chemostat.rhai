@@ -36,7 +36,9 @@ declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 1, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
+// 4: a change of the rate ramps in over 4 cycles, long against the heater's lag, so the
+// thermostat can heat ahead of it (docs/thermostat-v2/report.tex, section 5). Legacy: 1.
+declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 4, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
                              description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
 declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump1_next", #{ defaultvalue: 0.0, unit: "ml/min", label: "Medium next cycle", group: "Pumps", precision: 2 });
@@ -145,8 +147,14 @@ fn handle_measured(info) {
     }
     chemostat.pump1_pending = pending * chemostat.cycle;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
-    if medium > 0.0 && chemostat.pump2_rate < least - 0.06 * chemostat.flow / chemostat.cycle {
-        log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${medium}: raised to ${least}`);
+    let slack = 0.06 * chemostat.flow / chemostat.cycle;
+    if medium > 0.0 && chemostat.pump2_rate < least - slack {
+        // A rate set too low for the requested medium is worth a warning; one that only
+        // falls short of the ramp's tail (the request has already dropped) is not.
+        let requested = chemostat.pump1_rate;
+        if requested > 0.0 && chemostat.pump2_rate < 4.0 * requested + CLEAR * chemostat.flow / chemostat.cycle - slack {
+            log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${requested}: raised to ${least}`);
+        }
         chemostat.pump2_rate = least;
     }
 
