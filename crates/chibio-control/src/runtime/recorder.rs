@@ -1,7 +1,13 @@
-//! Where the runtime sends data: the [`Recorder`] trait. The coordinator's
-//! data sink implements it; [`MemoryRecorder`] is a test implementation.
+//! Where the runtime sends its events: the [`Recorder`] trait.
+//! [`ThreadRecorder`] (the reactor's) keeps each event on the thread that
+//! made it, for that thread's owner to send with its next report
+//! (docs/datasink.md 2, review G5); [`MemoryRecorder`] is a test
+//! implementation.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+use chibio_api::stream::EventRecord;
 
 use chibio_api::control::HandlerRun;
 
@@ -14,12 +20,45 @@ pub trait Recorder: Send + Sync {
     /// `script_deactivated` (source: the script). The caller says which
     /// [`EventKind`] it is.
     fn event(&self, kind: EventKind, source: &str, event: &str, data: serde_json::Value);
-    /// An alert for the user (a script's failed run): no record, the
-    /// coordinator's alert list (`status().alerts`).
-    fn alert(&self, _msg: String) {}
-    /// A handler run finished (ok or not). The coordinator sends the
-    /// script's changed keys and a checkpoint.
+    /// A handler run finished (ok or not), on the script's thread, before
+    /// the thread reports it (tests watch runs with it).
     fn run_finished(&self, _script: &str, _run: &HandlerRun) {}
+}
+
+thread_local! {
+    static PENDING: RefCell<Vec<EventRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The reactor's recorder: an event waits on the thread that made it until
+/// that thread's owner sends it with its next report
+/// ([`take_thread_events`]): a script thread after its run, a lane at the
+/// end of its call, the adapters thread at the end of its step. Stamped
+/// when made (boot time in µs, from `stamp`).
+pub struct ThreadRecorder {
+    stamp: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl ThreadRecorder {
+    /// A recorder stamping with `stamp`.
+    pub fn new(stamp: Arc<dyn Fn() -> u64 + Send + Sync>) -> ThreadRecorder {
+        ThreadRecorder { stamp }
+    }
+}
+
+impl Recorder for ThreadRecorder {
+    fn event(&self, kind: EventKind, source: &str, event: &str, data: serde_json::Value) {
+        let r = match kind {
+            EventKind::Immediate => EventRecord::immediate(source, event, data),
+            EventKind::Transactional => EventRecord::transactional(source, event, data),
+        };
+        let r = r.stamped((self.stamp)());
+        let _ = PENDING.try_with(|p| p.borrow_mut().push(r));
+    }
+}
+
+/// The events made on this thread since the last call ([`ThreadRecorder`]).
+pub fn take_thread_events() -> Vec<EventRecord> {
+    PENDING.try_with(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default()
 }
 
 /// How the datalogger takes an event (`EventRecord::transactional`,
@@ -31,7 +70,7 @@ pub enum EventKind {
     Immediate,
     /// Part of a successful handler run's state change (today only a
     /// script switching itself off with `deactivate()`): recorded with the
-    /// run's checkpoint, which the run's end ([`Recorder::run_finished`])
+    /// run's checkpoint, which the script thread's report after the run
     /// makes.
     Transactional,
 }
@@ -56,7 +95,6 @@ pub enum Recorded {
         script: String,
         run: HandlerRun,
     },
-    Alert(String),
 }
 
 /// A recorder keeping everything in memory (tests, `chibioctl script test`).
@@ -93,17 +131,6 @@ impl MemoryRecorder {
             .collect()
     }
 
-    /// The alerts raised so far.
-    pub fn alerts(&self) -> Vec<String> {
-        self.entries()
-            .into_iter()
-            .filter_map(|r| match r {
-                Recorded::Alert(a) => Some(a),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Finished runs of `script`.
     pub fn runs(&self, script: &str) -> Vec<HandlerRun> {
         self.entries()
@@ -130,9 +157,6 @@ impl Recorder for MemoryRecorder {
             event: event.into(),
             data,
         });
-    }
-    fn alert(&self, msg: String) {
-        self.push(Recorded::Alert(msg));
     }
     fn run_finished(&self, script: &str, run: &HandlerRun) {
         self.push(Recorded::RunFinished {

@@ -16,13 +16,6 @@ impl Inner {
     /// refuses the join (a missing file or a hash mismatch: `Script`; a
     /// script that does not compile or a set that does not fit together).
     pub(crate) fn check_join(&self, req: &JoinRequest) -> ControlResult<Vec<(ScriptRow, String)>> {
-        for a in &req.activate {
-            if !req.scripts.iter().any(|r| &r.name == a) {
-                return Err(ControlError::InvalidArgument {
-                    message: format!("{a} (to activate) is not a script of the join"),
-                });
-            }
-        }
         let dir = Path::new(&req.experiment.path).join("scripts");
         let config = RunConfig {
             scripts: req.scripts.iter().map(|r| ScriptSpec { name: r.name.clone(), path: r.path.clone() }).collect(),

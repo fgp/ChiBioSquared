@@ -333,6 +333,19 @@ pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// as "blocked" for auto-advance.
     fn wait_until(&self, deadline: Option<MonoTime>, signal: Option<&Signal>) -> WaitOutcome;
 
+    /// [`wait_until`](Self::wait_until) that also returns when one of `fds`
+    /// is ready for `events` (`poll(2)` flags such as `POLLIN`,
+    /// `POLLRDHUP`; docs/datasink.md 3: the adapters thread waits for its
+    /// timers, its wake signal, the HAL's answer and the datalogger's
+    /// hang-up in one wait). The outcome is `Signalled` for a ready fd too;
+    /// the caller checks what happened.
+    ///
+    /// Only [`SystemClock`] watches the fds. Other clocks ignore them (a
+    /// virtual-time test sees a ready fd at the caller's next wake-up).
+    fn wait_fds(&self, deadline: Option<MonoTime>, signal: Option<&Signal>, _fds: &[(std::os::fd::RawFd, i16)]) -> WaitOutcome {
+        self.wait_until(deadline, signal)
+    }
+
     /// Sleeps for `d` (uninterruptible). Equivalent to
     /// `wait_until(Some(now + d), None)`.
     fn sleep(&self, d: Duration) {
@@ -504,6 +517,61 @@ impl Clock for SystemClock {
                 }
             }
         }
+    }
+
+    fn wait_fds(&self, deadline: Option<MonoTime>, signal: Option<&Signal>, fds: &[(std::os::fd::RawFd, i16)]) -> WaitOutcome {
+        if fds.is_empty() {
+            return self.wait_until(deadline, signal);
+        }
+        // The signal wakes the poll through an eventfd of this wait.
+        // SAFETY: plain eventfd(2); the fd is closed below.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if efd < 0 {
+            // (No fd left: the fds are not watched this time.)
+            return self.wait_until(deadline.or_else(|| Some(self.now() + Duration::from_millis(100))), signal);
+        }
+        let reg = signal.map(|s| {
+            let w: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let one: u64 = 1;
+                // SAFETY: writes 8 bytes to the eventfd, which outlives the
+                // registration (removed before the close below).
+                unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
+            });
+            s.add_waker(w)
+        });
+        let outcome = if reg.is_some_and(|(_, raised)| raised) {
+            WaitOutcome::Signalled
+        } else {
+            let mut set: Vec<libc::pollfd> = fds.iter().map(|&(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
+            set.push(libc::pollfd { fd: efd, events: libc::POLLIN, revents: 0 });
+            loop {
+                let timeout = match deadline {
+                    None => -1,
+                    Some(d) => {
+                        let left = d.saturating_duration_since(self.now());
+                        if left.is_zero() {
+                            break WaitOutcome::DeadlineReached;
+                        }
+                        // Rounded up, so a wake-up is never early.
+                        (left.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32
+                    }
+                };
+                // SAFETY: valid pollfds for the call's duration.
+                let n = unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, timeout) };
+                if n > 0 {
+                    break WaitOutcome::Signalled;
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break WaitOutcome::Signalled;
+                }
+            }
+        };
+        if let (Some(s), Some((key, _))) = (signal, reg) {
+            s.remove_waker(key);
+        }
+        // SAFETY: our own eventfd, no longer used.
+        unsafe { libc::close(efd) };
+        outcome
     }
 
     fn set_system_time(&self, wall: EpochMs) -> Result<(), ClockError> {
@@ -989,6 +1057,61 @@ impl Clock for VirtualClock {
             sig.remove_waker(k);
         }
         result
+    }
+
+    fn wait_fds(&self, deadline: Option<MonoTime>, signal: Option<&Signal>, fds: &[(std::os::fd::RawFd, i16)]) -> WaitOutcome {
+        if fds.is_empty() {
+            return self.wait_until(deadline, signal);
+        }
+        // The signal wakes the poll through an eventfd of this wait.
+        // SAFETY: plain eventfd(2); the fd is closed below.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if efd < 0 {
+            // (No fd left: the fds are not watched this time.)
+            return self.wait_until(deadline.or_else(|| Some(self.now() + Duration::from_millis(100))), signal);
+        }
+        let reg = signal.map(|s| {
+            let w: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let one: u64 = 1;
+                // SAFETY: writes 8 bytes to the eventfd, which outlives the
+                // registration (removed before the close below).
+                unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
+            });
+            s.add_waker(w)
+        });
+        let outcome = if reg.is_some_and(|(_, raised)| raised) {
+            WaitOutcome::Signalled
+        } else {
+            let mut set: Vec<libc::pollfd> = fds.iter().map(|&(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
+            set.push(libc::pollfd { fd: efd, events: libc::POLLIN, revents: 0 });
+            loop {
+                let timeout = match deadline {
+                    None => -1,
+                    Some(d) => {
+                        let left = d.saturating_duration_since(self.now());
+                        if left.is_zero() {
+                            break WaitOutcome::DeadlineReached;
+                        }
+                        // Rounded up, so a wake-up is never early.
+                        (left.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32
+                    }
+                };
+                // SAFETY: valid pollfds for the call's duration.
+                let n = unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, timeout) };
+                if n > 0 {
+                    break WaitOutcome::Signalled;
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break WaitOutcome::Signalled;
+                }
+            }
+        };
+        if let (Some(s), Some((key, _))) = (signal, reg) {
+            s.remove_waker(key);
+        }
+        // SAFETY: our own eventfd, no longer used.
+        unsafe { libc::close(efd) };
+        outcome
     }
 
     fn set_system_time(&self, wall: EpochMs) -> Result<(), ClockError> {

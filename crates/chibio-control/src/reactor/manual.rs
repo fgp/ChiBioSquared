@@ -8,12 +8,14 @@
 //!
 //! The table is shared with the adapters (`SessionLiveness`): once a
 //! session's deadline has passed they stop renewing its leases and TTLs and
-//! repeating its pump runs, whatever the maintenance thread does. The
-//! maintenance thread calls [`Inner::expire_manual`] for the bookkeeping: a
-//! session not renewed by its deadline is dropped and every namespace it
-//! holds released (the values reset to their defaults, the outputs driven
-//! safe) and `manual_released` recorded. Nothing here is persisted: a
-//! restart ends all sessions.
+//! repeating its pump runs. The adapters thread calls
+//! [`Inner::expire_manual`] for the bookkeeping: a session not renewed by
+//! its deadline is dropped and every namespace it holds released (the
+//! values reset to their defaults, the outputs driven safe) and
+//! `manual_released` recorded. `manual_released` is sent by the adapters
+//! thread, which owns `hw.*` (docs/datasink.md, review G5), whichever
+//! thread released. Nothing here is persisted: a restart ends all
+//! sessions.
 
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::ControlResult;
@@ -50,7 +52,7 @@ impl Inner {
         if resources.is_empty() {
             return;
         }
-        self.sink.event(
+        self.device_event(
             "manual",
             events::MANUAL_RELEASED,
             json!({
@@ -59,7 +61,6 @@ impl Inner {
                 "by": match by { By::User => "user", By::Expired => "expired", By::Lifecycle => "lifecycle" },
             }),
         );
-        self.sink.send(super::keyed::Scope::default(), None, false);
     }
 
     pub(super) fn manual_set(
@@ -84,19 +85,22 @@ impl Inner {
         self.manual_renew(session);
         let old = self.store.get(name.as_str()).ok();
         let stored = self.store.write(name.as_str(), value, Writer::Manual(session))?;
-        self.sink.event(
+        self.event(
             "manual",
             events::VARIABLE_SET,
             json!({"name": name, "value": stored, "old": old, "session": session}),
         );
-        self.sink.send(super::keyed::Scope::default(), None, false);
         Ok(stored)
     }
 
     fn manual_renew(&self, session: &ManualSession) {
         let deadline = self.clock.now() + self.cfg.manual_session_ttl;
-        lock(&self.manual).insert(session.clone(), deadline);
-        // The maintenance thread re-plans its wake-up for the new deadline.
+        if lock(&self.manual).insert(session.clone(), deadline).is_none() {
+            // A new session: the adapters thread sends the persisted
+            // `hw.*` again (docs/datasink.md 5.2).
+            self.full_report.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // The adapters thread re-plans its wake-up for the new deadline.
         self.wake.raise();
     }
 
@@ -134,7 +138,7 @@ impl Inner {
     }
 
     /// Releases every session that was not renewed by `now`. Returns the
-    /// earliest deadline of the remaining sessions (for the maintenance
+    /// earliest deadline of the remaining sessions (for the adapters
     /// thread's wake-up).
     pub(super) fn expire_manual(&self, now: MonoTime) -> Option<MonoTime> {
         let mut table = lock(&self.manual);

@@ -33,6 +33,7 @@
 mod conditions;
 mod host;
 mod measure;
+mod outlet;
 mod recorder;
 mod timers;
 
@@ -53,8 +54,9 @@ use crate::store::Store;
 
 pub use chibio_script::{Declarations, EventSpec, Limits, ScriptInfo};
 use chibio_script::ScriptEnv;
-pub use host::{RestoreData, ScriptHost, ScriptKey, ScriptKeys, StartOptions};
-pub use recorder::{EventKind, MemoryRecorder, NullRecorder, Recorded, Recorder};
+pub use host::{RestoreData, ScriptHost, ScriptKey, StartOptions};
+pub use outlet::{IN_HANDLER_AFTER, LoopTimers, SinkOpener, stamp_of, var_entries};
+pub use recorder::{EventKind, MemoryRecorder, NullRecorder, Recorded, Recorder, ThreadRecorder, take_thread_events};
 
 /// What measurements and timed actions run against.
 pub struct Hardware {
@@ -133,6 +135,9 @@ pub struct RuntimeEnv {
     /// The default logs and exits the process (non-zero) so that the
     /// supervisor respawns it and the run resumes from the checkpoint.
     pub wedged: Arc<dyn Fn(&str) + Send + Sync>,
+    /// How the script threads and the monitor open their sinks
+    /// (docs/datasink.md 2); `None`: they send nothing (tests).
+    pub data: Option<SinkOpener>,
 }
 
 /// Exit code of a reactor process that restarts itself because a script
@@ -160,7 +165,13 @@ impl RuntimeEnv {
                 tracing::error!("{what}: restarting the process");
                 std::process::exit(EXIT_WEDGED);
             }),
+            data: None,
         }
+    }
+
+    pub fn with_data(mut self, open: SinkOpener) -> Self {
+        self.data = Some(open);
+        self
     }
 
     pub fn with_wedged(mut self, f: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
@@ -223,6 +234,7 @@ pub(crate) struct Env {
     pub recorder: Arc<dyn Recorder>,
     pub limits: Limits,
     pub wedged: Arc<dyn Fn(&str) + Send + Sync>,
+    pub data: Option<SinkOpener>,
     pub timeline: Timeline,
     pub paused: AtomicBool,
 }
@@ -253,6 +265,7 @@ impl Env {
             recorder: e.recorder,
             limits: e.limits,
             wedged: e.wedged,
+            data: e.data,
             paused: AtomicBool::new(false),
         })
     }
@@ -261,7 +274,18 @@ impl Env {
 /// The scripts' progress callback (between two Rhai operations, no lock
 /// held): a script thread that ran its real-time budget (50 ms) without a
 /// pause sleeps 1 s here (design.md 11.6, [`chibio_cq::rt::throttle_point`]).
+///
+/// It also calls the thread's progress hook (every [`PROGRESS_EVERY`]
+/// calls): a script thread's `in_handler` (review G9).
 fn throttle(script: &str) {
+    let n = PROGRESS_TICKS.with(|t| {
+        let n = t.get().wrapping_add(1);
+        t.set(n);
+        n
+    });
+    if n % PROGRESS_EVERY == 0 {
+        progress_now();
+    }
     if let Some(n) = chibio_cq::rt::throttle_point() {
         tracing::warn!(
             script,
@@ -270,6 +294,31 @@ fn throttle(script: &str) {
             chibio_cq::rt::THROTTLE_PAUSE
         );
     }
+}
+
+/// How many progress callbacks between two calls of the progress hook.
+const PROGRESS_EVERY: u32 = 256;
+
+thread_local! {
+    static PROGRESS_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PROGRESS: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets this thread's progress hook (a script thread's, for `in_handler`).
+pub(crate) fn set_progress_hook(f: Option<Box<dyn Fn()>>) {
+    let _ = PROGRESS.try_with(|p| *p.borrow_mut() = f);
+}
+
+/// Calls this thread's progress hook, if any (also from host calls where a
+/// run waits).
+pub(crate) fn progress_now() {
+    let _ = PROGRESS.try_with(|p| {
+        if let Ok(p) = p.try_borrow() {
+            if let Some(f) = p.as_ref() {
+                f();
+            }
+        }
+    });
 }
 
 /// Tests only: `test_block(secs)`, a native call that takes `secs` (stands in

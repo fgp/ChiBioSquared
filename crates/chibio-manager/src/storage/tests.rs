@@ -207,14 +207,13 @@ fn members_ending_and_the_listing() {
     let spec = |d: &str| MemberSpec {
         device: dev(d),
         scripts: vec![ScriptSpec { name: "cycle".into(), path: "std/cycle.rhai".into() }],
-        activate: vec!["cycle".into()],
     };
     let new = super::NewExperiment { members: vec![spec("D2")], ..super::NewExperiment::named("m", T0, ClockTrust::Synced) };
     let e = s.create_experiment(&new, &[library()], &chibio_script::library::undescribed).unwrap();
     assert_eq!(e.devices, [dev("D2")]);
     let m = s.members(&e.folder).unwrap();
     assert_eq!(m[0].scripts[0].sha256, sha256_hex(CYCLE.as_bytes()));
-    assert_eq!(m[0].activate, ["cycle"]);
+    assert!(m[0].activate.is_empty());
     // A member is not added twice; a script outside the copy is refused.
     assert!(matches!(s.add_member(&e.folder, &spec("D2"), T0), Err(StorageError::Invalid(_))));
     let mut bad = spec("D3");

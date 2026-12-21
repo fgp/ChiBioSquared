@@ -167,19 +167,15 @@ pub struct ScriptRow {
     pub sha256: String,
 }
 
-/// `join` (design.md 6.3): the experiment, a random generation, the scripts
-/// (read from the experiment's copy and checked against their hashes) and
-/// the scripts to activate at a first start.
+/// `join` (design.md 6.3): the experiment, a random generation and the
+/// scripts (read from the experiment's copy and checked against their
+/// hashes). No script is switched on by the join (docs/datasink.md 5.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JoinRequest {
     pub experiment: ExperimentRef,
     /// Random per join: never repeats across manager restarts.
     pub generation: u64,
     pub scripts: Vec<ScriptRow>,
-    /// Used only at a first start (`run` with `chunks = 0`): switched on
-    /// (`lifecycle("check")`, `lifecycle("enabled")`) before the join is
-    /// committed; a refusal fails the `run`.
-    pub activate: Vec<String>,
     /// The experiment's current boot (its `time_base` row): experiment
     /// time is `CLOCK_BOOTTIME` (s) plus this offset (`exp - boot` of the
     /// row; docs/design.md, "Experiment time and the time base").
@@ -948,14 +944,11 @@ pub struct CreateExperiment {
 }
 
 /// A member of an experiment (`create_experiment`, `add_device`): the
-/// device and the scripts of its first start, and which of them to
-/// activate.
+/// device and the scripts of its first start (all inactive).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemberSpec {
     pub device: DeviceId,
     pub scripts: Vec<ScriptSpec>,
-    #[serde(default)]
-    pub activate: Vec<String>,
 }
 
 

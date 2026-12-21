@@ -271,9 +271,12 @@ pub struct DataSink {
 }
 
 enum Op {
-    Report { entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64> },
+    /// `if_changed`: the checkpoint only if something was reported since
+    /// the last checkpoint (an entry not skipped, an event).
+    Report { entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>, if_changed: bool },
     Clear { pattern: ClearPattern, stamp: u64 },
     Pump,
+    Resend,
     Timer,
     HungUp,
     Close,
@@ -295,6 +298,8 @@ struct Pending {
 #[derive(Default)]
 struct State {
     conn: Option<Conn>,
+    /// Something was reported since the last checkpoint (`report_changes`).
+    unchecked: bool,
     /// No connect before the retry timer fires.
     wait_connect: bool,
     /// A send found the buffer full: no send before the retry timer fires.
@@ -384,7 +389,17 @@ impl DataSink {
     /// whenever it changes; a key reported with the value and metadata it
     /// already has at the datalogger is not sent again.
     pub fn report(&self, entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>) {
-        Inner::submit(&self.inner, Op::Report { entries, events, checkpoint });
+        Inner::submit(&self.inner, Op::Report { entries, events, checkpoint, if_changed: false });
+    }
+
+    /// An owner's step reported as its whole key set: like
+    /// [`report`](Self::report) with a checkpoint stamped `stamp`, but the
+    /// checkpoint is left out if nothing was reported since the last one
+    /// (every entry skipped, as the datalogger has it already, and no
+    /// events, in this call and the reports without a checkpoint before
+    /// it). For an owner that reports all its keys at every wake.
+    pub fn report_changes(&self, entries: Vec<Entry>, events: Vec<EventRecord>, stamp: u64) {
+        Inner::submit(&self.inner, Op::Report { entries, events, checkpoint: Some(stamp), if_changed: true });
     }
 
     /// Removes the keys of the owner's device that match `pattern` and
@@ -418,6 +433,14 @@ impl DataSink {
     /// sink then reconnects and sends its full state), or any time.
     pub fn pump(&self) {
         Inner::submit(&self.inner, Op::Pump);
+    }
+
+    /// Sends every key the sink holds again, as after a reconnect, with
+    /// the next checkpoint: for an owner whose keys the datalogger has but
+    /// must take again (docs/datasink.md 5.2: at `run`, after "record X",
+    /// the adapters thread sends all its keys again).
+    pub fn resend(&self) {
+        Inner::submit(&self.inner, Op::Resend);
     }
 
     /// The owner's poll saw `POLLRDHUP` on the connection it got from the
@@ -505,14 +528,17 @@ impl Inner {
             return false;
         }
         match op {
-            Op::Report { entries, events, checkpoint } => {
+            Op::Report { entries, events, checkpoint, if_changed } => {
+                let mut changed = !events.is_empty();
                 for e in entries {
-                    self.apply_entry(st, e);
+                    changed |= self.apply_entry(st, e);
                 }
                 for e in events {
                     self.apply_event(st, e);
                 }
-                if let Some(stamp) = checkpoint {
+                st.unchecked |= changed;
+                if let Some(stamp) = checkpoint.filter(|_| st.unchecked || !if_changed) {
+                    st.unchecked = false;
                     st.latest_stamp = st.latest_stamp.max(stamp);
                     st.checkpoint = Some(st.checkpoint.map_or(stamp, |s| s.max(stamp)));
                 }
@@ -524,6 +550,13 @@ impl Inner {
                 true
             }
             Op::Pump => true,
+            Op::Resend => {
+                for (k, e) in st.shadow.drain() {
+                    st.pending.entry(k).or_insert(Pending { entry: e, resend: true });
+                }
+                st.checkpoint = Some(st.checkpoint.unwrap_or(0).max(st.latest_stamp));
+                true
+            }
             Op::Timer => {
                 st.timer_pending = false;
                 if st.timer_backoff {
@@ -562,13 +595,14 @@ impl Inner {
         st.conn.is_none() || st.blocked
     }
 
-    fn apply_entry(&self, st: &mut State, e: Entry) {
+    /// Whether the entry was taken (not skipped as known).
+    fn apply_entry(&self, st: &mut State, e: Entry) -> bool {
         st.latest_stamp = st.latest_stamp.max(e.stamp);
         let cannot_send = Self::cannot_send(st);
         match st.pending.get_mut(&e.key) {
             Some(p) => {
                 if p.entry.value == e.value && p.entry.meta == e.meta {
-                    return;
+                    return false;
                 }
                 if cannot_send && !p.resend {
                     st.dropped += 1;
@@ -578,11 +612,12 @@ impl Inner {
             }
             None => {
                 if st.shadow.get(&e.key).is_some_and(|s| s.value == e.value && s.meta == e.meta) {
-                    return;
+                    return false;
                 }
                 st.pending.insert(e.key.clone(), Pending { entry: e, resend: false });
             }
         }
+        true
     }
 
     fn apply_event(&self, st: &mut State, e: EventRecord) {

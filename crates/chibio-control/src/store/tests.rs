@@ -480,7 +480,7 @@ fn change_hooks() {
         match e {
             StoreEvent::Value { .. } => v.fetch_add(1, Ordering::SeqCst),
             StoreEvent::Owner { .. } => o.fetch_add(1, Ordering::SeqCst),
-            StoreEvent::Layout => 0,
+            StoreEvent::Layout | StoreEvent::Meta { .. } => 0,
         };
         // Hooks run outside the lock, so they may read the store.
         let _ = s2.snapshot();

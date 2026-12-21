@@ -1106,7 +1106,10 @@ impl Lifecycle {
         let experiment = self.exp_ref(&c);
         let generation = crate::random_generation();
         lock(&dj.status).generation = Some(generation);
-        if !state.contains_key(keys::RUN_JOINED) {
+        // (Stage 3 stopgap, docs/datasink.md 5.3: `run/joined` is gone; the
+        // manager's own record of the join replaces it in stage 4. Until
+        // then a stored state with a script's `run/active` key is a join.)
+        if !state.keys().any(|k| k.starts_with("run/active/")) {
             // No join was committed (none yet, or one that failed before its
             // commit): a first start, with `lifecycle("check")` and
             // `lifecycle("enabled")` of the scripts switched on at the start.
@@ -1116,7 +1119,6 @@ impl Lifecycle {
                 experiment,
                 generation,
                 scripts: member.scripts,
-                activate: member.activate,
                 time_offset_s: row.offset(),
                 segment: row.segment,
             };
@@ -1138,7 +1140,6 @@ impl Lifecycle {
             experiment,
             generation,
             scripts,
-            activate: Vec::new(),
             time_offset_s: row.offset(),
             segment: row.segment,
         };
@@ -1201,7 +1202,8 @@ impl Lifecycle {
     /// retried, since its commit may be long done.
     async fn confirm(&self, device: &DeviceId, folder: &str, generation: u64, dj: &DeviceJoin, fresh: bool) -> Result<(), Fail> {
         let committed = match self.flush(self.timing.call).await {
-            Ok(_) => self.stored_state(folder, device).await?.0.contains_key(keys::RUN_JOINED),
+            // (Stage 3 stopgap: `run/joined` is gone; the flush confirms.)
+            Ok(_) => true,
             Err(e) if !fresh => return Err(Fail::Retry(format!("confirming the join: flush: {e}"))),
             Err(e) => {
                 tracing::warn!(%device, %folder, "the join is not confirmed (flush: {e}): restarting the reactor");

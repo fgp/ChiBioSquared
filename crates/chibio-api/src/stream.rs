@@ -64,18 +64,8 @@ pub mod keys {
     /// System state: the datalogger's own health, in its stream.
     pub const DATALOGGER: &str = "datalogger/";
 
-    /// The experiment the reactor runs in (set at `run`, removed at `stop`).
-    pub const RUN_EXPERIMENT: &str = "run/experiment";
-    /// The join generation (random per join).
-    pub const RUN_GENERATION: &str = "run/generation";
-    /// The slot.
+    /// The slot (the adapters thread's).
     pub const RUN_SLOT: &str = "run/slot";
-    /// The join is complete (`true`): set in the commit of a first start,
-    /// after the scripts switched on at the start ran `lifecycle("check")`
-    /// and `lifecycle("enabled")`. A stored state without it is not a join:
-    /// the manager starts the reactor afresh (docs/controlscripts.md,
-    /// "Lifecycle events").
-    pub const RUN_JOINED: &str = "run/joined";
 
     /// The datalogger's sum of the updates its senders dropped
     /// (`CheckpointArgs::dropped`) since its start, in memory only
@@ -105,10 +95,6 @@ pub mod keys {
     /// `run/last_run/<script>/<handler>`.
     pub fn run_last_run(script: &str, handler: &str) -> String {
         format!("run/last_run/{script}/{handler}")
-    }
-    /// `run/config/<script>`: path and SHA-256, set at a first start.
-    pub fn run_config(script: &str) -> String {
-        format!("run/config/{script}")
     }
     /// `status/<part>`.
     pub fn status(part: &str) -> String {
@@ -967,9 +953,8 @@ mod tests {
         assert_eq!(keys::run_timer("od", "t1"), "run/timer/od/t1");
         assert_eq!(keys::run_last_run("od", "tick"), "run/last_run/od/tick");
         assert_eq!(keys::run_active("od"), "run/active/od");
-        assert_eq!(keys::run_config("od"), "run/config/od");
         assert_eq!(keys::status("phase"), "status/phase");
-        assert_eq!(keys::namespace(keys::RUN_EXPERIMENT), Some(keys::Namespace::Run));
+        assert_eq!(keys::namespace(keys::RUN_SLOT), Some(keys::Namespace::Run));
         assert_eq!(keys::namespace("hal/healthy"), Some(keys::Namespace::Hal));
         assert_eq!(keys::namespace("datalogger/x"), Some(keys::Namespace::Datalogger));
         assert_eq!(keys::namespace("var/"), None);
