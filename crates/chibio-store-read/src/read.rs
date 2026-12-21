@@ -58,26 +58,6 @@ pub struct ScriptFile {
     pub info: std::result::Result<ScriptInfo, String>,
 }
 
-/// A script of a device's run configuration: its name and the file of the
-/// experiment's copy it runs. No source text: the database never holds
-/// scripts, and these rows travel over the command queue (user,
-/// 2026-12-15); the reactor reads the file and checks it against `sha256`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ScriptRow {
-    pub name: String,
-    /// Path under `<experiment>/scripts/`.
-    pub path: String,
-    /// Lowercase hex SHA-256 of the file (the one recorded at the copy).
-    pub sha256: String,
-}
-
-/// The run configuration of a device in the experiment: its
-/// `run/config/<script>` keys (path and SHA-256), set at the first start.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RunConfig {
-    pub scripts: Vec<ScriptRow>,
-}
-
 /// `<experiment>/scripts`: the experiment's copy of the script library.
 pub fn scripts_dir(experiment_dir: &Path) -> PathBuf {
     experiment_dir.join("scripts")
@@ -265,17 +245,65 @@ impl DbReader {
         Ok(out)
     }
 
-    /// [`Self::removed_values`] of the history rows with `after < seq <= upto`.
-    pub fn removed_values_between(&self, device: &DeviceId, after: u64, upto: u64) -> Result<BTreeMap<u64, Vec<String>>> {
-        let Some(dev) = dev_of(&self.conn, device)? else { return Ok(BTreeMap::new()) };
-        let mut st = self.conn.prepare_cached(
-            "SELECT sv.seq, v.name FROM sample_values sv JOIN variables v ON v.var = sv.var
-             WHERE sv.dev = ?1 AND sv.seq > ?2 AND sv.seq <= ?3 AND sv.value IS NULL",
+    /// The history rows of `device` with `seq <= upto`, in the history
+    /// reader's order: `t_exp`, ties by `seq` (owners stamp their own rows,
+    /// so `seq` order is not time order, docs/datasink.md G7; rows without
+    /// a `t_exp` first, by `seq`, as SQLite orders NULL). The rows after
+    /// the row `after` in that order (0: from the first), at most `limit`,
+    /// each with the variables it set to null (they are not in its values).
+    /// Keyset paging on `records_t_exp` (the reader rules, design.md 7.11):
+    /// a cursor is the last row's `seq`, its `t_exp` looked up here, so the
+    /// key is exact. Empty for an unknown device.
+    pub fn samples_by_time(&self, device: &DeviceId, after: u64, upto: u64, limit: usize) -> Result<Vec<(Record, Vec<String>)>> {
+        let Some(dev) = dev_of(&self.conn, device)? else { return Ok(Vec::new()) };
+        let (upto, lim) = (upto.min(i64::MAX as u64) as i64, limit.min(i64::MAX as usize) as i64);
+        // `None`: still in the rows without a `t_exp`.
+        let after_t: Option<f64> = if after == 0 {
+            None
+        } else {
+            self.conn
+                .query_row("SELECT t_exp FROM records WHERE dev = ?1 AND seq = ?2", params![dev, after as i64], |r| {
+                    r.get::<_, Option<f64>>(0)
+                })
+                .optional()?
+                .ok_or_else(|| DbError::Invalid(format!("no record {after} of {}", device.as_str())))?
+        };
+        let query = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Vec<RecordRow>> {
+            let mut st = self.conn.prepare_cached(&format!("SELECT {RECORD_COLUMNS} FROM records WHERE dev = ?1 AND kind = {KIND_SAMPLE} AND {sql}"))?;
+            Ok(st.query_map(args, RecordRow::from_row)?.collect::<std::result::Result<_, _>>()?)
+        };
+        let mut rows = match after_t {
+            None => query("t_exp IS NULL AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4", params![dev, after as i64, upto, lim])?,
+            Some(t) => query(
+                "(t_exp, seq) > (?2, ?3) AND seq <= ?4 ORDER BY t_exp, seq LIMIT ?5",
+                params![dev, t, after as i64, upto, lim],
+            )?,
+        };
+        if after_t.is_none() && rows.len() < limit {
+            let rest = (limit - rows.len()) as i64;
+            rows.extend(query("t_exp IS NOT NULL AND seq <= ?2 ORDER BY t_exp, seq LIMIT ?3", params![dev, upto, rest])?);
+        }
+        // Their values, one primary-key probe per row (the rows' `seq` are
+        // not a range).
+        let mut vst = self.conn.prepare_cached(
+            "SELECT v.name, v.type, sv.value FROM sample_values sv JOIN variables v ON v.var = sv.var
+             WHERE sv.dev = ?1 AND sv.seq = ?2",
         )?;
-        let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-        let mut rows = st.query(params![dev, after as i64, upto as i64])?;
-        while let Some(r) = rows.next()? {
-            out.entry(r.get::<_, i64>(0)? as u64).or_default().push(r.get(1)?);
+        let tb = crate::timebase::read_time_base(&self.conn)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let (mut values, mut nulls) = (BTreeMap::new(), Vec::new());
+            let mut q = vst.query(params![dev, r.seq])?;
+            while let Some(x) = q.next()? {
+                let name: String = x.get(0)?;
+                if x.get_ref(2)? == rusqlite::types::ValueRef::Null {
+                    nulls.push(name);
+                    continue;
+                }
+                let t: String = x.get(1)?;
+                values.insert(name, value_from(VType::parse(&t)?, x.get_ref(2)?)?);
+            }
+            out.push((r.into_record(Some(values), &tb)?, nulls));
         }
         Ok(out)
     }
@@ -327,13 +355,6 @@ impl DbReader {
         match dev_of(&self.conn, device)? {
             Some(dev) => last_seq(&self.conn, dev),
             None => Ok(0),
-        }
-    }
-
-    pub fn run_config(&self, device: &DeviceId) -> Result<Option<RunConfig>> {
-        match dev_of(&self.conn, device)? {
-            Some(dev) => load_run_config(&self.conn, dev),
-            None => Ok(None),
         }
     }
 
@@ -411,28 +432,33 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     })
 }
 
-/// A `members` row (design.md 7.4): a device chosen for the experiment
-/// with the scripts of its first start.
+/// A `members` row (design.md 7.4): a device chosen for the experiment,
+/// its scripts and its join, the manager's own record (docs/datasink.md 2,
+/// 5.3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub device: DeviceId,
+    /// Its scripts: those of its first start and the ones `add_script`
+    /// added. A resume joins with them.
     pub scripts: Vec<chibio_api::control::ScriptRow>,
-    pub activate: Vec<String>,
     pub added_at: EpochMs,
+    /// When the manager confirmed its first start's join (`run`, then the
+    /// datalogger's `flush` with sync); `None`: not joined yet.
+    pub joined_at: Option<EpochMs>,
 }
 
 /// The `members` rows, in the order added.
 pub fn read_members(conn: &Connection) -> Result<Vec<Member>> {
-    let mut st = conn.prepare_cached("SELECT device_id, scripts, activate, added_at FROM members ORDER BY rowid")?;
-    let rows: Vec<(String, String, String, i64)> =
+    let mut st = conn.prepare_cached("SELECT device_id, scripts, added_at, joined_at FROM members ORDER BY rowid")?;
+    let rows: Vec<(String, String, i64, Option<i64>)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?;
     rows.into_iter()
-        .map(|(d, scripts, activate, at)| {
+        .map(|(d, scripts, at, joined)| {
             Ok(Member {
                 device: DeviceId::new(d).map_err(|e| DbError::Invalid(format!("members.device_id: {e}")))?,
                 scripts: serde_json::from_str(&scripts).map_err(json_err("members.scripts"))?,
-                activate: serde_json::from_str(&activate).map_err(json_err("members.activate"))?,
                 added_at: EpochMs(at),
+                joined_at: joined.map(EpochMs),
             })
         })
         .collect()
@@ -453,24 +479,6 @@ pub fn read_devices(conn: &Connection) -> Result<Vec<DeviceInfo>> {
             })
         })
         .collect()
-}
-
-pub fn load_run_config(conn: &Connection, dev: i64) -> Result<Option<RunConfig>> {
-    let mut scripts = Vec::new();
-    for e in crate::state::read_state(conn, dev)? {
-        let Some(name) = e.key.strip_prefix("run/config/") else { continue };
-        let field = |k: &str| match &e.value {
-            chibio_api::stream::PlainValue::Map(m) => match m.get(k) {
-                Some(chibio_api::stream::PlainValue::String(s)) => Some(s.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let (Some(path), Some(sha256)) = (field("path"), field("sha256")) {
-            scripts.push(ScriptRow { name: name.to_string(), path, sha256 });
-        }
-    }
-    Ok((!scripts.is_empty()).then_some(RunConfig { scripts }))
 }
 
 /// The experiment's copy of the script library as recorded at its

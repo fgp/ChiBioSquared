@@ -1861,7 +1861,9 @@ Nothing is written on the device: the CSV files are rendered by the
 manager's `export_page(experiment, device, page)` in pages of at most 2000
 rows. The first page (`page` `None`) holds the header and fixes the last
 row (the newest committed one) and the columns; each page's cursor carries
-the values filled forward, as their cell text. The client writes the pages
+the last row's `seq` (the next page goes on after it in time order,
+keyset-paged on `records_t_exp`) and the values filled forward, as their
+cell text. The client writes the pages
 out as they come (`chibio_manager::download`, shared by the web service and
 `chibioctl`), so a download starts at once, and neither the manager nor the
 client holds a whole file. The export only reads the database, so it runs

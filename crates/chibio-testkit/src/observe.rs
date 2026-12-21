@@ -249,7 +249,7 @@ pub fn status_from_keys(
             if let PlainValue::String(r) = v {
                 paused = Some(r.clone());
             }
-        } else if part != "join_error" {
+        } else {
             obj.insert(part.to_string(), v.to_json());
         }
     }

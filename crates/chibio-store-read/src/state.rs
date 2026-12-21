@@ -13,7 +13,9 @@ use crate::{DbError, Result, json_err};
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredEntry {
     pub key: String,
-    pub value: PlainValue,
+    /// `None`: null (docs/datasink.md 1: a key set to null is kept, with
+    /// no value).
+    pub value: Option<PlainValue>,
     pub meta: Option<Meta>,
 }
 
@@ -46,16 +48,16 @@ fn value_of(v: ValueRef<'_>) -> Result<Option<PlainValue>> {
     })
 }
 
-/// The stored state of `dev`, by key. SQLite has no booleans: a declared
-/// variable's type turns 0/1 back into one; other booleans read back as
-/// integers.
+/// The stored state of `dev`, by key, nulls included (`value` `None`).
+/// SQLite has no booleans: a declared variable's type turns 0/1 back into
+/// one; other booleans read back as integers.
 pub fn read_state(conn: &Connection, dev: i64) -> Result<Vec<StoredEntry>> {
     let mut st = conn.prepare_cached("SELECT key, value, meta FROM state WHERE dev = ?1 ORDER BY key")?;
     let mut rows = st.query([dev])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let key: String = r.get(0)?;
-        let Some(value) = value_of(r.get_ref(1)?)? else { continue };
+        let value = value_of(r.get_ref(1)?)?;
         let meta: Option<String> = r.get(2)?;
         let meta: Option<Meta> = match meta {
             Some(m) => Some(serde_json::from_str(&m).map_err(json_err(format!("meta of {key}")))?),
@@ -63,9 +65,9 @@ pub fn read_state(conn: &Connection, dev: i64) -> Result<Vec<StoredEntry>> {
         };
         // A declared type says what a scalar was.
         let value = match (meta.as_ref().and_then(|m| m.ty), value) {
-            (Some(VarType::Bool), PlainValue::Int(i)) => PlainValue::Bool(i != 0),
-            (Some(VarType::String), PlainValue::Array(_) | PlainValue::Map(_)) => match r.get_ref(1)? {
-                ValueRef::Text(t) => PlainValue::String(String::from_utf8_lossy(t).into_owned()),
+            (Some(VarType::Bool), Some(PlainValue::Int(i))) => Some(PlainValue::Bool(i != 0)),
+            (Some(VarType::String), Some(PlainValue::Array(_) | PlainValue::Map(_))) => match r.get_ref(1)? {
+                ValueRef::Text(t) => Some(PlainValue::String(String::from_utf8_lossy(t).into_owned())),
                 _ => unreachable!("arrays and maps are text"),
             },
             (_, v) => v,

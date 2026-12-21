@@ -1,6 +1,6 @@
 //! The manager's handle (design.md 7.12, 7.11): creation and integrity check,
-//! experiment metadata, members, the ending mark and the end, readable
-//! names.
+//! experiment metadata, members (with their scripts and joins), the ending
+//! mark and the end, readable names.
 
 use std::path::{Path, PathBuf};
 
@@ -51,10 +51,9 @@ fn clock_str(c: ClockTrust) -> Result<String> {
 
 fn insert_member(conn: &Connection, m: &Member) -> Result<()> {
     let scripts = serde_json::to_string(&m.scripts).map_err(json_err("members.scripts"))?;
-    let activate = serde_json::to_string(&m.activate).map_err(json_err("members.activate"))?;
     match conn.execute(
-        "INSERT INTO members (device_id, scripts, activate, added_at) VALUES (?1, ?2, ?3, ?4)",
-        params![m.device.as_str(), scripts, activate, m.added_at.0],
+        "INSERT INTO members (device_id, scripts, added_at, joined_at) VALUES (?1, ?2, ?3, ?4)",
+        params![m.device.as_str(), scripts, m.added_at.0, m.joined_at.map(|t| t.0)],
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
@@ -199,6 +198,34 @@ impl ManagerDb {
     /// already (no leave, no second row).
     pub fn add_member(&self, m: &Member) -> Result<()> {
         insert_member(&self.conn, m)
+    }
+
+    /// Replaces the scripts of member `device` (its run configuration:
+    /// `add_script`, docs/datasink.md 2). `Invalid` for a device that is
+    /// no member.
+    pub fn set_member_scripts(&self, device: &DeviceId, scripts: &[chibio_api::control::ScriptRow]) -> Result<()> {
+        let json = serde_json::to_string(scripts).map_err(json_err("members.scripts"))?;
+        let n = self.conn.execute("UPDATE members SET scripts = ?2 WHERE device_id = ?1", params![device.as_str(), json])?;
+        if n == 0 {
+            return Err(DbError::Invalid(format!("{device} is not a member")));
+        }
+        Ok(())
+    }
+
+    /// Records that the first start of member `device` joined
+    /// (docs/datasink.md 5.3: after `run` and the datalogger's `flush`
+    /// with sync), durably; an earlier time is kept. `Invalid` for a
+    /// device that is no member.
+    pub fn set_joined(&self, device: &DeviceId, at: EpochMs) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE members SET joined_at = coalesce(joined_at, ?2) WHERE device_id = ?1",
+            params![device.as_str(), at.0],
+        )?;
+        if n == 0 {
+            return Err(DbError::Invalid(format!("{device} is not a member")));
+        }
+        self.tick()?;
+        Ok(())
     }
 
     /// Writes the "ending" mark (idempotent: an earlier mark is kept) and

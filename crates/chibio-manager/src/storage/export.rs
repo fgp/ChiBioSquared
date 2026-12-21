@@ -1,8 +1,10 @@
 //! CSV export (docs/design.md 7.9; the manager's `export_page`).
 //!
 //! One file per device, `<label>.csv`: rows are the `sample` records
-//! (history rows), filled forward up to a variable's removal (a NULL history
-//! value). Each row carries both times: experiment time (`t_exp_s`,
+//! (history rows) in experiment time order (ties by `seq`: the history
+//! reader's order; owners stamp their own rows, so `seq` order is not time
+//! order, docs/datasink.md G7), filled forward up to a variable's null (a
+//! NULL history value: a gap). Each row carries both times: experiment time (`t_exp_s`,
 //! `t_exp_h`) and real time (`time_utc`, `t_real_ms`), translated from the
 //! experiment's time base (empty where it can't be). The exporter only
 //! reads (a read-only connection to the experiment database, short reads,
@@ -18,7 +20,9 @@
 //! (`crate::download`: the web's `data.zip`, `chibioctl export`) streams
 //! the file without the manager holding all of it in memory. The first
 //! page holds the header and fixes the last row (the newest committed one)
-//! and the columns; the cursor carries the values filled forward.
+//! and the columns; the cursor carries the values filled forward. Pages go
+//! through the rows in time order (`DbReader::samples_by_time`: keyset
+//! paging on `records_t_exp`); the cursor's `after` is the last row's `seq`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -99,16 +103,17 @@ fn render_page(
         }
     };
     let max_rows = max_rows.max(1);
-    let records = if cursor.after < cursor.last_seq { reader.records(device, cursor.after, Some(max_rows))? } else { Vec::new() };
-    let upto = records.last().map_or(cursor.after, |r| r.seq.min(cursor.last_seq));
-    let removed = reader.removed_values_between(device, cursor.after, upto)?;
+    // One row more than the page takes: whether another page follows.
+    let mut records = reader.samples_by_time(device, cursor.after, cursor.last_seq, max_rows + 1)?;
+    let done = records.len() <= max_rows;
+    records.truncate(max_rows);
     let mut rows = 0u64;
-    for r in records.iter().take_while(|r| r.seq <= cursor.last_seq) {
+    for (r, nulls) in &records {
         cursor.after = r.seq;
         // History rows hold only the variables that changed at their
-        // checkpoint: the others are filled forward, until a row removes them.
+        // checkpoint: the others are filled forward, until a row nulls them.
         let RecordBody::Sample { values } = &r.body else { continue };
-        for name in removed.get(&r.seq).into_iter().flatten() {
+        for name in nulls {
             cursor.last.remove(name);
         }
         cursor.last.extend(values.iter().map(|(k, v)| (k.clone(), cell(v))));
@@ -127,7 +132,6 @@ fn render_page(
         push_row(&mut out, fixed.into_iter().chain(vars));
         rows += 1;
     }
-    let done = records.len() < max_rows || cursor.after >= cursor.last_seq;
     Ok(ExportPage { file: format!("{label}.csv"), csv: out, rows, next: (!done).then_some(cursor) })
 }
 

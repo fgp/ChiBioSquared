@@ -187,7 +187,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
     flush();
     let db_path = ds.config().db_path(&e.folder);
     let state = |db: &DbReader| -> BTreeMap<String, PlainValue> {
-        db.state(&id).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+        db.state(&id).unwrap().into_iter().filter_map(|e| Some((e.key, e.value?))).collect()
     };
     let db = DbReader::open(&db_path).unwrap();
     let st = state(&db);

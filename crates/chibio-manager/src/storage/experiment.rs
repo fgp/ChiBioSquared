@@ -1,8 +1,8 @@
 //! Experiment folders, metadata and the current-experiment pointer
 //! (docs/design.md 7.1, 7.12).
 //!
-//! The metadata (name, creation, members, readable names, the "ending"
-//! mark, `ended`) lives in the experiment database
+//! The metadata (name, creation, members with their scripts and joins,
+//! readable names, the "ending" mark, `ended`) lives in the experiment database
 //! `experiments/<folder>/experiment.sqlite`; the pointer
 //! `state/current_experiment.json` stays a JSON file.
 //!
@@ -153,8 +153,7 @@ pub fn resolve_member(spec: &MemberSpec, hashes: &BTreeMap<String, String>, adde
             Ok(ScriptRow { name: s.name.clone(), path: s.path.clone(), sha256 })
         })
         .collect::<Result<Vec<_>>>()?;
-    // (Stage 3: `MemberSpec::activate` is gone; the column stays empty.)
-    Ok(Member { device: spec.device.clone(), scripts, activate: Vec::new(), added_at })
+    Ok(Member { device: spec.device.clone(), scripts, added_at, joined_at: None })
 }
 
 impl ExperimentStore {
@@ -421,6 +420,18 @@ impl ExperimentStore {
         let m = resolve_member(spec, &hashes, at)?;
         self.with_db(folder, |db| db.add_member(&m))?;
         self.read_experiment(folder)
+    }
+
+    /// Replaces the scripts of member `device` (`add_script`: the run
+    /// configuration a resume joins with, docs/datasink.md 2).
+    pub fn set_member_scripts(&self, folder: &str, device: &DeviceId, scripts: &[ScriptRow]) -> Result<()> {
+        self.with_db(folder, |db| db.set_member_scripts(device, scripts))
+    }
+
+    /// Records, durably, that member `device` joined (its first start,
+    /// confirmed: docs/datasink.md 5.3); an earlier time is kept.
+    pub fn set_joined(&self, folder: &str, device: &DeviceId, at: EpochMs) -> Result<()> {
+        self.with_db(folder, |db| db.set_joined(device, at))
     }
 
     /// Replaces the experiment's free-text notes. Works for the current

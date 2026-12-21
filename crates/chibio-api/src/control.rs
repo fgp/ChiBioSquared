@@ -1048,13 +1048,14 @@ pub struct ScriptTime {
 }
 
 /// Where the next page of a device's CSV export ([`ExportPage`]) starts:
-/// the rows after `after`, up to `last_seq`, with `columns` and the values
-/// filled forward so far. Pass it back unchanged.
+/// the rows after the row `after` in time order (`t_exp`, ties by `seq`),
+/// none above `last_seq`, with `columns` and the values filled forward so
+/// far. Pass it back unchanged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportCursor {
     /// The first page's last committed row: no page includes a later one.
     pub last_seq: u64,
-    /// The last row sent.
+    /// The `seq` of the last row sent (0: none yet).
     pub after: u64,
     /// The variable columns (after the fixed ones), fixed by the first page.
     pub columns: Vec<String>,

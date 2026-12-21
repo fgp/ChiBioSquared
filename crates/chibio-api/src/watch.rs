@@ -63,25 +63,26 @@ pub struct WatchFilter {
     pub prefix: String,
 }
 
-/// A device's consistent state changed at a checkpoint: the entries it
-/// changed (with their metadata), removed keys without a value. With
+/// A device's state changed at a checkpoint of one of its owners
+/// (docs/datasink.md 5.1): the entries it changed (with their metadata; an
+/// entry without a value is a key set to null, docs/datasink.md 1). With
 /// `full` the whole state under the filter: a fresh cursor's first
-/// answer, or the first checkpoint after the device's state started over.
+/// answer, the first checkpoint after a new subscription, or a checkpoint
+/// at which a `clear` removed keys (review G2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateItem {
     pub device: DeviceId,
     /// The checkpoint's `seq`: the highest number given to the device
     /// before it.
     pub seq: u64,
-    /// The device's experiment time at the checkpoint; `None` without a
-    /// run.
+    /// The device's experiment time: the highest of its checkpoints'
+    /// (docs/datasink.md G7); `None` while it is not recorded.
     pub t_exp: Option<f64>,
     /// Real time of `t_exp`, translated by the manager from the
     /// experiment's `time_base` table; `None` where it can't be.
     #[serde(default)]
     pub t_real: Option<EpochMs>,
-    /// The whole state: every key not listed is gone (removed keys are
-    /// listed too, without a value, where the manager knew them).
+    /// The whole state: every key not listed is gone.
     #[serde(default)]
     pub full: bool,
     pub entries: Vec<Entry>,
@@ -99,13 +100,14 @@ pub enum WatchItem {
     History { device: DeviceId, rows: Vec<HistoryItem> },
     /// Everything of the device up to `committed_seq` is in the database.
     Committed { device: DeviceId, committed_seq: u64 },
-    /// The device's reactor connected to the datalogger (its state starts
-    /// over) or its link dropped (stale).
+    /// The device's first sender connection to the datalogger opened, or
+    /// its last one ended (stale). Nothing starts over (docs/datasink.md
+    /// 5.1).
     Connection { device: DeviceId, connected: bool },
     /// The system state changed (`hal/`, `system/`, `datalogger/`, and the
-    /// manager's own `manager/`): the changed entries, removed keys
-    /// without a value. With `full` (a fresh cursor's first answer) all of
-    /// it.
+    /// manager's own `manager/`): the changed entries (without a value: a
+    /// null; one of the manager's own keys: removed). With `full` (a fresh
+    /// cursor's first answer) all of it.
     System {
         #[serde(default)]
         full: bool,
