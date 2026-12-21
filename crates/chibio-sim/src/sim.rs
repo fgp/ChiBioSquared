@@ -208,6 +208,9 @@ pub(crate) struct Reactor {
     /// Randomness of injected faults (garbage, noise): separate from `rng`,
     /// so that installing a fault does not change the physics noise.
     frng: Rng,
+    /// Randomness of the pumps' flow (jitter and drift): its own stream, so
+    /// that pumping does not change the sensor noise.
+    prng: Rng,
     faults: ReactorFaults,
     /// Chip state was reset since the last `init`.
     pub(crate) lost_power: bool,
@@ -287,6 +290,7 @@ impl World {
             state,
             rng: Rng::stream(self.seed, idx as u64),
             frng: Rng::stream(self.seed, 0x4641_5554_0000 + idx as u64),
+            prng: Rng::stream(self.seed, 0x5055_4D50_0000 + idx as u64),
             faults: ReactorFaults::default(),
             lost_power: false,
             unpowered: false,
@@ -956,7 +960,8 @@ impl SlotBackend for SimSlot {
     fn set_pump(&mut self, pump: PumpId, drive: PumpDrive) -> Result<(), BackendError> {
         let empty = self.empty_err();
         self.exec(OpKind::SetPump, Duration::ZERO, move || Err(empty), move |r, _| {
-            r.state.pumps[pump_index(pump)] = drive;
+            let Reactor { state, params, prng, .. } = r;
+            state.set_pump(params, pump_index(pump), drive, prng);
             Ok(())
         })
     }

@@ -54,6 +54,14 @@ pub struct PhysicsParams {
     pub pump_flow_ml_s: [f64; 4],
     /// Per-pump role, indexed P1..P4 (legacy: P1 medium in, P2 waste out).
     pub pump_roles: [PumpRole; 4],
+    /// Scatter of the delivered volume from one pump run to the next: each
+    /// run's flow is multiplied by `exp(N(0, σ))` with this σ (0: none).
+    pub pump_flow_jitter_rel: f64,
+    /// Slow drift of each pump's flow: the log of a factor on the flow follows
+    /// an Ornstein-Uhlenbeck process with this stationary σ (0: none) ...
+    pub pump_flow_drift_rel: f64,
+    /// ... and this correlation time (s).
+    pub pump_flow_drift_tau_s: f64,
     // --- thermal ---
     /// Ambient temperature (°C).
     pub ambient_c: f64,
@@ -128,6 +136,9 @@ impl Default for PhysicsParams {
             waste_level_ml: 20.0,
             pump_flow_ml_s: [4.0; 4],
             pump_roles: [PumpRole::Inflow, PumpRole::Outflow, PumpRole::Inflow, PumpRole::Inflow],
+            pump_flow_jitter_rel: 0.0,
+            pump_flow_drift_rel: 0.0,
+            pump_flow_drift_tau_s: 7200.0,
             ambient_c: 25.0,
             // Fitted on the device (docs/measurements/thermostat-convergence-2026-12-10.md:
             // K 62-75 C per unit duty, tau 2100-2340 s; ~30 s heater lag in the dosing data).
@@ -245,6 +256,10 @@ pub struct ReactorState {
     pub pumps: [PumpDrive; 4],
     /// Total time each pump has been driven (either direction), seconds.
     pub pump_on_s: [f64; 4],
+    /// Factor on each pump's flow for its current run (jitter and drift).
+    pub pump_factor: [f64; 4],
+    /// Log of each pump's slow drift factor, and when it was last updated.
+    pump_drift: [(f64, Option<MonoTime>); 4],
     /// Total volume (ml) that overflowed (spilled out of the vial).
     pub overflow_ml: f64,
     /// What the logs call this reactor.
@@ -271,6 +286,8 @@ impl ReactorState {
             raw: [0; 13],
             pumps: [PumpDrive::Off; 4],
             pump_on_s: [0.0; 4],
+            pump_factor: [1.0; 4],
+            pump_drift: [(0.0, None); 4],
             overflow_ml: 0.0,
             name: String::new(),
             stir_stuck: false,
@@ -309,6 +326,28 @@ impl ReactorState {
         };
     }
 
+    /// Sets a pump's drive (after `advance` to now). A run that starts draws
+    /// its flow factor: the pump's slow drift times this run's scatter.
+    pub fn set_pump(&mut self, p: &PhysicsParams, i: usize, drive: PumpDrive, rng: &mut Rng) {
+        if drive != PumpDrive::Off && self.pumps[i] == PumpDrive::Off {
+            let (mut log_drift, last) = self.pump_drift[i];
+            if p.pump_flow_drift_rel > 0.0 {
+                let r = match last {
+                    // Stationary start.
+                    None => 0.0,
+                    Some(t) => {
+                        let dt = self.last_update.saturating_duration_since(t).as_secs_f64();
+                        (-dt / p.pump_flow_drift_tau_s.max(1.0)).exp()
+                    }
+                };
+                log_drift = log_drift * r + rng.noise(p.pump_flow_drift_rel * (1.0 - r * r).sqrt());
+            }
+            self.pump_drift[i] = (log_drift, Some(self.last_update));
+            self.pump_factor[i] = (log_drift + rng.noise(p.pump_flow_jitter_rel)).exp();
+        }
+        self.pumps[i] = drive;
+    }
+
     /// Integrates the physics up to `now`.
     pub fn advance(&mut self, p: &PhysicsParams, now: MonoTime) {
         let total = now.saturating_duration_since(self.last_update).as_secs_f64();
@@ -334,7 +373,7 @@ impl ReactorState {
                 PumpDrive::Reverse => -1.0,
             };
             self.pump_on_s[i] += dt;
-            let flow = sign * p.pump_flow_ml_s[i];
+            let flow = sign * p.pump_flow_ml_s[i] * self.pump_factor[i];
             match p.pump_roles[i] {
                 PumpRole::Inflow => {
                     if flow > 0.0 { add += flow } else { rem -= flow }
@@ -539,6 +578,43 @@ mod tests {
         let (r0, _) = rise(&prompt, 3000);
         let (r1, _) = rise(&lagged, 3000);
         assert!((r0 - r1).abs() < 0.03 * r0, "{r1} vs {r0}");
+    }
+
+    /// Volumes (ml) of `n` one-second runs of the medium pump, one per minute.
+    fn run_volumes(p: &PhysicsParams, n: u64) -> Vec<f64> {
+        let mut s = ReactorState::new(p, 0.5, None, t(0));
+        let mut rng = crate::rng::Rng::new(3);
+        (0..n)
+            .map(|k| {
+                s.advance(p, t(60 * k));
+                let before = s.volume_ml + s.overflow_ml;
+                s.set_pump(p, 0, PumpDrive::Forward, &mut rng);
+                s.advance(p, t(60 * k + 1));
+                s.set_pump(p, 0, PumpDrive::Off, &mut rng);
+                let v = s.volume_ml + s.overflow_ml - before;
+                s.volume_ml = p.volume_ml; // keep the level, so that nothing spills
+                s.overflow_ml = 0.0;
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pump_flow_scatters_and_drifts() {
+        let exact = run_volumes(&PhysicsParams::default(), 5);
+        assert!(exact.iter().all(|v| (v - 4.0).abs() < 1e-9), "{exact:?}");
+        let jitter = PhysicsParams { pump_flow_jitter_rel: 0.2, ..PhysicsParams::default() };
+        let v = run_volumes(&jitter, 400);
+        let logs: Vec<f64> = v.iter().map(|x| (x / 4.0).ln()).collect();
+        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        let sd = (logs.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / logs.len() as f64).sqrt();
+        assert!(mean.abs() < 0.04 && (sd - 0.2).abs() < 0.03, "mean {mean}, sd {sd}");
+        // Drift alone: successive runs are alike, runs hours apart are not.
+        let drift = PhysicsParams { pump_flow_drift_rel: 0.3, pump_flow_drift_tau_s: 3600.0, ..PhysicsParams::default() };
+        let v = run_volumes(&drift, 600);
+        let step: f64 = v.windows(2).map(|w| (w[1] / w[0]).ln().abs()).sum::<f64>() / 599.0;
+        let spread = v.iter().map(|x| (x / 4.0).ln().abs()).fold(0.0, f64::max);
+        assert!(step < 0.06 && spread > 0.2, "step {step}, spread {spread}");
     }
 
     #[test]
