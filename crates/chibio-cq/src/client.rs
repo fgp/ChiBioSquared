@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -212,16 +212,60 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// One thread's connection of one client.
 struct ThreadConn {
     fd: OwnedFd,
-    last_id: u64,
     /// Unusable (end of file, reset, protocol error, refused hello): the
     /// next call reconnects.
     broken: bool,
 }
 
+/// A split call ([`CqClient::start`]) not collected yet.
+enum Split {
+    /// No reply yet; given up at `until` (the deadline plus [`GRACE`]).
+    Waiting { until: MonoNs },
+    /// The reply (or the connection's end) arrived.
+    Done(Result<Vec<u8>, CqError>),
+}
+
+/// One thread's side of one client: its connection and its split calls.
+#[derive(Default)]
+struct ThreadClient {
+    conn: Option<ThreadConn>,
+    /// The last request id. Per thread and client, across reconnects, so a
+    /// reply on a later connection is never taken for an earlier call's.
+    last_id: u64,
+    /// Split calls by request id (docs/datasink.md, review M1).
+    split: HashMap<u64, Split>,
+}
+
+impl ThreadClient {
+    /// Drops the connection: every split call still waiting on it fails
+    /// (outcome unknown).
+    fn drop_conn(&mut self, why: &str) {
+        self.conn = None;
+        for s in self.split.values_mut() {
+            if matches!(s, Split::Waiting { .. }) {
+                *s = Split::Done(Err(CqError::unavailable(why)));
+            }
+        }
+    }
+}
+
+/// A reply that is not the one a blocking call waits for: kept for a split
+/// call that waits for it, else a late reply (of a call that timed out),
+/// discarded. Returns whether it was kept.
+fn keep_split(split: &mut HashMap<u64, Split>, h: &ReplyHeader, body: &[u8]) -> bool {
+    match split.get_mut(&h.request_id) {
+        Some(s @ Split::Waiting { .. }) => {
+            *s = Split::Done(reply_result(h.status, body));
+            true
+        }
+        _ => false,
+    }
+}
+
 thread_local! {
     // Keyed by client id: a client created later never sees a connection
     // (or an unread reply) of an earlier one. Closed when the thread exits.
-    static CONNS: RefCell<HashMap<u64, ThreadConn>> = RefCell::new(HashMap::new());
+    static CONNS: RefCell<HashMap<u64, ThreadClient>> = RefCell::new(HashMap::new());
 }
 
 thread_local! {
@@ -233,8 +277,12 @@ thread_local! {
 /// Each thread that calls gets its own connection, made at its first call
 /// and closed when the thread exits, so there is no lock, no receiver
 /// thread and no hand-off: a call is `send`, then `poll` and `recv` on the
-/// caller's thread. A thread has at most one call outstanding, so a reply
-/// never belongs to another caller. Share it with `Arc`.
+/// caller's thread. Replies carry their request's id, so a thread may have
+/// several calls outstanding on its connection: blocking calls
+/// ([`call`](Self::call)) one at a time, and any number of split calls
+/// ([`start`](Self::start), [`try_reply`](Self::try_reply)), whose replies
+/// are kept while a blocking call waits for its own. A reply never belongs
+/// to another thread. Share it with `Arc`.
 ///
 /// Dropping the client closes the calling thread's connection; other
 /// threads' connections close when those threads exit.
@@ -263,6 +311,18 @@ impl CqClient {
         Some(self.last_instance.load(Ordering::Relaxed)).filter(|&i| i != 0)
     }
 
+    /// The calling thread's connection, for a loop that waits for its
+    /// replies (`POLLIN`) together with other things; `None` before the
+    /// first call and after the connection was dropped. A call that finds
+    /// the connection dead replaces it: ask again after every call rather
+    /// than keeping the number.
+    pub fn conn_fd(&self) -> Option<RawFd> {
+        CONNS
+            .try_with(|c| c.borrow().get(&self.id).and_then(|tc| tc.conn.as_ref()).map(|c| c.fd.as_raw_fd()))
+            .ok()
+            .flatten()
+    }
+
     /// Calls `command` with `body`. The server drops the request if it is a
     /// `read` or `mutate` method and `deadline` passes before it runs; the
     /// caller waits until `deadline` plus [`GRACE`].
@@ -277,6 +337,52 @@ impl CqClient {
         self.call_inner(command, body, deadline, true)
     }
 
+    /// The first half of a split call (docs/datasink.md, review M1): sends
+    /// the request on this thread's connection and returns its id without
+    /// waiting for the reply. Collect the reply with
+    /// [`try_reply`](Self::try_reply), on this thread. Other calls may go
+    /// out on the connection meanwhile (blocking ones included); the reply
+    /// is kept for this call until it is collected.
+    pub fn start(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<u64, CqError> {
+        if body.len() > MAX_REQUEST_BODY {
+            return Err(CqError::NotDelivered(NotDelivered::TooLarge));
+        }
+        self.with_conns(|tc| {
+            let id = self.send_on(tc, self.opts.connect_timeout, |id| {
+                wire::encode_request(&request_header(MsgKind::Request, command, id, deadline.as_nanos()), body)
+            })?;
+            tc.split.insert(id, Split::Waiting { until: deadline.saturating_add(GRACE) });
+            Ok(id)
+        })
+    }
+
+    /// The second half of a split call: reads, without waiting, what the
+    /// server has queued for this thread's connection, then gives the
+    /// outcome of call `id`: `None` while its reply is still out; else the
+    /// result, as [`call`](Self::call) would have returned it (`Timeout`
+    /// once its deadline plus [`GRACE`] passed without a reply; a reply
+    /// after that is discarded). Each call's outcome is given once; an id
+    /// this thread did not start (or already collected) gives
+    /// `Unavailable`.
+    pub fn try_reply(&self, id: u64) -> Option<Result<Vec<u8>, CqError>> {
+        let r = self.with_conns(|tc| {
+            self.read_queued(tc);
+            Ok(match tc.split.get(&id) {
+                None => Some(Err(CqError::unavailable(format_args!("no outstanding call {id}")))),
+                Some(Split::Waiting { until }) if until.remaining().is_zero() => {
+                    tc.split.remove(&id);
+                    Some(Err(CqError::Timeout))
+                }
+                Some(Split::Waiting { .. }) => None,
+                Some(Split::Done(_)) => match tc.split.remove(&id) {
+                    Some(Split::Done(r)) => Some(r),
+                    _ => unreachable!("just matched"),
+                },
+            })
+        });
+        r.unwrap_or_else(|e| Some(Err(e)))
+    }
+
     /// Sends a one-way message. `NotDelivered(Busy)` if the send buffer is
     /// full.
     pub fn send_oneway(&self, command: u16, body: &[u8]) -> Result<(), CqError> {
@@ -284,9 +390,9 @@ impl CqClient {
             return Err(CqError::NotDelivered(NotDelivered::TooLarge));
         }
         let msg = wire::encode_request(&request_header(MsgKind::OneWay, command, 0, 0), body);
-        self.with_conns(|conns| {
-            self.send_on(conns, self.opts.connect_timeout, |_| msg.clone())?;
-            self.read_queued(conns);
+        self.with_conns(|tc| {
+            self.send_on(tc, self.opts.connect_timeout, |_| msg.clone())?;
+            self.read_queued(tc);
             Ok(())
         })
     }
@@ -296,39 +402,45 @@ impl CqClient {
     /// never waits for a reply, so this is where it learns the hello's
     /// answer: [`instance_id`](Self::instance_id) then shows a server
     /// restart to a sender that only sends one-way messages (it must send
-    /// its whole state again). Late replies to calls that timed out are
-    /// dropped; an end of file drops the connection (the next send
-    /// reconnects).
-    fn read_queued(&self, conns: &mut HashMap<u64, ThreadConn>) {
-        let Some(conn) = conns.get_mut(&self.id) else { return };
+    /// its whole state again). Replies to split calls are kept; late
+    /// replies to calls that timed out are dropped; an end of file drops
+    /// the connection (the next send reconnects).
+    fn read_queued(&self, tc: &mut ThreadClient) {
+        let Some(conn) = &tc.conn else { return };
+        let split = &mut tc.split;
         let gone = RECV_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             loop {
                 let n = match sock::recv(conn.fd.as_fd(), &mut buf) {
-                    Ok(0) => return true,
+                    Ok(0) => return Some("connection closed by the server"),
                     Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
                     Err(e) if e.raw_os_error() == Some(libc::ECONNRESET) => continue,
-                    Err(_) => return true,
+                    Err(_) => return Some("connection failed"),
                 };
                 match wire::parse(&buf[..n]) {
                     Ok(Message::Reply(h, body)) if h.request_id == 0 => match hello_answer(&h, body) {
                         Ok(instance) => self.note_instance(instance),
-                        Err(_) => return true,
+                        Err(_) => return Some("hello refused"),
                     },
-                    Ok(_) => tracing::debug!("late message on a one-way connection discarded"),
-                    Err(_) => return true,
+                    Ok(Message::Reply(h, body)) if h.kind == MsgKind::Reply => {
+                        if !keep_split(split, &h, body) {
+                            tracing::debug!(late = h.request_id, "late reply discarded");
+                        }
+                    }
+                    Ok(_) => tracing::debug!("unexpected message on a client connection discarded"),
+                    Err(_) => return Some("protocol error"),
                 }
             }
         });
-        if gone {
-            conns.remove(&self.id);
+        if let Some(why) = gone {
+            tc.drop_conn(why);
         }
     }
 
-    fn with_conns<T>(&self, f: impl FnOnce(&mut HashMap<u64, ThreadConn>) -> Result<T, CqError>) -> Result<T, CqError> {
+    fn with_conns<T>(&self, f: impl FnOnce(&mut ThreadClient) -> Result<T, CqError>) -> Result<T, CqError> {
         CONNS
-            .try_with(|conns| f(&mut conns.borrow_mut()))
+            .try_with(|conns| f(conns.borrow_mut().entry(self.id).or_default()))
             .unwrap_or_else(|_| Err(CqError::unavailable("thread is exiting")))
     }
 
@@ -337,44 +449,40 @@ impl CqClient {
     /// connection turns out to be dead (`EPIPE` and friends), the message
     /// was provably not delivered: reconnect once and send again. Returns
     /// the request id.
-    fn send_on(
-        &self,
-        conns: &mut HashMap<u64, ThreadConn>,
-        connect_timeout: Duration,
-        build: impl Fn(u64) -> Vec<u8>,
-    ) -> Result<u64, CqError> {
-        let send = |conn: &mut ThreadConn| {
-            conn.last_id += 1;
-            sock::send(conn.fd.as_fd(), &build(conn.last_id)).map(|()| conn.last_id)
-        };
-        let reused = conns.contains_key(&self.id);
+    fn send_on(&self, tc: &mut ThreadClient, connect_timeout: Duration, build: impl Fn(u64) -> Vec<u8>) -> Result<u64, CqError> {
+        let reused = tc.conn.is_some();
         if !reused {
-            conns.insert(self.id, self.connect(connect_timeout)?);
+            tc.conn = Some(self.connect(connect_timeout)?);
         }
-        let conn = conns.get_mut(&self.id).expect("just inserted");
-        match send(conn) {
-            Ok(id) => Ok(id),
+        tc.last_id += 1;
+        let id = tc.last_id;
+        let conn = tc.conn.as_ref().expect("connected above");
+        match sock::send(conn.fd.as_fd(), &build(id)) {
+            Ok(()) => Ok(id),
             Err(SendError::PeerGone) if reused => {
-                conns.remove(&self.id);
-                let mut fresh = self.connect(connect_timeout)?;
-                match send(&mut fresh) {
-                    Ok(id) => {
-                        conns.insert(self.id, fresh);
+                tc.drop_conn("connection closed by the server");
+                let fresh = self.connect(connect_timeout)?;
+                tc.last_id += 1;
+                let id = tc.last_id;
+                match sock::send(fresh.fd.as_fd(), &build(id)) {
+                    Ok(()) => {
+                        tc.conn = Some(fresh);
                         Ok(id)
                     }
                     Err(e) => Err(failed_send(&fresh, e)),
                 }
             }
             Err(e @ (SendError::PeerGone | SendError::Other(_))) => {
-                let conn = conns.remove(&self.id).expect("present");
-                Err(failed_send(&conn, e))
+                let err = failed_send(conn, e);
+                tc.drop_conn("connection failed");
+                Err(err)
             }
             Err(e) => Err(not_delivered(e)),
         }
     }
 
     fn connect(&self, timeout: Duration) -> Result<ThreadConn, CqError> {
-        Ok(ThreadConn { fd: open(&self.path, &self.opts, timeout)?, last_id: 0, broken: false })
+        Ok(ThreadConn { fd: open(&self.path, &self.opts, timeout)?, broken: false })
     }
 
     fn call_inner(&self, command: u16, body: &[u8], deadline: MonoNs, safety: bool) -> Result<Vec<u8>, CqError> {
@@ -382,30 +490,44 @@ impl CqClient {
             return Err(CqError::NotDelivered(NotDelivered::TooLarge));
         }
         let connect_timeout = if safety { deadline.remaining() } else { self.opts.connect_timeout };
-        self.with_conns(|conns| {
-            let id = self.send_on(conns, connect_timeout, |id| {
+        self.with_conns(|tc| {
+            let id = self.send_on(tc, connect_timeout, |id| {
                 let h = request_header(MsgKind::Request, command, id, deadline.as_nanos());
                 wire::encode_request(&h, body)
             })?;
-            let conn = conns.get_mut(&self.id).expect("connection was just used");
+            let conn = tc.conn.as_mut().expect("connection was just used");
             let until = deadline.saturating_add(GRACE);
-            let r = RECV_BUF.with(|buf| self.wait_reply(conn, id, until, &mut buf.borrow_mut()));
+            let r = RECV_BUF.with(|buf| self.wait_reply(conn, &mut tc.split, id, until, &mut buf.borrow_mut()));
             if r.is_err() && conn.broken {
-                conns.remove(&self.id);
+                tc.drop_conn("connection failed");
             }
             r
         })
     }
 
-    fn wait_reply(&self, conn: &mut ThreadConn, id: u64, until: MonoNs, buf: &mut [u8]) -> Result<Vec<u8>, CqError> {
-        let r = self.wait_reply_inner(conn, id, until, buf);
+    fn wait_reply(
+        &self,
+        conn: &mut ThreadConn,
+        split: &mut HashMap<u64, Split>,
+        id: u64,
+        until: MonoNs,
+        buf: &mut [u8],
+    ) -> Result<Vec<u8>, CqError> {
+        let r = self.wait_reply_inner(conn, split, id, until, buf);
         if let Err(CqError::Unavailable(_)) = r {
             conn.broken = true;
         }
         r
     }
 
-    fn wait_reply_inner(&self, conn: &mut ThreadConn, id: u64, until: MonoNs, buf: &mut [u8]) -> Result<Vec<u8>, CqError> {
+    fn wait_reply_inner(
+        &self,
+        conn: &mut ThreadConn,
+        split: &mut HashMap<u64, Split>,
+        id: u64,
+        until: MonoNs,
+        buf: &mut [u8],
+    ) -> Result<Vec<u8>, CqError> {
         loop {
             let left = until.remaining();
             if left.is_zero() {
@@ -439,14 +561,17 @@ impl CqClient {
                 }
                 continue;
             }
+            if h.request_id == id {
+                return reply_result(h.status, body);
+            }
+            if keep_split(split, &h, body) {
+                continue;
+            }
             if h.request_id < id {
                 tracing::debug!(late = h.request_id, current = id, "late reply discarded");
                 continue;
             }
-            if h.request_id > id {
-                return Err(CqError::unavailable(format_args!("protocol error: reply to unknown request {}", h.request_id)));
-            }
-            return reply_result(h.status, body);
+            return Err(CqError::unavailable(format_args!("protocol error: reply to unknown request {}", h.request_id)));
         }
     }
 
