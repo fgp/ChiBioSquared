@@ -802,9 +802,12 @@ fn kill_tests() {
         "WAL truncated"
     );
     let r = chibio_store_read::DbReader::open(&db).unwrap();
+    let members = r.members().unwrap();
     for d in [&m0, &m2] {
-        let rc = r.run_config(d).unwrap().expect("run configuration");
-        let mut names: Vec<&str> = rc.scripts.iter().map(|s| s.name.as_str()).collect();
+        // The manager's record of the member: its scripts and its join.
+        let m = members.iter().find(|m| &m.device == d).expect("a member");
+        assert!(m.joined_at.is_some(), "the join recorded");
+        let mut names: Vec<&str> = m.scripts.iter().map(|s| s.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["chemostat", "od", "probe", "thermostat"]);
         assert!(r.state_commit(d).unwrap().is_some(), "a committed state per device");
