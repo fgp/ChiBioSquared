@@ -1059,61 +1059,6 @@ impl Clock for VirtualClock {
         result
     }
 
-    fn wait_fds(&self, deadline: Option<MonoTime>, signal: Option<&Signal>, fds: &[(std::os::fd::RawFd, i16)]) -> WaitOutcome {
-        if fds.is_empty() {
-            return self.wait_until(deadline, signal);
-        }
-        // The signal wakes the poll through an eventfd of this wait.
-        // SAFETY: plain eventfd(2); the fd is closed below.
-        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if efd < 0 {
-            // (No fd left: the fds are not watched this time.)
-            return self.wait_until(deadline.or_else(|| Some(self.now() + Duration::from_millis(100))), signal);
-        }
-        let reg = signal.map(|s| {
-            let w: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let one: u64 = 1;
-                // SAFETY: writes 8 bytes to the eventfd, which outlives the
-                // registration (removed before the close below).
-                unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
-            });
-            s.add_waker(w)
-        });
-        let outcome = if reg.is_some_and(|(_, raised)| raised) {
-            WaitOutcome::Signalled
-        } else {
-            let mut set: Vec<libc::pollfd> = fds.iter().map(|&(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
-            set.push(libc::pollfd { fd: efd, events: libc::POLLIN, revents: 0 });
-            loop {
-                let timeout = match deadline {
-                    None => -1,
-                    Some(d) => {
-                        let left = d.saturating_duration_since(self.now());
-                        if left.is_zero() {
-                            break WaitOutcome::DeadlineReached;
-                        }
-                        // Rounded up, so a wake-up is never early.
-                        (left.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32
-                    }
-                };
-                // SAFETY: valid pollfds for the call's duration.
-                let n = unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, timeout) };
-                if n > 0 {
-                    break WaitOutcome::Signalled;
-                }
-                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break WaitOutcome::Signalled;
-                }
-            }
-        };
-        if let (Some(s), Some((key, _))) = (signal, reg) {
-            s.remove_waker(key);
-        }
-        // SAFETY: our own eventfd, no longer used.
-        unsafe { libc::close(efd) };
-        outcome
-    }
-
     fn set_system_time(&self, wall: EpochMs) -> Result<(), ClockError> {
         if wall < MIN_PLAUSIBLE_WALL || wall > MAX_PLAUSIBLE_WALL {
             return Err(ClockError::Implausible(wall));
@@ -1218,6 +1163,58 @@ mod tests {
         assert_eq!(c.wait_until(None, Some(&s)), WaitOutcome::Signalled);
         assert!(s.take());
         assert!(!s.is_raised());
+    }
+
+    /// `wait_fds` on the system clock ends at a ready fd, a hang-up, the
+    /// signal (also raised during the wait) or the deadline.
+    #[test]
+    fn system_clock_wait_fds() {
+        let c = SystemClock;
+        let mut p = [0; 2];
+        // SAFETY: plain pipe(2); both ends are closed below.
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let (r, w) = (p[0], p[1]);
+        let fds = [(r, libc::POLLIN)];
+        // Nothing ready: the deadline.
+        let t0 = c.now();
+        assert_eq!(c.wait_fds(Some(t0 + Duration::from_millis(30)), None, &fds), WaitOutcome::DeadlineReached);
+        assert!(c.now() - t0 >= Duration::from_millis(30));
+        // The signal, raised during the wait.
+        let s = Signal::new();
+        let s2 = s.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            s2.raise();
+        });
+        let t1 = c.now();
+        assert_eq!(c.wait_fds(Some(t1 + Duration::from_secs(10)), Some(&s), &fds), WaitOutcome::Signalled);
+        assert!(c.now() - t1 < Duration::from_secs(5));
+        h.join().unwrap();
+        // Raised before the wait.
+        assert_eq!(c.wait_fds(None, Some(&s), &fds), WaitOutcome::Signalled);
+        s.clear();
+        // A readable fd, written during the wait.
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: one byte to the pipe's write end.
+            unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
+        });
+        let t2 = c.now();
+        assert_eq!(c.wait_fds(Some(t2 + Duration::from_secs(10)), Some(&s), &fds), WaitOutcome::Signalled);
+        assert!(c.now() - t2 < Duration::from_secs(5));
+        h.join().unwrap();
+        // A hang-up (the write end closed) after the byte is read.
+        let mut b = [0u8; 1];
+        // SAFETY: reads the byte written above; closes our pipe ends.
+        unsafe {
+            libc::read(r, b.as_mut_ptr().cast(), 1);
+            libc::close(w);
+        }
+        let t3 = c.now();
+        assert_eq!(c.wait_fds(Some(t3 + Duration::from_secs(10)), None, &[(r, libc::POLLRDHUP)]), WaitOutcome::Signalled);
+        assert!(c.now() - t3 < Duration::from_secs(5));
+        // SAFETY: our read end.
+        unsafe { libc::close(r) };
     }
 
     #[test]

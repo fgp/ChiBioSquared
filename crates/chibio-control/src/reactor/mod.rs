@@ -138,6 +138,9 @@ impl TimeBase {
     }
 }
 
+/// What [`ReactorConfig::on_wedged`] calls, with what is wedged.
+pub type WedgeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Settings of a reactor.
 #[derive(Clone)]
 pub struct ReactorConfig {
@@ -155,6 +158,9 @@ pub struct ReactorConfig {
     /// The data sinks' reconnect counter (default: the process's; tests
     /// with several simulated processes give each its own).
     pub reconnects: Arc<Reconnects>,
+    /// What happens when a script is wedged (default `None`: the process
+    /// restarts; tests that wedge a script give a hook).
+    pub on_wedged: Option<WedgeHook>,
 }
 
 impl std::fmt::Debug for ReactorConfig {
@@ -177,6 +183,7 @@ impl ReactorConfig {
             manual_session_ttl: Duration::from_secs(10),
             hal_poll: None,
             reconnects: Reconnects::process(),
+            on_wedged: None,
         }
     }
 }
@@ -339,11 +346,14 @@ impl Reactor {
         // Filled in once `Inner` exists (the runtime is built before it).
         let wedge_cell: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>> = Arc::default();
         let wc = wedge_cell.clone();
-        let wedge_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |what| {
-            if let Some(i) = wc.get().and_then(|w| w.upgrade()) {
-                i.restart_for_wedged(what);
-            }
-        });
+        let wedge_hook: Arc<dyn Fn(&str) + Send + Sync> = match cfg.on_wedged.clone() {
+            Some(f) => f,
+            None => Arc::new(move |what| {
+                if let Some(i) = wc.get().and_then(|w| w.upgrade()) {
+                    i.restart_for_wedged(what);
+                }
+            }),
+        };
         let recorder: Arc<dyn Recorder> = {
             let c = clock.clone();
             Arc::new(ThreadRecorder::new(Arc::new(move || stamp_of(&*c))))
@@ -475,7 +485,7 @@ impl Drop for Reactor {
 }
 
 /// The store hook of the adapters thread's keys and events: a change of
-/// `hw.*` (a write, a `record` override) wakes it; `ownership_changed` of
+/// `hw.*` (a new value, a `record` override) wakes it; `ownership_changed` of
 /// a raw namespace is queued for it (docs/datasink.md, review G5).
 fn subscribe_device(store: &Arc<Store>, clock: &Arc<dyn Clock>, wake: &Signal, queue: &Arc<Mutex<Vec<EventRecord>>>) {
     let prev: Mutex<BTreeMap<String, Owner>> = Mutex::new(
@@ -492,7 +502,12 @@ fn subscribe_device(store: &Arc<Store>, clock: &Arc<dyn Clock>, wake: &Signal, q
             lock(&queue).push(EventRecord::immediate("runtime", events::OWNERSHIP_CHANGED, data).stamped(stamp_of(&*clock)));
             wake.raise();
         }
-        StoreEvent::Value { name, .. } | StoreEvent::Meta { name } if name.namespace() == chibio_api::vars::DEVICE_NAMESPACE => {
+        // (Only a change: the step itself writes some keys again and again,
+        // `hw.boot_epoch` after every HAL call.)
+        StoreEvent::Value { name, old, new } if old != new && name.namespace() == chibio_api::vars::DEVICE_NAMESPACE => {
+            wake.raise();
+        }
+        StoreEvent::Meta { name } if name.namespace() == chibio_api::vars::DEVICE_NAMESPACE => {
             wake.raise();
         }
         _ => {}
@@ -917,18 +932,11 @@ impl Inner {
         } else {
             // Copied, not taken: a start that fails leaves the chunks for a
             // repeated `run`.
-            let (mut r, overrides) = restored(j.chunks.values().flatten().cloned());
+            let mut r = restored(j.chunks.values().flatten().cloned());
             // Timers only of the scripts that were on (docs/datasink.md 6):
             // an inactive script's timer keys may be stale.
             let active = r.active.clone();
             r.timers.retain(|s, _| active.contains(s));
-            // Before the scripts start, so their first reports carry the
-            // overridden metadata (design.md 7.14).
-            for (name, record) in overrides {
-                if let Err(e) = self.store.set_record_override(name.as_str(), Some(record)) {
-                    tracing::warn!(%name, "resume: record override not restored: {e}");
-                }
-            }
             Some(r)
         };
         *lock(&self.time) = Some(time.clone());
@@ -1120,9 +1128,8 @@ impl Inner {
 /// What a resume restores from the keyed map of its chunks (design.md 6.3):
 /// the active scripts, their fields, `every` timers and last runs, the
 /// variables. `status/` and unknown keys are ignored.
-fn restored(entries: impl Iterator<Item = Entry>) -> (RestoreData, BTreeMap<VarName, bool>) {
+fn restored(entries: impl Iterator<Item = Entry>) -> RestoreData {
     let mut r = RestoreData::default();
-    let mut over: BTreeMap<VarName, bool> = BTreeMap::new();
     let mut timers: BTreeMap<String, BTreeMap<String, TimerState>> = BTreeMap::new();
     for e in entries {
         let Some(v) = e.value else { continue };
@@ -1134,7 +1141,7 @@ fn restored(entries: impl Iterator<Item = Entry>) -> (RestoreData, BTreeMap<VarN
                 (Some(Ok(n)), chibio_api::vars::META_RECORD, Some(x)) => {
                     // (SQLite has no booleans: a stored `true` reads back as 1.)
                     let b = matches!(x, Value::Bool(true) | Value::Int(1));
-                    over.insert(n, b);
+                    r.record.insert(n, b);
                 }
                 _ => tracing::warn!(key = k, "resume: not a metadata value, skipped"),
             }
@@ -1187,7 +1194,7 @@ fn restored(entries: impl Iterator<Item = Entry>) -> (RestoreData, BTreeMap<VarN
         }
     }
     r.timers = timers.into_iter().map(|(s, t)| (s, t.into_values().collect())).collect();
-    (r, over)
+    r
 }
 
 fn lock_try<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {

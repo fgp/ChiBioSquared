@@ -38,9 +38,11 @@ pub type SinkOpener = Arc<dyn Fn(&str, Waker, Schedule) -> DataSink + Send + Syn
 /// A run shows as `in_handler` once it took this long (review G9).
 pub const IN_HANDLER_AFTER: Duration = Duration::from_millis(100);
 
-/// A stamp (boot time in µs) of `clock`'s now (docs/datasink.md 5.5).
+/// A stamp (boot time in µs) of `clock`'s now (docs/datasink.md 5.5). At
+/// least 1: 0 is "no stamp" (the datalogger's time of reading), which a
+/// virtual clock right at its boot would give.
 pub fn stamp_of(clock: &dyn Clock) -> u64 {
-    (clock.boot_ns().max(0) / 1000) as u64
+    ((clock.boot_ns().max(0) / 1000) as u64).max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +208,9 @@ pub(super) struct Outlet {
     sink: Option<DataSink>,
     /// Who controlled each of the script's variables when last sent.
     controllers: RefCell<BTreeMap<String, Option<String>>>,
+    /// The keys of the last report: one that is no longer there (the
+    /// timer of a script switched off) goes out as null.
+    keys: RefCell<std::collections::BTreeSet<String>>,
     /// The current run's start (real time) and whether its `in_handler`
     /// went out.
     run_start: Cell<Option<Instant>>,
@@ -221,6 +226,7 @@ impl Outlet {
             timers,
             sink,
             controllers: RefCell::new(controllers(&env.store, &slot.info.name)),
+            keys: RefCell::default(),
             run_start: Cell::new(None),
             in_handler_sent: Cell::new(false),
         })
@@ -250,7 +256,15 @@ impl Outlet {
             *before = now;
         }
         evs.extend(take_thread_events());
-        let entries = script_entries(env, slot, stamp);
+        let mut entries = script_entries(env, slot, stamp);
+        {
+            let now: std::collections::BTreeSet<String> = entries.iter().map(|e| e.key.clone()).collect();
+            let mut before = self.keys.borrow_mut();
+            for k in before.difference(&now) {
+                entries.push(Entry { key: k.clone(), value: None, meta: None, stamp });
+            }
+            *before = now;
+        }
         if let Some(s) = &self.sink {
             s.report_changes(entries, evs, stamp);
         }
