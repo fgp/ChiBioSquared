@@ -357,7 +357,13 @@ impl InProcRig {
     /// A restarted reactor resumes its stored (committed) state, as the
     /// stack does it.
     fn resume(&self, i: usize, c: &Coordinator) {
+        use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path};
         let u = &self.units[i];
+        // As the manager: the stored state after everything received is
+        // committed (the ended connections' last checkpoints).
+        DataloggerClient::new(ext_socket_path(&u.sock), "testkit")
+            .flush(false)
+            .unwrap_or_else(|e| panic!("flushing before the resume of reactor {i}: {e}"));
         let state: BTreeMap<String, chibio_api::stream::PlainValue> = chibio_manager::storage::db::DbReader::open(&u.db)
             .and_then(|r| r.state(&u.id))
             .expect("reading the stored state")

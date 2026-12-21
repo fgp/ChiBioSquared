@@ -59,7 +59,7 @@ impl Inv {
             Inv::V6 => "outputs of a switched-off script are 0 within 2 s",
             Inv::V7 => "no failed script run or script error log (in the log), nor involuntary deactivation, unless allowed",
             Inv::V8 => "exported values finite and inside their declared ranges",
-            Inv::V9 => "records: seq contiguous; experiment time never goes back",
+            Inv::V9 => "records: seq contiguous; experiment time goes back by at most 120 s",
             Inv::V10 => "recovery after the last fault: joined, cycle period, thermalized, leases",
             Inv::V11 => "no process restarts, zombies or RSS growth (T2/T3)",
             Inv::V12 => "watchdog kicks advance while healthy and stop otherwise (T2/T3)",
@@ -717,20 +717,30 @@ impl Invariant for V8 {
 /// `records_lost` event that says so takes the next one like any record.
 /// So `seq` is exactly the previous one plus one, always, restarts or not.
 ///
-/// Experiment time never goes back: it is the experiment's, one row of
-/// its time base per boot; within a boot `CLOCK_BOOTTIME` plus the row's
-/// offset (a restart of the reactor or the datalogger keeps it), and a new
-/// boot's row starts at the highest experiment time stored before
-/// (docs/design.md, "Experiment time and the time base").
+/// The rigs sort an observation's records by their real time; V9 checks
+/// them in `seq` order.
+///
+/// Experiment time does not go back by more than [`V9_LAG_S`]: it is the
+/// experiment's, one row of its time base per boot; within a boot
+/// `CLOCK_BOOTTIME` plus the row's offset (a restart of the reactor or the
+/// datalogger keeps it), and a new boot's row starts at the highest
+/// experiment time stored before (docs/design.md, "Experiment time and the
+/// time base"). It is not monotonic in `seq` (docs/datasink.md G7): each
+/// owner stamps its own reports (a step at its start), and the datalogger
+/// numbers them as they arrive, so one owner's record can arrive after a
+/// later-stamped one of another owner, or after a deferred send (EAGAIN
+/// back-off, a reconnect, a stopped datalogger).
 ///
 /// Records without a run context have no experiment time (NULL in the
 /// database, read as 0); they are not timed and are skipped by the time
 /// check.
+const V9_LAG_S: f64 = 120.0;
+
 #[derive(Default)]
 struct V9 {
     /// The last `seq` seen.
     last_seq: Vec<Option<u64>>,
-    /// Experiment time of the last timed record.
+    /// The highest experiment time of a timed record.
     last_time: Vec<Option<f64>>,
 }
 
@@ -740,7 +750,9 @@ impl Invariant for V9 {
     }
 
     fn check(&mut self, cx: &Ctx<'_>, out: &mut Vec<Violation>) {
-        for o in &cx.obs.new_records {
+        let mut records: Vec<&ObsRecord> = cx.obs.new_records.iter().collect();
+        records.sort_by_key(|o| (o.reactor, o.record.seq));
+        for o in records {
             let i = o.reactor;
             let r = &o.record;
             grow(&mut self.last_seq, i + 1);
@@ -755,11 +767,11 @@ impl Invariant for V9 {
                 continue;
             }
             if let Some(t_exp) = self.last_time[i]
-                && r.t_exp + 1e-6 < t_exp
+                && r.t_exp + V9_LAG_S < t_exp
             {
                 out.push(viol(Inv::V9, Some(i), o.t, format!("experiment time went back: {:.3} after {t_exp:.3} (seq {})", r.t_exp, r.seq)));
             }
-            self.last_time[i] = Some(r.t_exp);
+            self.last_time[i] = Some(self.last_time[i].map_or(r.t_exp, |t| t.max(r.t_exp)));
         }
     }
 }
@@ -1015,12 +1027,14 @@ mod tests {
         assert!(v9(&[(1, 1.0), (2, 5.0), (3, 10.0), (4, 10.0), (5, 80.0)]).is_empty());
         // Untimed records (NULL experiment time) anywhere.
         assert!(v9(&[(1, 5.0), (2, 0.0), (3, 6.0)]).is_empty());
+        // Another owner's record stamped a little earlier (G7).
+        assert!(v9(&[(1, 10.0), (2, 9.0), (3, 11.0)]).is_empty());
     }
 
     #[test]
     fn v9_rejects_jumps_and_time_going_back() {
         assert_eq!(v9(&[(1, 1.0), (3, 2.0)]).len(), 1, "a forward jump");
         assert_eq!(v9(&[(5, 1.0), (5, 2.0)]).len(), 1, "a repeat");
-        assert_eq!(v9(&[(1, 10.0), (2, 9.0)]).len(), 1, "time back (also at a reboot)");
+        assert_eq!(v9(&[(1, 200.0), (2, 9.0)]).len(), 1, "time back (also at a reboot)");
     }
 }

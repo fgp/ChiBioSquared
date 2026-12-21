@@ -478,8 +478,15 @@ impl Reactor {
 
 impl Drop for Reactor {
     fn drop(&mut self) {
-        // Crash semantics: nothing more is sent, no checkpoint.
-        self.stop_threads();
+        // Crash semantics: nothing more is sent, no checkpoint. The adapters
+        // thread goes first: the script threads' stop releases the outputs
+        // in the store, and the adapters thread would send `hw.*` at 0
+        // while the HAL still holds the leases (a resume restores them).
+        let adt = lock(&self.adapters).take();
+        if let Some(a) = adt {
+            a.stop();
+        }
+        self.inner.host.stop();
         data::drop_lane(self.inner.id);
     }
 }
