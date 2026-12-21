@@ -25,7 +25,9 @@
 // settles if the duty became u_ss now) to the target with the time constant
 // 1 / (A K_FB) (about 60 s). While dosing, the aim includes where the last dose
 // leaves the temperature in its cycle, so that the cycle's mean, not its peak, is at
-// the target.
+// the target. q is taken one learnt heater lag ahead: when the chemostat ramps the
+// medium rate in (`chemostat.pump1_smoothing`), the heat then arrives with the doses
+// (the inverse of the heater's lag on the chemostat's ramp).
 //
 // Deviations from legacy (app.py:839-915 on `legacy`; the legacy PI controller lives
 // on in std/legacy_control.rhai):
@@ -92,6 +94,9 @@ state.prev_out = false;      // the last innovation was beyond CLIP sigma
 state.prev_nu = 0.0;         // and its value
 state.dose_t = -1.0e9;       // the last `chemostat.pumping`: when,
 state.dose_v = 0.0;          //   the nominal volume of medium (ml),
+state.next_v = 0.0;          //   the one the chemostat will pump next cycle,
+state.req_v = 0.0;           //   the one requested (the ramp ends there),
+state.ramp = 1;              //   and the cycles the chemostat ramps a change over
 state.dose_cycle = 1.0;      //   the chemostat cycle (min)
 state.ir_smooth = 0.0;       // the filtered IR temperature (valid once last_good_t >= 0)
 state.in_tolerance = 0;      // consecutive readings with ir_smooth within the tolerance of the target
@@ -125,9 +130,12 @@ fn handle_temperatures(info, result) {
 // the chemostat).
 fn handle_pumping(info) {
     let cycle = chemostat.cycle;
-    let run = min(chemostat.pump1_rate * cycle / chemostat.flow, min(60.0 * cycle, 300.0));
+    let most = min(60.0 * cycle, 300.0);
     state.dose_t = now();
-    state.dose_v = run * chemostat.flow;
+    state.dose_v = min(chemostat.pump1_dosed * cycle / chemostat.flow, most) * chemostat.flow;
+    state.next_v = min(chemostat.pump1_next * cycle / chemostat.flow, most) * chemostat.flow;
+    state.req_v = min(chemostat.pump1_rate * cycle / chemostat.flow, most) * chemostat.flow;
+    state.ramp = max(chemostat.pump1_smoothing, 1);
     state.dose_cycle = cycle;
     if persist.x.len() == 0 || state.stale || state.blind >= 0.0 { return; }
     predict(now());
@@ -310,9 +318,18 @@ fn update(ir) {
 // ---------------------------------------------------------------------------
 
 // The nominal medium rate (ml/min) of the current chemostat cycle, 0 if it is over.
+// The medium rate (nominal ml/min) one heater lag ahead: the heat sent now arrives then.
+// The chemostat ramps a change of the rate in over `pump1_smoothing` cycles and tells
+// what it doses next; the ramp goes on at that step, for at most its length, and ends at
+// the requested rate.
 fn medium_rate() {
     if now() - state.dose_t > DOSE_TIMEOUT * 60.0 * state.dose_cycle { return 0.0; }
-    state.dose_v / state.dose_cycle
+    let v = state.dose_v;
+    let ahead = min(persist.x[5].exp() / (60.0 * state.dose_cycle), state.ramp.to_float());
+    let w = v + ahead * (state.next_v - v);
+    let lo = min(v, min(state.next_v, state.req_v));
+    let hi = max(v, max(state.next_v, state.req_v));
+    clamp(w, lo, hi) / state.dose_cycle
 }
 
 // The duty that holds `target` at the current medium rate.

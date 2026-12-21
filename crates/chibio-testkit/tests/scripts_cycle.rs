@@ -44,6 +44,19 @@ fn count_zigzags(ods: impl Iterator<Item = f64>, hi: f64, lo: f64) -> usize {
 /// the OD rises to the upper zigzag target, the dilution brings it down, and again. About 53 min of virtual time.
 #[test]
 fn ci_turbidostat_two_zigzags() {
+    two_zigzags("ci-turbidostat-two-zigzags", 1, 27.5);
+}
+
+/// The same with the chemostat's medium ramp (4 cycles): the turbidostat counts the medium
+/// still pending, and the thermostat heats ahead of the ramp, so the doses of the zigzags
+/// cool the vial much less.
+#[test]
+fn ci_turbidostat_two_zigzags_with_a_medium_ramp() {
+    two_zigzags("ci-turbidostat-two-zigzags-ramp", 4, 29.2);
+}
+
+/// `lowest`: the true temperature never goes below it (target 30 C).
+fn two_zigzags(name: &str, smoothing: i64, lowest: f64) {
     let samps: Arc<Mutex<Vec<Samp>>> = Arc::default();
     let (tap, tap2) = (samps.clone(), samps.clone());
     let seen = Mutex::new(None);
@@ -69,20 +82,21 @@ fn ci_turbidostat_two_zigzags() {
     });
     let mut scripts = std_scripts();
     scripts.push(("zigzag".into(), include_str!("../../../scripts/std/zigzag.rhai").into()));
-    let r = Scenario::new("ci-turbidostat-two-zigzags")
+    let r = Scenario::new(name)
         .scripts(Scripts::Inline(scripts))
         .initial_temp(29.5)
         .set("thermostat.target", 30.0)
         .calibrated()
         .od(0.47)
+        .set("chemostat.pump1_smoothing", chibio_api::vars::Value::Int(smoothing))
         .active(&["chemostat", "od", "turbidostat", "zigzag"])
         .at(secs(0.0), always(tap))
         .at(secs(0.0), expect_within(mins(55.0), two_zigzags))
         // The waste tube at 20 ml: after the second zigzag's two doses the OD is 0.39.
         // (One dose of 5 ml more, which the turbidostat may give, makes it 0.31.)
         .at(secs(0.0), always(truth_od_between(0.30, 0.65)))
-        // (A zigzag's doses of medium at the ambient 25 °C cool the vial by about a degree.)
-        .at(secs(30.0), always(truth_temp_between(27.5, 31.0)))
+        // (A zigzag's doses of medium at the ambient 25 °C cool the vial.)
+        .at(secs(30.0), always(truth_temp_between(lowest, 31.0)))
         .bound("chemostat.pump1_rate", 0.0, 5.0)
         .bound("turbidostat.target", 0.44 - 1e-9, 0.69 + 1e-9)
         .check_interval(secs(2.0))
@@ -93,7 +107,7 @@ fn ci_turbidostat_two_zigzags() {
         println!("{:6.0} s: OD {:.3}, pump 1 {:.4}, growth {:.3}/h", x.t, x.od(), x.p1(), x.f("zigzag.growth_rate"));
     }
     r.assert_ok();
-    println!("ci_turbidostat_two_zigzags: wall {:.2} s, virtual {:.0} s", r.wall_s, r.virtual_s);
+    println!("{name}: wall {:.2} s, virtual {:.0} s", r.wall_s, r.virtual_s);
 
     let growth = |x: &Samp| x.f("zigzag.growth_rate");
     let n = count_zigzags(s.iter().map(Samp::od), 0.54, 0.47);

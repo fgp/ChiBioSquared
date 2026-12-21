@@ -18,6 +18,13 @@
 //
 // The pump rates may be set by the user or by another script. If the waste pump
 // would not keep up with the medium pump, its rate is raised.
+//
+// With `pump1_smoothing` above 1 the medium pump doses the mean of the last that many
+// requested rates (`pump1_rate`), so a change of the rate ramps in over that many
+// cycles. What it doses this cycle is `pump1_dosed`, what it will dose in the next one
+// if the request stays as it is `pump1_next`: the thermostat heats ahead with it. What
+// the ramp will still pump of the requests so far is `pump1_pending`: the turbidostat
+// counts it as pumped.
 
 describe(#{ title: "Chemostat", standard: true,
             description: "Stirs, and exchanges medium at the given pump rates." });
@@ -29,6 +36,12 @@ declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
+declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 1, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
+                             description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
+declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
+declare_variable("pump1_next", #{ defaultvalue: 0.0, unit: "ml/min", label: "Medium next cycle", group: "Pumps", precision: 2 });
+declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
+                           description: "what the ramp will still pump of the rates requested so far (nominal)" });
 declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
@@ -50,6 +63,7 @@ state.stop = false;                      // the cycle wants to stop the stirrer,
 state.steady = false;                    // `stirring` is still to be emitted (STEADY after the start)
 state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
+state.requests = [];                     // the last requested medium rates, newest last
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
@@ -113,7 +127,23 @@ fn handle_settled(info) { emit("settled"); }
 // the waste pump also runs in the 10 cycles after the last medium, and every fifth
 // cycle for longer, to keep its tubes clear.
 fn handle_measured(info) {
-    let medium = chemostat.pump1_rate;
+    let n = max(chemostat.pump1_smoothing, 1);
+    state.requests.push(chemostat.pump1_rate);
+    while state.requests.len() > n { state.requests.remove(0); }
+    let sum = 0.0;
+    for r in state.requests { sum += r; }
+    let medium = sum / n;                // missing ones (at the start) count as 0
+    let oldest = if state.requests.len() == n { state.requests[0] } else { 0.0 };
+    chemostat.pump1_dosed = medium;
+    chemostat.pump1_next = (sum - oldest + chemostat.pump1_rate) / n;
+    // Each request is pumped in n shares, one per cycle; the newest has had one.
+    let pending = 0.0;
+    let len = state.requests.len();
+    for i in 0..len {
+        let age = len - 1 - i;
+        pending += state.requests[i] * (n - 1 - age) / n;
+    }
+    chemostat.pump1_pending = pending * chemostat.cycle;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
     if medium > 0.0 && chemostat.pump2_rate < least - 0.06 * chemostat.flow / chemostat.cycle {
         log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${medium}: raised to ${least}`);

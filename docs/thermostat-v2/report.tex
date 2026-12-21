@@ -36,6 +36,24 @@
 \end{groupplot}
 \end{tikzpicture}}
 
+% The Kalman thermostat without and with the medium ramp. #1 scenario, #2/#3 x range,
+% #4/#5 y range, #6 title
+\newcommand{\rampfig}[6]{%
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=1 by 2, vertical sep=0.6cm, x descriptions at=edge bottom},
+  width=0.94\textwidth, xmin=#2, xmax=#3, xlabel={time (min)}, grid=major, grid style={gray!25},
+  legend style={font=\footnotesize, at={(0.99,0.97)}, anchor=north east, legend columns=3}]
+\nextgroupplot[height=5.2cm, ymin=#4, ymax=#5, ylabel={$T$ (\si{\celsius}), 1-min mean}, title={#6}]
+\addplot[blue!80!black, line width=0.9pt] table[x=tmin, y=temp] {data/#1_kalman.dat};
+\addplot[red!75!black, line width=0.9pt] table[x=tmin, y=temp] {data/#1_kalman_ramp.dat};
+\addplot[black, dashed] table[x=tmin, y=target] {data/#1_kalman.dat};
+\legend{no ramp, ramp of 4 cycles, target}
+\nextgroupplot[height=3.6cm, ymin=0, ymax=12, ylabel={medium (ml/min)}]
+\addplot[blue!80!black, const plot, line width=0.7pt] table[x=tmin, y=dosed] {data/#1_kalman.dat};
+\addplot[red!75!black, const plot, line width=0.7pt] table[x=tmin, y=dosed] {data/#1_kalman_ramp.dat};
+\end{groupplot}
+\end{tikzpicture}}
+
 \title{A thermostat that compensates for incoming medium\\[0.3em]
 \large Chi.Bio OS (ChiBioSquared), branch \texttt{proposal-thermostat-v2}}
 \author{Claude (for F.~G.~Pflug)}
@@ -61,7 +79,11 @@ medium and random pump delivery. In the simulator the new controller keeps the
 learned gain reaches \SIrange{0.3}{0.4}{\celsius}, and legacy \SIrange{0.7}{0.8}{\celsius}.
 It reaches a new set-point about twice as fast as legacy, with at most \SI{0.2}{\celsius} of overshoot, for any
 heater lag between \SI{10}{s} and \SI{90}{s}. A medium bottle that runs empty causes an
-overshoot of at most \SI{0.6}{\celsius}. Nothing has been run on the device yet.
+overshoot of at most \SI{0.6}{\celsius}. A matched pair of filters (a ramp of the
+medium rate in the chemostat, its inverse with the learnt lag in the thermostat, and the
+pending medium in the turbidostat) roughly halves what remains during dosing, and cuts
+the temperature dips of zigzag dilutions from about \SI{2.8}{\celsius} to
+\SI{0.5}{\celsius} (section~\ref{sec:ramp}). Nothing has been run on the device yet.
 \end{abstract}
 
 \section{Plant model}
@@ -352,6 +374,114 @@ teaches the gain.}
 bottle is no design goal; the overshoot only has to stay harmless.}
 \end{figure}
 
+
+\section{Matched smoothing of the medium}
+\label{sec:ramp}
+
+\subsection{Why the remaining bumps}
+What the controller above leaves are bumps at the start and end of each train. The
+first dose of a train cools the vial at once, while any heat sent in response reaches
+it only after the heater's lag. At the end of a train the heater holds about
+$a\tau_h\,\Delta u \approx \SI{0.9}{K}$ of stored heat, which flows into the vial after the
+duty has dropped to 0, with no dose left to cancel it. No feedback can avoid either
+bump without knowing what the dosing will do.
+
+\subsection{Matched filters}
+Let the dosing side pass the requested rate $r$ through a known smoothing filter $S$, so
+that the dosed rate is $q = S r$. The heat reaching the vial is $L u$, where
+$L = 1/(1+\tau_h s)$ is the heater's lag. Heat that tracks the dosing needs
+\[
+  u \;\propto\; L^{-1} S\, r .
+\]
+$L^{-1}$ alone is a pure lead and needs the future. $L^{-1}S$ can be built as long as
+$S$ smooths at least as much as $L$ delays: the smoothing pays for the inversion. The
+chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
+\texttt{chemostat.pump1\_smoothing}, default 1, i.e.\ off):
+\[
+  q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
+\]
+It publishes $q_k$ (\texttt{pump1\_dosed}) and $q_{k+1}$ for an unchanged request
+(\texttt{pump1\_next}). The thermostat evaluates its medium feed-forward at the rate
+one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$:
+\[
+  q_{\mathrm{ahead}} = q_k + \min\!\Bigl(\frac{\tau_h}{60\,c}, N\Bigr)(q_{k+1}-q_k),
+\]
+limited to the range spanned by $q_k$, $q_{k+1}$ and $r$. Here $c$ is the cycle in
+minutes; $\tau_h$ may exceed a cycle, and the ramp ends at the request. The lag used
+is the one the filter has learnt, so a lag that is off by $\Delta\tau_h$ leaves about
+$\Delta\tau_h/(N c)$ of the bump.
+
+\subsection{The turbidostat needs the matched filter too}
+The turbidostat's proportional term doses the volume that would bring the OD to the
+target within one cycle, $\ln(\mathrm{OD}/\mathrm{OD}^\ast)\,V$. With a ramp, that volume
+arrives over $N$ cycles, so the turbidostat keeps requesting what is already on its way.
+In the eight-reactor simulation (below) this made the OD swing between 0.37 and 0.57
+instead of 0.48--0.53, and the zigzag reactors over-dilute to OD 0.29. The chemostat
+therefore also publishes what it still owes of past requests,
+\[
+  P_k = c \sum_{j=0}^{N-1} r_{k-j}\,\frac{N-1-j}{N}\quad\text{(nominal ml, \texttt{pump1\_pending})},
+\]
+and the turbidostat regulates the OD those doses will leave,
+$\mathrm{OD}_{\mathrm{ahead}} = \mathrm{OD}\,e^{-P_k/V}$ (a Smith predictor in nominal
+volumes). The proportional term and the fast integral use $\mathrm{OD}_{\mathrm{ahead}}$.
+The slow integral stays on the measured OD: the prediction is only as good as the
+nominal flow, which is off by the factor $\kappa$, and the slow integral removes the
+bias this leaves. Without a ramp, $P_k = 0$ and the turbidostat is unchanged.
+
+\subsection{Results}
+Thermostat alone, with the dosing schedules of the previous section (requested rates,
+heater lag \SI{40}{s}). Values are 1-minute mean deviations in \si{\celsius}, from the
+second train on.
+
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+& no ramp & ramp, $N = 4$\\
+\midrule
+trains, 6 nominal ml/min: rms [min, max] & 0.22 [$-0.72$, $+0.81$] & 0.12 [$-0.57$, $+0.44$]\\
+turbidostat-like & 0.29 [$-1.61$, $+0.97$] & 0.14 [$-0.71$, $+0.46$]\\
+lag 30$\to$\SI{75}{s}, set-point step & 0.29 [$-1.26$, $+1.27$] & 0.16 [$-0.62$, $+0.61$]\\
+empty bottle (from the second train until it runs dry) & 0.20 [$-0.59$, $+0.68$] & 0.12 [$-0.56$, $+0.24$]\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In \texttt{thermostat\_heats\_ahead\_of\_a\_medium\_ramp} the rms falls from 0.15 to
+0.10 (lag \SI{15}{s}) and from 0.27 to \SI{0.12}{\celsius} (lag \SI{85}{s}, longer than
+a cycle). The cold-medium scenario is not improved (rms 0.41 vs 0.43). There the heater
+is at full duty through much of each train, and no feed-forward can help. Its dips
+differ between the two runs mostly because the ramp makes more pump runs, which draws a
+different random pump history.
+
+Full loop: eight reactors, turbidostat on all, zigzag on four (testkit, 3 h, medium at
+the ambient \SI{25}{\celsius}, \texttt{medium\_ramp\_comparison}).
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+& no ramp & ramp, no predictor & ramp + predictor\\
+\midrule
+zigzag reactors: temperature rms [min] & 1.17 [$-2.8$] & 0.75 [$-2.0$] & 0.20 [$-0.5$]\\
+\quad OD range & 0.38--0.59 & 0.29--0.59 & 0.43--0.59\\
+\quad zigzags in 3 h & 17 & 9 & 13--17\\
+turbidostat reactors: temperature rms & 0.04 & 0.27--0.31 & 0.04\\
+\quad OD range & 0.48--0.53 & 0.37--0.57 & 0.48--0.56\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Without the predictor, the ramp makes things worse; with it, the zigzag reactors' doses
+cool the vial six times less, and the turbidostat reactors are unchanged. The zigzags
+take a little longer, because their dilution now ramps in, and the growth estimate after
+3 h is 2.3/h instead of 2.6/h (true 2.8/h; it starts at 2.0 and converges per zigzag).
+
+\begin{figure}[p]
+\centering
+\rampfig{trains}{50}{300}{35.5}{38.5}{Medium trains, without and with the ramp}\\[0.5em]
+\rampfig{turbidostat}{50}{600}{34.5}{39}{Turbidostat-like dosing, without and with the ramp}
+\caption{The Kalman thermostat with the dosing as requested (blue) and with the
+chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
+\end{figure}
 \clearpage
 \section{Implementation and deviations}
 \begin{itemize}
@@ -361,15 +491,20 @@ bottle is no design goal; the overshoot only has to stay harmless.}
   \texttt{persist}, so what was learnt ($d,g,\eta,\tau_h$) survives restarts and
   re-activations. $T$ and $h$ start afresh after a gap of more than \SI{5}{min} or a
   new activation.
-\item Medium signal: \texttt{on(event("chemostat.pumping"))}, reading
-  \texttt{chemostat.pump1\_rate}, \texttt{.cycle} and \texttt{.flow}. This works
-  unchanged with the turbidostat, which sets \texttt{pump1\_rate}. Without an attached
+\item Medium signal: \texttt{on(event("chemostat.pumping"))}, reading the chemostat's
+  \texttt{pump1\_dosed}, \texttt{pump1\_next}, \texttt{pump1\_rate},
+  \texttt{pump1\_smoothing}, \texttt{cycle} and \texttt{flow}. This works with whatever
+  sets \texttt{pump1\_rate} (the turbidostat, the user). Without an attached
   chemostat the handler never runs and the thermostat works without the medium term.
 \item Departure from legacy: the control law replaces the PI controller. The legacy
   PI stays available in \texttt{std/legacy\_control.rhai}. The legacy-vector replay
   test of the thermostat (\texttt{thermostat\_matches\_legacy\_vectors}) is removed;
   those vectors could be replayed against \texttt{legacy\_control} instead.
   \texttt{thermalized} is unchanged.
+\item Medium ramp (section~\ref{sec:ramp}): the chemostat variables
+  \texttt{pump1\_smoothing} (default 1: off, as in legacy), \texttt{pump1\_dosed},
+  \texttt{pump1\_next} and \texttt{pump1\_pending}. The turbidostat uses the pending volume, and the
+  thermostat heats ahead of the ramp. Both are unchanged while the ramp is off.
 \item Simulator: heater lag, mixing-in of medium at \texttt{medium\_c}, device-fitted
   $K$ and $\tau$, pump scatter and drift (default 0), and \texttt{set\_physics} for
   tests.
@@ -380,6 +515,8 @@ bottle is no design goal; the overshoot only has to stay harmless.}
 \item \textbf{Not run on hardware.} A device test would first check the cold start
   (lag learning) and then a dosing train, under the heater rules: target
   $\le\SI{37}{\celsius}$, legacy actuator envelope.
+\item Whether the ramp should be on by default is open (it changes how fast dilutions
+  take effect); the zigzag's growth fit with the ramp should be checked over longer runs.
 \item The per-dose sawtooth (about $g v$, roughly 0.4--\SI{0.9}{\celsius} in the
   simulator; about $\pm\SI{0.2}{\celsius}$ seen on the device) cannot be removed by a
   heater with a \SI{30}{s}+ lag. The aim centres it. Train starts and ends leave

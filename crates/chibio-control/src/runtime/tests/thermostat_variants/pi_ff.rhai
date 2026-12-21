@@ -64,7 +64,7 @@ state.dose_cycle = 1.0;
 
 fn handle_pumping(info) {
     let cycle = chemostat.cycle;
-    let run = min(chemostat.pump1_rate * cycle / chemostat.flow, min(60.0 * cycle, 300.0));
+    let run = min(chemostat.pump1_dosed * cycle / chemostat.flow, min(60.0 * cycle, 300.0));
     state.dose_t = now();
     state.dose_cycle = cycle;
     state.dose_q = run * chemostat.flow / cycle;

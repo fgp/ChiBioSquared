@@ -50,7 +50,10 @@ fn handle_regulate(info) {
     let rate = 0.0;
     let dt = now() - state.last_time;
     if state.last_time >= 0.0 && dt > 0.0 {
-        rate = clamp(regulate(value, value - state.last_od, dt) * full, 0.0, turbidostat.dose_limit / chemostat.cycle);
+        // The OD once the medium the chemostat's ramp still owes is in (nominal volumes,
+        // as everywhere here).
+        let ahead = value * (-chemostat.pump1_pending / turbidostat.volume).exp();
+        rate = clamp(regulate(value, ahead, value - state.last_od, dt) * full, 0.0, turbidostat.dose_limit / chemostat.cycle);
     }
     state.last_od = value;
     state.last_time = now();
@@ -60,16 +63,20 @@ fn handle_regulate(info) {
 
 // The share of the time that pump 1 should run for this OD, which has changed
 // by `change` since the last time, `dt` seconds ago: legacy's PI controller
-// (RegulateOD). As there, only the proportional term uses dt; the integrals count
+// (RegulateOD). The proportional term and the fast integral work on `ahead`, the OD
+// the medium still pending from earlier requests will leave (the chemostat ramps
+// changes in), the slow one on the OD itself (`ahead` is only as good as the
+// nominal flow). Without a ramp `ahead` is the OD. As there, only the proportional term uses dt; the integrals count
 // runs. What counts as a jump in legacy does so up to OD 0.5 and with a cycle of a
 // minute; it grows with the OD and the cycle, as the growth does.
-fn regulate(value, change, dt) {
-    let error = value - turbidostat.target;
+fn regulate(value, ahead, change, dt) {
+    let error = ahead - turbidostat.target;
+    let error_now = value - turbidostat.target;
     let jump = change / (chemostat.cycle * max(1.0, state.last_od / 0.5));
 
     // Proportional: dilutes to the target within the time between two runs.
     let rate = 0.0;
-    if value > 0.0 { rate = (value / turbidostat.target).ln() * turbidostat.volume / (chemostat.flow * dt); }
+    if ahead > 0.0 { rate = (ahead / turbidostat.target).ln() * turbidostat.volume / (chemostat.flow * dt); }
 
     // Integral 1, fast: while above the target, e.g. when pump 1 delivers too little.
     if error < 0.01 {
@@ -78,10 +85,10 @@ fn regulate(value, change, dt) {
         state.integral1 += 0.1 * error;
     }
     // Integral 2, slow, and a smaller gain near the target.
-    if error.abs() > 0.1 && jump.abs() < 0.05 {
+    if error_now.abs() > 0.1 && jump.abs() < 0.05 {
         state.integral2 = 0.0;
     } else if jump.abs() < 0.1 {
-        state.integral2 += 0.01 * error;
+        state.integral2 += 0.01 * error_now;
         rate *= 0.7;
     }
 
