@@ -570,6 +570,12 @@ impl SimBackend {
         self.with_reactor(slot, |r| r.state.ambient_c = ambient_c);
     }
 
+    /// Changes the physics of this reactor from now on (e.g. a pump that
+    /// delivers nothing: an empty medium bottle).
+    pub fn set_physics(&self, slot: Slot, f: impl FnOnce(&mut PhysicsParams)) {
+        self.with_reactor(slot, |r| f(&mut r.params));
+    }
+
     /// The register value of an output (`OFF` count or DAC code).
     pub fn output_raw(&self, slot: Slot, output: Output) -> Option<u16> {
         self.with_reactor(slot, |r| r.state.raw[output_index(output)])

@@ -1,33 +1,45 @@
-// std/thermostat.rhai -- heater control (port of legacy `Thermostat()`,
-// app.py:839-915 on `legacy`; cited in the block comments as "app.py:NNN").
+// std/thermostat.rhai -- heater control: a Kalman filter on a model of the vial,
+// heater and medium, and a model-based control law (docs/thermostat-v2/report.tex).
 //
-// A PI controller, run every 30 s while the script is active; it also
-// reports `thermostat.thermalized` (the temperature has reached the current target).
+// Every 30 s (legacy `Thermostat.cycleTime`) the script reads the temperatures; the
+// filter folds the IR reading into its estimate and the control law sets the duty.
+// Every medium dose of the chemostat (`chemostat.pumping`) updates the estimate and
+// the duty at once. It also reports `thermostat.thermalized`.
 //
-// Intended deviations from legacy:
-//   * The legacy on/off switch (`Thermostat.ON`) is the script's activation;
-//     there is no `enabled` controller variable. A stopped script's heater goes to 0
-//     (replaces the thread supersede / stop-during-sleep logic).
+// Model (time in s, duty u in [0, 1]):
+//     dT/dt = A (eta h - d) - LAM (T - T_REF)        vial temperature
+//     dh/dt = (u - h) / tau_h,  tau_h = exp(s)        heater lag
+//     at a dose of v ml (nominal):  T -> T - g v      cooling by the medium
+// The state x = [T, h, d, g, eta, s]: d is the heat loss at T_REF in duty units, g
+// the cooling per nominal ml of medium (the medium temperature and the pump's real
+// flow are unknown: g absorbs both), eta the heater's efficiency relative to the
+// nominal A = K / tau (device fit: K 62-75 K per unit duty, tau 2100-2340 s), s the
+// log of the heater's lag (the vial rests on the heater by its weight: the lag
+// differs between reactors and changes when the vial is re-inserted; prior 40 s,
+// 10-90 s within 2 sigma). d, g, eta and s are random walks; the filter is an
+// extended Kalman filter (eta h and the lag are nonlinear).
+//
+// Control law: the duty that holds the target, u_ss = (d + LAM (target - T_REF) / A
+// + g q / (60 A)) / eta (q: nominal medium rate, ml/min), plus a correction that
+// brings the predicted temperature T_pred = T + A eta tau_h (h - u_ss) (where T
+// settles if the duty became u_ss now) to the target with the time constant
+// 1 / (A K_FB) (about 60 s). While dosing, the aim includes where the last dose
+// leaves the temperature in its cycle, so that the cycle's mean, not its peak, is at
+// the target.
+//
+// Deviations from legacy (app.py:839-915 on `legacy`; the legacy PI controller lives
+// on in std/legacy_control.rhai):
+//   * The control law above replaces legacy's PI controller and its feed-forward
+//     ("MPC", from the external thermometer, which reads the electronics' enclosure).
+//   * The legacy on/off switch (`Thermostat.ON`) is the script's activation. A
+//     stopped script's heater goes to 0.
 //   * Targets up to 65 deg C (legacy: 50).
-//   * No feed-forward for the cooling by incoming media: the external
-//     temperature that it uses is not reliable.
-//   * `measure` (all temperatures) is used instead of `MeasureTemp(M, 'IR')`: `handle_tick`
-//     starts the reading, `handle_temperatures` does the control step.
-//   * IR sensor faults: legacy kept regulating on the last (stale) value and
-//     took the whole system down after 10 failed bus transfers; here an
-//     unusable reading (no answer, or a glitch the HAL replaced by the
-//     previous value), or a reading that fails or does not arrive, makes the
-//     controller fly blind with a decaying integral, and the HAL's device-fault rules handle a dead bus. The
-//     HAL keeps its over-temperature cut-off and the heater TTL.
-//   * New: `thermalized`, judged on an IIR-smoothed IR temperature.
-//   * The control period is a constant (30 s, the legacy `cycleTime`); the
-//     duty is written to `hw.heater.duty` only (the HAL derives the heater's
-//     on/off flag).
-//   * The legacy gains are slow: from a cold start (25 C) the simulator's
-//     vial is within 0.5 C of a 35 C target after about 20 min.
-//
-// The legacy vectors tests/fixtures/vectors/thermostat.json are replayed
-// through the handler (crates/chibio-control/src/runtime/tests/std_scripts.rs).
+//   * IR sensor faults: an unusable reading (no answer, or a glitch the HAL replaced
+//     by the previous value), or a reading that fails or does not arrive in a
+//     period, is a blind run: the duty starts at the estimated steady duty and is
+//     lowered by 0.02 per run (legacy kept regulating on the stale value). The HAL
+//     keeps its over-temperature cut-off and the heater TTL.
+//   * `thermalized`, judged on an IIR-smoothed IR temperature.
 
 describe(#{ title: "Thermostat", standard: true,
             description: "Keeps the culture at the target temperature (heater)." });
@@ -41,18 +53,46 @@ declare_variable("thermalized", #{ defaultvalue: false, persist: false, label: "
                          description: "the temperature has reached the target" });
 
 const PERIOD = 30.0;         // control period = legacy `Thermostat.cycleTime` (s)
-const BLIND_DECAY = 0.02;    // integral decrease per run without a usable reading
+const BLIND_DECAY = 0.02;    // duty decrease per run without a usable reading
 const THERMALIZED_TOL = 0.5;      // deg C
 const THERMALIZED_READINGS = 3;   // readings in a row within the tolerance
 const THERMALIZED_GAP_S = 300.0;  // reset after this long without a usable reading, s
 const THERMALIZED_TAU_S = 120.0;  // time constant of the IR filter, s (0: no filter)
-on(every(PERIOD), "handle_tick");
 
-persist.integral = 0.0;
-persist.last_target = -1.0;
+// The model (see the header).
+const A = 70.0 / 2200.0;     // heating rate at full duty, K/s
+const LAM = 1.0 / 2200.0;    // loss rate, 1/s
+const TAU_H0 = 40.0;         // heater lag, prior, s
+const S_SD = 0.6;            // prior sigma of its log
+const TAU_MIN = 5.0;         // its bounds, s
+const TAU_MAX = 200.0;
+const T_REF = 37.0;          // where d is the loss, deg C
+const K_FB = 0.5;            // feedback gain on the predicted temperature, 1/K
+// The filter: IR noise variance, process noise per s, initial variances.
+const R_IR = 0.0144;                          // (0.12 K)^2
+const Q = [1.0e-5, 1.0e-6, 1.0e-7, 1.0e-5, 1.0e-8, 1.0e-6];   // T, h, d, g, eta, s
+const P_INIT = [0.0144, 0.01, 0.04, 1.0, 0.04, 0.36];
+const CLIP = 3.0;            // a single innovation is limited to 3 sigma (IR spikes)
+const STALE_S = 300.0;       // after a gap this long (or a new activation), T and h start afresh
+const DOSE_TIMEOUT = 1.5;    // the medium rate counts for 1.5 chemostat cycles
+
+on(every(PERIOD), "handle_tick");
+on(event("chemostat.pumping"), "handle_pumping");
+
+persist.x = [];              // the estimate [T, h, d, g, eta, s] ([]: none yet)
+persist.p = [];              // its covariance, 6 x 6
+persist.t = -1.0;            // experiment time of the estimate
+persist.u = 0.0;             // the duty applied since then
 state.reading = false;       // a reading has been started and has not arrived yet
 state.last_good_t = -1.0;    // experiment time of the last usable reading (< 0: none)
 state.faults = 0;            // consecutive runs without a usable reading
+state.blind = -1.0;          // the duty while flying blind (< 0: not blind)
+state.stale = true;          // T and h are to start afresh at the next reading
+state.prev_out = false;      // the last innovation was beyond CLIP sigma
+state.prev_nu = 0.0;         // and its value
+state.dose_t = -1.0e9;       // the last `chemostat.pumping`: when,
+state.dose_v = 0.0;          //   the nominal volume of medium (ml),
+state.dose_cycle = 1.0;      //   the chemostat cycle (min)
 state.ir_smooth = 0.0;       // the filtered IR temperature (valid once last_good_t >= 0)
 state.in_tolerance = 0;      // consecutive readings with ir_smooth within the tolerance of the target
 state.thermalized_target = -1.0; // the target that the temperature has reached (< 0: none)
@@ -80,6 +120,31 @@ fn handle_temperatures(info, result) {
     }
 }
 
+// The chemostat starts its pumps: the medium dose of this cycle. Its nominal volume is
+// what the medium pump would deliver at `chemostat.flow` (the run time is capped as in
+// the chemostat).
+fn handle_pumping(info) {
+    let cycle = chemostat.cycle;
+    let run = min(chemostat.pump1_rate * cycle / chemostat.flow, min(60.0 * cycle, 300.0));
+    state.dose_t = now();
+    state.dose_v = run * chemostat.flow;
+    state.dose_cycle = cycle;
+    if persist.x.len() == 0 || state.stale || state.blind >= 0.0 { return; }
+    predict(now());
+    if state.stale { return; }
+    if state.dose_v > 0.0 {
+        // T -> T - g v
+        let x = persist.x;
+        x[0] -= x[3] * state.dose_v;
+        persist.x = x;
+        let f = identity();
+        f[0][3] = -state.dose_v;
+        persist.p = mat_mul(mat_mul(f, persist.p), transpose(f));
+    }
+    hw.heater.duty = law(thermostat.target);
+    persist.u = hw.heater.duty;
+}
+
 // One control step with the IR reading `ir` (() if there is none). `glitch`: the HAL's
 // filter has replaced it.
 fn control(ir, glitch) {
@@ -95,64 +160,45 @@ fn control(ir, glitch) {
         state.thermalized_target = -1.0;
     }
 
-    // Blind run: no reading, or the HAL's glitch filter replaced it by the
-    // previous value (legacy app.py:852 and MeasureTemp kept regulating on
-    // that stale value; new in the rewrite). No usable reading: the duty is the integral alone,
-    // lowered by 0.02 per run (0 within 50 runs).
+    let target = thermostat.target;
+    if persist.x.len() > 0 { predict(now()); }
+
+    // Blind run: no reading, or the HAL's glitch filter replaced it by the previous
+    // value (legacy app.py:852 and MeasureTemp kept regulating on that stale value).
+    // The duty starts at the estimated steady duty and decays by 0.02 per run.
     if ir == () || glitch {
-        // Fly blind: the duty is the integral alone, decaying; no P.
         state.faults += 1;
-        let was = persist.integral;
-        let duty = 0.0;
-        if have_last {
-            persist.integral = max(was - BLIND_DECAY, 0.0);
-            duty = clamp(persist.integral, 0.0, 1.0);
+        let was = state.blind;
+        if state.blind < 0.0 {
+            state.blind = if persist.x.len() > 0 { clamp(steady_duty(target), 0.0, 1.0) } else { 0.0 };
         }
+        state.blind = max(state.blind - BLIND_DECAY, 0.0);
         // Logged on the first blind run and when the duty reaches 0, not on every run.
         if state.faults == 1 {
             log_warn(`thermostat: no usable IR reading (${ir}), flying blind (duty decays to 0)`);
-        } else if was > 0.0 && duty <= 0.0 {
+        } else if was > 0.0 && state.blind <= 0.0 {
             log_warn("thermostat: still no usable IR reading, heater duty has decayed to 0");
         }
-        hw.heater.duty = duty;
+        hw.heater.duty = state.blind;
+        persist.u = state.blind;
         return;
     }
     state.faults = 0;
+    state.blind = -1.0;
     state.last_good_t = now();
 
-    let target = thermostat.target;
-
-    // PI step with the +-2 deg C band: I gain 0.0005 per s, P gain 0.25
-    // inside the band and 0.5 outside. Legacy, app.py:869-876.
-    let e = target - ir;
-    let integral = persist.integral;
-    let p = 0.0;
-    if e.abs() < 2.0 {
-        integral += 0.0005 * PERIOD * e;
-        p = 0.25 * e;
+    // Measurement update.
+    if persist.x.len() == 0 || state.stale {
+        start_estimate(ir);
     } else {
-        p = 0.5 * e;
+        update(ir);
     }
-
-    // Integral reset on a set-point jump > 2 deg C, else clamp to [0, 1].
-    // Legacy, app.py:878-883 (last_target starts at -1: reset on the first run).
-    if (target - persist.last_target).abs() > 2.0 {
-        integral = 0.0;
-    } else if integral < 0.0 {
-        integral = 0.0;
-    } else if integral > 1.0 {
-        integral = 1.0;
-    }
-    persist.integral = integral;
-    persist.last_target = target;
-
-    // Duty = P + I clamped to [0, 1]. Legacy, app.py:887-903 (the
-    // heater's on/off flag follows from duty > 0 in the HAL).
-    hw.heater.duty = clamp(p + integral, 0.0, 1.0);
+    hw.heater.duty = law(target);
+    persist.u = hw.heater.duty;
 
     // Smoothed temperature: a first-order IIR filter (one float, no buffer)
     // against single noisy IR readings (about +-1 deg C): ir_smooth moves by
-    // a = 1 - exp(-dt / tau) of the difference. New in the rewrite.
+    // a = 1 - exp(-dt / tau) of the difference.
     if have_last {
         let a = 1.0;
         if THERMALIZED_TAU_S > 0.0 { a = 1.0 - (-age / THERMALIZED_TAU_S).exp(); }
@@ -163,8 +209,7 @@ fn control(ir, glitch) {
 
     // thermalized: the smoothed temperature was within the tolerance of the
     // target for a few readings in a row. It then stays true until the target
-    // changes, also if the temperature wanders off. New in the rewrite (`od` waits for
-    // it to calibrate).
+    // changes, also if the temperature wanders off (`od` waits for it to calibrate).
     if (state.ir_smooth - target).abs() > THERMALIZED_TOL {
         state.in_tolerance = 0;
     } else if state.in_tolerance < THERMALIZED_READINGS {
@@ -174,4 +219,161 @@ fn control(ir, glitch) {
         thermostat.thermalized = true;
         state.thermalized_target = target;
     }
+}
+
+// ---------------------------------------------------------------------------
+// The filter
+// ---------------------------------------------------------------------------
+
+// A fresh estimate at the reading `ir`. What was learnt about the reactor (d, g, eta,
+// s and their covariance) is kept; the heater is taken as at its current duty.
+fn start_estimate(ir) {
+    let p = diag(P_INIT);
+    persist.u = hw.heater.duty;
+    let x = [ir, persist.u, 0.15, 0.0, 1.0, TAU_H0.ln()];
+    if persist.x.len() == 6 {
+        for i in 2..6 {
+            x[i] = persist.x[i];
+            for j in 2..6 { p[i][j] = persist.p[i][j]; }
+        }
+    }
+    persist.x = x;
+    persist.p = p;
+    persist.t = now();
+    state.stale = false;
+}
+
+// Time update from persist.t to `t` with the duty persist.u held (exact for the lag;
+// the vial's own time constant is far longer than a period).
+fn predict(t) {
+    let dt = t - persist.t;
+    if dt <= 0.0 || state.stale { return; }
+    if dt > STALE_S {
+        // A long gap (a restart): no prediction across it.
+        state.stale = true;
+        return;
+    }
+    let x = persist.x;
+    let u = persist.u;
+    let tau = x[5].exp();
+    let e = (-dt / tau).exp();
+    let c = tau / dt * (1.0 - e);       // mean of the lag's step response over dt
+    let hm = u + (x[1] - u) * c;        // the heater's mean level over dt
+    // The Jacobian (d c / d s = c - e, d e / d s = e dt / tau).
+    let f = identity();
+    f[0][0] = 1.0 - LAM * dt;
+    f[0][1] = A * dt * x[4] * c;
+    f[0][2] = -A * dt;
+    f[0][4] = A * dt * hm;
+    f[0][5] = A * dt * x[4] * (x[1] - u) * (c - e);
+    f[1][1] = e;
+    f[1][5] = (x[1] - u) * e * dt / tau;
+    x[0] = x[0] * (1.0 - LAM * dt) + A * dt * (x[4] * hm - x[2]) + LAM * dt * T_REF;
+    x[1] = u + (x[1] - u) * e;
+    let p = mat_mul(mat_mul(f, persist.p), transpose(f));
+    for i in 0..6 { p[i][i] += Q[i] * dt; }
+    persist.x = x;
+    persist.p = p;
+    persist.t = t;
+}
+
+// Measurement update with the IR reading `ir`. One innovation beyond CLIP sigma is
+// clipped (IR spikes); two in a row on the same side are taken as they are.
+fn update(ir) {
+    let x = persist.x;
+    let p = persist.p;
+    let s = p[0][0] + R_IR;
+    let nu = ir - x[0];
+    let lim = CLIP * s.sqrt();
+    let out = nu.abs() > lim;
+    let used = nu;
+    if out && !(state.prev_out && (nu > 0.0) == (state.prev_nu > 0.0)) {
+        used = clamp(nu, -lim, lim);
+    }
+    state.prev_out = out;
+    state.prev_nu = nu;
+    let k = [];
+    for i in 0..6 { k.push(p[i][0] / s); }
+    for i in 0..6 { x[i] += k[i] * used; }
+    let row = p[0];
+    for i in 0..6 {
+        for j in 0..6 { p[i][j] -= k[i] * row[j]; }
+    }
+    x[3] = max(x[3], 0.0);              // the medium does not warm the culture
+    x[4] = clamp(x[4], 0.5, 2.0);
+    x[5] = clamp(x[5], TAU_MIN.ln(), TAU_MAX.ln());
+    persist.x = x;
+    persist.p = p;
+}
+// ---------------------------------------------------------------------------
+// The control law
+// ---------------------------------------------------------------------------
+
+// The nominal medium rate (ml/min) of the current chemostat cycle, 0 if it is over.
+fn medium_rate() {
+    if now() - state.dose_t > DOSE_TIMEOUT * 60.0 * state.dose_cycle { return 0.0; }
+    state.dose_v / state.dose_cycle
+}
+
+// The duty that holds `target` at the current medium rate.
+fn steady_duty(target) {
+    let x = persist.x;
+    (x[2] + LAM * (target - T_REF) / A + x[3] * medium_rate() / (60.0 * A)) / x[4]
+}
+
+fn law(target) {
+    let x = persist.x;
+    let q = medium_rate();
+    let us = steady_duty(target);
+    // Where the temperature settles if the duty became `us` now ...
+    let tp = x[0] + A * x[4] * x[5].exp() * (x[1] - us);
+    // ... and, while dosing, the mean of the cycle: the feed-forward makes up the last
+    // dose by the next one.
+    if q > 0.0 {
+        let phase = min((now() - state.dose_t) / (60.0 * state.dose_cycle), 1.0);
+        tp += x[3] * state.dose_v * (0.5 - phase);
+    }
+    clamp(us + K_FB / x[4] * (target - tp), 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// 6 x 6 matrices (arrays of rows)
+// ---------------------------------------------------------------------------
+
+fn identity() {
+    diag([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+}
+
+fn diag(d) {
+    let m = [];
+    for i in 0..6 {
+        let row = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        row[i] = d[i];
+        m.push(row);
+    }
+    m
+}
+
+fn transpose(a) {
+    let m = [];
+    for i in 0..6 {
+        let row = [];
+        for j in 0..6 { row.push(a[j][i]); }
+        m.push(row);
+    }
+    m
+}
+
+fn mat_mul(a, b) {
+    let m = [];
+    for i in 0..6 {
+        let row = [];
+        for j in 0..6 {
+            let s = 0.0;
+            for k in 0..6 { s += a[i][k] * b[k][j]; }
+            row.push(s);
+        }
+        m.push(row);
+    }
+    m
 }

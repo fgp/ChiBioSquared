@@ -1,0 +1,397 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+\usepackage{graphicx}
+\usepackage{xurl}
+\usepackage{hyperref}
+\sisetup{detect-all}
+
+\newcommand{\Tr}{T_{\mathrm{r}}}
+\newcommand{\uss}{u_{\mathrm{ss}}}
+\newcommand{\Tp}{T_{\mathrm{pred}}}
+
+% A temperature panel and a duty panel of one scenario for the three controllers.
+% #1 scenario file prefix, #2 x min, #3 x max, #4 y min, #5 y max, #6 title
+\newcommand{\tracefig}[6]{%
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=1 by 2, vertical sep=0.6cm, x descriptions at=edge bottom},
+  width=0.94\textwidth, xmin=#2, xmax=#3, xlabel={time (min)}, grid=major, grid style={gray!25},
+  legend style={font=\footnotesize, at={(0.99,0.97)}, anchor=north east, legend columns=4}]
+\nextgroupplot[height=5.2cm, ymin=#4, ymax=#5, ylabel={$T$ (\si{\celsius}), 1-min mean}, title={#6}]
+\addplot[gray!70, line width=1.4pt] table[x=tmin, y=temp] {data/#1_legacy.dat};
+\addplot[orange!85!black, line width=0.9pt] table[x=tmin, y=temp] {data/#1_pi_gain.dat};
+\addplot[blue!80!black, line width=0.9pt] table[x=tmin, y=temp] {data/#1_kalman.dat};
+\addplot[black, dashed] table[x=tmin, y=target] {data/#1_kalman.dat};
+\legend{legacy PI, PI + learned gain, Kalman (new), target}
+\nextgroupplot[height=3.6cm, ymin=0, ymax=1.05, ylabel={duty}]
+\addplot[gray!70, line width=1.4pt] table[x=tmin, y=duty] {data/#1_legacy.dat};
+\addplot[orange!85!black, line width=0.6pt] table[x=tmin, y=duty] {data/#1_pi_gain.dat};
+\addplot[blue!80!black, line width=0.6pt] table[x=tmin, y=duty] {data/#1_kalman.dat};
+\addplot[green!50!black, const plot, line width=0.5pt] table[x=tmin, y expr=\thisrow{rate}/12] {data/#1_kalman.dat};
+\end{groupplot}
+\end{tikzpicture}}
+
+\title{A thermostat that compensates for incoming medium\\[0.3em]
+\large Chi.Bio OS (ChiBioSquared), branch \texttt{proposal-thermostat-v2}}
+\author{Claude (for F.~G.~Pflug)}
+\date{21 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The legacy thermostat is a PI controller with a slow integral. Every train of medium
+doses cools the culture by about \SI{1}{\celsius}, and when the train ends it
+overshoots by about as much (device experiment of 2026-12-18). This report derives a
+replacement: an extended Kalman filter (EKF) on a model of vial, heater and medium,
+combined with a model-based control law. The filter learns four unknowns while it
+runs: the heat loss, the cooling per nominal millilitre of medium, the heater's
+efficiency, and the heater's lag. It needs neither the medium temperature nor the
+pump's true flow. Its only input besides the IR thermometer is the medium rate the
+chemostat sets. The design is compared with the legacy PI and with a PI controller
+that learns a gain on the medium rate. The comparison runs in a Python prototype over
+randomized plants and in the Rust simulator, which now models heater lag, cooling by
+medium and random pump delivery. In the simulator the new controller keeps the
+1-minute mean during dosing at an rms of \SIrange{0.2}{0.3}{\celsius}. The PI with a
+learned gain reaches \SIrange{0.3}{0.4}{\celsius}, and legacy \SIrange{0.7}{0.8}{\celsius}.
+It reaches a new set-point about twice as fast as legacy, with at most \SI{0.2}{\celsius} of overshoot, for any
+heater lag between \SI{10}{s} and \SI{90}{s}. A medium bottle that runs empty causes an
+overshoot of at most \SI{0.6}{\celsius}. Nothing has been run on the device yet.
+\end{abstract}
+
+\section{Plant model}
+
+\subsection{Vial and heater}
+The convergence measurement of 2026-12-10
+(\path{docs/measurements/thermostat-convergence-2026-12-10.md}) fits a first-order
+model to the vial: gain $K = \SIrange{62}{75}{K}$ per unit duty and time constant
+$\tau = \SIrange{2100}{2340}{s}$. The dosing data of 2026-12-18 additionally show a
+heater lag of about \SI{30}{s}. With $u\in[0,1]$ the duty, $h$ the heater's effective
+level and $T_a$ the effective ambient temperature:
+\begin{align}
+  \dot T &= \frac{K h - (T - T_a)}{\tau} = a\,h - \lambda (T - T_a), &
+  \dot h &= \frac{u - h}{\tau_h}, \label{eq:plant}
+\end{align}
+with $a = K/\tau \approx \SI{0.032}{K/s}$ and $\lambda = 1/\tau$. The vial sits on the
+resistive heater under its own weight; the contact, and with it $\tau_h$, differs
+between reactors and changes when the vial is re-inserted. We assume
+$\tau_h \in [\SI{10}{s}, \SI{90}{s}]$.
+
+\subsection{Medium}
+A dose of $v$ ml of medium at temperature $T_m$ mixes into $V \approx \SI{20}{ml}$ of
+culture almost at once:
+\begin{equation}
+  T \;\to\; \frac{V T + v T_m}{V + v} \;=\; T - \frac{v}{V+v}(T - T_m).
+  \label{eq:mix}
+\end{equation}
+The waste pump removes culture at the culture's temperature and changes nothing. The
+chemostat doses once per cycle (default \SI{1}{min}) and runs the medium pump for
+$r c / f_{\mathrm{nom}}$ seconds: $r$ is the rate it is given (ml/min), $c$ the cycle
+in minutes, and $f_{\mathrm{nom}}$ the flow it assumes (default \SI{4}{ml/s}, as in
+legacy). The pump actually delivers $\kappa\,v_{\mathrm{nom}}$, with
+$v_{\mathrm{nom}} = r c$ and $\kappa$ unknown. On the device $\kappa \approx 0.26$
+(\SI{1.05}{ml/s} measured), and it is known only within a factor of 2--5. $\kappa$
+also scatters from dose to dose and drifts slowly. $T_m$ is unknown too. The external
+MCP9808 cannot supply it: it reads 37--\SI{40}{\celsius} inside the electronics'
+enclosure. The cooling per nominal millilitre is therefore one unknown lump:
+\begin{equation}
+  g \;=\; \kappa\,\frac{T - T_m}{V}\quad[\si{K} \text{ per nominal ml}],\qquad
+  \Delta T_{\mathrm{dose}} = -g\,v_{\mathrm{nom}}.
+\end{equation}
+On the device, the extra duty during dosing was about 0.23 per ml/min actually
+delivered. In the mixing model this corresponds to $T_m \approx \SI{29}{\celsius}$,
+which is the value used in the simulations below. The cold-medium scenario uses
+\SI{18}{\celsius}.
+
+\subsection{Simulator}
+\texttt{chibio-sim} (\path{crates/chibio-sim/src/physics.rs}) now models
+\eqref{eq:plant} and \eqref{eq:mix} with device-fitted defaults ($\tau=\SI{2200}{s}$,
+$K=\SI{70}{K}$, $\tau_h=\SI{30}{s}$, $T_m = T_a$ unless set). Pump randomness is also
+modelled: each pump run's flow is multiplied by $e^{\xi}$, $\xi\sim N(0,\sigma_j)$, and
+by a slow factor $e^{\eta(t)}$, where $\eta$ is an Ornstein--Uhlenbeck process with
+stationary $\sigma_d$ and correlation time \SI{2}{h}. The tests use $\sigma_j = 0.15$,
+$\sigma_d = 0.25$ and IR noise \SI{0.12}{\celsius}. Housing warm-up is not modelled; it
+only shifts the heat loss slowly, and the filter tracks that.
+
+\section{Controllers}
+
+\subsection{Legacy PI (baseline)}
+Every $\Delta=\SI{30}{s}$, with $e = \Tr - T$: if $|e|<\SI{2}{\celsius}$ then
+$I \mathrel{+}= 0.015\,e$ and $P = 0.25\,e$, otherwise $P = 0.5\,e$ and $I$ is frozen.
+$I$ is reset on a set-point jump of more than \SI{2}{\celsius} and clamped to $[0,1]$;
+$u = \mathrm{clamp}(P+I)$. Legacy's feed-forward $2.5\,(T-T_{\mathrm{ext}})\,r$ needs
+$T_m$ and is dropped, since $T_{\mathrm{ext}}$ is the enclosure.
+
+\subsection{PI with a learned gain on the medium rate (baseline)}
+$u = P + I + G\,q$, where $q$ is the nominal medium rate of the current cycle
+(ml/min). The integral's increment $0.015\,e$ goes to $G$ while medium is dosed
+($G \mathrel{+}= 0.015\,e/q$ for $q > \SI{0.05}{ml/min}$), and to $I$ otherwise.
+At steady state $G\,q$ then carries the dosing's share of the duty. $G$ is relearnt
+slowly whenever $\kappa$ or $T_m$ change. Set-point handling is as in legacy
+(\path{crates/chibio-control/src/runtime/tests/thermostat_variants/pi_ff.rhai}).
+
+\subsection{Extended Kalman filter}
+State $x = (T, h, d, g, \eta, s)$. $d$ is the heat loss at $T_{\mathrm{ref}} =
+\SI{37}{\celsius}$ in duty units, $\eta$ the heater's efficiency relative to the
+nominal $a$, and $s = \ln\tau_h$. The model is
+\begin{align}
+  \dot T &= a\,(\eta h - d) - \lambda (T - T_{\mathrm{ref}}), \quad
+  \dot h = (u - h)/e^{s}, \quad \dot d = w_d,\ \dot g = w_g,\ \dot\eta = w_\eta,\ \dot s = w_s,
+\end{align}
+with white noises $w$. $d$ absorbs $T_a$ and slow drifts such as the housing warming.
+\paragraph{Time update.} Over an interval $\Delta$ with $u$ held, let
+$\varepsilon = e^{-\Delta/\tau_h}$, $c = \tfrac{\tau_h}{\Delta}(1-\varepsilon)$ (the
+mean of the lag's step response) and $\bar h = u + (h-u)c$. Then
+\begin{align}
+  T^+ &= T (1-\lambda\Delta) + a\Delta(\eta \bar h - d) + \lambda\Delta T_{\mathrm{ref}}, &
+  h^+ &= u + (h-u)\varepsilon,
+\end{align}
+which is exact for the lag; the vial's own time constant is about 70 periods. The
+Jacobian's non-trivial entries are
+\begin{gather}
+  F_{TT} = 1-\lambda\Delta,\ F_{Th} = a\Delta\eta c,\ F_{Td} = -a\Delta,\
+  F_{T\eta} = a\Delta\bar h,\ F_{Ts} = a\Delta\eta(h-u)(c-\varepsilon),\\
+  F_{hh} = \varepsilon,\ F_{hs} = (h-u)\,\varepsilon\,\Delta/\tau_h,
+\end{gather}
+using $\partial c/\partial s = c - \varepsilon$ and $\partial\varepsilon/\partial s =
+\varepsilon\Delta/\tau_h$. $P^+ = F P F^\top + \mathrm{diag}(q)\Delta$.
+
+\paragraph{Dose.} At \texttt{chemostat.pumping} with nominal volume $v$:
+$T \mathrel{-}= g v$, and $P \to J P J^\top$ with $J = I - v\,e_T e_g^\top$. This is how
+$g$ becomes observable: each dose predicts a jump of $g v$, and the next readings
+confirm or correct it. The duty is recomputed at once, without waiting for the next
+reading.
+
+\paragraph{Measurement update.} The IR reading $y$ updates the state with
+$S = P_{TT} + R$, $k = P e_T / S$ and the innovation $\nu = y - T$. One innovation
+beyond $3\sqrt S$ is clipped, against single IR spikes. Two in a row on the same side
+are used as they are, so a real jump is not filtered away. $g\ge 0$,
+$\eta\in[0.5,2]$ and $\tau_h\in[\SI{5}{s},\SI{200}{s}]$ are enforced.
+
+\paragraph{Tuning.} $R = (\SI{0.12}{K})^2$;
+$q = (10^{-5}, 10^{-6}, 10^{-7}, 10^{-5}, 10^{-8}, 10^{-6})$ per second for
+$(T,h,d,g,\eta,s)$. Initial variances: $(R, 0.01, 0.04, 1, 0.04, 0.36)$, with
+$d_0 = 0.15$, $g_0 = 0$, $\eta_0 = 1$, $\tau_{h,0} = \SI{40}{s}$. A
+$\pm2\sigma$ range of $s$ covers 12--\SI{130}{s}. $q_g$ trades the rate at which $g$
+follows changes of $\kappa$ against noise. With $10^{-5}$ it follows the pump's drift
+and unlearns an empty bottle within a few doses. $q_s = 10^{-6}$ relearns a changed
+lag within about an hour of normal operation.
+
+\subsection{Control law}
+The duty that holds $\Tr$ at the current nominal medium rate $q$ is
+\begin{equation}
+  \uss = \frac{1}{\eta}\Bigl(d + \frac{\lambda}{a}(\Tr - T_{\mathrm{ref}}) + \frac{g\,q}{60\,a}\Bigr).
+\end{equation}
+The first term is the heat loss and the second its change with the set-point: the
+\emph{set-point feed-forward}. The third is the \emph{medium feed-forward}. The
+\emph{predicted temperature} is where $T$ ends up if the duty became $\uss$ now and
+the heater relaxed to it:
+\begin{equation}
+  \Tp = T + a\,\eta\,\tau_h\,(h - \uss).
+\end{equation}
+Differentiating with \eqref{eq:plant} gives $\dot\Tp = a\eta(u - \uss)$: the heater's
+lag drops out. The law
+\begin{equation}
+  u = \mathrm{clamp}_{[0,1]}\Bigl(\uss + \frac{k}{\eta}(\Tr - \Tp)\Bigr),\qquad k = 0.5,
+\end{equation}
+therefore makes $\Tp$ approach $\Tr$ with time constant $1/(a k) \approx \SI{63}{s}$.
+After a set-point step the duty stays saturated until the heat stored in the heater
+just suffices, and $T$ lands on the target without overshoot. This holds only if
+$\tau_h$ is right, which is why the filter learns it. While dosing, the aim includes
+the part of the last dose that the feed-forward will make up by the next one:
+$\Tp \mathrel{+}= g v (\tfrac12 - \phi)$, where $\phi$ is the fraction of the cycle
+elapsed since the dose. This puts the cycle's mean on the target rather than its peak.
+
+\subsection{Blind runs}
+Unchanged in effect from the current script. Without a usable reading the duty starts
+at the estimated $\uss$ and drops by 0.02 per run (to 0 within about 4 minutes at a
+typical $\uss$). The filter keeps predicting meanwhile.
+
+\section{Robustness against the heater lag}
+
+\paragraph{Linear margins.} The loop is broken at the plant input. The plant is
+discretised exactly with the \emph{true} lag. The controller is the steady-state filter
+plus the linearised law, built with the lag it \emph{believes}: either the prior
+\SI{40}{s} (before it has learnt anything) or the true lag (after learning). The
+margins are set mainly by the filter's bandwidth (crossover near
+\SI{5e-3}{rad/s}), not by $k$.
+
+\begin{center}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+true $\tau_h$ (s) & 10 & 20 & 30 & 45 & 60 & 90\\
+\midrule
+EKF, believes \SI{40}{s}: phase margin (\si{\degree}) & 66.0 & 63.0 & 60.0 & 55.7 & 51.7 & 44.7\\
+\quad gain margin (dB) / min $|1+L|$ & 25.1/0.85 & 21.5/0.82 & 19.9/0.79 & 18.8/0.75 & 18.2/0.71 & 17.5/0.63\\
+EKF, lag learnt: phase margin (\si{\degree}) & 61.1 & 59.4 & 58.1 & 56.7 & 55.9 & 55.4\\
+\quad gain margin (dB) / min $|1+L|$ & 25.6/0.82 & 21.8/0.80 & 20.1/0.78 & 18.8/0.75 & 18.1/0.74 & 17.4/0.72\\
+legacy PI: phase margin (\si{\degree}) & 68.1 & 63.5 & 59.1 & 53.1 & 47.9 & 39.6\\
+\quad gain margin (dB) / min $|1+L|$ & 23.1/0.84 & 20.3/0.79 & 19.4/0.75 & 18.6/0.70 & 18.1/0.65 & 17.5/0.57\\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+Even before learning, the margins stay above \SI{44}{\degree} and \SI{17}{dB} over the
+whole range. Once the lag is learnt they stay above \SI{55}{\degree}. Legacy drops to
+\SI{40}{\degree} at \SI{90}{s}.
+
+\paragraph{Large-signal effect.} Linear margins miss the main failure of a fixed-lag
+design. During a set-point approach at full duty the stored heat
+$a\tau_h(h-\uss)$ is misjudged by $a\,\Delta\tau_h\,(1-\uss)$, about
+\SI{0.8}{\celsius} for a lag that is off by \SI{30}{s}. With the lag fixed at
+\SI{30}{s}, a reactor with a \SI{60}{s} lag overshoots a cold start by
+\SI{1}{\celsius}, and one with \SI{90}{s} by \SI{1.75}{\celsius}. Learning $\eta$ alone
+makes this worse, because the filter attributes the lag error to the efficiency.
+With $\tau_h$ in the state, the filter learns it during the first ramp (estimates
+14, 39 and \SI{89}{s} for true 10, 40 and \SI{90}{s} in the simulator). The overshoot
+is then at most \SI{0.2}{\celsius} for every lag. A lag that changes in operation
+(vial re-inserted, $30\to\SI{75}{s}$ during dosing) is relearnt within about an hour
+(Fig.~\ref{fig:lagstep}).
+
+\section{Simulation results}
+
+\subsection{Python prototype, randomized plants}
+Eight random plants: $\tau_h \sim U(10,90)$ s, $K\sim U(60,80)$,
+$\tau\sim U(1900,2500)$ s, $T_a\sim U(21,28)$ \si{\celsius}. Pump scatter 0.15 and
+drift 0.25; IR noise \SI{0.12}{\celsius} with 2\,\% spikes of \SI{0.6}{\celsius}. The
+mean over the plants is shown, and the worst case in brackets. Deviations of the
+1-minute mean are in \si{\celsius}; rms is of the samples every \SI{30}{s}, so it
+includes the per-dose sawtooth.
+
+\begin{center}\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{cold start 25$\to$\SI{37}{\celsius}} & \multicolumn{2}{c}{step 30$\to$\SI{37}{\celsius}} & turbidostat-like & trains 12/12 min\\
+& settle (s) & overshoot & settle (s) & overshoot & rms & rms\\
+\midrule
+legacy PI & 1080 (1290) & 0.28 (0.60) & 783 (1110) & 0.22 (0.50) & 0.32 (0.48) & 0.69 (0.89)\\
+PI + learned gain & 1080 (1290) & 0.28 (0.60) & 783 (1110) & 0.22 (0.50) & 0.20 (0.31) & 0.41 (0.57)\\
+KF, lag fixed \SI{30}{s} & 986 (1290) & 0.54 (1.32) & 584 (963) & 0.51 (0.99) & 0.16 (0.24) & 0.32 (0.43)\\
+EKF $+\eta$, lag fixed & 1040 (1440) & 0.67 (1.48) & 670 (1170) & 0.56 (1.15) & 0.16 (0.22) & 0.32 (0.45)\\
+\textbf{EKF $+\eta+\tau_h$} & \textbf{547 (603)} & \textbf{0.13 (0.19)} & \textbf{378 (453)} & \textbf{0.10 (0.15)} & \textbf{0.14 (0.20)} & \textbf{0.29 (0.38)}\\
+\bottomrule
+\end{tabular}}
+\end{center}
+Settling means staying within \SI{0.3}{\celsius} for \SI{10}{min}. The minimum time
+at full duty is about \SI{420}{s} for 25$\to$\SI{37}{\celsius}.
+
+\subsection{Rust simulator}
+These runs use the scripts themselves: \path{scripts/std/thermostat.rhai} (new) and
+the two baselines in \path{crates/chibio-control/src/runtime/tests/thermostat_variants/}.
+Each runs with \texttt{chemostat.rhai} on the full stack (runtime, adapters,
+\texttt{HalCore<SimBackend>}, virtual clock). The pump delivers \SI{1.05}{ml/s}
+against the assumed 4 ($\kappa=0.26$), with scatter and drift. The medium is at
+\SI{29}{\celsius}, IR noise \SI{0.12}{\celsius}, and the lag is \SI{40}{s} unless
+stated. The traces come from \texttt{thermostat\_traces} (ignored test, run in
+release). The figures show 1-minute means; in the duty panels the green line is the
+nominal medium rate divided by 12.
+
+\begin{center}\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+& legacy PI & PI + learned gain & \textbf{Kalman (new)}\\
+\midrule
+cold start, lag \SI{15}{s}: settle / peak & 10.5 min / +0.11 & 10.5 min / +0.11 & 8.2 min / +0.19\\
+cold start, lag \SI{40}{s} & 14.7 min / +0.11 & 14.7 min / +0.11 & 8.5 min / +0.21\\
+cold start, lag \SI{85}{s} & 20.7 min / +0.49 & 20.7 min / +0.49 & 10.0 min / +0.14\\
+step 30$\to$\SI{37}{\celsius}: settle / overshoot & 14.7 min / +0.15 & 14.7 min / +0.15 & 5.8 min / +0.07\\
+trains, 6 nominal ml/min: rms [min, max] & 0.72 [$-1.35$, $+1.24$] & 0.30 [$-0.90$, $+0.72$] & 0.22 [$-0.72$, $+0.81$]\\
+turbidostat-like: rms [min, max] & 0.83 [$-2.40$, $+2.00$] & 0.35 [$-1.68$, $+1.15$] & 0.29 [$-1.62$, $+1.15$]\\
+cold medium (\SI{18}{\celsius}) & 1.19 [$-2.26$, $+1.93$] & 0.58 [$-1.53$, $+1.55$] & 0.41 [$-1.31$, $+1.42$]\\
+lag 30$\to$\SI{75}{s} during dosing & 0.85 [$-1.92$, $+1.97$] & 0.45 [$-1.36$, $+1.17$] & 0.37 [$-1.24$, $+1.24$]\\
+empty bottle: peak after it runs dry & +1.22 & +1.43 & +0.62\\
+\bottomrule
+\end{tabular}}
+\end{center}
+Ranges are of the 1-minute mean deviation after the first train (\si{\celsius}). The
+turbidostat-like rates reach \SI{2.9}{ml/min} delivered, where the heater saturates
+for any controller (the excursions of \SI{-1.6}{\celsius}). The
+\texttt{thermostat\_compensates\_the\_medium} test (lags 15, 60 and \SI{85}{s}) gives,
+for the Kalman design against the PI with a learned gain: rms 0.15 vs 0.17, 0.30 vs
+0.38, and 0.27 vs \SI{0.41}{\celsius}. The PI baseline comes close at short lags, but
+the gap grows with the lag.
+
+\begin{figure}[p]
+\centering
+\tracefig{cold_lag15}{0}{60}{25}{38}{Cold start, heater lag \SI{15}{s}}\\[0.5em]
+\tracefig{cold_lag85}{0}{60}{25}{38}{Cold start, heater lag \SI{85}{s}}
+\caption{Cold starts to \SI{37}{\celsius}. The new controller holds full duty until the
+heat stored in the heater suffices, then lands; legacy creeps in at the integral's
+pace (and overshoots for the long lag).}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\tracefig{steps}{100}{340}{29}{38}{Set-point 37 $\to$ 30 $\to$ \SI{37}{\celsius}}\\[0.5em]
+\tracefig{trains}{50}{300}{35.5}{38.5}{Medium trains (12 min at 6 nominal ml/min, 12 min off)}
+\caption{Top: set-point changes. Cooling is limited by physics (heater off) for all
+controllers, so only the step up differs. Bottom: medium trains. The first train
+teaches the gain.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\tracefig{turbidostat}{50}{600}{34.5}{39}{Turbidostat-like dosing (random trains, 2--11 nominal ml/min)}\\[0.5em]
+\tracefig{cold_medium}{50}{300}{34.5}{39}{Medium at \SI{18}{\celsius} (4 nominal ml/min)}
+\caption{Turbidostat-like dosing and cold medium.}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\tracefig{lag_step}{150}{600}{32}{39}{Heater lag 30 $\to$ \SI{75}{s} at \SI{240}{min}, set-point 37$\to$33$\to$\SI{37}{\celsius} at 420/510 min}\\[0.5em]
+\tracefig{empty_bottle}{150}{480}{35.5}{39}{The medium bottle runs empty at \SI{240}{min}}
+\caption{A changed heater lag (re-inserted vial) and an empty medium bottle.\label{fig:lagstep} An empty
+bottle is no design goal; the overshoot only has to stay harmless.}
+\end{figure}
+
+\clearpage
+\section{Implementation and deviations}
+\begin{itemize}
+\item \path{scripts/std/thermostat.rhai}: the EKF and the control law, with
+  6$\times$6 matrices as Rhai arrays. A control step costs a few thousand Rhai
+  operations against the limit of $10^6$. The estimate and its covariance live in
+  \texttt{persist}, so what was learnt ($d,g,\eta,\tau_h$) survives restarts and
+  re-activations. $T$ and $h$ start afresh after a gap of more than \SI{5}{min} or a
+  new activation.
+\item Medium signal: \texttt{on(event("chemostat.pumping"))}, reading
+  \texttt{chemostat.pump1\_rate}, \texttt{.cycle} and \texttt{.flow}. This works
+  unchanged with the turbidostat, which sets \texttt{pump1\_rate}. Without an attached
+  chemostat the handler never runs and the thermostat works without the medium term.
+\item Departure from legacy: the control law replaces the PI controller. The legacy
+  PI stays available in \texttt{std/legacy\_control.rhai}. The legacy-vector replay
+  test of the thermostat (\texttt{thermostat\_matches\_legacy\_vectors}) is removed;
+  those vectors could be replayed against \texttt{legacy\_control} instead.
+  \texttt{thermalized} is unchanged.
+\item Simulator: heater lag, mixing-in of medium at \texttt{medium\_c}, device-fitted
+  $K$ and $\tau$, pump scatter and drift (default 0), and \texttt{set\_physics} for
+  tests.
+\end{itemize}
+
+\section{Limitations and next steps}
+\begin{itemize}
+\item \textbf{Not run on hardware.} A device test would first check the cold start
+  (lag learning) and then a dosing train, under the heater rules: target
+  $\le\SI{37}{\celsius}$, legacy actuator envelope.
+\item The per-dose sawtooth (about $g v$, roughly 0.4--\SI{0.9}{\celsius} in the
+  simulator; about $\pm\SI{0.2}{\celsius}$ seen on the device) cannot be removed by a
+  heater with a \SI{30}{s}+ lag. The aim centres it. Train starts and ends leave
+  about $\pm g v/2$ plus the heater's stored heat, because the turbidostat decides
+  each cycle anew.
+\item $g$ is proportional to $T - T_m$. After a set-point change during dosing it is
+  wrong by that ratio and is relearnt within a few doses. Rescaling it would need
+  $T_m$.
+\item $a$ and $\lambda$ are nominal (\SI{70}{K}, \SI{2200}{s}). $\eta$ and $d$ absorb
+  gain errors, but an error in $\lambda$ only shows when the set-point changes.
+\item The IR period stays at \SI{30}{s} (legacy). A shorter one would help the dose
+  response little, because of the heater lag, and would load the bus.
+\end{itemize}
+
+\end{document}

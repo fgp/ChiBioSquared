@@ -1,5 +1,5 @@
-//! Tests of the standard script library `scripts/std/`: the thermostat's handler and
-//! `legacy_control` are compared with the legacy vectors in `tests/fixtures/vectors/*.json`;
+//! Tests of the standard script library `scripts/std/`: the thermostat's handler on a mock
+//! reactor; `legacy_control` compared with the legacy vectors in `tests/fixtures/vectors/*.json`;
 //! loading of every script; and simulations, scripts → store → adapters →
 //! `HalCore<SimBackend>` on a `VirtualClock`. (`chemostat`, `od` and `turbidostat`:
 //! `coordinator::tests::nextgen`.)
@@ -73,16 +73,10 @@ struct Rig {
 }
 
 impl Rig {
-    /// `integral` / `last_target`: the persisted controller state before the
-    /// first run (the declared defaults of the script are replaced). The
-    /// target is 30 unless changed.
-    fn new(integral: f64, last_target: f64) -> Rig {
+    /// A fresh thermostat. The target is 30 unless changed.
+    fn new() -> Rig {
         let h = harness_full(Limits::default(), |rec, _| rec, SafetyConfig::default());
-        let code = THERMOSTAT
-            .replace("persist.integral = 0.0;", &format!("persist.integral = {integral:?};"))
-            .replace("persist.last_target = -1.0;", &format!("persist.last_target = {last_target:?};"));
-        assert!(code != THERMOSTAT || (integral == 0.0 && last_target == -1.0));
-        h.load(&[("thermostat", &code)]).unwrap();
+        h.load(&[("thermostat", THERMOSTAT)]).unwrap();
         h.host.start(StartOptions::default()).unwrap();
         let r = Rig { h, runs: 0, external: 24.0 };
         assert!(r.api("thermostat.target", 30.0));
@@ -120,7 +114,7 @@ impl Rig {
 
     /// After 15 readings of 30 at the target 30.
     fn thermalized_at_30() -> Self {
-        let mut r = Rig::new(0.0, -1.0);
+        let mut r = Rig::new();
         for _ in 0..15 {
             r.step(Some(30.0));
         }
@@ -142,65 +136,12 @@ impl Rig {
     }
 }
 
-/// Replays the legacy vectors (tests/fixtures/vectors/thermostat.json)
-/// through the handler: one run from the persisted integral / last target.
-/// Steps that the handler cannot be given are counted, with the reason:
-/// a control period other than 30 s (the period is a constant). The duty is not
-/// compared where legacy's feed-forward for the medium contributes. `Heat.ON` is not compared: the handler writes
-/// the duty only (the HAL derives the switch).
-#[test]
-fn thermostat_matches_legacy_vectors() {
-    let v = vectors("thermostat");
-    let mut errs = Vec::new();
-    let (mut steps, mut duties, mut skipped) = (0, 0, std::collections::BTreeMap::<&str, u32>::new());
-    // These cases test the legacy thread supersede / stop logic, which the
-    // runtime replaces (docs: thermostat.rhai header).
-    let skip = ["thermostat_off_at_entry", "switched_off_during_sleep", "superseded_during_sleep"];
-    for case in v["cases"].as_array().unwrap() {
-        let cname = case["name"].as_str().unwrap();
-        if skip.contains(&cname) {
-            continue;
-        }
-        for (k, st) in case["steps"].as_array().unwrap().iter().enumerate() {
-            let ctx = format!("thermostat/{cname}[{k}]");
-            let (i, want) = (&st["input"], &st["output"]);
-            assert!(want["exception"].is_null(), "{ctx}");
-            let f = |k: &str| i[k].as_f64().unwrap();
-            let (ir, ext) = (f("ir_measurement"), f("ThermometerExternal.current"));
-            // The port has no feed-forward for the cooling by the medium.
-            let pumping = f("Pump1.target") * f("Pump1.ON") * f("OD.ON") != 0.0 && ext > 0.0;
-            if f("Thermostat.cycleTime") != 30.0 {
-                *skipped.entry("cycleTime != 30 s").or_default() += 1;
-                continue;
-            }
-            let mut r = Rig::new(f("Thermostat.Integral"), f("Thermostat.last"));
-            r.external = ext;
-            if !r.api("thermostat.target", f("Thermostat.target")) {
-                *skipped.entry("target rejected (cap)").or_default() += 1;
-                continue;
-            }
-            r.step(Some(ir));
-            assert_eq!(r.faults(), 0.0, "{ctx}: the reading was taken as unusable");
-            steps += 1;
-            if !pumping {
-                duties += 1;
-                cmp(&mut errs, &ctx, "Heat.target", &json!(r.duty()), &want["Heat.target"]);
-            }
-            cmp(&mut errs, &ctx, "Thermostat.Integral", &json!(r.mem("integral")), &want["Thermostat.Integral"]);
-            cmp(&mut errs, &ctx, "Thermostat.last", &json!(r.mem("last_target")), &want["Thermostat.last"]);
-        }
-    }
-    assert!(errs.is_empty(), "{} mismatches:\n{}", errs.len(), errs.join("\n"));
-    assert_eq!(duties, 199);
-    assert_eq!((steps, skipped), (304 - 2, [("cycleTime != 30 s", 2)].into_iter().collect()));
-}
-
 #[test]
 fn thermostat_blind_runs_and_usable_readings() {
     // A reading is usable if present and not a glitch; any value is (the
     // HAL filters the glitches, the legacy rule). `faults` counts the
     // consecutive blind runs.
-    let mut r = Rig::new(0.0, -1.0);
+    let mut r = Rig::new();
     r.step(Some(34.0));
     assert_eq!(r.faults(), 0.0);
     r.step(None); // no answer
@@ -212,31 +153,34 @@ fn thermostat_blind_runs_and_usable_readings() {
     r.step(Some(60.0));
     assert_eq!(r.faults(), 0.0);
     // A glitch or a missing reading at the very first run: blind, duty 0.
-    let mut r = Rig::new(0.5, 30.0);
+    let mut r = Rig::new();
     r.step_g(Some(30.0), true);
-    assert_eq!((r.faults(), r.duty(), r.mem("integral")), (1.0, 0.0, 0.5));
-    let mut r = Rig::new(0.0, -1.0);
+    assert_eq!((r.faults(), r.duty()), (1.0, 0.0));
+    let mut r = Rig::new();
     r.step(None);
     assert_eq!((r.faults(), r.duty()), (1.0, 0.0));
 
-    // Flying blind: P dropped, the duty is the integral, which decays by 0.02 per run.
-    let blind = |integral: f64| {
-        let mut r = Rig::new(integral, 30.0);
-        r.step(Some(30.0)); // e = 0: the integral is unchanged
+    // Flying blind: the duty starts at the estimated steady duty (fresh estimate: 0.15
+    // at 37 C, 0.15 - 7/70 = 0.05 at 30 C) and decays by 0.02 per run.
+    let mut r = Rig::new();
+    r.step(Some(30.0));
+    let mut want = 0.05;
+    for _ in 0..4 {
         r.step(None);
-        (r.duty(), r.mem("integral"))
-    };
-    let (d, i) = blind(0.05);
-    assert!(close(d, 0.03) && close(i, 0.03), "{d} {i}");
-    let (d, i) = blind(0.01);
-    assert!(close(d, 0.0) && close(i, 0.0), "{d} {i}");
+        want = f64::max(want - 0.02, 0.0);
+        assert!((r.duty() - want).abs() < 1e-3, "duty {} want {want}", r.duty());
+    }
+    assert_eq!(r.duty(), 0.0);
+    // A usable reading ends it.
+    r.step(Some(30.0));
+    assert_eq!((r.faults(), r.mem("blind")), (0.0, -1.0));
 }
 
 /// `thermalized` (the IIR-smoothed temperature within 0.5 deg C of the
 /// target for 3 readings in a row; tau 120 s), runs 30 s apart. The target is 30.
 #[test]
 fn thermalized_after_three_readings() {
-    let mut r = Rig::new(0.0, -1.0);
+    let mut r = Rig::new();
     // The first usable reading initialises the filter and counts.
     assert!(!r.step(Some(30.1)));
     assert_eq!(r.mem("ir_smooth"), 30.1);
@@ -489,13 +433,12 @@ fn thermostat_flies_blind_while_the_ir_thermometer_fails() {
     let steady = s.f("hw.heater.duty");
     assert!(steady > 0.0, "no steady heating ({steady})");
 
-    let integral = || s.host.script_state("thermostat").unwrap()["integral"].as_f64().unwrap();
     let faults = || s.host.script_state("thermostat").unwrap()["faults"].as_f64().unwrap();
 
-    // No answer: every blind run's duty is the decaying integral alone, 0 within 50 runs, and it
-    // stays 0; no failure.
+    // No answer: the first blind run's duty is the estimated steady duty less 0.02, every
+    // further one 0.02 less, 0 within 50 runs, and it stays 0; no failure.
     s.sim.set_sensor_fault(Slot::M0, TempSensor::Ir, Some(SensorFault::Fail(FailKind::Bus)));
-    let mut i_prev = integral();
+    let mut d_prev = f64::NAN;
     let mut runs_seen = 0.0;
     for _ in 0..(60 * 60) {
         s.run_for(1.0);
@@ -504,13 +447,13 @@ fn thermostat_flies_blind_while_the_ir_thermometer_fails() {
             continue;
         }
         runs_seen = n;
-        let (d, i) = (s.f("hw.heater.duty"), integral());
-        assert!(
-            (d - (i_prev - 0.02).max(0.0)).abs() < 1e-9 && (d - i).abs() < 1e-9,
-            "run {n}: duty {d}, integral {i_prev} -> {i} (steady duty {steady})"
-        );
-        assert_eq!(s.f("hw.heater.duty"), d);
-        i_prev = i;
+        let d = s.f("hw.heater.duty");
+        if n == 1.0 {
+            assert!((d - (steady - 0.02)).abs() < 0.05, "first blind run: duty {d}, steady duty {steady}");
+        } else {
+            assert!((d - (d_prev - 0.02).max(0.0)).abs() < 1e-9, "run {n}: duty {d_prev} -> {d}");
+        }
+        d_prev = d;
         if n >= 51.0 {
             break;
         }
@@ -533,7 +476,7 @@ fn thermostat_flies_blind_while_the_ir_thermometer_fails() {
     assert_eq!(faults(), 0.0);
     assert!(s.f("hw.heater.duty") > 0.0, "heater stayed off after the readings returned");
     s.sim.set_sensor_fault(Slot::M0, TempSensor::Ir, Some(SensorFault::Fixed(120.0)));
-    let before = integral();
+    let before = s.f("hw.heater.duty");
     s.run_for(120.0);
     assert!(faults() >= 3.0);
     assert!(s.f("hw.heater.duty") < before, "garbage raised the duty: {}", s.f("hw.heater.duty"));
@@ -694,24 +637,29 @@ fn thermalized_in_the_simulation() {
 
 /// A fresh simulated reactor (25 C ambient, default physics) reaches
 /// `thermostat.thermalized` at a target of 35 without any other option
-/// changes. The approach is not a plateau
-/// but slow: the legacy PI constants (integral 0.0005/s, P 0.25) against a
-/// plant with a 300 s time constant need about 20 min to bring the IR within
-/// 0.5 C (it passes 34.4 C at about 10 min), plus the filter's lag.
+/// changes: full heating, then a landing on the target without a notable overshoot
+/// (the minimum time at full duty is about 7 min).
 #[test]
 fn a_fresh_simulation_thermalizes() {
     for seed in [1, 5, 9] {
         let s = sim(PhysicsParams::default(), 0.0, seed);
         s.start(&["thermostat"], &[("thermostat.target", Value::Float(35.0))]);
         let th = |s: &Sim| s.store.get("thermostat.thermalized").unwrap() == Value::Bool(true);
-        s.run_for(600.0);
-        assert!(!th(&s), "seed {seed}: thermalized after 10 min");
+        s.run_for(300.0);
+        assert!(!th(&s), "seed {seed}: thermalized after 5 min");
+        let mut peak: f64 = 0.0;
+        for _ in 0..60 {
+            s.run_for(10.0);
+            peak = peak.max(s.sim.snapshot(Slot::M0).unwrap().temp_c);
+        }
+        assert!(th(&s), "seed {seed}: not thermalized after 15 min, IR {}", s.sim.snapshot(Slot::M0).unwrap().temp_c);
+        for _ in 0..90 {
+            s.run_for(10.0);
+            peak = peak.max(s.sim.snapshot(Slot::M0).unwrap().temp_c);
+        }
         let ir = s.sim.snapshot(Slot::M0).unwrap().temp_c;
-        assert!((34.0..35.0).contains(&ir), "seed {seed}: IR {ir} after 10 min");
-        s.run_for(1200.0); // 30 min in all
-        assert!(th(&s), "seed {seed}: not thermalized after 30 min, IR {}", s.sim.snapshot(Slot::M0).unwrap().temp_c);
-        let ir = s.sim.snapshot(Slot::M0).unwrap().temp_c;
-        assert!((ir - 35.0).abs() < 0.5, "seed {seed}: IR {ir}");
+        assert!((ir - 35.0).abs() < 0.3, "seed {seed}: IR {ir}");
+        assert!(peak < 35.4, "seed {seed}: overshoot to {peak}");
         s.assert_healthy();
         s.finish();
     }
@@ -1016,4 +964,241 @@ fn legacy_control_repeats_and_stops_the_pumps() {
     }
     s.assert_healthy();
     s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The thermostat against the medium, the heater lag and the pumps' randomness
+// (docs/thermostat-v2/report.tex). The baselines: the legacy PI controller and the
+// PI controller with a learned gain on the medium rate.
+// ---------------------------------------------------------------------------
+
+const LEGACY_PI: &str = include_str!("thermostat_variants/legacy_pi.rhai");
+const PI_FF: &str = include_str!("thermostat_variants/pi_ff.rhai");
+
+/// One sample of a thermostat run, every 10 s.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    t: f64,
+    temp: f64,
+    duty: f64,
+    target: f64,
+    rate: f64,
+}
+
+/// A thermostat run of `secs` with the thermostat `code` and the chemostat, whose
+/// medium rate (nominal ml/min) follows `rate`; `at` is called every 10 s before the
+/// step (e.g. to change the physics).
+fn thermo_run(
+    code: &str,
+    physics: PhysicsParams,
+    seed: u64,
+    t0: f64,
+    secs: f64,
+    target: &dyn Fn(f64) -> f64,
+    rate: &dyn Fn(f64) -> f64,
+    at: &dyn Fn(&Sim, f64),
+) -> Vec<Row> {
+    let s = sim(physics, 0.3, seed);
+    s.sim.set_temp(Slot::M0, t0);
+    let v = vec![("thermostat".to_string(), code.to_string()), ("chemostat".to_string(), CHEMOSTAT.to_string())];
+    s.host.load(&v).unwrap();
+    s.host.start(StartOptions::default()).unwrap();
+    let w = |k: &str, x: f64| crate::adapters::testutil::api_write(&s.store, k, Value::Float(x)).unwrap();
+    w("thermostat.target", target(0.0));
+    w("chemostat.pump1_rate", rate(0.0));
+    s.host.activate("thermostat").unwrap();
+    s.host.activate("chemostat").unwrap();
+    let (mut rows, mut tgt, mut r) = (Vec::new(), target(0.0), rate(0.0));
+    let mut t = 0.0;
+    while t < secs {
+        at(&s, t);
+        if target(t) != tgt {
+            tgt = target(t);
+            w("thermostat.target", tgt);
+        }
+        if rate(t) != r {
+            r = rate(t);
+            w("chemostat.pump1_rate", r);
+        }
+        s.run_for(10.0);
+        t += 10.0;
+        rows.push(Row { t, temp: s.sim.snapshot(Slot::M0).unwrap().temp_c, duty: s.f("hw.heater.duty"), target: tgt, rate: r });
+    }
+    s.assert_healthy();
+    s.finish();
+    rows
+}
+
+/// Device-like physics: the pump delivers about a quarter of what the chemostat
+/// assumes (1.05 against 4 ml/s), with 15 % scatter per run and a 25 % drift; the
+/// medium mixes in at 29 C, which gives the device's extra duty of about 0.23 per ml/min
+/// (experiment of 2026-12-18); IR noise 0.12 C; the heater lag `lag`.
+fn dosing_physics(lag: f64) -> PhysicsParams {
+    PhysicsParams {
+        heater_lag_s: lag,
+        medium_c: Some(29.0),
+        pump_flow_ml_s: [1.05, 1.05, 4.0, 4.0],
+        pump_flow_jitter_rel: 0.15,
+        pump_flow_drift_rel: 0.25,
+        ir_noise_c: 0.12,
+        ..PhysicsParams::default()
+    }
+}
+
+/// Trains of medium: `on` min at `q` nominal ml/min, `off` min without, from `start` s.
+fn trains(on: f64, off: f64, q: f64, start: f64) -> impl Fn(f64) -> f64 {
+    move |t| {
+        if t < start {
+            return 0.0;
+        }
+        if (t - start) % ((on + off) * 60.0) < on * 60.0 { q } else { 0.0 }
+    }
+}
+
+/// Like a turbidostat: trains of random length and rate (nominal 2-11 ml/min, i.e.
+/// 0.5-3 ml/min delivered).
+fn turbidostat_like(seed: u64, start: f64) -> impl Fn(f64) -> f64 {
+    let mut rng = chibio_sim::rng::Rng::new(seed);
+    let mut segs = Vec::new();
+    let mut t = start;
+    while t < 40.0 * 3600.0 {
+        let on = (5.0 + 25.0 * rng.uniform()) * 60.0;
+        let off = (5.0 + 20.0 * rng.uniform()) * 60.0;
+        segs.push((t, t + on, 2.0 + 9.0 * rng.uniform()));
+        t += on + off;
+    }
+    move |t| segs.iter().find(|s| s.0 <= t && t < s.1).map_or(0.0, |s| s.2)
+}
+
+/// 1-min means of the deviation from the target, from `from` s.
+fn minute_devs(rows: &[Row], from: f64) -> Vec<f64> {
+    rows.iter()
+        .filter(|r| r.t > from)
+        .collect::<Vec<_>>()
+        .chunks(6)
+        .map(|c| c.iter().map(|r| r.temp - r.target).sum::<f64>() / c.len() as f64)
+        .collect()
+}
+
+fn rms(v: &[f64]) -> f64 {
+    (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt()
+}
+
+const NO_EVENTS: &dyn Fn(&Sim, f64) = &|_, _| {};
+
+/// With medium trains the Kalman thermostat holds the temperature much closer than
+/// the legacy PI controller, and at least as close as the PI controller with a learned
+/// medium gain, for a short, a medium and a long heater lag.
+#[test]
+fn thermostat_compensates_the_medium() {
+    for (lag, seed) in [(15.0, 3), (60.0, 4), (85.0, 5)] {
+        let rate = trains(12.0, 12.0, 6.0, 3600.0);
+        let run = |code| thermo_run(code, dosing_physics(lag), seed, 37.0, 6.0 * 3600.0, &|_| 37.0, &rate, NO_EVENTS);
+        let (kf, pi, legacy) = (run(THERMOSTAT), run(PI_FF), run(LEGACY_PI));
+        // From the second train on (the first one teaches the gain).
+        let from = 3600.0 + 24.0 * 60.0;
+        let (dk, dp, dl) = (minute_devs(&kf, from), minute_devs(&pi, from), minute_devs(&legacy, from));
+        let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let msg = format!(
+            "lag {lag}: rms / worst 1-min mean: kalman {:.2} / {:.2}, pi+gain {:.2} / {:.2}, legacy {:.2} / {:.2}",
+            rms(&dk), worst(&dk), rms(&dp), worst(&dp), rms(&dl), worst(&dl)
+        );
+        eprintln!("{msg}");
+        assert!(worst(&dk) < 1.3 && rms(&dk) < 0.35, "{msg}");
+        // The PI controller with a learned gain comes close at short lags; it is not
+        // better.
+        assert!(rms(&dk) < 0.5 * rms(&dl) && rms(&dk) < 1.05 * rms(&dp), "{msg}");
+    }
+}
+
+/// A cold start learns the heater's lag on the way: whatever the lag, the
+/// temperature lands on the target without a notable overshoot.
+#[test]
+fn thermostat_cold_start_for_any_heater_lag() {
+    for (lag, seed) in [(10.0, 1), (40.0, 2), (90.0, 3)] {
+        let s = sim(PhysicsParams { heater_lag_s: lag, ir_noise_c: 0.12, ..PhysicsParams::default() }, 0.0, seed);
+        s.start(&["thermostat"], &[("thermostat.target", Value::Float(37.0))]);
+        let mut peak: f64 = 0.0;
+        let mut within = None;
+        for k in 0..(90 * 6) {
+            s.run_for(10.0);
+            let t = s.sim.snapshot(Slot::M0).unwrap().temp_c;
+            peak = peak.max(t);
+            if within.is_none() && (t - 37.0).abs() < 0.3 {
+                within = Some(10.0 * (k + 1) as f64);
+            }
+        }
+        let est = s.host.script_state("thermostat").unwrap()["x"][5].as_f64().unwrap().exp();
+        let msg = format!("lag {lag}: within 0.3 C after {within:?} s, peak {peak:.2}, lag estimate {est:.0} s");
+        eprintln!("{msg}");
+        assert!(within.is_some_and(|w| w < 900.0) && peak < 37.4, "{msg}");
+        assert!((est / lag).ln().abs() < 0.4, "{msg}");
+        s.assert_healthy();
+        s.finish();
+    }
+}
+
+/// The medium bottle runs empty during dosing (the pump runs, nothing arrives): the
+/// feed-forward is unlearnt; the overshoot stays harmless.
+#[test]
+fn thermostat_survives_an_empty_medium_bottle() {
+    let rate = trains(12.0, 12.0, 6.0, 3600.0);
+    let empty = |s: &Sim, t: f64| {
+        if t == 3.0 * 3600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.0);
+        }
+    };
+    let rows = thermo_run(THERMOSTAT, dosing_physics(30.0), 7, 37.0, 7.0 * 3600.0, &|_| 37.0, &rate, &empty);
+    let peak = rows.iter().filter(|r| r.t > 3.0 * 3600.0).fold(0.0f64, |m, r| m.max(r.temp));
+    let late = minute_devs(&rows, 6.0 * 3600.0);
+    eprintln!("empty bottle: peak {peak:.2}, last hour rms {:.2}", rms(&late));
+    assert!(peak < 39.0, "peak {peak}");
+    assert!(rms(&late) < 0.2, "not settled again: {}", rms(&late));
+}
+
+/// Writes the traces of the comparison in the report (docs/thermostat-v2/): every
+/// scenario with each controller, as CSV in $THERMO_TRACE_DIR (default
+/// $CARGO_TARGET_DIR/thermo-traces). Slow: run with
+/// `cargo test --release -p chibio-control thermostat_traces -- --ignored`.
+#[test]
+#[ignore]
+fn thermostat_traces() {
+    let dir = std::env::var("THERMO_TRACE_DIR")
+        .or_else(|_| std::env::var("CARGO_TARGET_DIR").map(|d| format!("{d}/thermo-traces")))
+        .expect("THERMO_TRACE_DIR or CARGO_TARGET_DIR");
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = 3600.0;
+    type Sched = Box<dyn Fn(f64) -> f64>;
+    let lag_step = |s: &Sim, t: f64| {
+        if t == 4.0 * 3600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.heater_lag_s = 75.0);
+        }
+    };
+    let empty = |s: &Sim, t: f64| {
+        if t == 4.0 * 3600.0 {
+            s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.0);
+        }
+    };
+    let scen: Vec<(&str, PhysicsParams, f64, f64, Sched, Sched, &dyn Fn(&Sim, f64))> = vec![
+        ("cold_lag15", dosing_physics(15.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
+        ("cold_lag40", dosing_physics(40.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
+        ("cold_lag85", dosing_physics(85.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
+        ("steps", dosing_physics(40.0), 37.0, 6.0 * h, Box::new(move |t| if (2.0 * h..4.0 * h).contains(&t) { 30.0 } else { 37.0 }), Box::new(|_| 0.0), NO_EVENTS),
+        ("trains", dosing_physics(40.0), 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 6.0, h)), NO_EVENTS),
+        ("turbidostat", dosing_physics(40.0), 37.0, 10.0 * h, Box::new(|_| 37.0), Box::new(turbidostat_like(11, h)), NO_EVENTS),
+        ("cold_medium", PhysicsParams { medium_c: Some(18.0), ..dosing_physics(40.0) }, 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 4.0, h)), NO_EVENTS),
+        ("lag_step", dosing_physics(30.0), 37.0, 10.0 * h, Box::new(move |t| if (7.0 * h..8.5 * h).contains(&t) { 33.0 } else { 37.0 }), Box::new(turbidostat_like(12, h)), &lag_step),
+        ("empty_bottle", dosing_physics(40.0), 37.0, 8.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 6.0, h)), &empty),
+    ];
+    for (name, phys, t0, secs, target, rate, at) in &scen {
+        for (cname, code) in [("kalman", THERMOSTAT), ("pi_gain", PI_FF), ("legacy", LEGACY_PI)] {
+            let rows = thermo_run(code, phys.clone(), 21, *t0, *secs, target, rate, *at);
+            let mut out = String::from("t,temp,duty,target,rate\n");
+            for r in &rows {
+                out += &format!("{:.0},{:.4},{:.4},{:.2},{:.3}\n", r.t, r.temp, r.duty, r.target, r.rate);
+            }
+            std::fs::write(format!("{dir}/{name}_{cname}.csv"), out).unwrap();
+            eprintln!("{name} {cname}: rms {:.3}", rms(&minute_devs(&rows, if *t0 < 30.0 { 0.0 } else { h })));
+        }
+    }
 }
