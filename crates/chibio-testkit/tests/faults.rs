@@ -245,9 +245,12 @@ scenarios! {
 
     // B1 in T1: a failed read of the internal thermometer (the presence
     // probe) that survived the backend's retries faults the device at once
-    // (R6); the run pauses and the next scan (<= 60 s) brings it back.
+    // (R6); the run pauses and the next scan (<= 60 s) brings it back. (Only
+    // the internal thermometer's reads fail: the thermostat reads every 30 s,
+    // and the HAL's IR reads while heating would use up a fault on every
+    // temperature read.)
     b1_failed_temperature_reads_fault_the_device_until_the_next_scan => outage_noise(
-        faulty("b1-internal-read", Fault::fail_op(Fk::Nack, Some(Op::ReadTemperature)).with_count(3), 4.0)
+        faulty("b1-internal-read", sensor(TempSensor::Internal, Sf::Fail { failure: Fk::Nack }).with_count(3), 4.0)
             .at(mins(AT), expect_within(secs(40.0), run_paused()))
             .at(mins(AT), expect_within(secs(130.0), hal_ready().and(run_joined()))))
         ;
