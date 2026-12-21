@@ -400,6 +400,16 @@ macro_rules! service {
                 &self.seq
             }
 
+            /// The untyped client underneath, for a split call
+            /// ([`CqClient::start`]($crate::CqClient::start)): encode the
+            /// method's `Request`, send it with its `ID`, and decode what
+            /// [`try_reply`]($crate::CqClient::try_reply) returns with
+            /// [`decode_reply`]($crate::service::decode_reply) into its
+            /// `Response`.
+            pub fn cq(&self) -> &$crate::CqClient {
+                &self.cq
+            }
+
             $( $crate::__cq_client_fn! { [$(#[$meta])*] $class [$($seqarg)?] $name ( $($arg : $ty),* ) } )*
         }
     };

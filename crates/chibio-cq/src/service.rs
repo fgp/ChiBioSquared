@@ -310,6 +310,16 @@ where
     } else {
         cq.call(command, &body, deadline)
     };
+    decode_reply(method, answer)
+}
+
+/// The typed result of a call's answer: of a blocking call, or of a split
+/// call ([`CqClient::try_reply`]).
+pub fn decode_reply<T, E>(method: &'static str, answer: Result<Vec<u8>, CqError>) -> Result<T, CqCallError<E>>
+where
+    T: DeserializeOwned,
+    E: DeserializeOwned,
+{
     match answer {
         Ok(b) => codec::decode(&b).map_err(|e| CqCallError::Codec { method, detail: format!("reply: {e}") }),
         Err(CqError::Domain(b)) => Err(match codec::decode::<E>(&b) {
