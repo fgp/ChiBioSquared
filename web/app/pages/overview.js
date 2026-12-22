@@ -42,6 +42,7 @@ function Spark({ hist, updates, name, range, color, now }) {
   for (const u of updates || []) {
     if (u.seq > after && u.name === name && typeof u.value === 'number' && Number.isFinite(u.value)) pts.push([u.t_exp, u.value]);
   }
+  pts.sort((a, b) => a[0] - b[0]); // (live rows may come out of time order)
   const W = 120, H = 30;
   const use = now == null ? pts : pts.filter((p) => p[0] >= now - SPAN_S);
   if (use.length < 2) return html`<svg class="spark" viewBox="0 0 ${W} ${H}" aria-hidden="true"></svg>`;

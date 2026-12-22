@@ -59,14 +59,6 @@ function apply(keys, entries, full) {
   return out;
 }
 
-// The manager's own keys (`manager/…`) have no null: one without a value
-// is removed (chibio-api watch.rs, `WatchItem::System`).
-function applySystem(keys, entries, full) {
-  const out = apply(keys, entries, full);
-  for (const e of entries) if (e.key.startsWith('manager/') && (e.value === null || e.value === undefined)) delete out[e.key];
-  return out;
-}
-
 function under(keys, prefix) {
   const out = {};
   for (const [k, v] of Object.entries(keys)) if (k.startsWith(prefix)) out[k.slice(prefix.length)] = v.value;
@@ -187,26 +179,14 @@ function publish(changedDevices) {
   health.value = systemView();
 }
 
-/** History rows in experiment-time order, ties by `seq`: each owner stamps
- *  its own reports, so `t_exp` is not monotonic in `seq` (docs/datasink.md
- *  G7). A row without `t_exp` counts as 0 (G4). */
-function before(a, b) {
-  return (a.t_exp ?? 0) - (b.t_exp ?? 0) || a.seq - b.seq;
-}
-
+// History rows as they come (each batch in (t_exp, seq) order; a later
+// batch may hold a row earlier than one already shown, docs/datasink.md G7:
+// the charts order their points by time when drawing).
 function historyRows(d, rows) {
   // (Plots show numbers: other values, null included, are skipped where
   // they are drawn.)
-  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp ?? 0, t_real: h.t_real, name: h.var, value: h.value ?? null }))
-    .sort(before);
-  const out = d.updates.slice();
-  for (const u of ups) {
-    // Mostly at the end: search back from there.
-    let i = out.length;
-    while (i > 0 && before(out[i - 1], u) > 0) i--;
-    out.splice(i, 0, u);
-  }
-  d.updates = out.slice(-KEEP_UPDATES);
+  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_real: h.t_real, name: h.var, value: h.value ?? null }));
+  d.updates = d.updates.concat(ups).slice(-KEEP_UPDATES);
 }
 
 function onItems(items) {
@@ -217,13 +197,14 @@ function onItems(items) {
       case 'state': {
         const d = device(it.device);
         d.keys = apply(d.keys, it.entries, it.full);
-        // The device's time: the highest of its checkpoints' (G7).
-        if (it.t_exp != null) d.t_exp = d.t_exp == null ? it.t_exp : Math.max(d.t_exp, it.t_exp);
+        // The device's time as the manager sends it (the highest of its
+        // checkpoints', G7; null while it is not recorded).
+        d.t_exp = it.t_exp ?? null;
         changed.add(it.device);
         break;
       }
       case 'system':
-        system = applySystem(system, it.entries, it.full);
+        system = apply(system, it.entries, it.full);
         sys = true;
         break;
       case 'history':
