@@ -1044,6 +1044,36 @@ fn a_failed_commit_is_not_retried_its_rows_are_lost_and_marked() {
     assert!(seqs.iter().all(|s| *s < first || *s > last), "the gap is explained: {seqs:?} {l:?}");
 }
 
+/// Two failed commits in a row: the second loses the `records_lost` event
+/// of the first, whose losses are then reported by the next one (device
+/// stress, 2026-12-22: an unmarked `seq` gap after a long database lock).
+#[test]
+fn losses_of_a_lost_records_lost_event_are_reported_again() {
+    let rig = Rig::new();
+    let c = connect(&rig, 10, DEV, "lifecycle");
+    c.set("var/a.x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    c.event("e1").set("var/a.x", 2i64).checkpoint();
+    {
+        let _b = Blocker::new(&rig);
+        assert!(rig.ds.commit_now().is_err());
+        c.event("e2").set("var/a.x", 3i64).checkpoint();
+        // This commit carries the records_lost event of the first one.
+        assert!(rig.ds.commit_now().is_err());
+    }
+    rig.ds.commit_now().unwrap();
+    let lost = rig.lost(DEV);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    let seqs = rig.seqs(DEV);
+    for w in seqs.windows(2) {
+        for s in w[0] + 1..w[1] {
+            assert!(lost.iter().any(|l| (l.first_seq.unwrap()..=l.last_seq.unwrap()).contains(&s)), "seq {s} lost and not marked: {seqs:?} {lost:?}");
+        }
+    }
+    // 2 + 2 rows and the lost records_lost event.
+    assert_eq!(lost[0].count, Some(5), "{lost:?}");
+}
+
 /// After lost history rows each owner's next row is a full row.
 #[test]
 fn after_lost_history_rows_each_owner_writes_a_full_row() {

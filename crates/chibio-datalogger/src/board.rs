@@ -168,6 +168,9 @@ struct Conn {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Lost {
     count: u64,
+    /// Some of them were not counted (a `records_lost` event without a
+    /// count was itself lost): the count is reported as unknown.
+    uncounted: bool,
     from: Option<f64>,
     to: Option<f64>,
     first_seq: Option<u64>,
@@ -185,6 +188,28 @@ impl Lost {
             self.first_seq = Some(self.first_seq.map_or(s, |f| f.min(s)));
             self.last_seq = Some(self.last_seq.map_or(s, |l| l.max(s)));
         }
+    }
+
+    /// What a `records_lost` event reported, when that event was itself
+    /// lost in a failed commit: its losses are reported again by the next
+    /// one (design.md 7.3: the first commit that succeeds writes them).
+    fn add_reported(&mut self, l: &RecordsLostData) {
+        match l.count {
+            Some(n) => self.count += n,
+            None => self.uncounted = true,
+        }
+        for t in [l.from, l.to].into_iter().flatten() {
+            self.from = Some(self.from.map_or(t, |f| f.min(t)));
+            self.to = Some(self.to.map_or(t, |x| x.max(t)));
+        }
+        for s in [l.first_seq, l.last_seq].into_iter().flatten() {
+            self.first_seq = Some(self.first_seq.map_or(s, |f| f.min(s)));
+            self.last_seq = Some(self.last_seq.map_or(s, |x| x.max(s)));
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.count > 0 || self.uncounted
     }
 }
 
@@ -823,12 +848,12 @@ impl Board {
             }
             return;
         }
-        let keys: Vec<DevKey> = self.devs.iter().filter(|(_, d)| d.lost.count > 0).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<DevKey> = self.devs.iter().filter(|(_, d)| d.lost.any()).map(|(k, _)| k.clone()).collect();
         for key in keys {
             let times = self.times(&key, 0, now, self.open_id());
             let d = self.devs.get_mut(&key).expect("on the board");
             let l = std::mem::take(&mut d.lost);
-            let data = RecordsLostData { count: Some(l.count), from: l.from, to: l.to, first_seq: l.first_seq, last_seq: l.last_seq };
+            let data = RecordsLostData { count: (!l.uncounted).then_some(l.count), from: l.from, to: l.to, first_seq: l.first_seq, last_seq: l.last_seq };
             let seq = d.next_seq;
             d.next_seq += 1;
             let row = Row {
@@ -1135,7 +1160,17 @@ impl Board {
                     // The values after the gap need full rows.
                     self.history_lost(key, r.times.t_exp, Some(r.seq));
                 } else {
-                    self.devs.get_mut(key).expect("on the board").lost.add(1, r.times.t_exp, Some(r.seq));
+                    let lost = &mut self.devs.get_mut(key).expect("on the board").lost;
+                    lost.add(1, r.times.t_exp, Some(r.seq));
+                    // A lost `records_lost` event: what it reported is
+                    // reported again.
+                    if let RowBody::Event { source, event, data } = &r.body {
+                        if source == SOURCE_DATALOGGER && event == crate::RECORDS_LOST {
+                            if let Ok(l) = serde_json::from_value::<RecordsLostData>(data.clone()) {
+                                lost.add_reported(&l);
+                            }
+                        }
+                    }
                 }
             }
         }

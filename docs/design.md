@@ -1770,7 +1770,7 @@ the failed commit get its error, and a device holding behind it goes on.
 | WAL checkpoint (`PASSIVE`) | after the first periodic commit past each 15 min; at the end of the datalogger's stop | `DEFAULT_WAL_CHECKPOINT_INTERVAL` |
 | WAL checkpoint (`TRUNCATE`): empties the WAL file | `close_experiment` (the end of an experiment; a reader in the way is logged, not an error) | |
 | WAL alert (an error in the datalogger's log, once until it clears) | more than 64 MiB of WAL still in use after a checkpoint | `WAL_ALERT_BYTES` |
-| A failed commit | never tried again: its events and history rows are lost (a `records_lost` event in the device's next commit), its state goes with the next commit | |
+| A failed commit | never tried again: its events and history rows are lost (a `records_lost` event in the device's next commit; if that commit fails too, the event's losses go into the one after it, so every gap stays marked), its state goes with the next commit | |
 
 A commit appends the transaction to the WAL without an fsync.
 `wal_checkpoint(PASSIVE)` fsyncs the WAL, copies the committed pages into
