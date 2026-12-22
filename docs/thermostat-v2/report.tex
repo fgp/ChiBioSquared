@@ -346,6 +346,8 @@ The whole loop in the simulator: OD script, chemostat, turbidostat, thermostat, 
 the zigzag rows a zigzag. A culture doubling in \SI{20}{min}, the device-like pump
 ($\kappa = 0.26$, scatter and drift), medium at \SI{29}{\celsius}, IR noise
 \SI{0.12}{\celsius}, heater lag \SI{40}{s}, chemostat cycle \SI{1}{min}, ramp $N = 4$.
+The pump delivers \SI{1.05}{ml/s} against the assumed 4, as measured on the device; that
+turns out to matter a great deal for the zigzag rows, and is taken apart below.
 Three seeds of \SI{4}{h} each, measured from the second hour on; 1-minute means of the
 temperature, in \si{\celsius}. ``Per train'' is the worst deviation of a single dose
 train (a run of minutes with dosing, plus the two after it), averaged over trains: loops
@@ -419,25 +421,44 @@ planning & Kalman (\SI{10}{s})  & \textbf{7.8} & 7.0 & \textbf{47\,\%} & 28 & 0\
 \end{center}
 
 The phase lengths are taken from the set-point the zigzag gives the turbidostat (above
-the band: growing), not from whether the pump ran in a given minute.
-
-\emph{A legacy dilution takes \SIrange{35}{46}{min}; the planned loop's takes
-\SIrange{8}{9}{min}.} The band is only $\pm 0.04$ wide, so at this growth rate a
-dilution that doses at the pump's limit is over in about five minutes. The legacy
-turbidostat does not: its proportional term shrinks with the error, so it approaches the
-bottom of the band asymptotically and the phase ends only when a reading finally falls
-through it. The Kalman turbidostat corrects over a fixed horizon instead --- it knows
-$\kappa$, so it can work out the dose that arrives at the set-point rather than feeling
-its way --- and it gets there in a few cycles. The thermostat makes no difference to
-this: all four legacy-zigzag rows sit at \SIrange{35}{46}{min}, as they should, since the
+the band: growing), not from whether the pump ran in a given minute. The thermostat makes
+no difference to them, as it should not: all four legacy-zigzag rows agree, and the
 thermostat does not touch the medium.
 
-The consequence is that the zigzag's purpose is served four times better: the growth
-phase, which is the only part that identifies the growth rate, is 44--47\,\% of the run
-instead of 17--20\,\%. The cost is that the loop dilutes two and a half times as often
-(24--28 trains against 10--11), which is the whole of the planned loop's worse whole-run
-rms at \SI{30}{s}: per train it matches the plain Kalman thermostat (0.22 against 0.21)
-and at \SI{10}{s} beats it (0.13 against 0.15).
+\emph{The legacy figure is not a property of its controller. It is the pump.} The
+turbidostat counts the medium it still owes in \emph{nominal} millilitres
+(\texttt{pump1\_pending}, section~\ref{sec:ramp}), so a pump that delivers a quarter of
+what is asked makes it believe it has dosed four times what it has; only the slow
+integral, with a gain of 0.01 per run, removes that bias. The runs above use the device's
+measured flow, \SI{1.05}{ml/s} against the assumed 4 ($\kappa = 0.26$). Varying only that:
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+pump delivers & legacy dilution & planning dilution & legacy asks for\\
+\midrule
+\SI{4.0}{ml/s}, as assumed ($\kappa = 1$) & \SI{5.3}{min} & \SI{8.0}{min} & 34\,\%\\
+\SI{3.0}{ml/s} & \SI{10.5}{min} & \SI{7.1}{min} & 35\,\%\\
+\SI{2.0}{ml/s} & \SI{19.5}{min} & \SI{6.8}{min} & 32\,\%\\
+\SI{1.05}{ml/s}, as measured & \SI{40.8}{min} & \SI{7.7}{min} & 46\,\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With a calibrated pump a legacy dilution takes \SI{5.3}{min} --- about what the band and
+the growth rate say it should, and \emph{faster} than the planned loop. The legacy
+controller is not slow; it is open-loop about how much a millilitre is worth, and it
+degrades in proportion. The planned loop is flat across the whole range
+(\SIrange{6.8}{8.0}{min}) because its filter estimates $\kappa$ and asks for more when the
+pump gives less: 23\,\% of the dose limit at $\kappa = 1$, 79\,\% at $\kappa = 0.26$.
+
+\emph{So the comparison above is a comparison at one calibration}, and at a bad one. What
+it shows is not that planning shortens a dilution but that it makes the length
+independent of the pump --- and, through that, how much of the zigzag is spent growing:
+44--47\,\% against 17--20\,\% at the measured flow, but about 36\,\% for both at
+$\kappa = 1$. Whether \SI{1.05}{ml/s} is representative rests on a single device
+experiment (section~\ref{sec:next}), and it is the figure most worth measuring properly
+before any of this is believed.
 
 \paragraph{Retractions.} The planning zigzag retracted \emph{no} announced switch in any
 of the runs above, at either period. The test is strict by construction --- a reading must
@@ -816,6 +837,7 @@ typical $\uss$). The filter keeps predicting meanwhile.
 \end{itemize}
 
 \section{Limitations and next steps}
+\label{sec:next}
 \begin{itemize}
 \item \textbf{Not run on hardware.} A device test would first check the cold start
   (lag learning) and then a dosing train, under the heater rules: target

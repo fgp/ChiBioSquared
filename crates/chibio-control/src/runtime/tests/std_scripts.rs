@@ -1294,6 +1294,58 @@ fn filter_robustness() {
     }
 }
 
+/// How long a dilution phase takes, against how well the medium pump is calibrated.
+/// The turbidostat counts the medium it still owes in nominal ml, so a pump that
+/// delivers a quarter of nominal makes it believe it has dosed four times what it has.
+/// `cargo test --release -p chibio-control --lib -- dilution_against_calibration --ignored --nocapture`
+#[test]
+#[ignore]
+fn dilution_against_calibration() {
+    let h = 3600.0;
+    let steady = |_: f64| 0.5;
+    for (what, flow) in [("as assumed (4.0 ml/s)", 4.0f64), ("3/4", 3.0), ("half", 2.0), ("as the device (1.05)", 1.05)] {
+        let phys = PhysicsParams {
+            mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0,
+            pump_flow_ml_s: [flow, flow, 4.0, 4.0],
+            ..dosing_physics(40.0)
+        };
+        for (zig_name, zig, turbi) in [("legacy", ZIGZAG, TURBIDOSTAT), ("planning", KF_ZIGZAG, KF_TURBIDOSTAT)] {
+            let plan = if std::ptr::eq(turbi, TURBIDOSTAT) { 0 } else { 3 };
+            let (mut dil, mut grow, mut rates) = (Vec::new(), Vec::new(), Vec::new());
+            for seed in [21u64, 22, 23] {
+                let rows = loop_run_zig(Some(zig), THERMOSTAT, turbi, plan, 4, phys.clone(), seed, 0.3, &steady, 4.0 * h);
+                let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
+                let growing: Vec<bool> = late.iter().map(|r| r.od_target > 0.54).collect();
+                let secs = if late.len() > 1 { late[1].t - late[0].t } else { 10.0 };
+                let mut j = 0;
+                while j < growing.len() {
+                    let (at, k) = (growing[j], j);
+                    while j < growing.len() && growing[j] == at {
+                        j += 1;
+                    }
+                    let len = (j - k) as f64 * secs / 60.0;
+                    if k > 0 && j < growing.len() {
+                        if at {
+                            grow.push(len)
+                        } else {
+                            dil.push(len);
+                            // What it actually asked for while diluting, as a share of
+                            // the limit: a controller that is fooled asks for less.
+                            let want: f64 = late[k..j].iter().map(|r| r.rate).sum::<f64>() / (j - k) as f64;
+                            rates.push(want / 5.0);
+                        }
+                    }
+                }
+            }
+            let mean = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+            eprintln!(
+                "pump {what} / {zig_name} zigzag: dilution {:.1} min ({} of them), growth {:.1} min; asked for {:.0}% of the dose limit while diluting",
+                mean(&dil), dil.len(), mean(&grow), 100.0 * mean(&rates)
+            );
+        }
+    }
+}
+
 /// The comparison the report is built on: the loop as it stands, the two steps towards
 /// the Kalman thermostat, and the whole planned system; each at the legacy control
 /// period and at 10 s; each in steady operation and while zigzagging.
