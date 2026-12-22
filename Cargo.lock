@@ -335,6 +335,7 @@ dependencies = [
  "chibio-script",
  "chibio-store-read",
  "clap",
+ "flate2",
  "futures",
  "libc",
  "rusqlite",
@@ -345,6 +346,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -440,7 +442,6 @@ dependencies = [
  "chibio-datalogger",
  "chibio-manager",
  "clap",
- "flate2",
  "futures",
  "serde",
  "serde_json",
@@ -461,11 +462,13 @@ dependencies = [
  "chibio-cq",
  "chibio-hal",
  "chibio-manager",
+ "chibio-script",
  "clap",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
+ "zip",
 ]
 
 [[package]]
