@@ -161,7 +161,8 @@ function systemView() {
     watchdog: { ...(s['hal/watchdog'] || {}), kicks: counters.watchdog_kicks },
     slots,
   } : null;
-  const reactorsList = Object.entries(s).filter(([k]) => k.startsWith('system/reactor/')).map(([, v]) => v);
+  // A null `system/reactor/<id>` is no reactor.
+  const reactorsList = Object.entries(s).filter(([k, v]) => k.startsWith('system/reactor/') && v != null).map(([, v]) => v);
   return {
     hal,
     hal_process: s['system/process/hal'] ?? null,
@@ -189,7 +190,7 @@ function alertsOf(keys) {
 function publish(changedDevices) {
   const rs = { ...reactors.value };
   const ids = new Set([...Object.keys(devices),
-    ...Object.keys(system).filter((k) => k.startsWith('system/reactor/')).map((k) => k.slice(15))]);
+    ...Object.keys(system).filter((k) => k.startsWith('system/reactor/') && system[k].value != null).map((k) => k.slice(15))]);
   for (const id of Object.keys(rs)) if (!ids.has(id)) delete rs[id];
   for (const id of ids) if (changedDevices === null || changedDevices.has(id) || !rs[id]) rs[id] = reactorOf(id);
   reactors.value = rs;
