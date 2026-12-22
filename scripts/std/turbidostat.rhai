@@ -9,10 +9,6 @@ needs(["chemostat", "od"]);
 own(["chemostat.pump1_rate", "chemostat.pump2_rate", "chemostat.pump1_plan"]);
 declare_variable("target", #{ direction: "bidirectional", defaultvalue: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
 declare_variable("volume", #{ direction: "input", defaultvalue: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
-// At most 5 ml (legacy: 4.8): against overflows when the OD is wrong.
-declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
-                        description: "the most medium pumped per cycle" });
-
 state.last_od = 0.0;
 state.last_time = -1.0;                  // none yet
 state.integral1 = 0.0;
@@ -56,7 +52,7 @@ fn handle_regulate(info) {
         // The OD once the medium the chemostat's ramp still owes is in (nominal volumes,
         // as everywhere here).
         let ahead = value * (-chemostat.pump1_pending / turbidostat.volume).exp();
-        rate = clamp(regulate(value, ahead, value - state.last_od, dt) * full, 0.0, turbidostat.dose_limit / chemostat.cycle);
+        rate = clamp(regulate(value, ahead, value - state.last_od, dt) * full, 0.0, chemostat.dose_limit / chemostat.cycle);
     }
     state.last_od = value;
     state.last_time = now();

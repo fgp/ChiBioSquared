@@ -13,7 +13,7 @@
 // here assumes it is right: kappa is the factor between it and the pump's real flow, and
 // the implied real flow (`turbidostat.flow` = kappa * chemostat.flow) is published for
 // whoever is willing to act on it, held inside the plausible range `chemostat.flow_min`
-// to `flow_max` however far the filter wanders; `dose_limit` is read as real ml through
+// to `flow_max` however far the filter wanders; `chemostat.dose_limit` is read as real ml through
 // the same bounded kappa. Note what this cannot do: at steady state a dilution and a
 // growth rate that cancel are indistinguishable, so kappa and mu are degenerate there
 // and only the prior holds kappa in place. A dilution phase (the zigzag's) is what
@@ -41,9 +41,6 @@ own(["chemostat.pump1_rate", "chemostat.pump2_rate", "chemostat.pump1_plan"]);
 
 declare_variable("target", #{ direction: "bidirectional", defaultvalue: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
 declare_variable("volume", #{ direction: "input", defaultvalue: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
-declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
-                        description: "the most medium a cycle may bring in, as real ml. It is the vial's spare headroom, not a control setting: what a dilution normally doses is set by how fast the zigzag walks its set-point down. It matters whenever the medium can go in without the waste leaving first" });
-
 declare_variable("horizon", #{ direction: "input", defaultvalue: 3.0, min: 1.0, max: 20.0, unit: "cycles", label: "Correction horizon", group: "Regulation", precision: 1,
                         description: "an OD off the target is brought back over this many cycles" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 3, min: 0, max: 10, label: "Planned cycles", group: "Regulation",
@@ -65,6 +62,8 @@ declare_variable("flow_factor", #{ defaultvalue: 1.0, record: true, label: "Pump
                         description: "the medium really delivered per nominal ml" });
 declare_variable("flow", #{ defaultvalue: 0.0, unit: "ml/s", record: true, label: "Pump flow (estimated)", group: "Pumps", precision: 3,
                         description: "the medium pump's real flow implied by the estimate: kappa times chemostat.flow" });
+declare_variable("flow_learning", #{ defaultvalue: false, record: true, label: "Flow identifiable", group: "Regulation",
+                        description: "whether this cycle's dilution says anything about the pump's real flow: it does only where the dilution rate changes" });
 declare_variable("flow_var", #{ defaultvalue: 0.0, record: true, label: "Pump flow, variance", group: "Pumps", precision: 4,
                         description: "the filter's variance of kappa, as a fraction of the estimate squared: how far it is to be trusted" });
 declare_variable("od_estimate", #{ defaultvalue: 0.0, unit: "OD", record: true, label: "OD (estimated)", group: "Regulation", plot: "OD", precision: 3 });
@@ -73,6 +72,9 @@ declare_variable("od_estimate", #{ defaultvalue: 0.0, unit: "OD", record: true, 
 const SIG_OD = 0.023;         // OD reading noise (OD units at the target; relative below).
                               // The device's one-step sd, docs/measurements/flowrate.tex.
 const Q_MU = 0.0004;          // random walk of mu per cycle ((1/h)^2)
+// How far this cycle's dilution rate must differ from the recent one before the reading
+// says anything about kappa, as a fraction of the recent rate.
+const VV_FRAC = 0.3;
 const Q_KAPPA_REL = 0.02;     // random walk of kappa per cycle, as a fraction of it: a
                               // walk of fixed size would be a different thing at
                               // kappa = 0.26 than at kappa = 1
@@ -119,6 +121,7 @@ fn handle_od(info, value) {
 }
 
 state.od = 0.0;
+state.vv_rate = 0.0;          // the recent dilution rate (of the vial, per minute)
 
 fn handle_regulate(info) {
     release("chemostat.settled");
@@ -134,8 +137,20 @@ fn handle_regulate(info) {
     if persist.x.len() == 0 {
         start_filter(value);
     } else {
-        predict(dt, v);
-        update(value);
+        // Is kappa identifiable from this reading? What a cycle observes of (mu, kappa)
+        // is the one direction (dt, -v/V): a second, independent direction only comes
+        // from a cycle whose dilution rate differs from the last ones. Hold the dilution
+        // rate steady -- which is what a reactor at its target does -- and a growth rate
+        // and a dilution that cancel look identical for ever. So kappa is learnt where
+        // the dilution rate changes, which in practice is a zigzag's dilution leg, and
+        // held fixed everywhere else.
+        let vv = v / turbidostat.volume;
+        let rate = if dt > 0.0 { vv * 60.0 / dt } else { 0.0 };
+        let learning = (rate - state.vv_rate).abs() > VV_FRAC * max(state.vv_rate, 1.0e-4);
+        state.vv_rate = 0.7 * state.vv_rate + 0.3 * rate;
+        turbidostat.flow_learning = learning;
+        predict(dt, v, learning);
+        update(value, learning);
     }
     publish();
 
@@ -146,12 +161,12 @@ fn handle_regulate(info) {
     let corr = err * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle);
     // What a cycle normally doses is settled elsewhere: by the set-point it is asked to
     // track, which the planning zigzag walks down at the rate it wants the dilution to
-    // take. `dose_limit` is the vial's spare headroom, and it binds only when something
+    // take. `chemostat.dose_limit` is the vial's spare headroom, and it binds only when something
     // asks for more than that at once. It is real ml, so the nominal request it allows is
     // that over kappa, with kappa held inside the pump's plausible flow range however far
     // the filter has wandered: a small kappa would otherwise raise the cap without bound.
     let k = clamp(x[2], chemostat.flow_min / persist.flow_used, chemostat.flow_max / persist.flow_used);
-    let cap = turbidostat.dose_limit / (k * chemostat.cycle);
+    let cap = chemostat.dose_limit / (k * chemostat.cycle);
     let rate = clamp(hold_rate + corr, 0.0, cap);
 
     // The plan: the same law applied to the estimate rolled forward, with the rate just
@@ -215,7 +230,7 @@ fn start_filter(value) {
 }
 
 // l -> l + mu dt/3600 - kappa v / V; mu and kappa unchanged.
-fn predict(dt, v) {
+fn predict(dt, v, learning) {
     let x = persist.x;
     let vv = v / turbidostat.volume;
     x[0] += x[1] * dt / 3600.0 - x[2] * vv;
@@ -224,12 +239,12 @@ fn predict(dt, v) {
     let a = dt / 3600.0;
     let p = persist.p;
     let f = [[1.0, a, -vv], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    persist.p = add_q(mul(mul(f, p), transpose(f)), dt / (60.0 * chemostat.cycle));
+    persist.p = add_q(mul(mul(f, p), transpose(f)), dt / (60.0 * chemostat.cycle), learning);
 }
 
 // A reading of the OD: h(x) = exp(l), measured with a noise of SIG_OD at the target and
 // proportional above it (the OD curve's error grows with the reading).
-fn update(value) {
+fn update(value, learning) {
     let x = persist.x;
     let p = persist.p;
     let od_hat = x[0].exp();
@@ -237,7 +252,9 @@ fn update(value) {
     let r = sig * sig;
     // H = [od_hat, 0, 0]
     let s = p[0][0] * od_hat * od_hat + r;
-    let k = [p[0][0] * od_hat / s, p[1][0] * od_hat / s, p[2][0] * od_hat / s];
+    // Kappa is only moved by a reading that can see it. Held fixed otherwise, the
+    // residual goes to the OD and the growth rate, which the reading does see.
+    let k = [p[0][0] * od_hat / s, p[1][0] * od_hat / s, if learning { p[2][0] * od_hat / s } else { 0.0 }];
     let nu = value - od_hat;
     x[0] += k[0] * nu;
     x[1] = clamp(x[1] + k[1] * nu, 0.0, MU_MAX);
@@ -286,11 +303,16 @@ fn rebase_kappa() {
     persist.flow_used = f;
 }
 
-fn add_q(p, cycles) {
+fn add_q(p, cycles, learning) {
     p[0][0] += Q_L * cycles;
     p[1][1] += Q_MU * cycles;
-    let q = Q_KAPPA_REL * persist.x[2];
-    p[2][2] += q * q * cycles;
+    // Only while kappa is being learnt. A random walk on a state the readings cannot see
+    // is a licence to wander: the growth rate would drift to cancel it and both would run
+    // away, each explaining the other.
+    if learning {
+        let q = Q_KAPPA_REL * persist.x[2];
+        p[2][2] += q * q * cycles;
+    }
     p
 }
 

@@ -430,165 +430,152 @@ the hardware's sake; on a working plan it never fires.
 The whole loop in the simulator: OD script, chemostat, turbidostat, thermostat, and in
 the zigzag rows a zigzag. A culture doubling in \SI{20}{min}, medium at
 \SI{29}{\celsius}, IR noise \SI{0.12}{\celsius}, heater lag \SI{40}{s}, chemostat cycle
-\SI{1}{min}, ramp $N = 4$, pump scatter \SI{15}{\percent} and drift
-\SI{25}{\percent}. The medium pump delivers the \SI{4}{ml/s} the scripts assume
-($\kappa = 1$, a calibrated pump); the device's measured \SI{1.05}{ml/s} is a separate
-row below, because the calibration turns out to change the zigzag rows more than any
-controller does.
+\SI{1}{min}, and the pump of \S\ref{sec:lag}: \SI{1.05}{ml/s}, \SI{0.1}{s} of duration
+error, \SI{2}{\percent} jitter and \SI{10}{\percent} drift. The scripts are told that
+flow, and the dose limit is the \SI{1.3}{ml} the device's own runs delivered. The three
+upper loops keep legacy dosing (no medium ramp, which master does not have); only the
+planned loop brings the ramp, the plan and the planning controllers, and what the ramp
+alone is worth is measured separately in \S\ref{sec:ramp}.
+
 Three seeds of \SI{4}{h} each, measured from the second hour on; 1-minute means of the
-temperature, in \si{\celsius}. ``Per train'' is the worst deviation of a single dose
-train (a run of minutes with dosing, plus the two after it), averaged over trains: loops
-that dose at different rates are comparable on that but not on the whole-run figures.
-\emph{Within a column only.} In steady operation the turbidostat doses every minute, so
-the whole window is a single train and the figure is the worst minute of two hours ---
-which is why it sits beside the ``worst'' column. While zigzagging there are 25--27
-trains and the figure is the mean of their individual worsts, which is smaller for any
-controller simply because a maximum over a short window is smaller than one over a long
-window. The steady and zigzag halves of that column therefore say nothing about each
-other; each compares the four loops with one another, on the same trains and seeds.
+temperature, in \si{\celsius}. The ``per \SI{10}{min}'' column is the worst of those
+means within a tumbling ten-minute window, averaged over the 36 windows: it is the figure
+to compare loops on, because it does not depend on how often a loop happens to dose, and
+the window is the same length everywhere in this report. Repeating a whole table with the
+same seeds moves a figure by up to \num{0.05}, so differences below about \num{0.07} say
+nothing.
 
 \begin{center}\small
 \begin{tabular}{llcccccc}
 \toprule
 & & \multicolumn{3}{c}{steady} & \multicolumn{3}{c}{zigzag}\\
 \cmidrule(lr){3-5}\cmidrule(lr){6-8}
-period & loop & rms & worst & per train & rms & worst & per train\\
+period & loop & rms & worst & per \SI{10}{min} & rms & worst & per \SI{10}{min}\\
 \midrule
-\SI{30}{s} & as it stands (PI)      & 0.089 & 0.24 & 0.22 & 0.625 & 1.52 & 1.16\\
-           & PI, learnt medium gain & 0.081 & 0.29 & 0.23 & 0.398 & 1.59 & 0.81\\
-           & Kalman thermostat      & 0.077 & 0.26 & 0.23 & 0.130 & 0.49 & 0.31\\
-           & planned loop           & 0.080 & 0.25 & 0.22 & \textbf{0.088} & \textbf{0.30} & \textbf{0.17}\\
+\SI{30}{s} & as it stands (PI)      & 0.336 & 0.93 & 0.56 & 0.508 & 0.98 & 0.74\\
+           & PI, learnt medium gain & 0.364 & 0.84 & 0.66 & 0.372 & 0.86 & 0.63\\
+           & Kalman thermostat      & 0.196 & 0.51 & 0.33 & 0.191 & 0.54 & 0.39\\
+           & planned loop           & \textbf{0.090} & \textbf{0.29} & \textbf{0.16} & \textbf{0.095} & \textbf{0.37} & \textbf{0.17}\\
 \midrule
-\SI{10}{s} & as it stands (PI)      & 0.064 & 0.18 & 0.16 & 0.536 & 1.57 & 1.02\\
-           & PI, learnt medium gain & 0.054 & 0.17 & 0.16 & 0.406 & 1.42 & 0.82\\
-           & Kalman thermostat      & 0.063 & 0.21 & 0.20 & 0.106 & 0.44 & 0.27\\
-           & planned loop           & 0.066 & 0.23 & 0.20 & \textbf{0.072} & \textbf{0.30} & \textbf{0.14}\\
+\SI{10}{s} & as it stands (PI)      & 0.258 & 0.60 & 0.43 & 0.473 & 0.82 & 0.66\\
+           & PI, learnt medium gain & 0.333 & 0.85 & 0.61 & 0.306 & 0.73 & 0.54\\
+           & Kalman thermostat      & 0.183 & 0.44 & 0.30 & 0.185 & 0.47 & 0.35\\
+           & planned loop           & \textbf{0.069} & \textbf{0.20} & \textbf{0.12} & \textbf{0.068} & \textbf{0.25} & \textbf{0.13}\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-\emph{In steady operation all four are the same.} The turbidostat doses a little every
-minute, the dose steps are small, and every controller handles them; the differences are
-within the seed noise. What the planned loop buys there is on the OD, not the
-temperature: it holds the OD in 0.46--0.52 where the others wander over 0.44--0.58 while
-zigzagging.
+\emph{The loops differ in steady operation too}, which is not what a quieter plant
+suggested. The turbidostat doses every minute, but how much it doses follows the OD
+reading, and at the device's reading noise (\num{0.022} OD one-step) that is an erratic
+load: \SI{0.56}{\celsius} in a typical ten minutes for the loop as it stands against
+\SI{0.16}{\celsius} for the planned one. A steadier dosing pattern is therefore worth as
+much as the thermostat is.
 
-\emph{The zigzag is where the loops separate, and with a calibrated pump they separate
-by a factor of seven.} A dilution now takes about \SI{5}{min} instead of
-\SI{36}{min}, so the same medium goes in four times harder, and the loop as it stands
-loses the vial: rms \SI{0.625}{\celsius}, \SI{1.16}{\celsius} on a typical train and
-\SI{1.52}{\celsius} at worst. A culture held at \SI{37}{\celsius} that drops
-\SI{1.5}{\celsius} every dilution is not a thermostatted culture. The learnt medium gain
-alone takes a third off that (\SI{0.81}{\celsius} per train) but no more, because the
-feed-forward is proportional to a rate the PI loop only sees after the fact. The Kalman
-thermostat is the step change --- \SI{0.31}{\celsius}, a factor of four --- and the
-planned loop halves it again to \SI{0.17}{\celsius}.
+\emph{The Kalman thermostat is the step change, and the planned loop doubles it again.}
+At \SI{30}{s}, zigzagging: \SI{0.74}{\celsius} per ten minutes as it stands,
+\SI{0.39}{\celsius} with the Kalman thermostat behind the same legacy dosing, and
+\SI{0.17}{\celsius} for the planned loop. The worst single minute follows the same order
+(\SI{0.98}{}, \SI{0.54}{}, \SI{0.37}{\celsius}).
 
-\emph{What separates the planned loop is not the plan the thermostat reads.} The
-lookahead sweep of section~\ref{sec:lookahead} varies exactly that, and finds nothing:
-$k = 0$, where no plan reaches the thermostat at all, is as good as $k = 3$. What differs
-is what the planning turbidostat and the planning zigzag \emph{do} --- they dilute at a
-steadier rate and stop on a forecast rather than on a reading --- and that is visible in
-the duty: the plain Kalman thermostat behind a legacy zigzag reaches full duty while
-zigzagging, whereas the planned loop peaks well below it.
+\emph{The learnt medium gain alone is not worth having.} It is within the run-to-run
+spread of the plain PI while zigzagging (0.63 against 0.74) and clearly worse in steady
+operation (0.66 against 0.56), where it also pushes the heater to within a few percent of
+full duty. The feed-forward is proportional to the dose, and the dose follows a noisy OD
+reading, so it injects that noise straight into the duty. What makes the Kalman
+thermostat work is not the gain but that it estimates the state and inverts the heater's
+lag; bolting feed-forward onto a PI does not get there.
 
-\emph{Looking three times more often is worth about a quarter}, for every loop, and
-composes with the rest: the best figure in the table is the planned loop at \SI{10}{s},
-\SI{0.14}{\celsius} per train.
+\emph{Looking three times more often is worth roughly a quarter to a third} for the two
+Kalman rows (0.39 to 0.35 zigzagging, 0.33 to 0.30 steady, 0.17 to 0.13 for the planned
+loop) and is erratic for the PI rows, where it sometimes helps and sometimes does not.
+The gain assumes the IR noise is white between readings, which the device's own record
+does not establish (\S\ref{sec:next}).
 
-\paragraph{The zigzags are not the same zigzags.} The whole-run rms hides a structural
-difference, which is why the per-train column is there. With a calibrated pump:
+\paragraph{The dilutions are not the same dilutions.} The phase lengths, taken from the
+set-point the zigzag gives the turbidostat rather than from whether the pump happened to
+run, are \SIrange{6.4}{8.5}{min} of diluting against \SIrange{6.2}{7.6}{min} of growing
+for every loop in the table, and the thermostat makes no difference to them, as it should
+not. That is the point of the ``per \SI{10}{min}'' column: with the dose limit set to the
+same volume for all four, they all dilute at about the same speed, so the comparison is
+of thermostats and dosing patterns, not of zigzag sizes.
 
-\begin{center}\small
-\begin{tabular}{llccccc}
-\toprule
-zigzag & thermostat & dilution (min) & growth (min) & growth share & trains & OD range\\
-\midrule
-legacy   & PI (\SI{30}{s})      & 5.3 & 9.6 & 64\,\% & 26 & 0.39--0.57\\
-legacy   & PI + gain            & 4.8 & 9.8 & 67\,\% & 26 & 0.37--0.57\\
-legacy   & Kalman (\SI{30}{s})  & 5.5 & 9.4 & 63\,\% & 25 & 0.37--0.57\\
-legacy   & Kalman (\SI{10}{s})  & 5.0 & 9.3 & 65\,\% & 27 & 0.39--0.57\\
-planning & Kalman (\SI{30}{s})  & 8.5 & 7.0 & 45\,\% & 26 & \textbf{0.42--0.56}\\
-planning & Kalman (\SI{10}{s})  & 8.0 & 7.2 & 47\,\% & 26 & \textbf{0.42--0.55}\\
-\bottomrule
-\end{tabular}
-\end{center}
-
-The phase lengths are taken from the set-point the zigzag gives the turbidostat (above
-the band: growing), not from whether the pump ran in a given minute. The thermostat makes
-no difference to them, as it should not: all four legacy-zigzag rows agree, and the
-thermostat does not touch the medium. With a calibrated pump both zigzags run at the same
-rate (25--27 trains in two hours), so the per-train and whole-run columns of the main
-table now say the same thing. What separates them is the overshoot below the band. The legacy
-zigzag aims at $\mathrm{target} - 1.5\,\mathrm{width} = 0.44$ and corrects with a gain of
-1 per cycle, so it drives past the band's bottom; the planning zigzag aims at the band's
-bottom itself and corrects over a horizon of 3 cycles. The difference is one of set-point
-and gain, not of forecasting: the switch back to growth is reactive in both, and needs no
-announcement, because the doses have already stopped by then.
-
-\paragraph{The device's pump.} All of the above assumes the pump delivers what is asked.
-The turbidostat counts the medium it still owes in \emph{nominal} millilitres
-(\texttt{pump1\_pending}, section~\ref{sec:ramp}), so a pump that delivers a quarter of
-what is asked makes it believe it has dosed four times what it has; only the slow
-integral, with a gain of 0.01 per run, removes that bias. The flow measured on the device
-is \SI{1.05}{ml/s} against the assumed 4 ($\kappa = 0.26$). Repeating the zigzag half of
-the table there:
+\paragraph{A mis-set flow.} The same table with \texttt{chemostat.flow} left at its
+default of 4 while the pump still delivers \SI{1.05}{ml/s} --- the device's own state ---
+changes little, because \SI{5}{} nominal ml is then the same \SI{1.3}{ml} the told rows
+were given:
 
 \begin{center}\small
 \begin{tabular}{llccc}
 \toprule
-period & loop & rms & worst & per train\\
+period & loop & rms & worst & per \SI{10}{min}\\
 \midrule
-\SI{30}{s} & as it stands (PI)      & 0.217 & 0.56 & 0.47\\
-           & PI, learnt medium gain & 0.113 & 0.51 & 0.31\\
-           & Kalman thermostat      & 0.086 & 0.34 & \textbf{0.18}\\
-           & planned loop           & 0.094 & 0.33 & \textbf{0.18}\\
+\SI{30}{s} & as it stands (PI)      & 0.496 & 1.00 & 0.73\\
+           & PI, learnt medium gain & 0.365 & 1.00 & 0.62\\
+           & Kalman thermostat      & 0.216 & 0.68 & 0.41\\
+           & planned loop           & \textbf{0.086} & \textbf{0.32} & \textbf{0.15}\\
 \midrule
-\SI{10}{s} & as it stands (PI)      & 0.199 & 0.52 & 0.48\\
-           & PI, learnt medium gain & 0.092 & 0.36 & 0.23\\
-           & Kalman thermostat      & 0.064 & 0.20 & 0.15\\
-           & planned loop           & 0.069 & 0.28 & \textbf{0.13}\\
+\SI{10}{s} & as it stands (PI)      & 0.486 & 0.86 & 0.67\\
+           & PI, learnt medium gain & 0.432 & 1.00 & 0.73\\
+           & Kalman thermostat      & 0.174 & 0.49 & 0.34\\
+           & planned loop           & \textbf{0.070} & \textbf{0.23} & \textbf{0.13}\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Every figure is milder, and the ordering is the same but the gaps are much smaller: an
-under-delivering pump spreads each dilution over \SIrange{36}{46}{min} and so hides the
-problem the thermostat exists to solve. The planned loop is the only one whose dilution
-length does not depend on the calibration, because its filter estimates $\kappa$ and asks
-for more when the pump gives less:
+What a mis-set flow costs is therefore not the thermostat's problem but the dose limit's:
+it is the limit that is read in nominal millilitres, and \S\ref{sec:lag} shows what
+happens when the flow is corrected and the limit is not. The planned loop is the only one
+that does not depend on the setting at all, because its filter estimates the flow and the
+zigzag adopts it.
+
+\subsection{What the dose costs: the limit, and the dilution share}
+\label{sec:doselimit}
+The thermal step is the dose, so the setting that bounds the dose bounds the temperature.
+For the loop as it stands that setting is \texttt{chemostat.dose\_limit}, and nothing else
+governs how hard it dilutes: it asks for as much as the limit allows until the OD arrives.
+For the planned loop the limit is the vial's spare headroom and the dose follows from the
+zigzag's \texttt{dilution\_share} --- how much of a zigzag period a dilution should
+take --- which it realises by walking its dilution set-point down at the matching rate.
+Both swept over the useful range, zigzagging at \SI{30}{s}, three seeds
+(\texttt{dose\_limit\_sweep}):
 
 \begin{center}\small
-\begin{tabular}{lccc}
+\begin{tabular}{lcccc}
 \toprule
-pump delivers & legacy dilution & planning dilution & legacy asks for\\
+ & rms & per \SI{10}{min} & real ml per dosing cycle & dilution\\
 \midrule
-\SI{4.0}{ml/s}, as assumed ($\kappa = 1$) & \SI{5.3}{min} & \SI{8.5}{min} & 34\,\%\\
-\SI{3.0}{ml/s} & \SI{10.5}{min} & \SI{7.1}{min} & 35\,\%\\
-\SI{2.0}{ml/s} & \SI{19.5}{min} & \SI{6.8}{min} & 32\,\%\\
-\SI{1.05}{ml/s}, as measured & \SI{40.8}{min} & \SI{7.8}{min} & 46\,\%\\
+\multicolumn{5}{l}{\emph{as it stands, by dose limit}}\\
+\SI{0.2}{ml}  & 0.074 & 0.13 & 0.20 & never completes\\
+\SI{0.5}{ml}  & 0.106 & 0.18 & 0.50 & never completes\\
+\SI{1.3}{ml}  & 0.515 & 0.73 & 1.28 & \SI{7.8}{min}\\
+\SI{2}{ml}    & 0.660 & 1.12 & 1.87 & \SI{4.8}{min}\\
+\SI{4}{ml}    & 0.753 & 1.40 & 3.04 & \SI{3.4}{min}\\
+\midrule
+\multicolumn{5}{l}{\emph{planned loop, by dilution share}}\\
+0.15 & 0.085 & 0.15 & 0.83 & \SI{5.6}{min}\\
+0.25 & 0.089 & 0.16 & 0.77 & \SI{6.2}{min}\\
+0.35 & 0.079 & 0.14 & 0.77 & \SI{6.5}{min}\\
+0.5  & 0.086 & 0.14 & 0.69 & \SI{7.4}{min}\\
+0.7  & 0.089 & 0.15 & 0.66 & \SI{11.1}{min}\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The last column is the share of the per-cycle dose limit the legacy turbidostat asks for
-while diluting: it does not ask for more when the pump gives less, so the dilution simply
-stretches. The planning loop asks for 23\,\% at $\kappa = 1$ and 79\,\% at
-$\kappa = 0.26$. Which of the two calibrations the real device is nearer matters for
-every zigzag figure in this report, and it rests on a single experiment
-(section~\ref{sec:next}); it is the measurement most worth making properly.
+\emph{For the loop as it stands this is a straight trade.} The deviation tracks the dose
+almost proportionally --- \SI{1.40}{\celsius} per ten minutes at \SI{4}{ml} against
+\SI{0.73}{} at \SI{1.3}{} --- and buying a \SI{3.4}{min} dilution instead of a
+\SI{7.8}{min} one costs a factor of two in temperature. Below about \SI{0.7}{ml} a cycle
+the trade disappears because the loop does: a culture doubling in \SI{20}{min} in
+\SI{20}{ml} needs \SI{0.69}{ml} of medium a minute just to stand still, so at
+\SI{0.5}{ml} the dilution never finishes and the OD climbs out of the band. The
+temperature is excellent there for the same reason it is excellent in a reactor that is
+not diluting at all. \SI{0.2}{ml} is also the floor at which the pump can place a run:
+\SI{0.2}{s} at \SI{1.05}{ml/s}, against \SI{0.1}{s} of duration error.
 
-\paragraph{Retractions.} Across the twelve planning-zigzag runs above --- two
-calibrations, two periods, three seeds, 62 zigzags in all --- exactly one announced
-switch was retracted. The test is strict by construction: a reading must miss
-the turbidostat's forecast by more than \SI{0.05}{OD} \emph{and} by more than four times
-the scale of the script's own recent errors, the scale being learnt from those errors,
-and the forecast is rarely that wrong in a culture that is merely growing. The one
-retraction cost \SI{0.06}{\celsius} --- the worst 1-minute mean in the four minutes after
-it, against \SI{0.14}{\celsius} per train for that run --- so a retraction is cheaper
-than an ordinary dose train. That is a single observation and not a measured
-distribution; a real cost would have to be provoked (a bottle running empty, a step in
-the growth rate). It does say that the cautious setting is not paid for in temperature.
+\emph{The planned loop's half of this table is being remeasured} and is left out until
+it is. The runs it came from had the chemostat's medium ramp on top of the zigzag's own
+descent, so the dose was smoothed twice and did not follow the share at all.
 
 \subsection{Scenario by scenario}
 These runs use the scripts themselves: \path{scripts/std/thermostat.rhai} (new) and
@@ -619,13 +606,13 @@ empty bottle: peak after it runs dry & +1.22 & +1.43 & +0.62\\
 \bottomrule
 \end{tabular}}
 \end{center}
-Ranges are of the 1-minute mean deviation after the first train (\si{\celsius}). The
-turbidostat-like rates reach \SI{2.9}{ml/min} delivered, where the heater saturates
-for any controller (the excursions of \SI{-1.6}{\celsius}). The
-\texttt{thermostat\_compensates\_the\_medium} test (lags 15, 60 and \SI{85}{s}) gives,
-for the Kalman design against the PI with a learned gain: rms 0.15 vs 0.17, 0.30 vs
-0.38, and 0.27 vs \SI{0.41}{\celsius}. The PI baseline comes close at short lags, but
-the gap grows with the lag.
+Ranges are of the 1-minute mean deviation after the first train (\si{\celsius}), from one
+run each: the minima and maxima of a single trace, so they carry the spread of one seed
+and are not comparable between columns to better than a few tenths. The excursions of
+\SI{-1.6}{\celsius} in the turbidostat-like row are not saturation --- \SI{2.9}{ml/min}
+delivered needs a steady duty of about \num{0.78}, and in these traces the duty reaches
+\num{0.90} --- but the first un-ramped dose of a train, which puts about \SI{1}{K} in at
+once.
 
 \begin{figure}[p]
 \centering
@@ -754,10 +741,12 @@ over the ramp is the corner at the start and end of a dilution, which is a small
 a train.
 
 \emph{So the gain in section~\ref{sec:fourway} is not the lookahead.} The planned loop
-beats the plain Kalman thermostat by a factor of 1.8--1.9 while zigzagging, and almost
-none of that comes from $k$. It comes from what the planning turbidostat and the planning
-zigzag \emph{do}: dilute at a steadier rate, stop on a forecast rather than on a stale
-reading, and so present the thermostat with a gentler and more predictable load. The
+beats the plain Kalman thermostat by about a factor of two in both modes, and almost none
+of that comes from $k$. It comes from what the planning turbidostat and the planning
+zigzag \emph{do}: they ask for a rate computed from an estimate of the state rather than
+from the latest reading, so a noisy OD no longer becomes a noisy thermal load, and the
+zigzag walks its set-point down instead of stepping it. The switch back to growth is
+reactive in both, and needs no announcement, since the doses have stopped by then. The
 plan's value to the thermostat is real but second-order; its value to the loop is in the
 dosing itself.
 

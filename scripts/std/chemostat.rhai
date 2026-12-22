@@ -41,9 +41,13 @@ declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-// 4: a change of the rate ramps in over 4 cycles, long against the heater's lag, so the
-// thermostat can heat ahead of it (docs/thermostat-v2/report.tex, section 5). Legacy: 1.
-declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 4, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
+// 1, as in legacy. A longer ramp lets the thermostat heat ahead of a change of rate
+// (docs/thermostat-v2/report.tex, section 5.3), but it also delays what the OD loop asks
+// for, and the production turbidostat counts the medium it still owes in nominal ml: with
+// `flow` set too high and a ramp, it believes it has dosed more than it has and a
+// dilution can fail to finish at all. So the ramp is opt-in, and the scripts that plan
+// their dosing set it themselves.
+declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 1, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
                              description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
 declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump1_plan", #{ defaultvalue: "", direction: "bidirectional", label: "Medium plan", group: "Pumps",
@@ -58,6 +62,13 @@ declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.01
                        description: "a pump of this device is not believed to deliver less than this; whoever estimates the flow is held to it" });
 declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
                        description: "nor more than this" });
+// The vial's spare headroom: the most medium a cycle may bring in. The chemostat does not
+// read this either -- what it enforces is that the waste run can carry the medium away,
+// which is a different thing -- but it belongs beside the flow, because what a volume in
+// millilitres costs in pump seconds is the flow, and whoever sets one sets the other.
+// Whatever regulates the OD is held to it (the turbidostat).
+declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Pumps", step: 0.1, precision: 2,
+                       description: "the most medium a cycle may bring in; at most 5 ml (legacy: 4.8), against overflows when the OD is wrong" });
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
