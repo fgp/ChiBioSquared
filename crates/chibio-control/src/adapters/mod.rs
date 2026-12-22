@@ -255,7 +255,8 @@ pub struct AdapterStatus {
     /// Live leases held.
     pub leases: usize,
     /// Last error per key (`"HEAT"`, `"PUMP1"`, `"acquire"`, `"renew"`,
-    /// `"sampler"`, ...); cleared on the next success of that operation.
+    /// `"read_temperatures"`, ...); cleared on the next success of that
+    /// operation.
     pub errors: BTreeMap<String, String>,
     /// The last seen HAL `boot_epoch`.
     pub boot_epoch: Option<u64>,
@@ -541,10 +542,10 @@ impl RawAdapters {
                         let _ = self.store.write(name, Value::Float(x), Writer::Runtime);
                     }
                 }
-                self.clear_err("sampler");
+                self.clear_err("read_temperatures");
             }
             Err(e) => {
-                self.set_err("sampler", e.to_string());
+                self.set_err("read_temperatures", e.to_string());
             }
         }
         res

@@ -136,8 +136,8 @@ pub(super) struct Slot {
     /// deactivation clears it first, so no event can arrive after it.
     active: AtomicBool,
     /// The switch-on is complete (`lifecycle("enabled")` ran; at once for a
-    /// resume): only then does the keyed view say the script is active, so
-    /// a commit never holds a switch-on whose `enabled` did not run.
+    /// resume): only then does the script's thread report it active, so
+    /// a checkpoint never holds a switch-on whose `enabled` did not run.
     switched_on: AtomicBool,
     /// The loaded script. Its thread holds the lock during a handler run;
     /// a switch-on's `lifecycle("check")` takes it on the caller's thread.
@@ -1193,10 +1193,12 @@ impl ScriptHost {
         Ok(())
     }
 
-    /// What the keyed view holds of the runtime, as [`RestoreData`] (tests:
-    /// a restart): committed states (never a working copy), the `every`
-    /// timers of the active scripts, the last runs and the store's persisted
-    /// values. Empty before the first start.
+    /// What a resume would restore of the runtime, as [`RestoreData`]:
+    /// committed states (never a working copy), the `every` timers of the
+    /// active scripts, the last runs and the store's persisted values.
+    /// Empty before the first start. Tests only (a restart without the data
+    /// stream); a resume reads the stored state.
+    #[cfg(test)]
     pub fn snapshot(&self) -> RestoreData {
         let g = lock(&self.inner);
         let (values, saved) = self.env.store.persisted_values();

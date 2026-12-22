@@ -10,7 +10,7 @@ use chibio_manager::storage::export::{PAGE_ROWS, export_page};
 fn standard_experiment_48h() {
     let hours = 48.0;
     let rig = Rig::with_poll(Duration::from_secs(10));
-    let c = rig.coordinator();
+    let c = rig.reactor();
     assert_eq!(c.status().unwrap().run_state, RunState::Idle);
     rig.start(&c, &[("thermostat", THERMOSTAT), ("cycle", CYCLE)]);
     assert!(running(&c));

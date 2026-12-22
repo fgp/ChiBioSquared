@@ -1511,9 +1511,8 @@ impl Rig for StackRig {
                     reachable = true;
                     let db = self.db_path().ok();
                     let c = &mut self.caches[i];
-                    // A new process continues after the highest seq the
-                    // datalogger has seen, and the rig reads committed
-                    // records only: nothing to rewind.
+                    // `seq` is the datalogger's, and the rig reads
+                    // committed records only: nothing to rewind.
                     c.pid = pid;
                     // Records, then the state (the manager's), then the
                     // records again until nothing new shows up: the

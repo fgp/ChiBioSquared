@@ -28,7 +28,7 @@ fn state_of(c: &Reactor, name: &str) -> Option<ScriptState> {
     c.status().unwrap().scripts.into_iter().find(|s| s.name == name).map(|s| s.state)
 }
 
-/// The run the coordinator is in: (experiment, generation).
+/// The run the reactor is in: (experiment, generation).
 fn run_of(c: &Reactor) -> (String, u64) {
     let l = c.lifecycle_state().unwrap();
     (l.experiment.unwrap(), l.generation.unwrap())
@@ -47,7 +47,7 @@ fn add(c: &Reactor, row: ScriptRow) -> Result<(), ControlError> {
 #[test]
 fn adding_a_script_while_others_run_does_not_disturb_them() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(150.0);
     assert_eq!(n(&c), 3);
@@ -91,7 +91,7 @@ fn adding_a_script_while_others_run_does_not_disturb_them() {
 #[test]
 fn an_added_script_survives_a_crash() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     let rows = rig.scripts(&[("counter", COUNTER), ("light", "declare_variable(\"x\", #{ defaultvalue: 0 });")]);
     add(&c, rows[0].clone()).unwrap();
@@ -105,7 +105,7 @@ fn an_added_script_survives_a_crash() {
     rig.flush();
     rig.crash(c);
 
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     assert!(running(&c));
     let mut active = c.host().active_scripts();
@@ -117,7 +117,7 @@ fn an_added_script_survives_a_crash() {
     assert_eq!(k(&c), 4, "and it goes on");
     // A second resume (the keys survived the first).
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     let names: Vec<String> = c.status().unwrap().scripts.into_iter().map(|s| s.name).collect();
     for s in ["probe", "counter", "light"] {
@@ -132,7 +132,7 @@ fn an_added_script_survives_a_crash() {
 #[test]
 fn bad_additions_are_refused_without_side_effects() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     let needy = rig.scripts(&[("needy", "needs([\"absent\"]); declare_variable(\"y\", #{ defaultvalue: 0 });")]).remove(0);
     match add(&c, needy) {
@@ -179,7 +179,7 @@ fn bad_additions_are_refused_without_side_effects() {
 #[test]
 fn only_a_running_reactor_takes_a_script() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let row = rig.scripts(&[("counter", COUNTER)]).remove(0);
     // Idle.
     assert!(matches!(c.add_script(&rig.exp.folder, 1, row.clone()), Err(ControlError::InvalidState { .. })));

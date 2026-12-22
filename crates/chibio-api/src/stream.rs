@@ -649,8 +649,6 @@ impl ClearPattern {
 // Events and records
 // ---------------------------------------------------------------------------
 
-/// `source` of a reactor runtime's own events (e.g. `records_lost`).
-pub const SOURCE_REACTOR: &str = "reactor";
 /// `source` of the datalogger's own events.
 pub const SOURCE_DATALOGGER: &str = "datalogger";
 /// `source` of the supervisor's events (no device).
@@ -667,7 +665,7 @@ pub const SOURCE_SYSTEM: &str = "system";
 /// from the source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
-    /// A script name, `"runtime"`, `"manual"`, `"hal"`, [`SOURCE_REACTOR`],
+    /// A script name, `"runtime"`, `"manual"`, `"hal"`,
     /// [`SOURCE_DATALOGGER`], [`SOURCE_SYSTEM`], …
     pub source: String,
     /// The event's name.

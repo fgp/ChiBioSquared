@@ -40,7 +40,7 @@ fn name(s: &str) -> VarName {
 #[test]
 fn manual_control_and_conflicts() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     // Before any run: manual control is always possible.
     assert_eq!(
         c.manual_set(&sess(), &name("hw.stir.level"), Value::Float(0.5))
@@ -106,7 +106,7 @@ fn manual_control_and_conflicts() {
     assert!(vs.iter().any(|r| event_data(r)["name"] == "hw.led_a.level"));
     // Manual sessions are not checkpointed: a restart ends them.
     rig.shutdown(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     assert!(running(&c));
     assert_eq!(c.store().owner_of("led_a"), Some(Owner::None));
@@ -131,7 +131,7 @@ fn quick<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) 
 #[test]
 fn api_calls_do_not_block_while_scripts_sleep_or_measure() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("sleeper", SLEEPER), ("measurer", MEASURER)]);
     rig.run_for(1.0);
     // One script is inside a (hanging) handler now, the other between the
@@ -171,7 +171,7 @@ fn api_calls_do_not_block_while_scripts_sleep_or_measure() {
 #[test]
 fn status_reports_the_run() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let st = c.status().unwrap();
     assert_eq!(st.device_id, rig.id);
     assert_eq!(st.slot, Some(Slot::M0));

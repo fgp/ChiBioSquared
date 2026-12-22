@@ -19,7 +19,7 @@ use chibio_api::time::ClockTrust;
 use chibio_api::vars::VarName;
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_api::data::Record;
-use chibio_control::reactor::{Reactor as Coordinator, ReactorConfig as CoordinatorConfig};
+use chibio_control::reactor::Reactor;
 use chibio_datalogger::{Datalogger, DataloggerConfig};
 use chibio_manager::storage::{ExperimentStore, Io, Layout};
 use chibio_hal_core::{HalCore, HalCoreOptions};
@@ -87,7 +87,7 @@ pub fn write_library(dir: &std::path::Path, base: Option<&std::path::Path>, scri
     RunConfig { scripts }
 }
 
-/// A temporary data directory, on tmpfs if there is one (the coordinator
+/// A temporary data directory, on tmpfs if there is one (the datalogger
 /// fsyncs a lot).
 fn temp_dir() -> tempfile::TempDir {
     let shm = std::path::Path::new("/dev/shm");
@@ -110,7 +110,7 @@ struct Unit {
     server: Option<chibio_cq::Server>,
     sock: std::path::PathBuf,
     db: std::path::PathBuf,
-    coord: Option<Arc<Coordinator>>,
+    reactor: Option<Arc<Reactor>>,
     /// The data sinks' reconnect counter of the unit's reactor process.
     reconnects: Arc<chibio_cq::services::datalogger::Reconnects>,
     last_seq: u64,
@@ -136,7 +136,7 @@ pub struct InProcRig {
     /// When the emulated periodic rescan (the supervisor's, 60 s) runs
     /// next. A `Faulted` or `Absent` device is re-admitted only by a scan.
     next_scan: Duration,
-    /// The log of the rig's coordinators (scripts' failures and log
+    /// The log of the rig's reactors (scripts' failures and log
     /// lines): their threads inherit the dispatcher of the thread that
     /// built the rig.
     logs: chibio_cq::logging::capture::Captured,
@@ -147,7 +147,7 @@ pub struct InProcRig {
 
 impl InProcRig {
     /// Builds the rig a scenario describes: `reactors` simulated reactors in
-    /// the first slots, each with its own coordinator that has joined its
+    /// the first slots, each with its own reactor that has joined its
     /// own experiment with the scenario's scripts. No script is active.
     pub fn for_scenario(sc: &Scenario) -> InProcRig {
         let scripts = match &sc.scripts {
@@ -281,7 +281,7 @@ impl InProcRig {
                     server: Some(server),
                     sock,
                     db,
-                    coord: None,
+                    reactor: None,
                     reconnects: chibio_cq::services::datalogger::Reconnects::new(),
                     last_seq: 0,
                     unplugged: None,
@@ -310,7 +310,7 @@ impl InProcRig {
         }
     }
 
-    /// The log of the rig's coordinators so far (INFO and more severe).
+    /// The log of the rig's reactors so far (INFO and more severe).
     pub fn logs(&self) -> Vec<chibio_cq::logging::Record> {
         self.logs.all()
     }
@@ -330,33 +330,33 @@ impl InProcRig {
         self.units[reactor].slot
     }
 
-    /// The coordinator of a reactor.
-    pub fn coordinator(&self, reactor: usize) -> &Arc<Coordinator> {
+    /// The `Reactor` of the rig's reactor number `reactor`.
+    pub fn reactor(&self, reactor: usize) -> &Arc<Reactor> {
         self.units[reactor]
-            .coord
+            .reactor
             .as_ref()
-            .expect("coordinator running")
+            .expect("reactor running")
     }
 
-    fn new_coordinator(&self, i: usize) -> Arc<Coordinator> {
+    fn new_reactor(&self, i: usize) -> Arc<Reactor> {
         let u = &self.units[i];
-        let mut cfg = CoordinatorConfig::new(u.id.clone());
+        let mut cfg = chibio_control::reactor::ReactorConfig::new(u.id.clone());
         cfg.poll_interval = self.poll;
         cfg.reconnects = u.reconnects.clone();
-        let c = Coordinator::new(
+        let c = Reactor::new(
             cfg,
             self.clock.clone(),
             self.hal.clone(),
             chibio_cq::services::datalogger::socket_path(&u.sock),
         )
-        .expect("coordinator");
+        .expect("reactor");
         self.settle();
         c
     }
 
     /// A restarted reactor resumes its stored (committed) state, as the
     /// stack does it.
-    fn resume(&self, i: usize, c: &Coordinator) {
+    fn resume(&self, i: usize, c: &Reactor) {
         use chibio_cq::services::datalogger::{DataloggerClient, ext_socket_path};
         let u = &self.units[i];
         // As the manager: the stored state after everything received is
@@ -402,7 +402,7 @@ impl InProcRig {
     }
 
     fn join(&mut self, i: usize) {
-        let c = self.new_coordinator(i);
+        let c = self.new_reactor(i);
         let scripts = self.scripts(i);
         let u = &self.units[i];
         let generation = chibio_manager::random_generation();
@@ -411,7 +411,7 @@ impl InProcRig {
             .expect("join the run");
         c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
         self.settle();
-        self.units[i].coord = Some(c);
+        self.units[i].reactor = Some(c);
     }
 
     /// Lets every participant run until blocked (no time passes).
@@ -533,29 +533,29 @@ impl Rig for InProcRig {
                 name,
                 value,
             } => {
-                let c = self.coordinator(*reactor).clone();
+                let c = self.reactor(*reactor).clone();
                 VarName::new(name.clone()).map_err(|e| Self::err("variable name", e))?;
                 let key = format!("var/{name}");
                 self.drive(|| c.set_value(&key, PlainValue::from(value.clone())))
                     .map_err(|e| Self::err(&format!("set {name}"), e))?;
             }
             Action::Activate { reactor, script } => {
-                let c = self.coordinator(*reactor).clone();
+                let c = self.reactor(*reactor).clone();
                 self.drive(|| c.activate_script(script))
                     .map_err(|e| Self::err(&format!("activate {script}"), e))?;
             }
             Action::Deactivate { reactor, script } => {
-                let c = self.coordinator(*reactor).clone();
+                let c = self.reactor(*reactor).clone();
                 self.drive(|| c.deactivate_script(script))
                     .map_err(|e| Self::err(&format!("deactivate {script}"), e))?;
             }
             Action::AllOff { reactor } => {
-                let c = self.coordinator(*reactor).clone();
+                let c = self.reactor(*reactor).clone();
                 self.drive(|| c.deactivate_all())
                     .map_err(|e| Self::err("all-off", e))?;
             }
             Action::End { reactor } => {
-                let c = self.coordinator(*reactor).clone();
+                let c = self.reactor(*reactor).clone();
                 let l = c.lifecycle_state().map_err(|e| Self::err("lifecycle state", e))?;
                 if let (Some(e), Some(g)) = (l.experiment, l.generation) {
                     self.drive(|| c.stop(&e, g)).map_err(|e| Self::err("stop", e))?;
@@ -577,15 +577,15 @@ impl Rig for InProcRig {
             }
             Action::RestartReactor { reactor, how } => {
                 let c = self.units[*reactor]
-                    .coord
+                    .reactor
                     .take()
-                    .expect("coordinator running");
+                    .expect("reactor running");
                 match how {
                     Restart::Crash => {
                         assert_eq!(
                             Arc::strong_count(&c),
                             1,
-                            "someone else holds the coordinator"
+                            "someone else holds the reactor"
                         );
                         self.drive(move || drop(c));
                     }
@@ -596,12 +596,11 @@ impl Rig for InProcRig {
                         });
                     }
                 }
-                // The rig reads only committed records, and the restarted
-                // coordinator continues after the highest seq the datalogger
-                // has seen: nothing to rewind.
-                let c = self.new_coordinator(*reactor);
+                // The rig reads only committed records, and `seq` is the
+                // datalogger's: nothing to rewind.
+                let c = self.new_reactor(*reactor);
                 self.resume(*reactor, &c);
-                self.units[*reactor].coord = Some(c);
+                self.units[*reactor].reactor = Some(c);
             }
         }
         self.settle();
@@ -614,7 +613,7 @@ impl Rig for InProcRig {
         let mut reactors = Vec::new();
         let mut new_records = Vec::new();
         for i in 0..self.units.len() {
-            let c = self.units[i].coord.clone().expect("coordinator running");
+            let c = self.units[i].reactor.clone().expect("reactor running");
             let status = c.status().map_err(|e| Self::err("status", e))?;
             let vars = c.variables().map_err(|e| Self::err("variables", e))?;
             let hal = self.hal.reactor(&self.units[i].id).info().ok();
@@ -690,14 +689,14 @@ impl Drop for InProcRig {
             self.sim.set_powered(u.slot, true);
         }
         self.sim.set_bus_unusable(false);
-        // Let the coordinators' threads finish their final flush.
+        // Let the reactors' threads finish their final flush.
         self.clock.set_auto_advance(true);
         let coords: Vec<_> = self
             .units
             .iter_mut()
-            .filter_map(|u| u.coord.take())
+            .filter_map(|u| u.reactor.take())
             .collect();
-        // Drop the coordinators on a helper thread. A shutdown that never
+        // Drop the reactors on a helper thread. A shutdown that never
         // settles (observed after some chaos runs: see docs of the chaos
         // tests) must not hang or panic the test: give up after 15 s of real
         // time, freeze the clock and leak the threads.
@@ -711,7 +710,7 @@ impl Drop for InProcRig {
         while !done.load(std::sync::atomic::Ordering::SeqCst) {
             if started.elapsed() > Duration::from_secs(15) {
                 eprintln!(
-                    "InProcRig: shutdown did not settle in 15 s; freezing the clock and leaking the coordinator threads"
+                    "InProcRig: shutdown did not settle in 15 s; freezing the clock and leaking the reactor threads"
                 );
                 self.clock.set_auto_advance(false);
                 return;
@@ -789,7 +788,7 @@ fn boot_time(db: &std::path::Path) -> (f64, u32) {
 /// this process: `join` with the run's scripts (the manager keeps them),
 /// the state in `resume` chunks, `run`.
 fn resume_stored(
-    c: &Coordinator,
+    c: &Reactor,
     experiment: chibio_api::control::ExperimentRef,
     scripts: Vec<ScriptRow>,
     state: BTreeMap<String, chibio_api::stream::PlainValue>,

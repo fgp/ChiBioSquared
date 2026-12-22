@@ -50,7 +50,7 @@ fn values_while(rig: &Rig, key: &str, tail: Duration, f: impl FnOnce()) -> Vec<O
 #[test]
 fn non_owner_writes_reach_the_datalogger_through_the_owner() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("quiet", QUIET)]), &["probe"]);
     rig.run_for(5.0);
     // An inactive script's input.
@@ -77,7 +77,7 @@ fn non_owner_writes_reach_the_datalogger_through_the_owner() {
 #[test]
 fn inactive_scripts_send_their_keys_and_deactivation_sends_run_active_false() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("quiet", QUIET)]), &[]);
     let live = live_state(&rig);
     assert_eq!(live.get("run/active/quiet"), Some(&PlainValue::Bool(false)), "{live:?}");
@@ -102,11 +102,11 @@ fn inactive_scripts_send_their_keys_and_deactivation_sends_run_active_false() {
 #[test]
 fn a_resume_ignores_the_timers_of_inactive_scripts() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume_with(&c, usize::MAX, |st| {
         st.insert("run/active/probe".into(), PlainValue::Bool(false));
         let mut m = BTreeMap::new();
@@ -170,7 +170,7 @@ fn the_monitor_sends_the_stall_key() {
 #[test]
 fn no_temperature_is_sampled() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.run_for(60.0);
     let live = live_state(&rig);
     assert!(!live.keys().any(|k| k.starts_with("var/hw.temp.")), "{:?}", live.keys().collect::<Vec<_>>());

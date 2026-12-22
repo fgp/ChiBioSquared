@@ -436,8 +436,8 @@ fn a_switch_on_runs_check_enabled_started_before_anything_else() {
 }
 
 /// An error in `enabled` refuses the switch-on: its effects are discarded,
-/// the resources released, the script is off and the keyed view never
-/// called it active.
+/// the resources released, the script is off and its thread never
+/// reported it active.
 #[test]
 fn an_error_in_enabled_refuses_the_switch_on() {
     let h = harness();

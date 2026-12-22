@@ -11,8 +11,8 @@ use chibio_api::vars::{Owner, Value, VarKind, VarMeta, VarName, VarType};
 
 /// Default `hw.led_v.scale` (legacy `ScaleFactor`).
 pub const DEFAULT_LEDV_SCALE: f64 = 0.4;
-/// Static device facts for the `hw.<name>` variables (updated later by the
-/// sampler).
+/// Static device facts for the `hw.<name>` variables (updated later from
+/// the HAL's info).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceFacts {
     pub id: String,

@@ -230,7 +230,7 @@ impl Timers {
         }
     }
 
-    /// The timers as saved (tests; the keyed view keeps only the `every`
+    /// The timers as saved (tests; the script's thread sends only the `every`
     /// timers, [`ScriptHost::script_keys`](super::ScriptHost::script_keys)). `last_run_exp_s` is the start of the handler's
     /// previous run. (The run history of a handler without a pending timer,
     /// e.g. a completed one-shot, is not persisted, nor are the results of

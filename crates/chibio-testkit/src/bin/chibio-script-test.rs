@@ -1,6 +1,6 @@
 //! `chibio-script-test <file> --sim <duration>` (also `chibioctl script
 //! test …`): runs a script on the in-process simulator ([`InProcRig`]: the
-//! simulated HAL, a coordinator, the datalogger, on a virtual clock; no
+//! simulated HAL, a reactor, the datalogger, on a virtual clock; no
 //! hardware, no other process, no real waiting) and prints its records, the
 //! scripts' log lines and failures. Exit code 1 if a run failed (in the
 //! log, or still at the end) or the simulation stalled.
@@ -175,20 +175,20 @@ fn run(o: Options) -> Result<bool> {
     let mut sc = Scenario::new("script test").seed(o.seed).reactors(1).scripts(Scripts::Inline(scripts));
     sc.initial_temp_c = Some(o.temp);
     let rig = InProcRig::for_scenario(&sc);
-    let coord = rig.coordinator(0).clone();
+    let reactor = rig.reactor(0).clone();
     let clock = rig.clock().clone();
 
     // Set the options while the scripts are inactive, switch them on.
     // (Events, e.g. `--init od.calibrate=true`, only reach active scripts.)
     let started = (|| {
-        let vars = coord.variables()?.vars;
+        let vars = reactor.variables()?.vars;
         let is_event = |k: &VarName| vars.iter().any(|v| v.meta.name == *k && v.meta.kind == VarKind::Event);
-        let set = |k: &VarName, v: &Value| coord.set_value(&keys::var(k), PlainValue::from(v.clone())).map(|_| ());
+        let set = |k: &VarName, v: &Value| reactor.set_value(&keys::var(k), PlainValue::from(v.clone())).map(|_| ());
         for (k, v) in init.iter().filter(|(k, _)| !is_event(k)) {
             set(k, v)?;
         }
         for n in &names {
-            coord.activate_script(n)?;
+            reactor.activate_script(n)?;
         }
         for (k, v) in init.iter().filter(|(k, _)| is_event(k)) {
             set(k, v)?;
@@ -202,8 +202,8 @@ fn run(o: Options) -> Result<bool> {
     let target = clock.now() + duration;
     let stalled = clock.run_until(target) != target;
 
-    let status = coord.status()?;
-    let vars = coord.variables()?;
+    let status = reactor.status()?;
+    let vars = reactor.variables()?;
     let records = rig.records_after(0, 0);
     // The scripts' log lines (log, log_warn, log_error) and failed runs.
     let log: Vec<_> = rig
@@ -211,7 +211,7 @@ fn run(o: Options) -> Result<bool> {
         .into_iter()
         .filter(|r| r.target == chibio_script::LOG_TARGET || r.target == chibio_control::runtime::FAILURE_TARGET)
         .collect();
-    drop(coord);
+    drop(reactor);
     drop(rig);
 
     let failed: Vec<(String, String)> = status

@@ -365,7 +365,7 @@ impl Rig {
     }
 
     /// A new reactor (`idle`, as at process start).
-    pub fn coordinator(&self) -> Arc<Reactor> {
+    pub fn reactor(&self) -> Arc<Reactor> {
         let c = Reactor::new(self.config(), self.clock.clone(), self.hal.clone(), self.link()).unwrap();
         self.settle();
         c

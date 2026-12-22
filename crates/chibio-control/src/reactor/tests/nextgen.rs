@@ -48,7 +48,7 @@ impl Run {
         let rig = Rig::with_poll(Duration::from_secs(10));
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, od);
-        let c = rig.coordinator();
+        let c = rig.reactor();
         rig.join_and_run(&c, rig.scripts(scripts), &[]);
         if scripts.iter().any(|(n, _)| *n == "turbidostat") {
             let owner = if scripts.iter().any(|(n, _)| *n == "chemostat") { "chemostat" } else { "turbidostat" };
@@ -752,7 +752,7 @@ fn nextgen_owned_variables_go_back() {
     // back, also in the committed state); the resume switches them on
     // again, and the zigzag sets the target at its next reading.
     rig.shutdown(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     rig.run_for(150.0);
     assert_eq!(c.store().script_owner_of("turbidostat.target").as_deref(), Some("zigzag"));
@@ -807,7 +807,7 @@ fn nextgen_chemostat_after_a_pause() {
         let rig = Rig::with_poll(Duration::from_secs(1));
         rig.sim.set_temp(Slot::M0, 34.0);
         rig.sim.set_od(Slot::M0, 0.7);
-        let c = rig.coordinator();
+        let c = rig.reactor();
         rig.join_and_run(&c, rig.scripts(CHEMOSTAT), &[]);
         rig.start(&c, CHEMOSTAT);
         let r = Run { rig, c };
@@ -1089,7 +1089,7 @@ fn stirring_monitor_survives_a_restart() {
     let Run { rig, c } = Run::new(MONITORED, 0.3, 4.0);
     rig.run_for(25.0 * 60.0 + 25.0);
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     let r = Run { rig, c };
     let turning = r.stuck_per_minute(10);
@@ -1182,7 +1182,7 @@ fn standard_scripts_added_during_a_run() {
     rig.run_for(5.0);
     rig.flush();
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     let mut active = c.host().active_scripts();
     active.sort();

@@ -39,7 +39,8 @@ pub struct DeviceInfo {
     pub device_id: DeviceId,
     /// Readable name (UI and CSV only).
     pub name: Option<String>,
-    /// First start in the experiment; `None` = named but never started.
+    /// When the datalogger first stored data of it; `None`: named only
+    /// (a confirmed join is [`Member::joined_at`]).
     pub joined_at: Option<EpochMs>,
 }
 

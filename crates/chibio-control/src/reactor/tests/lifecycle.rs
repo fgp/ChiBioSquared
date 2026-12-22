@@ -17,7 +17,7 @@ fn phase(c: &Reactor) -> LifecyclePhase {
 #[test]
 fn deactivate_activate_within_one_cycle() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     assert_eq!(n(&c), 1, "first run at once");
     rig.run_for(1.0);
@@ -54,7 +54,7 @@ fn deactivate_activate_within_one_cycle() {
 #[test]
 fn reactivation_within_experiment() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(150.0);
     assert_eq!(n(&c), 3);
@@ -106,7 +106,7 @@ fn reactivation_within_experiment() {
 #[test]
 fn faulted_device_pauses_and_resumes() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(130.0);
     assert_eq!(n(&c), 3);
@@ -172,7 +172,7 @@ fn faulted_device_pauses_and_resumes() {
 #[test]
 fn a_first_start_switches_nothing_on() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("other", OTHER)]), &[]);
     assert_eq!(phase(&c), LifecyclePhase::Running);
     assert!(c.host().active_scripts().is_empty());
@@ -187,7 +187,7 @@ fn a_first_start_switches_nothing_on() {
 #[test]
 fn bad_scripts_are_refused_without_side_effects() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     // Syntax error.
     assert!(matches!(
         c.join(rig.join_request(rig.scripts(&[("a", "fn (")]))),
@@ -209,7 +209,7 @@ fn bad_scripts_are_refused_without_side_effects() {
 #[test]
 fn ownership_conflicts_at_activation() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.join_and_run(
         &c,
         rig.scripts(&[("a", "own([\"heater\"]);"), ("b", "own([\"heater\"]);"), ("s", "own([\"stir\"]);")]),
@@ -246,7 +246,7 @@ fn t(info) { persist.a += 1; state.b += 1; }
 #[test]
 fn deactivation_while_paused() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE), ("other", OTHER)]);
     rig.run_for(70.0);
     let key = rig.sim.unplug(Slot::M0).unwrap();
@@ -271,7 +271,7 @@ fn deactivation_while_paused() {
 #[test]
 fn deactivate_all_keeps_the_reactor_running() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     c.deactivate_all().unwrap();
     rig.start(&c, &[("probe", PROBE)]);
     c.deactivate_all().unwrap();
@@ -287,7 +287,7 @@ fn deactivate_all_keeps_the_reactor_running() {
 #[test]
 fn a_run_without_a_ready_device_starts_paused() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let key = rig.sim.unplug(Slot::M0).unwrap();
     rig.hal.scan().unwrap();
     rig.run_for(5.0);
@@ -310,7 +310,7 @@ fn a_run_without_a_ready_device_starts_paused() {
 #[test]
 fn cycle_without_od_calibration_is_refused_at_join() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let cfg = rig.scripts(&[("cycle", "needs([\"od_calibration\"]); own([\"stir\"]);")]);
     match c.join(rig.join_request(cfg)) {
         Err(ControlError::InvalidArgument { message }) => {

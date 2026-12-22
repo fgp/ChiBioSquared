@@ -3,7 +3,7 @@
 //!
 //! Conventions: a scenario that needs the script's `persist` / `state`
 //! (`script_state`) builds the rig first (`InProcRig::for_scenario`), taps the
-//! coordinator through a weak reference ([`state_tap`]) and then runs the
+//! reactor through a weak reference ([`state_tap`]) and then runs the
 //! scenario on that rig. Findings (bugs or deviations from legacy) are kept as
 //! `#[ignore = "..."]` tests; run them with `-- --ignored`.
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 use chibio_api::backend::TempSensor;
 use chibio_api::control::ReactorControl;
 use chibio_api::vars::Value;
-use chibio_control::reactor::Reactor as Coordinator;
+use chibio_control::reactor::Reactor;
 use chibio_testkit::*;
 
 type Map = serde_json::Map<String, serde_json::Value>;
@@ -40,7 +40,7 @@ fn tap<T: Send + 'static>(f: impl Fn(&CondCtx<'_>) -> T + Send + Sync + 'static)
 /// Taps the script state (`persist` + `state`) of a script of reactor 0. The
 /// sample also carries a few variables, as `v.<name>` (floats; bools as 0/1).
 fn state_tap(rig: &InProcRig, script: &str) -> (Cond, Tap<Map>) {
-    let w: Weak<Coordinator> = Arc::downgrade(rig.coordinator(0));
+    let w: Weak<Reactor> = Arc::downgrade(rig.reactor(0));
     let script = script.to_string();
     tap(move |cx| {
         let mut m = w.upgrade().and_then(|c| c.script_state(&script).ok()).unwrap_or_default();
@@ -579,7 +579,7 @@ fn th8_overtemperature_trip_locks_the_heater_and_heating_resumes_after_it_clears
 // TH9: reactor restart (clean stop / crash)
 // ---------------------------------------------------------------------------
 //
-// The in-process rig restarts the coordinator instantly (no downtime), so this
+// The in-process rig restarts the reactor instantly (no downtime), so this
 // covers the state handling: `persist` AND `state` survive a restart
 // (controlscripts.md §6: "`state` is not lost at a restart"; the plan row's
 // "state resets" does not hold), the variables are restored, also
@@ -674,7 +674,7 @@ fn manual() -> chibio_api::ids::ManualSession {
 
 fn manual_heater(rig: &InProcRig, duty: f64) -> Result<Value, String> {
     let name = chibio_api::vars::VarName::new("hw.heater.duty".to_string()).unwrap();
-    rig.coordinator(0).manual_set(&manual(), &name, Value::Float(duty)).map_err(|e| e.to_string())
+    rig.reactor(0).manual_set(&manual(), &name, Value::Float(duty)).map_err(|e| e.to_string())
 }
 
 fn heat_level(rig: &mut InProcRig) -> f64 {
@@ -695,7 +695,7 @@ fn th10_the_heater_is_never_manual() {
     rig.apply(&deactivate("thermostat")).unwrap();
     let e = manual_heater(&rig, 0.4).expect_err("never manual, also when free");
     assert!(e.contains("manually"), "{e}");
-    assert!(rig.coordinator(0).manual_keepalive(&manual()).unwrap().is_empty(), "a refused session holds nothing");
+    assert!(rig.reactor(0).manual_keepalive(&manual()).unwrap().is_empty(), "a refused session holds nothing");
     let off = after_restart("th10-b")
         .at(secs(2.0), always(truth_off("heater")))
         .run_for(secs(10.0));
@@ -740,7 +740,7 @@ fn th11_leaving_the_experiment_switches_the_heater_off() {
 #[test]
 fn th11_a_power_loss_of_the_reactor_is_survived_without_user_action() {
     // The reactor loses power for an instant (chips reset): the HAL re-initialises and the
-    // coordinator re-applies the outputs; the thermostat never notices.
+    // reactor re-applies the outputs; the thermostat never notices.
     let r = thermo("th11-power-cycle", 30.0)
         .at(mins(3.0), expect_within(secs(60.0), cond("heating", |cx| !cx.reactor_obs(0).unwrap().truth.as_ref().unwrap().is_off("heater"))))
         .at(mins(6.0), inject(Fault::PowerCycle, None))

@@ -1,6 +1,6 @@
 //! What a rig reports at every observation, and the context conditions are
 //! evaluated in. Everything here is tier-agnostic: the in-process rig fills
-//! it from the coordinators and the simulator, `StackRig` from RPC
+//! it from the reactors and the simulator, `StackRig` from RPC
 //! calls (`ReactorControl`, `HalClient`, the sim snapshot).
 //!
 //! Times in an [`Observation`] are *rig* seconds (since the rig started).
@@ -77,7 +77,7 @@ pub struct ObsRecord {
 }
 
 /// A line of the log of the system under test: in-process the captured
-/// `tracing` records of the rig's coordinators, in a process stack the
+/// `tracing` records of the rig's reactors, in a process stack the
 /// processes' text log lines (`chibio_cq::logging`, the fallback without
 /// a journal). Scripts' failed runs and log lines are only here (no
 /// records).
