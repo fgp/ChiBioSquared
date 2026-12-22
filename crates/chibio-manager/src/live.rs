@@ -189,8 +189,8 @@ fn reply_with_real(mut reply: WatchReply, tb: &mut TimeCache) -> WatchReply {
     reply
 }
 
-/// History rows in `t_exp` order, ties by `seq`; rows without `t_exp` (a
-/// device that is not recorded: then none has one) first, by `seq`.
+/// History rows in `t_exp` order, ties by `seq`; rows without `t_exp` (not
+/// stored) first.
 fn sort_rows(rows: &mut [HistoryItem]) {
     rows.sort_by(|a, b| match (a.t_exp, b.t_exp) {
         (Some(x), Some(y)) => x.total_cmp(&y),
@@ -213,12 +213,14 @@ fn item_size(item: &WatchItem) -> usize {
     chibio_cq::encode(item).map_or(0, |b| b.len())
 }
 
-/// The highest `seq` an item carries for its device.
+/// The highest `seq` an item carries for its device; none for records and
+/// history rows that are only relayed (not stored: not numbered, not
+/// tracked by the cursors, design.md 7.8).
 fn item_seq(item: &WatchItem) -> Option<u64> {
     match item {
         WatchItem::State(s) => Some(s.seq),
-        WatchItem::Records { records, .. } => records.iter().map(|r| r.seq).max(),
-        WatchItem::History { rows, .. } => rows.iter().map(|r| r.seq).max(),
+        WatchItem::Records { records, .. } => records.iter().filter_map(|r| r.seq).max(),
+        WatchItem::History { rows, .. } => rows.iter().filter_map(|r| r.seq).max(),
         _ => None,
     }
 }
@@ -650,16 +652,21 @@ impl Live {
         })
     }
 
-    /// The event records of `device` in the window in `seq` order, and its
-    /// history rows in `t_exp` order, ties by `seq` (possibly not
-    /// committed yet).
+    /// The stored event records of `device` in the window in `seq` order,
+    /// and its stored history rows in `t_exp` order, ties by `seq`
+    /// (possibly not committed yet); those only relayed (no `seq`) are
+    /// left out.
     pub fn recent(&self, device: &DeviceId) -> (Vec<Record>, Vec<HistoryItem>) {
         let i = self.lock();
         let (mut recs, mut rows) = (Vec::new(), Vec::new());
         for (_, it, _) in &i.window {
             match it {
-                WatchItem::Records { device: Some(d), records } if d == device => recs.extend(records.iter().cloned()),
-                WatchItem::History { device: d, rows: r } if d == device => rows.extend(r.iter().cloned()),
+                WatchItem::Records { device: Some(d), records } if d == device => {
+                    recs.extend(records.iter().filter(|r| r.seq.is_some()).cloned())
+                }
+                WatchItem::History { device: d, rows: r } if d == device => {
+                    rows.extend(r.iter().filter(|r| r.seq.is_some()).cloned())
+                }
                 _ => {}
             }
         }
@@ -729,9 +736,9 @@ mod tests {
     use super::*;
 
     fn rows(device: &DeviceId, from: u64, n: u64) -> WatchItem {
-        let row = |seq| HistoryItem {
+        let row = |seq: u64| HistoryItem {
             device: device.clone(),
-            seq,
+            seq: Some(seq),
             t_exp: Some(seq as f64),
             t_real: None,
             slot: None,
@@ -810,7 +817,7 @@ mod tests {
                 i.push(row(seq, t));
             }
         }
-        let got: Vec<u64> = live.recent(&d).1.iter().map(|r| r.seq).collect();
+        let got: Vec<u64> = live.recent(&d).1.iter().filter_map(|r| r.seq).collect();
         assert_eq!(got, [2, 4, 1, 3]);
     }
 

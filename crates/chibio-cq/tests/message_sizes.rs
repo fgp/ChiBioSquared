@@ -89,7 +89,7 @@ fn big_event() -> EventRecord {
 fn big_record() -> Record {
     let e = big_event();
     Record {
-        seq: u64::MAX,
+        seq: Some(u64::MAX),
         source: e.source,
         event: e.event,
         data: e.data,
@@ -199,7 +199,7 @@ fn round_trips() {
         StreamItem::Cleared { device: device(1), keys: vec!["var/od.x".into(), "run/active/od".into()] },
         StreamItem::History(HistoryItem {
             device: device(1),
-            seq: 5,
+            seq: Some(5),
             t_exp: Some(3.5),
             t_real: Some(EpochMs(1)),
             slot: None,
@@ -209,7 +209,7 @@ fn round_trips() {
         }),
         StreamItem::History(HistoryItem {
             device: device(1),
-            seq: 6,
+            seq: None,
             t_exp: None,
             t_real: None,
             slot: Some(Slot::M0),

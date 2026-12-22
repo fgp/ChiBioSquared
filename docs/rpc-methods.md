@@ -355,14 +355,15 @@ the data stream are in [design.md](design.md) 6.10 and 7.3–7.8.
     changed, sent just before that checkpoint; a value `None` is null
     (the key stays, without a value);
   - `Events`: a device (none for the device-less `system` records:
-    today only the datalogger's own `records_lost`) and stored `Record`s,
-    each with the datalogger's `seq`, experiment time and slot, split
-    between events;
+    today only the datalogger's own `records_lost`) and its `Record`s,
+    each with its slot and experiment id; a stored one with the
+    datalogger's `seq` and experiment time, one only relayed with
+    neither; split between events;
   - `Checkpoint {device, seq, t_exp}`: one owner's checkpoint; `seq`
     the highest given to the device before it, `t_exp` its stamp in
     experiment time (`None` for a device not recorded);
-  - `History {device, seq, t_exp, t_real, slot, var, value}`: one history
-    value. On the command queue only experiment time travels: `t_real`
+  - `History {device, seq, t_exp, t_real, slot, var, value, experiment}`:
+    one history value (`seq` and `t_exp` absent for a row only relayed). On the command queue only experiment time travels: `t_real`
     (also of a `Record`) is always `None` there; the manager fills it in
     from the experiment's time base before it hands an item out
     (design.md 8.4);
@@ -666,7 +667,9 @@ limit: a reactor's status and variables are read from the manager's
   `State {device, seq, t_exp, t_real, full, entries}` (one per
   checkpoint; `full` for the whole state under the filter),
   `Records {device: Option<DeviceId>, records}` (event records; without
-  a device the device-less `system` records), `History {device, rows}` (history
+  a device the device-less `system` records; a record's `seq` is absent
+  for one that is only relayed, not stored, and the same for a history
+  row: such items are not tracked by the cursor, design.md 7.8), `History {device, rows}` (history
   values, each item's in `t_exp` order, ties by `seq`; a later item can
   hold an earlier row), `Committed`, `Connection` (as the datalogger's stream items),
   `System {full, entries}` (the device-less `Values`: `hal/`, `system/`,

@@ -53,24 +53,26 @@ pub fn history(
     chibio_store_read::history_page(db, device, query, page, recent, HISTORY_PAGE_POINTS).map_err(db_error)
 }
 
-/// A window item as the database stores it.
-fn event_record(r: &stream::Record) -> Record {
-    Record {
-        seq: r.seq,
+/// A window item as the database stores it; none for one that is only
+/// relayed (no `seq`: never stored).
+fn event_record(r: &stream::Record) -> Option<Record> {
+    Some(Record {
+        seq: r.seq?,
         body: RecordBody::Event { event: r.event.clone(), data: r.data.clone() },
         source: r.source.clone(),
         slot: r.slot,
         t_exp: r.t_exp.unwrap_or(0.0),
         t_real: None,
-    }
+    })
 }
 
-/// The window's history rows, one record per `seq`.
+/// The window's stored history rows, one record per `seq`.
 fn history_records(rows: &[HistoryItem]) -> Vec<Record> {
     let mut by_seq: BTreeMap<u64, Record> = BTreeMap::new();
     for h in rows {
-        let r = by_seq.entry(h.seq).or_insert_with(|| Record {
-            seq: h.seq,
+        let Some(seq) = h.seq else { continue };
+        let r = by_seq.entry(seq).or_insert_with(|| Record {
+            seq,
             body: RecordBody::Sample { values: BTreeMap::new() },
             // (The samples' source, as in the database.)
             source: "reactor".into(),
@@ -116,7 +118,7 @@ pub fn records(
     // other): their real time from the time base, like the database's.
     let mut mem: Vec<Record> = events
         .iter()
-        .map(event_record)
+        .filter_map(event_record)
         .chain(history_records(rows))
         .filter(|r| r.seq > db_last)
         .map(|mut r| {

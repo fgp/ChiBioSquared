@@ -37,7 +37,8 @@ pub enum RowBody {
     History { values: Vec<(String, Option<Value>)> },
 }
 
-/// A numbered row.
+/// A row: numbered (from 1) if it is stored; 0 for one the board only
+/// relays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub seq: u64,

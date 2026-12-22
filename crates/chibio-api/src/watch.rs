@@ -21,9 +21,15 @@
 //!   none; design.md 6.10), whether it was stored or not: a value of a
 //!   reactor that is not running the current experiment (`manager/experiment`
 //!   names its id) is not the experiment's.
+//! * **Numbers.** Only what is stored has a `seq` (records and history
+//!   rows of the current experiment), dense but for loss (a gap means
+//!   loss, explained by a `records_lost` event). Records and rows that are
+//!   only relayed have none: they reach the clients that are watching,
+//!   are not tracked by the cursor's `seqs`, and are not repeated to a
+//!   fresh cursor (it gets the current state).
 //! * **History order.** The rows of one `History` item are in `t_exp`
-//!   order, ties by `seq` (rows without `t_exp`, which are not stored, by
-//!   `seq`). Across items there is no such order: a row can
+//!   order, ties by `seq` (rows without `t_exp` and `seq`, which are not
+//!   stored, first). Across items there is no such order: a row can
 //!   be earlier in `t_exp` than one already sent (owners stamp their own
 //!   rows, and nothing waits for a late one), so a client that draws or
 //!   fills forward orders by (`t_exp`, `seq`) itself.
@@ -52,7 +58,8 @@ pub struct WatchCursor {
     pub epoch: u64,
     /// The last window item delivered.
     pub counter: u64,
-    /// Per device, the last `seq` delivered (the datalogger's numbers). In
+    /// Per device, the last `seq` delivered (the datalogger's numbers of
+    /// stored records and rows; relayed-only ones have none). In
     /// a fresh cursor: where the client's `history` ended; the window's
     /// records and history rows above it follow the state.
     #[serde(default)]

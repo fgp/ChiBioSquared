@@ -782,8 +782,11 @@ pub struct EventBatch {
 /// item carry it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
-    /// The datalogger's number, per device.
-    pub seq: u64,
+    /// The datalogger's number, per device: only for a stored event (its
+    /// experiment is the open one), so stored numbers have no gaps but for
+    /// loss (design.md 7.6); `None` for one that is only relayed.
+    #[serde(default)]
+    pub seq: Option<u64>,
     /// As sent.
     pub source: String,
     /// As sent.
@@ -869,8 +872,10 @@ pub struct CheckpointItem {
 pub struct HistoryItem {
     /// The device.
     pub device: DeviceId,
-    /// The history row's `seq` (the datalogger's).
-    pub seq: u64,
+    /// The history row's `seq` (the datalogger's); `None` for a row that
+    /// is only relayed, not stored (see [`Record::seq`]).
+    #[serde(default)]
+    pub seq: Option<u64>,
     /// The experiment time of the checkpoint that made the row (its
     /// sender's stamp).
     pub t_exp: Option<f64>,
@@ -1060,7 +1065,7 @@ mod tests {
         let item = StreamItem::Events {
             device: None,
             records: vec![Record {
-                seq: 3,
+                seq: Some(3),
                 source: SOURCE_SYSTEM.into(),
                 event: "fault".into(),
                 data: serde_json::json!({"x": 1}),

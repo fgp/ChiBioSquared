@@ -605,8 +605,14 @@ impl Board {
                 d.lost.add(1, row.times.t_exp, None);
                 continue;
             }
-            let row = Row { seq: d.next_seq, ..row };
-            d.next_seq += 1;
+            // Only what is stored is numbered (relayed only: seq 0, none on
+            // the stream), so the stored numbers are dense but for loss.
+            let row = if store {
+                d.next_seq += 1;
+                Row { seq: d.next_seq - 1, ..row }
+            } else {
+                row
+            };
             records.push(record_of(&row));
             if store {
                 self.bytes += b;
@@ -779,8 +785,12 @@ impl Board {
                 continue;
             }
             let d = self.devs.get_mut(key).expect("on the board");
-            let row = Row { seq: d.next_seq, ..row };
-            d.next_seq += 1;
+            let row = if store {
+                d.next_seq += 1;
+                Row { seq: d.next_seq - 1, ..row }
+            } else {
+                row
+            };
             let items = history_items(key.as_ref().expect("a reactor"), &row);
             if store {
                 self.bytes += b;
@@ -1328,13 +1338,19 @@ fn slot_of(s: &Option<String>) -> Option<Slot> {
 }
 
 /// The stream record of an event row.
+/// A row's number on the stream: none for one that is only relayed (seq
+/// 0: not numbered).
+fn seq_of(r: &Row) -> Option<u64> {
+    (r.seq > 0).then_some(r.seq)
+}
+
 fn record_of(r: &Row) -> Record {
     let (source, event, data) = match &r.body {
         RowBody::Event { source, event, data } => (source.clone(), event.clone(), data.clone()),
         RowBody::History { .. } => ("reactor".into(), String::new(), serde_json::Value::Null),
     };
     Record {
-        seq: r.seq,
+        seq: seq_of(r),
         source,
         event,
         data,
@@ -1353,7 +1369,7 @@ fn history_items(device: &DeviceId, r: &Row) -> Vec<StreamItem> {
         .filter_map(|(name, v)| {
             Some(StreamItem::History(HistoryItem {
                 device: device.clone(),
-                seq: r.seq,
+                seq: seq_of(r),
                 t_exp: r.times.t_exp,
                 t_real: None,
                 slot: slot_of(&r.times.slot),

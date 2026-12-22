@@ -1028,6 +1028,11 @@ fn newest_offline(ctx: &Ctx) -> Result<Option<String>> {
     Ok(all.first().and_then(|e| e["info"]["folder"].as_str().map(str::to_string)))
 }
 
+/// A record's number, or that it is only relayed (not stored).
+fn seq_label(seq: Option<u64>) -> String {
+    seq.map_or_else(|| "(live only)".into(), |s| format!("#{s}"))
+}
+
 fn plain(v: &Option<PlainValue>) -> String {
     match v {
         None => "null".into(),
@@ -1492,12 +1497,14 @@ fn print_item(ctx: &Ctx, it: &WatchItem, prefix: &str) -> Result<()> {
         }
         WatchItem::Records { device, records } => {
             for r in records {
-                println!("{} #{} {} {}", device.as_ref().map(|d| d.as_str()).unwrap_or("system"), r.seq, r.event, r.data);
+                let d = device.as_ref().map(|d| d.as_str()).unwrap_or("system");
+                println!("{d} {} {} {}", seq_label(r.seq), r.event, r.data);
             }
         }
         WatchItem::History { device, rows } => {
             for h in rows {
-                println!("{device} #{} {} = {}", h.seq, h.var, h.value.as_ref().map(fmt::value).unwrap_or_else(|| "null".into()));
+                let v = h.value.as_ref().map(fmt::value).unwrap_or_else(|| "null".into());
+                println!("{device} {} {} = {v}", seq_label(h.seq), h.var);
             }
         }
         WatchItem::Committed { device, committed_seq } => println!("{device} committed up to {committed_seq}"),

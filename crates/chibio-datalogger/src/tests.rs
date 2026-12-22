@@ -477,7 +477,8 @@ fn only_items_of_the_open_experiment_are_stored() {
     let items = sub.take();
     assert!(values_of(&items).contains(&("var/hw.t".into(), Some(PlainValue::Float(1.0)))), "relayed");
     assert!(items.iter().any(|i| matches!(i, StreamItem::Checkpoint(c) if c.device == dev(DEV2) && c.t_exp.is_none())), "no experiment time: {items:?}");
-    assert!(items.iter().any(|i| matches!(i, StreamItem::History(h) if h.experiment.is_none() && h.t_exp.is_none())), "{items:?}");
+    assert!(items.iter().any(|i| matches!(i, StreamItem::History(h) if h.experiment.is_none() && h.t_exp.is_none() && h.seq.is_none())), "{items:?}");
+    assert!(items.iter().any(|i| matches!(i, StreamItem::Events { records, .. } if records[0].seq.is_none())), "not numbered: {items:?}");
     rig.ds.commit_now().unwrap();
     assert!(rig.seqs(DEV2).is_empty() && rig.stored(DEV2).is_empty());
     let warnings = || rig.ds.inspect(|b| b.foreign_warnings());
@@ -497,6 +498,9 @@ fn only_items_of_the_open_experiment_are_stored() {
     rig.ds.commit_now().unwrap();
     assert_eq!(rig.stored(DEV2)["var/hw.u"], PlainValue::Float(2.0));
     assert!(!rig.events(DEV2).iter().any(|e| e.1 == "foreign"));
+    // Only what is stored is numbered: the stored numbers are dense.
+    let seqs = rig.seqs(DEV2);
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "no gap");
     assert_eq!(rig.live(DEV2)["var/hw.u"], Some(PlainValue::Float(4.0)), "the live view has it");
     assert_eq!(warnings(), 1, "once per connection and id");
     // Once per connection and id: another connection warns again.

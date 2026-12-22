@@ -1915,7 +1915,7 @@ every record from what it receives and stores it:
 
 | Field | Content |
 |---|---|
-| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); never goes back while the datalogger runs: at the opening of an experiment it continues from the higher of the device's current number and the highest stored in that experiment, so a new experiment's numbers may start above 1 (and the device's committed `seq` in the stream may name rows of the previous experiment). After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event. Items that are only relayed (7.3) are numbered too, so the stored numbers have unexplained gaps where a device sent such items (before its `run`, after its `stop`) |
+| `seq` | per device, from 1, given by the datalogger when it applies an item it stores (one with the open experiment's id, 7.3; items only relayed get none, on the stream `seq` is absent) (a transactional event at its connection's checkpoint); never goes back while the datalogger runs: at the opening of an experiment it continues from the higher of the device's current number and the highest stored in that experiment, so a new experiment's numbers may start above 1 (and the device's committed `seq` in the stream may name rows of the previous experiment). After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event. So the stored numbers have no gap but for loss |
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
@@ -1946,7 +1946,7 @@ owner checkpoint**, at its stamp. At each checkpoint of a connection the
 datalogger takes the `var/` keys that this connection sent since its
 previous checkpoint and whose metadata says `record: true`, and writes
 one row per experiment id among them: a stored row for those tagged with
-the open experiment's id, a relayed-only row (numbered too, without
+the open experiment's id, a relayed-only row (without `seq` and
 `t_exp`) for the others, with the next `seq` and the checkpoint's time
 (for a script: the end of the handler run, shared by its values; for the
 adapters thread: its checkpoint, at most one a second). A script's own
@@ -2147,9 +2147,17 @@ across experiments.
   stays, with its metadata. Keys leave only with a `full` item (the
   whole state: a key not listed is gone) or with their device (a `gone`
   presence notice).
+* *Numbers*: only stored records and history rows have a `seq` (7.6).
+  Those only relayed (an idle reactor's, a reactor's of another
+  experiment) have none: they update what a watching client shows, but
+  the manager does not track them by `seq`: they never advance a
+  cursor's `seqs`, `records` and `history` (the database and the window
+  above it) leave them out, and a fresh cursor does not get them again
+  (it gets the current state). So a gap in the numbers a client holds
+  always means loss.
 * *History order*: the rows of one `history` item are in `t_exp` order,
-  ties by `seq` (rows without `t_exp`, which are not stored,
-  by `seq`). Across items they are not: a row can be earlier than one
+  ties by `seq` (rows without `t_exp` and `seq`, which are not stored,
+  first). Across items they are not: a row can be earlier than one
   already sent (owners stamp their own rows, 7.6, and the manager holds
   nothing back for a late one), so a client that draws or fills forward
   orders by (`t_exp`, `seq`) itself. `history` pages are in `t_exp`
@@ -2157,7 +2165,8 @@ across experiments.
 * *A fresh cursor* first gets the state under the filter, with
   metadata, then the items after it, so a client needs no separate `state`
   call to start.
-* *The cursor* holds per device the last `seq` delivered, a counter over
+* *The cursor* holds per device the last `seq` delivered (of stored
+  items), a counter over
   the window and the manager's epoch (random per start and new at every
   `reset`). It continues where `history` or the last batch ended, so
   committed and live data join in one place: a client loads `history`

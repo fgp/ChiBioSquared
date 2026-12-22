@@ -526,7 +526,7 @@ pub fn history_page(
     // database's): older ones are committed, or another experiment's.
     let newest_mem = recent
         .iter()
-        .filter(|h| h.seq > db_last)
+        .filter(|h| h.seq.is_some_and(|s| s > db_last))
         .filter_map(|h| h.t_exp)
         .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))));
     let newest = match (newest_db, newest_mem) {
@@ -537,7 +537,7 @@ pub fn history_page(
         Some(c) => c.clone(),
         None => {
             let b = query_buckets(query, newest)?;
-            let mem_last = recent.iter().map(|h| h.seq).max().unwrap_or(0);
+            let mem_last = recent.iter().filter_map(|h| h.seq).max().unwrap_or(0);
             HistoryCursor {
                 from_t_exp: b.from,
                 to_t_exp: b.to,
@@ -574,11 +574,13 @@ pub fn history_page(
         // database's is later (a row in memory can be earlier in `t_exp`
         // than a committed one: owners stamp their own rows).
         let mut before: Vec<Option<(f64, u64, Option<f64>)>> = vec![None; query.names.len()];
-        for h in recent.iter().filter(|h| h.seq > db_last && h.seq <= grid.last_seq) {
+        // (Rows only relayed have no `seq`: not stored, not counted.)
+        for h in recent.iter() {
+            let Some(seq) = h.seq.filter(|s| *s > db_last && *s <= grid.last_seq) else { continue };
             let (Some(t), Some(i)) = (h.t_exp, b.series_of(h.var.as_str())) else { continue };
             if t < page_from {
-                if before[i].is_none_or(|(bt, bs, _)| (t, h.seq) >= (bt, bs)) {
-                    before[i] = Some((t, h.seq, h.value.as_ref().and_then(numeric)));
+                if before[i].is_none_or(|(bt, bs, _)| (t, seq) >= (bt, bs)) {
+                    before[i] = Some((t, seq, h.value.as_ref().and_then(numeric)));
                 }
                 continue;
             }
@@ -617,7 +619,7 @@ mod page_tests {
     fn row(seq: u64, t: f64, var: &str, v: Option<f64>) -> HistoryItem {
         HistoryItem {
             device: DeviceId::new("M0-test").unwrap(),
-            seq,
+            seq: Some(seq),
             t_exp: Some(t),
             t_real: None,
             slot: None,
