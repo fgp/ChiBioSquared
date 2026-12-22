@@ -185,8 +185,12 @@ runs, no output driven), `running`.
   index from 0 to `chunks - 1` arrived exactly once (the manager then
   sends `stop` and starts over). `chunks = 0` is a first start, anything
   else a resume; what the reactor sends and restores is in design.md 6.3.
-  Every loaded script's thread starts and sends the script's full state;
-  the adapters thread sends all its keys again. `run` neither waits for
+  `RunRequest.experiment_id` is the experiment's random id (from
+  `open_experiment`): from `run` to the end of `stop` the reactor tags
+  every value and event it writes with it, and it tags every variable it
+  holds at once (design.md 6.10). Every loaded script's thread starts and
+  sends the script's full state; the adapters thread sends its keys again,
+  tagged. `run` neither waits for
   nor depends on the datalogger; the manager confirms the run with a
   `flush` with `sync` after it (design.md 7.10).
 * **`stop`**, from any phase, in this order: every script deactivated
@@ -194,8 +198,9 @@ runs, no output driven), `running`.
   and events, never waiting), manual sessions ended, leases released
   (outputs off), the `record` overrides of `hw.*` back to the
   declarations; `idle`; then the lifecycle lane sends a `clear` of the
-  device's script keys (live view only). The manager `flush`es with
-  `sync` after the `stop`s of an end.
+  device's script keys (live view only); then the reactor leaves the
+  experiment (what it writes from then on carries no experiment id). The
+  manager `flush`es with `sync` after the `stop`s of an end.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
 * **`var/<variable>/meta.record`** (design.md 7.14) is the user's override
@@ -267,15 +272,13 @@ the data stream are in [design.md](design.md) 6.10 and 7.3–7.8.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, design.md 3.3) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each with its source stamp and marked immediate or transactional by the call site: transactional is only a successful handler run's own state change (today: a script switching itself off with `deactivate()`), which waits for its connection's next checkpoint; all others immediate, design.md 7.6) |
-| 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each with its source stamp and the experiment id it was made under (`experiment`, absent: none), and marked immediate or transactional by the call site: transactional is only a successful handler run's own state change (today: a script switching itself off with `deactivate()`), which waits for its connection's next checkpoint; all others immediate, design.md 7.6) |
+| 3 | `value(ValueBatch)` | OneWay | — | — | reactor (each entry with the experiment id it was written under, `experiment`, absent: none; stored only if it is the open experiment's, design.md 7.3); supervisor (system state, no device, no id: stored while an experiment is open) |
 | 5 | `checkpoint(stamp: u64, dropped: u64)` | OneWay | — | — | reactor, each owner for its own connection: the end of a consistent step, with its source stamp and the updates the sink dropped since its last checkpoint that went out |
 | 6 | `clear(pattern: ClearPattern, stamp: u64)` | OneWay | — | — | reactor: the adapters thread at the process start, the lifecycle lane at `stop` (the device's script keys, live view only) |
-| 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
+| 12 | `open_experiment(folder) -> OpenedExperiment {id, segment, time_offset_s}` | Lane(store) | always | DEFAULT | manager (idempotent): writes this boot's `time_base` row if the experiment has none (the first one at the creation's real time, design.md 8.1); answers the experiment's id and this boot's segment and offset |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
 | 14 | `flush(sync: bool) -> ()` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager: without `sync` before it reads a resume state; with `sync` to confirm a run (after `run`) and after the `stop`s of an end |
-| 15 | `record(device) -> ()` | Lane(store) | always | DEFAULT | manager, at a member's first start (after the boot's `time_base` row, before `run`) |
-| 16 | `stop_recording(device) -> ()` | Lane(store) | always | DEFAULT | manager, at the end (a member that could not be stopped at once, the others after the end's `flush`) |
 | 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | manager only (`datalogger.ext.sock`) |
 
 * **One connection per key owner.** Every key has one owner thread,
@@ -324,14 +327,18 @@ the data stream are in [design.md](design.md) 6.10 and 7.3–7.8.
   again), the flush fails with `Unavailable`. It answers just OK; it
   never waits for a checkpoint (an owner's values after its last
   checkpoint are not part of it).
-* **`record(device)`, `stop_recording(device)`** (`InvalidState` without
-  an open experiment): only the devices the manager named, and the
-  system, are stored in the open experiment; the others are relayed to
-  the live view only. `record` stores what the device sends from then on
-  (nothing sent before), starting with each owner's full history row; the
-  set is kept in the experiment's database (`recorded` table), so a
-  restarted datalogger records the same devices again.
-  `close_experiment` ends every recording.
+* **What is stored** (design.md 7.3): a reactor's entries and events
+  only if their `experiment` is the open experiment's id (read from its
+  database at the open); the system device's while an experiment is
+  open; everything else goes to the live view only, without experiment
+  time, with the id it came with. An id that is not the open one (or one
+  with none open) is logged as a warning once per connection and id.
+  There is no call to start or stop recording a device.
+* **`OpenedExperiment {id, segment, time_offset_s}`**, the answer of
+  `open_experiment`: `id` the experiment's random id (`ExperimentId`;
+  JSON a string of 16 lowercase hex digits, msgpack a `u64`), `segment`
+  and `time_offset_s` (`exp - boot`) of this boot's `time_base` row, which
+  the manager sends with every `join`.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>}`**. Every stream carries the state snapshot
   (design.md 7.7).

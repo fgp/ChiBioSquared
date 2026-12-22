@@ -145,7 +145,7 @@ the clients.
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
 | `chibio-store-read` | lib | Read-only access to experiment databases: records, sample values, stored state, the scripts' copies, downsampled history | api, clock |
 | `chibio-script` | lib | The Rhai engine and the loader of a script's top level: the script API, declarations, `inspect`, the configuration checks (`check_config`), the script library (roots, system scripts; reading a script of an experiment's copy against its SHA-256), the standard variables' metadata. No runtime, no tokio, no SQLite | api, clock |
-| `chibio-datalogger` | lib + bin | The datalogger: the board (per-owner consistent state, held items, the recorded devices), the committer, the subscription, the write side of the experiment database (`db`) | api, clock, cq, store-read |
+| `chibio-datalogger` | lib + bin | The datalogger: the board (per-owner consistent state, held items, the open experiment), the committer, the subscription, the write side of the experiment database (`db`) | api, clock, cq, store-read |
 | `chibio-control` | lib + bin `chibio-reactor` | `store` (variables), `adapters`, `runtime` (running scripts: handlers, timers, threads, their data sinks), `reactor` (lifecycle, the adapters thread with the HAL poll, the lanes' data sinks, `ReactorControl`). No SQLite | api, clock, cq, script |
 | `chibio-supervisor` | bin | Child processes, presence notices, the system state, `ControlService`, clock trust | api, clock, cq |
 | `chibio-web` | bin | axum HTTP server, `/api/v2`, live stream, embedded frontend | api, manager |
@@ -176,7 +176,9 @@ does not know which one it has.
 | Control algorithms | the scripts of a reactor | the runtime only schedules them and applies their effects |
 | What a reactor sends (its keys, its events) | per key its owner thread in that reactor's process (6.10) | the datalogger receives it |
 | Numbers, experiment times, history rows and the stored state of a reactor; commits to the experiment database; the WAL checkpoint | the datalogger | readers open the database read-only |
-| Which devices the experiment records | manager ("record device X", "stop recording") | the datalogger keeps the set in the experiment database and restores it at its own start |
+| Which values and events belong to the experiment | the writer: each reactor tags every value and event it writes with the experiment id of its `run`, from `run` to the end of `stop` (6.10) | the datalogger stores only what is tagged with the open experiment's id |
+| The experiment's id (random, 64 bits) | manager, at the creation (in the `experiment` row) | the datalogger reads it when it opens the experiment and answers it; the manager sends it with `run` |
+| The time base (`time_base` rows) | the datalogger (a boot's row when it opens the experiment in a boot without one, the first at the creation's real time; `real` of the current row, 8.4) | the manager reads a boot's offset and segment from `open_experiment`'s answer for the joins |
 | The experiment's scripts (copy of the library in `scripts/`, with their hashes in the database) | manager, at the creation; never changed afterwards | reactors read the files and check the hashes |
 | The experiment (name, creation, end, notes, reactor names), the pointer to the current experiment | manager | the datalogger opens the pointer's experiment at its start; the manager tells it of changes |
 | Joining, resuming and stopping the reactors; each member's scripts and whether its join is confirmed | manager (its `members` table) | it acts on the supervisor's presence notices |
@@ -238,7 +240,7 @@ Who calls whom:
 | manager | supervisor | `presence_ping` (one-way); `time_status`, `confirm_time`, `rescan`, `restart_reactor`, `reset_*`: its own and forwarded |
 | manager | reactors | `join`, `resume`, `run`, `stop`, `add_script`, `lifecycle_state`; forwarded: `set_value`, manual control, script activation, `manual_measure` |
 | manager | HAL | forwarded calls (`chibioctl hal …`, `sim …`) |
-| manager | datalogger | `open_experiment`, `close_experiment`, `record`, `stop_recording`, `flush` (with or without sync); `listen` (its one subscription) |
+| manager | datalogger | `open_experiment` (answers the experiment's id and this boot's time base row), `close_experiment`, `flush` (with or without sync); `listen` (its one subscription) |
 
 Nobody inside the stack waits on the manager: the supervisor's presence
 notices are one-way and never block it.
@@ -874,7 +876,7 @@ the script library (7.1) and a SHA-256, never source text):
    the error in its join status until a later start succeeds. Nothing is
    written to the database: the reactor never writes it.
 
-**Run** (`run(experiment, generation, chunks)`), only in `loaded`:
+**Run** (`run(experiment, generation, chunks, experiment_id)`), only in `loaded`:
 refused, staying `loaded`, unless every resume chunk from 0 to
 `chunks - 1` arrived exactly once.
 
@@ -891,22 +893,26 @@ refused, staying `loaded`, unless every resume chunk from 0 to
   before the crash is what the datalogger last committed, so a script may
   repeat what it did after it (for example a dilution step).
 
-Either way every loaded script's thread starts and first sends the
-script's whole state (restored, at a resume); the adapters thread sends
-all its keys again, the persisted ones included (section 6.10). Handlers
-start once the run is set up (and the device is Ready), each active
-script with its `lifecycle("started")`.
+Either way, first the reactor enters the experiment: from now on every
+value and event it writes is tagged with `experiment_id`, and so is every
+variable it brings into the run (6.10). Then every loaded script's thread
+starts and first sends the script's whole state (restored, at a resume);
+the adapters thread sends its keys again, now tagged. Handlers start once
+the run is set up (and the device is Ready), each active script with its
+`lifecycle("started")`.
 
 `run` neither waits for nor depends on the datalogger; it makes no commit
 of its own. **The join counts once the manager has confirmed it**
 (docs/controlscripts.md, "Lifecycle events"): after `run` it calls the
 datalogger's `flush` with sync, and only then records the join in its own
 table (`members.joined_at`, 7.10). The datalogger stores what the device
-sends from `run` on, because the manager told it "record device X" just
-before (7.3). A member whose join is not recorded (a failed flush, a
+sends from `run` on, because it is tagged with the open experiment's id
+(7.3). A member whose join is not recorded (a failed flush, a
 crash before it) starts afresh at its next join; one whose run is
 running but not confirmed is confirmed by a flush alone, without
-restarting it.
+restarting it. While that flush keeps failing the manager raises
+`manager/alert/join/<device>` (7.10); the reactor runs on and its scripts
+can be switched on.
 
 After the run starts every script is **inactive** unless it was active
 before (resume). Scripts have these states
@@ -971,9 +977,13 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
   last values and events as it ends), manual sessions are ended and the
   leases released (outputs off), the `record` overrides of `hw.*` go back
   to the declarations, and the lifecycle lane clears the device's script
-  keys from the live view (6.10); the reactor is `idle`. It does not wait
-  for the datalogger: the manager follows with a `flush` with sync. In
-  `idle` it answers `Ok` without doing anything.
+  keys from the live view (6.10); the reactor is `idle`. All of it is
+  still the experiment's (tagged with its id when written: the released
+  outputs too, though the adapters thread sends them later); then the
+  reactor leaves the experiment, and what it writes from then on carries
+  no experiment id. It does not wait for the datalogger: the manager
+  follows with a `flush` with sync. In `idle` it answers `Ok` without
+  doing anything.
 
 Why scripts are switched on and off one by one: the phases of an experiment need
 different controllers at different times (thermostat first, then the OD
@@ -988,7 +998,10 @@ One `Store` per reactor process (`chibio-control/src/store/`), shared by
 script threads, API lanes and the adapters. Every write stores its
 **stamp** with the value: boot time (`CLOCK_BOOTTIME`) in µs, the time of
 the write (a handler run's writes all carry the time the run committed);
-the variable's owner sends it with the value (6.10).
+and the **experiment** the reactor runs at the time of the write (its id,
+or none; under the same lock as the write). Entering an experiment
+(`run`) tags every variable with its id. The variable's owner sends both
+with the value (6.10).
 
 **Variables.** A variable is named `<namespace>.<name>` (the device's: `hw.<group>.<name>`) and has metadata
 (`VarMeta`) and a value (float, int, bool or string):
@@ -1279,9 +1292,10 @@ bookkeeping of an expiry (the release in the store). Whichever thread
 releases a session (the adapters thread at expiry, the API lane for
 `release_manual`, a lifecycle call) puts the `manual_released` event, with
 its reason (`by`), on a queue that the adapters thread drains into its own
-data sink (`Inner.device_events`); the store records only the release. While a session is
-open, a reactor that runs no experiment sends its persisted `hw.*` too
-(they show the manual control; 6.10). Who creates and renews sessions:
+data sink (`Inner.device_events`); the store records only the release.
+The outputs a session sets and its release are sent like every other
+write; on a reactor that runs no experiment they are shown, not stored
+(6.10). Who creates and renews sessions:
 `chibio-web` one per open page (section 9.3); `chibioctl reactor <dev> set
 <raw variable> <value>` one per command, kept alive with `--hold` until
 Ctrl-C.
@@ -1360,6 +1374,25 @@ defaults, which would look like measurements), and a script's key that
 leaves its key set (the `every` timers of a script switched off). The one
 removal is a **clear** (below), and it acts on the live view only.
 
+**Experiment ids.** Every entry and every event also carries the
+**experiment** it belongs to: the random id of the experiment the reactor
+ran when it was written (`ExperimentId`, 64 bits; none outside any
+experiment). The reactor enters an experiment at `run` (the id comes with
+it) and leaves it at the end of `stop`. Like the stamp, the id is taken at
+write time: the store keeps it with each value (6.4), so a value written
+during the run and sent later (the outputs `stop` releases, sent by the
+adapters thread after the reactor went idle) still carries the run's id,
+and one written after the reactor left the experiment (an idle reactor, a
+manual session on it, a restarted process before its resume) carries
+none. Entering an experiment tags every variable the reactor holds with
+its id, so the keys that never change (`hw.id`, `hw.led_v.scale`, ...) and
+the values brought in (a resume's) are the experiment's. Keys that are
+not variables (`status/`, `run/`, script fields) take the id at the time
+they are sent; events the id at the time they are made. The datalogger
+stores what carries the open experiment's id and only relays the rest
+(7.3); the id passes through to the manager's clients with every value,
+record and history row.
+
 **Stamps.** Every entry and every event carries the time it happened,
 stamped by its owner: boot time (`CLOCK_BOOTTIME`, the `Clock`'s
 `boot_ns`) in µs. A script's variables carry the time their run committed
@@ -1431,8 +1464,9 @@ central sweep, and it never waits.
 * **No connection** (the datalogger gone, a connect failed): the sink
   waits 1 s, then tries to connect once a second. After a connect it
   sends the hello, **every key it holds** (what it sent, overlaid with the
-  changes not sent yet: the owner's current state), the queued events and
-  a checkpoint. A full state that does not fit the buffer (the adapters
+  changes not sent yet: the owner's current state, each value with the
+  experiment id it was written with), the queued events and a
+  checkpoint. A full state that does not fit the buffer (the adapters
   thread's `hw.*` with metadata, some 10–30 KiB) goes out over several
   retries.
 * **Noticing a dead connection.** A sink that sends finds a dead
@@ -1475,16 +1509,14 @@ last checkpoint (keys and transactional events).
 
 **When an owner sends its full state.** The first thing a script's thread
 sends at `run` is the script's whole state (restored, at a resume; a
-script never active sends `run/active/<script> = false`). A reactor that
-runs no experiment (`idle`, `loaded`, and a member restarted and not yet
-resumed) does **not** send the variables a resume restores (`persist:
-true`: the raw outputs, `hw.led_v.scale`), so it cannot overwrite a
-member's stored state before the resume reads it; everything else (the
-status keys, sensors and info, its events) it sends as usual. At `run` the
-adapters thread sends all its keys again, the persisted ones included (so
-the experiment gets the keys that never change, `hw.id`, `hw.slot`, ...,
-after the manager's "record device X", 7.3), and likewise when a manual
-session starts (the UI shows manual control from them).
+script never active sends `run/active/<script> = false`). Every owner
+sends all its keys whatever the reactor does: a reactor that runs no
+experiment (`idle`, `loaded`, a member restarted and not yet resumed)
+sends its outputs and `hw.led_v.scale` too, so the live view always shows
+what it drives; they carry no experiment id, so they cannot overwrite a
+member's stored state before the resume reads it. At `run` the re-tagged
+variables go out again (the sink sends a value whose id changed), now
+the experiment's.
 
 **Clears.** A `clear(pattern, stamp)` removes from the datalogger's live
 view, never from the stored state, the device's keys that match the
@@ -1510,7 +1542,8 @@ transport in 3.2.
 
 All data of an experiment lives in one SQLite database with two writers:
 the **datalogger** (every record, the history, the stored state of every
-recorded reactor, the recorded set, the commits and the WAL checkpoints)
+reactor that ran the experiment, the time base, the commits and the WAL
+checkpoints)
 and the **manager** (the experiment's metadata: creation, notes, names,
 members with their scripts and joins, the "ending" mark and the end; and
 `query`). SQLite serialises them. The reactors never open
@@ -1518,9 +1551,9 @@ the database, and the supervisor and the web service do not touch it. The
 code is split by role: the write side is `chibio-datalogger::db`, the
 read side a crate of its own, `chibio-store-read` (used by the manager),
 and the file-level code (folders, the pointer, the CSV export) is the
-manager's module `chibio-manager::storage`. Which devices are stored the
-manager decides (7.3), how and when the datalogger (7.3, 7.6); what the
-reactors send is in 6.10.
+manager's module `chibio-manager::storage`. What is stored is what the
+reactors tagged with the experiment's id (6.10); how and when, the
+datalogger decides (7.3, 7.6).
 
 Units: wall times are milliseconds since the Unix epoch (`EpochMs`, SQL
 `INTEGER`), experiment times are seconds (`f64`, SQL `REAL`). The data
@@ -1583,7 +1616,7 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
 `experiment.sqlite` is created by the manager (`ManagerDb::create`) with
 the schema in `chibio-datalogger/src/db/schema.rs`. `PRAGMA
 application_id` is `0x43484942` ("CHIB") and `PRAGMA user_version` is
-`chibio_store_read::SCHEMA_VERSION` (10). Every open checks both and
+`chibio_store_read::SCHEMA_VERSION` (11). Every open checks both and
 refuses any other version: there are no migrations, because the software
 is only updated between experiments and old data need not stay readable.
 All tables are `STRICT` (external tools need SQLite 3.37 or newer); the
@@ -1596,7 +1629,6 @@ erDiagram
     members
     scripts
     time_base
-    recorded
     devices ||--o{ records : "dev"
     devices ||--o{ state : "dev"
     devices ||--o| state_commits : "dev"
@@ -1606,16 +1638,15 @@ erDiagram
 
 | Table | Columns | Written by |
 |---|---|---|
-| `experiment` | `id` (always 1), `folder`, `name` (as typed), `created`, `created_clock` (`synced` / `user_confirmed`), `ending` (the mark `end_experiment` writes first), `ended` (NULL while current), `notes` (free text), `default_config` (the scripts offered first when a reactor is added, as JSON; NULL: the standard set) | manager |
+| `experiment` | `id` (always 1), `experiment_id` (the experiment's random id, 16 hex digits: what its reactors tag their data with, 6.10), `folder`, `name` (as typed), `created`, `created_clock` (`synced` / `user_confirmed`), `ending` (the mark `end_experiment` writes first), `ended` (NULL while current), `notes` (free text), `default_config` (the scripts offered first when a reactor is added, as JSON; NULL: the standard set) | manager |
 | `members` | `device_id` (unique), `scripts` (JSON: name, path and hash of each script of the first start and of every `add_script`: the scripts a resume joins with), `added_at`, `joined_at` (when its first start's join was confirmed, 7.10; NULL: not joined, the next join is a first start). A device stays a member until the experiment ends | manager |
 | `scripts` | `path` (key; relative to the experiment's `scripts/`), `sha256` (of the copied file), `info` (its declarations, `ScriptInfo` as JSON) or `error` (why it does not load); exactly one of `info` and `error`. No source text | manager, at the creation |
 | `devices` | `dev` (integer key), `device_id` (unique), `name` (readable name, may be NULL), `joined_at` (NULL: named but never joined) | datalogger (its row, at the device's first commit); manager (`name`) |
-| `time_base` | `segment` (key; one row per boot of the controller), `exp`, `boot`, `real` (NULL: floating), `boot_id` (unique): the experiment's time base (8.1) | manager (the first row at the creation, a new boot's row at its first resume); datalogger (`real` of the current boot's row, 8.4) |
-| `recorded` | `device_id` (key): the devices whose data the datalogger stores (7.3) | datalogger, as the manager says (`record`, `stop_recording`) |
+| `time_base` | `segment` (key; one row per boot of the controller), `exp`, `boot`, `real` (NULL: floating), `boot_id` (unique): the experiment's time base (8.1) | datalogger only (a boot's row when it opens the experiment in a boot without one, the first at the creation; `real` of the current boot's row, 8.4) |
 | `records` | `dev`, `seq`, `kind` (0 history row, 1 event), `t_exp` (the sender's stamp in experiment time; need not grow with `seq`), `slot`, `source`, `event`, `data` (JSON text); key (`dev`, `seq`) | datalogger |
 | `variables` | `var` (integer key), `name`, `type` (`bool`, `int`, `float`, `string`); unique (`name`, `type`) | datalogger, insert only |
 | `sample_values` | `dev`, `seq`, `var`, `value`; key (`dev`, `seq`, `var`): the values of a history row, only the variables that changed (a NULL is a gap: the variable was null) | datalogger |
-| `state` | `dev`, `key`, `value` (NULL: null), `meta`; key (`dev`, `key`): one row per key the device sent while recorded, each owner's part as of its last committed checkpoint; rows are only ever overwritten | datalogger |
+| `state` | `dev`, `key`, `value` (NULL: null), `meta`; key (`dev`, `key`): one row per key the device sent tagged with the experiment's id, each owner's part as of its last committed checkpoint; rows are only ever overwritten | datalogger |
 | `state_commits` | `dev` (key), `seq`, `t_exp`: the highest `seq` before the last commit, and the highest experiment time of the device's checkpoints | datalogger |
 | `clean_stop` | one row: the datalogger stopped after it had written every reactor's last messages | datalogger |
 
@@ -1660,34 +1691,45 @@ it is).
 
 ```mermaid
 flowchart TD
-    S["reactors' key owners: keys, events, clears, checkpoints"] -->|"cq, one way, a connection per owner"| B["the datalogger's board (memory): each owner's consistent state, held items, numbered records, the recorded devices"]
+    S["reactors' key owners: keys, events, clears, checkpoints"] -->|"cq, one way, a connection per owner"| B["the datalogger's board (memory): each owner's consistent state, held items, numbered records, the open experiment"]
     B -->|"commit: every 60 s, at the end of a connection, at flush"| W["experiment.sqlite-wal (page cache, no fsync; a flush with sync fsyncs)"]
     W -->|"wal_checkpoint PASSIVE every 15 min: fsync"| D["experiment.sqlite (durable)"]
     B -->|"listen: the subscription"| M["manager: live state, window"]
     D -->|"read-only connections"| R["history, records, export, resume state"]
 ```
 
-**Which devices are recorded: the manager says so.** The datalogger
-stores the data of the devices the manager named, and of the system
-device (the supervisor's and its own keys) while an experiment is open.
-The manager says "record device X" (`record`) in a member's first start,
-after the boot's `time_base` row is written (so every recorded item has an
-experiment time) and before `run` (so `run`'s events, `joined` and the
-rest, are stored); and "stop recording" (`stop_recording`) at the end,
-after the member's `stop` and the `flush`, or at once for a member that
-cannot be stopped; `close_experiment` ends every recording. Nothing a
-device sent before it was named is stored: what the experiment stores of
-it is what it sends from `run` on, and that starts with every owner's full
-state (6.10), so the keys that never change are in it and the previous
-experiment's keys still in the live view are not. The datalogger keeps the
-set in the experiment database (`recorded`) and reads it back when it
-opens the experiment again at its own start, before the reactors
-reconnect: a running experiment goes on being stored across a restart of
-the datalogger without the manager. A device not named is relayed to the
-live view only, without experiment time.
+**What is stored: what carries the open experiment's id.** Every value
+and event a reactor sends carries the id of the experiment it belongs to
+(6.10: tagged by the reactor when it was written, from `run` to the end
+of `stop`). The datalogger, which has the experiment open, stores a value
+(in the `state` table, and in the history rows), an event or a history
+row only if its id is the open experiment's; everything else (an idle
+reactor's, a manual session's on it, a restarted process's before its
+resume, the values of an ended or other experiment) goes to the live view
+only, without experiment time, with the id it came with. The system
+device (the supervisor's and the datalogger's own keys and events) is
+stored while an experiment is open. There is no list of recorded devices
+and no call to start or stop recording: what the experiment stores of a
+reactor is what it sends from its `run` on, which starts with every
+owner's full state, tagged (6.10), so the keys that never change are in
+it and the previous experiment's keys still in the live view are not.
+At the end, a member that could not be stopped stores nothing once the
+experiment is closed (nothing is open, or another experiment with another
+id). A datalogger restarted during a run opens the experiment again at
+its own start, before the reactors reconnect, and goes on storing what
+they resend (each value with its original id) without the manager. An
+item that carries an id which is not the open experiment's (or arrives
+while none is open) is a warning in the datalogger's log, once per
+connection and id: normally a member that was absent at an end, or the
+shadow an owner resends after a restart of the datalogger.
+
+The datalogger writes nothing of a boot before that boot's `time_base`
+row: when it opens an experiment (at its own start, or `open_experiment`)
+in a boot that has no row, it writes the row first (8.1), so every
+stored item has an experiment time.
 
 **Transactions.** One commit is one `BEGIN IMMEDIATE` transaction for all
-recorded devices: per device the keys changed (each owner's part as of
+devices: per device the keys changed (each owner's part as of
 its last checkpoint; a null as NULL), the events and history rows
 numbered so far, and its `state_commits` row. Rows are only ever
 overwritten: a restarted reactor or a new run overwrites a key when its
@@ -1699,7 +1741,9 @@ for it and makes no commits of its own (6.10). The manager asks: `flush`
 reads every connection to its current end (7.7), commits, and answers;
 with `sync` the commit is forced to flash. A join counts once the
 manager's `flush` with sync after `run` succeeded (7.10), and an end once
-the `flush` with sync after the `stop`s did.
+the `flush` with sync after the `stop`s did (what reaches the datalogger
+after it, before the close, is stored by the close's commit; see
+docs/openissues.md for the released outputs).
 
 **A failed commit is never tried again.** It is rolled back; its events
 and history rows are dropped, and the device's next commit carries a
@@ -1714,7 +1758,7 @@ the failed commit get its error, and a device holding behind it goes on.
 
 | What | When | Constant |
 |---|---|---|
-| Periodic commit of every recorded device's state, events and history rows | every 60 s | datalogger `--commit-interval` (`CHIBIO_COMMIT_INTERVAL`) |
+| Periodic commit of every device's stored state, events and history rows | every 60 s | datalogger `--commit-interval` (`CHIBIO_COMMIT_INTERVAL`) |
 | Commit with the records received up to then | the end of a reactor's connection, `flush` | |
 | The same, forced to flash (`synchronous=FULL`) | `flush` with sync (the manager's, after a `run` and at an end) | |
 | WAL checkpoint (`PASSIVE`) | after the first periodic commit past each 15 min; at the end of the datalogger's stop | `DEFAULT_WAL_CHECKPOINT_INTERVAL` |
@@ -1825,15 +1869,14 @@ command queue a script is always a name, a path and a hash, never text.
 ### 7.5 The stored state
 
 The `state` table is what the manager needs to continue a run after a
-restart: one row per key the device sent while recorded, each owner's
-part as of its last commit (the `var/`, `script/`, `run/` and `status/`
-keys of 6.10; `value` as an SQLite scalar or JSON text, NULL for null,
-`meta` the key's metadata as JSON). Only recorded devices are written, and
-a reactor that runs no experiment does not send the persisted variables
-(6.10), so an idle member never overwrites its stored state before its
-resume reads it. A manual session on a member in that window (seconds
-between a restart and its resume, or after a refused join) sends `hw.*`
-that is stored: a user who intervenes then is responsible for it. A resume
+restart: one row per key the device sent tagged with the experiment's id,
+each owner's part as of its last commit (the `var/`, `script/`, `run/`
+and `status/` keys of 6.10; `value` as an SQLite scalar or JSON text,
+NULL for null, `meta` the key's metadata as JSON). What a reactor sends
+outside a run carries no id (6.10), so an idle member never overwrites
+its stored state before its resume reads it, nor does a manual session on
+it in that window (seconds between a restart and its resume, or after a
+refused join): it is shown, not stored. A resume
 restores the `var/`, `script/` and `run/` keys, never `status/`, and skips
 nulls.
 
@@ -1872,11 +1915,11 @@ every record from what it receives and stores it:
 
 | Field | Content |
 |---|---|
-| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); never goes back while the datalogger runs: at the opening of an experiment it continues from the higher of the device's current number and the highest stored in that experiment, so a new experiment's numbers may start above 1 (and the device's committed `seq` in the stream may name rows of the previous experiment). After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event |
+| `seq` | per device, from 1, given by the datalogger when it applies the item (a transactional event at its connection's checkpoint); never goes back while the datalogger runs: at the opening of an experiment it continues from the higher of the device's current number and the highest stored in that experiment, so a new experiment's numbers may start above 1 (and the device's committed `seq` in the stream may name rows of the previous experiment). After a datalogger restart the numbers of items that were never committed are given again; the numbers of a failed commit's rows stay a gap, explained by a `records_lost` event. Items that are only relayed (7.3) are numbered too, so the stored numbers have unexplained gaps where a device sent such items (before its `run`, after its `stop`) |
 | `kind` | `sample` (a history row) or `event`, with the payload below |
 | `source` | a script name, `runtime`, `manual`, `hal`, `system`, `datalogger` |
 | `slot` | the slot the reactor was plugged into (null if absent), from the device's `run/slot` |
-| `t_exp` | experiment time of the sender's stamp (a transactional event's and a history row's: their checkpoint's), converted with the current boot's row of the time base (8.1); none for a device that is not recorded. It need not grow with `seq` (owners stamp their own items, and a deferred send keeps its true time) |
+| `t_exp` | experiment time of the sender's stamp (a transactional event's and a history row's: their checkpoint's), converted with the current boot's row of the time base (8.1); none for what is not stored (7.3). It need not grow with `seq` (owners stamp their own items, and a deferred send keeps its true time) |
 | `t_real` | not stored: the real time of `t_exp`, which the manager (and the store's readers) add from the time base when they hand a record out (8.4) |
 
 | Kind | Payload | Storage |
@@ -1899,10 +1942,12 @@ export, the web's live rows), and the
 live device time is the highest checkpoint time seen.
 
 **History rows** are made at checkpoints, not by scripts: **one per
-owner checkpoint**, at its stamp. At each checkpoint of a recorded device's
-connection the datalogger takes the `var/` keys that this connection sent
-since its previous checkpoint and whose metadata says `record: true`, and
-writes one row for them, with the next `seq` and the checkpoint's time
+owner checkpoint**, at its stamp. At each checkpoint of a connection the
+datalogger takes the `var/` keys that this connection sent since its
+previous checkpoint and whose metadata says `record: true`, and writes
+one row per experiment id among them: a stored row for those tagged with
+the open experiment's id, a relayed-only row (numbered too, without
+`t_exp`) for the others, with the next `seq` and the checkpoint's time
 (for a script: the end of the handler run, shared by its values; for the
 adapters thread: its checkpoint, at most one a second). A script's own
 variables and the `hw.*` values it wrote land in different rows (up to a
@@ -1910,7 +1955,7 @@ second apart). A variable that changed several times within one
 checkpoint keeps only its last value; `hw.*` history therefore has at most
 one row a second. A checkpoint that changed no `record` variable makes no
 row. An owner's first checkpoint on a new connection, its first after
-"record device X", the first of each segment and the first after history
+first tagged with the open experiment's id (its `run`), the first of each segment and the first after history
 rows were lost (a failed commit, a full queue) write every `record`
 variable that owner sent on that connection, so that readers always have a
 starting value without another owner's stale one. A `record` variable set
@@ -1949,8 +1994,8 @@ numbered, relayed and stored together with them, at the checkpoint's
 stamp; a connection that ends without a checkpoint drops it like its
 keys. The datalogger never guesses from the source.
 
-Events are stored only for a recorded device (7.3); those of the others
-are relayed to the subscriber and dropped.
+Events are stored only if they carry the open experiment's id (7.3); the
+others are relayed to the subscriber and dropped.
 
 **Loss at the senders** is not a record: each data sink counts the
 updates it dropped (6.10), every checkpoint carries the count, and the
@@ -2039,13 +2084,26 @@ stream; the reactors serve none of them.
 | `logs(LogQuery, max_wait)` | a page of the journal (the stack's units or all), filtered, with cursors back and forward; going forward a long poll | `limit` 1 to 1000; `max_wait` at most 10 s; docs/rpc-methods.md |
 
 The manager's own keys in the system state: `manager/experiment` (the
-current experiment; null without one), `manager/name/<device>` (a
-reactor's readable name in it; null once the device has none) and
+current experiment, with its `id`; null without one), `manager/name/<device>` (a
+reactor's readable name in it; null once the device has none),
 `manager/join/<device>` (its join
 status: runs, failures, back-off, last failure, last action, generation,
 the experiment of its confirmed run, and the error of a refused `join`,
-`resume` or `run`, 7.10). They follow the rule of every key: one that is
+`resume` or `run`, 7.10) and `manager/alert/join/<device>` (a run whose
+join is not confirmed yet, 7.10). They follow the rule of every key: one that is
 unset becomes a null and stays.
+
+**Alerts.** A system key `<owner>/alert/<…>` (`datalogger/alert/commit`,
+`datalogger/alert/queue_full`, `manager/alert/join/<device>`) is a
+warning while it is not null: its value (a short text, or data) says
+what is wrong. Clients show every such key the same way (the web UI turns
+its system banner from OK to a warning), without knowing the keys.
+
+**Experiment ids in the stream.** Every entry, record and history row the
+manager relays carries the id of the experiment it was sent under
+(`experiment`, 6.10; absent: none). Clients can tell an ended or other
+experiment's values from the current one's (`manager/experiment`'s
+`id`).
 
 **`history`** reads the committed rows from the database and adds the rows
 the manager holds in its window above the database's highest `seq` (a
@@ -2090,7 +2148,7 @@ across experiments.
   whole state: a key not listed is gone) or with their device (a `gone`
   presence notice).
 * *History order*: the rows of one `history` item are in `t_exp` order,
-  ties by `seq` (rows without `t_exp`, of a device that is not recorded,
+  ties by `seq` (rows without `t_exp`, which are not stored,
   by `seq`). Across items they are not: a row can be earlier than one
   already sent (owners stamp their own rows, 7.6, and the manager holds
   nothing back for a late one), so a client that draws or fills forward
@@ -2175,27 +2233,30 @@ the run it confirmed, and the error of a refused `join`, `resume` or
    manager) is confirmed by a `flush` with sync alone, retried with
    back-off, never restarted for it.
 2. It sends the datalogger `flush`, which also commits what the crashed
-   process's connections last checkpointed. The first resume of a boot
-   writes the boot's row of the time base (8.1) and opens the experiment
-   in the datalogger again; every `join` carries the row's offset and
-   segment.
+   process's connections last checkpointed, and `open_experiment`, which
+   answers the experiment's id and the current boot's row of the time
+   base (the datalogger writes that row if the boot has none, 8.1); every
+   `join` carries the row's offset and segment, every `run` the id.
 3. A member without a confirmed join (`members.joined_at` NULL) gets a
-   **first start**: "record device X" to the datalogger (after the boot's
-   row, before `run`, 7.3), `join` with the member's scripts, `run` with
+   **first start**: `join` with the member's scripts, `run` with
    no chunks (every script inactive), the system defaults of script
    settings and the `record` overrides as writes (7.13, 7.14), then the
    confirmation: `flush` with sync, and only then `joined_at` is written.
    A failed confirmation is retried with back-off without restarting the
    reactor: once the datalogger is back, every owner reconnects with its
    full state and the join lands; if the reactor dies before that, nothing
-   is stored as joined and the next sequence starts afresh.
+   is stored as joined and the next sequence starts afresh. From the first
+   failed attempt until the confirmation (or until the device leaves) the
+   manager sets the system key `manager/alert/join/<device>` to a short
+   text ("join not confirmed: the datalogger's flush keeps failing since
+   <time>"), null otherwise: a warning in the UI (7.8, system keys). The
+   reactor runs on, and scripts may be switched on meanwhile.
 4. A member with a confirmed join is **resumed**: the manager reads the
    device's rows of the `state` table (without `status/` keys and nulls),
    sends `join` with the member's scripts from `members`, the entries as
    resume chunks (slices of at most one message, split between keys), and
    `run` with the number of chunks, and confirms it with a `flush` with
-   sync. No "record" is needed: the device is still in the datalogger's
-   recorded set.
+   sync.
 5. `run` takes the time base of the `join` (8.1), restores the variables,
    script fields, the timers of the scripts that were active, last runs
    and active set, starts every script's thread (the active ones with
@@ -2477,15 +2538,25 @@ The experiment's database holds its **time base**, the table `time_base`
 | `real` | the real time (epoch ms) of that instant; `NULL`: not known yet ("floating") |
 | `boot_id` | the kernel's boot ID, to find the current boot's row |
 
-* **The first row** is written at the creation: `exp` 0, the boot time
-  and the real time of the creation. It always has `real`: creating an
-  experiment needs a trusted clock (8.5).
-* **A new boot's row** is written by the manager at the first resume of a
-  boot, before any reactor of the boot starts (7.10): `boot` 0, `exp` the
-  highest experiment time stored before the reboot (records and stored
-  states, all devices), `real` `NULL`. The downtime is not counted: the
-  experiment continues where its data ends. The manager then opens the
-  experiment in the datalogger again, which reads the row.
+Only the datalogger writes the time base. When it opens an experiment (at
+its own start for the current experiment, or at `open_experiment`) and
+the experiment has no row for the current boot (`boot_id`), it writes one,
+in one transaction, before it stores anything:
+
+* **The first row**, when there is none (the manager's first
+  `open_experiment` right after the creation): `exp` 0, `real` the
+  creation's real time (`experiment.created`, written by the manager; it
+  is trusted: creating an experiment needs a trusted clock, 8.5), `boot`
+  that instant in this boot's time.
+* **A new boot's row**: `boot` 0, `exp` the highest experiment time
+  stored before the reboot (records and stored states, all devices), `real`
+  `NULL`. The downtime is not counted: the experiment continues where its
+  data ends. The datalogger opens the current experiment at its own start,
+  so the row exists before any reactor of the boot is resumed (7.10).
+
+`open_experiment` answers the current boot's row (its segment and offset
+`exp - boot`) with the experiment's id; the manager takes them from there
+and never computes or writes a row itself.
 * **Within a boot** experiment time is
 
   ```
@@ -2500,9 +2571,8 @@ The experiment's database holds its **time base**, the table `time_base`
   sees it in `info.dt`. Script timers and `info.dt` are in experiment
   time (docs/controlscripts.md, "Events and handlers").
 * **The datalogger converts** the senders' stamps (boot time in µs, 6.10)
-  of every record and checkpoint of a recorded device to experiment time
-  with the current boot's row. Items of a device that is not recorded get
-  none.
+  of every stored record and checkpoint to experiment time with the
+  current boot's row. Items that are not stored (7.3) get none.
 
 Experiment time never goes back. The times of a device's records need not
 grow with their `seq` (each owner stamps its own items, 7.6).
@@ -2899,7 +2969,7 @@ confirms.
 | `chibio-hal` | `cq-dispatch` (the stack's listener) and `cq-dispatch-ext` (the manager's); `hal-exec-Mx` (one per slot: runs that slot's jobs in order); `hal-safety` (expiry of leases and TTLs, ends of pump runs and pulses, spin-up steps; never touches the bus); `hal-maint` (bus recovery, re-probes, re-initialisation); `hal-watchdog`; the pipe watcher. Details: [hal.md](hal.md), "Threads, executor and locking" |
 | `chibio-reactor` | `cq-dispatch`, `cq-dispatch-ext`; the lanes `cq-lane-api`, `cq-lane-lifecycle`, `cq-lane-measure`; `adapters` (the adapters' step, the HAL poll, pause and resume, manual expiry, the device's keys); `script:<name>` (one per loaded script, from `run` to `stop`); `measure:<name>` (one per measurement in progress); `script-monitor`; `script-completions`; `shutdown` and `release` (the bounded exits); the pipe watcher. Each key owner among them has its own datalogger connection (6.10). No tokio, no SQLite |
 | `chibio-supervisor` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-api`; `sup-hal`, `sup-datalogger`, `sup-manager` (spawn, poll and respawn that child); `sup-scan` (scans, device list, new reactor processes); `sup-r<n>-<id>` (one per reactor process: spawn, `force_release`, ping, respawn; `n` counts the devices seen, the id is cut from the front to fit Linux's 15 bytes); `sup-presence` (presence notices to the manager); `sup-publish` (the system state to the datalogger); `sup-time` (clock trust every 2 s, the newest commit time every 60 s from the database files' modification times); the pipe watcher. No tokio, no SQLite |
-| `chibio-datalogger` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-store` (`open_experiment`, `close_experiment`, `record`, `stop_recording`); `ds-committer` (commits at the interval, at the end of a connection and for `flush`, the WAL checkpoints); `ds-clock-watch` (waits on a `timerfd` for settings of the real-time clock, 8.4); `ds-shutdown-writer`; the pipe watcher. No tokio |
+| `chibio-datalogger` | `cq-dispatch`, `cq-dispatch-ext`, lane `cq-lane-store` (`open_experiment`, `close_experiment`); `ds-committer` (commits at the interval, at the end of a connection and for `flush`, the WAL checkpoints); `ds-clock-watch` (waits on a `timerfd` for settings of the real-time clock, 8.4); `ds-shutdown-writer`; the pipe watcher. No tokio |
 | `chibio-manager` | a tokio runtime (`manager-rt`, 2 workers; a blocking pool for SQLite and `query`); `cq-dispatch` (presence notices, `ping`); `manager-live` (the datalogger subscription); `manager-presence-ping`; the pipe watcher |
 | `chibio-web` | one tokio runtime: request handlers, per stream connection a `watch_next` loop and a keep-alive task |
 
@@ -3124,9 +3194,9 @@ How they fit together:
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |
 | `chibio-supervisor` dies | every child shuts down through its parent pipe: the HAL switches off first and the reactors lose power (accepted) | every running reactor pauses with its stored state | systemd restarts the whole stack; the new supervisor starts every process afresh; the manager's ping brings the presence of the reactors and it resumes every member from its stored state |
 | `chibio-manager` dies or hangs | none: running reactors go on | the outside is cut off; no experiment can be created, ended or resumed. The reactors and the datalogger are not affected | the supervisor restarts it (by its exit, or by the 60 s silence of its `ping`); its ping brings the presence; `running` reactors are left alone, a `loaded` one gets `stop` and a fresh join; half-created or half-ended experiments are marked (delete, or end again) |
-| `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes, confirmations and ends wait; the reactors keep running, their sinks keep the newest value per key and unsent events up to their cap, and count what they drop | the supervisor restarts it; it records the same devices again (its `recorded` table); its stream starts with `reset` and the manager's clients reload; every owner of every reactor reconnects within about a second and sends its full state |
+| `chibio-datalogger` dies | none | its uncommitted items are lost (at most one commit interval), marked by a `records_lost` event per device; no live system state meanwhile; resumes, confirmations and ends wait; the reactors keep running, their sinks keep the newest value per key and unsent events up to their cap, and count what they drop | the supervisor restarts it; it opens the current experiment again and stores what carries its id; its stream starts with `reset` and the manager's clients reload; every owner of every reactor reconnects within about a second and sends its full state |
 | The database cannot be written (full, I/O error, busy for long) | none | each failed commit's events and history rows are lost and `datalogger/alert/commit` is raised; the datalogger never stops reading its senders: the state stays current in memory, and beyond `MAX_HELD_BYTES` new events and history rows are dropped and counted; the stack keeps running and that time's records are lost, marked by `records_lost` events with their counts and `seq` ranges | the first commit that succeeds writes the current state and the `records_lost` events |
-| Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the manager resumes the members from their last durable state, after writing the new boot's row of the time base: experiment time continues from the highest stored time (the downtime is not counted); the boot's real time is anchored once the clock is trusted (see "Time") |
+| Power loss, or the controller reboots | everything off | commits since the last WAL checkpoint can be lost (see "Experiments and data"); the wall clock is untrusted until NTP or a user confirms it | systemd starts the stack; the datalogger writes the new boot's row of the time base when it opens the experiment, and the manager resumes the members from their last durable state: experiment time continues from the highest stored time (the downtime is not counted); the boot's real time is anchored once the clock is trusted (see "Time") |
 | The stack's real-time threads get no CPU (starved from above: an interrupt storm, a runaway kernel thread) | the HAL stops toggling the reactors' watchdog: every reactor loses power within about 2 s | everything stalls | the starvation watchdog (11.7): after 10–20 s it logs and starts the salvage (which may end an interrupt storm); after 15 s more it syncs and reboots the board; the hardware watchdog resets it at 60 s if even that can't run; then as for a reboot |
 | A thread spins at real-time priority | a script thread is paused for 1 s after each 50 ms of CPU time without a wait (about 5 % of the CPU), so the HAL's safety threads and the watchdog keep running; any other real-time thread (our code) kills its process at 1 s | the script runs on throttled until its run's deadline; after a kill the process is restarted (a reactor: restart, join, resume) | see 11.6 |
 
@@ -3357,7 +3427,7 @@ stirrer and the fault campaign. What is not tested yet is listed in [todos.md](t
 | HAL core | leases, TTLs, interlock, envelope, fault model, scan, power-cycle escalation, timing of pump stops, concurrency | a mock backend, and the simulator on a virtual clock; the real drivers on the fake bus | `crates/chibio-hal-core/tests/`, `crates/chibio-hal/tests/` |
 | Reactor runtime | scripts → store → adapters → HAL core → simulator: lifecycle (join, resume, run, stop), activation, failures, resume after a crash, manual sessions, the data stream each owner sends (owners, clears, the stop race, a stalled datalogger) | in-process, virtual clock; a dropped `Reactor` behaves like a crash | `chibio-control/src/reactor/tests/`, `runtime/tests/` |
 | Command queue | round trips, deadlines, error mapping, `EAGAIN` on each side, hello mismatches, reconnects, split calls (overlapping requests on one connection), message sizes (normal messages below 4 KiB, list splitting, `wait_events` filling), latency, a soak; the data sink (coalescing, the event cap and the dropped count, `EAGAIN` mid-batch and the back-off, reconnects with the full state, the reconnect counter, clears, re-entrant calls); the allocator livelock on one CPU (device only) | fake services over real sockets | `crates/chibio-cq/tests/` |
-| Datalogger | the data stream (several owners per device, an owner's reconnect, a restart with owners back in any order, checkpoints, clears, stamps, history rows per owner checkpoint, the recorded set across a kill, `dropped_updates`, `Reset`, `flush` with sync), commits and crashes in the middle of them, the subscription | the real datalogger over the command queue, with senders in the test | `crates/chibio-datalogger/src/tests.rs`, `tests/cq.rs` |
+| Datalogger | the data stream (several owners per device, an owner's reconnect, a restart with owners back in any order, checkpoints, clears, stamps, history rows per owner checkpoint, only the open experiment's items stored, the time base rows, `dropped_updates`, `Reset`, `flush` with sync), commits and crashes in the middle of them, the subscription | the real datalogger over the command queue, with senders in the test | `crates/chibio-datalogger/src/tests.rs`, `tests/cq.rs` |
 | Manager | the experiment lifecycle (create, end, half-created and half-ended experiments, delete), joins and resumes from presence notices (with their confirmation and its retries, an absent member at the end), the live state, `state`, `watch_next`, `history`, `records`, `query`, the offline mode | the real manager and datalogger in process, fake reactors and a fake supervisor served over the command queue | `crates/chibio-manager/tests/` |
 | Web | every route, the stream protocol, manual sessions, the lanes | the web service in front of the real manager and datalogger, with fake reactors and a fake supervisor | `crates/chibio-web/tests/` |
 | Full stack | the real binaries (supervisor, HAL on the simulator, datalogger, manager, reactors) as processes: kill −9 of a reactor process, the HAL and the supervisor (the children exit through the parent pipe, the stack comes back and the runs resume); the manager learning the reactors from presence notices; clean restart; end and export; clock trust; pointer repair | `chibio-supervisor --backend sim` | `crates/chibio-supervisor/tests/full_stack.rs` |
@@ -3424,7 +3494,7 @@ rules (the `deploy-and-run-on-device` skill): targets at most 37 °C.
 | Every key has one owner thread, which sends it on its own connection through its own data sink; no shared view, no central sending thread | No lock on the send path and no sweep that could stall; per key the last value received wins without versions, because one connection's messages arrive in order; a thread that writes another's key writes only the store and wakes the owner |
 | Values are nullable; keys are never removed, except from the live view by a stamped clear | A removal must survive reconnects in any order, which needs versions and tombstones; a null is an ordinary last-wins value, and a clear that hides only older values is harmless to replay |
 | Every item carries its sender's boot-time stamp | Its time is when it happened, not when it was read: a send deferred by a full buffer or a reconnect keeps its true time |
-| The manager tells the datalogger which devices to record, and confirms joins and ends with `flush` with sync; the reactor makes no commits | Synchronisation and waiting belong in the non-real-time manager; the reactor never waits for the datalogger. The datalogger keeps the recorded set itself, so a running experiment goes on being stored without the manager |
+| Every value and event carries the id of the experiment it was written in; the datalogger stores only the open experiment's; the manager confirms joins and ends with `flush` with sync; the reactor makes no commits | What belongs to the experiment is decided where it is written, so no list of recorded devices can lag behind a reactor (an idle reactor, a restarted one before its resume, one absent at an end store nothing). Synchronisation and waiting belong in the non-real-time manager; the reactor never waits for the datalogger. A running experiment goes on being stored across a datalogger restart without the manager |
 | One SQLite database per experiment, in WAL mode, with a WAL checkpoint by the datalogger every 15 min | Events, history and the stored state commit atomically in one transaction; few flash writes (one commit a minute, one WAL checkpoint every 15 min); data readable with standard tools during a run. A crash of any process loses nothing committed; only a power loss can cost the minutes since the last sync, which is acceptable for a controller that falls back to a slightly older state |
 | The datalogger commits every 60 s, at the end of a connection and at `flush` | The time scale of the experiments is minutes; extra commits cost flash writes without changing what a resume can do |
 | History rows are the changed `record: true` variables at each owner's checkpoint, filled forward by readers in experiment-time order | One mechanism for what is shown and what is stored; an unchanged variable costs nothing. Accepted: one value per variable and checkpoint, and `hw.*` at most one row a second |

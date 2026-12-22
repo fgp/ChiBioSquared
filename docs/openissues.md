@@ -61,17 +61,16 @@ takes, or reset after the script thread has ended.
 (UI backend review, minor 4, 2026-12-10; re-checked 2026-12-10.)
 
 ### Raw values of a manual session are stored and restored unowned
-Raw variables are `persist: true`, so the adapters thread sends them while
-the reactor runs an experiment or a manual session is on
-(`Inner::device_entries`, `crates/chibio-control/src/reactor/mod.rs`),
-e.g. `hw.pump1.dir = 1` set by a manual session on a running member, and
-the datalogger stores them for a recorded device. After a resume the
+Raw variables are `persist: true` and sent like every other key; a value
+a manual session sets on a running member carries the experiment's id
+(design.md 6.10), e.g. `hw.pump1.dir = 1`, and the datalogger stores it.
+After a resume the
 reactor writes that value back from the resume chunks (`restored`,
 `ScriptHost::start`) with no owner. Not unsafe: the adapters drive owned
 resources only, and the next claim resets the value. But the UI shows an
-output as on that is off. A manual session on a member between a
-restart of its process and its resume does the same (accepted,
-docs/datasink.md 5.2).
+output as on that is off. (A manual session on a member between a
+restart of its process and its resume is no longer stored: an idle
+reactor's values carry no experiment id.)
 (UI backend review, minor 8, 2026-12-10; re-checked 2026-12-22.)
 
 ### An interrupted handler run consumes its one-shot or event
@@ -118,6 +117,23 @@ lease expiry (<= 30 s) instead of at once.
 (Concurrency fix review M3, re-checked, 2026-12-09.)
 
 ## Storage
+
+### The outputs `stop` released may miss the experiment's last commit
+`stop` releases the outputs in the store (tagged with the experiment's
+id, design.md 6.10) and returns; the adapters thread sends them after its
+current HAL step and checkpoints at most once a second
+(`CHECKPOINT_DELAY`). The manager's end goes on with `flush` with sync and
+`close_experiment` without waiting for that checkpoint: if the close comes
+first, the datalogger has the values pending, applies them after the
+close (no experiment open: shown, not stored, with a warning), and the
+stored state keeps the last values of the run (e.g. `hw.heater.duty`
+0.4) although the outputs went to 0. The live view is right. More likely
+with a slow HAL. Not a problem for a resume (an ended experiment is not
+resumed); an analysis of the stored state sees the outputs still on.
+Options: `stop` waits for the adapters' report and checkpoint of its
+writes, or the adapters thread checkpoints at once when the reactor
+leaves an experiment (still racy against the manager), or accept it.
+(Experiment-id checkpoints, 2026-12-22.)
 
 ## HAL
 
