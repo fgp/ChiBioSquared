@@ -254,8 +254,8 @@ fn a_clear_goes_first_and_again_after_a_reconnect_until_checkpointed() {
 }
 
 /// The retry after `EAGAIN` backs off (docs/datasink.md 4): 32 ms, doubled
-/// on every further `EAGAIN`, at most 4 s; back to 32 ms once a send got
-/// everything out. A reconnect keeps its 1 s.
+/// on every retry that sends nothing, at most 4 s; none once a send got
+/// everything out, 32 ms at the next `EAGAIN`. A reconnect keeps its 1 s.
 #[test]
 fn eagain_backs_off_from_32_ms_doubling_up_to_4_s_and_resets() {
     let lg = FakeLogger::new();
@@ -271,7 +271,11 @@ fn eagain_backs_off_from_32_ms_doubling_up_to_4_s_and_resets() {
     fill(1);
     assert_eq!(s.stats().backoff, BACKOFF_FIRST);
     let c = lg.accept_one();
-    // The datalogger reads nothing: every retry finds the buffer full.
+    // Reading the hello made room: the first retry gets a message out
+    // (progress), so it waits 32 ms again.
+    lp.advance(BACKOFF_FIRST);
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST);
+    // The datalogger reads nothing more: every retry finds the buffer full.
     let mut want = BACKOFF_FIRST;
     let mut seen = vec![want];
     for _ in 0..10 {
@@ -310,6 +314,63 @@ fn eagain_backs_off_from_32_ms_doubling_up_to_4_s_and_resets() {
     assert!(!s.connected());
     lp.advance(BACKOFF_FIRST + Duration::from_millis(1));
     assert!(s.connected());
+}
+
+/// A retry that gets part of the pending data out before the next
+/// `EAGAIN` made progress: the back-off starts anew at 32 ms; only a retry
+/// that sends nothing doubles it (docs/datasink.md 4).
+#[test]
+fn a_retry_that_makes_progress_resets_the_back_off() {
+    let lg = FakeLogger::new();
+    let lp = FakeLoop::new();
+    let rc = Reconnects::new();
+    let s = DataSink::new(opts(&lg, "adapters", &rc), lp.schedule());
+    // Far more than the socket buffer takes (about six buffers' worth).
+    let entries: Vec<Entry> = (0..200).map(|k| Entry::set(format!("hw.k{k}"), PlainValue::String("x".repeat(900))).stamped(1)).collect();
+    s.report(entries, vec![], Some(1));
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST);
+    let c = lg.accept_one();
+    // Reading the hello made room for a message: progress.
+    lp.advance(BACKOFF_FIRST);
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST);
+    // Nothing read: three retries without progress double it.
+    let mut want = BACKOFF_FIRST;
+    for _ in 0..3 {
+        lp.advance(want);
+        want *= 2;
+        assert_eq!(s.stats().backoff, want);
+    }
+    assert_eq!(want, Duration::from_millis(256));
+    // The datalogger reads what is queued: the next retry gets a part
+    // out, hits EAGAIN again, and waits 32 ms, not 512 ms.
+    let mut all = lg.read(c);
+    let before = s.stats().pending;
+    lp.advance(want);
+    let st = s.stats();
+    assert!(st.blocked && st.pending < before && st.pending > 0, "{st:?} (before: {before})");
+    assert_eq!(st.backoff, BACKOFF_FIRST, "progress resets");
+    // Nothing read again: no progress, doubled from there.
+    lp.advance(BACKOFF_FIRST);
+    assert_eq!(s.stats().backoff, BACKOFF_FIRST * 2);
+    // Read as it comes: every retry makes progress, so each waits 32 ms
+    // until everything is out.
+    let mut rounds = 0;
+    loop {
+        all.extend(lg.read(c));
+        lp.advance(s.stats().backoff);
+        if !s.stats().blocked {
+            break;
+        }
+        assert_eq!(s.stats().backoff, BACKOFF_FIRST);
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    assert!(rounds >= 1, "the rest took more than one retry");
+    all.extend(lg.read(c));
+    assert_eq!(s.stats().backoff, Duration::ZERO, "{:?}", s.stats());
+    let m = Model::from(&all);
+    assert_eq!(m.committed.len(), 200);
+    assert_eq!(m.checkpoints, [(1, 0)]);
 }
 
 #[test]

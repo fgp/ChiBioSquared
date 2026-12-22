@@ -127,8 +127,9 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
   all, so EAGAIN can only stop a batch between messages.
 * **EAGAIN:** keep the rest, retry with a progressive back-off (user): 32 ms after the first
   EAGAIN, doubled on every further one, at most 4 s; back to 32 ms once a send got everything out
-  (the sink is no longer blocked). Only one timer is pending at a time; a back-off timer ends a
-  block, never the wait for a reconnect.
+  (the sink is no longer blocked). User, 2026-12-22: a retry that gets part of the pending data
+  out (progress) also starts anew at 32 ms; only a retry that sends nothing doubles. Only one
+  timer is pending at a time; a back-off timer ends a block, never the wait for a reconnect.
 * **Disconnected** (peer gone, connect failed): wait 1 s, then try to connect once per second.
   After a connect: the hello, **every key it holds** (the shadow overlaid with the pending
   changes: the sink keeps the newest value of each changed key anyway, to coalesce and to retry,

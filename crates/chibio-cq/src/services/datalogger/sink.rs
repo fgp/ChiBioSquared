@@ -16,9 +16,10 @@
 //!   leaves the queue the same way. `SOCK_SEQPACKET`: a message goes whole
 //!   or not at all, so `EAGAIN` stops a batch only between messages.
 //! * **`EAGAIN`:** the rest stays; the next try is the retry timer's,
-//!   after a progressive back-off: [`BACKOFF_FIRST`] after the first
-//!   `EAGAIN`, doubled on every further one, at most [`BACKOFF_MAX`]; back
-//!   to the first once a send got everything out.
+//!   after a progressive back-off: [`BACKOFF_FIRST`] after a try that
+//!   got something out before its `EAGAIN` (the first try, or a retry that
+//!   made progress); doubled after a retry that sent nothing, at most
+//!   [`BACKOFF_MAX`]; none once a send got everything out.
 //! * **Disconnected** (the peer gone, a connect failed): the next connect
 //!   is the retry timer's, one [`RETRY_INTERVAL`] later. After a connect: the hello, every key the sink
 //!   holds (the shadow overlaid with the pending changes, with their
@@ -66,8 +67,9 @@ use crate::wire::{self, MAX_MESSAGE, Message, MsgKind};
 /// or a failed connect.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The first retry after `EAGAIN` (docs/datasink.md 4): each further
-/// `EAGAIN` doubles the wait, up to [`BACKOFF_MAX`].
+/// The retry after `EAGAIN` (docs/datasink.md 4) when the try got
+/// something out (or was the first): each retry that sends nothing
+/// doubles the wait, up to [`BACKOFF_MAX`].
 pub const BACKOFF_FIRST: Duration = Duration::from_millis(32);
 
 /// The longest wait after `EAGAIN`.
@@ -174,7 +176,8 @@ pub struct DataSinkOptions {
     pub owner: String,
     /// The reconnect interval ([`RETRY_INTERVAL`]).
     pub retry_interval: Duration,
-    /// The first wait after `EAGAIN` ([`BACKOFF_FIRST`]).
+    /// The wait after `EAGAIN` when the try got something out, and the
+    /// one the doubling starts from ([`BACKOFF_FIRST`]).
     pub backoff_first: Duration,
     /// The longest wait after `EAGAIN` ([`BACKOFF_MAX`]).
     pub backoff_max: Duration,
@@ -307,6 +310,8 @@ struct State {
     /// The wait before the next retry after `EAGAIN` (zero: no `EAGAIN`
     /// since a send last got everything out).
     backoff: Duration,
+    /// The current try (`send_all`) got at least one message out.
+    progress: bool,
     timer_pending: bool,
     /// The pending timer is a back-off's (after `EAGAIN`), not a
     /// reconnect's: it ends a block, never the wait for a connect.
@@ -766,11 +771,20 @@ impl Inner {
             return Err(Failed::Dead);
         };
         match sock::send(c.fd.as_fd(), m) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                st.progress = true;
+                Ok(())
+            }
             Err(SendError::Busy | SendError::NoMemory | SendError::TooLarge) => {
                 st.blocked = true;
-                // The progressive back-off (docs/datasink.md 4).
-                st.backoff = if st.backoff.is_zero() { self.opts.backoff_first } else { (st.backoff * 2).min(self.opts.backoff_max) };
+                // The progressive back-off (docs/datasink.md 4): a try that
+                // got something out starts it anew, one that sent nothing
+                // doubles it.
+                st.backoff = if st.backoff.is_zero() || st.progress {
+                    self.opts.backoff_first
+                } else {
+                    (st.backoff * 2).min(self.opts.backoff_max)
+                };
                 Err(Failed::Busy)
             }
             Err(e @ (SendError::PeerGone | SendError::Other(_))) => {
@@ -784,6 +798,7 @@ impl Inner {
     /// Sends in order — the clears, the pending entries, the events, the
     /// checkpoint — until done or a send fails.
     fn send_all(&self, st: &mut State) {
+        st.progress = false;
         // The clears first (review G2): the datalogger applies them at the
         // checkpoint before the values sent with it.
         if self.send_clears(st).is_err() || self.send_entries(st).is_err() || self.send_events(st).is_err() {
