@@ -135,15 +135,15 @@ export function Setup({ r }) {
   const exp = experiment.value;
   const st = r.status;
   if (!st) return html`<${Banner} tone="bad">The reactor process does not respond.<//>`;
+  // The manager's: a refused join, resume or run, until a later start succeeds.
+  const joinError = st.join_error && html`<${Banner} tone="bad">Joining the experiment failed: ${st.join_error}<//>`;
   if (st.joined) {
-    const cfg = st.run_config?.scripts || [];
-    return html`<${Card} title="Setup of this experiment">
+    return html`${joinError}<${Card} title="Setup of this experiment">
       <p>This reactor is part of ${exp ? html`the experiment <b>${exp.name}</b>` : 'the experiment'}. Switch the controllers on and off on the
         <a href=${href('reactor', r.id, 'controllers')}>Controllers</a> tab; more can be added there (none removed).</p>
       <table class="su-table">
-        <thead><tr><th>Controller</th><th>Script</th></tr></thead>
-        <tbody>${cfg.map((s) => html`<tr><td><b>${s.name}</b></td>
-          <td class="muted">${s.path}</td></tr>`)}</tbody>
+        <thead><tr><th>Controller</th></tr></thead>
+        <tbody>${(st.scripts || []).map((s) => html`<tr><td><b>${s.name}</b></td></tr>`)}</tbody>
       </table>
     <//>`;
   }
@@ -153,5 +153,5 @@ export function Setup({ r }) {
       <a class="btn primary" href=${href('experiments')}>Go to Experiments</a>
     <//>`;
   }
-  return html`<${AddForm} key=${exp.folder} r=${r} />`;
+  return html`${joinError}<${AddForm} key=${exp.folder} r=${r} />`;
 }

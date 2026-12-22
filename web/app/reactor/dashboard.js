@@ -5,7 +5,7 @@ import { get, describe } from '../api.js';
 import { Metric, VarMetric, Banner, useTicker } from '../ui.js';
 import { experiment, val, overviewVars, tExpNow } from '../store.js';
 import { num, duration } from '../format.js';
-import { ScriptBadge } from '../states.js';
+import { ScriptBadge, stalledText } from '../states.js';
 import { href } from '../main.js';
 import { useLibrary } from './setup.js';
 import { Chart, noteSeen, chartsOf } from './chart.js';
@@ -33,7 +33,9 @@ function buildRows(hist, updates, names, from, to) {
     if (!row || row.seq !== u.seq) rows.push((row = { t: u.t_exp / 3600, values: {}, seq: u.seq }));
     row.values[u.name] = u.value;
   }
-  return rows;
+  // (The live rows come in experiment-time order, store.js; a late one may
+  // lie before the history's last.)
+  return rows.sort((x, y) => x.t - y.t);
 }
 
 /** Current value of an exported variable (no fallback to records). */
@@ -54,7 +56,8 @@ function ControllerStates({ r }) {
       ${scripts.map((s) => html`<a key=${s.name} class="rp-ctl-item" href=${href('reactor', r.id, 'controllers', s.name)}>
         <span>${title(s)}</span><${ScriptBadge} s=${s} /></a>`)}
     </div></section>
-    ${failed.map((s) => html`<${Banner} key=${s.name} tone="warn"><b>${title(s)}</b>: the last run failed: ${s.last_error.message}<//>`)}`;
+    ${failed.map((s) => html`<${Banner} key=${s.name} tone="warn"><b>${title(s)}</b>: the last run failed: ${s.last_error.message}<//>`)}
+    ${scripts.filter((s) => s.stalled).map((s) => html`<${Banner} key=${'stalled ' + s.name} tone="bad"><b>${title(s)}</b>: stalled (${stalledText(s.stalled)})<//>`)}`;
 }
 
 export function Dashboard({ r }) {

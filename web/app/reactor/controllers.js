@@ -12,7 +12,7 @@ import { html, useState, useEffect } from '../lib.js';
 import { get, post, put, describe } from '../api.js';
 import { Action, Badge, Banner, Card, KV, toast, useDraft } from '../ui.js';
 import { reactors, val } from '../store.js';
-import { isActive, ScriptBadge } from '../states.js';
+import { isActive, ScriptBadge, stalledText } from '../states.js';
 import { href } from '../main.js';
 import { useLibrary } from './setup.js';
 
@@ -150,6 +150,7 @@ function Panel({ r, s, lib }) {
     </header>
     <div class="card-body stack">
       ${s.last_error && html`<${Banner} tone="warn">The last run failed: ${s.last_error.message}<//>`}
+      ${s.stalled && html`<${Banner} tone="bad">Stalled: ${stalledText(s.stalled)}<//>`}
       ${body}
       ${!on && html`<div class="muted ct-note">Settings can be changed while this is off; they apply when it is switched on.</div>`}
     </div>
