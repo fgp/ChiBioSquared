@@ -785,9 +785,52 @@ impl Invariant for V9 {
 /// recovery window if that is longer.
 const THERMALIZED_WITHIN_S: f64 = 900.0;
 
+/// The HAL leases of one observation: the resources each holder has
+/// leased. (Not the number of leases: the adapters lease what a script
+/// owns and has not leased yet in one lease, so the same resources can be
+/// one lease or several, depending on when they were taken.)
+type Holders = BTreeMap<String, BTreeSet<Resource>>;
+
+fn holders(h: &chibio_api::hal::ReactorInfo) -> Holders {
+    let mut m = Holders::new();
+    for l in &h.leases {
+        m.entry(l.holder.clone()).or_default().extend(l.resources.iter().copied());
+    }
+    m
+}
+
+/// The steady leases of a set of observations: per holder the resources
+/// it held in more than half of them. A resource leased only part of the
+/// time (the OD script's LEDs during a measurement, a pump during its run)
+/// drops out; one kept, lost or leaked for most of the window counts.
+fn steady<'a>(samples: impl Iterator<Item = &'a Holders>) -> Holders {
+    let samples: Vec<&Holders> = samples.collect();
+    let mut seen: BTreeMap<(&String, Resource), usize> = BTreeMap::new();
+    for m in &samples {
+        for (holder, rs) in m.iter() {
+            for r in rs {
+                *seen.entry((holder, *r)).or_default() += 1;
+            }
+        }
+    }
+    let mut out = Holders::new();
+    for ((holder, r), n) in seen {
+        if 2 * n > samples.len() {
+            out.entry(holder.clone()).or_default().insert(r);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct V10 {
-    baseline_leases: Vec<Option<usize>>,
+    /// Lease holders of the observations in the last 3 cycle periods
+    /// before the first fault.
+    before: Vec<VecDeque<(f64, Holders)>>,
+    /// Lease holders of the observations from 3 cycle periods after the
+    /// last cleared fault on (`tail_of`), while no fault is active.
+    tail: Vec<Vec<Holders>>,
+    tail_of: Option<f64>,
     baseline_thermalized: Vec<Option<bool>>,
     measured_t: Vec<Vec<f64>>,
     thermalized_t: Vec<Vec<f64>>,
@@ -800,16 +843,33 @@ impl Invariant for V10 {
 
     fn check(&mut self, cx: &Ctx<'_>, _out: &mut Vec<Violation>) {
         let n = cx.obs.reactors.len();
-        grow(&mut self.baseline_leases, n);
+        grow(&mut self.before, n);
+        grow(&mut self.tail, n);
         grow(&mut self.baseline_thermalized, n);
         grow(&mut self.measured_t, n);
         grow(&mut self.thermalized_t, n);
+        let t = cx.obs.t;
+        let window = 3.0 * cx.cfg.cycle_period_s;
         let before_faults = cx.faults.first_inject.is_none();
+        if cx.faults.last_clear != self.tail_of {
+            self.tail_of = cx.faults.last_clear;
+            self.tail.iter_mut().for_each(Vec::clear);
+        }
+        let in_tail = cx.faults.open == 0 && cx.faults.last_clear.is_some_and(|c| t >= c + window);
         for (i, r) in cx.obs.reactors.iter().enumerate() {
             let th = r.vars.get("thermostat.thermalized").map(|v| *v == Value::Bool(true));
             if before_faults {
-                self.baseline_leases[i] = r.hal.as_ref().map(|h| h.leases.len());
+                if let Some(h) = &r.hal {
+                    let b = &mut self.before[i];
+                    b.push_back((t, holders(h)));
+                    while b.front().is_some_and(|(t0, _)| *t0 < t - window) {
+                        b.pop_front();
+                    }
+                }
                 self.baseline_thermalized[i] = th;
+            }
+            if in_tail && let Some(h) = &r.hal {
+                self.tail[i].push(holders(h));
             }
             if th == Some(true) {
                 self.thermalized_t[i].push(cx.obs.t);
@@ -857,10 +917,17 @@ impl Invariant for V10 {
             if r.status.run_state != RunState::Running {
                 out.push(at(format!("run state {:?} after the faults ended at t={last_clear:.0}", r.status.run_state)));
             }
-            if let (Some(base), Some(h)) = (self.baseline_leases[i], &r.hal) {
-                if h.leases.len() != base {
-                    out.push(at(format!("{} leases at the end, {base} before the first fault", h.leases.len())));
+            // The steady leases (transient ones, like the OD script's
+            // during a measurement, left out) are those of before the
+            // first fault.
+            if !self.before[i].is_empty() && !self.tail[i].is_empty() {
+                let base = steady(self.before[i].iter().map(|(_, m)| m));
+                let end = steady(self.tail[i].iter());
+                if end != base {
+                    out.push(at(format!("leased resources after the recovery {end:?}, before the first fault {base:?}")));
                 }
+            } else if !self.before[i].is_empty() {
+                not_evaluated.push(format!("V10: reactor {i}'s leases were not observed after the recovery"));
             }
             if self.baseline_thermalized[i] == Some(true) {
                 // The plan gives the thermostat 15 min (its filter and the
