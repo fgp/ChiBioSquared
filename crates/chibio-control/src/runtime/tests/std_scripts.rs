@@ -11,6 +11,7 @@ use chibio_api::ids::{Led, Output, PumpId, Slot};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{PhysicsParams, ReactorConfig, SimBackend, SimBuilder};
 use serde_json::{Value as J, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -1223,6 +1224,9 @@ const KF_TURBIDOSTAT: &str = include_str!("thermostat_variants/kf_turbidostat.rh
 const KF_ZIGZAG: &str = include_str!("thermostat_variants/kf_zigzag.rhai");
 
 /// One row of a full-loop run (OD, chemostat, turbidostat, thermostat).
+/// Set only by the study whose business is to report a spill rather than fail on it.
+static ALLOW_SPILL: AtomicBool = AtomicBool::new(false);
+
 #[derive(Clone, Debug)]
 struct LoopRow {
     t: f64,
@@ -1245,6 +1249,14 @@ struct LoopRow {
     flow: f64,
     /// the turbidostat's own estimate of the pump's real flow (NaN: it publishes none)
     est_flow: f64,
+    /// kappa itself: real ml delivered per nominal ml, as the filter has it
+    kappa: f64,
+    /// the filter's relative variance on kappa
+    kappa_var: f64,
+    /// was this cycle's reading one that could see kappa?
+    learning: bool,
+    /// what the vial has spilled so far (ml)
+    overflow: f64,
 }
 
 /// The whole loop in the simulator: the OD script measures, a turbidostat (`turbi`:
@@ -1366,10 +1378,18 @@ fn loop_run_told(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smo
             od_target: s.store.get_f64("turbidostat.target").unwrap_or(f64::NAN),
             flow: s.f("chemostat.flow"),
             est_flow: s.store.get_f64("turbidostat.flow").unwrap_or(f64::NAN),
+            kappa: s.store.get_f64("turbidostat.flow_factor").unwrap_or(f64::NAN),
+            kappa_var: s.store.get_f64("turbidostat.flow_var").unwrap_or(f64::NAN),
+            learning: matches!(s.store.get("turbidostat.flow_learning"), Ok(Value::Bool(true))),
+            overflow: snap.overflow_ml,
         });
     }
     s.assert_healthy();
     s.finish();
+    // No study in this report used to look at this, so none would have noticed the vial
+    // spilling. Every loop run now does, except the one study whose subject is the spill.
+    let spilt = rows.last().map(|r| r.overflow).unwrap_or(0.0);
+    assert!(spilt <= 0.0 || ALLOW_SPILL.load(Ordering::Relaxed), "the vial spilt {spilt:.2} ml");
     // The plan must reach the thermostat, or the comparison measures nothing.
     assert_eq!(plan > 0, plans > 0, "pump1_plan published in {plans} of {} samples, plan_cycles {plan}", rows.len());
     rows
@@ -1498,14 +1518,14 @@ fn dilution_against_calibration() {
                             dil.push(len);
                             // What it actually asked for while diluting, as a share of
                             // the limit: a controller that is fooled asks for less.
-                            // `rate` is nominal ml/min; the limit is dose_limit per
-                            // cycle, also nominal. A controller that is fooled asks for
-                            // less than the limit.
-                            let want: f64 = late[k..j].iter().map(|r| r.rate).sum::<f64>() / (j - k) as f64;
-                            // In real ml for the cycle, which is comparable across
+                            // What the vial actually got, in real ml: `dosed` is the
+                            // nominal volume the chemostat released in that cycle, which
+                            // is the request after any cut the waste run forced; `rate`
+                            // is only the request. Real ml is comparable across
                             // calibrations; a share of the limit is not, because the two
                             // turbidostats read the limit in different units.
-                            rates.push(want * flow / told);
+                            let want: f64 = late[k..j].iter().map(|r| r.dosed * flow / r.flow).sum::<f64>() / (j - k) as f64;
+                            rates.push(want);
                         }
                     }
                 }
@@ -1513,7 +1533,7 @@ fn dilution_against_calibration() {
             let mean = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
             eprintln!(
                 "{what} / {zig_name} zigzag: dilution {:.1} min ({} of them), growth {:.1} min; {:.2} real ml a cycle while diluting",
-                mean(&dil), dil.len(), mean(&grow), 100.0 * mean(&rates)
+                mean(&dil), dil.len(), mean(&grow), mean(&rates)
             );
         }
     }
@@ -1638,6 +1658,84 @@ fn the_four_loops() {
                 );
             }
         }
+        }
+    }
+}
+
+/// Can kappa be trusted to translate the dose limit? The limit is the vial's spare
+/// headroom, in real ml; the Kalman turbidostat turns it into a nominal request by
+/// dividing by its own kappa. That makes a safety bound depend on an estimate, and the
+/// estimate is wrong in both directions: too small a kappa raises the cap and the vial
+/// takes more real ml than its headroom, too large a kappa lowers it below what a growing
+/// culture needs and the reactor starves. This run follows kappa for eight hours -- past
+/// the four every table stops at -- and reports both failures where they happen.
+/// `cargo test --release -p chibio-control --lib -- kappa_against_the_dose_limit --ignored --nocapture`
+#[test]
+#[ignore]
+fn kappa_against_the_dose_limit() {
+    ALLOW_SPILL.store(true, Ordering::Relaxed);
+    let h = 3600.0;
+    let steady = |_: f64| 0.5;
+    let flow = 1.05f64;
+    let phys = PhysicsParams {
+        mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0,
+        pump_flow_ml_s: [flow, flow, 4.0, 4.0],
+        ..dosing_physics(40.0)
+    };
+    // What a 20-minute doubling in 20 ml needs just to stand still, in real ml a minute.
+    let need = 20.0 * 60.0 * std::f64::consts::LN_2 / 20.0 / 60.0;
+    for (what, told, limit) in [
+        ("told the truth", 1.05f64, 1.3f64),
+        ("told the truth, a 5 ml headroom", 1.05, 5.0),
+        ("mis-told 4.0", 4.0, 1.3),
+        ("mis-told 4.0, a 5 ml headroom", 4.0, 5.0),
+    ] {
+        for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
+            for seed in [21u64, 22, 23] {
+                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 8.0 * h, &|_, _| {}, told, limit, 0.0);
+                // kappa at the end, the cap it implies, and what the loop actually did.
+                let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 7.0 * h && r.kappa.is_finite() && r.kappa > 0.0).collect();
+                if late.is_empty() {
+                    continue;
+                }
+                let k_hat = late.iter().map(|r| r.kappa).sum::<f64>() / late.len() as f64;
+                // The relative variance the filter has on kappa: what the zigzag's gate
+                // reads before it adopts an estimate into chemostat.flow.
+                let k_var = late.iter().map(|r| r.kappa_var).sum::<f64>() / late.len() as f64;
+                // Kappa is defined against whatever chemostat.flow is at the time, and the
+                // planning zigzag moves that: the truth to compare against is the pump's
+                // real flow over the flow in force, not over the flow it was first told.
+                let k_true_of = |r: &LoopRow| if r.flow > 0.0 { flow / r.flow } else { f64::NAN };
+                let k_true = late.iter().map(|r| k_true_of(r)).sum::<f64>() / late.len() as f64;
+                // The nominal cap the filter's kappa implies, and the real ml it lets in.
+                let cap_nominal = limit / k_hat;
+                let cap_real = cap_nominal * k_true;
+                // What the vial actually got, in real ml a cycle: the request after the
+                // chemostat's own cap and after any cut the waste run forced, which is
+                // `dosed`, not `rate`. Both are followed, because the gap between them is
+                // itself the question: a cap the turbidostat breaches but the chemostat
+                // catches is not a cap on the vial.
+                let after = rows.iter().filter(|r| r.t > 600.0);
+                let (mut worst_real, mut worst_asked) = (0.0f64, 0.0f64);
+                for r in after {
+                    worst_real = worst_real.max(r.dosed * k_true_of(r));
+                    worst_asked = worst_asked.max(r.rate * k_true_of(r));
+                }
+                let od_late = late.iter().map(|r| r.od).sum::<f64>() / late.len() as f64;
+                let od_max = rows.iter().map(|r| r.od).fold(0.0f64, f64::max);
+                let spilt = rows.last().map(|r| r.overflow).unwrap_or(0.0);
+                let learnt = rows.iter().filter(|r| r.learning).count();
+                eprintln!(
+                    "{what} / {mode} seed {seed}: kappa {k_hat:.3} of a true {k_true:.3}; \
+                     the cap it implies is {cap_nominal:.2} nominal = {cap_real:.2} real ml \
+                     against a {limit:.1} ml headroom and a {need:.2} ml/min need; \
+                     worst delivered {worst_real:.2} real ml, {:.1} times the headroom \
+                     (asked {worst_asked:.2}); \
+                     OD {od_late:.2} (max {od_max:.2}); \
+                     spilt {spilt:.1} ml; relative variance {k_var:.4}; learnt in {learnt} of {} samples",
+                    worst_real / limit, rows.len()
+                );
+            }
         }
     }
 }

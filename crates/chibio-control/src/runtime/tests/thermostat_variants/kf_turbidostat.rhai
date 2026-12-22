@@ -260,12 +260,34 @@ fn update(value, learning) {
     x[1] = clamp(x[1] + k[1] * nu, 0.0, MU_MAX);
     x[2] = clamp(x[2] + k[2] * nu, KAPPA_MIN, KAPPA_MAX);
     persist.x = x;
-    // P -= K H P
-    let np = [];
+    // P = (I - K H) P (I - K H)' + K R K'. The short form P -= K H P is only right for the
+    // gain the filter would have chosen itself; here the kappa row of the gain is forced to
+    // zero while kappa is held, and then the short form leaves P asymmetric, and leaves the
+    // covariance between kappa and the OD untouched -- which predict keeps adding to, so it
+    // grows without bound and the first reading that can see kappa moves it on a gain built
+    // from an inflated cross term. This form is valid for any gain: with the optimal gain it
+    // is the short form to the last bit, and with the kappa row held it keeps P symmetric
+    // and shrinks that cross term by R/S each reading.
+    let a = [];
     for i in 0..3 {
         let row = [];
-        for j in 0..3 { row.push(p[i][j] - k[i] * od_hat * p[0][j]); }
-        np.push(row);
+        for j in 0..3 {
+            row.push(if j == 0 { (if i == 0 { 1.0 } else { 0.0 }) - k[i] * od_hat }
+                     else if i == j { 1.0 } else { 0.0 });
+        }
+        a.push(row);
+    }
+    let np = mul(mul(a, p), transpose(a));
+    for i in 0..3 {
+        for j in 0..3 { np[i][j] += k[i] * r * k[j]; }
+    }
+    // Symmetry is exact on paper; keep it so in arithmetic too.
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let m = 0.5 * (np[i][j] + np[j][i]);
+            np[i][j] = m;
+            np[j][i] = m;
+        }
     }
     persist.p = np;
 }
