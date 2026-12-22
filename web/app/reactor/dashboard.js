@@ -33,8 +33,7 @@ function buildRows(hist, updates, names, from, to) {
     if (!row || row.seq !== u.seq) rows.push((row = { t: u.t_exp / 3600, values: {}, seq: u.seq }));
     row.values[u.name] = u.value;
   }
-  // (The live rows come in experiment-time order, store.js; a late one may
-  // lie before the history's last.)
+  // (Live rows may come out of time order, store.js: drawn ordered by time.)
   return rows.sort((x, y) => x.t - y.t);
 }
 
