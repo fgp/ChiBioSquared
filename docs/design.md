@@ -1483,7 +1483,11 @@ central sweep, and it never waits.
   another raise it once) and wakes every other owner; a sink older than
   the counter reconnects and sends its full state, even with nothing new.
   So a restarted datalogger has every owner's state within about a
-  second.
+  second. A lane's sink is woken by nobody: it finds its connection dead
+  (or older than the counter) only at its next call, mostly long after
+  the datalogger came back, so it connects at once rather than a second
+  later (once; the wait if that fails): what it sends at `stop` goes
+  before the end's `flush` (7.10).
 * **Loss is counted.** Unsent events are kept up to
   `MAX_UNSENT_EVENT_BYTES` (32 KiB) per sink; the excess is dropped.
   Each sink counts its **dropped updates**: those events, and value
