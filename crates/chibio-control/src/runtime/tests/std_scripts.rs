@@ -1792,10 +1792,12 @@ fn lookahead_sweep() {
     };
     for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
         for k in [0i64, 1, 2, 3, 5] {
+            let mut ods: Vec<f64> = Vec::new();
             let (mut means, mut steps, mut duties) = (Vec::new(), Vec::new(), Vec::new());
             for seed in seeds {
                 let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, k, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, flow, 1.3, 0.0);
                 let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
+                ods.extend(late.iter().map(|r| r.od));
                 means.extend(late.chunks(6).map(|c| c.iter().map(|x| x.temp - 37.0).sum::<f64>() / c.len() as f64));
                 duties.extend(late.iter().map(|r| r.duty));
                 // The step each cycle's dose makes: what the ideal controller halves.
@@ -1813,7 +1815,8 @@ fn lookahead_sweep() {
             let sat = 100.0 * duties.iter().filter(|d| **d > 0.99).count() as f64 / duties.len().max(1) as f64;
             let dmax = duties.iter().fold(0.0f64, |m, x| m.max(*x));
             eprintln!(
-                "{mode} k={k}: T rms {:.3} worst {worst:.2}; bound (largest dose step / 2) {:.2}; duty max {dmax:.2}, at the limit {sat:.1}% of the time",
+                "{mode} k={k}: OD [{:.2},{:.2}]; T rms {:.3} worst {worst:.2}; bound (largest dose step / 2) {:.2}; duty max {dmax:.2}, at the limit {sat:.1}% of the time",
+                ods.iter().cloned().fold(f64::INFINITY, f64::min), ods.iter().cloned().fold(0.0f64, f64::max),
                 rms(&means), step_max / 2.0
             );
         }
