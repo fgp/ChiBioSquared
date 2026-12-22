@@ -159,28 +159,6 @@ they show in the log and the live view. (User, 2026-12-16.)
 
 ## Web UI and web service
 
-### Web UI: adapt to the per-owner data stream
-`web/app/` is not adapted to the per-owner data stream yet (design.md
-6.10). To change, all from backend state:
-* "joined" and the join error: from the manager's `manager/join/<device>`
-  key (`experiment`, `join_error`), not `run/experiment`, `run/joined`,
-  `run/config` or `status/join_error`, which are gone
-  (`web/app/store.js:115`: every reactor shows as not joined);
-* null values: a key whose value is null stays, with its metadata (a gap
-  in the history, "no value" in the overview), not deleted;
-* clears: a `StateItem` with `full: true` is the device's whole state,
-  replacing, not merged (`crates/chibio-api/src/watch.rs`);
-* history order (review G7): experiment time is not monotonic in `seq`;
-  insert live rows in `t_exp` order (ties by `seq`), fill forward in that
-  order; the device's time is the highest `t_exp` seen;
-* alerts: `status/alerts` is computed from state (heater lock, pause),
-  script errors are in the script's status; `status/stalled/<script>`
-  exists only while a script is wedged; `run/active/<script>` is false
-  when a script is off;
-* switching a script on while the run is paused is refused (resume
-  instead): show the API's error.
-(docs/datasink.md 8; user, 2026-12-22.)
-
 ### Web UI: event log view
 The web UI has no events tab: the UI holds no business logic and does not
 read records or event logs (CLAUDE.md, "Design assumptions"). A view of a
