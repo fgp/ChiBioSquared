@@ -1,29 +1,50 @@
-//! Stress on the whole stack (stage 5 of docs/datasink.md): whole
-//! experiments (create, a member added later, scripts on and off, a script
-//! added, manual overrides that expire, pauses by a HAL restart, the end)
-//! with faults in every phase: the datalogger stopped (`SIGSTOP`, its
-//! senders' sockets fill up), killed, its database locked by another
-//! writer; reactors killed before, during and after their join, mid-run,
-//! during a resume and during the end; the manager killed. After each
-//! step, once healed, and after each end, the data are checked against the
-//! design:
+//! Stress on the whole stack (stage 5 of docs/datasink.md, widened for
+//! the experiment ids): whole experiments (create, a member added later,
+//! scripts on and off, a script added, manual overrides that expire, the
+//! end with its wait for the stop reports) with faults in every phase, each
+//! drawn by the seed, on every process of the stack:
+//!
+//! * `SIGSTOP` for a while, then `SIGCONT`: the datalogger (its senders'
+//!   sockets fill up), the manager, a reactor, the HAL (the adapters
+//!   thread's calls hang);
+//! * `SIGTERM` and `SIGKILL`: the datalogger, the manager, a reactor (also
+//!   during its resume, and while the manager is down), the HAL;
+//! * inside a reactor: a script stuck in a long handler (`spin`), a slow or
+//!   hanging HAL operation (the simulator's faults: the adapters thread
+//!   waits), a busy API lane;
+//! * the database locked by another writer;
+//! * during the create, the join of the second member and the end (also
+//!   during the end's wait for the values the stops released), one of
+//!   those faults on a helper thread.
+//!
+//! Every member runs several scripts at once, so every kind of reactor
+//! thread is busy: the std chemostat, `od` (uncalibrated: it measures) and
+//! the stirring monitor, a thermostat stand-in, a probe, a noisy writer of
+//! history, the user's inputs and the spinner. After each step, once
+//! healed, and after each end, the data are checked against the design:
 //!
 //! * the run converges: every member running in the experiment, its join
-//!   confirmed, its scripts running, the value the user set last in the live
-//!   view (also after a resume: it was durable before the fault);
+//!   confirmed, its scripts on and none stalled, the value the user set last
+//!   in the live view (also after a resume: it was durable before the
+//!   fault);
 //! * the manager's live view agrees with the datalogger's, the stored state
-//!   with both (the user's value, every live variable stored);
+//!   with both (the user's value, every live variable stored, the values
+//!   that did not change around a flush stored as they are live); every
+//!   variable of a member carries the experiment's id; the stirrer's level
+//!   in the live view is the HAL's;
+//! * no item of another experiment arrives at the datalogger during a run
+//!   (its foreign-id warning); at the ends they are counted;
 //! * while the datalogger is stopped no owner blocks: the reactors answer
 //!   RPCs at once, their HAL leases are renewed (the adapters thread runs),
 //!   the scripts go on (the probe's count jumps by the stall);
 //! * history: a probe that counts once a second has no gap outside a fault
 //!   that may lose data, and the steps lost to a stopped datalogger are at
 //!   most what the senders counted (`datalogger/dropped_updates`); the
-//!   records' `seq` has no gap (V9); the user's value's history holds only
+//!   records' `seq` has no gap but those `records_lost` marks (V9: only
+//!   stored items are numbered); the user's value's history holds only
 //!   values the user set; the CSV export is in `t_exp` order (G7);
-//! * the end leaves nothing recorded or running: no current experiment,
-//!   every reactor idle without script threads, no script key in either
-//!   live view, the `recorded` table empty;
+//! * the end leaves nothing running: no current experiment, every reactor
+//!   idle without script threads, no script key in either live view;
 //! * memory: the processes' resident memory, reported (and bounded).
 //!
 //! `#[ignore]`d: real time, minutes per experiment. `STRESS_SECS` (default
@@ -71,10 +92,45 @@ fn scripts() -> Vec<ScriptSpec> {
     let spec = |n: &str, path: &str| ScriptSpec { name: n.into(), path: path.into() };
     vec![
         spec("thermostat", "test/thermostat.rhai"),
+        spec("chemostat", "std/chemostat.rhai"),
+        spec("od", "std/od.rhai"),
+        spec("stirring_monitor", "std/stirring_monitor.rhai"),
         spec("probe", "test/probe.rhai"),
         spec("noisy", "test/noisy.rhai"),
         spec("writer", "test/writer.rhai"),
+        spec("spin", "test/spin.rhai"),
     ]
+}
+
+/// The scripts the test switches on, in the order their `needs` allow.
+const ACTIVE: [&str; 7] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin"];
+
+/// The datalogger's warning for an item of another experiment than the
+/// open one (or of one while none is open).
+const FOREIGN: &str = "relayed, not stored";
+
+/// A process of the stack.
+enum Proc {
+    Datalogger,
+    Manager,
+    Hal,
+    Reactor(DeviceId),
+}
+
+/// A signal: `SIGTERM`, or `SIGSTOP` for a while then `SIGCONT`.
+#[derive(Clone, Copy)]
+enum Sig {
+    Term,
+    Stop(Duration),
+}
+
+/// The kinds of [`Stress::fault_soon`].
+const FAULT_KINDS: u64 = 12;
+
+/// SIGTERM to `pid`.
+fn sigterm_pid(pid: u32) {
+    // SAFETY: kill(2) on a pid of this test's stack.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -154,6 +210,9 @@ struct Log {
     /// Missing probe steps per kind.
     gaps: BTreeMap<String, i64>,
     experiments: u32,
+    /// Foreign-id warnings of the datalogger at the ends (a member stopped
+    /// late, absent, or one whose report the end did not wait for).
+    foreign_at_ends: usize,
 }
 
 impl Log {
@@ -162,7 +221,9 @@ impl Log {
     }
     fn window(&mut self, what: &str, device: Option<&DeviceId>, from: i64, to: i64, loses: bool) {
         let stall = what.starts_with("datalogger stop");
-        let restart = what.contains("reactor kill");
+        // (A reactor stopped or stuck long enough is killed by the
+        // supervisor: a restart too.)
+        let restart = what.starts_with("reactor ") || what.starts_with("spin");
         self.windows.push(Window { what: what.into(), device: device.cloned(), from, to, loses, stall, restart });
         self.count(what.split(' ').take(2).collect::<Vec<_>>().join(" ").as_str());
     }
@@ -232,6 +293,8 @@ fn same(a: Option<&PlainValue>, b: Option<&PlainValue>) -> bool {
                 let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
                 (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
             }
+            // SQLite has no booleans: an undeclared one reads back as 0/1.
+            (J::Bool(x), J::Number(y)) | (J::Number(y), J::Bool(x)) => y.as_i64() == Some(i64::from(*x)),
             (J::Object(x), J::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w))),
             (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(v, w)| close(v, w)),
             _ => a == b,
@@ -277,6 +340,7 @@ fn script_threads(pid: u32) -> Vec<String> {
 /// One experiment's state in the test.
 struct Exp {
     folder: String,
+    id: chibio_api::ids::ExperimentId,
     db: PathBuf,
     members: Vec<DeviceId>,
     /// The user's last value of `writer.x` per member (durable: seen in the
@@ -292,6 +356,10 @@ struct Stress {
     rng: Rng,
     log: Log,
     devices: Vec<DeviceId>,
+    /// Foreign-id warnings seen in the logs so far.
+    foreign: usize,
+    /// The datalogger's process at the last check.
+    dl_pid: Option<u32>,
 }
 
 impl Stress {
@@ -341,11 +409,19 @@ impl Stress {
             });
             // The scripts the test switched on, on again (a resume after a
             // kill restores the active set as last committed).
-            for n in ["thermostat", "probe", "noisy"] {
+            for n in ACTIVE {
                 if script_status(&r, n).is_some_and(|s| matches!(s.state, ScriptState::Inactive)) {
                     let _ = r.activate_script(n);
                 }
             }
+            // Not spinning (a stuck handler healed), none stalled.
+            let _ = r.set_value("var/spin.running", PlainValue::Bool(false));
+            wait_for(&format!("{what}: {d}'s scripts on, none stalled"), Duration::from_secs(60), || {
+                let live = live(&r)?;
+                let on = ACTIVE.iter().all(|n| script_status(&r, n).is_some_and(|s| !matches!(s.state, ScriptState::Inactive | ScriptState::Loaded)));
+                let stalled = live.keys().any(|k| k.starts_with("status/stalled/"));
+                (on && !stalled).then_some(())
+            });
             if e.probe2.contains(&d) && script_status(&r, "probe2").is_some_and(|s| matches!(s.state, ScriptState::Inactive)) {
                 let _ = r.activate_script("probe2");
             }
@@ -364,9 +440,99 @@ impl Stress {
             self.devices.iter().all(|d| reactor_pid(&self.st, d).is_some_and(|p| v.get(d) == Some(&p))).then_some(())
         });
         self.log.healed();
-        eprintln!("[stress] {what}: converged in {:.1} s", t0.elapsed().as_secs_f64());
+        let t1 = Instant::now();
         self.check_views(e, what);
+        let t2 = Instant::now();
+        self.check_ids_and_outputs(e, what);
+        eprintln!(
+            "[stress] {what}: converged in {:.1} s, views {:.1} s, ids {:.1} s",
+            (t1 - t0).as_secs_f64(),
+            (t2 - t1).as_secs_f64(),
+            t2.elapsed().as_secs_f64()
+        );
+        // Items of another experiment during a run: only the shadows an
+        // idle reactor resends to a restarted datalogger (its values of the
+        // last experiment: what it released at that stop).
+        let n = self.foreign_warnings();
+        let pid = self.st.datalogger_pid();
+        if n > self.foreign {
+            assert!(pid != self.dl_pid, "{what}: {} foreign-id warnings during the run without a datalogger restart", n - self.foreign);
+            eprintln!("[stress] {what}: {} foreign-id warnings after a datalogger restart", n - self.foreign);
+            self.print_foreign(self.foreign);
+            *self.log.counts.entry("foreign-id warnings after a datalogger restart".into()).or_default() += (n - self.foreign) as u32;
+        }
+        self.foreign = n;
+        self.dl_pid = pid;
         self.sample_rss();
+    }
+
+    /// The stack's log lines that explain foreign-id warnings (the
+    /// warnings and the manager's for a stop report not seen).
+    fn print_foreign(&self, skip: usize) {
+        let mut n = 0;
+        for e in std::fs::read_dir(&self.st.log_dir).into_iter().flatten().flatten() {
+            for l in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
+                if l.contains(FOREIGN) {
+                    n += 1;
+                    if n > skip {
+                        eprintln!("[stress]   {l}");
+                    }
+                } else if l.contains("they may not be stored") && n >= skip {
+                    eprintln!("[stress]   {l}");
+                }
+            }
+        }
+    }
+
+    /// The datalogger's foreign-id warnings in the stack's logs.
+    fn foreign_warnings(&self) -> usize {
+        std::fs::read_dir(&self.st.log_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().matches(FOREIGN).count())
+            .sum()
+    }
+
+    /// Every key of a member carries the experiment's id (in the
+    /// manager's live view); its stirrer's level in the live view is the
+    /// HAL's (the od cycle and the monitor change it: until they agree).
+    fn check_ids_and_outputs(&mut self, e: &Exp, what: &str) {
+        let hal = self.st.hal();
+        for d in &e.members {
+            let mut last = String::new();
+            let ok = (0..40).any(|_| {
+                let Ok(entries) = self.st.control().state(Some(d.clone()), String::new()) else {
+                    last = "no live view".into();
+                    std::thread::sleep(Duration::from_millis(500));
+                    return false;
+                };
+                let foreign: Vec<String> = entries
+                    .iter()
+                    .filter(|x| x.experiment != Some(e.id))
+                    .map(|x| format!("{} {:?}", x.key, x.experiment))
+                    .collect();
+                let live = entries.iter().find(|x| x.key == "var/hw.stir.level").and_then(|x| x.value.clone());
+                let hal_level = hal
+                    .device(d)
+                    .info()
+                    .ok()
+                    .and_then(|i| i.outputs.iter().find(|o| o.output == chibio_api::ids::Output::Stir).map(|o| o.level))
+                    .unwrap_or(0.0);
+                let live_level = match live {
+                    Some(PlainValue::Float(x)) => x,
+                    Some(PlainValue::Int(x)) => x as f64,
+                    _ => 0.0,
+                };
+                last = format!("not the experiment's: {foreign:?}; stir live {live_level}, HAL {hal_level}");
+                let ok = foreign.is_empty() && (live_level - hal_level).abs() < 1e-9;
+                if !ok {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                ok
+            });
+            assert!(ok, "{what}: {d}: {last}");
+        }
     }
 
     /// The manager's live view agrees with the datalogger's (keys that did
@@ -392,18 +558,42 @@ impl Stress {
             });
             assert!(ok, "{what}: the manager's live view of {d} differs from the datalogger's:\n{last}");
         }
-        dl::DataloggerClient::new(dl::ext_socket_path(self.st.sock.path()), "stress").flush(true).unwrap();
-        let reader = chibio_store_read::DbReader::open(&e.db).unwrap();
-        let view = dl_view(&self.st).unwrap();
-        for d in &e.members {
-            let stored: BTreeMap<String, Option<PlainValue>> =
-                reader.state(d).unwrap().into_iter().map(|s| (s.key, s.value)).collect();
-            let want = e.x.get(d).copied().unwrap_or(0);
-            assert_eq!(int_of(stored.get("var/writer.x").and_then(|v| v.as_ref())), Some(want), "{what}: {d}'s stored writer.x");
-            let live = view.get(&Some(d.clone())).cloned().unwrap_or_default();
-            let missing: Vec<&String> = live.keys().filter(|k| k.starts_with("var/") && !stored.contains_key(*k)).collect();
-            assert!(missing.is_empty(), "{what}: {d}: live variables not stored: {missing:?}");
-        }
+        // The stored state: the values that did not change around a flush
+        // are stored as they are live (tries: values change all the time).
+        let mut last = String::new();
+        let ok = (0..8).any(|_| {
+            let Some(before) = dl_view(&self.st) else { return false };
+            if dl::DataloggerClient::new(dl::ext_socket_path(self.st.sock.path()), "stress").flush(true).is_err() {
+                return false;
+            }
+            let reader = chibio_store_read::DbReader::open(&e.db).unwrap();
+            let stored: BTreeMap<DeviceId, BTreeMap<String, Option<PlainValue>>> = e
+                .members
+                .iter()
+                .map(|d| (d.clone(), reader.state(d).unwrap().into_iter().map(|s| (s.key, s.value)).collect()))
+                .collect();
+            drop(reader);
+            let Some(after) = dl_view(&self.st) else { return false };
+            let mut bad = Vec::new();
+            for d in &e.members {
+                let st = &stored[d];
+                let want = e.x.get(d).copied().unwrap_or(0);
+                assert_eq!(int_of(st.get("var/writer.x").and_then(|v| v.as_ref())), Some(want), "{what}: {d}'s stored writer.x");
+                let (a, b) = (before.get(&Some(d.clone())).cloned().unwrap_or_default(), after.get(&Some(d.clone())).cloned().unwrap_or_default());
+                let missing: Vec<&String> = b.keys().filter(|k| k.starts_with("var/") && !st.contains_key(*k)).collect();
+                if !missing.is_empty() {
+                    bad.push(format!("{d}: live variables not stored: {missing:?}"));
+                }
+                for (k, v) in &a {
+                    if b.get(k) == Some(v) && !same(st.get(k).and_then(|x| x.as_ref()), Some(v)) {
+                        bad.push(format!("{d}: {k}: live {v:?}, stored {:?}", st.get(k)));
+                    }
+                }
+            }
+            last = bad.join("\n");
+            bad.is_empty()
+        });
+        assert!(ok, "{what}: the stored state differs from the live view:\n{last}");
     }
 
     /// Runs `f` while the datalogger is stopped for `d`: probes the reactors'
@@ -498,12 +688,20 @@ impl Stress {
         let rp = target.and_then(|d| reactor_pid(&self.st, d));
         let len = self.rng.secs(1.0, 12.0);
         let db = db.map(Path::to_path_buf);
+        let hp = self.st.hal_pid();
         let what = match kind {
             0 => format!("datalogger stop {:.1}s", len.as_secs_f64()),
             1 => "datalogger kill".into(),
             2 => "reactor kill".into(),
             3 => "manager kill".into(),
-            _ => format!("db lock {:.1}s", len.as_secs_f64()),
+            4 => format!("db lock {:.1}s", len.as_secs_f64()),
+            5 => "datalogger term".into(),
+            6 => "manager term".into(),
+            7 => "reactor term".into(),
+            8 => format!("reactor stop {:.1}s", len.as_secs_f64()),
+            9 => format!("manager stop {:.1}s", len.as_secs_f64()),
+            10 => format!("hal stop {:.1}s", len.as_secs_f64()),
+            _ => "hal kill".into(),
         };
         let h = std::thread::spawn(move || {
             std::thread::sleep(at);
@@ -519,6 +717,22 @@ impl Stress {
                 1 => dlp.into_iter().for_each(sigkill),
                 2 => rp.into_iter().for_each(sigkill),
                 3 => mp.into_iter().for_each(sigkill),
+                5 => dlp.into_iter().for_each(sigterm_pid),
+                6 => mp.into_iter().for_each(sigterm_pid),
+                7 => rp.into_iter().for_each(sigterm_pid),
+                8..=10 => {
+                    let p = match kind {
+                        8 => rp,
+                        9 => mp,
+                        _ => hp,
+                    };
+                    if let Some(p) = p {
+                        sigstop(p);
+                        std::thread::sleep(len);
+                        sigcont(p);
+                    }
+                }
+                11 => hp.into_iter().for_each(sigkill),
                 _ => {
                     if let Some(db) = db {
                         let c = rusqlite::Connection::open(db).unwrap();
@@ -535,22 +749,23 @@ impl Stress {
     }
 
     fn note_fault(&mut self, what: &str, device: Option<&DeviceId>, from: i64, to: i64) {
-        if what.starts_with("manager kill") {
-            self.log.count("manager kill");
+        if what.starts_with("manager") {
+            self.log.count(&what.split(' ').take(2).collect::<Vec<_>>().join(" "));
             return;
         }
         // A datalogger's fault hits every device.
         let device = if what.starts_with("reactor") { device } else { None };
-        let to = if what.contains("kill") { 0 } else { to + 2000 };
-        self.log.window(what, device, from - 2000, to, true);
+        // A process that dies: open until the run converged again.
+        let to = if what.contains("kill") || what.contains("term") || what.starts_with("reactor") { 0 } else { to + 2000 };
+        self.log.window(what, device, from - 2000, to, !what.starts_with("hal"));
     }
 
     /// Creates the experiment, a fault on the way; the half-created ones a
     /// killed manager leaves are deleted and the create repeated.
     fn create(&mut self, i: u32) -> Exp {
         let m0 = self.devices[0].clone();
-        let kind = self.rng.below(6);
-        let fault = (kind < 4).then(|| {
+        let kind = self.rng.below(FAULT_KINDS + 3);
+        let fault = (kind < FAULT_KINDS && kind != 4).then(|| {
             let at = self.rng.secs(0.0, 3.0);
             self.fault_soon(at, kind, Some(&m0), None)
         });
@@ -604,6 +819,7 @@ impl Stress {
         };
         let mut e = Exp {
             folder: info.file.folder.clone(),
+            id: info.file.id,
             db: PathBuf::from(&info.db_path),
             members: vec![m0.clone()],
             x: BTreeMap::new(),
@@ -624,7 +840,7 @@ impl Stress {
     /// A member's first activation and value.
     fn converge_first(&mut self, e: &mut Exp, d: &DeviceId) {
         let r = self.rx(d);
-        for n in ["thermostat", "probe", "noisy"] {
+        for n in ACTIVE {
             wait_for("activated", Duration::from_secs(60), || r.activate_script(n).ok().or_else(|| {
                 // Already on (a resume after a fault).
                 script_status(&r, n).filter(|s| !matches!(s.state, ScriptState::Inactive)).map(|_| ())
@@ -637,8 +853,8 @@ impl Stress {
     /// M2 joins, a fault on the way.
     fn add_member(&mut self, e: &mut Exp) {
         let m2 = self.devices[1].clone();
-        let kind = self.rng.below(7);
-        let fault = (kind < 5).then(|| {
+        let kind = self.rng.below(FAULT_KINDS + 3);
+        let fault = (kind < FAULT_KINDS).then(|| {
             let at = self.rng.secs(0.0, 4.0);
             self.fault_soon(at, kind, Some(&m2), Some(&e.db.clone()))
         });
@@ -669,7 +885,7 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        let action = self.rng.below(10);
+        let action = self.rng.below(22);
         let what = match action {
             0 | 1 => {
                 let len = self.rng.secs(3.0, 25.0);
@@ -770,7 +986,7 @@ impl Stress {
                 }
                 "hal kill".into()
             }
-            _ => {
+            9 => {
                 let r = self.rx(&d);
                 let _ = r.deactivate_script("noisy");
                 std::thread::sleep(self.rng.secs(0.5, 3.0));
@@ -778,18 +994,140 @@ impl Stress {
                 self.log.count("noisy off/on");
                 "noisy off/on".into()
             }
+            10 => self.signal(Proc::Datalogger, Sig::Term),
+            11 => self.signal(Proc::Manager, Sig::Term),
+            12 => self.signal(Proc::Reactor(d.clone()), Sig::Term),
+            13 => self.signal(Proc::Hal, Sig::Term),
+            14 => {
+                let len = self.rng.secs(1.0, 12.0);
+                self.signal(Proc::Manager, Sig::Stop(len))
+            }
+            15 => {
+                let len = self.rng.secs(1.0, 12.0);
+                self.signal(Proc::Reactor(d.clone()), Sig::Stop(len))
+            }
+            16 => {
+                let len = self.rng.secs(1.0, 12.0);
+                self.signal(Proc::Hal, Sig::Stop(len))
+            }
+            17 => {
+                // A slow HAL for the device: the adapters thread's calls
+                // take long; or hang until a timeout.
+                use chibio_api::fault::{FaultKind, FaultSpec, FaultTarget};
+                use chibio_api::hal::HalAdmin;
+                let len = self.rng.secs(2.0, 15.0);
+                let fault = if self.rng.below(2) == 0 {
+                    FaultKind::Slow { delay: self.rng.secs(0.05, 0.8) }
+                } else {
+                    FaultKind::Hang { timeout: Some(self.rng.secs(0.5, 6.0)) }
+                };
+                let what = format!("hal {fault:?} {len:?}");
+                let hal = self.st.hal();
+                let from = wall_ms();
+                match hal.fault_inject(FaultSpec::new(FaultTarget::Device { device: d.clone() }, fault)) {
+                    Ok(id) => {
+                        std::thread::sleep(len);
+                        wait_for("the HAL fault cleared", Duration::from_secs(60), || self.st.hal().fault_clear(Some(id)).ok());
+                    }
+                    Err(err) => eprintln!("[stress] {what}: not injected: {err:?}"),
+                }
+                self.log.window("hal fault", Some(&d), from, 0, false);
+                what
+            }
+            18 => {
+                // A script stuck in a long handler (the monitor says so; a
+                // process kept wedged is restarted).
+                let len = self.rng.secs(2.0, 20.0);
+                let r = self.rx(&d);
+                let from = wall_ms();
+                let _ = r.set_value("var/spin.running", PlainValue::Bool(true));
+                std::thread::sleep(len);
+                let _ = r.set_value("var/spin.running", PlainValue::Bool(false));
+                self.log.window(&format!("spin {len:?}"), Some(&d), from, 0, true);
+                format!("spin {len:?}")
+            }
+            19 => {
+                // A busy API lane: writes and reads as fast as it answers.
+                let len = self.rng.secs(2.0, 10.0);
+                let r = self.rx(&d);
+                let t0 = Instant::now();
+                let mut n = 0;
+                while t0.elapsed() < len {
+                    let _ = r.set_value("var/writer.y", PlainValue::Int(n));
+                    let _ = r.lifecycle_state();
+                    n += 1;
+                }
+                self.log.count("api lane busy");
+                format!("api lane busy {len:?} ({n} calls)")
+            }
+            _ => {
+                // A reactor killed, and a fault elsewhere during its resume.
+                let old = reactor_pid(&self.st, &d);
+                self.kill_reactor(&d, "before a fault in its resume");
+                wait_for("the reactor respawned", Duration::from_secs(60), || reactor_pid(&self.st, &d).filter(|p| Some(*p) != old));
+                std::thread::sleep(self.rng.secs(0.0, 2.0));
+                let kind = self.rng.below(FAULT_KINDS);
+                let (what, h) = self.fault_soon(Duration::ZERO, kind, Some(&d), Some(&e.db.clone()));
+                let (from, to) = h.join().unwrap();
+                self.note_fault(&format!("{what} in a resume"), Some(&d), from, to);
+                format!("{what} in {d}'s resume")
+            }
         };
         self.converge(e, &format!("step {k}: {what}"));
+    }
+
+    /// `sig` to `p`; for a stop, `SIGCONT` after its time. Waits for the
+    /// process to be back (a terminated one respawned).
+    fn signal(&mut self, p: Proc, sig: Sig) -> String {
+        let (name, pid, device) = match &p {
+            Proc::Datalogger => ("datalogger", self.st.datalogger_pid(), None),
+            Proc::Manager => ("manager", self.st.manager_pid(), None),
+            Proc::Hal => ("hal", self.st.hal_pid(), None),
+            Proc::Reactor(d) => ("reactor", reactor_pid(&self.st, d), Some(d.clone())),
+        };
+        let Some(pid) = pid else { return format!("{name}: no process") };
+        let from = wall_ms();
+        let what = match sig {
+            Sig::Term => {
+                sigterm_pid(pid);
+                format!("{name} term")
+            }
+            Sig::Stop(len) => {
+                sigstop(pid);
+                std::thread::sleep(len);
+                sigcont(pid);
+                format!("{name} stop {:.1}s", len.as_secs_f64())
+            }
+        };
+        match name {
+            "manager" => self.log.count(&what.split(' ').take(2).collect::<Vec<_>>().join(" ")),
+            _ => self.log.window(&what, device.as_ref(), from - 2000, 0, name != "hal"),
+        }
+        if matches!(sig, Sig::Term) {
+            let back = || match &p {
+                Proc::Datalogger => self.st.datalogger_pid(),
+                Proc::Manager => self.st.manager_pid(),
+                Proc::Hal => self.st.hal_pid(),
+                Proc::Reactor(d) => reactor_pid(&self.st, d),
+            };
+            wait_for(&format!("{name} back after SIGTERM"), Duration::from_secs(90), || back().filter(|q| *q != pid));
+        }
+        if name == "manager" {
+            wait_for("the manager answers", Duration::from_secs(90), || self.st.control().current_experiment().ok());
+        }
+        what
     }
 
     /// The end, a fault on the way, repeated until done; then the checks.
     fn end(&mut self, e: &Exp) {
         let d = self.rng.pick(&e.members).clone();
-        let kind = self.rng.below(7);
-        let fault = (kind < 5).then(|| {
-            let at = self.rng.secs(0.0, 3.0);
+        let kind = self.rng.below(FAULT_KINDS + 3);
+        let fault = (kind < FAULT_KINDS).then(|| {
+            // Early: during the stops and the end's wait for their reports.
+            let at = if self.rng.below(2) == 0 { self.rng.secs(0.0, 1.5) } else { self.rng.secs(0.0, 6.0) };
             self.fault_soon(at, kind, Some(&d), Some(&e.db.clone()))
         });
+        let foreign = self.foreign_warnings();
         let mut r = self.st.control_long().end_experiment();
         if let Some((what, h)) = fault {
             let (from, to) = h.join().unwrap();
@@ -815,6 +1153,16 @@ impl Stress {
         let ended = r.unwrap();
         assert!(ended.file.ended.is_some(), "ended: {ended:?}");
         self.check_end(e);
+        // Late items of the ended experiment (a member stopped late, killed
+        // or stopped during the end) are only relayed, with a warning.
+        let n = self.foreign_warnings();
+        if n > foreign {
+            eprintln!("[stress] end of {}: {} foreign-id warnings", e.folder, n - foreign);
+            self.print_foreign(foreign);
+        }
+        self.log.foreign_at_ends += n - foreign;
+        self.foreign = n;
+        self.dl_pid = self.st.datalogger_pid();
     }
 
     fn check_end(&mut self, e: &Exp) {
@@ -978,7 +1326,8 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     st.start();
     let l = st.reactors_up();
     let devices = vec![l[0].device_id.clone(), l[1].device_id.clone()];
-    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices };
+    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None };
+    s.dl_pid = s.st.datalogger_pid();
     let t0 = Instant::now();
     let mut i = 0;
     while t0.elapsed() < Duration::from_secs(secs) {
@@ -1008,7 +1357,8 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     eprintln!(
         "[stress] done: {} experiments in {:.0} s (seed {seed}); faults {:?}; probe steps missing {:?}; \
          dropped_updates in stalls {}; reactor RPCs in stalls: {} calls, median {} ms, p99 {} ms, max {} ms; \
-         HAL lease time left in stalls: min {:?} ms of max {} ms; stalls (s, probe steps, s until live): {:?}; RSS max kB {:?}",
+         HAL lease time left in stalls: min {:?} ms of max {} ms; stalls (s, probe steps, s until live): {:?}; RSS max kB {:?}; \
+         foreign-id warnings at the ends {}",
         log.experiments,
         t0.elapsed().as_secs_f64(),
         log.counts,
@@ -1021,7 +1371,8 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         log.lease_min_ms,
         log.lease_max_ms,
         log.stall_advance,
-        log.rss_max
+        log.rss_max,
+        log.foreign_at_ends
     );
     let stall_gaps: i64 = log.gaps.iter().filter(|(k, _)| k.ends_with("stall")).map(|(_, v)| v).sum();
     assert!(stall_gaps as u64 <= log.dropped_in_stalls, "{stall_gaps} probe steps lost in stalls, {} counted", log.dropped_in_stalls);
