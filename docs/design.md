@@ -739,7 +739,8 @@ periodic belongs to the thread that owns it.
     with its loop and handles the replies when that connection becomes
     readable. A poll with no reply 3.5 s after it started (its deadline
     of 3 s and half a second) counts as failed, and the next poll starts
-    then. The results drive the pause and resume of a running reactor
+    then: a hung poll delays the next one, due 2 s after it started, by
+    up to 1.5 s. The results drive the pause and resume of a running reactor
     (section 6.2), `hw.slot`, `hw.led_version`, `hw.boot_epoch` and the
     re-apply after a new boot epoch or a HAL restart;
   * expires manual sessions;
@@ -1183,9 +1184,11 @@ The script author's view (the API, the rules, examples) is in
   runs, status) and a checkpoint stamped with the run's end (6.10); the
   datalogger turns the changed `record` variables into a history row. A
   run that takes longer than 100 ms also sends its status `in_handler`
-  once, from the engine's progress callback or a host call that waits
-  (a measurement, starting timed actions), so a long run shows as
-  running. The runtime writes no sample of its own, and scripts have no
+  once, with a checkpoint of its own, from the engine's progress callback
+  or a host call that waits (a measurement, starting timed actions), so a
+  long run shows as running. The 100 ms are real time (`Instant`), not the
+  reactor's `Clock`: on a virtual clock a run that is long only in virtual
+  time never shows `in_handler`. The runtime writes no sample of its own, and scripts have no
   `record()`.
 * **Private memory.** `persist.*` keeps its values for the whole
   experiment; `state.*` is reset at every deactivation. Both are declared
@@ -1272,8 +1275,11 @@ with a dead-man switch:
 The adapters' step does not depend on the bookkeeping for this: the
 session table is shared with it, and it stops renewing for a session the
 moment its deadline has passed. The adapters thread also does the
-bookkeeping (the release in the store, the `manual_released` event, which
-it sends whichever thread released the session). While a session is
+bookkeeping of an expiry (the release in the store). Whichever thread
+releases a session (the adapters thread at expiry, the API lane for
+`release_manual`, a lifecycle call) puts the `manual_released` event, with
+its reason (`by`), on a queue that the adapters thread drains into its own
+data sink (`Inner.device_events`); the store records only the release. While a session is
 open, a reactor that runs no experiment sends its persisted `hw.*` too
 (they show the manual control; 6.10). Who creates and renews sessions:
 `chibio-web` one per open page (section 9.3); `chibioctl reactor <dev> set
@@ -1324,7 +1330,7 @@ thread that owns it:
 | `var/<script>.<name>` | a script's variable, with its metadata (type, owner, unit, `record` with the user's override, ...); `var/<script>.<name>/meta.record` once the user overrode it (7.14) | the script's thread |
 | `var/hw.<...>` | the device's variables (raw, raw config, sensors, info), likewise | the adapters thread |
 | `script/<script>/<field>` | one `persist` or `state` field of a script | the script's thread |
-| `run/active/<script>`, `run/timer/<script>/<handler>`, `run/last_run/<script>/<handler>` | whether the script is on; its `every` timers (while it is active); its handlers' last runs | the script's thread |
+| `run/active/<script>`, `run/timer/<script>/<handler>`, `run/last_run/<script>/<handler>` | whether the script is on; its `every` timers (while it is active; null once it is switched off); its handlers' last runs | the script's thread |
 | `run/slot` | the slot (the records' `slot` field) | the adapters thread |
 | `status/script/<script>` | the script's status (`ScriptStatus`: state, handler, last error, ...) | the script's thread |
 | `status/stalled/<script>` | null, or why the script is wedged | the script monitor |
@@ -1991,9 +1997,13 @@ stays out of the live view too. The subscriber gets the removed keys
 (`cleared`) just before the checkpoint's values.
 
 **The system device** (the supervisor's keys and the datalogger's own,
-`datalogger/…`) has no checkpoints to keep: its values are applied as
-they arrive, its events are immediate, and its checkpoints only add their
-dropped count.
+`datalogger/…`) has no checkpoint consistency: its values are applied as
+they arrive, its events are immediate, a clear it sends is ignored, and
+its checkpoints only add their dropped count. The supervisor's sink
+reports without checkpoints, so the only checkpoints on its connection
+are those a sink sends after each connect: what it dropped reaches
+`datalogger/dropped_updates` with the checkpoint after its next
+(re)connect.
 
 `flush` is a barrier: it reads every connection to its current end,
 then asks for a commit (with `sync` forced to flash) and answers when
