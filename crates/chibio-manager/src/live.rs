@@ -22,7 +22,12 @@
 //!   checkpoints), none once a checkpoint has none (not recorded) or the
 //!   experiment changes. The system state (device-less `values`) applies
 //!   as it arrives, nulls kept; the manager's own keys (`manager/…`,
-//!   [`Live::set_key`]) are part of it.
+//!   [`Live::set_key`]) are part of it and follow the same rule: one of
+//!   them, once set, stays (unset: a null).
+//! * **History rows** are relayed one per item, so each `History` item's
+//!   rows are in `t_exp` order, ties by `seq`; [`Live::recent`] sorts the
+//!   window's rows the same way. Across items a row can be earlier than
+//!   one sent before (owners stamp their own rows, G7).
 //! * **The window**: the last items, each with a counter: at most
 //!   [`WINDOW_ITEMS`] of them and [`WINDOW_BYTES`] (their MessagePack
 //!   size: an item can carry many records or rows);
@@ -75,7 +80,7 @@ pub fn join_key(device: &DeviceId) -> String {
 }
 
 /// `manager/experiment`: the current experiment (`ExperimentInfo` as plain
-/// data); absent without one.
+/// data); null without one.
 pub const EXPERIMENT_KEY: &str = "manager/experiment";
 
 /// A relayed change waiting for its checkpoint.
@@ -175,6 +180,16 @@ fn reply_with_real(mut reply: WatchReply, tb: &mut TimeCache) -> WatchReply {
         }
     }
     reply
+}
+
+/// History rows in `t_exp` order, ties by `seq`; rows without `t_exp` (a
+/// device that is not recorded: then none has one) first, by `seq`.
+fn sort_rows(rows: &mut [HistoryItem]) {
+    rows.sort_by(|a, b| match (a.t_exp, b.t_exp) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (x, y) => x.is_some().cmp(&y.is_some()),
+    }
+    .then(a.seq.cmp(&b.seq)));
 }
 
 fn new_epoch() -> u64 {
@@ -323,6 +338,7 @@ impl Inner {
             }
             StreamItem::Events { device, records } => self.push(WatchItem::Records { device, records }),
             StreamItem::Checkpoint(ck) => self.checkpoint(ck),
+            // (One row: in time order, watch.rs.)
             StreamItem::History(h) => self.push(WatchItem::History { device: h.device.clone(), rows: vec![h] }),
             StreamItem::Committed { device, committed_seq } => {
                 self.committed.insert(device.clone(), committed_seq);
@@ -568,27 +584,19 @@ impl Live {
         self.wake(&i);
     }
 
-    /// Sets (`Some`) or removes one of the manager's own keys
-    /// (`manager/…`) in the system state.
+    /// Sets one of the manager's own keys (`manager/…`) in the system
+    /// state; `None` sets it to null (it stays, like every key).
     pub fn set_key(&self, key: String, value: Option<PlainValue>) {
         debug_assert!(key.starts_with(MANAGER));
         let mut i = self.lock();
-        if i.own.get(&key).and_then(|e| e.value.as_ref()) == value.as_ref() {
+        if i.own.get(&key).is_some_and(|e| e.value == value) {
             return;
         }
         let e = match value {
-            Some(v) => {
-                let e = Entry::set(key.clone(), v);
-                i.own.insert(key, e.clone());
-                e
-            }
-            None => {
-                if i.own.remove(&key).is_none() {
-                    return;
-                }
-                Entry::null(key)
-            }
+            Some(v) => Entry::set(key.clone(), v),
+            None => Entry::null(key.clone()),
         };
+        i.own.insert(key, e.clone());
         i.push(WatchItem::System { full: false, entries: vec![e] });
         self.wake(&i);
     }
@@ -635,8 +643,9 @@ impl Live {
         })
     }
 
-    /// The event records and history rows of `device` in the window, in
-    /// `seq` order (possibly not committed yet).
+    /// The event records of `device` in the window in `seq` order, and its
+    /// history rows in `t_exp` order, ties by `seq` (possibly not
+    /// committed yet).
     pub fn recent(&self, device: &DeviceId) -> (Vec<Record>, Vec<HistoryItem>) {
         let i = self.lock();
         let (mut recs, mut rows) = (Vec::new(), Vec::new());
@@ -647,6 +656,7 @@ impl Live {
                 _ => {}
             }
         }
+        sort_rows(&mut rows);
         (recs, rows)
     }
 
@@ -747,6 +757,53 @@ mod tests {
         assert_eq!(i.window.len(), 1, "the other items stay");
         assert_eq!(i.window_bytes, i.window.iter().map(|(_, _, s)| s).sum::<usize>());
         assert_eq!(i.dropped.get(&d), Some(&10));
+    }
+
+    /// The manager's own keys follow the rule of every key: unset, one
+    /// stays as a null (in the state, the window and a fresh answer); the
+    /// same value again sends nothing.
+    #[test]
+    fn own_keys_unset_are_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        live.apply(StreamItem::Reset);
+        let k = format!("{MANAGER}name/x");
+        let last = || live.lock().window.back().map(|(c, it, _)| (*c, it.clone()));
+        live.set_key(k.clone(), Some(PlainValue::String("a".into())));
+        live.set_key(k.clone(), None);
+        let (c, item) = last().unwrap();
+        assert_eq!(item, WatchItem::System { full: false, entries: vec![Entry::null(k.clone())] });
+        live.set_key(k.clone(), None);
+        assert_eq!(last().unwrap().0, c, "nothing new");
+        assert_eq!(live.state(None, MANAGER).unwrap(), vec![Entry::null(k.clone())]);
+        let i = live.lock();
+        let WatchReply::Items { items, .. } = i.fresh(&WatchCursor::default(), &[]) else { panic!() };
+        assert!(
+            items.iter().any(|it| matches!(it, WatchItem::System { full: true, entries } if entries.contains(&Entry::null(k.clone())))),
+            "{items:?}"
+        );
+    }
+
+    /// `recent` gives the window's history rows in `t_exp` order, ties by
+    /// `seq`, whatever order they arrived in.
+    #[test]
+    fn recent_rows_are_in_time_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        let d: DeviceId = "49163623021729157794".parse().unwrap();
+        let row = |seq, t| {
+            let WatchItem::History { mut rows, .. } = rows(&d, seq, 1) else { unreachable!() };
+            rows[0].t_exp = Some(t);
+            WatchItem::History { device: d.clone(), rows }
+        };
+        {
+            let mut i = live.lock();
+            for (seq, t) in [(1, 5.0), (2, 3.0), (3, 5.0), (4, 4.0)] {
+                i.push(row(seq, t));
+            }
+        }
+        let got: Vec<u64> = live.recent(&d).1.iter().map(|r| r.seq).collect();
+        assert_eq!(got, [2, 4, 1, 3]);
     }
 
     /// Items with many rows are bounded by bytes, not only by count; the

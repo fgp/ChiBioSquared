@@ -1894,7 +1894,8 @@ mostly monotonic (one owner per key), but not always: a manual and a
 script's measurement of `hw.temp.*` can overlap, and the later write may
 carry the earlier measurement's time; the last received still wins. Every
 reader that fills forward does so in `t_exp` order, ties by `seq` (the
-database's history reader, the CSV export, the web's live rows), and the
+database's history reader with the rows the manager holds, the CSV
+export, the web's live rows), and the
 live device time is the highest checkpoint time seen.
 
 **History rows** are made at checkpoints, not by scripts: **one per
@@ -2038,11 +2039,13 @@ stream; the reactors serve none of them.
 | `logs(LogQuery, max_wait)` | a page of the journal (the stack's units or all), filtered, with cursors back and forward; going forward a long poll | `limit` 1 to 1000; `max_wait` at most 10 s; docs/rpc-methods.md |
 
 The manager's own keys in the system state: `manager/experiment` (the
-current experiment; absent without one), `manager/name/<device>` (a
-reactor's readable name in it) and `manager/join/<device>` (its join
+current experiment; null without one), `manager/name/<device>` (a
+reactor's readable name in it; null once the device has none) and
+`manager/join/<device>` (its join
 status: runs, failures, back-off, last failure, last action, generation,
 the experiment of its confirmed run, and the error of a refused `join`,
-`resume` or `run`, 7.10).
+`resume` or `run`, 7.10). They follow the rule of every key: one that is
+unset becomes a null and stays.
 
 **`history`** reads the committed rows from the database and adds the rows
 the manager holds in its window above the database's highest `seq` (a
@@ -2081,6 +2084,18 @@ across experiments.
 
 * *The filter* is a set of (device, key prefix); empty means everything.
   `state` items are cut to the keys under a prefix of their device.
+* *Nulls*: an entry without a value, in a `state` or a system item, is
+  a key set to null, for every key (the manager's own included); it
+  stays, with its metadata. Keys leave only with a `full` item (the
+  whole state: a key not listed is gone) or with their device (a `gone`
+  presence notice).
+* *History order*: the rows of one `history` item are in `t_exp` order,
+  ties by `seq` (rows without `t_exp`, of a device that is not recorded,
+  by `seq`). Across items they are not: a row can be earlier than one
+  already sent (owners stamp their own rows, 7.6, and the manager holds
+  nothing back for a late one), so a client that draws or fills forward
+  orders by (`t_exp`, `seq`) itself. `history` pages are in `t_exp`
+  order: their buckets are.
 * *A fresh cursor* first gets the state under the filter, with
   metadata, then the items after it, so a client needs no separate `state`
   call to start.
@@ -2707,7 +2722,7 @@ fresh cursor, so its first answer is the whole consistent state. `GET
 | Event | Data |
 |---|---|
 | `session` | `{session}`: the manual-control session of this connection; first message |
-| `items` | `{now, items}`: the manager's `WatchItem`s in order, `now` the device's clock (ms). The first ones carry the whole state: `State` (a device's keys at an owner's checkpoint, with metadata, nulls as `null`; `full`: the first one, and one after a clear removed keys), `System` (the `hal/…`, `system/…`, `datalogger/…` and `manager/…` keys), `History` (changed `record: true` variables), `Records` (events), `Committed`, `Connection`, `Presence`, `Datalogger` |
+| `items` | `{now, items}`: the manager's `WatchItem`s in order, `now` the device's clock (ms). The first ones carry the whole state: `State` (a device's keys at an owner's checkpoint, with metadata, nulls as `null`; `full`: the first one, and one after a clear removed keys), `System` (the `hal/…`, `system/…`, `datalogger/…` and `manager/…` keys; for each of them an entry without a value is a null that stays, 7.8), `History` (changed `record: true` variables; each item's rows in `t_exp` order, ties by `seq`, but a later item can hold an earlier row, 7.8), `Records` (events), `Committed`, `Connection`, `Presence`, `Datalogger` |
 | `reset` | `{}`: the cursor was too old or the manager's epoch changed (it or the datalogger restarted): drop the state and reload the histories; the items that follow begin with the whole state |
 | `down` | `{now, error}`: the manager can't be reached; the loop retries every second |
 | `manual` | `{device, held: [namespace]}` or `{device, error}`: what this connection's session holds, every 3 s per reactor it was used on |

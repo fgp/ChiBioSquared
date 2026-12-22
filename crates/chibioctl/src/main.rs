@@ -1030,7 +1030,7 @@ fn newest_offline(ctx: &Ctx) -> Result<Option<String>> {
 
 fn plain(v: &Option<PlainValue>) -> String {
     match v {
-        None => "(removed)".into(),
+        None => "null".into(),
         Some(PlainValue::String(s)) => s.clone(),
         Some(v) => v.to_json().to_string(),
     }
@@ -1069,7 +1069,7 @@ fn status(ctx: &Ctx) -> Result<()> {
             };
             let name = sys
                 .iter()
-                .find(|x| x.key == format!("manager/name/{d}"))
+                .find(|x| x.key == format!("manager/name/{d}") && x.value.is_some())
                 .map(|x| plain(&x.value))
                 .unwrap_or_else(|| "-".into());
             println!("{d:<22} {:<4} {name:<12} {:<10} {:<22} {}", s("slot"), s("hal_state"), s("process"), s("run_state"));
@@ -1497,7 +1497,7 @@ fn print_item(ctx: &Ctx, it: &WatchItem, prefix: &str) -> Result<()> {
         }
         WatchItem::History { device, rows } => {
             for h in rows {
-                println!("{device} #{} {} = {}", h.seq, h.var, h.value.as_ref().map(fmt::value).unwrap_or_else(|| "(removed)".into()));
+                println!("{device} #{} {} = {}", h.seq, h.var, h.value.as_ref().map(fmt::value).unwrap_or_else(|| "null".into()));
             }
         }
         WatchItem::Committed { device, committed_seq } => println!("{device} committed up to {committed_seq}"),

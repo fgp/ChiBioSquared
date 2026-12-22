@@ -128,8 +128,10 @@ pub struct Buckets {
     bucket_s: f64,
     max_points: usize,
     acc: Vec<BTreeMap<usize, Acc>>,
-    /// Per series, the value before the range (filled forward).
+    /// Per series, the value before the range (filled forward) and its
+    /// time.
     start: Vec<Option<f64>>,
+    start_t: Vec<Option<f64>>,
     /// Fill forward up to this time (the newest record).
     fill_until: Option<f64>,
 }
@@ -155,6 +157,7 @@ impl Buckets {
             max_points,
             acc: names.iter().map(|_| BTreeMap::new()).collect(),
             start: names.iter().map(|_| None).collect(),
+            start_t: names.iter().map(|_| None).collect(),
             fill_until: None,
         })
     }
@@ -183,9 +186,15 @@ impl Buckets {
         self.acc[series].entry(idx).or_default().add_null(t);
     }
 
-    /// The value of `series` before the range (filled forward into it).
-    pub fn set_start(&mut self, series: usize, v: Option<f64>) {
-        self.start[series] = v;
+    /// The value of `series` before the range (filled forward into it):
+    /// the row at `t`, unless one set before is later. Rows of a higher
+    /// `seq` come later, so a tie goes to the later call (`t_exp` order,
+    /// ties by `seq`).
+    pub fn set_start(&mut self, series: usize, t: f64, v: Option<f64>) {
+        if self.start_t[series].is_none_or(|s| t >= s) {
+            self.start[series] = v;
+            self.start_t[series] = Some(t);
+        }
     }
 
     /// Fill forward up to `t` (the newest record's time).
@@ -345,25 +354,28 @@ fn history_buckets_upto(
     // Filling forward: each variable's value before the range, and the
     // newest record's time in it.
     for (&var, &series) in &vars {
-        let v: Option<Option<f64>> = guarded(&conn, lim, || {
+        let v: Option<(f64, Option<f64>)> = guarded(&conn, lim, || {
             let r = conn
                 .query_row(
-                    "SELECT sv.value FROM sample_values sv JOIN records r ON r.dev = sv.dev AND r.seq = sv.seq
+                    "SELECT sv.value, r.t_exp FROM sample_values sv JOIN records r ON r.dev = sv.dev AND r.seq = sv.seq
                      WHERE sv.dev = ?1 AND sv.var = ?2 AND r.t_exp < ?3 AND r.seq <= ?4
                      ORDER BY r.t_exp DESC, r.seq DESC LIMIT 1",
                     params![dev, var, lo, db_last_seq as i64],
                     |r| {
-                        Ok(match r.get_ref(0)? {
+                        let v = match r.get_ref(0)? {
                             ValueRef::Integer(i) => Some(i as f64),
                             ValueRef::Real(f) => Some(f),
                             _ => None,
-                        })
+                        };
+                        Ok((r.get(1)?, v))
                     },
                 )
                 .optional()?;
             Ok(r)
         })?;
-        buckets.set_start(series, v.flatten());
+        if let Some((t, v)) = v {
+            buckets.set_start(series, t, v);
+        }
     }
     let newest: Option<f64> = guarded(&conn, lim, || {
         Ok(conn.query_row(
@@ -557,14 +569,16 @@ pub fn history_page(
         } else {
             0
         };
-        // The newest value before the page among the rows in memory
-        // carries into it (it is newer than the database's).
-        let mut before: Vec<Option<(f64, Option<f64>)>> = vec![None; query.names.len()];
+        // The last value before the page among the rows in memory, in
+        // `t_exp` order, ties by `seq`, carries into it unless the
+        // database's is later (a row in memory can be earlier in `t_exp`
+        // than a committed one: owners stamp their own rows).
+        let mut before: Vec<Option<(f64, u64, Option<f64>)>> = vec![None; query.names.len()];
         for h in recent.iter().filter(|h| h.seq > db_last && h.seq <= grid.last_seq) {
             let (Some(t), Some(i)) = (h.t_exp, b.series_of(h.var.as_str())) else { continue };
             if t < page_from {
-                if before[i].is_none_or(|(bt, _)| t >= bt) {
-                    before[i] = Some((t, h.value.as_ref().and_then(numeric)));
+                if before[i].is_none_or(|(bt, bs, _)| (t, h.seq) >= (bt, bs)) {
+                    before[i] = Some((t, h.seq, h.value.as_ref().and_then(numeric)));
                 }
                 continue;
             }
@@ -578,8 +592,8 @@ pub fn history_page(
             }
         }
         for (i, v) in before.into_iter().enumerate() {
-            if let Some((_, v)) = v {
-                b.set_start(i, v);
+            if let Some((t, _, v)) = v {
+                b.set_start(i, t, v);
             }
         }
         if let Some(t) = newest {
@@ -657,5 +671,25 @@ mod page_tests {
         let b = &paged[1];
         assert!(b.len() > 40, "b filled forward: {} points", b.len());
         assert!(b.iter().all(|(_, m)| *m == 7.0));
+    }
+
+    /// The value carried into a range is the last before it in `t_exp`
+    /// order, ties by `seq`, whatever order the rows come in; a later
+    /// start (the database's) is not replaced by an earlier one.
+    #[test]
+    fn the_carried_value_is_the_last_in_time_order() {
+        let q = HistoryQuery { names: vec!["p.a".into()], from_t_exp: Some(10.0), to_t_exp: Some(20.0), max_points: 10 };
+        // Two rows at the same time before the range, the higher seq
+        // first; an earlier row with the highest seq (a late one); a row
+        // in the range sets the end of the data.
+        let recent = [row(3, 5.0, "p.a", Some(2.0)), row(2, 5.0, "p.a", Some(1.0)), row(4, 4.0, "p.a", Some(9.0)), row(5, 15.0, "p.a", Some(3.0))];
+        let (out, _) = all_pages(&recent, &q, 5000);
+        assert_eq!(out[0].first().map(|p| p.1), Some(2.0), "{out:?}");
+        // The database's start at 6 s stays against a later call at 5 s.
+        let mut b = Buckets::new(&q.names, 10.0, 20.0, 10).unwrap();
+        b.set_start(0, 6.0, Some(1.0));
+        b.set_start(0, 5.0, Some(2.0));
+        b.fill_until(12.0);
+        assert_eq!(b.finish(0).series[0].points[0].mean, 1.0);
     }
 }

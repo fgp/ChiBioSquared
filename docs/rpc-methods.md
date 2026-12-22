@@ -660,9 +660,11 @@ limit: a reactor's status and variables are read from the manager's
   checkpoint; `full` for the whole state under the filter),
   `Records {device: Option<DeviceId>, records}` (event records; without
   a device the device-less `system` records), `History {device, rows}` (history
-  values), `Committed`, `Connection` (as the datalogger's stream items),
+  values, each item's in `t_exp` order, ties by `seq`; a later item can
+  hold an earlier row), `Committed`, `Connection` (as the datalogger's stream items),
   `System {full, entries}` (the device-less `Values`: `hal/`, `system/`,
   `datalogger/` and the manager's own `manager/` keys), `Presence
   {device, presence: Present | Gone}` (from the notices) and
-  `Datalogger {up}`.
+  `Datalogger {up}`. In `State` and `System` an entry without a value
+  is a key set to null (it stays), for every key.
 * `QueryResult {columns: Vec<String>, rows: Vec<Vec<JSON>>}`.

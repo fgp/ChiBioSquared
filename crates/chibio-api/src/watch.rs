@@ -9,6 +9,19 @@
 //!   everything.
 //! * [`WatchItem`]: what the window holds.
 //! * [`WatchReply`]: items and the next cursor, or `Reload`.
+//!
+//! Two rules hold for every item, whatever its keys:
+//!
+//! * **Nulls.** An entry without a value (`State`, `System`) is a key set
+//!   to null: it stays, with its metadata. Keys leave only through a
+//!   `full` item (the whole state: a key not listed is gone), or with
+//!   their device (`Presence` gone).
+//! * **History order.** The rows of one `History` item are in `t_exp`
+//!   order, ties by `seq` (rows without `t_exp`, of a device that is not
+//!   recorded, by `seq`). Across items there is no such order: a row can
+//!   be earlier in `t_exp` than one already sent (owners stamp their own
+//!   rows, and nothing waits for a late one), so a client that draws or
+//!   fills forward orders by (`t_exp`, `seq`) itself.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -96,7 +109,9 @@ pub enum WatchItem {
     State(StateItem),
     /// Event records of a device; without a device, the `system` events.
     Records { device: Option<DeviceId>, records: Vec<Record> },
-    /// History values of a device (one per changed `record` variable).
+    /// History values of a device (one per changed `record` variable), in
+    /// `t_exp` order, ties by `seq` (module docs: a later item can hold an
+    /// earlier row).
     History { device: DeviceId, rows: Vec<HistoryItem> },
     /// Everything of the device up to `committed_seq` is in the database.
     Committed { device: DeviceId, committed_seq: u64 },
@@ -106,8 +121,8 @@ pub enum WatchItem {
     Connection { device: DeviceId, connected: bool },
     /// The system state changed (`hal/`, `system/`, `datalogger/`, and the
     /// manager's own `manager/`): the changed entries (without a value: a
-    /// null; one of the manager's own keys: removed). With `full` (a fresh
-    /// cursor's first answer) all of it.
+    /// key set to null, for every key). With `full` (a fresh cursor's
+    /// first answer) all of it.
     System {
         #[serde(default)]
         full: bool,
