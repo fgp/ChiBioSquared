@@ -49,12 +49,21 @@ let devices = {};
 let datalogger = true;
 let epochs = 0;
 
+// A key set to null stays, with its metadata: it shows as "no value"
+// (docs/datasink.md 1). `full`: the entries are the whole state, every key
+// not listed is gone (a fresh cursor, or a `clear` removed keys); the
+// metadata of a key that stays is kept, it comes only when it changes.
 function apply(keys, entries, full) {
   const out = full ? {} : { ...keys };
-  for (const e of entries) {
-    if (e.value === null || e.value === undefined) delete out[e.key];
-    else out[e.key] = { value: e.value, meta: e.meta ?? keys[e.key]?.meta ?? null };
-  }
+  for (const e of entries) out[e.key] = { value: e.value ?? null, meta: e.meta ?? keys[e.key]?.meta ?? null };
+  return out;
+}
+
+// The manager's own keys (`manager/…`) have no null: one without a value
+// is removed (chibio-api watch.rs, `WatchItem::System`).
+function applySystem(keys, entries, full) {
+  const out = apply(keys, entries, full);
+  for (const e of entries) if (e.key.startsWith('manager/') && (e.value === null || e.value === undefined)) delete out[e.key];
   return out;
 }
 
@@ -111,14 +120,20 @@ function reactorOf(id) {
   const known = Object.keys(d.keys).length > 0;
   let status = null;
   if (known) {
-    const scripts = Object.entries(st).filter(([k]) => k.startsWith('script/')).map(([, v]) => v);
-    const joined = d.keys['run/experiment'] !== undefined;
+    // `status/stalled/<s>` exists (non-null) only while the script is wedged.
+    const scripts = Object.entries(st).filter(([k, v]) => k.startsWith('script/') && v)
+      .map(([k, v]) => ({ ...v, stalled: st[`stalled/${k.slice(7)}`] ?? null }));
+    // The manager's join status (design.md 7.10): `experiment` while it
+    // has confirmed a run of the device, `join_error` from a refused join,
+    // resume or run until a later start succeeds.
+    const join = system[`manager/join/${id}`]?.value || {};
+    const joined = join.experiment != null;
     const run_state = st.paused ? { state: 'paused', reason: st.paused }
       : entry.run_state ?? { state: joined ? 'running' : 'idle' };
     status = {
       device_id: id, slot: st.slot ?? entry.slot, hal_state: st.hal_state, led_version: st.led_version,
       boot_epoch: st.boot_epoch, heater_lock: st.heater_lock ?? null, alerts: st.alerts || [],
-      join_error: st.join_error ?? null, scripts, run_state, joined, t_exp: d.t_exp,
+      join_error: join.join_error ?? null, scripts, run_state, joined, t_exp: d.t_exp,
     };
   }
   const vars = {};
@@ -172,10 +187,26 @@ function publish(changedDevices) {
   health.value = systemView();
 }
 
+/** History rows in experiment-time order, ties by `seq`: each owner stamps
+ *  its own reports, so `t_exp` is not monotonic in `seq` (docs/datasink.md
+ *  G7). A row without `t_exp` counts as 0 (G4). */
+function before(a, b) {
+  return (a.t_exp ?? 0) - (b.t_exp ?? 0) || a.seq - b.seq;
+}
+
 function historyRows(d, rows) {
-  // (Plots show numbers: other values are skipped where they are drawn.)
-  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_real: h.t_real, name: h.var, value: h.value }));
-  d.updates = d.updates.concat(ups).slice(-KEEP_UPDATES);
+  // (Plots show numbers: other values, null included, are skipped where
+  // they are drawn.)
+  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp ?? 0, t_real: h.t_real, name: h.var, value: h.value ?? null }))
+    .sort(before);
+  const out = d.updates.slice();
+  for (const u of ups) {
+    // Mostly at the end: search back from there.
+    let i = out.length;
+    while (i > 0 && before(out[i - 1], u) > 0) i--;
+    out.splice(i, 0, u);
+  }
+  d.updates = out.slice(-KEEP_UPDATES);
 }
 
 function onItems(items) {
@@ -186,12 +217,13 @@ function onItems(items) {
       case 'state': {
         const d = device(it.device);
         d.keys = apply(d.keys, it.entries, it.full);
-        d.t_exp = it.t_exp ?? d.t_exp;
+        // The device's time: the highest of its checkpoints' (G7).
+        if (it.t_exp != null) d.t_exp = d.t_exp == null ? it.t_exp : Math.max(d.t_exp, it.t_exp);
         changed.add(it.device);
         break;
       }
       case 'system':
-        system = apply(system, it.entries, it.full);
+        system = applySystem(system, it.entries, it.full);
         sys = true;
         break;
       case 'history':
