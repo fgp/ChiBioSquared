@@ -34,7 +34,7 @@ impl ReactorControl for Fake {
     fn join(&self, _: JoinRequest) -> ControlResult<()> { unimplemented!() }
     fn resume(&self, _: ResumeChunk) -> ControlResult<()> { unimplemented!() }
     fn run(&self, _: RunRequest) -> ControlResult<()> { unimplemented!() }
-    fn stop(&self, _: &str, _: u64) -> ControlResult<()> { unimplemented!() }
+    fn stop(&self, _: &str, _: u64) -> ControlResult<chibio_api::control::StopReport> { unimplemented!() }
     fn add_script(&self, _: &str, _: u64, _: chibio_api::control::ScriptRow) -> ControlResult<()> { unimplemented!() }
     fn activate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }
     fn deactivate_script(&self, _: &str) -> ControlResult<()> { unimplemented!() }

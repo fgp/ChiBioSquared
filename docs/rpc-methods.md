@@ -149,7 +149,7 @@ runs, no output driven), `running`.
 | 24 | `deactivate_all() -> ()` | Lane(lifecycle) | always | STOP | `running`; `idle`, `loaded`: a no-op `Ok` | manager (forwarded, urgent) |
 | 27 | `resume(chunk: ResumeChunk) -> ()` | Lane(lifecycle) | always | DEFAULT | `loaded` | manager |
 | 28 | `run(request: RunRequest) -> ()` | Lane(lifecycle) | always | STOP | `loaded` | manager |
-| 29 | `stop(experiment: String, generation: u64) -> ()` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, nothing to do) | manager |
+| 29 | `stop(experiment: String, generation: u64) -> StopReport` | Lane(lifecycle) | always | STOP | all (`idle`: `Ok`, an empty report) | manager |
 | 30 | `measure(request: MeasureRequest) -> MeasureResult` | Lane(measure) | always | MEASURE | `idle`, `running` (`loaded`: `InvalidState`) | manager (forwarded) |
 
 * **The experiment and generation check.** `resume`, `run` and `stop`
@@ -199,8 +199,12 @@ runs, no output driven), `running`.
   (outputs off), the `record` overrides of `hw.*` back to the
   declarations; `idle`; then the lifecycle lane sends a `clear` of the
   device's script keys (live view only); then the reactor leaves the
-  experiment (what it writes from then on carries no experiment id). The
-  manager `flush`es with `sync` after the `stop`s of an end.
+  experiment (what it writes from then on carries no experiment id). It
+  answers `StopReport {pending: Vec<Entry>}`: the `hw.*` values (no
+  metadata) the stop changed, tagged with the run's id, which the adapters
+  thread sends after it. The manager's end waits until its live view shows
+  each of them (same value, same id), at most `STOP_REPORT_WAIT` (5 s,
+  then a warning), and then `flush`es with `sync` (design.md 7.10).
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
 * **`var/<variable>/meta.record`** (design.md 7.14) is the user's override

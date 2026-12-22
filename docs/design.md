@@ -981,8 +981,10 @@ run failed" (`ScriptStatus::last_error`) until its next successful run.
   still the experiment's (tagged with its id when written: the released
   outputs too, though the adapters thread sends them later); then the
   reactor leaves the experiment, and what it writes from then on carries
-  no experiment id. It does not wait for the datalogger: the manager
-  follows with a `flush` with sync. In `idle` it answers `Ok` without
+  no experiment id. It does not wait for the datalogger: it answers what
+  its adapters thread will still send (the stop report), and the manager
+  waits for that in its live view, then follows with a `flush` with sync
+  (7.10, "The end"). In `idle` it answers `Ok` (an empty report) without
   doing anything.
 
 Why scripts are switched on and off one by one: the phases of an experiment need
@@ -1741,9 +1743,9 @@ for it and makes no commits of its own (6.10). The manager asks: `flush`
 reads every connection to its current end (7.7), commits, and answers;
 with `sync` the commit is forced to flash. A join counts once the
 manager's `flush` with sync after `run` succeeded (7.10), and an end once
-the `flush` with sync after the `stop`s did (what reaches the datalogger
-after it, before the close, is stored by the close's commit; see
-docs/openissues.md for the released outputs).
+the `flush` with sync after the `stop`s did; before it the manager waits
+for the values the stops released to reach the datalogger (7.10, "The
+end").
 
 **A failed commit is never tried again.** It is rolled back; its events
 and history rows are dropped, and the device's next commit carries a
@@ -2272,6 +2274,29 @@ the run it confirmed, and the error of a refused `join`, `resume` or
    only `lifecycle("started")`), and sends a `resume` event; every owner
    sends its full state. If the device is not Ready the run is paused at
    once and continues when it is (6.2); nothing waits for the clock.
+
+**The end** (`end_experiment`): the manager writes the "ending" mark,
+then for every member (and every present reactor running the experiment)
+at once:
+
+1. `stop` (a failing one gets `restart_reactor`; a member that is absent
+   or cannot be reached is not waited for: once the experiment is closed
+   nothing it sends is stored). `stop` answers its **stop report**: the
+   `hw.*` values the stop changed (the outputs it released), tagged with
+   the run's experiment id, which the reactor's adapters thread sends
+   after `stop` returned, after its current HAL step and with its next
+   checkpoint (at most once a second, 6.10). A value the stop did not
+   change is not in it, so the report names only values certain to come.
+2. The manager watches its live view of the device until it shows each
+   of them (the same value with the same experiment id: applied by the
+   datalogger at a checkpoint, so committed by the next flush), at most
+   `STOP_REPORT_WAIT` (5 s); after that a warning in its log, and the end
+   goes on: those values may then miss the experiment (shown, not
+   stored). The reactor's stop itself waits for nothing.
+
+Then `flush` with sync (retried while the datalogger is unavailable),
+the end written in the database, `close_experiment`, and the pointer
+cleared.
 
 A failure of any message is retried with a back-off of 1 s doubling to
 60 s, asking the reactor's state again each time; a script error (a

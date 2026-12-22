@@ -67,6 +67,7 @@ use chibio_api::control::{
     ControlError, ControlResult, CreateExperiment, ExperimentCondition,
     ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportCursor, ExportPage, JoinRequest,
     LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow, ScriptSpec,
+    StopReport,
 };
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
@@ -101,7 +102,19 @@ pub struct Timing {
     /// Deadline of each call of a join sequence (but `run` and `stop`:
     /// their rows' `STOP`).
     pub call: Duration,
+    /// The end waits at most this long after a member's `stop` for the
+    /// values it released to reach the live view ([`STOP_REPORT_WAIT`]).
+    pub stop_report_wait: Duration,
+    /// How often it looks meanwhile.
+    pub stop_report_poll: Duration,
 }
+
+/// How long the end waits after a member's `stop` for the values the stop
+/// released (its [`StopReport`]) to appear in the live view, applied by
+/// the datalogger: the adapters thread reports them after its current HAL
+/// step, with a checkpoint at most once a second. Then a warning, and the
+/// end goes on (design.md 7.10).
+pub const STOP_REPORT_WAIT: Duration = Duration::from_secs(5);
 
 impl Default for Timing {
     fn default() -> Self {
@@ -111,6 +124,8 @@ impl Default for Timing {
             flush_retry: Duration::from_secs(1),
             open_retry: Duration::from_secs(1),
             call: chibio_cq::service::deadlines::DEFAULT,
+            stop_report_wait: STOP_REPORT_WAIT,
+            stop_report_poll: Duration::from_millis(100),
         }
     }
 }
@@ -451,7 +466,7 @@ impl Lifecycle {
         self.reactor(device, m::NAME, m::ID, false, &m::Request {}, self.timing.call).await
     }
 
-    async fn stop(&self, device: &DeviceId, experiment: &str, generation: u64) -> ControlResult<()> {
+    async fn stop(&self, device: &DeviceId, experiment: &str, generation: u64) -> ControlResult<StopReport> {
         use reactor_wire::stop as m;
         let req = m::Request { experiment: experiment.to_string(), generation };
         self.reactor(device, m::NAME, m::ID, true, &req, m::DEADLINE).await
@@ -953,13 +968,47 @@ impl Lifecycle {
             Err(e) if !self.present(device) => return Err(e),
             Err(e) => Err(e),
         };
-        let Err(e) = r else {
-            tracing::info!(%device, %folder, "reactor stopped");
-            return Ok(());
+        let e = match r {
+            Ok(report) => {
+                tracing::info!(%device, %folder, pending = report.pending.len(), "reactor stopped");
+                self.await_stop_report(device, folder, &report).await;
+                return Ok(());
+            }
+            Err(e) => e,
         };
         tracing::warn!(%device, "stop at the end failed ({e}): restarting the reactor");
         use supervisor_wire::restart_reactor as m;
         self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await
+    }
+
+    /// Waits until the live view shows every value of `report` (the same
+    /// value with the same experiment id: applied by the datalogger at a
+    /// checkpoint, so stored by the end's `flush`), at most
+    /// `stop_report_wait`; then a warning. Only values certain to come
+    /// (design.md 7.10).
+    async fn await_stop_report(&self, device: &DeviceId, folder: &str, report: &StopReport) {
+        if report.pending.is_empty() {
+            return;
+        }
+        let shown = || {
+            let Ok(state) = self.live.state(Some(device), keys::VAR) else { return false };
+            let by_key: BTreeMap<&str, &Entry> = state.iter().map(|e| (e.key.as_str(), e)).collect();
+            report.pending.iter().all(|p| by_key.get(p.key.as_str()).is_some_and(|e| e.value == p.value && e.experiment == p.experiment))
+        };
+        let until = tokio::time::Instant::now() + self.timing.stop_report_wait;
+        while !shown() {
+            if tokio::time::Instant::now() >= until {
+                tracing::warn!(
+                    %device,
+                    %folder,
+                    pending = report.pending.len(),
+                    "the values the stop released did not reach the datalogger in {:?}: they may not be stored",
+                    self.timing.stop_report_wait
+                );
+                return;
+            }
+            tokio::time::sleep(self.timing.stop_report_poll).await;
+        }
     }
 
     /// `delete_experiment`: any experiment but the current one.

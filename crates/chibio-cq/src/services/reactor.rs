@@ -103,7 +103,7 @@ impl ReactorControl for ReactorClient {
     fn run(&self, request: RunRequest) -> ControlResult<()> {
         domain(self.client.run(request, None))
     }
-    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<chibio_api::control::StopReport> {
         domain(self.client.stop(experiment.to_string(), generation, None))
     }
     fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
@@ -169,7 +169,7 @@ impl Ops for SyncReactor {
     fn run(&self, call: Call<run::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.inner.run(a.request))
     }
-    fn stop(&self, call: Call<stop::Request>, reply: R<()>) {
+    fn stop(&self, call: Call<stop::Request>, reply: R<chibio_api::control::StopReport>) {
         answer_sync(call, reply, |a| self.inner.stop(&a.experiment, a.generation))
     }
     fn add_script(&self, call: Call<add_script::Request>, reply: R<()>) {

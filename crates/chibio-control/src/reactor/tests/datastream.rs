@@ -243,7 +243,15 @@ fn stop_shows_and_stores_the_released_outputs() {
         if slow {
             rig.sim.set_slow(Slot::M0, Duration::from_millis(50), None);
         }
-        rig.leave(&c);
+        // The stop's report: the released outputs, the run's, as the
+        // adapters thread will send them.
+        let report = rig.leave(&c);
+        let pending: BTreeMap<String, (Option<PlainValue>, Option<chibio_api::ids::ExperimentId>)> =
+            report.pending.iter().map(|e| (e.key.clone(), (e.value.clone(), e.experiment))).collect();
+        for k in ["var/hw.heater.duty", "var/hw.stir.level"] {
+            assert_eq!(pending.get(k), Some(&(Some(PlainValue::Float(0.0)), Some(rig.exp_id))), "{k} in {pending:?}");
+        }
+        assert!(!pending.contains_key("var/hw.pump1.dir"), "unchanged: not in the report: {pending:?}");
         rig.run_for(5.0);
         assert_eq!(rig.sim.output_level(Slot::M0, chibio_api::ids::Output::Heat).unwrap(), 0.0);
         let (live, st) = (live_state(&rig), db_state(&rig));

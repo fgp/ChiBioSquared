@@ -118,23 +118,6 @@ lease expiry (<= 30 s) instead of at once.
 
 ## Storage
 
-### The outputs `stop` released may miss the experiment's last commit
-`stop` releases the outputs in the store (tagged with the experiment's
-id, design.md 6.10) and returns; the adapters thread sends them after its
-current HAL step and checkpoints at most once a second
-(`CHECKPOINT_DELAY`). The manager's end goes on with `flush` with sync and
-`close_experiment` without waiting for that checkpoint: if the close comes
-first, the datalogger has the values pending, applies them after the
-close (no experiment open: shown, not stored, with a warning), and the
-stored state keeps the last values of the run (e.g. `hw.heater.duty`
-0.4) although the outputs went to 0. The live view is right. More likely
-with a slow HAL. Not a problem for a resume (an ended experiment is not
-resumed); an analysis of the stored state sees the outputs still on.
-Options: `stop` waits for the adapters' report and checkpoint of its
-writes, or the adapters thread checkpoints at once when the reactor
-leaves an experiment (still racy against the manager), or accept it.
-(Experiment-id checkpoints, 2026-12-22.)
-
 ## HAL
 
 ### A misrouted write can leave a stray actuator on another reactor

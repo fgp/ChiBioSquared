@@ -1695,7 +1695,7 @@ mod tests {
         fn run(&self, _: chibio_api::control::RunRequest) -> ControlResult<()> {
             Err(stub_err())
         }
-        fn stop(&self, _: &str, _: u64) -> ControlResult<()> {
+        fn stop(&self, _: &str, _: u64) -> ControlResult<chibio_api::control::StopReport> {
             Err(stub_err())
         }
         fn add_script(&self, _: &str, _: u64, _: chibio_api::control::ScriptRow) -> ControlResult<()> {

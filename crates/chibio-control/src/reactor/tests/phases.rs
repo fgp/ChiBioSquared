@@ -138,12 +138,12 @@ fn messages_of_another_generation_are_refused() {
     stale(c.resume(ResumeChunk { experiment: folder.clone(), generation: g_old, index: 0, entries: vec![Entry::set("var/probe.n", 7)] }));
     stale(c.run(RunRequest { experiment: folder.clone(), generation: g_old, chunks: 1, experiment_id: rig.exp_id }));
     stale(c.run(RunRequest { experiment: "other".into(), generation: g, chunks: 0, experiment_id: rig.exp_id }));
-    stale(c.stop(&folder, g_old));
+    stale(c.stop(&folder, g_old).map(|_| ()));
     assert_eq!(c.lifecycle_state().unwrap().generation, Some(g));
     c.run(RunRequest { experiment: folder.clone(), generation: g, chunks: 0, experiment_id: rig.exp_id }).unwrap();
     rig.settle();
     assert!(running(&c));
-    stale(c.stop(&folder, g_old));
+    stale(c.stop(&folder, g_old).map(|_| ()));
     assert!(running(&c));
     // `join` and `resume` are refused while running.
     assert!(matches!(c.join(rig.join_request(rig.scripts(&[("probe", PROBE)]))), Err(ControlError::InvalidState { .. })));

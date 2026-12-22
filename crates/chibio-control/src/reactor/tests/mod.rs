@@ -333,11 +333,13 @@ impl Rig {
         self.resume_with(c, usize::MAX, |_| {})
     }
 
-    /// `stop` with the reactor's current experiment and generation.
-    pub fn leave(&self, c: &Reactor) {
+    /// `stop` with the reactor's current experiment and generation; its
+    /// report (empty if it ran nothing).
+    pub fn leave(&self, c: &Reactor) -> chibio_api::control::StopReport {
         let l = c.lifecycle_state().unwrap();
-        if let (Some(e), Some(g)) = (l.experiment, l.generation) {
-            self.drive(|| c.stop(&e, g).unwrap());
+        match (l.experiment, l.generation) {
+            (Some(e), Some(g)) => self.drive(|| c.stop(&e, g).unwrap()),
+            _ => Default::default(),
         }
     }
 

@@ -96,8 +96,8 @@ impl ReactorControl for FakeReactor {
     fn run(&self, _: RunRequest) -> ControlResult<()> {
         Err(ControlError::InvalidState { message: "not loaded".into() })
     }
-    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
-        self.enter(format!("stop {experiment} {generation}"))
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<chibio_api::control::StopReport> {
+        self.enter(format!("stop {experiment} {generation}")).map(|_| Default::default())
     }
     fn add_script(&self, experiment: &str, generation: u64, script: chibio_api::control::ScriptRow) -> ControlResult<()> {
         self.enter(format!("add_script {experiment} {generation} {}", script.name))

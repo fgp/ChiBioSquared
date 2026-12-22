@@ -92,7 +92,7 @@ use std::time::{Duration, Instant};
 use chibio_api::RAW_RESOURCES;
 use chibio_api::control::{
     ControlError, ControlResult, ExperimentRef, JoinRequest, LifecyclePhase, LifecycleState,
-    ResumeChunk, RunRequest, RunState, ScriptRow,
+    ResumeChunk, RunRequest, RunState, ScriptRow, StopReport,
 };
 use chibio_api::data::{TimerState, events};
 use chibio_api::hal::{Controller, LedVersion, ReactorInfo, ReactorState};
@@ -984,13 +984,15 @@ impl Inner {
     /// `record` overrides back to the declarations; the live view's script
     /// keys cleared; `idle`. All of it still belongs to the experiment
     /// (tagged with its id when written, design.md 6.10); from then on
-    /// nothing does.
-    pub(crate) fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+    /// nothing does. Answers the `hw.*` values the stop changed, which the
+    /// adapters thread reports after it ([`StopReport`]).
+    pub(crate) fn stop(&self, experiment: &str, generation: u64) -> ControlResult<StopReport> {
         let mut life = self.life_by(None)?;
         if life.joined.is_none() {
-            return Ok(());
+            return Ok(StopReport::default());
         }
         let running = Self::matching(&mut life, experiment, generation)?.running;
+        let since = self.store.stamp_now();
         if running {
             // Every script off (`script_deactivated {by: experiment_end}`),
             // then the threads shut down: each sends its last values as it
@@ -1006,10 +1008,31 @@ impl Inner {
         self.publish_phase(&life, RunState::Idle);
         // An idle reactor shows no scripts (docs/datasink.md 3).
         data::lane_clear(self.id, &self.data, ClearPattern::script_keys(), stamp_of(&*self.clock));
+        let report = self.stop_report(since);
         self.store.set_experiment(None);
         self.wake.raise();
-        tracing::info!(%experiment, "stopped: idle");
-        Ok(())
+        tracing::info!(%experiment, pending = report.pending.len(), "stopped: idle");
+        Ok(report)
+    }
+
+    /// The `hw.*` values written since `since` in the experiment the
+    /// reactor still runs (the outputs `stop` released): the adapters thread
+    /// sends them after `stop` returns. Values only (no metadata, no
+    /// `meta.record` keys). A value that did not change keeps its older
+    /// stamp and is left out; one the sink skips (the datalogger has it
+    /// already) is in the live view already.
+    fn stop_report(&self, since: u64) -> StopReport {
+        let Some(exp) = self.store.experiment() else { return StopReport::default() };
+        let mut pending = Vec::new();
+        for v in self.store.vars_of(chibio_api::vars::DEVICE_NAMESPACE) {
+            if v.stamp < since || v.experiment != Some(exp) {
+                continue;
+            }
+            let mut out = Vec::new();
+            crate::runtime::var_entries(&v, &mut out);
+            pending.extend(out.into_iter().filter(|e| keys::var_name(&e.key).is_some()).map(|e| Entry { meta: None, ..e }));
+        }
+        StopReport { pending }
     }
 
     /// `ReactorControl::add_script`: while running (also paused) in the

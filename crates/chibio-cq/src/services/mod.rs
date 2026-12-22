@@ -50,7 +50,7 @@ pub mod prelude {
     pub use chibio_api::control::{
         ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState,
         JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
-        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo, ScriptRow,
+        PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo, ScriptRow, StopReport,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};
     pub use chibio_api::hal::{
@@ -202,7 +202,7 @@ macro_rules! reactor_methods {
             /// `loaded` → `running`: a first start or a resume.
             28 run(request: RunRequest) -> () [Lane(lifecycle), always, STOP];
             /// Any phase → `idle`.
-            29 stop(experiment: String, generation: u64) -> () [Lane(lifecycle), always, STOP];
+            29 stop(experiment: String, generation: u64) -> StopReport [Lane(lifecycle), always, STOP];
             /// A manual measurement (up to 60 s: a lane of its own).
             30 measure(request: MeasureRequest) -> MeasureResult [Lane(measure), always, MEASURE];
         }

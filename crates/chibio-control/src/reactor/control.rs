@@ -94,7 +94,7 @@ impl ReactorControl for Reactor {
         self.inner.run(request)
     }
 
-    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<chibio_api::control::StopReport> {
         let _l = self.lane();
         self.inner.stop(experiment, generation)
     }

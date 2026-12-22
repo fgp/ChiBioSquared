@@ -71,7 +71,7 @@ impl ReactorControl for DeviceReactor {
     fn run(&self, _request: RunRequest) -> ControlResult<()> {
         Err(stack_only("run"))
     }
-    fn stop(&self, _experiment: &str, _generation: u64) -> ControlResult<()> {
+    fn stop(&self, _experiment: &str, _generation: u64) -> ControlResult<chibio_api::control::StopReport> {
         Err(stack_only("stop"))
     }
     fn add_script(&self, _experiment: &str, _generation: u64, _script: chibio_api::control::ScriptRow) -> ControlResult<()> {

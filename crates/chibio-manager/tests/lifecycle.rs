@@ -63,6 +63,8 @@ struct St {
     /// `set_value` calls while running: key, value.
     sets: Vec<(String, PlainValue)>,
     fail_stop: bool,
+    /// What `stop` answers (the values its adapters would still report).
+    stop_report: StopReport,
     /// The process can't be reached: the supervisor's restart doesn't
     /// reach it either.
     cut: bool,
@@ -156,7 +158,7 @@ impl ReactorControl for LcReactor {
         s.runs.push(request);
         Ok(())
     }
-    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<StopReport> {
         let mut s = self.st();
         if s.fail_stop {
             return Err(ControlError::Internal { message: "stop failed".into() });
@@ -166,7 +168,7 @@ impl ReactorControl for LcReactor {
         }
         (s.phase, s.experiment, s.generation) = (None, None, None);
         s.stops += 1;
-        Ok(())
+        Ok(s.stop_report.clone())
     }
     fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()> {
         let mut s = self.st();
@@ -214,8 +216,13 @@ fn timing() -> Timing {
         flush_retry: Duration::from_millis(50),
         open_retry: Duration::from_millis(50),
         call: Duration::from_secs(2),
+        stop_report_wait: STOP_WAIT,
+        stop_report_poll: Duration::from_millis(20),
     }
 }
+
+/// The end's wait for the values a stop released (tests: short).
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 impl Rig {
     fn new() -> Rig {
@@ -566,6 +573,58 @@ fn a_resume_after_a_reboot_continues_the_experiment_time() {
     assert_eq!(r0.st().joins[2].time_offset_s, row.exp);
     assert_eq!(db().time_base().unwrap().rows.len(), 2);
     rig.stop_manager();
+}
+
+/// The end waits after a member's `stop` until the values the stop
+/// released (its report: here the heater's 0, which its adapters thread
+/// sends a little later) are in the live view, so the end's flush stores
+/// them; a value that never comes delays the end by the wait only.
+#[test]
+fn the_end_waits_for_the_values_a_stop_released() {
+    for comes in [true, false] {
+        let mut rig = Rig::new();
+        rig.start_manager(None);
+        let r0 = rig.r(&m0()).clone();
+        rig.present(&m0());
+        let e = rig.create(&[m0()]);
+        wait_for("M0 runs", || r0.phase() == LifecyclePhase::Running);
+        let folder = e.file.folder.clone();
+        wait_for("confirmed", || rig.member(&folder, &m0()).joined_at.is_some());
+        let id = rig.run_id(&m0());
+        rig.send(&m0(), vec![Entry::set("var/hw.heater.duty", 0.4)], Vec::new());
+        let key = if comes { "var/hw.heater.duty" } else { "var/hw.stir.level" };
+        r0.st().stop_report = StopReport { pending: vec![Entry::set(key, 0.0).in_experiment(id)] };
+        // The adapters thread's report, 300 ms after the stop.
+        let sock = dl_wire::socket_path(rig.h.dir.path());
+        let (stopped, at_stop) = mpsc::channel::<()>();
+        let r = r0.clone();
+        let sender = std::thread::spawn(move || {
+            while r.st().stops == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let o = DataSinkOptions::new(sock, format!("reactor-{}", m0()), "test");
+            let s = DataSink::new(o, chibio_cq::timers::schedule);
+            s.report(vec![Entry::set("var/hw.heater.duty", 0.0).in_experiment(id)], Vec::new(), Some(0));
+            let _ = at_stop.recv_timeout(WAIT);
+            drop(s);
+        });
+        let t0 = Instant::now();
+        let ended = rig.c().end_experiment().unwrap();
+        let took = t0.elapsed();
+        stopped.send(()).unwrap();
+        sender.join().unwrap();
+        let st = chibio_store_read::DbReader::open(Path::new(&ended.db_path)).unwrap().state(&m0()).unwrap();
+        let duty = st.iter().find(|e| e.key == "var/hw.heater.duty").and_then(|e| e.value.clone());
+        if comes {
+            assert!(took < STOP_WAIT, "took {took:?}");
+            assert_eq!(duty, Some(PlainValue::Float(0.0)), "the released value is stored");
+        } else {
+            assert!(took >= STOP_WAIT && took < STOP_WAIT + Duration::from_secs(5), "took {took:?}");
+            assert!(!st.iter().any(|e| e.key == "var/hw.stir.level"));
+        }
+        rig.stop_manager();
+    }
 }
 
 /// `create_experiment` needs a trusted clock: refused without one and

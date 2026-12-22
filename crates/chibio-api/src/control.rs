@@ -209,6 +209,18 @@ pub struct RunRequest {
     pub experiment_id: crate::ids::ExperimentId,
 }
 
+/// `stop`'s answer (design.md 6.3, 7.10): the values `stop` wrote that its
+/// adapters thread will report after it returns (the outputs it released,
+/// tagged with the run's experiment id), as `var/hw.*` entries without
+/// metadata. Only values that changed at the stop: each is certain to
+/// reach the datalogger (or the datalogger has it already). Empty when the
+/// reactor ran nothing. The manager's end waits until its live view shows
+/// them before its `flush` with sync.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StopReport {
+    pub pending: Vec<crate::stream::Entry>,
+}
+
 /// One handler run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandlerRun {
@@ -775,8 +787,10 @@ pub trait ReactorControl: Send + Sync {
     /// sessions ended, leases released, the script keys cleared from the
     /// live view. Nothing waits for the datalogger (the manager follows with
     /// `flush` with sync). In
-    /// `Idle`: `Ok`. Another experiment or generation: `InvalidState`.
-    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()>;
+    /// `Idle`: `Ok` (an empty report). Another experiment or generation:
+    /// `InvalidState`. Answers what the adapters thread will still report
+    /// of the stop ([`StopReport`]).
+    fn stop(&self, experiment: &str, generation: u64) -> ControlResult<StopReport>;
 
     /// Adds a script to the running reactor (docs/design.md 7.4; the
     /// manager's `add_script`, which sends it after checking the member and

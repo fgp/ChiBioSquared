@@ -91,7 +91,7 @@ impl Ops for Served {
     fn run(&self, call: Call<wire::run::Request>, reply: R<()>) {
         answer_sync(call, reply, |a| self.0.run(a.request))
     }
-    fn stop(&self, call: Call<wire::stop::Request>, reply: R<()>) {
+    fn stop(&self, call: Call<wire::stop::Request>, reply: R<chibio_api::control::StopReport>) {
         answer_sync(call, reply, |a| self.0.stop(&a.experiment, a.generation))
     }
     fn add_script(&self, call: Call<wire::add_script::Request>, reply: R<()>) {
