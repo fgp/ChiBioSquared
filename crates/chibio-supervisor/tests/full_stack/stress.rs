@@ -298,7 +298,7 @@ impl Log {
         *self.counts.entry(what.to_string()).or_default() += 1;
     }
     fn window(&mut self, what: &str, device: Option<&DeviceId>, from: i64, to: i64, loses: bool) {
-        let stall = what.starts_with("datalogger stop");
+        let stall = what.starts_with("datalogger stop") || what.starts_with("datalogger thread");
         // (A reactor stopped or stuck long enough is killed by the
         // supervisor: a restart too.)
         let restart = what.starts_with("reactor ") || what.starts_with("spin");
@@ -482,7 +482,10 @@ impl Stress {
                 comm.starts_with(name).then_some((tid, comm))
             })
             .collect();
-        let Some((tid, comm)) = tids.first().cloned() else { return format!("no thread {name} in {pid}") };
+        if tids.is_empty() {
+            return format!("no thread {name} in {pid}");
+        }
+        let (tid, comm) = self.rng.pick(&tids).clone();
         let child = std::process::Command::new("strace")
             .args(["-qq", "-o", "/dev/null", "-p", &tid.to_string(), "-e", "trace=all", "-e"])
             .arg(format!("inject=all:delay_enter={}", delay.as_micros()))
@@ -1084,7 +1087,9 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        let action = self.rng.below(22);
+        // On the device a hung thread (17) is drawn more often: 5 in 26.
+        let action = self.rng.below(if self.real { 26 } else { 22 });
+        let action = if action >= 22 { 17 } else { action };
         let what = match action {
             0 | 1 => {
                 let len = self.rng.secs(3.0, 25.0);
@@ -1215,12 +1220,41 @@ impl Stress {
             }
             17 if self.real => {
                 // A hung thread (the real HAL has no fault injection): a
-                // reactor's thread, or the HAL's thread of the device.
+                // reactor's thread, the HAL's thread of the device, a
+                // thread of the datalogger or of the manager.
                 let len = self.rng.secs(2.0, 15.0);
                 let delay = self.rng.secs(0.05, 0.8);
                 let reactor_threads = ["adapters", "script:", "cq-lane-api", "cq-lane-lifecyc", "cq-lane-measure", "script-monitor", "cq-dispatch"];
                 let from = wall_ms();
-                let what = if self.rng.below(4) == 0 {
+                let pick = self.rng.below(10);
+                if pick < 3 {
+                    // The datalogger: its senders may drop (counted) as in a stall.
+                    let threads = ["cq-lane-store", "ds-committer", "cq-dispatch", "ds-clock-watch"];
+                    let t = *self.rng.pick(&threads);
+                    let before = dropped_updates(&self.st).unwrap_or(0);
+                    let what = match self.st.datalogger_pid() {
+                        Some(p) => self.hang_thread(p, t, delay, len),
+                        None => "no datalogger".into(),
+                    };
+                    self.log.window(&format!("datalogger thread {what}"), None, from - 2000, wall_ms() + 2000, true);
+                    std::thread::sleep(Duration::from_secs(6));
+                    if let Some(after) = dropped_updates(&self.st) {
+                        self.log.dropped_in_stalls += after.saturating_sub(before);
+                    }
+                    return self.converge(e, &format!("step {k}: datalogger {what}"));
+                }
+                if pick == 3 {
+                    let what = match self.st.manager_pid() {
+                        Some(p) => {
+                            let t = *self.rng.pick(&["cq-dispatch", "manager-live", "manager-rt", "chibio-manager"]);
+                            self.hang_thread(p, t, delay, len)
+                        }
+                        None => "no manager".into(),
+                    };
+                    self.log.count("manager thread");
+                    return self.converge(e, &format!("step {k}: manager {what}"));
+                }
+                let what = if pick < 6 {
                     let slot = self.st.hal().devices().ok().and_then(|l| l.into_iter().find(|x| x.device_id == d)).map(|x| x.slot);
                     match (self.st.hal_pid(), slot) {
                         (Some(p), Some(slot)) => self.hang_thread(p, &format!("hal-exec-{slot}"), delay, len),
