@@ -67,3 +67,9 @@ export function scriptStates(r) {
     error: s.last_error?.message,
   }));
 }
+
+/** The script monitor's `status/stalled/<s>` (a text, set while the script
+ *  is wedged) as shown. */
+export function stalledText(v) {
+  return typeof v === 'string' ? v : JSON.stringify(v);
+}

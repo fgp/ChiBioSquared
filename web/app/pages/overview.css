@@ -13,5 +13,6 @@
 .ov-dot.on { background: var(--ok); }
 .ov-dot.errored { background: var(--bad); }
 .ov-alerts { margin: 0; padding-left: 18px; color: var(--warn); font-size: .9rem; }
+.ov-join-error { color: var(--bad); font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-empty { text-align: center; padding: 32px 16px; }
 .ov-empty .btn { display: inline-flex; align-items: center; }

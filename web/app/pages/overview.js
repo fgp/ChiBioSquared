@@ -71,6 +71,7 @@ function ReactorCard({ r }) {
     </header>
     <div class="card-body stack ov-body">
       ${r.status && !r.status.joined && html`<div class="muted">Not in the experiment</div>`}
+      ${r.status?.join_error && html`<div class="ov-join-error" title=${r.status.join_error}>Join failed: ${r.status.join_error}</div>`}
       ${r.status && html`
         <div class="row ov-metrics">
           ${values.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
