@@ -74,6 +74,9 @@ function SystemState() {
   const procsDown = h.reactors.filter((r) => r.process.state !== 'running').length;
   if (!h.hal) return html`<a href=${href('system')}><${Badge} tone="bad">HAL down<//></a>`;
   if (!halOk || procsDown) return html`<a href=${href('system')}><${Badge} tone="warn">${!halOk ? 'HAL unhealthy' : `${procsDown} process(es) down`}<//></a>`;
+  // Every set `<owner>/alert/<…>` key is a warning (design.md 7.9).
+  const n = h.alerts.length;
+  if (n) return html`<a href=${href('system')}><${Badge} tone="warn" title=${h.alerts.map((a) => a.key).join('\n')}>${n} warning${n === 1 ? '' : 's'}<//></a>`;
   return html`<a href=${href('system')}><${Badge} tone="ok">System OK<//></a>`;
 }
 

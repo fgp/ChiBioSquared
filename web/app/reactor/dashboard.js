@@ -13,8 +13,8 @@ import { Chart, noteSeen, chartsOf } from './chart.js';
 const RANGES = [['1h', 'Last hour', 3600], ['6h', 'Last 6 h', 6 * 3600], ['24h', 'Last 24 h', 24 * 3600], ['all', 'Whole run', Infinity]];
 
 /** Rows (t in hours): the history's bucket means, then the live updates
- *  after its `last_seq`. */
-function buildRows(hist, updates, names, from, to) {
+ *  of the current experiment (`expId`) after its `last_seq`. */
+function buildRows(hist, updates, expId, names, from, to) {
   const byT = new Map();
   for (const s of hist.series) {
     for (const p of s.points) {
@@ -27,7 +27,7 @@ function buildRows(hist, updates, names, from, to) {
   const want = new Set(names);
   let row = null;
   for (const u of updates) {
-    if (u.seq <= hist.last_seq || !want.has(u.name) || typeof u.value !== 'number') continue;
+    if (u.experiment !== expId || u.seq <= hist.last_seq || !want.has(u.name) || typeof u.value !== 'number') continue;
     if (u.t_exp < from || u.t_exp > to) continue;
     // Values recorded together (one sample record) share a row.
     if (!row || row.seq !== u.seq) rows.push((row = { t: u.t_exp / 3600, values: {}, seq: u.seq }));
@@ -62,7 +62,7 @@ function ControllerStates({ r }) {
 export function Dashboard({ r }) {
   useTicker(1000);
   const exp = experiment.value;
-  const expKey = exp ? exp.folder || exp.name : '';
+  const expKey = exp?.id ?? '';
   const [rangeKey, setRangeKey] = useState('6h');
   const [zoom, setZoom] = useState(null); // [from, to] in s, or null
   const [hist, setHist] = useState(null); // HistoryRange + {from, to, follow, key}
@@ -115,8 +115,8 @@ export function Dashboard({ r }) {
 
   const rows = useMemo(() => {
     if (!hist || hist.error) return [];
-    return buildRows(hist, r.updates, names, hist.lo, follow ? Infinity : hist.hi);
-  }, [hist, r.updates, namesKey]);
+    return buildRows(hist, r.updates, exp?.id, names, hist.lo, follow ? Infinity : hist.hi);
+  }, [hist, r.updates, exp?.id, namesKey]);
   const xRange = useMemo(() => [from / 3600, to / 3600], [Math.round(from), Math.round(to)]);
   // A chart that had data stays when the window moves to where it has none.
   const seen = useRef({});

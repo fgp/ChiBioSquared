@@ -1,6 +1,6 @@
-// System page: sub-tabs on the left (#/system/<tab>): Health (HAL, slots,
-// processes, clock, actions: the system state's `hal/…` and `system/…`
-// keys), Default Settings (./defaults.js) and Log (./logs.js).
+// System page: sub-tabs on the left (#/system/<tab>): Health (warnings,
+// HAL, slots, processes, clock, actions: the system state's set
+// `<owner>/alert/…` keys, its `hal/…` and `system/…` keys), Default Settings (./defaults.js) and Log (./logs.js).
 import { html, useState } from '../lib.js';
 import { health, healthError, reactorList, deviceNow } from '../store.js';
 import { Action, Badge, Banner, Card, KV, useTicker } from '../ui.js';
@@ -82,6 +82,16 @@ function Processes({ h }) {
     </tbody></table></div><//>`;
 }
 
+/** The set alerts (`<owner>/alert/<…>` keys, design.md 7.9): each key with
+ *  its value as sent, whatever it is. */
+function Warnings({ h }) {
+  const text = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
+  return html`<${Card} title="Warnings" actions=${html`<${Badge} tone=${h.alerts.length ? 'warn' : 'ok'}>${h.alerts.length || 'none'}<//>`}>
+    ${h.alerts.length
+      ? html`<${KV} rows=${h.alerts.map((a) => [html`<code>${a.key}</code>`, text(a.value)])} />`
+      : html`<p class="muted">No warnings.</p>`}<//>`;
+}
+
 function Clock({ h }) {
   useTicker(1000);
   const t = h.time;
@@ -151,6 +161,7 @@ function Health() {
     ${err && html`<${Banner} tone="bad">${err.message || String(err)}<//>`}
     ${!h.hal && html`<${Banner} tone="bad">The HAL is down: no hardware access, no slot information.<//>`}
     <div class="grid sys-grid">
+      <${Warnings} h=${h} />
       <${Hal} h=${h} />
       <${Clock} h=${h} />
       <${Slots} h=${h} />

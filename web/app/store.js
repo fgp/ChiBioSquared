@@ -4,13 +4,16 @@
 // shows it in the shapes the pages read; it derives nothing beyond that.
 //
 // `reactors.value` maps device ID → reactor:
-//   { id, entry, status, status_error, vars: {name: {meta, value, updated}},
-//     updates: [{seq, t_exp, t_real, name, value}], updatesEpoch, t_exp }
+//   { id, entry, status, status_error,
+//     vars: {name: {meta, value, experiment, updated}},
+//     updates: [{seq, t_exp, t_real, name, value, experiment}], updatesEpoch, t_exp }
 // `entry` is the supervisor's `system/reactor/<id>` (with the manager's
 // `manager/name/<id>`); `status` the reactor's `status/…` keys; `vars` its
-// `var/…` keys. `updates` are the history rows after a history's
-// `last_seq`; `updatesEpoch` changes when they start again (then reload the
-// history). Each change replaces the reactor object (and the map), so
+// `var/…` keys. `experiment` is the id of the experiment the value or row
+// was written under, as the manager sends it (null: none, design.md 7.9).
+// `updates` are the stored history rows (those with a `seq`) after a
+// history's `last_seq`; `updatesEpoch` changes when they start again (then
+// reload the history). Each change replaces the reactor object (and the map), so
 // components that read a signal re-render.
 
 import { signal, computed, batch } from './lib.js';
@@ -42,9 +45,9 @@ export const reactorList = computed(() =>
 
 // --- the keyed state ----------------------------------------------------------
 
-/** The system state: key → {value, meta}. */
+/** The system state: key → {value, meta, experiment}. */
 let system = {};
-/** Per device: { keys: {key → {value, meta}}, t_exp, updates, updatesEpoch }. */
+/** Per device: { keys: {key → {value, meta, experiment}}, t_exp, updates, updatesEpoch }. */
 let devices = {};
 let datalogger = true;
 let epochs = 0;
@@ -55,7 +58,9 @@ let epochs = 0;
 // metadata of a key that stays is kept, it comes only when it changes.
 function apply(keys, entries, full) {
   const out = full ? {} : { ...keys };
-  for (const e of entries) out[e.key] = { value: e.value ?? null, meta: e.meta ?? keys[e.key]?.meta ?? null };
+  for (const e of entries) {
+    out[e.key] = { value: e.value ?? null, meta: e.meta ?? keys[e.key]?.meta ?? null, experiment: e.experiment ?? null };
+  }
   return out;
 }
 
@@ -136,7 +141,7 @@ function reactorOf(id) {
     // qualifies `var/od.spread` (design.md 7.14) and is read from the
     // variable's own metadata, not listed beside it.
     if (n.includes('/')) continue;
-    vars[n] = { meta: varMeta(n, v.meta), value: v.value, updated: null };
+    vars[n] = { meta: varMeta(n, v.meta), value: v.value, experiment: v.experiment, updated: null };
   }
   return {
     id, entry, status,
@@ -164,8 +169,20 @@ function systemView() {
     reactors: reactorsList,
     time: s['system/time'] ?? null,
     experiment: s['manager/experiment'] ?? null,
+    alerts: alertsOf(system),
     datalogger,
   };
+}
+
+// A system key `<owner>/alert/<…>` is a warning while it is not null; its
+// value says what is wrong (design.md 7.9). Every such key is shown the
+// same way, whatever it is.
+const ALERT_KEY = /^[^/]+\/alert\/./;
+
+/** The set alerts: [{key, value}], ordered by key. */
+function alertsOf(keys) {
+  return Object.entries(keys).filter(([k, v]) => ALERT_KEY.test(k) && v.value != null)
+    .map(([key, v]) => ({ key, value: v.value })).sort((a, b) => a.key.localeCompare(b.key));
 }
 
 /** Shows the keyed state (after a batch of items). */
@@ -179,13 +196,20 @@ function publish(changedDevices) {
   health.value = systemView();
 }
 
-// History rows as they come (each batch in (t_exp, seq) order; a later
-// batch may hold a row earlier than one already shown, docs/datasink.md G7:
-// the charts order their points by time when drawing).
+// History rows as they come (each item's in (t_exp, seq) order; a later
+// item may hold a row earlier than one already shown, design.md 7.8: the
+// charts order their points by time when drawing). Only stored rows are
+// kept: a row without a `seq` (an idle reactor's, one of another
+// experiment) is only relayed, it is not part of the experiment's history
+// and has no experiment time (design.md 7.8, "Numbers"); the current
+// values come from the `state` items.
 function historyRows(d, rows) {
   // (Plots show numbers: other values, null included, are skipped where
   // they are drawn.)
-  const ups = rows.map((h) => ({ seq: h.seq, t_exp: h.t_exp, t_real: h.t_real, name: h.var, value: h.value ?? null }));
+  const ups = rows.filter((h) => h.seq != null).map((h) => ({
+    seq: h.seq, t_exp: h.t_exp, t_real: h.t_real, name: h.var, value: h.value ?? null, experiment: h.experiment ?? null,
+  }));
+  if (!ups.length) return;
   d.updates = d.updates.concat(ups).slice(-KEEP_UPDATES);
 }
 
@@ -198,7 +222,7 @@ function onItems(items) {
         const d = device(it.device);
         d.keys = apply(d.keys, it.entries, it.full);
         // The device's time as the manager sends it (the highest of its
-        // checkpoints', G7; null while it is not recorded).
+        // checkpoints', G7; null while nothing it sent was stored).
         d.t_exp = it.t_exp ?? null;
         changed.add(it.device);
         break;
@@ -207,10 +231,13 @@ function onItems(items) {
         system = apply(system, it.entries, it.full);
         sys = true;
         break;
-      case 'history':
-        historyRows(device(it.device), it.rows);
-        changed.add(it.device);
+      case 'history': {
+        const d = device(it.device);
+        const n = d.updates;
+        historyRows(d, it.rows);
+        if (d.updates !== n) changed.add(it.device);
         break;
+      }
       case 'presence':
         if (it.presence === 'gone') {
           delete devices[it.device];

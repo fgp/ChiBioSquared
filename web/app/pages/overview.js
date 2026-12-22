@@ -17,7 +17,7 @@ const SPAN_S = 6 * 3600;
 function useSparkHistory(r, names) {
   const [hist, setHist] = useState(null);
   const exp = experiment.value;
-  const key = `${r.id}|${exp ? exp.folder || exp.name : ''}|${r.updatesEpoch}|${names.join(',')}`;
+  const key = `${r.id}|${exp?.id ?? ''}|${r.updatesEpoch}|${names.join(',')}`;
   useEffect(() => {
     setHist(null);
     if (!exp || !names.length) return;
@@ -32,15 +32,16 @@ function useSparkHistory(r, names) {
 }
 
 /** Tiny inline SVG polyline of variable `name` over the last SPAN_S: its
- *  history, then the live updates after the history's `last_seq`. The
+ *  history, then the live updates of the current experiment (`expId`)
+ *  after the history's `last_seq`. The
  *  y range `range` ([lo, hi], the variable's declared one) is shown at least. */
-function Spark({ hist, updates, name, range, color, now }) {
+function Spark({ hist, updates, expId, name, range, color, now }) {
   const pts = [];
   const s = hist?.series.find((x) => x.name === name);
   for (const p of s?.points || []) if (Number.isFinite(p.mean)) pts.push([p.t_exp, p.mean]);
   const after = hist?.last_seq ?? 0;
   for (const u of updates || []) {
-    if (u.seq > after && u.name === name && typeof u.value === 'number' && Number.isFinite(u.value)) pts.push([u.t_exp, u.value]);
+    if (u.experiment === expId && u.seq > after && u.name === name && typeof u.value === 'number' && Number.isFinite(u.value)) pts.push([u.t_exp, u.value]);
   }
   pts.sort((a, b) => a[0] - b[0]); // (live rows may come out of time order)
   const W = 120, H = 30;
@@ -78,7 +79,7 @@ function ReactorCard({ r }) {
           ${values.map((m) => html`<${VarMetric} key=${m.name} m=${m} value=${val(r, m.name)} />`)}
         </div>
         ${(hist || (r.updates || []).length > 0) && lines.length > 0 && html`<div class="ov-sparks">
-          ${lines.map((m, i) => html`<div key=${m.name}><${Spark} hist=${hist} updates=${r.updates} name=${m.name} range=${m.range} now=${tExpNow(r)} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
+          ${lines.map((m, i) => html`<div key=${m.name}><${Spark} hist=${hist} updates=${r.updates} expId=${experiment.value?.id} name=${m.name} range=${m.range} now=${tExpNow(r)} color=${COLORS[i % COLORS.length]} /><span class="muted">${m.label || m.name}</span></div>`)}
         </div>`}`}
       ${ctl.length > 0 && html`<div class="row ov-ctl">${ctl.map((c) => html`
         <span class="ov-dot-label" title=${c.lastRunFailed ? ('last run failed: ' + (c.error || '')) : scriptLabel(c.state)}>

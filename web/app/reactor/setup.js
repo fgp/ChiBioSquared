@@ -153,5 +153,5 @@ export function Setup({ r }) {
       <a class="btn primary" href=${href('experiments')}>Go to Experiments</a>
     <//>`;
   }
-  return html`${joinError}<${AddForm} key=${exp.folder} r=${r} />`;
+  return html`${joinError}<${AddForm} key=${exp.id} r=${r} />`;
 }
