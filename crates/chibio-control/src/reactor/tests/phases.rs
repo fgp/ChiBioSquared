@@ -50,7 +50,7 @@ fn restorable(st: &BTreeMap<String, PlainValue>) -> BTreeMap<String, PlainValue>
 #[test]
 fn a_resume_in_chunks_restores_the_state_exactly() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("big", BIG)]);
     rig.run_for(130.0);
     rig.crash(c);
@@ -59,7 +59,7 @@ fn a_resume_in_chunks_restores_the_state_exactly() {
     assert!(bytes > 4096, "{bytes} bytes");
     assert_eq!(before["var/big.count"], PlainValue::Int(3));
 
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume_with(&c, 1500, |_| {});
     assert!(running(&c));
     rig.settle();
@@ -74,7 +74,7 @@ fn a_resume_in_chunks_restores_the_state_exactly() {
 #[test]
 fn run_is_refused_unless_every_chunk_arrived_once() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
     rig.crash(c);
@@ -84,7 +84,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
     let chunks = |g: u64| chibio_cq::batch::resume_chunks(&rig.exp.folder, g, entries.clone(), 400).unwrap();
     let n = chunks(0).len() as u32;
     assert!(n >= 3, "{n} chunks");
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let folder = rig.exp.folder.clone();
     let chunk = |generation: u64, index: u32| chunks(generation).swap_remove(index as usize);
     let run = |generation: u64| c.run(RunRequest { experiment: folder.clone(), generation, chunks: n });
@@ -125,7 +125,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
 #[test]
 fn messages_of_another_generation_are_refused() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let folder = rig.exp.folder.clone();
     let old = rig.join_request(rig.scripts(&[("probe", PROBE)]));
     let g_old = old.generation;
@@ -165,7 +165,7 @@ fn ev(info) { persist.ev += 1; }
 #[test]
 fn a_restart_loses_pending_items_and_keeps_the_timers() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("pending", PENDING)]);
     rig.run_for(30.0);
     assert_eq!(c.host().status()[0].timers.len(), 3);
@@ -173,7 +173,7 @@ fn a_restart_loses_pending_items_and_keeps_the_timers() {
     let st = db_state(&rig);
     let run_keys: Vec<&String> = st.keys().filter(|k| k.starts_with("run/timer/") || k.starts_with("run/last_run/")).collect();
     assert_eq!(run_keys, ["run/last_run/pending/tick", "run/timer/pending/tick"], "{st:?}");
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     rig.run_for(200.0);
     let s = c.script_state("pending").unwrap();
@@ -199,7 +199,7 @@ fn t(info) { o.out = 5.0; o.kept = 5.0; state.x = 3; persist.y = 4; }
 #[test]
 fn a_deactivation_sends_the_reset_fields_and_outputs() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("o", OUT)]);
     rig.settle();
     let st = db_state(&rig);
@@ -220,11 +220,11 @@ fn a_deactivation_sends_the_reset_fields_and_outputs() {
 #[test]
 fn a_resume_restores_no_status_key() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(5.0);
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume_with(&c, 3000, |st| {
         st.insert("status/paused".into(), PlainValue::from("bogus"));
         st.insert("status/alerts".into(), PlainValue::Array(vec![PlainValue::from("bogus")]));
@@ -239,7 +239,7 @@ fn a_resume_restores_no_status_key() {
 #[test]
 fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     // A script field and a timer and a last run.
     assert_eq!(c.set_value("script/probe/n", PlainValue::Int(41)).unwrap(), PlainValue::Int(41));
@@ -259,7 +259,7 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
     assert!(matches!(err("var/hw.stir.level", PlainValue::Float(0.5)), ControlError::InvalidArgument { .. }));
     assert!(matches!(err("var/hw.heater.duty", PlainValue::Float(0.5)), ControlError::InvalidArgument { .. }));
     assert!(matches!(err("status/slot", PlainValue::from("M1")), ControlError::NotFound { .. }));
-    assert!(matches!(err("run/experiment", PlainValue::from("x")), ControlError::InvalidArgument { .. }));
+    assert!(matches!(err("run/slot", PlainValue::from("x")), ControlError::InvalidArgument { .. }));
     assert!(matches!(err("script/probe/nope", PlainValue::Int(1)), ControlError::NotFound { .. }));
     assert!(matches!(err("script/probe/n", PlainValue::from("text")), ControlError::InvalidArgument { .. }));
     rig.leave(&c);
@@ -274,14 +274,14 @@ fn set_value_sets_fields_and_run_keys_and_refuses_the_rest() {
 #[test]
 fn a_restart_within_one_boot_continues_experiment_time() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(100.0);
     let t_before = c.status().unwrap().t_exp.unwrap();
     let t_crash = rig.clock.now();
     rig.crash(c);
     rig.run_for(42.0);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     let st = c.status().unwrap();
     let expect = t_before + rig.clock.now().saturating_duration_since(t_crash).as_secs_f64();
@@ -305,11 +305,11 @@ fn a_restart_within_one_boot_continues_experiment_time() {
 #[test]
 fn a_resume_takes_the_time_base_row_it_is_given() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(100.0);
     rig.crash(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let mut state = db_state(&rig);
     state.retain(|k, _| !k.starts_with("status/"));
     let boot = rig.clock.boot_ns() as f64 / 1e9;

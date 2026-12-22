@@ -414,7 +414,7 @@ fn after_a_datalogger_restart_the_owners_full_states_are_stored() {
     let mut rig = Rig::new();
     rig.client().record(&dev(DEV)).unwrap();
     let rc = Reconnects::new();
-    let owners: Vec<Owner> = ["adapters", "coordinator", "script:s"]
+    let owners: Vec<Owner> = ["adapters", "lifecycle", "script:s"]
         .iter()
         .map(|o| Owner::new(rig.sock(), &format!("reactor-{DEV}"), o, rc.clone()))
         .collect();
@@ -506,7 +506,7 @@ fn the_binary_resumes_the_current_experiment_with_its_recorded_devices() {
     let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
     wait_until("the binary to serve", || client.health().is_ok());
     client.record(&dev(DEV)).unwrap();
-    let o = Owner::new(socket_path(&sock_dir), &format!("reactor-{DEV}"), "coordinator", Reconnects::new());
+    let o = Owner::new(socket_path(&sock_dir), &format!("reactor-{DEV}"), "lifecycle", Reconnects::new());
     o.step(vec![val("var/c.x", 1i64)], vec![event("a"), event("b")]);
     o.settle();
     client.flush(false).unwrap();
@@ -561,7 +561,7 @@ fn a_stop_under_load_from_eight_reactors_loses_nothing_and_ends_in_time() {
             let (d, path) = (d.clone(), socket_path(&sock_dir));
             let halfway = halfway.clone();
             std::thread::spawn(move || {
-                let o = Owner::new(path, &format!("reactor-{d}"), "coordinator", Reconnects::new());
+                let o = Owner::new(path, &format!("reactor-{d}"), "lifecycle", Reconnects::new());
                 for i in 0..N {
                     if i == N / 2 {
                         o.settle();
@@ -643,7 +643,7 @@ fn stress_owners_against_a_killed_stalled_and_locked_binary() {
     for d in &devices {
         client.record(&dev(d)).unwrap();
     }
-    let owners = ["adapters", "coordinator", "script:a", "script:b"];
+    let owners = ["adapters", "lifecycle", "script:a", "script:b"];
     let stop = Arc::new(AtomicBool::new(false));
     let threads: Vec<_> = devices
         .iter()
@@ -655,7 +655,7 @@ fn stress_owners_against_a_killed_stalled_and_locked_binary() {
             let (path, stop) = (socket_path(&sock_dir), stop.clone());
             std::thread::spawn(move || {
                 let own = Owner::new(path, &format!("reactor-{d}"), &o, rc);
-                let var = format!("var/{}.v", o.replace("script:", "").replace("coordinator", "c").replace("adapters", "hw"));
+                let var = format!("var/{}.v", o.replace("script:", "").replace("lifecycle", "c").replace("adapters", "hw"));
                 let mut rec = Meta::new(KeyKind::Output { persist: true });
                 rec.record = true;
                 let mut i = 0i64;

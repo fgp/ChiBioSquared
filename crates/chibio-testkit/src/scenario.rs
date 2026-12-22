@@ -62,9 +62,9 @@ pub enum Sig {
 /// How a reactor process restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restart {
-    /// SIGTERM path: the coordinator shuts down cleanly.
+    /// SIGTERM path: the reactor shuts down cleanly.
     Clean,
-    /// SIGKILL path: the coordinator is dropped without a shutdown.
+    /// SIGKILL path: the reactor is dropped without a shutdown.
     Crash,
 }
 
@@ -124,7 +124,7 @@ pub enum Action {
         process: Process,
         sig: Sig,
     },
-    /// Restarts a reactor process: the coordinator is replaced and resumes.
+    /// Restarts a reactor process: the reactor is replaced and resumes.
     RestartReactor {
         reactor: usize,
         how: Restart,
@@ -623,7 +623,7 @@ pub struct Scenario {
     pub check: CheckConfig,
     /// Interval of the continuous checks (virtual time).
     pub check_interval: Duration,
-    /// Coordinator's HAL poll interval.
+    /// The reactor's HAL poll interval.
     pub poll: Duration,
     /// Run the HAL's watchdog and the simulator's power model (the reactors
     /// lose power when the HAL stops toggling): needed for the HAL's

@@ -1,5 +1,5 @@
-//! Drains inside drains (the datalogger's commit checkpoints and
-//! reconnecting senders): a connection is never read past the message
+//! Drains inside drains (the datalogger's `flush` and reconnecting
+//! senders): a connection is never read past the message
 //! being dispatched, and a closing drain's continuation waits until the
 //! connection it skipped is closed.
 

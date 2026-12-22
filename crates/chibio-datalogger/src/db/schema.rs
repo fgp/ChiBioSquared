@@ -30,9 +30,10 @@ CREATE TABLE experiment (
   default_config TEXT
 ) STRICT;
 
--- Devices. The reactor inserts its own row at its first start (joined_at);
--- the supervisor owns `name` and may insert a row to name a device that has
--- not joined (joined_at NULL).
+-- Devices. The datalogger inserts a device's row when it first stores data
+-- of it (joined_at: that time); the manager owns `name` and may insert a
+-- row to name a device with no data (joined_at NULL). Whether a member's
+-- join was confirmed is `members.joined_at`.
 CREATE TABLE devices (
   dev INTEGER PRIMARY KEY,
   device_id TEXT NOT NULL UNIQUE,

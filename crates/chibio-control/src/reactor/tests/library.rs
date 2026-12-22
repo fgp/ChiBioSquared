@@ -20,7 +20,7 @@ fn join(rig: &Rig, c: &Reactor, scripts: Vec<ScriptRow>) -> chibio_api::control:
 #[test]
 fn join_runs_the_checks_of_the_set() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     // Errors refuse the join (and nothing is left behind) ...
     match join(&rig, &c, rows(&rig, &["thermostat", "turbidostat"])) {
         Err(ControlError::InvalidArgument { message }) => {
@@ -55,7 +55,7 @@ fn refused(rig: &Rig, c: &Reactor, scripts: Vec<ScriptRow>) -> (String, String) 
 #[test]
 fn join_reads_the_experiment_copy_and_refuses_an_altered_or_missing_file() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let copy = rig.exps.layout().scripts_dir(&rig.exp.folder);
     let good = rows(&rig, &["thermostat", "chemostat", "od"]);
     std::fs::write(copy.join("std/od.rhai"), "// altered").unwrap();
@@ -90,7 +90,7 @@ fn no_command_queue_message_carries_script_text() {
     let source = format!("// {MARKER}\ndeclare_variable(\"x\", #{{ defaultvalue: 1, record: true }});\non(every(60.0), \"tick\");\nfn tick(info) {{ v.x += 1; }}\n");
     std::fs::write(lib.path().join("lab/v.rhai"), &source).unwrap();
     let rig = Rig::with_library(lib.path());
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let join = rig.join_request(rig.library_rows(&[("v", "lab/v.rhai")]));
     let generation = join.generation;
     let mut bytes = vec![("join (request)".to_string(), chibio_cq::codec::encode(&join).unwrap())];

@@ -5,7 +5,7 @@
 //! * [`Scenario`]: one description (set-up, a timeline of actions, checks,
 //!   waivers) for every tier.
 //! * [`Rig`]: the system a scenario drives. [`InProcRig`] (T1): simulator +
-//!   HAL core + coordinators in this process on a `VirtualClock`
+//!   HAL core + reactors in this process on a `VirtualClock`
 //!   (accelerated time, deterministic per seed). `StackRig` (T2/T3)
 //!   implements the same trait over the real binaries: add `src/stack.rs`
 //!   and export it here; nothing else changes.

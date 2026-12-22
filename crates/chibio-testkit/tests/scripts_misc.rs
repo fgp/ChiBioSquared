@@ -5,7 +5,7 @@
 //! without changing the testkit: it wraps the in-process rig and understands a
 //! few magic `Set` actions (see [`manual`], [`release`], [`keepalive`]); their results go to a log the test reads afterwards.
 //! After the run the wrapped rig is still alive, so a test may also look at
-//! the coordinator directly (records, variables).
+//! the reactor directly (records, variables).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -141,8 +141,8 @@ impl Wrap {
         self.log.lock().unwrap().iter().map(|(_, s)| s.clone()).collect()
     }
 
-    fn coordinator(&self, r: usize) -> Arc<chibio_control::reactor::Reactor> {
-        self.inner.coordinator(r).clone()
+    fn reactor(&self, r: usize) -> Arc<chibio_control::reactor::Reactor> {
+        self.inner.reactor(r).clone()
     }
 
     fn record(&self, what: String) {
@@ -190,7 +190,7 @@ impl Rig for Wrap {
     fn apply(&mut self, action: &Action) -> Result<Applied, RigError> {
         match action {
             Action::Set { reactor, name, value } if name.starts_with('!') => {
-                let c = self.coordinator(*reactor);
+                let c = self.reactor(*reactor);
                 let parts: Vec<&str> = name[1..].split('/').collect();
                 match parts.as_slice() {
                     ["manual", session, var] => {
@@ -343,7 +343,7 @@ fn in2_manual_control_cannot_take_what_a_script_owns_in_any_cycle_phase() {
     assert_eq!(refused, n, "{ops:?}");
     // Nothing of the session reached the hardware or the records.
     assert!(events_of(&w, "manual_released").is_empty());
-    assert_eq!(w.coordinator(0).manual_keepalive(&ManualSession::new("ui").unwrap()).unwrap(), Vec::<String>::new());
+    assert_eq!(w.reactor(0).manual_keepalive(&ManualSession::new("ui").unwrap()).unwrap(), Vec::<String>::new());
 }
 
 #[test]
@@ -655,7 +655,7 @@ fn in7_two_clients_writing_the_same_variables_last_write_wins_and_each_is_record
         assert!(n1 == n2 && (v1 - v2).abs() < 1e-9, "write {i}: recorded {n1}={v1}, written {n2}={v2}");
     }
     // Last write wins.
-    let vars = w.coordinator(0).variables().unwrap();
+    let vars = w.reactor(0).variables().unwrap();
     for name in ["turbidostat.target", "lamp.level", "thermostat.target"] {
         let last = writes.iter().rev().find(|(n, _)| n == name).unwrap().1;
         let now = vars.get(name).and_then(Value::as_f64).unwrap();

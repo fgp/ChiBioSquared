@@ -1,6 +1,6 @@
 [package]
 name = "chibio-control"
-description = "The reactor process: variable store, raw adapters, Rhai runtime, experiment coordinator, data stream, ReactorControl"
+description = "The reactor process: variable store, raw adapters, Rhai runtime, experiment lifecycle, data stream, ReactorControl"
 version.workspace = true
 license.workspace = true
 edition.workspace = true

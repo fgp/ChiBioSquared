@@ -7,8 +7,6 @@
 //! the manager's pages) are split. Free texts are cut where they are made
 //! ([`MAX_EVENT_TEXT`]).
 
-use std::time::Duration;
-
 /// The largest message on the command queue, header included (one page).
 ///
 /// The transport's limit (`chibio_cq::wire::MAX_MESSAGE` is this
@@ -33,10 +31,6 @@ pub const MAX_UNSENT_EVENT_BYTES: usize = 32 * 1024;
 /// senders, drops new events and history rows and counts them
 /// (`records_lost`); a connection's held values replace each other.
 pub const MAX_HELD_BYTES: usize = 4 * 1024 * 1024;
-
-/// The longest time from a change of a reactor's state to the checkpoint
-/// after it.
-pub const CHECKPOINT_DELAY: Duration = Duration::from_secs(1);
 
 /// Cuts `s` to at most `max` bytes, at a character boundary. Returns
 /// whether it cut. For the texts bounded by [`MAX_EVENT_TEXT`], cut where

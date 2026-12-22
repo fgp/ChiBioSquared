@@ -27,7 +27,7 @@ fn stir_level(rig: &Rig) -> f64 {
 #[test]
 fn an_unrenewed_session_expires_and_the_output_goes_safe() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let a = session("page-a");
     rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
@@ -54,7 +54,7 @@ fn an_unrenewed_session_expires_and_the_output_goes_safe() {
 #[test]
 fn sessions_do_not_take_over_from_each_other() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let (a, b) = (session("a"), session("b"));
     rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
@@ -95,7 +95,7 @@ fn sessions_do_not_take_over_from_each_other() {
 #[test]
 fn scripts_and_sessions() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let a = session("a");
     // The join ends the sessions.
     c.manual_set(&a, &name("hw.uv.level"), Value::Float(0.3)).unwrap();
@@ -123,7 +123,7 @@ fn scripts_and_sessions() {
 #[test]
 fn a_script_taking_a_resource_over_ends_the_sessions_claim() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let a = session("a");
     rig.join_and_run(&c, rig.scripts(&[("heat", HEAT)]), &[]);
     c.manual_set(&a, &name("hw.pump1.dir"), Value::Int(0)).unwrap();
@@ -139,7 +139,7 @@ fn a_script_taking_a_resource_over_ends_the_sessions_claim() {
 #[test]
 fn raw_variables_are_rejected_by_set_value_and_others_by_manual_set() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     match c.set_value("var/hw.stir.level", PlainValue::Float(0.5)) {
         Err(ControlError::InvalidArgument { message }) => assert!(message.contains("manual_set"), "{message}"),
         r => panic!("{r:?}"),
@@ -168,12 +168,12 @@ fn raw_variables_are_rejected_by_set_value_and_others_by_manual_set() {
 #[test]
 fn a_restart_ends_the_sessions() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let a = session("a");
     c.manual_set(&a, &name("hw.stir.level"), Value::Float(0.5)).unwrap();
     rig.run_for(3.0);
     rig.shutdown(c);
-    let c = rig.coordinator();
+    let c = rig.reactor();
     assert_eq!(c.store().owner_of("stir"), Some(Owner::None));
     assert!(c.manual_keepalive(&a).unwrap().is_empty());
     // Nothing is restored, and the id can be used again.
@@ -184,7 +184,7 @@ fn a_restart_ends_the_sessions() {
 #[test]
 fn the_heater_cannot_be_controlled_manually() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let a = session("a");
     assert!(matches!(
         c.manual_set(&a, &name("hw.heater.duty"), Value::Float(0.0)),

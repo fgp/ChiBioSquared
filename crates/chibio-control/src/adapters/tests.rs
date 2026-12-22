@@ -67,7 +67,7 @@ impl H {
         };
         self.store.write(name, Value::Float(v), w).unwrap();
     }
-    /// Steps and returns the HAL calls made, without the sampler's reads.
+    /// Steps and returns the HAL calls made, without the temperature reads.
     fn step(&self) -> Vec<Call> {
         self.ad.step();
         self.calls()
@@ -210,7 +210,7 @@ fn step_returns_the_next_wakeup() {
     let next = h.ad.step();
     // Lease renewal in 10 s.
     assert_eq!(next, Some(t0 + 10 * SEC));
-    // Unhealthy: nothing is due (no sampler, docs/datasink.md 3).
+    // Unhealthy: nothing is due (no periodic temperature read, docs/datasink.md 3).
     h.health.set_healthy(&o, false);
     h.advance(1.0);
     assert_eq!(h.ad.step(), None);
@@ -590,7 +590,7 @@ fn temperatures_are_read_only_on_demand() {
         },
     );
     assert!(h.ad.read_temperatures().is_err());
-    assert!(h.ad.status().errors.contains_key("sampler"));
+    assert!(h.ad.status().errors.contains_key("read_temperatures"));
     assert_eq!(h.store.get("hw.temp.ir").unwrap(), Value::Float(32.5));
     // Sensors are read-only for everyone but the runtime.
     assert!(
@@ -766,8 +766,8 @@ fn measure_fp() {
 }
 
 /// A manual session's outputs stop being kept alive at the session's own
-/// deadline, with nobody expiring the session (no coordinator, no maintenance
-/// thread): no lease renewal, no TTL refresh, no pump repeat.
+/// deadline, with nobody expiring the session (the adapters thread
+/// expires it): no lease renewal, no TTL refresh, no pump repeat.
 #[test]
 fn an_expired_manual_session_is_not_kept_alive_without_a_reaper() {
     let clock = TestClock::new();

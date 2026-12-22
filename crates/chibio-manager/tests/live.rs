@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use chibio_api::control::*;
 use chibio_api::ids::*;
-use chibio_api::limits::CHECKPOINT_DELAY;
 use chibio_api::stream::{ClearPattern, Entry, PlainValue, StreamItem};
 use chibio_api::watch::*;
 use chibio_clock::{Clock, SystemClock};
@@ -128,7 +127,7 @@ fn state_item(i: &WatchItem, d: &DeviceId) -> Option<StateItem> {
 
 /// An idle reactor's state is visible; values without their checkpoint are
 /// never (neither in `state` nor in `watch_next`); a change appears within
-/// `CHECKPOINT_DELAY`; the prefix filter passes only its keys; a state
+/// 1 s of its checkpoint; the prefix filter passes only its keys; a state
 /// larger than a command-queue message comes through whole.
 #[test]
 fn live_state_and_watch_next() {
@@ -155,7 +154,7 @@ fn live_state_and_watch_next() {
     assert!(its.iter().all(|i| matches!(i, WatchItem::System { .. })), "{its:?}");
     assert_eq!(rig.state(&m0(), "")["var/a"], PlainValue::Float(1.0));
 
-    // The checkpoint: the change, within CHECKPOINT_DELAY, filtered.
+    // The checkpoint: the change, within 1 s, filtered.
     let poller = {
         let c = c.clone();
         let filter = filter.clone();
@@ -167,7 +166,7 @@ fn live_state_and_watch_next() {
     let t = Instant::now();
     s.checkpoint(0);
     let (item, cursor) = poller.join().unwrap();
-    assert!(t.elapsed() < CHECKPOINT_DELAY, "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     let st = state_item(&item, &m0()).unwrap();
     assert!(!st.full);
     assert_eq!(st.entries.iter().map(|e| (e.key.as_str(), e.value.clone())).collect::<Vec<_>>(), [("var/a", Some(2.0.into()))]);

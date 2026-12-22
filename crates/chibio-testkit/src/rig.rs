@@ -1,6 +1,6 @@
 //! The `Rig` abstraction: one system under test that a scenario drives.
 //!
-//! * [`crate::InProcRig`] (T1): `SimBackend` + `HalCore` + one `Coordinator`
+//! * [`crate::InProcRig`] (T1): `SimBackend` + `HalCore` + one `Reactor`
 //!   per reactor, all on a `VirtualClock`. Accelerated, deterministic.
 //! * `StackRig` (T2/T3): the real binaries (`chibio-supervisor` →
 //!   `chibio-hal`, `chibio-reactor`), real time. It implements this same

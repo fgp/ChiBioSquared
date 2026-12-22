@@ -1,4 +1,4 @@
-//! Concurrency regressions of the coordinator.
+//! Concurrency regressions of the reactor.
 //!
 //! No wall-clock-tight assertions: blocking is shown by ordering (a gate that
 //! the test opens) and generous bounds.
@@ -195,7 +195,7 @@ fn status_does_not_wait_for_a_hal_call() {
 #[test]
 fn shutdown_is_bounded_and_refuses_queued_lifecycle_calls() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(5.0);
 
@@ -231,7 +231,7 @@ fn shutdown_is_bounded_and_refuses_queued_lifecycle_calls() {
 #[test]
 fn no_lifecycle_call_after_the_final_checkpoint() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(5.0);
     rig.drive(|| c.shutdown());
@@ -259,7 +259,7 @@ fn no_lifecycle_call_after_the_final_checkpoint() {
 #[test]
 fn expired_lifecycle_calls_do_nothing() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     let req = rig.join_request(rig.scripts(&[("probe", PROBE)]));
 
     let guard = c.inner.life.lock().unwrap();

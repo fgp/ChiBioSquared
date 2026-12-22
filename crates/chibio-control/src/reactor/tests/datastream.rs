@@ -40,7 +40,7 @@ fn relayed(rig: &Rig, wait: Duration) -> BTreeMap<String, PlainValue> {
 #[test]
 fn the_view_with_history_and_events_reaches_the_database() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     // The datalogger stamps a checkpoint when it reads it, in real time,
     // while virtual time runs on: each run's checkpoint is read (`flush`)
@@ -86,7 +86,7 @@ persist.n = 0;
 fn tick(info) { persist.n += 1; quiet.n = persist.n; quiet.kept = persist.n; }
 "#;
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("quiet", QUIET)]);
     rig.flush();
     rig.run_for(65.0);
@@ -145,7 +145,7 @@ persist.n = 0;
 fn tick(info) { persist.n += 1; quiet.n = persist.n; }
 "#;
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("quiet", QUIET)]);
     let key = keys::meta(&keys::var(&VarName::new("quiet.n").unwrap()), "record");
     c.set_value(&key, PlainValue::Bool(true)).unwrap();
@@ -155,7 +155,7 @@ fn tick(info) { persist.n += 1; quiet.n = persist.n; }
     rig.crash(c);
 
     // A new reactor process, resumed from the stored state alone.
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.resume(&c);
     rig.run_for(60.0);
     rig.flush();
@@ -185,7 +185,7 @@ fn persisted_hw(c: &Reactor, key: &str) -> bool {
 #[test]
 fn an_idle_reactor_sends_no_persisted_state_but_a_manual_session_does() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.run_for(3.0);
     let rel = relayed(&rig, Duration::from_millis(300));
     let keys_of = |m: &BTreeMap<String, PlainValue>| m.keys().cloned().collect::<Vec<_>>();
@@ -216,7 +216,7 @@ fn an_idle_reactor_sends_no_persisted_state_but_a_manual_session_does() {
 #[test]
 fn stop_clears_the_live_view_and_keeps_the_stored_state() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
     rig.leave(&c);
@@ -237,7 +237,7 @@ fn stop_clears_the_live_view_and_keeps_the_stored_state() {
 #[test]
 fn a_crash_keeps_the_last_checkpointed_state() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(125.0);
     rig.crash(c);
@@ -250,13 +250,13 @@ fn a_crash_keeps_the_last_checkpointed_state() {
 #[test]
 fn a_new_process_clears_the_dead_ones_script_keys() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     rig.run_for(65.0);
     assert!(live_state(&rig).contains_key("var/probe.n"));
     rig.crash(c);
     assert!(live_state(&rig).contains_key("var/probe.n"), "a crash leaves them");
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.run_for(1.5);
     let live = live_state(&rig);
     assert!(!live.keys().any(|k| k.contains("probe")), "{:?}", live.keys().collect::<Vec<_>>());
@@ -281,7 +281,7 @@ fn owners_back(rel: &BTreeMap<String, PlainValue>) -> bool {
 #[test]
 fn a_restarted_datalogger_gets_every_owners_state_back() {
     let mut rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.join_and_run(&c, rig.scripts(&[("probe", PROBE), ("quiet", "declare_variable(\"x\", #{ direction: \"input\", defaultvalue: 4 });")]), &["probe"]);
     let s = chibio_api::ids::ManualSession::new("m").unwrap();
     rig.run_for(65.0);
@@ -313,7 +313,7 @@ fn a_restarted_datalogger_gets_every_owners_state_back() {
 #[test]
 fn the_owners_connections_settle() {
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("probe", PROBE)]);
     let newest = |rig: &Rig| rig.ds.inspect(|b| b.sender_conns().into_iter().max().unwrap_or(0));
     rig.run_for(2.0);
@@ -338,7 +338,7 @@ fn tick(info) { on(after(30.0), "fire"); }
 fn fire(info) { }
 "#;
     let rig = Rig::new();
-    let c = rig.coordinator();
+    let c = rig.reactor();
     rig.start(&c, &[("once", ONCE)]);
     rig.flush();
     rig.run_for(5.0);

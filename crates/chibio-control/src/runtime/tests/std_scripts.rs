@@ -2,7 +2,7 @@
 //! `legacy_control` are compared with the legacy vectors in `tests/fixtures/vectors/*.json`;
 //! loading of every script; and simulations, scripts → store → adapters →
 //! `HalCore<SimBackend>` on a `VirtualClock`. (`chemostat`, `od` and `turbidostat`:
-//! `coordinator::tests::nextgen`.)
+//! `reactor::tests::nextgen`.)
 
 
 use chibio_api::hal::{Controller, HalConfig};

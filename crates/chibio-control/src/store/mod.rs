@@ -40,8 +40,8 @@
 //!   the session take the namespace, like a write to `hw.led_v.level`.
 //! * A manual session taking `led_v` also takes `led_b` and `led_i` (all or nothing),
 //!   because the virtual LED mixes into them.
-//! * Values of `persist` variables can be exported and restored with
-//!   [`Store::persisted_values`] / [`Store::restore`].
+//! * Values of `persist` variables are restored with [`Store::restore`]
+//!   (a resume, from the stored state).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -361,15 +361,6 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a new write version without changing anything, so that the next
-    /// send of the keyed view reads the variables afresh. Used when something
-    /// outside the store changes what a variable's key looks like (a metadata
-    /// override, design.md 7.14): the view re-sends only the keys whose value
-    /// or metadata really differs, so this costs one comparison per variable.
-    pub fn bump_version(&self) {
-        let mut g = self.lock();
-        g.version = chibio_api::stream::next_version();
-    }
 
     /// Removes every variable of namespace `ns` (a script's variables at the end
     /// of a run). The device's namespace cannot be removed.
@@ -456,14 +447,6 @@ impl Store {
             .get(&n)
             .map(|s| s.meta.clone())
             .ok_or_else(|| Self::unknown(name))
-    }
-
-    /// Metadata and value of `name` and the store's write version, under
-    /// one read lock (the keyed view's version of the variable).
-    pub fn get_versioned(&self, name: &str) -> Option<(VarMeta, Value, u64)> {
-        let n = VarName::new(name).ok()?;
-        let g = self.read();
-        g.vars.get(&n).map(|s| (s.meta.clone(), s.value.clone(), g.version))
     }
 
     /// Whether a variable exists.
@@ -963,7 +946,9 @@ impl Store {
 
     /// What a resume restores: the values of all `persist` variables and of
     /// the scripts' outputs ([`reset_when_off`]), and what the variables that a
-    /// script owns go back to (one read lock).
+    /// script owns go back to (one read lock). Tests only (a restart without
+    /// the data stream); a resume reads the stored state.
+    #[cfg(test)]
     pub fn persisted_values(&self) -> (BTreeMap<VarName, Value>, BTreeMap<VarName, Value>) {
         let g = self.read();
         let values = g.vars.values().filter(|s| s.meta.persist || reset_when_off(&s.meta));

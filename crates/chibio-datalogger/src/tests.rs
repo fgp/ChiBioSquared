@@ -495,8 +495,8 @@ fn only_named_devices_are_recorded_from_record_to_stop_recording() {
 fn after_a_datalogger_restart_owners_come_back_in_any_order() {
     let mut rig = Rig::new();
     rig.ds.record(&dev(DEV2)).unwrap();
-    let owners = ["adapters", "coordinator", "script:a", "script:b"];
-    let key = |o: &str| format!("var/{}.v", o.replace("script:", "").replace("coordinator", "c").replace("adapters", "hw"));
+    let owners = ["adapters", "lifecycle", "script:a", "script:b"];
+    let key = |o: &str| format!("var/{}.v", o.replace("script:", "").replace("lifecycle", "c").replace("adapters", "hw"));
     let mut want: BTreeMap<(&str, String), i64> = BTreeMap::new();
     let mut conn = 10;
     for round in 0..4i64 {
@@ -543,7 +543,7 @@ fn after_a_datalogger_restart_owners_come_back_in_any_order() {
 fn a_clear_removes_older_keys_from_the_live_view_only() {
     let rig = Rig::new();
     let sub = listen(&rig.ds);
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     let s = connect(&rig, 11, DEV, "script:s");
     let t = connect(&rig, 12, DEV, "script:t");
     s.set("var/s.x", 1i64).plain("run/timer/s/tick", 5i64).checkpoint();
@@ -552,7 +552,7 @@ fn a_clear_removes_older_keys_from_the_live_view_only() {
     let before = rig.now();
     rig.clock.advance(Duration::from_secs(1));
     // Script t sends a value stamped after the clear, but its connection
-    // is read before the coordinator's checkpoint.
+    // is read before the lifecycle lane's checkpoint.
     let clear_at = rig.now();
     rig.clock.advance(Duration::from_secs(1));
     t.set("var/t.y", 3i64).checkpoint();
@@ -625,7 +625,7 @@ fn transactional_events_wait_for_their_connections_checkpoint() {
     let rig = Rig::new();
     let sub = listen(&rig.ds);
     let s = connect(&rig, 11, DEV, "script:a");
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     s.tx_event("t1");
     assert!(events_in(&sub.take()).is_empty(), "not relayed before its checkpoint");
     s.set("var/a.x", 1i64).checkpoint();
@@ -663,9 +663,9 @@ fn times_are_the_experiment_time_of_this_boots_row() {
     let rig = Rig::new();
     let sub = listen(&rig.ds);
     rig.clock.advance(Duration::from_millis(2500));
-    let idle = connect(&rig, 11, DEV2, "coordinator");
+    let idle = connect(&rig, 11, DEV2, "lifecycle");
     idle.event("idle");
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.event("e1").set("var/a.x", 1i64).checkpoint();
     let items = sub.take();
     let recs: Vec<(String, Option<f64>)> = items
@@ -693,7 +693,7 @@ fn times_are_the_experiment_time_of_this_boots_row() {
 #[test]
 fn a_new_boot_continues_from_its_row() {
     let mut rig = Rig::new();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     rig.clock.advance(Duration::from_secs(10));
     c.set("var/a.x", 1i64).checkpoint();
     rig.ds.commit_now().unwrap();
@@ -704,7 +704,7 @@ fn a_new_boot_continues_from_its_row() {
     assert!(new);
     assert_eq!((row.segment, row.exp, row.boot, row.real), (1, 10.0, 0.0, None));
     rig.ds.open_experiment(&rig.folder).unwrap();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 2i64).checkpoint();
     rig.ds.commit_now().unwrap();
     let t: Vec<f64> = rig
@@ -869,7 +869,7 @@ fn a_setting_of_the_system_clock_re_anchors_the_current_row() {
 fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
     let mut rig = Rig::new();
     {
-        let c = connect(&rig, 10, DEV, "coordinator");
+        let c = connect(&rig, 10, DEV, "lifecycle");
         rig.clock.advance(Duration::from_secs(100));
         c.event("a").event("b").checkpoint();
         rig.ds.commit_now().unwrap();
@@ -890,7 +890,7 @@ fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
         .collect::<std::result::Result<_, _>>()
         .unwrap();
     assert!(t[1].is_some() && t[2] == t[1], "{t:?}");
-    connect(&rig, 10, DEV, "coordinator").event("c").checkpoint().end();
+    connect(&rig, 10, DEV, "lifecycle").event("c").checkpoint().end();
     rig.ds.begin_stop();
     rig.ds.finish_stop(true).unwrap();
     rig.restart();
@@ -902,7 +902,7 @@ fn numbers_continue_after_a_restart_and_an_unclean_stop_is_marked() {
 #[test]
 fn every_stream_starts_with_reset_and_the_full_state() {
     let rig = Rig::new();
-    connect(&rig, 10, DEV, "coordinator").set("var/a.x", 1i64).checkpoint();
+    connect(&rig, 10, DEV, "lifecycle").set("var/a.x", 1i64).checkpoint();
     for _ in 0..2 {
         let items = rig.ds.snapshot(&ListenRequest::default());
         assert_eq!(items[0], StreamItem::Reset);
@@ -923,7 +923,7 @@ fn connection_items_follow_the_devices_first_and_last_connection() {
     let conns = |items: Vec<StreamItem>| -> Vec<bool> {
         items.into_iter().filter_map(|i| if let StreamItem::Connection { connected, .. } = i { Some(connected) } else { None }).collect()
     };
-    connect(&rig, 10, DEV, "coordinator");
+    connect(&rig, 10, DEV, "lifecycle");
     connect(&rig, 11, DEV, "script:s");
     assert_eq!(conns(sub.take()), vec![true]);
     assert_eq!(rig.ds.hello(12, &format!("reactor-{DEV}/script:s")), vec![11]);
@@ -987,7 +987,7 @@ impl Rig {
 #[test]
 fn a_failed_commit_is_not_retried_its_rows_are_lost_and_marked() {
     let rig = Rig::new();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 1i64).checkpoint();
     rig.ds.commit_now().unwrap();
     let stored_before = rig.seqs(DEV);
@@ -1049,7 +1049,7 @@ fn after_lost_history_rows_each_owner_writes_a_full_row() {
 #[test]
 fn a_full_queue_drops_and_counts_and_never_stops_reading() {
     let rig = Rig::new();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.checkpoint();
     let big = "x".repeat(1000);
     let mut n = 0;
@@ -1093,7 +1093,7 @@ fn a_full_queue_drops_and_counts_and_never_stops_reading() {
 #[test]
 fn a_new_experiment_starts_with_full_history_rows() {
     let rig = Rig::new();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 1i64).set("var/a.y", 2i64).checkpoint();
     c.set("var/a.x", 3i64).checkpoint();
     rig.ds.commit_now().unwrap();
@@ -1115,7 +1115,7 @@ fn a_new_experiment_starts_with_full_history_rows() {
 #[test]
 fn a_non_finite_history_value_gets_no_value() {
     let rig = Rig::new();
-    let c = connect(&rig, 10, DEV, "coordinator");
+    let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 1.0).checkpoint();
     c.set("var/a.x", f64::NAN).set("var/a.y", 2.0).checkpoint();
     rig.ds.commit_now().unwrap();

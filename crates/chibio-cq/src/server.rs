@@ -46,7 +46,7 @@ pub const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub const DRAIN_LIMIT: usize = 4096;
 
 /// Work a service asks of its dispatcher before it reads on (the
-/// datalogger's commit checkpoints, a reconnecting sender, `flush`): first
+/// datalogger's `flush`, a reconnecting sender): first
 /// accept the connections waiting on the listener and read every
 /// connection that hasn't passed its hello to its current end (a client
 /// whose `connect` returned before the drain has sent its hello and what
