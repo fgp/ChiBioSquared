@@ -1118,8 +1118,6 @@ struct LoopRow {
     duty: f64,
     /// how often the planning zigzag has dropped an announced switch
     retr: i64,
-    /// how often the zigzag has changed phase (0 for the legacy zigzag, which does not count)
-    switches: i64,
     /// the OD set-point the turbidostat is given: above the band while the zigzag grows
     od_target: f64,
 }
@@ -1213,7 +1211,6 @@ fn loop_run_at(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoot
             zig_growth: s.store.get_f64("zigzag.growth_rate").unwrap_or(f64::NAN),
             duty: s.f("hw.heater.duty"),
             retr: s.store.get_f64("zigzag.retractions").unwrap_or(0.0) as i64,
-            switches: s.store.get_f64("zigzag.switches").unwrap_or(0.0) as i64,
             od_target: s.store.get_f64("turbidostat.target").unwrap_or(f64::NAN),
         });
     }
