@@ -265,6 +265,36 @@ impl DbReader {
         Ok(out)
     }
 
+    /// [`Self::removed_values`] of the history rows with `after < seq <= upto`.
+    pub fn removed_values_between(&self, device: &DeviceId, after: u64, upto: u64) -> Result<BTreeMap<u64, Vec<String>>> {
+        let Some(dev) = dev_of(&self.conn, device)? else { return Ok(BTreeMap::new()) };
+        let mut st = self.conn.prepare_cached(
+            "SELECT sv.seq, v.name FROM sample_values sv JOIN variables v ON v.var = sv.var
+             WHERE sv.dev = ?1 AND sv.seq > ?2 AND sv.seq <= ?3 AND sv.value IS NULL",
+        )?;
+        let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut rows = st.query(params![dev, after as i64, upto as i64])?;
+        while let Some(r) = rows.next()? {
+            out.entry(r.get::<_, i64>(0)? as u64).or_default().push(r.get(1)?);
+        }
+        Ok(out)
+    }
+
+    /// The names of the variables that have a value in a history row of
+    /// `device` with `seq <= upto`, sorted (the CSV export's columns). One
+    /// index probe per variable of the experiment.
+    pub fn sample_names(&self, device: &DeviceId, upto: u64) -> Result<Vec<String>> {
+        let Some(dev) = dev_of(&self.conn, device)? else { return Ok(Vec::new()) };
+        let mut st = self.conn.prepare_cached(
+            "SELECT DISTINCT v.name FROM variables v WHERE EXISTS (
+               SELECT 1 FROM sample_values sv
+               WHERE sv.dev = ?1 AND sv.var = v.var AND sv.seq <= ?2 AND sv.value IS NOT NULL)
+             ORDER BY v.name",
+        )?;
+        let names = st.query_map(params![dev, upto as i64], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(names)
+    }
+
     /// Records of `device` that pass `filter` (see [`query_records`]):
     /// backward (`before` = `Some(b)`: `seq < b`, newest first) or forward
     /// (`seq > after`), at most `limit`.

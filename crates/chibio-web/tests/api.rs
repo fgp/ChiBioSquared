@@ -105,6 +105,11 @@ async fn the_experiment_flow() {
     let (st, zip) = s.raw("GET", &format!("/api/v2/experiments/{folder}/data.zip"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(&zip[..2], b"PK");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip.to_vec())).unwrap();
+    let mut csv = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name(&format!("{folder}/left.csv")).unwrap(), &mut csv).unwrap();
+    assert!(csv.starts_with("reactor,device_id,seq,"), "{csv}");
+    assert!(archive.by_name(&format!("{folder}/settings.json")).is_ok());
     // Only past experiments are deleted.
     let (st, _) = s.call("DELETE", &format!("/api/v2/experiments/{folder}"), None).await;
     assert!(st.is_client_error());

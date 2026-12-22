@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use chibio_api::control::{
     ConfigCheck, ControlError, ControlResult, CreateExperiment, ExperimentConfig, ExperimentEntry,
-    ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportRequest, ExportResult, HistoryCursor, HistoryPage,
+    ExperimentInfo, ExperimentScriptFile, ExperimentState, ExportCursor, ExportPage, ExportRequest, ExportResult, HistoryCursor, HistoryPage,
     HistoryQuery, LibraryScript, MemberSpec, PingInfo, Presence, QueryResult, RecordPage, RecordQuery, RunConfig,
     ScriptHash, ScriptInfo, ScriptSpec, SysConfig,
 };
@@ -262,6 +262,16 @@ impl Local {
 
     pub async fn export(&self, _d: MonoNs, request: ExportRequest) -> ControlResult<ExportResult> {
         self.lifecycle.export(request).await
+    }
+
+    pub async fn export_page(
+        &self,
+        _d: MonoNs,
+        experiment: String,
+        device: DeviceId,
+        page: Option<ExportCursor>,
+    ) -> ControlResult<ExportPage> {
+        self.lifecycle.export_page(experiment, device, page).await
     }
 
     // -----------------------------------------------------------------

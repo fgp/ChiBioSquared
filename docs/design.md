@@ -1846,18 +1846,26 @@ publishes the items as its stream's events (section 9).
 
 ### 7.9 CSV export
 
-`export` (the manager; `chibioctl export`, and the web service's
-`data.zip`) writes, into the experiment's `export/` folder:
+`export` (the manager; `chibioctl export`) writes, into the experiment's
+`export/` folder:
 
 * one file per device that joined, `<label>.csv`, where the label is the
   sanitised readable name or the device ID (`-<device id>` is appended if
   two labels collide);
 * `notes.txt` with the experiment's notes.
 
-Files are written atomically and overwritten by the next export (the web
-packs them into a zip for its download). The export only reads the
-database, so it runs while the datalogger writes; it contains what is
-committed (up to one commit interval behind).
+Files are written atomically and overwritten by the next export. The
+export only reads the database, so it runs while the datalogger writes; it
+contains what is committed (up to one commit interval behind).
+
+`export_page(experiment, device, page)` (the manager) renders the same file
+in pages of at most 2000 rows and writes nothing: the first page (`page`
+`None`) holds the header and fixes the last row (the newest committed one)
+and the columns; each page's cursor carries the values filled forward, as
+their cell text. Concatenated, the pages are the file `export` writes. The
+web service's `data.zip` streams them into the zip page by page, so the
+download starts at once, the manager never holds a whole file, and nothing
+is written to the flash.
 
 Rows are the history rows in `seq` order. Columns: `reactor`, `device_id`,
 `seq`, `time_utc` (ISO 8601 with milliseconds), `t_real_ms`, `t_exp_s`,
@@ -2374,7 +2382,7 @@ result as JSON.
 | `GET /experiments/{folder}/history?device=&names=&from=&to=&points=` | `history`, every page of the query joined; `points` 1 to 10 000 (else 400) |
 | `GET /experiments/{folder}/state` | `experiment_state` |
 | `GET /logs?scope=&process=&device=&script=&max_priority=&text=&cursor=&since_us=&direction=&limit=&wait_ms=` | `logs` (the parameters are the `LogQuery`, `wait_ms` its `max_wait`; a long poll gets a connection of its own, as the live stream) |
-| `GET /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts`, sent as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
+| `GET /experiments/{folder}/data.zip` | `export_page` (every page of every reactor), `experiment_state` and `experiment_scripts`, streamed as one zip: the CSV files, `settings.json` and the experiment's `scripts/` |
 | `GET /experiments/{folder}/scripts/{path}` | `experiment_scripts`: one script of the experiment's copy, as text |
 | `PUT /reactors/{id}/variables/{name}` | `set_value` |
 | `PUT /reactors/{id}/manual/{name}`, `POST /reactors/{id}/release/{resource}` | `manual_set`, `release_manual` |

@@ -33,7 +33,7 @@
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
 use chibio_api::control::{
-    ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, LibraryScript,
+    ConfigCheck, ControlError, ExperimentConfig, ExperimentEntry, ExperimentScriptFile, ExportCursor, ExportPage, LibraryScript,
     HistoryCursor, HistoryPage, HistoryQuery, MemberSpec, QueryResult, RecordPage, RecordQuery, RunConfig, ScriptSpec, SysConfig,
 };
 use chibio_api::logs::{LogPage, LogQuery};
@@ -351,6 +351,12 @@ chibio_cq::supervisor_methods!(
         local {
             /// CSV files per device in the experiment's `export/` folder.
             export(request: ExportRequest) -> ExportResult [Local, always, LONG]
+        }
+        local {
+            /// One page of a device's CSV file (design.md 7.9), rendered on
+            /// the call from the committed rows; writes nothing. `page`
+            /// `None`: the first page (the header and the first rows).
+            export_page(experiment: String, device: DeviceId, page: Option<ExportCursor>) -> ExportPage [Local, read, DEFAULT]
         }
         local {
             /// The system-wide settings: data root, library roots, the

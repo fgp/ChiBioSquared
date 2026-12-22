@@ -28,7 +28,7 @@
 //! | `PUT  /experiments/{folder}/notes` `{"notes": s}` | manager `set_notes` (also after the end; ≤ 64 KiB) |
 //! | `GET  /experiments/{folder}/history?device=&names=a,b&from=&to=&points=` | manager `history`, every page ([`history_range`]); everything up to now, committed or not; `last_seq` joins the stream's `history` items |
 //! | `GET  /experiments/{folder}/state` | `experiment_state` (`current` or a folder) |
-//! | `GET  /experiments/{folder}/data.zip` | `export`, `experiment_state` and `experiment_scripts` (with the sources), as one archive |
+//! | `GET  /experiments/{folder}/data.zip` | `export_page` (every page of every reactor), `experiment_state` and `experiment_scripts` (with the sources), streamed as one archive |
 //! | `GET  /experiments/{folder}/scripts` | the experiment's copy of the library (`experiment_scripts`, without the text), as `/reactors/{id}/library` lists the library: what `POST /reactors/{id}/scripts` can add |
 //! | `GET  /experiments/{folder}/scripts/{path}` | one script of the experiment's copy of the library (`experiment_scripts`), as text (a warning line on top if it differs from the recorded hash) |
 //! | `GET  /defaults` | the settings of the library's scripts with their system defaults ([`crate::library::defaults`]: manager `scripts`, `get_default`) |
@@ -216,19 +216,56 @@ async fn experiment_info(s: &AppState, folder: &str) -> ApiResult<ExperimentInfo
 
 /// All data of an experiment as a zip archive: the CSV file of every reactor,
 /// the experiment's state (`settings.json`) and its scripts (`scripts/`, the
-/// experiment's copy of the library, paths kept).
+/// experiment's copy of the library, paths kept). The CSV files are streamed
+/// page by page from the manager's `export_page` (a guard per page), so the
+/// download starts at once and nothing is written to the flash. An error
+/// after the start aborts the download.
 async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response> {
+    use crate::archive::Part;
+
     let info = experiment_info(&s, &folder).await?;
     let folder = info.file.folder.clone();
-    let sup = s.backend.sup().await?;
-    let state = sup.experiment_state(Some(folder.clone())).await?;
+    let state = s.backend.sup().await?.experiment_state(Some(folder.clone())).await?;
     let settings = serde_json::to_vec_pretty(&state)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-    let csv = sup.export(ExportRequest { experiment: Some(folder.clone()), devices: None }).await?;
-    let files = csv.files.into_iter().map(std::path::PathBuf::from).collect();
     let mut extra = vec![("settings.json".to_string(), settings)];
     extra.extend(experiment_scripts(&s, &folder).await?.into_iter().map(|(p, t)| (format!("scripts/{p}"), t.into_bytes())));
-    let mut resp = Response::new(crate::archive::stream(&folder, files, extra));
+    let (parts, body) = crate::archive::stream(&folder);
+    let devices = info.file.devices.clone();
+    let exp = folder.clone();
+    tokio::spawn(async move {
+        let send = async |p: std::io::Result<Part>| parts.send(p).await.map_err(|_| "the client has gone".to_string());
+        let run = async {
+            for (name, content) in extra {
+                send(Ok(Part::File(name))).await?;
+                send(Ok(Part::Data(content))).await?;
+            }
+            for device in devices {
+                let mut cursor = None;
+                let mut first = true;
+                loop {
+                    let sup = s.backend.sup().await.map_err(|e| e.to_string())?;
+                    let page = sup.export_page(exp.clone(), device.clone(), cursor).await.map_err(|e| e.to_string())?;
+                    drop(sup);
+                    if first {
+                        send(Ok(Part::File(page.file))).await?;
+                        first = false;
+                    }
+                    send(Ok(Part::Data(page.csv.into_bytes()))).await?;
+                    match page.next {
+                        Some(c) => cursor = Some(c),
+                        None => break,
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        };
+        if let Err(e) = run.await {
+            tracing::warn!("exporting {exp}: {e}");
+            let _ = send(Err(std::io::Error::other(e))).await;
+        }
+    });
+    let mut resp = Response::new(body);
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{folder}.zip\"")) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);

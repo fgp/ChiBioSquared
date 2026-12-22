@@ -1,9 +1,9 @@
 //! Zip archives, built while they are sent: the size of the data does not
-//! matter for the memory, and nothing is written to the flash.
+//! matter for the memory, and nothing is written to the flash. The content
+//! comes in [`Part`]s from an async producer (the manager's export pages),
+//! the zip is written on a blocking thread.
 
-use std::fs::File;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 
 use axum::body::{Body, Bytes};
 use futures::stream;
@@ -12,6 +12,17 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 type Chunk = io::Result<Bytes>;
+
+/// What the producer sends: a new file of the archive (its name under the
+/// archive's folder), then its content in any number of pieces. An error
+/// aborts the download; closing the channel finishes the archive.
+pub enum Part {
+    File(String),
+    Data(Vec<u8>),
+}
+
+/// The producer's end of an archive.
+pub type Parts = mpsc::Sender<io::Result<Part>>;
 
 /// Passes what is written on to the response.
 struct Sender {
@@ -30,31 +41,35 @@ impl Write for Sender {
     }
 }
 
-/// An archive with one folder `folder`, holding `files` (under their own
-/// names) and `extra` (name, content). An error aborts the download.
-pub fn stream(folder: &str, files: Vec<PathBuf>, extra: Vec<(String, Vec<u8>)>) -> Body {
+/// An archive with one folder `folder`, holding what is sent on the
+/// returned [`Parts`]. A send fails once the client has gone.
+pub fn stream(folder: &str) -> (Parts, Body) {
     let (tx, rx) = mpsc::channel::<Chunk>(8);
+    let (parts_tx, parts) = mpsc::channel::<io::Result<Part>>(2);
     let folder = folder.to_string();
     tokio::task::spawn_blocking(move || {
         let out = io::BufWriter::with_capacity(64 << 10, Sender { tx: tx.clone() });
-        if let Err(e) = write(out, &folder, &files, &extra) {
+        if let Err(e) = write(out, &folder, parts) {
             tracing::warn!("sending the data of {folder}: {e}");
             let _ = tx.blocking_send(Err(e));
         }
     });
-    Body::from_stream(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) }))
+    let body = Body::from_stream(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) }));
+    (parts_tx, body)
 }
 
-fn write(out: impl Write, folder: &str, files: &[PathBuf], extra: &[(String, Vec<u8>)]) -> io::Result<()> {
+fn write(out: impl Write, folder: &str, mut parts: mpsc::Receiver<io::Result<Part>>) -> io::Result<()> {
     let mut zip = ZipWriter::new_stream(out);
-    for (name, content) in extra {
-        zip.start_file(format!("{folder}/{name}"), SimpleFileOptions::default())?;
-        zip.write_all(content)?;
-    }
-    for path in files {
-        let name = path.file_name().unwrap_or(Path::new("data.csv").as_os_str()).to_string_lossy();
-        zip.start_file(format!("{folder}/{name}"), SimpleFileOptions::default())?;
-        io::copy(&mut File::open(path)?, &mut zip)?;
+    let mut open = false;
+    while let Some(part) = parts.blocking_recv() {
+        match part? {
+            Part::File(name) => {
+                zip.start_file(format!("{folder}/{name}"), SimpleFileOptions::default())?;
+                open = true;
+            }
+            Part::Data(_) if !open => return Err(io::Error::other("data before the first file")),
+            Part::Data(d) => zip.write_all(&d)?,
+        }
     }
     zip.finish()?.flush()
 }
@@ -65,14 +80,30 @@ mod tests {
 
     use super::*;
 
+    /// Runs `write` on `parts`, as the blocking thread does.
+    fn archive(parts: Vec<io::Result<Part>>) -> io::Result<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(parts.len().max(1));
+        for p in parts {
+            tx.try_send(p).unwrap();
+        }
+        drop(tx);
+        let mut out = Vec::new();
+        write(&mut out, "exp", rx)?;
+        Ok(out)
+    }
+
     #[test]
     fn the_archive_holds_the_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let csv = dir.path().join("M0.csv");
         let long = "0,0.5\n".repeat(100_000);
-        std::fs::write(&csv, &long).unwrap();
-        let mut out = Vec::new();
-        write(&mut out, "exp", &[csv], &[("settings.json".into(), b"{}".to_vec())]).unwrap();
+        let (a, b) = long.split_at(long.len() / 3);
+        let out = archive(vec![
+            Ok(Part::File("settings.json".into())),
+            Ok(Part::Data(b"{}".to_vec())),
+            Ok(Part::File("M0.csv".into())),
+            Ok(Part::Data(a.as_bytes().to_vec())),
+            Ok(Part::Data(b.as_bytes().to_vec())),
+        ])
+        .unwrap();
         assert!(out.len() < long.len() / 10, "compressed");
         let mut zip = zip::ZipArchive::new(io::Cursor::new(out)).unwrap();
         for (name, content) in [("exp/settings.json", "{}"), ("exp/M0.csv", long.as_str())] {
@@ -84,7 +115,8 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_an_error() {
-        assert!(write(Vec::new(), "exp", &["/nonexistent.csv".into()], &[]).is_err());
+    fn an_error_aborts_the_archive() {
+        assert!(archive(vec![Ok(Part::File("M0.csv".into())), Err(io::Error::other("gone"))]).is_err());
+        assert!(archive(vec![Ok(Part::Data(b"x".to_vec()))]).is_err());
     }
 }

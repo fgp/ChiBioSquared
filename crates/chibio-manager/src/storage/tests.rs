@@ -331,6 +331,21 @@ fn sample_at(t_exp: f64, v: f64) -> Record {
     }
 }
 
+/// `device`'s file as the concatenated pages of `export_page`, `max_rows`
+/// rows per page, and the number of pages.
+fn paged(s: &ExperimentStore, folder: &str, device: &DeviceId, max_rows: usize) -> (String, String, usize) {
+    let (mut csv, mut cursor, mut pages) = (String::new(), None, 0);
+    loop {
+        let page = export::export_page(s, folder, device, cursor.as_ref(), max_rows).unwrap();
+        csv.push_str(&page.csv);
+        pages += 1;
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => return (page.file, csv, pages),
+        }
+    }
+}
+
 #[test]
 fn csv_export() {
     let t = tempfile::tempdir().unwrap();
@@ -402,6 +417,16 @@ fn csv_export() {
     let d3 = fs::read_to_string(dir.join("D3.csv")).unwrap();
     assert_eq!(d3.lines().count(), 1);
 
+    // Page by page (data.zip), any page size: the same files.
+    for (device, file) in [("D1", "Reactor-A.csv"), ("D2", "Reactor-A-D2.csv"), ("D3", "D3.csv")] {
+        let whole = fs::read_to_string(dir.join(file)).unwrap();
+        for max_rows in [1, 2, 3, 100] {
+            let (name, csv, _) = paged(&s, &e.folder, &dev(device), max_rows);
+            assert_eq!((name.as_str(), csv.as_str()), (file, whole.as_str()), "{device}, {max_rows} rows a page");
+        }
+    }
+    assert!(export::export_page(&s, &e.folder, &dev("D9"), None, 10).is_err());
+
     // Unknown device and missing experiment are errors.
     assert!(export_csv(&s, &ExportRequest { experiment: None, devices: Some(vec![dev("D9")]) }).is_err());
     s.end_experiment(&e.folder, T0).unwrap();
@@ -443,10 +468,27 @@ fn csv_export_fills_forward_until_a_removal() {
         .collect();
     let want = [("1", "10"), ("2", "10"), ("3", ""), ("4", "40")];
     assert_eq!(cells, want.map(|(a, b)| (a.to_string(), b.to_string())), "{csv}");
+    // In pages, the removal on a page boundary or inside a page.
+    for max_rows in 1..=5 {
+        let (_, paged_csv, pages) = paged(&s, &e.folder, &dev("D1"), max_rows);
+        assert_eq!(paged_csv, csv, "{max_rows} rows a page");
+        assert_eq!(pages, 4usize.div_ceil(max_rows), "no empty last page with {max_rows} rows a page");
+    }
     // A filtered records query reads the row with the removal too.
     let filter = chibio_api::control::RecordFilter { kinds: vec!["sample".into()], ..Default::default() };
     let recs = super::db::DbReader::open(&s.db_path(&e.folder)).unwrap().query_records(&dev("D1"), 0, None, &filter, 100).unwrap();
     assert_eq!(recs.len(), 4);
+    // The first page fixes the rows: one written later is not in the file.
+    let first = export::export_page(&s, &e.folder, &dev("D1"), None, 2).unwrap();
+    write_dev(&s, &e.folder, &dev("D1"), vec![row(5.0, &[("a.z", 5.0)])]);
+    let mut rest = String::new();
+    let mut cursor = first.next.clone();
+    while let Some(c) = cursor {
+        let page = export::export_page(&s, &e.folder, &dev("D1"), Some(&c), 2).unwrap();
+        rest.push_str(&page.csv);
+        cursor = page.next;
+    }
+    assert_eq!(first.csv + rest.as_str(), csv);
 }
 
 #[test]

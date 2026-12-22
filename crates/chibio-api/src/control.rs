@@ -1071,6 +1071,35 @@ pub struct ExportResult {
     pub rows: u64,
 }
 
+/// Where the next page of a device's CSV export ([`ExportPage`]) starts:
+/// the rows after `after`, up to `last_seq`, with `columns` and the values
+/// filled forward so far. Pass it back unchanged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportCursor {
+    /// The first page's last committed row: no page includes a later one.
+    pub last_seq: u64,
+    /// The last row sent.
+    pub after: u64,
+    /// The variable columns (after the fixed ones), fixed by the first page.
+    pub columns: Vec<String>,
+    /// Each variable's last value up to `after` (filled forward), as its
+    /// CSV cell text (exact, unlike a float through JSON).
+    pub last: BTreeMap<String, String>,
+}
+
+/// One page of a device's CSV export (the manager's `export_page`): the
+/// CSV text of a bounded number of rows (the first page starts with the
+/// header line); `next` is `None` on the last page. Concatenated, the pages
+/// are the file the manager's `export` writes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportPage {
+    /// The file name, `<label>.csv`, as `export` names it.
+    pub file: String,
+    pub csv: String,
+    pub rows: u64,
+    pub next: Option<ExportCursor>,
+}
+
 // ---------------------------------------------------------------------------
 // ControlService
 // ---------------------------------------------------------------------------
