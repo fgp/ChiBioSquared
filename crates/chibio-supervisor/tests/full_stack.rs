@@ -85,6 +85,14 @@ on(every(1.0), "run");
 fn run(info) { while spin.running { } }
 "#;
 
+/// Owns the heater and the stirrer and switches both on (the simulator's
+/// heater: no hardware here).
+const HEATSTIR: &str = r#"
+own(["heater", "stir"]);
+on(every(1.0), "on_");
+fn on_(info) { hw.heater.duty = 0.4; hw.stir.level = 0.5; }
+"#;
+
 /// On the device (no cargo, no build tree) `CHIBIO_BIN_DIR` (as in the testkit) names the
 /// directory of the deployed binaries and `CHIBIO_SCRIPT_DIR` the
 /// repository's `scripts`; nothing is built then.
@@ -159,6 +167,7 @@ fn make_library(dir: &Path) {
     std::fs::write(dir.join("test/thermostat.rhai"), THERMOSTAT_STUB).unwrap();
     std::fs::write(dir.join("test/probe.rhai"), PROBE).unwrap();
     std::fs::write(dir.join("test/spin.rhai"), SPIN).unwrap();
+    std::fs::write(dir.join("test/heatstir.rhai"), HEATSTIR).unwrap();
 }
 
 fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
@@ -916,6 +925,56 @@ fn a_restart_leaves_no_unmarked_gap_in_the_records() {
     wait_for("M0 runs after the clean restart", Duration::from_secs(60), || running(&r0).then_some(()));
     probe_advances(&r0, 2, "M0's probe after the clean restart");
     check(&st, "after a clean restart", 2);
+    st.stop();
+}
+
+/// The end with a slow HAL (50 ms per operation): the outputs the stop
+/// released reach the datalogger after the stop returned, and the end
+/// waits for them (the stop report), so the ended experiment stores them
+/// as 0; nothing arrives for the closed experiment (no foreign-id
+/// warning) and the end did not time out waiting.
+#[test]
+fn the_end_stores_the_outputs_released_with_a_slow_hal() {
+    let mut st = Stack::new();
+    st.set_ntp(true);
+    st.start();
+    let l = st.reactors_up();
+    let m0 = l[0].device_id.clone();
+    let r0 = st.reactor(&m0);
+    st.control_long()
+        .create_experiment(CreateExperiment {
+            name: "slow end".into(),
+            confirm_time: None,
+            default_config: None,
+            members: vec![MemberSpec {
+                device: m0.clone(),
+                scripts: vec![ScriptSpec { name: "heatstir".into(), path: "test/heatstir.rhai".into() }],
+            }],
+        })
+        .unwrap();
+    wait_for("M0 runs", Duration::from_secs(30), || running(&r0).then_some(()));
+    r0.activate_script("heatstir").unwrap();
+    wait_for("the outputs on", Duration::from_secs(20), || {
+        (var(&r0, "hw.heater.duty") == Some(PlainValue::Float(0.4))).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    use chibio_api::fault::{FaultKind, FaultSpec, FaultTarget};
+    use chibio_api::hal::HalAdmin;
+    let slow = FaultKind::Slow { delay: Duration::from_millis(50) };
+    st.hal().fault_inject(FaultSpec::new(FaultTarget::Device { device: m0.clone() }, slow)).unwrap();
+    let ended = st.control_long().end_experiment().unwrap();
+    let state = chibio_store_read::DbReader::open(Path::new(&ended.db_path)).unwrap().state(&m0).unwrap();
+    let stored = |k: &str| state.iter().find(|e| e.key == k).and_then(|e| e.value.clone());
+    assert_eq!(stored("var/hw.heater.duty"), Some(PlainValue::Float(0.0)));
+    assert_eq!(stored("var/hw.stir.level"), Some(PlainValue::Float(0.0)));
+    std::thread::sleep(Duration::from_secs(2));
+    let logs: String = std::fs::read_dir(&st.log_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(!logs.contains("relayed, not stored"), "a foreign-id warning");
+    assert!(!logs.contains("they may not be stored"), "the end's wait timed out");
     st.stop();
 }
 
