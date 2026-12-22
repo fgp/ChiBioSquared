@@ -67,8 +67,8 @@ pub enum Writer<'a> {
     /// Manual control (`ReactorControl::manual_set`) by a session: raw
     /// variables only; takes unowned namespaces for the session.
     Manual(&'a ManualSession),
-    /// The runtime itself (adapters, sampler, calibration action, checkpoint
-    /// restore): may write anything, still validating type and range.
+    /// The runtime itself (adapters, measurements, calibration action, the
+    /// resume's restore): may write anything, still validating type and range.
     Runtime,
 }
 

@@ -86,7 +86,7 @@ pub mod prio {
     /// `sup-presence`, `sup-r<n>-<device>`).
     pub const SUPERVISOR: Sched = Sched::Fifo(35);
     /// A reactor: `cq-dispatch`, `cq-dispatch-ext`, `adapters`,
-    /// `coordinator`, the lanes but `lifecycle`, `script-completions`,
+    /// the lanes but `lifecycle`, `script-completions`,
     /// `script-monitor`, `measure:<script>`, `shutdown`, `release` and the scripts' `script:<name>` threads.
     pub const REACTOR: Sched = Sched::Fifo(30);
     /// The supervisor's starvation canary (`sup-canary`): just below the

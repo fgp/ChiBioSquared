@@ -708,8 +708,7 @@ impl EventRecord {
     }
 }
 
-/// The `data` of a `records_lost` event (source [`SOURCE_REACTOR`]
-/// or [`SOURCE_DATALOGGER`]): how many were lost, if known, the time
+/// The `data` of a `records_lost` event (source [`SOURCE_DATALOGGER`]): how many were lost, if known, the time
 /// range, if known, and the range of `seq` numbers that were given to
 /// lost records (a gap in the device's numbers), if any.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
