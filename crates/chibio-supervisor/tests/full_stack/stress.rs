@@ -50,6 +50,27 @@
 //! `#[ignore]`d: real time, minutes per experiment. `STRESS_SECS` (default
 //! 600: experiments are started until then), `STRESS_STEPS` (faults per
 //! experiment, default 6), `STRESS_SEED` (default: the time).
+//!
+//! **On the device** (`CHIBIO_STACK_BACKEND=real`, `CHIBIO_STACK_REACTORS`
+//! = the number of connected reactors, `CHIBIO_BIN_DIR`, `CHIBIO_SCRIPT_DIR`;
+//! the deploy-and-run-on-device skill applies): every connected reactor is
+//! a member (the first at the create, the others added one by one, each
+//! with a fault). The scripts are the std thermostat (its target set before
+//! it is switched on: `STRESS_TARGET`, at most 30 °C, and 10 °C, below the
+//! ambient temperature, on the slots in `STRESS_COLD_SLOTS`, default `M7`:
+//! no heating there), a copy of the std chemostat without its pumps (it
+//! stirs at 0.5 and emits the conditions `od`, the stirring monitor and the
+//! fluorescence measure on), the std `od` (uncalibrated: it measures), the
+//! stirring monitor and the fluorescence, and the test's own. The HAL has
+//! no fault injection there: a hung thread is emulated with `strace`
+//! (`delay_enter` on every syscall of one thread of a reactor or of the
+//! HAL). The HAL's faults are short and rare: a HAL stopped longer than
+//! about 2 s or killed lets the hardware watchdog cut the reactors' power.
+//! A safety thread reads the temperatures and the heaters from the HAL
+//! every 5 s and stops the stack (`SIGTERM` to the supervisor: all off) if
+//! a culture is warmer than 33.5 °C, a cold reactor heats, or a heater is
+//! locked; the outputs and temperatures are also checked against the live
+//! view after every step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +111,19 @@ fn tick(info) { state.n += 1; probe2.n = state.n; }
 
 fn scripts() -> Vec<ScriptSpec> {
     let spec = |n: &str, path: &str| ScriptSpec { name: n.into(), path: path.into() };
+    if real_backend() {
+        return vec![
+            spec("thermostat", "std/thermostat.rhai"),
+            spec("chemostat", "test/chemostat.rhai"),
+            spec("od", "std/od.rhai"),
+            spec("stirring_monitor", "std/stirring_monitor.rhai"),
+            spec("fluorescence", "std/fluorescence.rhai"),
+            spec("probe", "test/probe.rhai"),
+            spec("noisy", "test/noisy.rhai"),
+            spec("writer", "test/writer.rhai"),
+            spec("spin", "test/spin.rhai"),
+        ];
+    }
     vec![
         spec("thermostat", "test/thermostat.rhai"),
         spec("chemostat", "std/chemostat.rhai"),
@@ -103,7 +137,43 @@ fn scripts() -> Vec<ScriptSpec> {
 }
 
 /// The scripts the test switches on, in the order their `needs` allow.
-const ACTIVE: [&str; 7] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin"];
+const ACTIVE_SIM: [&str; 7] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin"];
+const ACTIVE_REAL: [&str; 8] = ["thermostat", "chemostat", "od", "stirring_monitor", "fluorescence", "probe", "noisy", "spin"];
+
+fn active() -> &'static [&'static str] {
+    if real_backend() { &ACTIVE_REAL } else { &ACTIVE_SIM }
+}
+
+/// The std chemostat without its pumps, for the device (its tubing is not
+/// connected): it owns only the stirrer, stirs at 0.5 (the test level) and
+/// goes on stirring where the std one would pump. Made from the std script
+/// so that its cycle (and the conditions the measuring scripts wait for)
+/// stays the std one.
+fn chemostat_without_pumps(std: &str) -> String {
+    let mut s = std.to_string();
+    let mut rep = |old: &str, new: &str| {
+        assert_eq!(s.matches(old).count(), 1, "std/chemostat.rhai changed: {old:?}");
+        s = s.replace(old, new);
+    };
+    rep(r#"own(["stir", "pump1", "pump2"]);"#, r#"own(["stir"]);"#);
+    rep(
+        r#"declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.9, min: 0.0, max: 1.0,"#,
+        r#"declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.5, min: 0.0, max: 0.5,"#,
+    );
+    rep(
+        r#"    if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
+    if medium > 0.0 { pump_run("pump1", run_time(medium)); }"#,
+        "    stir();   // the device test: no pumps",
+    );
+    assert!(!s.contains("pump_run"), "a pump left in the test chemostat");
+    s
+}
+
+/// The thermostat's target on the device: `STRESS_TARGET` (default and at
+/// most 30 °C), on the cold slots 10 °C (below the ambient temperature).
+const COLD_TARGET: f64 = 10.0;
+/// The safety thread stops the stack above this culture temperature.
+const MAX_IR: f64 = 33.5;
 
 /// The datalogger's warning for an item of another experiment than the
 /// open one (or of one while none is open).
@@ -250,7 +320,13 @@ impl Log {
 /// The live views of a subscription's snapshot: per device (`None`: the
 /// system), key → value; nulls left out.
 fn dl_view(st: &Stack) -> Option<BTreeMap<Option<DeviceId>, BTreeMap<String, PlainValue>>> {
-    let mut l = dl::DataloggerListen::connect(dl::ext_socket_path(st.sock.path()), "stress", ListenRequest::default()).ok()?;
+    dl_view_of(st, None)
+}
+
+/// [`dl_view`] of `devices` only (`None`: all).
+fn dl_view_of(st: &Stack, devices: Option<Vec<DeviceId>>) -> Option<BTreeMap<Option<DeviceId>, BTreeMap<String, PlainValue>>> {
+    let req = ListenRequest { devices, ..ListenRequest::default() };
+    let mut l = dl::DataloggerListen::connect(dl::ext_socket_path(st.sock.path()), "stress", req).ok()?;
     let mut m: BTreeMap<Option<DeviceId>, BTreeMap<String, PlainValue>> = BTreeMap::new();
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
@@ -370,11 +446,60 @@ struct Stress {
     dl_pid: Option<u32>,
     /// The logs' lengths at the last check.
     marks: BTreeMap<PathBuf, usize>,
+    /// On the device (`--backend real`).
+    real: bool,
+    /// The thermostat's target per device (on the device).
+    targets: BTreeMap<DeviceId, f64>,
 }
 
 impl Stress {
     fn rx(&self, d: &DeviceId) -> Rx {
         self.st.reactor(d)
+    }
+
+    /// On the device: the thermostat's target is the test's (a resume
+    /// restores it as stored) before the thermostat is switched on again.
+    fn check_target(&self, r: &Rx, d: &DeviceId) {
+        if !self.real {
+            return;
+        }
+        let want = self.targets[d];
+        let got = wait_for("thermostat.target in the live view", Duration::from_secs(60), || var(r, "thermostat.target").and_then(|v| v.to_json().as_f64()));
+        assert!(got <= want, "{d}: thermostat.target is {got}, the test set {want}: stopping");
+    }
+
+    /// A hung thread on the device: every syscall of thread `name` (a
+    /// prefix of its `comm`) of `pid` delayed by `delay` (`strace`
+    /// `delay_enter`), for `len`.
+    fn hang_thread(&mut self, pid: u32, name: &str, delay: Duration, len: Duration) -> String {
+        let tids: Vec<(i32, String)> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let tid: i32 = e.file_name().to_str()?.parse().ok()?;
+                let comm = std::fs::read_to_string(e.path().join("comm")).ok()?.trim_end().to_string();
+                comm.starts_with(name).then_some((tid, comm))
+            })
+            .collect();
+        let Some((tid, comm)) = tids.first().cloned() else { return format!("no thread {name} in {pid}") };
+        let child = std::process::Command::new("strace")
+            .args(["-qq", "-o", "/dev/null", "-p", &tid.to_string(), "-e", "trace=all", "-e"])
+            .arg(format!("inject=all:delay_enter={}", delay.as_micros()))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return "strace not started".into() };
+        std::thread::sleep(len);
+        sigterm_pid(child.id());
+        let t0 = Instant::now();
+        while child.try_wait().ok().flatten().is_none() {
+            if t0.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        format!("thread {comm} hung ({delay:?} per syscall) {len:?}")
     }
 
     fn sample_rss(&mut self) {
@@ -419,8 +544,12 @@ impl Stress {
             });
             // The scripts the test switched on, on again (a resume after a
             // kill restores the active set as last committed).
-            for n in ACTIVE {
-                if script_status(&r, n).is_some_and(|s| matches!(s.state, ScriptState::Inactive)) {
+            let lv = live(&r).unwrap_or_default();
+            for &n in active() {
+                if script_status_in(&lv, n).is_some_and(|s| matches!(s.state, ScriptState::Inactive)) {
+                    if n == "thermostat" {
+                        self.check_target(&r, &d);
+                    }
                     let _ = r.activate_script(n);
                 }
             }
@@ -428,7 +557,7 @@ impl Stress {
             let _ = r.set_value("var/spin.running", PlainValue::Bool(false));
             wait_for(&format!("{what}: {d}'s scripts on, none stalled"), Duration::from_secs(60), || {
                 let live = live(&r)?;
-                let on = ACTIVE.iter().all(|n| script_status(&r, n).is_some_and(|s| !matches!(s.state, ScriptState::Inactive | ScriptState::Loaded)));
+                let on = active().iter().all(|n| script_status_in(&live, n).is_some_and(|s| !matches!(s.state, ScriptState::Inactive | ScriptState::Loaded)));
                 let stalled = live.keys().any(|k| k.starts_with("status/stalled/"));
                 (on && !stalled).then_some(())
             });
@@ -540,7 +669,26 @@ impl Stress {
                     _ => 0.0,
                 };
                 last = format!("not the experiment's: {foreign:?}; stir live {live_level}, HAL {hal_level}");
-                let ok = foreign.is_empty() && (live_level - hal_level).abs() < 1e-9;
+                let mut ok = foreign.is_empty() && (live_level - hal_level).abs() < 1e-9;
+                if self.real {
+                    // The heater's duty as the HAL has it (the thermostat
+                    // changes it every 30 s: until they agree); the
+                    // temperatures sane.
+                    let num = |k: &str| entries.iter().find(|x| x.key == k).and_then(|x| x.value.as_ref()).and_then(|v| v.to_json().as_f64());
+                    let live_duty = num("var/hw.heater.duty").unwrap_or(0.0);
+                    let hal_duty = hal
+                        .device(d)
+                        .info()
+                        .ok()
+                        .and_then(|i| i.outputs.iter().find(|o| o.output == chibio_api::ids::Output::Heat).map(|o| o.level))
+                        .unwrap_or(0.0);
+                    let ir = num("var/hw.temp.ir");
+                    let target = self.targets[d];
+                    last = format!("{last}; heater live {live_duty}, HAL {hal_duty}; IR {ir:?}, target {target}");
+                    assert!(ir.is_none_or(|t| t < MAX_IR), "{what}: {d}: {last}");
+                    assert!(target > COLD_TARGET || hal_duty == 0.0, "{what}: {d} heats with a target below the ambient: {last}");
+                    ok = ok && (live_duty - hal_duty).abs() < 1e-9 && ir.is_some_and(|t| t > 5.0);
+                }
                 if !ok {
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -557,7 +705,8 @@ impl Stress {
         for d in &e.members {
             let mut last = String::new();
             let ok = (0..8).any(|_| {
-                let (Some(a), Some(m), Some(b)) = (dl_view(&self.st), manager_view_of(&self.st, d), dl_view(&self.st)) else {
+                let only = || dl_view_of(&self.st, Some(vec![d.clone()]));
+                let (Some(a), Some(m), Some(b)) = (only(), manager_view_of(&self.st, d), only()) else {
                     last = "a view unavailable".into();
                     return false;
                 };
@@ -701,7 +850,10 @@ impl Stress {
         let dlp = self.st.datalogger_pid();
         let mp = self.st.manager_pid();
         let rp = target.and_then(|d| reactor_pid(&self.st, d));
-        let len = self.rng.secs(1.0, 12.0);
+        // On the device the HAL is killed rarely, and stopped mostly for less
+        // than the hardware watchdog's ~2 s (longer: the reactors lose power).
+        let kind = if self.real && kind == 11 && self.rng.below(3) != 0 { 10 } else { kind };
+        let len = if self.real && kind == 10 { self.hal_stop_len() } else { self.rng.secs(1.0, 12.0) };
         let db = db.map(Path::to_path_buf);
         let hp = self.st.hal_pid();
         let what = match kind {
@@ -774,6 +926,13 @@ impl Stress {
             (from, to)
         });
         (what, h)
+    }
+
+    /// How long the HAL is stopped on the device: mostly below the
+    /// hardware watchdog's ~2 s, now and then longer (the reactors lose
+    /// power, the HAL re-initialises them).
+    fn hal_stop_len(&mut self) -> Duration {
+        if self.rng.below(4) == 0 { self.rng.secs(2.0, 6.0) } else { self.rng.secs(0.3, 1.5) }
     }
 
     fn note_fault(&mut self, what: &str, device: Option<&DeviceId>, from: i64, to: i64) {
@@ -868,7 +1027,20 @@ impl Stress {
     /// A member's first activation and value.
     fn converge_first(&mut self, e: &mut Exp, d: &DeviceId) {
         let r = self.rx(d);
-        for n in ACTIVE {
+        if self.real {
+            // The thermostat's target before it is switched on (it is
+            // durable once the live view shows it).
+            let t = self.targets[d];
+            wait_for("thermostat.target set", Duration::from_secs(60), || r.set_value("var/thermostat.target", PlainValue::Float(t)).ok());
+            wait_for("thermostat.target in the live view", Duration::from_secs(60), || {
+                (var(&r, "thermostat.target").and_then(|v| v.to_json().as_f64()) == Some(t)).then_some(())
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        for &n in active() {
+            if n == "thermostat" {
+                self.check_target(&r, d);
+            }
             wait_for("activated", Duration::from_secs(60), || r.activate_script(n).ok().or_else(|| {
                 // Already on (a resume after a fault).
                 script_status(&r, n).filter(|s| !matches!(s.state, ScriptState::Inactive)).map(|_| ())
@@ -878,9 +1050,8 @@ impl Stress {
         self.converge(e, "the join");
     }
 
-    /// M2 joins, a fault on the way.
-    fn add_member(&mut self, e: &mut Exp) {
-        let m2 = self.devices[1].clone();
+    /// The next device joins, a fault on the way.
+    fn add_member(&mut self, e: &mut Exp, m2: DeviceId) {
         let kind = self.rng.below(FAULT_KINDS + 3);
         let fault = (kind < FAULT_KINDS).then(|| {
             let at = self.rng.secs(0.0, 4.0);
@@ -895,12 +1066,12 @@ impl Stress {
         });
         if let Some((what, h)) = fault {
             let (from, to) = h.join().unwrap();
-            eprintln!("[stress] add M2 with {what}: {r:?}");
+            eprintln!("[stress] add {m2} with {what}: {r:?}");
             self.note_fault(&format!("{what} at add"), Some(&m2), from, to);
         }
         e.members.push(m2.clone());
         let rx = self.rx(&m2);
-        wait_for("M2 runs", Duration::from_secs(240), || {
+        wait_for("the added member runs", Duration::from_secs(240), || {
             let l = rx.lifecycle_state().ok()?;
             (l.phase == LifecyclePhase::Running && l.experiment.as_deref() == Some(e.folder.as_str())).then_some(())
         });
@@ -1007,6 +1178,10 @@ impl Stress {
                 self.log.count("manual expiry");
                 "manual expiry".into()
             }
+            8 if self.real && self.rng.below(3) != 0 => {
+                let len = self.hal_stop_len();
+                self.signal(Proc::Hal, Sig::Stop(len))
+            }
             8 => {
                 if let Some(p) = self.st.hal_pid() {
                     sigkill(p);
@@ -1035,8 +1210,33 @@ impl Stress {
                 self.signal(Proc::Reactor(d.clone()), Sig::Stop(len))
             }
             16 => {
-                let len = self.rng.secs(1.0, 12.0);
+                let len = if self.real { self.hal_stop_len() } else { self.rng.secs(1.0, 12.0) };
                 self.signal(Proc::Hal, Sig::Stop(len))
+            }
+            17 if self.real => {
+                // A hung thread (the real HAL has no fault injection): a
+                // reactor's thread, or the HAL's thread of the device.
+                let len = self.rng.secs(2.0, 15.0);
+                let delay = self.rng.secs(0.05, 0.8);
+                let reactor_threads = ["adapters", "script:", "cq-lane-api", "cq-lane-lifecyc", "cq-lane-measure", "script-monitor", "cq-dispatch"];
+                let from = wall_ms();
+                let what = if self.rng.below(4) == 0 {
+                    let slot = self.st.hal().devices().ok().and_then(|l| l.into_iter().find(|x| x.device_id == d)).map(|x| x.slot);
+                    match (self.st.hal_pid(), slot) {
+                        (Some(p), Some(slot)) => self.hang_thread(p, &format!("hal-exec-{slot}"), delay, len),
+                        _ => "no HAL".into(),
+                    }
+                } else {
+                    let t = *self.rng.pick(&reactor_threads);
+                    match reactor_pid(&self.st, &d) {
+                        Some(p) => self.hang_thread(p, t, delay, len),
+                        None => "no reactor".into(),
+                    }
+                };
+                // Steps (and the history rows of the scripts) may be late,
+                // and a script stuck long enough gets its process restarted.
+                self.log.window(&format!("reactor thread {what}"), Some(&d), from - 2000, 0, true);
+                what
             }
             17 => {
                 // A slow HAL for the device: the adapters thread's calls
@@ -1272,7 +1472,7 @@ impl Stress {
                         assert!(e.x_set.contains(x), "{d}: writer.x {x} was never set");
                     }
                     let temps: Vec<_> = values.iter().filter(|(k, _)| k.starts_with("hw.temp.")).collect();
-                    assert!(temps.is_empty(), "{d}: a temperature recorded that was never measured: {temps:?} (seq {})", r.seq);
+                    assert!(self.real || temps.is_empty(), "{d}: a temperature recorded that was never measured: {temps:?} (seq {})", r.seq);
                 }
             }
             // The clears were the live view's only: the stored state keeps
@@ -1353,6 +1553,51 @@ impl Stress {
     }
 }
 
+/// On the device: every 5 s the HAL's temperatures and heaters. A culture
+/// warmer than [`MAX_IR`], a heating reactor whose target is below the
+/// ambient temperature, or a locked heater stop the stack (`SIGTERM` to the
+/// supervisor: the HAL switches everything off) and the test.
+fn safety_thread(st: &Stack, targets: BTreeMap<DeviceId, f64>) {
+    use chibio_api::hal::Controller as _;
+    let hal = st.hal();
+    let sup = st.sup_pid();
+    std::thread::spawn(move || {
+        let stop = |why: String| -> ! {
+            eprintln!("[stress] SAFETY: {why}: stopping the stack");
+            sigterm_pid(sup);
+            let t0 = Instant::now();
+            while !gone(sup) && t0.elapsed() < Duration::from_secs(90) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !gone(sup) {
+                eprintln!("[stress] SAFETY: the supervisor did not stop: SIGKILL (the watchdog cuts the power)");
+                sigkill(sup);
+            }
+            std::process::exit(3);
+        };
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            for (d, target) in &targets {
+                let r = hal.reactor(d);
+                if let Ok(t) = r.read_temperatures() {
+                    if t.ir.is_some_and(|ir| ir > MAX_IR) {
+                        stop(format!("{d}: IR {:?} degC", t.ir));
+                    }
+                }
+                if let Ok(i) = r.info() {
+                    if let Some(l) = &i.heater_lock {
+                        stop(format!("{d}: heater locked: {l:?}"));
+                    }
+                    let duty = i.outputs.iter().find(|o| o.output == chibio_api::ids::Output::Heat).map_or(0.0, |o| o.level);
+                    if *target <= COLD_TARGET && duty > 0.0 {
+                        stop(format!("{d}: heats ({duty}) with its target {target} below the ambient"));
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "stress on the full stack, by hand (minutes)"]
 fn stress_whole_experiments_with_faults_in_every_phase() {
@@ -1364,11 +1609,30 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     std::fs::write(st.library.join("test/noisy.rhai"), NOISY).unwrap();
     std::fs::write(st.library.join("test/writer.rhai"), WRITER).unwrap();
     std::fs::write(st.library.join("test/probe2.rhai"), PROBE2).unwrap();
+    let real = real_backend();
+    if real {
+        let std = std::fs::read_to_string(st.library.join("std/chemostat.rhai")).unwrap();
+        std::fs::write(st.library.join("test/chemostat.rhai"), chemostat_without_pumps(&std)).unwrap();
+    }
     st.set_ntp(true);
     st.start();
     let l = st.reactors_up();
-    let devices = vec![l[0].device_id.clone(), l[1].device_id.clone()];
-    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None, marks: BTreeMap::new() };
+    let devices: Vec<DeviceId> = l.iter().map(|u| u.device_id.clone()).collect();
+    let mut targets = BTreeMap::new();
+    if real {
+        let target = std::env::var("STRESS_TARGET").ok().and_then(|t| t.parse().ok()).unwrap_or(30.0_f64);
+        assert!(target <= 30.0, "STRESS_TARGET {target} above 30 degC");
+        let cold = std::env::var("STRESS_COLD_SLOTS").unwrap_or_else(|_| "M7".into());
+        let slots = st.hal().devices().unwrap();
+        for d in &devices {
+            let slot = slots.iter().find(|x| &x.device_id == d).map(|x| x.slot).map(|s| s.to_string()).unwrap_or_default();
+            let t = if cold.split(',').any(|c| c == slot) { COLD_TARGET } else { target };
+            eprintln!("[stress] {d} in {slot}: thermostat target {t}");
+            targets.insert(d.clone(), t);
+        }
+        safety_thread(&st, targets.clone());
+    }
+    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None, marks: BTreeMap::new(), real, targets };
     s.dl_pid = s.st.datalogger_pid();
     let t0 = Instant::now();
     let mut i = 0;
@@ -1376,7 +1640,9 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         i += 1;
         let tx = Instant::now();
         let mut e = s.create(i);
-        s.add_member(&mut e);
+        for d in s.devices.clone().into_iter().skip(1) {
+            s.add_member(&mut e, d);
+        }
         for k in 0..steps {
             s.step(&mut e, k);
         }

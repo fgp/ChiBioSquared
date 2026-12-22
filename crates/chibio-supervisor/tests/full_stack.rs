@@ -98,6 +98,23 @@ fn on_(info) { hw.heater.duty = 0.4; hw.stir.level = 0.5; }
 /// repository's `scripts`; nothing is built then.
 const ENV_BIN_DIR: &str = "CHIBIO_BIN_DIR";
 const ENV_SCRIPT_DIR: &str = "CHIBIO_SCRIPT_DIR";
+/// `real`: the stack runs on `--backend real` (on the device, with its
+/// reactors; only the stress test is meant for that), else on the simulator.
+const ENV_BACKEND: &str = "CHIBIO_STACK_BACKEND";
+/// The number of reactors the stack has (default 2, the simulator's).
+const ENV_REACTORS: &str = "CHIBIO_STACK_REACTORS";
+/// Set: the temporary directory (data, logs) is kept, for the analysis of a
+/// failed run.
+const ENV_KEEP: &str = "CHIBIO_STACK_KEEP";
+
+/// The stack runs on the real hardware.
+fn real_backend() -> bool {
+    std::env::var(ENV_BACKEND).is_ok_and(|b| b == "real")
+}
+
+fn reactor_count() -> usize {
+    std::env::var(ENV_REACTORS).ok().and_then(|n| n.parse().ok()).unwrap_or(2)
+}
 
 fn bin_dir() -> PathBuf {
     if let Some(d) = std::env::var_os(ENV_BIN_DIR) {
@@ -224,7 +241,10 @@ struct Stack {
 impl Stack {
     fn new() -> Stack {
         build_children();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("cbstack").disable_cleanup(std::env::var_os(ENV_KEEP).is_some()).tempdir().unwrap();
+        if std::env::var_os(ENV_KEEP).is_some() {
+            eprintln!("[stack] data and logs in {}", tmp.path().display());
+        }
         // Unix socket paths are short: use /tmp directly.
         let sock = tempfile::Builder::new()
             .prefix("cbfs")
@@ -263,15 +283,13 @@ impl Stack {
         let log =
             std::fs::File::create(self.log_dir.join(format!("supervisor-{}.log", self.starts)))
                 .unwrap();
+        let backend: &[&str] = if real_backend() {
+            &["--backend", "real"]
+        } else {
+            &["--backend", "sim", "--sim-reactors", "M0,M2", "--sim-seed", "5"]
+        };
         let child = Command::new(bin_dir().join("chibio-supervisor"))
-            .args([
-                "--backend",
-                "sim",
-                "--sim-reactors",
-                "M0,M2",
-                "--sim-seed",
-                "5",
-            ])
+            .args(backend)
             .arg("--socket-dir")
             .arg(self.sock.path())
             .arg("--data-dir")
@@ -380,11 +398,13 @@ impl Stack {
         self.control().with_deadline(Duration::from_secs(120))
     }
 
-    /// Both reactors with a running process that answers; returns them by
-    /// slot. (The supervisor has no `list_reactors` any more: the HAL's
-    /// devices, the reactors' lock files and their `status`.)
+    /// Every reactor (2, or `CHIBIO_STACK_REACTORS`) with a running process
+    /// that answers; returns them by slot. (The supervisor has no
+    /// `list_reactors` any more: the HAL's devices, the reactors' lock files
+    /// and their `status`.)
     fn reactors_up(&self) -> Vec<Up> {
-        wait_for("2 running reactor processes", Duration::from_secs(60), || {
+        let n = reactor_count();
+        wait_for(&format!("{n} running reactor processes"), Duration::from_secs(120), || {
             let mut d = self.hal().devices().ok()?;
             d.sort_by_key(|d| d.slot);
             let l: Vec<Up> = d
@@ -395,7 +415,7 @@ impl Stack {
                     Some(Up { device_id: d.device_id.clone(), pid })
                 })
                 .collect();
-            (l.len() == 2).then_some(l)
+            (l.len() == n).then_some(l)
         })
     }
 
@@ -581,7 +601,12 @@ fn running(r: &Rx) -> bool {
 
 /// A script's `status/script/<name>` key from the reactor's live keys.
 fn script_status(r: &Rx, name: &str) -> Option<chibio_api::control::ScriptStatus> {
-    let mut j = live(r)?.get(&format!("status/script/{name}"))?.to_json();
+    script_status_in(&live(r)?, name)
+}
+
+/// A script's `status/script/<name>` key from live keys read before.
+fn script_status_in(live: &std::collections::BTreeMap<String, PlainValue>, name: &str) -> Option<chibio_api::control::ScriptStatus> {
+    let mut j = live.get(&format!("status/script/{name}"))?.to_json();
     let m = j.as_object_mut()?;
     m.entry("timers").or_insert(serde_json::Value::Array(Vec::new()));
     m.entry("last_run").or_insert(serde_json::Value::Null);
