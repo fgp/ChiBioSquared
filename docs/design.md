@@ -1416,10 +1416,12 @@ central sweep, and it never waits.
   status) go together; the lanes at the end of each call that made
   events; the monitor when a stall starts or ends.
 * **A full socket** (`EAGAIN`, 32 KiB send buffer): the rest stays, and
-  the sink's retry timer tries again after a back-off: 32 ms after the
-  first `EAGAIN`, doubled on every further one (a retry that got only part
-  out counts as a further one), at most 4 s; back to 32 ms once a send got
-  everything out.
+  the sink's retry timer tries again after a back-off: 32 ms after a try
+  that got something out before its `EAGAIN` (the first try, or a retry
+  that got part of the rest out), doubled after a retry that sent nothing,
+  at most 4 s. A sink whose reader keeps reading so drains a large backlog
+  in 32 ms steps; one whose reader stalls waits up to 4 s between tries.
+  Once a send got everything out, the next `EAGAIN` starts at 32 ms.
 * **No connection** (the datalogger gone, a connect failed): the sink
   waits 1 s, then tries to connect once a second. After a connect it
   sends the hello, **every key it holds** (what it sent, overlaid with the
@@ -3032,7 +3034,7 @@ configuration are the defaults unless noted.
 | `manual_session_ttl` | 10 s | `ReactorConfig` | dead-man switch |
 | `CHECKPOINT_DELAY` | 1 s | `chibio-control/src/reactor/mod.rs` | the adapters thread checkpoints at most this often |
 | `IN_HANDLER_AFTER` | 100 ms | `chibio-control/src/runtime/outlet.rs` | a run this long shows as `in_handler` |
-| `RETRY_INTERVAL` / `BACKOFF_FIRST` / `BACKOFF_MAX` | 1 s / 32 ms / 4 s | `chibio-cq/src/services/datalogger/sink.rs` | a data sink's reconnect; its back-off after `EAGAIN`, doubled per further one |
+| `RETRY_INTERVAL` / `BACKOFF_FIRST` / `BACKOFF_MAX` | 1 s / 32 ms / 4 s | `chibio-cq/src/services/datalogger/sink.rs` | a data sink's reconnect; its back-off after `EAGAIN` (32 ms after a try that got something out, doubled after one that sent nothing) |
 | `DATA_SINK_BUFFER` | 32 KiB | `chibio-cq/src/sock.rs` | a data sink's socket send buffer |
 | `MAX_UNSENT_EVENT_BYTES` / `MAX_HELD_BYTES` | 32 KiB / 4 MiB | `chibio-api/src/limits.rs` | events a data sink keeps while it cannot send / the datalogger's queue of items not yet committed |
 | `MAX_EVENT_TEXT` | 1 KiB | same | every free text (event texts, error texts, health texts), cut where it is made |
