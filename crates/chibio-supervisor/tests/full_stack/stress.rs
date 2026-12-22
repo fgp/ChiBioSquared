@@ -127,6 +127,14 @@ enum Sig {
 /// The kinds of [`Stress::fault_soon`].
 const FAULT_KINDS: u64 = 12;
 
+/// `pid` exited (no process, or a zombie not reaped yet).
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(s) => s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
+    }
+}
+
 /// SIGTERM to `pid`.
 fn sigterm_pid(pid: u32) {
     // SAFETY: kill(2) on a pid of this test's stack.
@@ -360,6 +368,8 @@ struct Stress {
     foreign: usize,
     /// The datalogger's process at the last check.
     dl_pid: Option<u32>,
+    /// The logs' lengths at the last check.
+    marks: BTreeMap<PathBuf, usize>,
 }
 
 impl Stress {
@@ -458,28 +468,33 @@ impl Stress {
         if n > self.foreign {
             assert!(pid != self.dl_pid, "{what}: {} foreign-id warnings during the run without a datalogger restart", n - self.foreign);
             eprintln!("[stress] {what}: {} foreign-id warnings after a datalogger restart", n - self.foreign);
-            self.print_foreign(self.foreign);
+            self.print_warnings_since(&self.marks.clone());
             *self.log.counts.entry("foreign-id warnings after a datalogger restart".into()).or_default() += (n - self.foreign) as u32;
         }
         self.foreign = n;
         self.dl_pid = pid;
+        self.marks = self.log_marks();
         self.sample_rss();
     }
 
-    /// The stack's log lines that explain foreign-id warnings (the
-    /// warnings and the manager's for a stop report not seen).
-    fn print_foreign(&self, skip: usize) {
-        let mut n = 0;
-        for e in std::fs::read_dir(&self.st.log_dir).into_iter().flatten().flatten() {
-            for l in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
-                if l.contains(FOREIGN) {
-                    n += 1;
-                    if n > skip {
-                        eprintln!("[stress]   {l}");
-                    }
-                } else if l.contains("they may not be stored") && n >= skip {
-                    eprintln!("[stress]   {l}");
-                }
+    /// The length of each of the stack's logs.
+    fn log_marks(&self) -> BTreeMap<PathBuf, usize> {
+        std::fs::read_dir(&self.st.log_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.path(), std::fs::metadata(e.path()).map(|m| m.len() as usize).unwrap_or(0)))
+            .collect()
+    }
+
+    /// The warnings and errors logged since `marks` (what explains a
+    /// foreign-id warning: a stop report not seen, a member unreachable).
+    fn print_warnings_since(&self, marks: &BTreeMap<PathBuf, usize>) {
+        for (path, _) in self.log_marks() {
+            let text = std::fs::read(&path).unwrap_or_default();
+            let from = marks.get(&path).copied().unwrap_or(0).min(text.len());
+            for l in String::from_utf8_lossy(&text[from..]).lines().filter(|l| l.contains(" WARN ") || l.contains(" ERROR ")).take(40) {
+                eprintln!("[stress]   {l}");
             }
         }
     }
@@ -733,7 +748,7 @@ impl Stress {
                     }
                 }
                 11 => hp.into_iter().for_each(sigkill),
-                _ => {
+                4 | 12.. => {
                     if let Some(db) = db {
                         let c = rusqlite::Connection::open(db).unwrap();
                         c.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -743,7 +758,20 @@ impl Stress {
                     }
                 }
             }
-            (from, wall_ms())
+            let to = wall_ms();
+            // A process killed or terminated: gone before the checks (they
+            // must not talk to it while it ends).
+            let killed = match kind {
+                1 | 5 => dlp,
+                2 | 7 => rp,
+                3 | 6 => mp,
+                11 => hp,
+                _ => None,
+            };
+            if let Some(p) = killed {
+                wait_for("the process gone", Duration::from_secs(60), || gone(p).then_some(()));
+            }
+            (from, to)
         });
         (what, h)
     }
@@ -1128,7 +1156,9 @@ impl Stress {
             self.fault_soon(at, kind, Some(&d), Some(&e.db.clone()))
         });
         let foreign = self.foreign_warnings();
+        let marks = self.log_marks();
         let mut r = self.st.control_long().end_experiment();
+        let fault_what = fault.as_ref().map(|(w, _)| w.clone()).unwrap_or_default();
         if let Some((what, h)) = fault {
             let (from, to) = h.join().unwrap();
             eprintln!("[stress] end with {what}: {:?}", r.as_ref().map(|_| ()));
@@ -1158,11 +1188,23 @@ impl Stress {
         let n = self.foreign_warnings();
         if n > foreign {
             eprintln!("[stress] end of {}: {} foreign-id warnings", e.folder, n - foreign);
-            self.print_foreign(foreign);
+            self.print_warnings_since(&marks);
+            // Explained: a fault on a process the data pass through, or
+            // the manager's word for a stop report not seen or a failed
+            // stop.
+            let logged = self.log_marks().keys().any(|p| {
+                let text = std::fs::read(p).unwrap_or_default();
+                let from = marks.get(p).copied().unwrap_or(0).min(text.len());
+                let new = String::from_utf8_lossy(&text[from..]).into_owned();
+                new.contains("they may not be stored") || new.contains("stop at the end failed")
+            });
+            let by_fault = ["datalogger", "reactor", "hal"].iter().any(|p| fault_what.starts_with(p));
+            assert!(logged || by_fault, "end of {}: foreign-id warnings without a reason (fault: {fault_what:?})", e.folder);
         }
         self.log.foreign_at_ends += n - foreign;
         self.foreign = n;
         self.dl_pid = self.st.datalogger_pid();
+        self.marks = self.log_marks();
     }
 
     fn check_end(&mut self, e: &Exp) {
@@ -1326,7 +1368,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     st.start();
     let l = st.reactors_up();
     let devices = vec![l[0].device_id.clone(), l[1].device_id.clone()];
-    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None };
+    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None, marks: BTreeMap::new() };
     s.dl_pid = s.st.datalogger_pid();
     let t0 = Instant::now();
     let mut i = 0;
