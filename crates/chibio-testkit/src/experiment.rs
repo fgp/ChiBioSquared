@@ -207,7 +207,10 @@ pub fn judge(r: usize, all: &[Sample], duration_s: f64, faults: bool) -> (String
         // A zigzag dilutes about a third of the vial with medium at the ambient 25 °C;
         // the chemostat's medium ramp lets the thermostat heat ahead of it (without the
         // ramp: down to about 33 °C).
-        want(&format!("lowest temperature{when}"), cold, if zigzags(r) { 35.0 } else { 36.0 }, 38.0);
+        // A zigzag's dilution drops the culture by a degree or two: the chemostat's
+        // medium ramp, which would soften that, is off by default (it belongs under a
+        // controller that does not plan its own dosing), so this is master's bound.
+        want(&format!("lowest temperature{when}"), cold, if zigzags(r) { 32.0 } else { 36.0 }, 38.0);
         want(&format!("highest temperature{when}"), warm, 36.0, 38.0);
         if zigzags(r) {
             // A zigzag takes about as long as the judged window, or longer (the medium

@@ -65,7 +65,8 @@
 \begin{abstract}
 The legacy thermostat is a PI controller with a slow integral. Every train of medium
 doses cools the culture by about \SI{1}{\celsius}, and when the train ends it overshoots
-by about as much (device experiment of 2026-12-18). This report compares four loops on
+by about as much (device experiment of 2026-12-18; that run's log is not in this
+repository, so the figure is from memory and \S\ref{sec:lag} says what rests on it). This report compares four loops on
 the same simulated plant: the loop as it stands; the same PI with a learnt gain on the
 medium rate; an extended Kalman filter (EKF) that estimates that gain along with the heat
 loss, the heater's efficiency and the heater's lag; and a planned loop, in which a
@@ -79,6 +80,7 @@ Nothing has been run on the device.
 \section{Plant model}
 
 \subsection{Vial and heater}
+\label{sec:device}
 The convergence measurement of 2026-12-10
 (\path{docs/measurements/thermostat-convergence-2026-12-10.md}) fits a first-order
 model to the vial: gain $K = \SIrange{62}{75}{K}$ per unit duty and time constant
@@ -104,7 +106,8 @@ culture almost at once:
   T \;\to\; \frac{V T + v T_m}{V + v} \;=\; T - \frac{v}{V+v}(T - T_m).
   \label{eq:mix}
 \end{equation}
-The waste pump removes culture at the culture's temperature and changes nothing. The
+The waste pump removes culture at the culture's temperature and changes nothing
+thermally, but it bounds what the medium pump may do; \S\ref{sec:waste} is that rule. The
 chemostat doses once per cycle (default \SI{1}{min}) and runs the medium pump for
 $r c / f_{\mathrm{nom}}$ seconds: $r$ is the rate it is given (ml/min), $c$ the cycle
 in minutes, and $f_{\mathrm{nom}}$ the flow it assumes (default \SI{4}{ml/s}, as in
@@ -180,13 +183,32 @@ $\tau_h=\SI{85}{s}$ & \SI{320}{s} & \SI{360}{s} & \SI{390}{s} & 0.133 & \SI{0.13
 \end{tabular}
 \end{center}
 
-The settled duty and the reading's scatter match, which is what validates the heat loss
-and the IR noise. The lag does not: every value from \SIrange{0}{85}{s} lands inside the
-spread between the device's own two reactors, because a \SI{30}{s} sample-and-hold and a
-\SI{2200}{s} time constant dominate a step this large. \emph{The archived record cannot
-settle the heater lag.} That matters, because the lag is exactly what the medium ramp and
-the dose plan work against, so \S\ref{sec:ramp} and \S\ref{sec:lookahead} give their
-results across the range rather than at one value.
+The settled duty matches (0.128--0.133 against 0.121 and 0.126), and the reading's scatter
+is of the right size --- though \texttt{ir\_noise\_c} was set to \num{0.12} to sit between
+the device's 0.10 and 0.16, so that row is a fit and not a check.
+
+The lag is a different matter, and the table does not say what an earlier version of this
+section claimed. Only the first column is monotone in it --- each \SI{30}{s} step is one
+control period --- and the device's 241 and \SI{271}{s} bracket the simulated 230 and
+\SI{260}{s}, i.e.\ lags of 0 and \SI{15}{s}; \SI{40}{s} is one period beyond both
+reactors and \SI{85}{s} two. The other two columns are not monotone at all (330, 300,
+320, \SI{360}{s}) and carry no information about the lag. So the archived record
+\emph{mildly disfavours} the \SI{40}{s} used in every table below, and the only archived
+fit of the lag itself (\S\ref{sec:device}) puts the dead time at \SIrange{0}{15}{s}.
+
+Two things make that comparison softer than it looks: the simulated thresholds are crossed
+by the true temperature while the device's are crossed by a noisy \SI{30}{s} reading, and
+both reactors are simulated with one set of thermal constants although the archived fits
+differ by \SI{13}{\percent} in $K$. Correcting either moves the simulated times later,
+i.e.\ towards a shorter lag still.
+
+\emph{The honest position is that \SI{40}{s} is an upper estimate that the archive does
+not support, and that nothing here settles the lag to better than a control period.} That
+matters, because the lag is exactly what the medium ramp and the dose plan work against:
+a shorter lag makes both worth less. \S\ref{sec:ramp} is the only study that varies it;
+\S\ref{sec:fourway}, \S\ref{sec:doselimit}, \S\ref{sec:lookahead}, \S\ref{sec:ideal}
+and \S\ref{sec:growth} are all at \SI{40}{s}, and a sweep of the lag through the
+four-loop comparison is the measurement this report is most missing.
 
 \subsection{A dosing train}
 The other observation is that on 2026-12-18 a train of medium cooled the culture by about
@@ -197,23 +219,34 @@ really admitted \SI{1.3}{ml} a cycle. Reproducing that
 (\texttt{dosing\_droop\_against\_the\_device}, three seeds, worst 1-minute means):
 
 \begin{center}
-\begin{tabular}{lrrr}
+\begin{tabular}{lrrr}%
 \toprule
  & coldest & warmest & real ml per dosing cycle \\
 \midrule
 as the device ran it                  & \SI{-0.96}{\celsius} & \SI{+0.68}{\celsius} & 1.27 \\
-with this branch's ramp               & \SI{-0.39}{\celsius} & \SI{+0.34}{\celsius} & 0.58 \\
+with this branch's ramp$^\dagger$      & \SI{-0.39}{\celsius} & \SI{+0.34}{\celsius} & 0.58 \\
 told the truth, the same real dose    & \SI{-0.85}{\celsius} & \SI{+0.73}{\celsius} & 1.28 \\
 told the truth, the declared \SI{5}{ml} & \SI{-2.19}{\celsius} & \SI{+0.73}{\celsius} & 3.69 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
+$^\dagger$This row is not an improvement: a mis-set flow plus the ramp is the one
+configuration in which the legacy loop never finishes a dilution at all
+(\S\ref{sec:fourway}), so its gentle temperature is that of a reactor losing its culture.
+It is kept only to show how easily a temperature figure can be bought that way.
+
 The first row is the device's own configuration and reproduces its \SI{1}{\celsius}. The
 last row is the trap: \texttt{dose\_limit} is nominal millilitres, so correcting the flow
 without correcting the limit nearly triples the dose and makes the thermal problem far
 worse than the mis-set flow ever did. Every comparison below therefore sets the limit to
 the volume that was meant.
+
+How much this ``reproduction'' is worth is a fair question, and the answer is: less than it
+looks. The device's \SI{1}{\celsius} is remembered, not archived, and the plant's
+\SI{29}{\celsius} medium and \SI{40}{s} lag were themselves chosen to fit that same run.
+It is a consistency check on the heat balance, not an independent validation. The cold
+start of \S\ref{sec:lag} is the only comparison here against numbers that exist on disk.
 
 \section{The four loops}
 \label{sec:loops}
@@ -434,8 +467,11 @@ errors,
 and drops the announced switch only when
 \[
   |l_k - \hat l_k| \;>\; \texttt{surprise} \cdot \max(\sigma, \sigma_{\min}),
-  \qquad \texttt{surprise} = 4,\ \sigma_{\min} = 0.02 .
+  \qquad \texttt{surprise} = 4,\ \sigma_{\min} = 0.05 ,
 \]
+and the reading is also more than \texttt{surprise\_od} = \num{0.05} OD from the
+prediction: both tests must fire, the second so that a quiet filter cannot be surprised by
+a reading that is in fact close to where it said.
 Otherwise the switch happens at the announced cycle whether or not the OD has arrived:
 reaching the threshold a cycle early, or not quite reaching it, changes nothing. A growth
 estimate that is a little off moves a switch by a cycle and retracts nothing; one that is
@@ -454,10 +490,12 @@ the zigzag rows a zigzag. A culture doubling in \SI{20}{min}, medium at
 \SI{29}{\celsius}, IR noise \SI{0.12}{\celsius}, heater lag \SI{40}{s}, chemostat cycle
 \SI{1}{min}, and the pump of \S\ref{sec:lag}: \SI{1.05}{ml/s}, \SI{0.1}{s} of duration
 error, \SI{2}{\percent} jitter and \SI{10}{\percent} drift. The scripts are told that
-flow, and the dose limit is the \SI{1.3}{ml} the device's own runs delivered. The three
-upper loops keep legacy dosing (no medium ramp, which master does not have); only the
-planned loop brings the ramp, the plan and the planning controllers, and what the ramp
-alone is worth is measured separately in \S\ref{sec:ramp}.
+flow, and the dose limit is the \SI{1.3}{ml} the device's own runs delivered. \emph{No
+arm has the medium ramp}: the three upper loops dose as master does, and the planned loop
+shapes its own dosing, so putting a ramp under it would smooth the dose twice. What the
+ramp alone is worth, under a controller that does not plan, is measured separately in
+\S\ref{sec:ramp}. The planned loop therefore differs from the third only in the two
+scripts that regulate the OD.
 
 Three seeds of \SI{4}{h} each, measured from the second hour on; 1-minute means of the
 temperature, in \si{\celsius}. The ``per \SI{10}{min}'' column is the worst of those
@@ -520,15 +558,20 @@ does not establish (\S\ref{sec:next}).
 \paragraph{The dilutions are not the same dilutions.} The phase lengths, taken from the
 set-point the zigzag gives the turbidostat rather than from whether the pump happened to
 run, are \SIrange{6.4}{8.5}{min} of diluting against \SIrange{6.2}{7.6}{min} of growing
-for every loop in the table, and the thermostat makes no difference to them, as it should
-not. That is the point of the ``per \SI{10}{min}'' column: with the dose limit set to the
+for every loop in the table. The same configuration measured in two studies differs by
+\SI{0.8}{min}, so differences of that size between rows are not established; what the
+table does show is that no loop dilutes at a conspicuously different speed. That is the point of the ``per \SI{10}{min}'' column: with the dose limit set to the
 same volume for all four, they all dilute at about the same speed, so the comparison is
 of thermostats and dosing patterns, not of zigzag sizes.
 
 \paragraph{A mis-set flow.} The same table with \texttt{chemostat.flow} left at its
-default of 4 while the pump still delivers \SI{1.05}{ml/s} --- the device's own state ---
-changes little, because \SI{5}{} nominal ml is then the same \SI{1.3}{ml} the told rows
-were given:
+default of 4 while the pump still delivers \SI{1.05}{ml/s} --- the device's own state. For
+the three upper loops the dose limit then admits the same \SI{1.3}{ml} the told rows were
+given, since they read it in nominal millilitres. The planned loop does \emph{not}: its
+turbidostat reads the limit in real millilitres through its own $\kappa$, so once the
+flow is learnt its cap is \SI{5}{ml} rather than \SI{1.3}{}. Its row is therefore a
+different experiment from its told counterpart, and the comparison down this table is
+sound while the comparison across the two tables is not, for that row:
 
 \begin{center}\small
 \begin{tabular}{llccc}
@@ -550,9 +593,11 @@ period & loop & rms & worst & per \SI{10}{min}\\
 
 What a mis-set flow costs is therefore not the thermostat's problem but the dose limit's:
 it is the limit that is read in nominal millilitres, and \S\ref{sec:lag} shows what
-happens when the flow is corrected and the limit is not. The planned loop is the only one
-that does not depend on the setting at all, because its filter estimates the flow and the
-zigzag adopts it.
+happens when the flow is corrected and the limit is not. The ordering of the four loops is
+the same as when they are told the truth, and every loop is a little worse. The planned
+loop is the one that depends on the setting least --- its filter estimates the flow and
+the zigzag adopts it --- but it is not independent of it: 0.22 told against 0.27 mis-told
+per ten minutes, which is the larger cap above, not a worse estimate.
 
 What the setting does change is how hard the legacy turbidostat has to push. Measuring
 the dilution leg against both settings and with the ramp on and off
@@ -564,25 +609,32 @@ seeds):
 \toprule
 flow setting & ramp & legacy zigzag & planning zigzag\\
 \midrule
-told the truth & off & \SI{6.6}{min}, 24\,\% of the limit & \SI{7.0}{min}, 23\,\%\\
-               & $N = 4$ & \SI{13.0}{min}, 19\,\% & \SI{7.9}{min}, 23\,\%\\
-mis-told 4.0   & off & \SI{8.4}{min}, 89\,\% & \SI{6.7}{min}, 24\,\%\\
-               & $N = 4$ & never completes & \SI{7.5}{min}, 24\,\%\\
+told the truth & off & \SI{8.2}{min} & \SI{7.2}{min}\\
+               & $N = 4$ & \SI{12.0}{min} & \SI{7.4}{min}\\
+mis-told 4.0   & off & \SI{7.5}{min} & \SI{6.0}{min}\\
+               & $N = 4$ & never completes & \SI{7.5}{min}\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Mis-setting the flow by a factor of four costs the legacy loop \SI{6.6}{} to
-\SI{8.4}{min} and takes it from asking for a quarter of its dose limit to asking for
-\num{89}\,\% of it --- saturated, with nothing left for a faster culture. That is the
-whole of the cost, and it is the dose limit binding, not the controller losing its way.
-Add the medium ramp on top and the dilution stops finishing at all: the turbidostat counts
-the medium it still owes in nominal millilitres, so with the flow set four times too high
-it believes it has dosed four times what it has, and the ramp delays the correction past
-the point where the integral can recover. That is why the ramp is off by default
-(\S\ref{sec:ramp}) and why it has no place under a controller that plans its own dosing.
-The planning loop takes \SIrange{6.7}{7.9}{min} and asks for \num{23} to \num{24}\,\%
-in every one of the four configurations.
+\emph{Mis-setting the flow by a factor of four does not lengthen a dilution.} The legacy
+loop takes \SI{8.2}{min} told the truth and \SI{7.5}{min} mis-told --- within the noise of
+this measurement, which is about \SI{1}{min}: repeating a row with the same seeds moves it
+by up to \SI{1.6}{min}, because the simulator's thread scheduling is not reproducible. An
+earlier version of this section claimed the mis-told loop was pinned at \SI{89}{\percent}
+of its dose limit while the told one asked for a quarter; that came from dividing by a
+hardcoded \SI{5}{ml} where the told rows ran with \SI{1.3}{}. Both are in fact near their
+limit, and the explanation built on that difference was wrong.
+
+What does change a dilution is the ramp. Under the legacy loop it stretches
+\SI{8.2}{} to \SI{12.0}{min}, and with the flow also mis-set the dilution stops finishing
+at all: the turbidostat counts the medium it still owes in nominal millilitres, so with
+the flow set four times too high it believes it has dosed four times what it has, and the
+ramp delays the correction past the point where the integral can recover. That is why the
+ramp is off by default (\S\ref{sec:ramp}) and why it has no place under a controller that
+plans its own dosing. The planning loop takes \SIrange{6.0}{7.5}{min} in all four
+configurations, ramp included, which is the result worth keeping here: it is the only one
+of the two that does not care what the flow is set to.
 
 \subsection{What the dose costs: the limit, and the dilution share}
 \label{sec:doselimit}
@@ -629,19 +681,35 @@ temperature is excellent there for the same reason it is excellent in a reactor 
 not diluting at all. \SI{0.2}{ml} is also the floor at which a pump can place a run:
 \SI{0.2}{s} at \SI{1.05}{ml/s}, against \SI{0.1}{s} of duration error.
 
-\emph{The share does what it is meant to, and costs much less.} From 0.15 to 0.7 the
+\emph{The share is a working dose handle, and a much cheaper one.} From 0.15 to 0.7 the
 dilution stretches from \SI{5.5}{} to \SI{9.5}{min} and the largest dose falls from
-\SI{2.25}{} to \SI{1.29}{ml} --- the same lever, applied to the same reactor --- while
-the temperature stays between \SI{0.21}{} and \SI{0.26}{\celsius} per ten minutes.
-Compare the loop as it stands at a dose limit of \SI{2}{ml}: it dilutes in \SI{4.9}{min}
-and costs \SI{1.06}{\celsius}. So the planned loop buys a comparable dilution speed for
-about a fifth of the thermal cost, and the share bounds the dose without the user having
-to work out what volume that is.
+\SI{2.25}{} to \SI{1.29}{ml} (not monotonically: share 0.25 peaks at \SI{2.47}{ml}, and
+these are single-sample maxima over three seeds), while the temperature stays between
+\SI{0.21}{} and \SI{0.26}{\celsius} per ten minutes. Compare the loop as it stands at a
+dose limit of \SI{2}{ml}: it dilutes in \SI{4.9}{min} and costs
+\SI{1.06}{\celsius}. Two caveats on that comparison. The two halves of the table differ in
+the thermostat as well as in the dosing --- the upper rows run the legacy PI, the lower
+the Kalman thermostat --- and \S\ref{sec:fourway} says the thermostat alone is worth about
+half of it, so the factor of five is not the share's doing alone; the missing arm, a
+Kalman thermostat behind legacy dosing at a \SI{2}{ml} limit, was not run. And the
+dilutions are not of equal depth: net of the \SI{0.69}{ml\per\minute} the culture
+consumes, a planned dilution moves about \SIrange{1.9}{2.6}{ml} of medium against
+\SIrange{3.5}{5}{ml} for the loop as it stands.
+
+The share also does not realise its nominal value. Asked for \SIrange{0.15}{0.7}{} of a
+period it delivers dilution legs of \SIrange{5.5}{9.5}{min} against growth legs of
+\SIrange{6}{7}{min}, i.e.\ a realised share of roughly \SIrange{0.45}{0.6}{}. At the small
+end the set-point descends faster than the band is wide --- \num{0.196} in $\ln$ per cycle
+against a band of \num{0.16} --- so it reaches the bottom in one cycle and the dose is then
+set by \texttt{horizon} and the \SI{5}{ml} limit, not by the share. At the large end the
+leg is lengthened by its tail: the set-point stops at the band's bottom and the switch
+waits for a reading to cross it. So the setting behaves as a monotone speed knob over this
+range rather than as the fraction its name promises, and the honest statement is that it
+bounds the dose and orders the dilution speed, not that it sets either exactly.
 
 The flat temperature across the sweep is not insensitivity to the dose --- the dose
 plainly changes --- but the thermostat keeping up with a dose that arrives on a schedule
-it can read. That is the same effect as in \S\ref{sec:fourway}, measured along a
-different axis.
+it can read.
 
 \subsection{Scenario by scenario}
 These runs use the scripts themselves: \path{scripts/std/thermostat.rhai} (new) and
@@ -650,7 +718,12 @@ Each runs with \texttt{chemostat.rhai} on the full stack (runtime, adapters,
 \texttt{HalCore<SimBackend>}, virtual clock). The pump delivers \SI{1.05}{ml/s}
 against the assumed 4 ($\kappa=0.26$), with scatter and drift. The medium is at
 \SI{29}{\celsius}, IR noise \SI{0.12}{\celsius}, and the lag is \SI{40}{s} unless
-stated. The traces come from \texttt{thermostat\_traces} (ignored test, run in
+stated. \emph{This section and its figures were measured on the earlier plant} ---
+\SI{15}{\percent} flow scatter and \SI{25}{\percent} drift instead of \SI{0.1}{s} of
+duration error, and OD noise a thirtieth of the device's --- and have not been remeasured;
+they are kept for the shapes in the traces, which is what they are for, and not for their
+values. Where a figure here and one in \S\ref{sec:fourway} disagree, the later one is the
+one to believe. The traces come from \texttt{thermostat\_traces} (ignored test, run in
 release). The figures show 1-minute means; in the duty panels the green line is the
 nominal medium rate divided by 12.
 
@@ -716,7 +789,11 @@ bottle is no design goal; the overshoot only has to stay harmless.}
 
 \subsection{What the ramp is worth}
 Thermostat alone, with the dosing schedules of the previous section (requested rates, so
-no OD loop and no zigzag; heater lag \SI{40}{s}). Values are 1-minute mean deviations in
+no OD loop and no zigzag; heater lag \SI{40}{s}). \emph{Measured on the earlier plant},
+whose pump error was \SI{15}{\percent} of the flow with \SI{25}{\percent} drift rather
+than \SI{0.1}{s} of duration error; the ramp changes how the medium arrives and not what
+the pump does, so the comparison within the table stands, but its absolute values are not
+those of \S\ref{sec:fourway}. Values are 1-minute mean deviations in
 \si{\celsius}, from the second train on, from one run each: the ranges are the minimum and
 maximum of a single trace and carry one seed's luck.
 
@@ -746,7 +823,16 @@ differ between the two runs mostly because the ramp makes more pump runs, which 
 different random pump history.
 
 Full loop: eight reactors, turbidostat on all, zigzag on four (testkit, 3 h, medium at
-the ambient \SI{25}{\celsius}, \texttt{medium\_ramp\_comparison}).
+the ambient \SI{25}{\celsius}, \texttt{medium\_ramp\_comparison}). \emph{This table is
+from an older plant and an older tree}: testkit's default physics tell the scripts a
+\SI{4}{ml/s} pump that really delivers \SI{4}{ml/s}, with OD noise \num{0.003} (a
+thirtieth of the device's), IR noise \SI{0.05}{\celsius} and a \SI{30}{s} lag; and its
+middle column, the ramp without the thermostat's predictor, cannot be produced by the
+tree as it stands. The numbers are kept because the qualitative point --- a ramp without
+a predictor makes things worse --- is the reason the ramp is off by default, but no figure
+in it should be compared with anything in \S\ref{sec:fourway}, where the turbidostat
+reactors sit at 0.18--0.33 rather than \num{0.04} because the OD reading is thirty times
+noisier.
 
 \begin{center}\small
 \begin{tabular}{lccc}
@@ -799,12 +885,18 @@ ordering. A planning turbidostat doses a little every cycle instead of in bursts
 steady operation there is nothing left to anticipate. (A test asserts that the plan really
 is published, so the flat steady row is not a plumbing failure.)
 
-That the gain stops at one cycle follows from the control law rather than from any
-shortcoming of the plan. The thermostat reads the plan at exactly one heater lag ahead, so
-it can use at most $\lceil \tau_h / c \rceil$ cycles of it --- one, for a \SI{40}{s} lag
-and a \SI{1}{min} cycle; a lag of \SI{85}{s} would use two, and \S\ref{sec:lag} is why
-that cannot be ruled out. Buying more lookahead than the lag covers is buying information
-the controller never reads.
+Two things keep this result modest. The gain is in the rms only: the worst 1-minute mean
+is 0.50 at $k = 0$ and 0.50 at $k = 1$. And by this report's own rule that differences
+below about \num{0.07} say nothing (\S\ref{sec:fourway}), $0.163 \to 0.126$ is at the
+edge of what three decimals of six seeds can carry; no rerun spread was measured for the
+rms in zigzag mode specifically.
+
+An earlier version of this section explained the flat tail by saying the thermostat can
+read at most $\lceil \tau_h/c \rceil$ cycles of the plan. That is wrong: the lead is
+counted from the last dose, so \texttt{ahead} runs from \num{0.67} to \num{1.67} cycles
+at a \SI{40}{s} lag and the interpolation reaches the \emph{second} planned entry for
+two thirds of every cycle. The second entry is therefore read, and the flat tail from
+$k = 2$ on is a measured null rather than a structural one.
 
 An earlier version of this section reported no gain at any $k$. Those runs had the
 chemostat's medium ramp under the planning loop, which smooths the requests over four
@@ -818,15 +910,16 @@ candidate for a better strategy is one that spends the extra cycles pre-charging
 vial before a demand it can see coming --- which only helps if the heater would
 otherwise run out of authority. Inside the planned loop it does not: over the runs above
 the duty peaks at 0.46 in steady operation and 0.83 while zigzagging, and reaches its
-limit in \emph{0.0\,\%} of the samples, at both calibrations. There is no saturation to
+limit in \emph{0.0\,\%} of the samples. There is no saturation to
 anticipate.
 
-Authority \emph{is} reached elsewhere --- the plain Kalman thermostat behind a legacy
-zigzag sits at full duty \SI{0.6}{\percent} of the time with a calibrated pump
-(section~\ref{sec:fourway}) --- but that is a loop which dilutes in \SI{5}{min} and
-cannot be rescued by pre-charging either: the heat it would have to store ahead of time
-is the same heat it cannot deliver during. Avoiding that state is one of the things the
-planning turbidostat does, by diluting at a rate the heater can follow.
+Authority \emph{is} approached elsewhere: in \S\ref{sec:fourway} the duty of the PI with
+a learnt gain peaks at \num{1.00} at \SI{10}{s} and the plain Kalman thermostat at
+\num{0.90} to \num{0.96}, against the planned loop's \num{0.41} to \num{0.75}. How long
+any of them sits \emph{at} the limit is not measured there, so no share is quoted. The
+point stands that a loop which is already at its authority cannot be rescued by
+pre-charging: the heat it would have to store ahead of time is the same heat it cannot
+deliver during.
 
 Nor is the point-sample a crude approximation. For the first-order heater lag, cancelling
 a cooling rate $c(t)$ needs a duty $u = [c(t) + \tau_h\,\dot c(t)]/(A\eta)$, and
@@ -847,7 +940,7 @@ T_{\mathrm{med}})$ \emph{at once}, while the heater warms at most at $A \approx
 \SI{0.032}{\kelvin\per\second}$. The best it can do is centre that sawtooth on the
 target, leaving a worst deviation of half the step.
 
-Removing, one at a time, what the controller does not know. Three seeds of \SI{4}{h}
+Removing, one at a time, what the controller does not know. Four seeds of \SI{4}{h}
 each, steady operation (no zigzag), the device's pump told truly, no chemostat ramp
 (\texttt{against\_the\_ideal\_controller}):
 
@@ -874,29 +967,43 @@ noise, no pump scatter and a quiet OD it holds the 1-minute mean to
 \SI{0.01}{\celsius}, and what is left in the \SI{10}{s} samples is the sawtooth the
 heater cannot outrun.
 
-\emph{It is at the physical bound, not near it.} Half the dose step bounds the
+\emph{It is at the physical bound, or very close to it.} Half the dose step bounds the
 \emph{instantaneous} deviation, so it must be compared with the \SI{10}{s} samples and not
 with the 1-minute means --- a 1-minute mean of a sawtooth centred on the target is near
 zero. On the \SI{10}{s} samples, with a plant it knows exactly, the loop reaches a worst
 of \SI{0.12}{\celsius} against a bound of \SI{0.12}{\celsius}, and halving the medium's
-temperature deficit halves both (0.06 against 0.06). The instantaneous deviation is set by
+temperature deficit halves both (0.06 against 0.06). Read that agreement loosely: the
+\SI{10}{s} samples are phase-locked to the chemostat's cycle, so the trough after a dose
+is always sampled at the same offset and a sawtooth of \SI{0.24}{\celsius} can be
+under-read by a few hundredths; and the bound itself is the mean dose step of a separate
+run, compared against a maximum over four. The instantaneous deviation is set by
 the dose size and the medium temperature; no control law goes below it. What
 \S\ref{sec:doselimit} measures is exactly the practical form of that statement.
 
-\emph{What is left is the pump, then the OD sensor, then the thermometer.} Of the
-\SI{0.086}{\celsius} rms on the device-like plant, the IR noise accounts for
-0.086 $\to$ 0.071, the pump's duration error for 0.071 $\to$ 0.026, and the OD reading
---- which reaches the temperature only through how much medium it causes to be asked for
---- for 0.026 $\to$ 0.006. The filter learns the pump's mean strength ($g$, and $\kappa$
-in the turbidostat), but a \SI{0.1}{s} error on a \SI{0.7}{s} run is by definition
-unpredictable: how much a given run delivered is known only afterwards, from the
-temperature drop it caused. A tighter temperature therefore needs better hardware --- a
-metered pump, a quieter OD reading, or warmer medium --- and not a better control law.
+\emph{What is left is the pump, then the thermometer, then the OD sensor.} Independent
+sources add in variance, not in rms, so the shares of the \SI{0.086}{\celsius} rms are
+$0.071^2 - 0.026^2 = \num{4.4e-3}$ for the pump (\SI{59}{\percent}),
+$0.086^2 - 0.071^2 = \num{2.4e-3}$ for the IR noise (\SI{32}{\percent}) and
+$0.026^2 - 0.006^2 = \num{0.6e-3}$ for the OD reading (\SI{9}{\percent}), which reaches
+the temperature only through how much medium it causes to be asked for. (Subtracting rms
+linearly, as an earlier version of this section did, flatters whichever source is removed
+first and put the OD reading ahead of the thermometer.)
 
-Two caveats. A worst-case metric is not additive, and only this order of removal was run;
-the rms figures above are additive enough to carry the argument, the worst-case ones are
-not. And this is steady operation only: zigzagging the loop is further from the bound,
-because the dose is larger.
+The filter learns the pump's mean strength ($g$, and $\kappa$ in the turbidostat), but a
+\SI{0.1}{s} error on a \SI{0.7}{s} run is by definition unpredictable: how much a given
+run delivered is known only afterwards, from the temperature drop it caused. A tighter
+temperature therefore needs better hardware --- a metered pump, a quieter OD reading, or
+warmer medium --- and not a better control law.
+
+Three caveats, and the first is the important one. \emph{The \SI{0.1}{s} duration error
+is not measured.} \path{docs/measurements/flowrate.tex} gives the mean flow and says
+explicitly that single cycles are too noisy to resolve, so the largest term in this
+attribution rests on a plausible guess. Measuring it --- by weighing what a run of
+\SIrange{0.3}{2}{s} actually delivers, repeatedly --- is the single most valuable
+measurement this report could be given. Second, that step of the ablation zeroes the
+duration error together with the flow jitter and drift, so ``the pump'' here means all
+three. Third, a worst-case metric is not additive at all, and this is steady operation
+only: zigzagging, the loop is further from the bound because the dose is larger.
 
 \subsection{Looking more often}
 Since a run's real delivery is only visible afterwards, in the temperature it leaves,
@@ -931,6 +1038,7 @@ scaled with the flow rather than with the run's duration. The duration error is 
 reduced by looking more often, because it is already over when the dose lands.
 
 \section{Robustness}
+\label{sec:robust}
 
 \subsection{A changed heater lag}
 
@@ -976,7 +1084,7 @@ is then at most \SI{0.2}{\celsius} for every lag. A lag that changes in operatio
 
 \subsection{Randomized plants}
 Each run draws its own heater lag (10--\SI{90}{s}), pump flow (0.8--\SI{2.0}{\milli\
-litre\per\second} against the assumed 4), scatter (5--25\,\%), drift (10--40\,\%),
+litre\per\second}, told truthfully), scatter (5--25\,\%), drift (10--40\,\%),
 medium temperature (18--\SI{32}{\celsius}), IR noise (0.05--\SI{0.2}{\celsius}) and
 doubling time (15--\SI{60}{min}). Twelve plants, \SI{4}{h} each, measured from the
 second hour:
@@ -993,14 +1101,22 @@ growth error (1/h) & 0.22 & 0.54\\
 \end{tabular}
 \end{center}
 
-No plant diverges, but the spread is not narrow, and it is ordered by the heater lag: the
+No plant diverges, but the spread is not narrow, and it goes with the heater lag: the
 three shortest lags (19, 36, \SI{39}{s}) give 0.051, 0.077 and \SI{0.116}{\celsius} rms,
-the three longest (79, 82, \SI{62}{s}) give 0.162, 0.146 and \SI{0.185}{\celsius}. A
-longer lag is harder, as the control law says it should be, and \S\ref{sec:lag} is why
-the lag cannot be pinned down. The plants that do worst also have cold medium and fast
-growth, as the ablation predicts, since both enlarge the per-dose step. Note that these
-are steady runs: the growth error of \num{0.22}/h median is the turbidostat's estimate
-without a zigzag, which is the case \S\ref{sec:growth} measures properly.
+the three longest (79, 82, \SI{62}{s}) give 0.162, 0.146 and \SI{0.185}{\celsius}. Six
+other parameters move at the same time, so this is a correlation across twelve runs and
+not a controlled result --- but it points the same way as the control law, and
+\S\ref{sec:lag} is why the lag cannot be pinned down. The plants that do worst also have
+cold medium and fast growth, as the ablation predicts, since both enlarge the per-dose
+step.
+
+Two things this study does \emph{not} exercise, against an earlier claim that it did.
+Every plant is told its true flow, so $\kappa$ starts correct and a mis-set flow is never
+tested here; and the waste pump keeps its nominal \SI{4}{ml/s} while the medium pump is
+drawn from \SIrange{0.8}{2.0}{ml/s}, so a waste pump too slow for the rule of
+\S\ref{sec:waste} is never tested either. The growth error of \num{0.22}/h median is
+the turbidostat's estimate in steady operation, which \S\ref{sec:growth} looks at
+properly.
 
 \subsection{The growth estimate}
 \label{sec:growth}
@@ -1014,26 +1130,32 @@ is worth its own row. Three seeds of \SI{4}{h}, culture doubling in \SI{20}{min}
 \toprule
  & turbidostat's estimate & zigzag's estimate & OD range & T rms\\
 \midrule
-legacy turbidostat + zigzag & --- & $+0.69$, rms 0.81 & 0.44--0.65 & 0.091\\
-Kalman turbidostat + zigzag & $+0.16$, rms 0.18 & $+0.43$, rms 0.46 & 0.41--0.69 & 0.139\\
+legacy turbidostat + legacy zigzag & --- & $+0.43$, rms 0.64 & 0.42--0.60 & 0.176\\
+Kalman turbidostat + planning zigzag & $+0.06$, rms 0.22 & $-0.00$, rms 0.21 & 0.42--0.63 & 0.136\\
 Kalman turbidostat alone    & $-0.02$, rms 0.21 & --- & 0.45--0.55 & 0.090\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Biases and rms errors are in \si{\per\hour}. Two things stand out. The filter's estimate
-is several times better than the zigzag's own fit (0.18 against 0.46 while zigzagging),
-because it uses every reading rather than the growth legs alone. And it is no worse
-without a zigzag (rms 0.21, bias $-0.02$) than with one, which is \emph{not} what the
-identifiability argument of \S\ref{sec:kappa} predicts: with a perfectly constant dilution
-rate the growth rate and $\kappa$ would be inseparable. What saves it is that the rate is
-never constant --- the OD reading's noise makes every request differ --- so steady
-operation carries real, if slow, information. The argument holds in the limit; the device
-does not operate in that limit.
+Biases and rms errors are in \si{\per\hour}, against the crowding-corrected truth (about
+\SI{1.8}{\per\hour} at OD 0.5, not the \SI{2.08}{\per\hour} of $\mu_{\max}$).
 
-That does not make the zigzag redundant: its legs are what identify $\kappa$ quickly
-enough for the flow to be adopted, and they are the only place where the estimate is
-checked against a large, deliberate change rather than against noise.
+The planning pair's growth estimates are three times better than the legacy zigzag's fit
+(rms 0.21 and 0.22 against 0.64), and the two agree with each other: the planning zigzag
+reads its growth rate from the turbidostat's filter rather than fitting its own legs. It
+is
+also no worse without a zigzag (rms 0.21, bias $-0.02$) than with one --- but that is
+\emph{not} evidence against the identifiability argument of \S\ref{sec:kappa}, and an
+earlier version of this section wrongly read it that way. Every run here is told its true
+flow, so $\kappa$ starts at exactly \num{1.0} and is mostly held there; given a correct
+$\kappa$, $\mu$ is identifiable from the growth between doses alone, which is what the
+argument says. The case that would test it is a mis-set flow with no zigzag, where a
+$\kappa$ frozen at 1.0 against a true \num{0.26} must bias $\mu$ by the dilution rate.
+That case is not measured here.
+
+So the zigzag is not redundant: its legs are what identify $\kappa$, and they are the only
+place where the estimate meets a large, deliberate change in the dilution rate rather
+than the noise-driven jitter of a steady reactor.
 
 \subsection{Blind runs}
 Unchanged in effect from the current script. Without a usable reading the duty starts
@@ -1067,20 +1189,74 @@ typical $\uss$). The filter keeps predicting meanwhile.
   tests.
 \end{itemize}
 
+\section{The waste pump, and not overflowing the vial}
+\label{sec:waste}
+Both pumps run concurrently, so a cycle overflows the vial if the medium run brings in
+more than the waste run can take away. Master sizes the waste run at four times the medium
+run plus \SI{4.2}{s} of clearing. That factor matters for short runs, where a pump's
+duration error is a large fraction of what it is asked for; for a long run a factor of two
+is margin enough. This branch therefore uses
+\[
+  t_{\mathrm{waste}}(t) \;=\; 2t + 2\min(t,\ \SI{2}{s}) + \SI{4.2}{s},
+\]
+which is master's $4t + \SI{4.2}{s}$ up to \SI{2}{s} and $2t + \SI{8.2}{s}$ beyond it.
+\emph{This is a departure from legacy in a production script, and it is argued rather than
+measured}: the waste pump's own flow is not archived anywhere, and no study here runs a
+waste pump slower than half the medium pump.
+
+The rule alone is not enough, because the cycle is finite. A run is capped at
+$60c - \SI{15}{s}$, and if the waste run the medium would need does not fit, the
+\emph{medium} is cut to $t_{\mathrm{waste}}^{-1}$ of the waste run that does --- the ratio
+is never broken to make a dose fit. Both runs are computed from the same assumed flow, so
+a mis-set \texttt{chemostat.flow} cancels and cannot break the ratio; the medium is sized
+from what the ramp actually releases, not from the request; and the waste pump is started
+first. A test (\texttt{nextgen\_chemostat\_runs\_the\_pumps\_at\_most\_all\_the\_time})
+asserts the ratio cycle by cycle.
+
+Two gaps worth naming. A dose that is cut is not subtracted from
+\texttt{pump1\_pending}, so the turbidostat still believes it owes that medium. And no
+loop study reads the simulator's \texttt{overflow\_ml}, so none of the runs in this report
+would have noticed an overflow if the rule had failed.
+
 \section{Limitations and next steps}
 \label{sec:next}
 \begin{itemize}
-\item \textbf{An undiagnosed failure at \texttt{plan\_cycles} = 0.} In
-  \texttt{loop\_planning\_comparison}, a \SI{6}{h} steady run of the Kalman turbidostat
-  with no plan published drifted out of the band after about four hours, reaching OD
-  \num{2.0} against a target of \num{0.5} while dosing a third less than it should. The
-  same configuration holds 0.43--0.55 over \SI{4}{h} in \texttt{lookahead\_sweep}, so the
-  $k = 0$ rows of \S\ref{sec:lookahead} are not affected, but something is wrong and it is
-  not understood. One seed.
+\item \textbf{The planning turbidostat can lose the culture, and it is not understood.}
+  In \texttt{loop\_planning\_comparison}, a \SI{6}{h} steady run drifted out of the band
+  after about four hours, reaching OD \num{2.0} against a target of \num{0.5} while dosing
+  a third less than it should. It was tempting to read that as a defect of
+  \texttt{plan\_cycles} = 0, the arm it appeared in. It is not: \texttt{plan\_cycles}
+  selects only how many of the planned rates are \emph{published}, and the dosing law is
+  identical for every value of it. \emph{So this failure is latent in every planned-loop
+  figure in this report}, and the only reason none of them shows it is that they all stop
+  at \SI{4}{h} while this one ran for six.
+
+  The suspected mechanism, which is reasoning and not a measurement: the Kalman
+  turbidostat's cap is \texttt{dose\_limit} in \emph{real} ml, i.e.\ $\texttt{dose\_limit}
+  / \hat\kappa$ nominal. If $\hat\kappa$ drifts above about 2 the cap falls below the
+  \SIrange{0.6}{0.7}{ml\per\minute} a culture doubling in \SI{20}{min} needs to stand
+  still. Pinned at its cap, the loop doses at a constant rate --- at which, by its own rule
+  (\S\ref{sec:kappa}), $\kappa$ is not identifiable and is frozen. A wrong $\hat\kappa$
+  then has no way back. If that is right, the fix is to freeze $\kappa$ \emph{and} to
+  notice when the cap, rather than the set-point, is deciding the dose.
+
+  Until this is diagnosed, the planned loop is not ready to run a culture unattended for
+  longer than a few hours, whatever the temperature figures say. This is the single most
+  important open item in this report.
+\item \textbf{A covariance defect that may be the cause of it.} Holding $\kappa$ is
+  implemented as a zero in its row of the Kalman gain, with the covariance still updated
+  as $P \gets P - KHP$. That form is only valid for the optimal gain: with $K_2 = 0$ it
+  leaves row 2 of $P$ alone while shrinking column 2 of rows 0 and 1, so $P$ stops being
+  symmetric. Meanwhile \texttt{predict} adds $-(v/V)P_{22}$ to $P_{20}$ every cycle with
+  nothing to reduce it, so the first cycle that does count as informative applies a gain
+  built from an inflated cross-covariance. A held state needs the Joseph form, or the
+  cross terms zeroed while it is held. Fixing this changes every number in the report, so
+  it has not been done here.
 \item \textbf{Not run on hardware.} A device test would first check the cold start
   (lag learning) and then a dosing train, under the heater rules: target
   $\le\SI{37}{\celsius}$, legacy actuator envelope.
-\item The ramp is on by default (4 cycles); dilutions take effect about 2 cycles later.
+\item The ramp is off by default (\texttt{pump1\_smoothing} = 1, as in legacy); where it
+  is turned on with $N$ cycles, a dilution takes effect about $(N-1)/2$ cycles later.
   The zigzag's growth fit with the ramp should be checked over longer runs.
 \item The per-dose sawtooth, about $g v$, cannot be removed by a heater whose lag is
   comparable with the cycle; the aim centres it, and what is left is half the dose step.
@@ -1091,6 +1267,14 @@ typical $\uss$). The filter keeps predicting meanwhile.
   $T_m$.
 \item $a$ and $\lambda$ are nominal (\SI{70}{K}, \SI{2200}{s}). $\eta$ and $d$ absorb
   gain errors, but an error in $\lambda$ only shows when the set-point changes.
+\item \textbf{The OD-noise check is loose.} \texttt{od\_reading\_noise\_matches\_the\_device}
+  accepts anything from 0.010 to \num{0.040} one-step; the \num{0.022} quoted throughout
+  is the measured value, not a tightly held one.
+\item \textbf{The thermostat is handed the plant's own constants.} $A = 70/2200$,
+  $\lambda = 1/2200$, $R_{\mathrm{IR}} = 0.12^2$ and the lag prior $\tau_{h,0} =
+  \SI{40}{s}$ equal the simulator's values in every headline run, and only
+  \S\ref{sec:robust} varies the lag and the IR noise --- never $K$ or $\tau$, which
+  differ by \SI{13}{\percent} between the device's own two reactors.
 \item \textbf{The flow and the dose limit have to be set together.} \texttt{dose\_limit}
   is nominal millilitres for the production turbidostat, so what it really allows depends
   on what \texttt{chemostat.flow} is set to. At the device's setting of \num{4} against a

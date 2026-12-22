@@ -1475,9 +1475,12 @@ fn dilution_against_calibration() {
     ] {
         for (zig_name, zig, turbi) in [("legacy", ZIGZAG, TURBIDOSTAT), ("planning", KF_ZIGZAG, KF_TURBIDOSTAT)] {
             let plan = if std::ptr::eq(turbi, TURBIDOSTAT) { 0 } else { 3 };
+            // What the dose limit really admits: 1.3 real ml either way, so the two
+            // calibrations differ in what the scripts believe and in nothing else.
+            let limit = if told < 2.0 { 1.3 } else { 5.0 };
             let (mut dil, mut grow, mut rates) = (Vec::new(), Vec::new(), Vec::new());
             for seed in [21u64, 22, 23] {
-                let rows = loop_run_told(Some(zig), THERMOSTAT, turbi, plan, smoothing, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, if told < 2.0 { 1.3 } else { 0.0 }, 0.0);
+                let rows = loop_run_told(Some(zig), THERMOSTAT, turbi, plan, smoothing, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, limit, 0.0);
                 let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
                 let growing: Vec<bool> = late.iter().map(|r| r.od_target > 0.54).collect();
                 let secs = if late.len() > 1 { late[1].t - late[0].t } else { 10.0 };
@@ -1499,14 +1502,17 @@ fn dilution_against_calibration() {
                             // cycle, also nominal. A controller that is fooled asks for
                             // less than the limit.
                             let want: f64 = late[k..j].iter().map(|r| r.rate).sum::<f64>() / (j - k) as f64;
-                            rates.push(want / 5.0);
+                            // In real ml for the cycle, which is comparable across
+                            // calibrations; a share of the limit is not, because the two
+                            // turbidostats read the limit in different units.
+                            rates.push(want * flow / told);
                         }
                     }
                 }
             }
             let mean = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
             eprintln!(
-                "{what} / {zig_name} zigzag: dilution {:.1} min ({} of them), growth {:.1} min; asked for {:.0}% of the dose limit while diluting",
+                "{what} / {zig_name} zigzag: dilution {:.1} min ({} of them), growth {:.1} min; {:.2} real ml a cycle while diluting",
                 mean(&dil), dil.len(), mean(&grow), 100.0 * mean(&rates)
             );
         }
@@ -1896,7 +1902,8 @@ fn growth_estimate_with_and_without_a_zigzag() {
         for seed in [21u64, 22, 23] {
             // The legacy turbidostat publishes no plan.
             let plan = if std::ptr::eq(turbi, TURBIDOSTAT) { 0 } else { 3 };
-            let rows = loop_run_zig(if zig { Some(ZIGZAG) } else { None }, THERMOSTAT, turbi, plan, if turbi == KF_TURBIDOSTAT { 1 } else { 4 }, phys.clone(), seed, 0.3, &steady, 4.0 * h);
+            let zs = if turbi == KF_TURBIDOSTAT { KF_ZIGZAG } else { ZIGZAG };
+            let rows = loop_run_zig(if zig { Some(zs) } else { None }, THERMOSTAT, turbi, plan, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h);
             let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
             for r in &late {
                 let truth = true_growth(&phys, r.od, r.temp);
