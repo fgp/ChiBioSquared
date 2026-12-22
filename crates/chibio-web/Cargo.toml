@@ -28,10 +28,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
-flate2 = { workspace = true }
-zip = { workspace = true }
 
 [dev-dependencies]
+# Reading the data.zip in the tests.
+zip = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 chibio-clock = { workspace = true }

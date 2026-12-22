@@ -424,7 +424,6 @@ limit: a reactor's status and variables are read from the manager's
 | `state(device: Option<DeviceId>, prefix: String) -> Vec<Entry>` | DEFAULT | a consistent snapshot of the device's keys under `prefix` (`var/`, `script/<script>/`, `""` for all), metadata included; with `None` the system state, health included (`hal/`, `system/`, `datalogger/`); from the manager's live state (6.6); `Unavailable` while the datalogger is down |
 | `history(device, experiment: Option<String>, query: HistoryQuery, page: Option<HistoryCursor>) -> HistoryPage` | DEFAULT | downsampled series, one page per call (below) |
 | `records(device, experiment: Option<String>, query: RecordQuery) -> RecordPage` | DEFAULT | raw records, committed and in the manager's window, at most 1000 |
-| `export(request: ExportRequest) -> ExportResult` | LONG | CSV files per device under `<experiment>/export/` |
 | `export_page(experiment: String, device: DeviceId, page: Option<ExportCursor>) -> ExportPage` | DEFAULT | one page (≤ 2000 rows) of a device's CSV file, written nowhere; the web UI streams the pages into its `data.zip` with the scripts that `experiment_scripts` hands out (design.md 7.9) |
 | `watch_next(cursor: WatchCursor, filter: Vec<WatchFilter>, max_wait: Duration) -> WatchReply` | `max_wait` + EVENT_WAIT_MARGIN | live data, a long poll (below) |
 | `logs(query: LogQuery, max_wait: Duration) -> LogPage` | `max_wait` + EVENT_WAIT_MARGIN | a page of the systemd journal, newer pages as a long poll (below) |

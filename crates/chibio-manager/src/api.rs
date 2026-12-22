@@ -349,10 +349,6 @@ chibio_cq::supervisor_methods!(
             experiment_state(experiment: Option<String>) -> ExperimentState [Local, read, DEFAULT]
         }
         local {
-            /// CSV files per device in the experiment's `export/` folder.
-            export(request: ExportRequest) -> ExportResult [Local, always, LONG]
-        }
-        local {
             /// One page of a device's CSV file (design.md 7.9), rendered on
             /// the call from the committed rows; writes nothing. `page`
             /// `None`: the first page (the header and the first rows).

@@ -51,7 +51,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chibio_api::control::{
-    CreateExperiment, ExportRequest, HistoryPage, HistoryQuery, HistoryRange, MeasureRequest, MemberSpec,
+    ControlError, ControlResult, CreateExperiment, ExperimentScriptFile, ExperimentState, ExportCursor, ExportPage, HistoryPage, HistoryQuery, HistoryRange, MeasureRequest, MemberSpec,
     QueryResult, ReactorControl, RecordFilter, RecordPage, RecordQuery, RunConfig, ScriptSpec,
 };
 use chibio_api::ids::{DeviceId, ManualSession, Slot};
@@ -116,14 +116,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReactorCmd,
     },
-    /// CSV export (one file per device under `<experiment>/export/`).
+    /// An experiment's data, streamed: the zip the web UI's download gives
+    /// (a CSV file per reactor, `settings.json`, `scripts/`), or with
+    /// `--device` one reactor's CSV file.
     Export {
+        /// Where to write; `-`: standard output.
+        path: String,
         /// Experiment folder (default: the current one, else the newest).
         #[arg(long)]
         experiment: Option<String>,
-        /// Only these devices (repeatable; slot, ID or name).
+        /// Only this reactor's CSV file instead of the zip (slot, ID or name).
         #[arg(long)]
-        device: Vec<String>,
+        device: Option<String>,
     },
     /// The experiment database.
     Db {
@@ -744,35 +748,7 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Experiment { cmd } => experiment(&ctx, cmd)?,
         Cmd::Reactor { device, cmd } => return reactor(&ctx, &device, cmd),
-        Cmd::Export { experiment, device } => {
-            let devices = if device.is_empty() {
-                None
-            } else {
-                Some(device.iter().map(|d| ctx.device(d)).collect::<Result<Vec<_>>>()?)
-            };
-            let r: chibio_api::control::ExportResult = if ctx.offline.is_some() {
-                let experiment = match experiment {
-                    Some(e) => Some(e),
-                    None => newest_offline(&ctx)?,
-                };
-                ctx.offline("export", json!({"request": ExportRequest { experiment, devices }}))?
-            } else {
-                // Default: the current experiment, else the newest one.
-                let sup = ctx.sup()?;
-                let experiment = match experiment {
-                    Some(e) => Some(e),
-                    None if sup.current_experiment()?.is_none() => sup.experiments()?.first().map(|e| e.info.file.folder.clone()),
-                    None => None,
-                };
-                sup.export(ExportRequest { experiment, devices })?
-            };
-            ctx.print(&r, || {
-                for f in &r.files {
-                    println!("{f}");
-                }
-                println!("{} rows", r.rows);
-            })?;
-        }
+        Cmd::Export { path, experiment, device } => export(&ctx, &path, experiment, device)?,
         Cmd::Db { cmd: DbCmd::Query { sql, param, experiment } } => {
             let params = param
                 .iter()
@@ -976,6 +952,77 @@ fn stack_program(name: &str) -> Result<PathBuf> {
 }
 
 /// The newest experiment of the offline data root.
+/// `chibioctl export`: the zip, or one reactor's CSV file, written to
+/// `path` (`-`: stdout) as the pages come (`chibio_manager::download`).
+fn export(ctx: &Ctx, path: &str, experiment: Option<String>, device: Option<String>) -> Result<()> {
+    use std::io::Write;
+    use chibio_manager::download::{self, Source};
+
+    let device = device.map(|d| ctx.device(&d)).transpose()?;
+    // Default: the current experiment, else the newest one.
+    let (folder, mut src): (String, Box<dyn Source + '_>) = if ctx.offline.is_some() {
+        let folder = match experiment {
+            Some(e) => e,
+            None => newest_offline(ctx)?.ok_or_else(|| anyhow!("no experiment"))?,
+        };
+        (folder, Box::new(Offline(ctx)))
+    } else {
+        let sup = ctx.sup()?;
+        let folder = match experiment {
+            Some(e) => e,
+            None => match sup.current_experiment()? {
+                Some(e) => e.file.folder,
+                None => sup.experiments()?.first().map(|e| e.info.file.folder.clone()).ok_or_else(|| anyhow!("no experiment"))?,
+            },
+        };
+        (folder, Box::new(sup))
+    };
+    let stdout = path == "-";
+    let out: Box<dyn Write> = if stdout {
+        Box::new(std::io::BufWriter::with_capacity(64 << 10, std::io::stdout().lock()))
+    } else {
+        Box::new(std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(path).with_context(|| path.to_string())?))
+    };
+    let res = match &device {
+        Some(d) => download::csv(&mut src, &folder, d, out),
+        None => download::zip(&mut src, &folder, out),
+    };
+    let written = match res {
+        Ok(w) => w,
+        // The reader of stdout has gone (`chibioctl export - | head`).
+        Err(e) if stdout && e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) => {
+            if !stdout {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(anyhow!("exporting {folder}: {e}"));
+        }
+    };
+    if !stdout {
+        ctx.print(&json!({"path": path, "rows": written.rows}), || println!("{path}: {} rows", written.rows))?;
+    }
+    Ok(())
+}
+
+/// The calls of a download through `chibio-manager --offline`, one run each.
+struct Offline<'a>(&'a Ctx);
+
+fn offline_err(e: anyhow::Error) -> ControlError {
+    ControlError::Internal { message: format!("{e:#}") }
+}
+
+impl chibio_manager::download::Source for Offline<'_> {
+    fn experiment_state(&mut self, folder: &str) -> ControlResult<ExperimentState> {
+        self.0.offline("experiment_state", json!({"experiment": folder})).map_err(offline_err)
+    }
+    fn experiment_scripts(&mut self, folder: &str) -> ControlResult<Vec<ExperimentScriptFile>> {
+        self.0.offline("experiment_scripts", json!({"experiment": folder, "include_sources": true})).map_err(offline_err)
+    }
+    fn export_page(&mut self, folder: &str, device: &DeviceId, page: Option<ExportCursor>) -> ControlResult<ExportPage> {
+        self.0.offline("export_page", json!({"experiment": folder, "device": device, "page": page})).map_err(offline_err)
+    }
+}
+
 fn newest_offline(ctx: &Ctx) -> Result<Option<String>> {
     let all: Vec<Json> = ctx.offline("experiments", json!({}))?;
     Ok(all.first().and_then(|e| e["info"]["folder"].as_str().map(str::to_string)))

@@ -48,8 +48,8 @@ pub mod prelude {
 
     pub use chibio_api::clock::EpochMs;
     pub use chibio_api::control::{
-        ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState, ExportRequest,
-        ExportResult, JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
+        ConfigCheck, ControlError, CreateExperiment, ExperimentInfo, ExperimentRef, ExperimentState,
+        JoinRequest, LibraryEntry, LifecycleState, MeasureRequest, MeasureResult, PingInfo,
         PresenceNotice, ReactorStatus, ResumeChunk, RunConfig, RunRequest, ScriptInfo, ScriptRow,
     };
     pub use chibio_api::fault::{ActiveFault, FaultId, FaultSpec, SimSnapshot};

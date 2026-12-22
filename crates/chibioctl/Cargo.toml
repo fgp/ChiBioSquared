@@ -26,6 +26,9 @@ serde_json = { workspace = true }
 chibio-hal = { path = "../chibio-hal" }
 chibio-cq = { workspace = true }
 tempfile = { workspace = true }
+# Reading the zip of `export`; making an experiment.
+chibio-script = { workspace = true }
+zip = { workspace = true }
 
 [lints]
 workspace = true

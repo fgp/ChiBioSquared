@@ -34,6 +34,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true, features = ["env"] }
+# `download`: the data zip (the web's data.zip, `chibioctl export`).
+zip = { workspace = true }
+# zip's deflate backend (pure Rust).
+flate2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

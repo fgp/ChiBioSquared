@@ -31,6 +31,7 @@
 //! | [`server`] | starting and stopping the manager: listeners, runtime, presence |
 //! | [`client`] | the reconnecting tarpc link of the clients |
 //! | [`defaults`] | the system defaults of script settings (`get_default`, `set_default`) |
+//! | [`download`] | an experiment's data as one reactor's CSV file or the zip of all (the web's `data.zip`, `chibioctl export`), streamed from `export_page` |
 //! | [`facade`] | blocking facades implementing `ControlService`, `ReactorControl`, `Controller` … |
 //! | [`runtime`], [`sock`] | the tokio runtime; binding sockets |
 //! | [`storage`] | experiment folders and metadata, the current-experiment pointer, the CSV export, a device's stored state |
@@ -38,6 +39,7 @@
 pub mod api;
 pub mod client;
 pub mod defaults;
+pub mod download;
 pub mod facade;
 pub mod finite;
 pub mod forward;

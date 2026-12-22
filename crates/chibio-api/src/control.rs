@@ -981,15 +981,6 @@ pub struct ExperimentEntry {
     pub condition: ExperimentCondition,
 }
 
-/// Arguments of [`ControlService::export_csv`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExportRequest {
-    /// Experiment folder; `None` = current.
-    pub experiment: Option<String>,
-    /// Devices to export; `None` = all.
-    pub devices: Option<Vec<DeviceId>>,
-}
-
 /// The state of an experiment ([`ControlService::experiment_state`]): the
 /// reactors that joined, with their scripts and every variable as last saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1063,14 +1054,6 @@ pub struct ScriptTime {
     pub t_real: Option<EpochMs>,
 }
 
-/// Result of [`ControlService::export_csv`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExportResult {
-    /// Absolute paths of the written CSV files (one per device).
-    pub files: Vec<String>,
-    pub rows: u64,
-}
-
 /// Where the next page of a device's CSV export ([`ExportPage`]) starts:
 /// the rows after `after`, up to `last_seq`, with `columns` and the values
 /// filled forward so far. Pass it back unchanged.
@@ -1090,7 +1073,7 @@ pub struct ExportCursor {
 /// One page of a device's CSV export (the manager's `export_page`): the
 /// CSV text of a bounded number of rows (the first page starts with the
 /// header line); `next` is `None` on the last page. Concatenated, the pages
-/// are the file the manager's `export` writes.
+/// are the device's CSV file (`chibio_manager::download`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportPage {
     /// The file name, `<label>.csv`, as `export` names it.

@@ -128,19 +128,6 @@ lease expiry (<= 30 s) instead of at once.
 
 ## Storage
 
-### CSV export holds a whole run in memory, inside the manager
-`export_csv` reads every record of a device into a `Vec`, renders the CSV
-into one `String` and then writes it
-(`crates/chibio-manager/src/storage/export.rs`, `export_csv` and `render`).
-It runs in the manager (`crates/chibio-manager/src/lifecycle.rs`,
-`export`), and every download re-runs it. A multi-week run has of the
-order of a million history rows per reactor (estimate, see "Sample rows"
-in docs/todos.md); on a 483 MB board this can exhaust memory in the
-manager, on which the experiments and the outside clients depend. Not
-measured.
-Fix: stream page by page to the file, and serve an existing export file
-when the data has not changed. (Independent review B13, 2026-12-09.)
-
 ## HAL
 
 ### A misrouted write can leave a stray actuator on another reactor

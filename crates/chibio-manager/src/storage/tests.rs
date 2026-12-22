@@ -7,14 +7,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use chibio_api::control::ExportRequest;
 use chibio_api::data::{Record, RecordBody};
 use chibio_api::ids::{DeviceId, Slot};
 use chibio_api::time::ClockTrust;
 use chibio_api::vars::Value;
 use chibio_clock::{EpochMs, VirtualClock};
 
-use super::io::list_names;
 use super::*;
 
 const T0: EpochMs = EpochMs(1_796_743_800_000); // 2026-12-08T15:30:00Z
@@ -386,17 +384,9 @@ fn csv_export() {
     );
     write_dev(&s, &e.folder, &dev("D2"), vec![sample_at(1.0, 9.0)]);
     write_dev(&s, &e.folder, &dev("D3"), vec![]);
-    let req = ExportRequest { experiment: None, devices: None };
-    let res = export_csv(&s, &req).unwrap();
-    assert_eq!(res.files.len(), 3);
-    assert_eq!(res.rows, 4 + 1);
-    for f in &res.files {
-        assert!(Path::new(f).is_absolute() && Path::new(f).exists(), "{f}");
-    }
-    let dir = t.path().join("experiments").join(&e.folder).join("export");
-    assert_eq!(list_names(&dir), ["D3.csv", "Reactor-A-D2.csv", "Reactor-A.csv", "notes.txt"]);
-    assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "");
-    let csv = fs::read_to_string(dir.join("Reactor-A.csv")).unwrap();
+    let whole = |d: &str| paged(&s, &e.folder, &dev(d), export::PAGE_ROWS);
+    let (file, csv, pages) = whole("D1");
+    assert_eq!((file.as_str(), pages), ("Reactor-A.csv", 1));
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(
         lines[0],
@@ -414,24 +404,23 @@ fn csv_export() {
     // History rows fill forward.
     assert!(lines[4].ends_with(",,reactor,0.7,37,\"a,b\"\"c\",true"), "{}", lines[4]);
     // D3 has no data: header only. D2 uses the sanitised readable name plus the id.
-    let d3 = fs::read_to_string(dir.join("D3.csv")).unwrap();
-    assert_eq!(d3.lines().count(), 1);
+    let (file, d3, _) = whole("D3");
+    assert_eq!((file.as_str(), d3.lines().count()), ("D3.csv", 1));
+    let (file, d2, _) = whole("D2");
+    assert_eq!((file.as_str(), d2.lines().count()), ("Reactor-A-D2.csv", 2));
 
-    // Page by page (data.zip), any page size: the same files.
-    for (device, file) in [("D1", "Reactor-A.csv"), ("D2", "Reactor-A-D2.csv"), ("D3", "D3.csv")] {
-        let whole = fs::read_to_string(dir.join(file)).unwrap();
+    // Any page size: the same files.
+    for device in ["D1", "D2", "D3"] {
+        let (file, csv, _) = whole(device);
         for max_rows in [1, 2, 3, 100] {
-            let (name, csv, _) = paged(&s, &e.folder, &dev(device), max_rows);
-            assert_eq!((name.as_str(), csv.as_str()), (file, whole.as_str()), "{device}, {max_rows} rows a page");
+            let (name, paged_csv, _) = paged(&s, &e.folder, &dev(device), max_rows);
+            assert_eq!((name, paged_csv), (file.clone(), csv.clone()), "{device}, {max_rows} rows a page");
         }
     }
-    assert!(export::export_page(&s, &e.folder, &dev("D9"), None, 10).is_err());
 
-    // Unknown device and missing experiment are errors.
-    assert!(export_csv(&s, &ExportRequest { experiment: None, devices: Some(vec![dev("D9")]) }).is_err());
-    s.end_experiment(&e.folder, T0).unwrap();
-    s.clear_current().unwrap();
-    assert!(export_csv(&s, &req).is_err());
+    // Unknown device and experiment are errors.
+    assert!(export::export_page(&s, &e.folder, &dev("D9"), None, 10).is_err());
+    assert!(export::export_page(&s, "nope", &dev("D1"), None, 10).is_err());
 }
 
 /// The export reads the history rows (`records` kind 0 with their
@@ -455,9 +444,8 @@ fn csv_export_fills_forward_until_a_removal() {
         vec![row(1.0, &[("a.x", 1.0), ("a.y", 10.0)]), row(2.0, &[("a.x", 2.0)]), row(3.0, &[("a.x", 3.0)]), row(4.0, &[("a.x", 4.0), ("a.y", 40.0)])],
         &[(2, "a.y")],
     );
-    let res = export_csv(&s, &ExportRequest { experiment: None, devices: None }).unwrap();
-    assert_eq!(res.rows, 4);
-    let csv = fs::read_to_string(&res.files[0]).unwrap();
+    let (_, csv, _) = paged(&s, &e.folder, &dev("D1"), export::PAGE_ROWS);
+    assert_eq!(csv.lines().count(), 1 + 4);
     let cells: Vec<(String, String)> = csv
         .lines()
         .skip(1)
@@ -500,7 +488,6 @@ fn an_experiment_is_deleted_with_its_data() {
     for name in ["keep", "drop"] {
         let e = s.create_experiment(&super::NewExperiment::named(name, T0, ClockTrust::Synced), &[library()], &chibio_script::library::undescribed).unwrap();
         write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(1.0, 0.5)]);
-        export_csv(&s, &ExportRequest { experiment: Some(e.folder.clone()), devices: None }).unwrap();
         folders.push(e.folder);
     }
     s.set_notes(&folders[1], "open connection").unwrap();
@@ -518,7 +505,7 @@ fn an_experiment_is_deleted_with_its_data() {
 }
 
 #[test]
-fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
+fn notes_are_set_for_the_current_and_for_ended_experiments() {
     let t = tempfile::tempdir().unwrap();
     let clock = vclock();
     let s = estore(t.path(), &clock);
@@ -535,11 +522,6 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     assert!(matches!(s.set_notes("nope", "x"), Err(StorageError::NotFound(_))));
     s.set_notes(&e.folder, "final, with \"quotes\"").unwrap();
 
-    // Exported next to the CSV files.
-    let req = ExportRequest { experiment: None, devices: None };
-    export_csv(&s, &req).unwrap();
-    let dir = t.path().join("experiments").join(&e.folder).join("export");
-    assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "final, with \"quotes\"");
 
     // After the end, by a fresh store (no cached connection).
     s.end_experiment(&e.folder, T0).unwrap();
@@ -547,8 +529,6 @@ fn notes_are_set_for_the_current_and_for_ended_experiments_and_exported() {
     let s2 = estore(t.path(), &clock);
     let n = s2.set_notes(&e.folder, "after the end").unwrap();
     assert_eq!((n.notes.as_str(), n.ended), ("after the end", Some(T0)));
-    export_csv(&s2, &ExportRequest { experiment: Some(e.folder.clone()), ..req }).unwrap();
-    assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "after the end");
 }
 
 #[test]

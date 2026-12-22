@@ -48,7 +48,7 @@ use std::time::Duration;
 
 use chibio_api::control::{
     ControlError, ControlResult, CreateExperiment, ExperimentCondition,
-    ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportCursor, ExportPage, ExportRequest, ExportResult, JoinRequest,
+    ExperimentEntry, ExperimentInfo, ExperimentRef, ExperimentState, ExportCursor, ExportPage, JoinRequest,
     LifecyclePhase, LifecycleState, MemberSpec, Presence, ResumeChunk, RunConfig, RunRequest, ScriptRow, ScriptSpec,
 };
 use chibio_api::data::ExperimentFile;
@@ -610,19 +610,6 @@ impl Lifecycle {
     }
 
     /// `export`: CSV files per device in the experiment's `export/` folder.
-    pub async fn export(&self, request: ExportRequest) -> ControlResult<ExportResult> {
-        let folder = match request.experiment.clone() {
-            Some(f) => f,
-            None => self.current_file().await?.ok_or(ControlError::NoExperiment)?.folder,
-        };
-        let store = self.store.clone();
-        blocking(move || {
-            let req = ExportRequest { experiment: Some(folder), ..request };
-            crate::storage::export_csv(&store, &req).map_err(io_err)
-        })
-        .await
-    }
-
     /// One page of a device's CSV file (`storage::export::export_page`).
     pub async fn export_page(&self, folder: String, device: DeviceId, page: Option<ExportCursor>) -> ControlResult<ExportPage> {
         let store = self.store.clone();

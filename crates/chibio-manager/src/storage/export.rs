@@ -1,15 +1,12 @@
-//! CSV export (docs/design.md, "CSV export"; `ControlService::export_csv`).
+//! CSV export (docs/design.md 7.9; the manager's `export_page`).
 //!
-//! One file per device, `<experiment>/export/<label>.csv`, written atomically;
-//! rows are the `sample` records (history rows), filled forward up to a
-//! variable's removal (a NULL history value). Each row carries both
-//! times: experiment time (`t_exp_s`, `t_exp_h`) and real time (`time_utc`,
-//! `t_real_ms`), translated from the experiment's time base (empty where
-//! it can't be). The exporter
-//! only reads (a read-only connection to the experiment database, one short
-//! read per device, safe while the datalogger writes); the manager runs it.
-//!
-//! `export/notes.txt` holds the experiment's notes (docs/design.md, "CSV export").
+//! One file per device, `<label>.csv`: rows are the `sample` records
+//! (history rows), filled forward up to a variable's removal (a NULL history
+//! value). Each row carries both times: experiment time (`t_exp_s`,
+//! `t_exp_h`) and real time (`time_utc`, `t_real_ms`), translated from the
+//! experiment's time base (empty where it can't be). The exporter only
+//! reads (a read-only connection to the experiment database, short reads,
+//! safe while the datalogger writes) and writes nothing.
 //!
 //! Decisions: if two devices end up with the same file label (equal readable
 //! names), the later ones (in the experiment's order) get `-<device id>`
@@ -17,18 +14,16 @@
 //! requesting a device that is not part of the experiment is an error.
 //!
 //! **Pages.** [`export_page`] renders a device's file in pages of a bounded
-//! number of rows (the reader rules, design.md 7.11), so that the web
-//! service can stream the file into its `data.zip` without the manager
-//! holding the whole file in memory or writing it to the flash. The first
-//! page fixes the last row (the newest committed one) and the columns; the
-//! cursor carries the values filled forward. [`export_csv`] writes the
-//! concatenated pages.
+//! number of rows (the reader rules, design.md 7.11), so that a download
+//! (`crate::download`: the web's `data.zip`, `chibioctl export`) streams
+//! the file without the manager holding all of it in memory. The first
+//! page holds the header and fixes the last row (the newest committed one)
+//! and the columns; the cursor carries the values filled forward.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
-use chibio_api::control::{ExportCursor, ExportPage, ExportRequest, ExportResult};
+use chibio_api::control::{ExportCursor, ExportPage};
 use chibio_api::data::{ExperimentFile, RecordBody, sanitise_experiment_name};
 use chibio_api::ids::DeviceId;
 use chibio_api::vars::Value;
@@ -37,9 +32,6 @@ use chibio_clock::EpochMs;
 use super::db::DbReader;
 use super::{ExperimentStore, Result, StorageError};
 
-/// The experiment's notes, written next to the CSV files on every export.
-pub const NOTES_FILE: &str = "notes.txt";
-
 /// The fixed leading columns.
 pub const FIXED_COLUMNS: [&str; 9] =
     ["reactor", "device_id", "seq", "time_utc", "t_real_ms", "t_exp_s", "t_exp_h", "slot", "source"];
@@ -47,55 +39,6 @@ pub const FIXED_COLUMNS: [&str; 9] =
 /// Rows per page of [`export_page`]: some 700 KB of CSV for a reactor with
 /// 30 variables, one bounded read.
 pub const PAGE_ROWS: usize = 2000;
-
-/// Exports the experiment named by `request` (`None` = current). Returns the
-/// absolute paths of the written files and the total number of rows.
-pub fn export_csv(store: &ExperimentStore, request: &ExportRequest) -> Result<ExportResult> {
-    let layout = store.layout();
-    let folder = match &request.experiment {
-        Some(f) => f.clone(),
-        None => store
-            .current_experiment()?
-            .ok_or_else(|| StorageError::Invalid("no current experiment".into()))?
-            .folder,
-    };
-    let exp = store.read_experiment(&folder)?;
-    let devices: Vec<DeviceId> = match &request.devices {
-        None => exp.devices.clone(),
-        Some(ds) => {
-            for d in ds {
-                if !exp.devices.contains(d) {
-                    return Err(StorageError::Invalid(format!("device {} is not part of {folder}", d.as_str())));
-                }
-            }
-            ds.clone()
-        }
-    };
-    let export_dir = layout.export_dir(&folder);
-    store.io().create_dir_all(&export_dir)?;
-    let mut files = Vec::new();
-    let mut total_rows = 0u64;
-    let reader = DbReader::open(&store.db_path(&folder))?;
-    for device in devices {
-        let mut csv = String::new();
-        let mut cursor = None;
-        let file = loop {
-            let page = render_page(&reader, &exp, &device, cursor.as_ref(), PAGE_ROWS)?;
-            csv.push_str(&page.csv);
-            total_rows += page.rows;
-            match page.next {
-                Some(c) => cursor = Some(c),
-                None => break page.file,
-            }
-        };
-        let path = export_dir.join(file);
-        store.io().write_atomic(&path, csv.as_bytes())?;
-        files.push(absolute(path).to_string_lossy().into_owned());
-    }
-    // The notes travel with the data (empty file if there are none).
-    store.io().write_atomic(&export_dir.join(NOTES_FILE), exp.notes.as_bytes())?;
-    Ok(ExportResult { files, rows: total_rows })
-}
 
 /// One page of `device`'s CSV file in the experiment `folder`: the header
 /// and the first rows (`page` `None`), else the rows after the cursor; at
@@ -113,10 +56,6 @@ pub fn export_page(
     }
     let reader = DbReader::open(&store.db_path(folder))?;
     render_page(&reader, &exp, device, page, max_rows)
-}
-
-fn absolute(p: PathBuf) -> PathBuf {
-    std::path::absolute(&p).unwrap_or(p)
 }
 
 /// The file label of each device of the experiment, in its order: the

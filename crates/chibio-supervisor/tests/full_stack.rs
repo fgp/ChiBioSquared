@@ -43,7 +43,7 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chibio_api::control::{
-    ControlError, ControlService, CreateExperiment, ExperimentCondition, ExportRequest, LifecyclePhase,
+    ControlError, ControlService, CreateExperiment, ExperimentCondition, LifecyclePhase,
     MemberSpec, ReactorControl, RunConfig, ScriptSpec,
 };
 use chibio_api::stream::PlainValue;
@@ -811,19 +811,18 @@ fn kill_tests() {
         assert!(r.last_seq(d).unwrap() >= 1);
     }
     drop(r);
-    let x = st
-        .control_long()
-        .export(ExportRequest {
-            experiment: Some(ended.file.folder.clone()),
-            devices: None,
-        })
-        .unwrap();
-    assert_eq!(x.files.len(), 2);
-    assert!(x.rows > 20);
-    assert!(x.files.iter().any(|f| f.ends_with("R-zero.csv")));
-    assert!(x.files.iter().any(|f| f.ends_with(&format!("{m2}.csv"))));
-    let csv = std::fs::read_to_string(x.files.iter().find(|f| f.ends_with("R-zero.csv")).unwrap())
-        .unwrap();
+    // The CSV files as a download streams them.
+    let mut ctl_long = st.control_long();
+    let folder = ended.file.folder.clone();
+    let mut csv_of = |d: &DeviceId| {
+        let mut out = Vec::new();
+        let w = chibio_manager::download::csv(&mut ctl_long, &folder, d, &mut out).unwrap();
+        (w, String::from_utf8(out).unwrap())
+    };
+    let (w0, csv) = csv_of(&m0);
+    let (w2, _) = csv_of(&m2);
+    assert_eq!((w0.file.as_str(), w2.file), ("R-zero.csv", format!("{m2}.csv")));
+    assert!(w0.rows + w2.rows > 20);
     assert!(csv.starts_with("reactor,device_id,seq,"));
     assert!(csv.contains("probe.n") && csv.contains("thermostat.target"));
 

@@ -2,10 +2,9 @@
 //! time: records, checkpoint rate, CSV export.
 
 use super::*;
-use chibio_api::control::ExportRequest;
 use chibio_api::ids::Output;
 
-use chibio_manager::storage::export_csv;
+use chibio_manager::storage::export::{PAGE_ROWS, export_page};
 
 #[test]
 fn standard_experiment_48h() {
@@ -82,17 +81,18 @@ fn standard_experiment_48h() {
     rig.exps
         .set_reactor_name(&rig.exp.folder, &rig.id, Some("R1"))
         .unwrap();
-    let res = export_csv(
-        &rig.exps,
-        &ExportRequest {
-            experiment: None,
-            devices: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(res.files.len(), 1);
-    assert_eq!(res.rows as usize, samples(&db_records(&rig)).len());
-    let csv = std::fs::read_to_string(&res.files[0]).unwrap();
+    // The pages (as a download streams them), concatenated.
+    let (mut csv, mut rows, mut cursor) = (String::new(), 0, None);
+    let file = loop {
+        let page = export_page(&rig.exps, &rig.exp.folder, &rig.id, cursor.as_ref(), PAGE_ROWS).unwrap();
+        csv.push_str(&page.csv);
+        rows += page.rows;
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => break page.file,
+        }
+    };
+    assert_eq!(rows as usize, samples(&db_records(&rig)).len());
     let mut lines = csv.lines();
     let header = lines.next().unwrap();
     for col in [
@@ -113,5 +113,5 @@ fn standard_experiment_48h() {
         );
     }
     assert!(lines.next().unwrap().starts_with("R1,"));
-    assert!(res.files[0].ends_with("/R1.csv"));
+    assert_eq!(file, "R1.csv");
 }

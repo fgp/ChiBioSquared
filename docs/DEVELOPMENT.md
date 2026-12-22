@@ -556,7 +556,7 @@ chibioctl reactor <dev> activate <script> | deactivate <script> | all-off
 chibioctl reactor <dev> records [--experiment F] [--after N] [--limit N] [--tail] [--follow] [--newest] [--before SEQ] [--kind K]... [--event E]... [--source S]...
 chibioctl reactor <dev> history --names A,B [--from S] [--to S] [--max-points N] [--experiment F]
 chibioctl reactor <dev> measure temps|od [N] | restart
-chibioctl export [--experiment F] [--device D]... | db query <sql> [--param JSON]... [--experiment F]
+chibioctl export <PATH|-> [--experiment F] [--device D] | db query <sql> [--param JSON]... [--experiment F]
 chibioctl --offline [--data-dir ROOT] export | db query | exp list | exp state | exp history | reactor <id> records|history
 chibioctl hal devices | health | hal-info | scan | info <dev> | temps <dev> | reprobe <slot> | all-off <dev>
 chibioctl hal reset-fault <dev> | reset-heater-lock <dev>
@@ -676,8 +676,8 @@ con.close()
 ```
 The device has no `sqlite3` binary. A plain file copy of a database in use
 can be inconsistent: copy it after the experiment ended (the WAL is then
-empty and only `experiment.sqlite` matters), or use `chibioctl export` (CSV)
-while it runs.
+empty and only `experiment.sqlite` matters), or use `chibioctl export` (the zip, or one
+reactor's CSV) while it runs.
 
 ## Device directories
 

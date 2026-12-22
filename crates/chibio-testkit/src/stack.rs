@@ -897,12 +897,12 @@ impl StackRig {
     /// real time minus experiment time is constant), and within the rig's
     /// run. Returns a summary.
     pub fn check_times(&self, var: &str) -> Result<String, String> {
-        use chibio_api::control::{ExportRequest, HistoryQuery, RecordQuery};
+        use chibio_api::control::{HistoryQuery, RecordQuery};
         let db = self.db_path().map_err(|e| e.to_string())?;
         let tb = chibio_manager::storage::db::DbReader::open(&db)
             .and_then(|r| r.time_base())
             .map_err(|e| format!("the time base: {e}"))?;
-        let mgr = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
+        let mut mgr = chibio_manager::api::ControlClient::new(chibio_manager::control_socket(self.sock.path()))
             .with_deadline(Duration::from_secs(120));
         // "Now" at each check: the stack keeps recording while the queries
         // and the export run, so their newest rows can be newer than the
@@ -928,10 +928,17 @@ impl StackRig {
                 n_hist += 1;
             }
         }
-        let res = mgr.export(ExportRequest { experiment: None, devices: None }).map_err(|e| format!("export: {e}"))?;
+        let folder = mgr
+            .current_experiment()
+            .map_err(|e| format!("current_experiment: {e}"))?
+            .ok_or("no current experiment")?
+            .file
+            .folder;
         let mut n_csv = 0;
-        for f in &res.files {
-            let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+        for d in &self.devices {
+            let mut out = Vec::new();
+            let f = chibio_manager::download::csv(&mut mgr, &folder, d, &mut out).map_err(|e| format!("the CSV of {d}: {e}"))?.file;
+            let text = String::from_utf8(out).map_err(|e| format!("{f}: {e}"))?;
             let mut lines = text.lines();
             let header: Vec<&str> = lines.next().unwrap_or_default().split(',').collect();
             let col = |n: &str| header.iter().position(|h| *h == n).ok_or_else(|| format!("{f}: no column {n}"));

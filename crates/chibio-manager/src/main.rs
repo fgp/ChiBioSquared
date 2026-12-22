@@ -15,7 +15,8 @@
 //! **Offline mode** (design.md 7.11): `chibio-manager --offline <command>
 //! [<json-args>] --data-root …` answers one read of the stack's data
 //! without the stack, as the served call would, and prints the reply as
-//! JSON: `experiments`, `experiment_state`, `export`, `history`, `records`,
+//! JSON: `experiments`, `experiment_state`, `experiment_scripts`,
+//! `export_page`, `history`, `records`,
 //! `query`; `<json-args>` is an object with the call's arguments (missing
 //! ones are `null`). Refused while a manager holds the lock (the stack
 //! runs); it holds the lock itself meanwhile. `chibioctl --offline` runs
@@ -194,7 +195,12 @@ fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
         Ok(match cmd[0].as_str() {
             "experiments" => j(local.experiments(d).await)?,
             "experiment_state" => j(local.experiment_state(d, arg(&a, "experiment").map_err(bad)?).await)?,
-            "export" => j(local.export(d, arg(&a, "request").map_err(bad)?).await)?,
+            "experiment_scripts" => j(local
+                .experiment_scripts(d, arg(&a, "experiment").map_err(bad)?, arg(&a, "include_sources").map_err(bad)?)
+                .await)?,
+            "export_page" => j(local
+                .export_page(d, arg(&a, "experiment").map_err(bad)?, arg(&a, "device").map_err(bad)?, arg(&a, "page").map_err(bad)?)
+                .await)?,
             "history" => j(local
                 .history(
                     d,
@@ -215,7 +221,7 @@ fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
             }
             other => {
                 return Err(bad(format!(
-                    "unknown command {other:?} (experiments, experiment_state, export, history, records, query)"
+                    "unknown command {other:?} (experiments, experiment_state, experiment_scripts, export_page, history, records, query)"
                 )));
             }
         })

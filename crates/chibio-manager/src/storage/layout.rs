@@ -33,7 +33,4 @@ impl Layout {
     pub fn scripts_dir(&self, folder: &str) -> PathBuf {
         chibio_store_read::scripts_dir(&self.experiment_dir(folder))
     }
-    pub fn export_dir(&self, folder: &str) -> PathBuf {
-        self.experiment_dir(folder).join("export")
-    }
 }

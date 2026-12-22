@@ -214,56 +214,18 @@ async fn experiment_info(s: &AppState, folder: &str) -> ApiResult<ExperimentInfo
     Ok(sup.experiment(folder.to_string()).await?)
 }
 
-/// All data of an experiment as a zip archive: the CSV file of every reactor,
-/// the experiment's state (`settings.json`) and its scripts (`scripts/`, the
-/// experiment's copy of the library, paths kept). The CSV files are streamed
-/// page by page from the manager's `export_page` (a guard per page), so the
-/// download starts at once and nothing is written to the flash. An error
-/// after the start aborts the download.
+/// All data of an experiment as a zip archive (`chibio_manager::download`:
+/// the CSV file of every reactor, `settings.json`, the experiment's
+/// `scripts/`), the same as `chibioctl export`. Streamed as the manager's
+/// `export_page` hands out the pages: the download starts at once and
+/// nothing is written to the flash. An error after the start aborts the
+/// download.
 async fn data_zip(State(s): S, Path(folder): Path<String>) -> ApiResult<Response> {
-    use crate::archive::Part;
-
-    let info = experiment_info(&s, &folder).await?;
-    let folder = info.file.folder.clone();
-    let state = s.backend.sup().await?.experiment_state(Some(folder.clone())).await?;
-    let settings = serde_json::to_vec_pretty(&state)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-    let mut extra = vec![("settings.json".to_string(), settings)];
-    extra.extend(experiment_scripts(&s, &folder).await?.into_iter().map(|(p, t)| (format!("scripts/{p}"), t.into_bytes())));
-    let (parts, body) = crate::archive::stream(&folder);
-    let devices = info.file.devices.clone();
-    let exp = folder.clone();
-    tokio::spawn(async move {
-        let send = async |p: std::io::Result<Part>| parts.send(p).await.map_err(|_| "the client has gone".to_string());
-        let run = async {
-            for (name, content) in extra {
-                send(Ok(Part::File(name))).await?;
-                send(Ok(Part::Data(content))).await?;
-            }
-            for device in devices {
-                let mut cursor = None;
-                let mut first = true;
-                loop {
-                    let sup = s.backend.sup().await.map_err(|e| e.to_string())?;
-                    let page = sup.export_page(exp.clone(), device.clone(), cursor).await.map_err(|e| e.to_string())?;
-                    drop(sup);
-                    if first {
-                        send(Ok(Part::File(page.file))).await?;
-                        first = false;
-                    }
-                    send(Ok(Part::Data(page.csv.into_bytes()))).await?;
-                    match page.next {
-                        Some(c) => cursor = Some(c),
-                        None => break,
-                    }
-                }
-            }
-            Ok::<(), String>(())
-        };
-        if let Err(e) = run.await {
-            tracing::warn!("exporting {exp}: {e}");
-            let _ = send(Err(std::io::Error::other(e))).await;
-        }
+    let folder = experiment_info(&s, &folder).await?.file.folder;
+    let mut src = crate::archive::Manager { state: s, rt: tokio::runtime::Handle::current() };
+    let f = folder.clone();
+    let body = crate::archive::stream(format!("the data of {folder}"), move |out| {
+        chibio_manager::download::zip(&mut src, &f, out).map(|_| ())
     });
     let mut resp = Response::new(body);
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));

@@ -638,7 +638,7 @@ by hand (`--session ID` on `set` lets several commands share a session).
 
 | Command | Does | Example |
 |---|---|---|
-| `export [--experiment FOLDER] [--device DEV ...]` | Write the CSV files (section 5). Default: the current experiment, else the newest. With `--offline`: without the running system | `chibioctl export` |
+| `export PATH [--experiment FOLDER] [--device DEV]` | Write the experiment's data to `PATH` (`-`: standard output): the zip that **Download data** gives, or with `--device` that reactor's CSV file (section 5.2). Default: the current experiment, else the newest. With `--offline`: without the running system | `chibioctl export data.zip` |
 | `db query SQL [--param JSON ...] [--experiment FOLDER]` | Run SQL on an experiment's database as given (read-write, no safeguards: for experts; a long query delays the datalogger's commits) | `chibioctl db query "select count(*) from records"` |
 
 **Hardware diagnostics** (`hal ...`, passed on to the HAL by the manager)
@@ -668,7 +668,7 @@ chibioctl reactor M0 set turbidostat.target 0.6
 chibioctl reactor M0 activate turbidostat
 chibioctl reactor M0 history --names od.value
 chibioctl exp end
-chibioctl export
+chibioctl export data.zip
 ```
 
 ### 3.4 What only chibioctl can do
@@ -867,7 +867,6 @@ device unless configured otherwise (`CHIBIO_DATA_DIR`, section 8.4):
     2026-12-08T15-30-00_growth-curve/   creation time (UTC) and the name
       experiment.sqlite                 the experiment's database
       scripts/                          copy of the script directory, made at creation
-      export/                           CSV files, written on request
   scripts/                              the user script directory (section 4.1)
 ```
 
@@ -888,65 +887,28 @@ last second is lost.
 ### 5.2 CSV export
 
 Export with **Download data** on the Experiments page or with
-`chibioctl export`. Both write one file per reactor,
-`export/<name>.csv`, named after the reactor's name in the experiment (or
-its device ID); if two reactors have the same name, the later files get
-`-<device id>` appended. `export/notes.txt` holds the experiment's notes. A
-new export overwrites the old files. **Download data** sends a zip archive with the
-CSV files, `settings.json` (the experiment's notes, and for each reactor its
-scripts by path, when they were on, and all variables as last saved,
-section 2.10) and the experiment's scripts under `scripts/`. A script whose
-copy was changed after the creation is exported with a warning comment on
-its first line; a missing one as a file holding only a comment that says so.
-It is safe while the experiment runs, but it reads the database only, so it
-holds what is committed: up to one commit interval (a minute by default,
-section 8.4) of the most recent data is not in it yet.
-
-Each row is one moment at which at least one recorded value changed
-(at most about one per second). Values that did not change are repeated
-from the earlier rows, so every row is complete; a value that has not been
-recorded yet is empty. The columns, in order:
-
-| Column | Meaning |
-|---|---|
-| `reactor` | Name of the reactor in the experiment, or its device ID |
-| `device_id` | Permanent device ID |
-| `seq` | Record number (increases by one per record, per reactor) |
-| `time_utc` | Real (clock) time, ISO 8601 with milliseconds and `Z`; empty if it is not known (see below) |
-| `t_real_ms` | The same as milliseconds since 1970 |
-| `t_exp_s`, `t_exp_h` | Experiment time in seconds and in hours |
-| `slot` | Slot at the time of recording |
-| `source` | Who recorded the row: a script name, or the runtime |
-| then one column per recorded value | Sorted by name; empty only before the value's first recording |
-
-The value columns are variable names such as `hw.temp.ir`, `hw.temp.internal`,
-`hw.temp.external`, `hw.heater.duty`, `hw.stir.level`,
-`thermostat.target`, and the values the scripts record, written as
-`<script>.<name>`, for example `od.value`, `od.raw`, `turbidostat.target`,
-`chemostat.pump1_rate` and `chemostat.pump2_rate`.
-Which columns exist depends on the controllers used. The format: comma
-separated, decimal point, `\n` line ends, text in quotes where needed.
-
-**Both times.** Every row has experiment time and real time. Real time is
-exact for every boot of the controller in which the clock was synchronised
-(NTP) or set at some point (any time before the next reboot). For a boot
-in which it never was, the real times continue those of the boot before,
-as if the controller had not been down (section 6).
-
-### 5.3 Copying data off the device
-
-Copy the export folder, or the whole experiment folder, with `scp` or
-`rsync`:
+`chibioctl export`. Both give the same zip archive: one CSV file per
+reactor, `<name>.csv`, named after the reactor's name in the experiment (or
+its device ID; if two reactors have the same name, the later files get
+`-<device id>` appended), `settings.json` (the experiment's notes, and for
+each reactor its scripts by path, when they were on, and all variables as
+last saved, section 2.10) and the experiment's scripts under `scripts/`. A
+script whose copy was changed after the creation is exported with a warning
+comment on its first line; a missing one as a file holding only a comment
+that says so. `chibioctl export --device DEV` gives one reactor's CSV file
+instead. The data is sent while it is read, so the download starts at once
+and nothing is written on the device.
 
 ```sh
-scp -r root@<device>:/var/lib/chibiosq/experiments/<folder>/export .
+ssh root@<device> chibioctl export - > data.zip
+ssh root@<device> chibioctl export --device M0 - | head
 ```
 
 The database `experiment.sqlite` can be copied too. For an experiment that
 is still running, do not copy the file by itself (a copy of a database in
 use can be inconsistent); export CSV instead, or copy it after the
 experiment has ended. A copied data directory can be exported on another
-machine with `chibioctl export --data-dir DIR`.
+machine with `chibioctl --offline --data-dir DIR export data.zip`.
 
 ### 5.4 Reading the database yourself
 

@@ -62,7 +62,7 @@ pub mod deadlines {
     pub const SCAN: Duration = Duration::from_secs(60);
     /// The reactor's stops and experiment changes.
     pub const STOP: Duration = Duration::from_secs(120);
-    /// `end_experiment`, `export_csv`.
+    /// `end_experiment`.
     pub const LONG: Duration = Duration::from_secs(120);
     /// Added to `max_wait` for the long poll `wait_events`.
     pub const EVENT_WAIT_MARGIN: Duration = Duration::from_secs(10);

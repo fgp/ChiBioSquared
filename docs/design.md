@@ -139,7 +139,7 @@ the clients.
 | `chibio-clock` | lib | `Clock` trait (`now`, `wall`, `boot_ns`: `CLOCK_BOOTTIME`, which all processes of a boot read alike, `boot_id`), `SystemClock`, `VirtualClock`, `Signal`, `MonoTime`, `EpochMs` | — |
 | `chibio-api` | lib | The contracts: identifiers, HAL types and traits (`Controller`, `Reactor`, `HalAdmin`), `Backend`/`SlotBackend`, `SafetyConfig`, variable types, `ReactorControl`, `ControlService`, the data-stream types (keys, entries, batches, records, `watch`), the message bounds (`limits`), `ClockTrust`. No implementations | clock |
 | `chibio-cq` | lib | The command queue: the `SOCK_SEQPACKET` transport, the codec, the server (dispatcher, lanes) and client, the service tables of the HAL, reactor, supervisor, datalogger and manager (`services/`), keyed-state helpers of the data stream, the real-time setup (`rt`), the logging (to journald, without blocking; `logging`), the parent pipe, pid locks; also mimalloc, the global allocator of every binary | api |
-| `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; `logs` (the journal through `journalctl`); offline mode; the generated async and blocking tarpc clients; `storage` (experiment folders and metadata, the pointer, CSV export) | api, cq, datalogger (the database's write side, for the experiment metadata), script, store-read |
+| `chibio-manager` | lib + bin | The manager: the outside clients' tarpc services (`control.json.sock`, `hal.json.sock`, `reactors.json.sock`), generated from the command queue's tables and forwarded over `CqMux`; the experiment lifecycle; the datalogger subscription and its window; `state`, `watch_next`, `history`, `records`, `query`; `logs` (the journal through `journalctl`); offline mode; the generated async and blocking tarpc clients; `storage` (experiment folders and metadata, the pointer, CSV export pages); `download` (the data zip or one CSV file, streamed) | api, cq, datalogger (the database's write side, for the experiment metadata), script, store-read |
 | `chibio-hal-core` | lib | The HAL logic, generic over a backend: routing by device, executors, leases and TTLs, interlock, envelope, fault model, scan, watchdog gating | api, clock |
 | `chibio-sim` | lib | Simulator backend: physics (growth, dilution, optics, heat) and fault injection | api, clock |
 | `chibio-hal` | bin `chibio-hal` (+ `chibio-hal-client`) | Real backend: Linux I2C and GPIO, chip drivers, bus with retries, hardware lock; the HAL server (command queue); a fake bus for tests | hal-core, sim, cq |
@@ -1367,7 +1367,6 @@ and `CHIBIO_SYSTEM_SCRIPT_DIR` (the shipped scripts, default
       experiment.sqlite-wal      # SQLite write-ahead log (while in use)
       experiment.sqlite-shm      # SQLite shared memory (while in use)
       scripts/                   # the experiment's copy of the script library
-      export/                    # CSV exports and notes.txt, on request
   scripts/                       # the user's script library (docs/controlscripts.md)
 ```
 
@@ -1846,26 +1845,28 @@ publishes the items as its stream's events (section 9).
 
 ### 7.9 CSV export
 
-`export` (the manager; `chibioctl export`) writes, into the experiment's
-`export/` folder:
+An experiment's data leaves the device as one reactor's CSV file, or as a
+zip (the web service's `data.zip`, `chibioctl export`) with, under a folder
+named like the experiment:
 
-* one file per device that joined, `<label>.csv`, where the label is the
-  sanitised readable name or the device ID (`-<device id>` is appended if
-  two labels collide);
-* `notes.txt` with the experiment's notes.
+* one CSV file per device that joined, `<label>.csv`, where the label is
+  the sanitised readable name or the device ID (`-<device id>` is appended
+  if two labels collide);
+* `settings.json`, the experiment's `experiment_state` (its notes among
+  them);
+* `scripts/`, the experiment's copy of the library as `experiment_scripts`
+  hands it out (a changed file with a warning on top).
 
-Files are written atomically and overwritten by the next export. The
-export only reads the database, so it runs while the datalogger writes; it
-contains what is committed (up to one commit interval behind).
-
-`export_page(experiment, device, page)` (the manager) renders the same file
-in pages of at most 2000 rows and writes nothing: the first page (`page`
-`None`) holds the header and fixes the last row (the newest committed one)
-and the columns; each page's cursor carries the values filled forward, as
-their cell text. Concatenated, the pages are the file `export` writes. The
-web service's `data.zip` streams them into the zip page by page, so the
-download starts at once, the manager never holds a whole file, and nothing
-is written to the flash.
+Nothing is written on the device: the CSV files are rendered by the
+manager's `export_page(experiment, device, page)` in pages of at most 2000
+rows. The first page (`page` `None`) holds the header and fixes the last
+row (the newest committed one) and the columns; each page's cursor carries
+the values filled forward, as their cell text. The client writes the pages
+out as they come (`chibio_manager::download`, shared by the web service and
+`chibioctl`), so a download starts at once, and neither the manager nor the
+client holds a whole file. The export only reads the database, so it runs
+while the datalogger writes; it contains what is committed (up to one
+commit interval behind).
 
 Rows are the history rows in `seq` order. Columns: `reactor`, `device_id`,
 `seq`, `time_utc` (ISO 8601 with milliseconds), `t_real_ms`, `t_exp_s`,
@@ -1876,8 +1877,9 @@ experiment time, `time_utc`/`t_real_ms` its real time from the time base
 (8.4), empty where it can't be translated. Separator `,`, decimal point `.`, line end `\n`, RFC
 4180 quoting. A device without data gives a header-only file.
 
-`chibioctl --offline export` runs the same code without a running stack, on
-a copy of the data for example (through `chibio-manager --offline`).
+`chibioctl --offline export` does the same without a running stack, on a
+copy of the data for example (each call through `chibio-manager
+--offline`).
 
 ### 7.10 Resume
 
@@ -1969,8 +1971,7 @@ rules.
 
 ### 7.12 Crash-injection `Io` layer, the pointer and half-finished experiments
 
-Files outside the database (the pointer, the CSV exports, the experiment
-folders) are written through `storage::Io`. `write_atomic` is the one
+Files outside the database (the pointer, the experiment folders) are written through `storage::Io`. `write_atomic` is the one
 protocol: write `<name>.tmp`, fsync it, rename it over `<name>`, fsync the
 directory.
 
