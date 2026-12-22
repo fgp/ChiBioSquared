@@ -1723,8 +1723,12 @@ At the end, a member that could not be stopped stores nothing once the
 experiment is closed (nothing is open, or another experiment with another
 id). A datalogger restarted during a run opens the experiment again at
 its own start, before the reactors reconnect, and goes on storing what
-they resend (each value with its original id) without the manager. An
-item that carries an id which is not the open experiment's (or arrives
+they resend (each value with its original id) without the manager. If
+that open fails (e.g. the database is busy), the manager opens it a moment
+later, and what the reactors resent meanwhile is kept in the live view:
+the open marks every value that carries the experiment's id for the next
+commit, so the stored state catches up without the owners sending again.
+An item that carries an id which is not the open experiment's (or arrives
 while none is open) is a warning in the datalogger's log, once per
 connection and id: normally a member that was absent at an end, or the
 shadow an owner resends after a restart of the datalogger.

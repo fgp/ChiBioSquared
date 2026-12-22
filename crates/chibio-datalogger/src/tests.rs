@@ -606,6 +606,28 @@ fn a_clear_removes_older_keys_from_the_live_view_only() {
     assert!(!values_of(&snap).iter().any(|(k, _)| k == "run/timer/s/tick"));
 }
 
+/// A datalogger that could not open the experiment at its start (the
+/// database locked) gets the owners' full states first and is told to open
+/// it later: what carries the experiment's id is stored then, also a value
+/// that does not change again (device stress, 2026-12-22).
+#[test]
+fn values_of_the_experiment_read_before_its_open_are_stored() {
+    let mut rig = Rig::new();
+    let a = connect(&rig, 10, DEV, "script:s");
+    a.set("var/s.x", 1i64).set("script/s/n", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    // A new datalogger, nothing open yet; the owner sends its full state.
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    let a = connect(&rig, 11, DEV, "script:s");
+    a.set("var/s.x", 2i64).set("script/s/n", 2i64).checkpoint();
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    rig.ds.commit_now().unwrap();
+    let st = rig.stored(DEV);
+    assert_eq!(st["var/s.x"], PlainValue::Int(2));
+    assert_eq!(st["script/s/n"], PlainValue::Int(2));
+}
+
 /// `datalogger/dropped_updates`: the sum of the checkpoints' `dropped`
 /// since the datalogger's start, in memory (docs/datasink.md 5.4).
 #[test]

@@ -1042,9 +1042,20 @@ impl Board {
                 d.committed_seq = d.committed_seq.max(seq);
             }
         }
-        // Nothing sent before belongs to this experiment.
+        // Nothing sent before belongs to this experiment, but what carries
+        // its id: values that arrived before the open (a datalogger whose
+        // open at its start failed, opened again by the manager once the
+        // owners had sent their full states) are stored with the next
+        // commit, else a value that does not change again would never be.
+        self.tick += 1;
+        let tick = self.tick;
         for d in self.devs.values_mut() {
             d.dirty.clear();
+            for (k, st) in &d.state {
+                if st.experiment == Some(id) {
+                    d.dirty.insert(k.clone(), tick);
+                }
+            }
             d.commit_mark = None;
             d.commit_written = None;
             d.t_max = None;
