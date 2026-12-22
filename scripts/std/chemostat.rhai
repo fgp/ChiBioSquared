@@ -50,7 +50,7 @@ declare_variable("pump1_plan", #{ defaultvalue: "", direction: "bidirectional", 
                         description: "the medium pump rates expected to be requested in the cycles after this one (ml/min, comma-separated; empty: the rate stays). A forecast, revised as rarely as possible. Informational: the chemostat does not use it" });
 declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
                            description: "what the ramp will still pump of the rates requested so far (nominal)" });
-declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+declare_variable("flow", #{ direction: "bidirectional", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
@@ -60,6 +60,8 @@ declare_event("pumped_out");             // the waste pump is done (its `done` e
 declare_event("pumping");                // the pumps start (every cycle)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
+const LEAD = 15.0;                       // s; the longest a cycle takes to reach its pumping
+const SHORT = 2.0;                       // s; below this a pump run is imprecise enough to want legacy's factor of 4
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
 const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
 const STEADY = 5.0;                      // s after a start: the spin-up (at most 3 s) is over
@@ -149,15 +151,15 @@ fn handle_measured(info) {
         pending += state.requests[i] * (n - 1 - age);   // the shares still to come
     }
     medium /= n;
-    chemostat.pump1_dosed = medium;
-    chemostat.pump1_pending = pending / n * chemostat.cycle;
-    let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
+    let dosed = medium;
+    let still = pending / n * chemostat.cycle;
+    let least = rate_for(waste_time(run_time(medium)));
     let slack = 0.06 * chemostat.flow / chemostat.cycle;
     if medium > 0.0 && chemostat.pump2_rate < least - slack {
         // A rate set too low for the requested medium is worth a warning; one that only
         // falls short of the ramp's tail (the request has already dropped) is not.
         let requested = chemostat.pump1_rate;
-        if requested > 0.0 && chemostat.pump2_rate < 4.0 * requested + CLEAR * chemostat.flow / chemostat.cycle - slack {
+        if requested > 0.0 && chemostat.pump2_rate < rate_for(waste_time(run_time(requested))) - slack {
             log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${requested}: raised to ${least}`);
         }
         chemostat.pump2_rate = least;
@@ -170,14 +172,52 @@ fn handle_measured(info) {
         waste = max(waste, if state.cycles % 5 == 1 { FLUSH } else { run_time(least) });
     }
 
+    // The medium may never run longer than the waste run allows: the waste pump
+    // carries away what the medium pump brings in, and the vial overflows if it
+    // falls behind. `waste` is already capped, so the cap is enforced here, on
+    // the medium, rather than on each run on its own.
+    let medium_t = run_time(medium);
+    if medium_t > 0.0 && waste_time(medium_t) > waste + 0.06 {
+        let allowed = medium_allowed(waste);
+        log_warn(`the medium run of ${medium_t} s needs a waste run of ${waste_time(medium_t)} s, which does not fit in a cycle: the medium is cut to ${allowed} s`);
+        medium_t = allowed;
+        dosed = rate_for(medium_t);
+    }
+    // Only now, so that what is published is what the pump will really run.
+    chemostat.pump1_dosed = dosed;
+    chemostat.pump1_pending = still;
+
     state.drained = now() + waste;
     emit("pumping");
     if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
-    if medium > 0.0 { pump_run("pump1", run_time(medium)); }
+    if medium_t > 0.0 { pump_run("pump1", medium_t); }
 }
 
 // How long (s) a pump runs per cycle to pump `rate` ml/min: at most all the time.
-fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, min(60.0 * chemostat.cycle, MAX_RUN)) }
+fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, cap()); }
+
+// The rate (ml/min) a run of `t` s stands for: the inverse of `run_time`.
+fn rate_for(t) { t * chemostat.flow / chemostat.cycle }
+
+// The longest any single pump run may be (s). The pumps start a few seconds into the
+// cycle (the culture is settled and measured first), and the waste run has to be over
+// before the next one begins, so the cycle is not all available.
+fn cap() { min(60.0 * chemostat.cycle - LEAD, MAX_RUN) }
+
+// How long the waste pump must run (s) for a medium run of `t` s. Legacy's factor
+// is 4, which matters for the short runs it used: starting and stopping a
+// peristaltic pump is what is imprecise, so a 1 s run may be off by a large
+// fraction. Beyond `SHORT` the relative error is small and a factor of 2 is
+// margin enough, which is what keeps long runs (a slow pump, a large dose) inside
+// the cycle at all. CLEAR is legacy's extra clearing run.
+fn waste_time(t) { 2.0 * t + 2.0 * min(t, SHORT) + CLEAR }
+
+// The longest medium run (s) whose waste run still fits in `waste` s.
+fn medium_allowed(waste) {
+    let t = (waste - CLEAR) / 4.0;
+    if t > SHORT { t = (waste - CLEAR - 2.0 * SHORT) / 2.0; }
+    max(t, 0.0)
+}
 
 fn handle_pumped_out(info) { stir(); }
 

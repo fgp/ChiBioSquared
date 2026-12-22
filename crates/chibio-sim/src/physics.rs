@@ -62,6 +62,12 @@ pub struct PhysicsParams {
     pub pump_flow_drift_rel: f64,
     /// ... and this correlation time (s).
     pub pump_flow_drift_tau_s: f64,
+    /// Scatter of a pump run's effective *duration* (σ, s): each run delivers
+    /// `flow * (T + N(0, σ))` instead of `flow * T`. This is where a peristaltic
+    /// pump's error really sits --- starting and stopping is what is imprecise,
+    /// not the flow while it turns --- so short runs are relatively far less
+    /// accurate than long ones (0: none).
+    pub pump_run_time_jitter_s: f64,
     // --- thermal ---
     /// Ambient temperature (°C).
     pub ambient_c: f64,
@@ -137,6 +143,7 @@ impl Default for PhysicsParams {
             pump_flow_ml_s: [4.0; 4],
             pump_roles: [PumpRole::Inflow, PumpRole::Outflow, PumpRole::Inflow, PumpRole::Inflow],
             pump_flow_jitter_rel: 0.0,
+            pump_run_time_jitter_s: 0.0,
             pump_flow_drift_rel: 0.0,
             pump_flow_drift_tau_s: 7200.0,
             ambient_c: 25.0,
@@ -258,6 +265,14 @@ pub struct ReactorState {
     pub pump_on_s: [f64; 4],
     /// Factor on each pump's flow for its current run (jitter and drift).
     pub pump_factor: [f64; 4],
+    /// This run's duration error (s), drawn when the pump starts. A positive
+    /// error is settled as a slug of `flow * eps` when the run stops; a negative
+    /// one is a dead time at the start of the run, during which the pump turns
+    /// without moving liquid. Both make the run deliver `flow * (T + eps)`;
+    /// neither ever moves liquid the wrong way.
+    pump_run_eps: [f64; 4],
+    /// What is left of a negative error's dead time (s).
+    pump_dead_s: [f64; 4],
     /// Log of each pump's slow drift factor, and when it was last updated.
     pump_drift: [(f64, Option<MonoTime>); 4],
     /// Total volume (ml) that overflowed (spilled out of the vial).
@@ -287,6 +302,8 @@ impl ReactorState {
             pumps: [PumpDrive::Off; 4],
             pump_on_s: [0.0; 4],
             pump_factor: [1.0; 4],
+            pump_run_eps: [0.0; 4],
+            pump_dead_s: [0.0; 4],
             pump_drift: [(0.0, None); 4],
             overflow_ml: 0.0,
             name: String::new(),
@@ -344,8 +361,45 @@ impl ReactorState {
             }
             self.pump_drift[i] = (log_drift, Some(self.last_update));
             self.pump_factor[i] = (log_drift + rng.noise(p.pump_flow_jitter_rel)).exp();
+            self.pump_run_eps[i] = if p.pump_run_time_jitter_s > 0.0 { rng.noise(p.pump_run_time_jitter_s) } else { 0.0 };
+            self.pump_dead_s[i] = (-self.pump_run_eps[i]).max(0.0);
+        }
+        if drive == PumpDrive::Off && self.pumps[i] != PumpDrive::Off {
+            // The run ends: settle its duration error as a slug, positive or
+            // negative, in the direction the pump was running.
+            // What is left of a dead time the run was too short to use up is a
+            // shortfall that nothing can settle: the run simply delivered less.
+            let eps = std::mem::take(&mut self.pump_run_eps[i]) + std::mem::take(&mut self.pump_dead_s[i]);
+            if eps > 0.0 {
+                let sign = if self.pumps[i] == PumpDrive::Reverse { -1.0 } else { 1.0 };
+                self.transfer(p, i, sign * p.pump_flow_ml_s[i] * self.pump_factor[i] * eps);
+            }
         }
         self.pumps[i] = drive;
+    }
+
+    /// Moves `v` ml through pump `i` at once (negative: the other way), with the
+    /// same effect on OD, volume and temperature as running it would have had.
+    fn transfer(&mut self, p: &PhysicsParams, i: usize, v: f64) {
+        let (mut add, mut rem) = (0.0, 0.0);
+        match p.pump_roles[i] {
+            PumpRole::Inflow => {
+                if v > 0.0 { add = v } else { rem = -v }
+            }
+            PumpRole::Outflow => {
+                if v > 0.0 { rem = v } else { add = -v }
+            }
+        }
+        if add > 0.0 {
+            let v1 = self.volume_ml + add;
+            self.od *= self.volume_ml / v1;
+            let medium = p.medium_c.unwrap_or(self.ambient_c);
+            self.temp_c = (self.temp_c * self.volume_ml + medium * add) / v1;
+            self.volume_ml = v1;
+        }
+        if rem > 0.0 {
+            self.volume_ml = (self.volume_ml - rem).max(p.waste_level_ml.min(self.volume_ml)).max(0.0);
+        }
     }
 
     /// Integrates the physics up to `now`.
@@ -373,7 +427,15 @@ impl ReactorState {
                 PumpDrive::Reverse => -1.0,
             };
             self.pump_on_s[i] += dt;
-            let flow = sign * p.pump_flow_ml_s[i] * self.pump_factor[i];
+            // A negative duration error is a dead time at the start of the run:
+            // the pump turns without moving liquid.
+            let dead = self.pump_dead_s[i].min(dt);
+            self.pump_dead_s[i] -= dead;
+            let moving = dt - dead;
+            if moving <= 0.0 {
+                continue;
+            }
+            let flow = sign * p.pump_flow_ml_s[i] * self.pump_factor[i] * moving / dt;
             match p.pump_roles[i] {
                 PumpRole::Inflow => {
                     if flow > 0.0 { add += flow } else { rem -= flow }

@@ -33,8 +33,8 @@
 
 describe(#{ title: "Zigzag (planning)", standard: false,
             description: "Lets the OD rise and fall around the target to measure the growth rate, and says in advance when it will switch." });
-needs(["od", "turbidostat"]);
-own(["turbidostat.target", "turbidostat.od_plan"]);
+needs(["od", "turbidostat", "chemostat"]);
+own(["turbidostat.target", "turbidostat.od_plan", "chemostat.flow"]);
 
 declare_variable("target", #{ direction: "input", defaultvalue: 0.5, min: 0.01, max: 5.0, unit: "OD", label: "OD target", group: "Zigzag", step: 0.05, precision: 3 });
 declare_variable("width",  #{ direction: "input", defaultvalue: 0.04, min: 0.0, max: 1.0, unit: "OD", label: "Width", group: "Zigzag", step: 0.01, precision: 3,
@@ -45,17 +45,30 @@ declare_variable("surprise_od", #{ direction: "input", defaultvalue: 0.05, min: 
                         description: "and by how much OD it must miss: both tests must fire" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 6, min: 0, max: 20, label: "Planned cycles", group: "Zigzag",
                         description: "how many cycles of coming OD set-points to publish in turbidostat.od_plan" });
+declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, lowest", group: "Pumps", step: 0.05, precision: 2,
+                        description: "the pump flow is never believed to be below this" });
+declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
+                        description: "nor above this" });
+declare_variable("learn_flow", #{ direction: "input", defaultvalue: true, label: "Learn the pump flow", group: "Pumps",
+                        description: "adopt the turbidostat's estimate of the medium pump's flow into chemostat.flow, within the bounds" });
 declare_variable("growth_rate", #{ defaultvalue: 2.0, unit: "1/h", record: true, label: "Growth rate", group: "Growth", plot: "Growth rate", precision: 3 });
 declare_variable("switches", #{ defaultvalue: 0, record: true, label: "Switches", group: "Zigzag",
                         description: "how often it has changed between growing and diluting" });
 declare_variable("retractions", #{ defaultvalue: 0, record: true, label: "Retractions", group: "Zigzag",
                         description: "how often a reading was surprising enough to drop the announced switch" });
 
+// How far the adopted flow may move in one step, as a fraction of what is in force: the
+// estimate after one dilution phase is informative, not exact, so it is approached.
+const FLOW_STEP = 0.25;
+// The filter's variance of kappa (relative to kappa^2) above which its estimate says
+// nothing yet: a flat prior is 1.0, and a dilution phase brings it far below this.
+const FLOW_VAR_MAX = 0.02;
+
 // A set-point this far above the band stops the turbidostat dosing (as in legacy).
 const ABOVE = 0.15;
 // The smallest prediction error worth believing in (ln OD): the OD reading's own noise.
 // Without it a quiet stretch would shrink the scale until anything looked surprising.
-const RESID_MIN = 0.02;
+const RESID_MIN = 0.05;
 // However well the plan is going, the culture does not leave this band (in widths): a
 // guard for the hardware, set far enough out that a working plan never reaches it.
 const RUNAWAY = 2.0;
@@ -139,6 +152,11 @@ fn handle_od(info, value) {
             state.left -= 1;
         }
     } else if value <= low {
+        // A dilution phase has just ended, which is the only stretch in which the pump's
+        // flow is identifiable at all: at steady state a dilution and a growth rate that
+        // cancel look the same, so the estimate there only drifts on its prior. So this
+        // is where the estimate is worth acting on, once per phase, and nowhere else.
+        adopt_flow();
         // Back to growing once the culture has arrived. Nothing is announced: the doses
         // have already stopped, so finding out a cycle late costs nothing.
         state.growing = true;
@@ -183,4 +201,23 @@ fn cycles_to_high(fc, high) {
         if fc[j] >= high { return j; }
     }
     -1
+}
+
+// Takes the turbidostat's estimate of the pump's real flow into chemostat.flow, which is
+// what every script converts a rate into a pump run with. Three things hold it down: the
+// bounds, which say what a Chi.Bio pump can be; the filter's own variance, which says
+// whether this phase measured anything; and a step limit, so one odd phase cannot move
+// the setting far. Nothing else in the loop trusts the configured value.
+fn adopt_flow() {
+    if !zigzag.learn_flow { return; }
+    let f = turbidostat.flow;
+    if f <= 0.0 || turbidostat.flow_var > FLOW_VAR_MAX { return; }
+    let now = chemostat.flow;
+    let want = clamp(f, zigzag.flow_min, zigzag.flow_max);
+    let step = FLOW_STEP * now;
+    let next = clamp(want, now - step, now + step);
+    if (next - now).abs() > 0.001 * now {
+        log(`the medium pump's flow looks like ${(f * 1000.0).round() / 1000.0} ml/s, not ${now}: chemostat.flow moved to ${(next * 1000.0).round() / 1000.0}`);
+        chemostat.flow = next;
+    }
 }
