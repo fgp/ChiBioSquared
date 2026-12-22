@@ -15,7 +15,7 @@
 //! `st` (the believed state) is the *step lock*: only `step` and `shutdown`
 //! take it, and they hold it across their HAL calls. Everything that serves an
 //! API call or a script (`status`, `read_temperatures`, `observe_boot_epoch`)
-//! uses the leaf locks `view`, `sampler` and `known_epoch` instead, so none of
+//! uses leaf locks (`view`, `known_epoch`, ...) instead, so none of
 //! them waits for a HAL call of the adapter thread.
 //!
 //! # Leases
@@ -32,9 +32,9 @@
 //! The adapters ask a [`Liveness`] whether an owner is healthy. A manual
 //! session is healthy until its own deadline (`manual_session_ttl` after its
 //! last renewal, docs/design.md, "Manual control"; [`SessionLiveness`] reads the
-//! coordinator's session table), so the outputs stop being renewed at the
-//! deadline even if the coordinator's maintenance thread, which only does
-//! the bookkeeping (release, record), is late or gone. **Only for healthy
+//! reactor's session table), so the outputs stop being renewed at the
+//! deadline even if the bookkeeping (release, record; the reactor's
+//! adapters thread) is late. **Only for healthy
 //! owners** do they
 //! * renew leases and refresh the TTL of `hw.heater.duty` / `hw.uv.level`
 //!   (TTL = `min(max_*_ttl, 30 s)`; both at a third of the shorter of
@@ -115,7 +115,7 @@ pub trait Liveness: Send + Sync {
 }
 
 /// The live manual-control sessions: id -> the time by which the session
-/// must be renewed (docs/design.md, "Manual control"). Owned by the coordinator, read by
+/// must be renewed (docs/design.md, "Manual control"). Owned by the reactor, read by
 /// the adapters through [`SessionLiveness`].
 pub type ManualTable = Arc<Mutex<BTreeMap<chibio_api::ids::ManualSession, MonoTime>>>;
 

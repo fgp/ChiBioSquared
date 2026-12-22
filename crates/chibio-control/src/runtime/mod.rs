@@ -2,10 +2,10 @@
 //! API; docs/design.md, "The script runtime").
 //!
 //! # Pieces
-//! * [`ScriptHost`] — the API the coordinator uses: load scripts
+//! * [`ScriptHost`] — the API the reactor uses: load scripts
 //!   from source strings (validating them and the ownership conflicts),
 //!   start / stop / pause / restore them, status and committed `state` per
-//!   script, and a [`RestoreData`] snapshot for checkpoints.
+//!   script, and [`RestoreData`], what a resume restores.
 //! * One **thread per script** runs its handlers in due order; handlers of
 //!   one script never overlap. A **monitor thread** watches that none of them
 //!   gets stuck.
@@ -19,7 +19,7 @@
 //! # Time
 //! Every wait goes through the [`Clock`] (script threads and the monitor are
 //! `VirtualClock` participants). Timers run on **experiment time** `t_exp`
-//! (seconds): the coordinator passes `t_exp` at start, and the host derives
+//! (seconds): the reactor passes `t_exp` at start, and the host derives
 //! it from the monotonic clock afterwards ([`ScriptHost::t_exp`]). There is
 //! no wall clock: scripts get `now()` only.
 //!

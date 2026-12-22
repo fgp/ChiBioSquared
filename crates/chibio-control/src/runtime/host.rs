@@ -107,8 +107,8 @@ pub struct StartOptions {
     /// Restore (resume after a restart): state, timers, the active set.
     pub restore: Option<RestoreData>,
     /// Start paused (no handler runs, `lifecycle("enabled")` of a switch-on
-    /// excepted) until [`ScriptHost::resume`]: the coordinator switches the
-    /// scripts of a first start on and commits the join first.
+    /// excepted) until [`ScriptHost::resume`]: the reactor resumes the host
+    /// once the run is set up (and the device is Ready).
     pub paused: bool,
 }
 
@@ -281,8 +281,7 @@ pub struct ScriptHost {
     inner: Mutex<Inner>,
     /// The slots of the current run, for the store's hook (which must not
     /// take `inner`: variables are written with it held) and for
-    /// `script_keys` (the real-time coordinator and script threads must
-    /// not wait for the lifecycle lane). Always set together with
+    /// the script threads (which must not wait for the lifecycle lane). Always set together with
     /// `Inner.slots`.
     live: LiveSlots,
     /// Tests: fail the n-th (0-based) thread spawn of the next `start`.
@@ -542,7 +541,7 @@ impl ScriptHost {
     /// (each runs `lifecycle("started")` first, once not paused).
     ///
     /// The scripts are compiled without the host's locks: the real-time
-    /// threads that read the host (`script_keys`, `press`, `status`) never
+    /// threads that read the host (`press`, `status`) never
     /// wait for a compile on the lifecycle lane.
     pub fn start(&self, opts: StartOptions) -> ControlResult<()> {
         let _op = lock(&self.op);
@@ -1105,7 +1104,7 @@ impl ScriptHost {
     }
 
     /// Experiment time now (valid while running; frozen semantics are up to
-    /// the coordinator otherwise).
+    /// the reactor otherwise).
     pub fn t_exp(&self) -> f64 {
         self.env.timeline.exp_now()
     }

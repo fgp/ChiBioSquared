@@ -6,7 +6,7 @@
 //! * **Blocking, sync.** Same as the HAL traits: in-process calls block until
 //!   done; over RPC every call has a deadline (docs/design.md, "Deadlines").
 //! * **Never waits on a script.** No `ReactorControl` method waits for a
-//!   script thread (docs/design.md, "The coordinator"); deactivating a script only raises its stop flag
+//!   script thread (docs/design.md, "The reactor"); deactivating a script only raises its stop flag
 //!   (which ends a handler at its next runtime call) and releases its
 //!   resources.
 //! * **Thread-safety.** `Send + Sync`; any number of concurrent callers.
@@ -379,7 +379,7 @@ pub struct ExperimentRef {
     pub name: String,
 }
 
-/// The status of a reactor process: the coordinator publishes it as `status/…` keys (one per part; design.md 6.10).
+/// The status of a reactor process: its adapters thread publishes it as `status/…` keys (one per part; design.md 6.10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactorStatus {
     pub device_id: DeviceId,
@@ -758,17 +758,19 @@ pub trait ReactorControl: Send + Sync {
 
     /// `Loaded` → `Running` (design.md 6.3): a first start (`chunks = 0`) or a
     /// resume from chunks `0..chunks`, each received exactly once (else
-    /// `InvalidState`, staying `Loaded`). A first start switches the join's
-    /// `activate` scripts on; a refusal of one (`lifecycle("check")`,
-    /// `lifecycle("enabled")`, resources) fails it (`Script`) and the reactor
-    /// goes back to `Idle` without a commit. Ends with a commit checkpoint
-    /// (a first start's carries `run/joined`); then handlers start, each
-    /// script with its `lifecycle("started")`.
+    /// `InvalidState`, staying `Loaded`). A first start starts every script
+    /// inactive; a resume switches on the scripts the chunks name as
+    /// active (`run/active`). Every loaded script's thread starts and sends
+    /// its keys; nothing waits for the datalogger (the manager confirms the
+    /// run with `flush` with sync, docs/design.md 6.3); then handlers start,
+    /// each active script with its `lifecycle("started")`.
     fn run(&self, request: RunRequest) -> ControlResult<()>;
 
-    /// From any phase to `Idle` (design.md 6.3): scripts stopped, manual
-    /// sessions ended, leases released, the last values and events and a
-    /// commit checkpoint with `sync` sent, then the run state removed. In
+    /// From any phase to `Idle` (design.md 6.3): scripts switched off and
+    /// their threads ended (each sends its last values and events), manual
+    /// sessions ended, leases released, the script keys cleared from the
+    /// live view. Nothing waits for the datalogger (the manager follows with
+    /// `flush` with sync). In
     /// `Idle`: `Ok`. Another experiment or generation: `InvalidState`.
     fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()>;
 
@@ -782,8 +784,9 @@ pub trait ReactorControl: Send + Sync {
     /// `on(updated(..))` of unknown variables: `Script` or
     /// `InvalidArgument`), compiled, its variables declared. It starts
     /// **inactive**; nothing else changes: the other scripts go on as they
-    /// are. Then `run/config/<name>` is published (later resumes include
-    /// the script), a `script_added` event, and a commit checkpoint.
+    /// are; its thread sends its keys, the lifecycle lane a `script_added`
+    /// event. Later resumes include it because the manager adds it to the
+    /// member's scripts (its own record).
     fn add_script(&self, experiment: &str, generation: u64, script: ScriptRow) -> ControlResult<()>;
 
     /// Switches a script on. Only while running and not paused
@@ -794,8 +797,9 @@ pub trait ReactorControl: Send + Sync {
     /// starts it and runs its `lifecycle("enabled")` (an error refuses the
     /// switch-on: `ControlError::Script`, nothing kept but what its
     /// hardware did); then `lifecycle("started")`, and `every` handlers are
-    /// due at once. The switch-on counts once it is committed: a crash of
-    /// the reactor before brings the script back off. Clears a failure.
+    /// due at once. The switch-on is durable once the script thread's
+    /// `run/active` is committed by the datalogger: a crash of the reactor
+    /// before brings the script back off. Clears a failure.
     /// Idempotent for an active script.
     fn activate_script(&self, name: &str) -> ControlResult<()>;
 

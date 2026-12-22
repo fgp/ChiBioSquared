@@ -35,9 +35,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub struct Record {
     /// Strictly increasing within the stream (per experiment and device),
     /// starting at 1, never duplicated; the datalogger numbers what it
-    /// stores. Items lost before they were stored (dropped by a sender, or
-    /// not committed by a datalogger that died) have no `seq`: an
-    /// [`events::RECORDS_LOST`] event says so.
+    /// stores. Items the datalogger read but could not store (a failed
+    /// commit, its memory bound, an unclean stop) leave a gap in `seq`: an
+    /// [`events::RECORDS_LOST`] event says so. Updates a sender dropped
+    /// never got a `seq`; they are counted in `datalogger/dropped_updates`.
     pub seq: u64,
     /// The kind and its payload; serialised flattened, with `"kind"` as tag.
     #[serde(flatten)]
@@ -126,12 +127,12 @@ pub mod events {
     /// Stands in for a record the database cannot store (a non-finite
     /// number), with the same `seq` (`data`: error).
     pub const RECORD_DROPPED: &str = "record_dropped";
-    /// Records were lost: events dropped by their sender or by a full
-    /// datalogger queue, the events and history rows of a failed commit,
-    /// or what a datalogger that died had not committed (`data`:
+    /// Records were lost in the datalogger: events and history rows beyond
+    /// its memory bound, those of a failed commit, or what a datalogger
+    /// that died had not committed (`data`:
     /// [`RecordsLostData`](crate::stream::RecordsLostData); `source`:
-    /// [`SOURCE_REACTOR`](crate::stream::SOURCE_REACTOR) or
-    /// [`SOURCE_DATALOGGER`](crate::stream::SOURCE_DATALOGGER)).
+    /// [`SOURCE_DATALOGGER`](crate::stream::SOURCE_DATALOGGER)). What a
+    /// sender dropped is counted in `datalogger/dropped_updates` instead.
     pub const RECORDS_LOST: &str = "records_lost";
 }
 
