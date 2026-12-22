@@ -10,15 +10,20 @@
 //! * [`WatchItem`]: what the window holds.
 //! * [`WatchReply`]: items and the next cursor, or `Reload`.
 //!
-//! Two rules hold for every item, whatever its keys:
+//! Three rules hold for every item, whatever its keys:
 //!
 //! * **Nulls.** An entry without a value (`State`, `System`) is a key set
 //!   to null: it stays, with its metadata. Keys leave only through a
 //!   `full` item (the whole state: a key not listed is gone), or with
 //!   their device (`Presence` gone).
+//! * **Experiment.** Every entry, record and history row carries the id
+//!   of the experiment its writer tagged it with (`experiment`, absent:
+//!   none; design.md 6.10), whether it was stored or not: a value of a
+//!   reactor that is not running the current experiment (`manager/experiment`
+//!   names its id) is not the experiment's.
 //! * **History order.** The rows of one `History` item are in `t_exp`
-//!   order, ties by `seq` (rows without `t_exp`, of a device that is not
-//!   recorded, by `seq`). Across items there is no such order: a row can
+//!   order, ties by `seq` (rows without `t_exp`, which are not stored, by
+//!   `seq`). Across items there is no such order: a row can
 //!   be earlier in `t_exp` than one already sent (owners stamp their own
 //!   rows, and nothing waits for a late one), so a client that draws or
 //!   fills forward orders by (`t_exp`, `seq`) itself.
@@ -89,7 +94,7 @@ pub struct StateItem {
     /// before it.
     pub seq: u64,
     /// The device's experiment time: the highest of its checkpoints'
-    /// (docs/datasink.md G7); `None` while it is not recorded.
+    /// (docs/datasink.md G7); `None` while nothing it sent was stored.
     pub t_exp: Option<f64>,
     /// Real time of `t_exp`, translated by the manager from the
     /// experiment's `time_base` table; `None` where it can't be.
@@ -122,7 +127,10 @@ pub enum WatchItem {
     /// The system state changed (`hal/`, `system/`, `datalogger/`, and the
     /// manager's own `manager/`): the changed entries (without a value: a
     /// key set to null, for every key). With `full` (a fresh cursor's
-    /// first answer) all of it.
+    /// first answer) all of it. A key `<owner>/alert/<…>` (e.g.
+    /// `datalogger/alert/commit`, `manager/alert/join/<device>`) is a
+    /// warning while it is not null; its value says what is wrong
+    /// (design.md 7.9).
     System {
         #[serde(default)]
         full: bool,

@@ -5,7 +5,7 @@
 //! * [`DataSink`]: one owner's side of the data stream (docs/datasink.md
 //!   4): non-blocking, timer-driven, one connection per owner;
 //! * [`DataloggerClient`]: `health`, `open_experiment`, `close_experiment`,
-//!   `flush`, `record`, `stop_recording`;
+//!   `flush`;
 //! * [`DataloggerListen`]: a subscription.
 //!
 //! The server side (`Ops` over the datalogger's core) is in
@@ -14,7 +14,6 @@
 use std::path::{Path, PathBuf};
 
 use chibio_api::control::ControlResult;
-use chibio_api::ids::DeviceId;
 use serde::Serialize;
 
 use crate::client::request_header;
@@ -83,8 +82,9 @@ impl DataloggerClient {
         DataloggerClient { client: self.client.with_options(options) }
     }
 
-    /// `open_experiment`.
-    pub fn open_experiment(&self, folder: &str) -> ControlResult<()> {
+    /// `open_experiment`: the experiment's id and this boot's time base
+    /// row (written first if there was none).
+    pub fn open_experiment(&self, folder: &str) -> ControlResult<OpenedExperiment> {
         domain(self.client.open_experiment(folder.to_string(), None))
     }
 
@@ -97,17 +97,6 @@ impl DataloggerClient {
     /// with `sync` forced to flash.
     pub fn flush(&self, sync: bool) -> ControlResult<()> {
         domain(self.client.flush(sync, None))
-    }
-
-    /// `record`: from now on, what `device` sends is stored in the open
-    /// experiment.
-    pub fn record(&self, device: &DeviceId) -> ControlResult<()> {
-        domain(self.client.record(device.clone(), None))
-    }
-
-    /// `stop_recording`: what `device` sends is no longer stored.
-    pub fn stop_recording(&self, device: &DeviceId) -> ControlResult<()> {
-        domain(self.client.stop_recording(device.clone(), None))
     }
 
     /// `health`.
@@ -174,8 +163,6 @@ mod tests {
                 (12, "open_experiment", Lane("store")),
                 (13, "close_experiment", Lane("store")),
                 (14, "flush", Deferred),
-                (15, "record", Lane("store")),
-                (16, "stop_recording", Lane("store")),
                 (20, "listen", Listen),
             ]
         );

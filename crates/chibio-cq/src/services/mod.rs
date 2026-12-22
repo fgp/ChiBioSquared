@@ -57,8 +57,10 @@ pub mod prelude {
         ActionEvents, ActionTag, DeviceSummary, HalError, HalHealth, HalInfo, LeaseGrant, OutputLevel, ReactorInfo, SlotStatus, Spectrum,
         SpectrumRequest, Temperatures,
     };
-    pub use chibio_api::ids::{DeviceId, Direction, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
-    pub use chibio_api::stream::{ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, PlainValue, StreamItem, ValueBatch};
+    pub use chibio_api::ids::{DeviceId, Direction, ExperimentId, LeaseId, ManualSession, Output, PumpId, Resource, Slot};
+    pub use chibio_api::stream::{
+        ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, OpenedExperiment, PlainValue, StreamItem, ValueBatch,
+    };
     pub use chibio_api::time::TimeStatus;
     pub use chibio_api::vars::{Value, VarName, VarSnapshot};
 
@@ -293,21 +295,17 @@ macro_rules! datalogger_methods {
             /// at the connection's next checkpoint, before its values
             /// (docs/datasink.md, review G2).
             6 clear(pattern: ClearPattern, stamp: u64) -> () [OneWay, always, DEFAULT];
-            /// Manager: starts taking data for an experiment (idempotent).
-            12 open_experiment(folder: String) -> () [Lane(store), always, DEFAULT];
+            /// Manager: starts taking data for an experiment (idempotent);
+            /// writes this boot's time base row first if there is none
+            /// (the first at the creation); answers the experiment's id
+            /// and this boot's row (docs/design.md 7.3, 8.1).
+            12 open_experiment(folder: String) -> OpenedExperiment [Lane(store), always, DEFAULT];
             /// Manager: commits, runs a `TRUNCATE` WAL checkpoint and closes.
             13 close_experiment(folder: String) -> () [Lane(store), always, LONG];
             /// Manager: a barrier; answers once everything received before
             /// it is committed, with `sync` also forced to flash
             /// (`synchronous=FULL`, docs/datasink.md 5.3).
             14 flush(sync: bool) -> () [Deferred(cq-dispatch, committer), always, LONG];
-            /// Manager: from now on store what `device` sends (its keys,
-            /// events and history rows) in the open experiment; kept in the
-            /// experiment's database (docs/datasink.md 5.2).
-            15 record(device: DeviceId) -> () [Lane(store), always, DEFAULT];
-            /// Manager: stop storing what `device` sends (it is still
-            /// relayed to the live view).
-            16 stop_recording(device: DeviceId) -> () [Lane(store), always, DEFAULT];
             /// Manager: a subscription (`Reset`, `Start`, the state, the
             /// backlog, then live items).
             20 listen(request: ListenRequest) -> StreamItem [Listen, read, DEFAULT];

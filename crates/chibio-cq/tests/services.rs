@@ -354,7 +354,14 @@ fn reactor_every_method() {
     client.release_manual(&sess, "heater").unwrap();
     client.join(join_request()).unwrap();
     client.resume(resume_chunk()).unwrap();
-    client.run(RunRequest { experiment: "2026-12-08_test".into(), generation: u64::MAX - 3, chunks: 3 }).unwrap();
+    client
+        .run(RunRequest {
+            experiment: "2026-12-08_test".into(),
+            generation: u64::MAX - 3,
+            chunks: 3,
+            experiment_id: chibio_api::ids::ExperimentId::from_bits(u64::MAX),
+        })
+        .unwrap();
     client.activate_script("thermostat").unwrap();
     client.deactivate_script("thermostat").unwrap();
     client.deactivate_all().unwrap();

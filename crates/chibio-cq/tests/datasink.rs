@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use chibio_api::ids::ExperimentId;
 use chibio_api::stream::{ClearPattern, Entry, EventRecord, KeyKind, Meta, PlainValue};
 use chibio_cq::services::datalogger::{BACKOFF_FIRST, BACKOFF_MAX, DataSink, DataSinkOptions, Reconnects};
 use sinkkit::*;
@@ -181,6 +182,44 @@ fn a_reconnect_sends_the_shadow_overlaid_with_the_pending_changes() {
     assert_eq!(msgs[2], Msg::Checkpoint { stamp: 4, dropped: 1 });
     assert_eq!(s.stats().connects, 2);
     assert_eq!(lp.pending(), 0);
+}
+
+/// Every entry and event goes with the experiment its owner tagged it
+/// with (docs/design.md 6.10): a value written again unchanged in another
+/// experiment is sent again; after a reconnect each key goes with the id
+/// it was last written with.
+#[test]
+fn entries_and_events_keep_their_experiment_ids_across_a_reconnect() {
+    let lg = FakeLogger::new();
+    let lp = FakeLoop::new();
+    let rc = Reconnects::new();
+    let s = DataSink::new(opts(&lg, "adapters", &rc), lp.schedule());
+    let x = Some(ExperimentId::from_bits(7));
+    s.report(vec![e("var/a", 1, 1).in_experiment(x), e("var/b", 1, 1)], vec![ev(1, 1).in_experiment(x)], Some(1));
+    let c = lg.accept_one();
+    let msgs = lg.read(c);
+    let Msg::Values(vs) = &msgs[0] else { unreachable!() };
+    assert_eq!(vs.iter().map(|e| e.experiment).collect::<Vec<_>>(), [x, None]);
+    let Msg::Events(es) = &msgs[1] else { unreachable!() };
+    assert_eq!(es[0].experiment, x);
+    // The same value, now outside the experiment: sent again.
+    s.report(vec![e("var/a", 1, 2), e("var/b", 1, 2)], vec![], Some(2));
+    let msgs = lg.read(c);
+    assert_eq!(kinds(&msgs), "VC", "{msgs:?}");
+    let Msg::Values(vs) = &msgs[0] else { unreachable!() };
+    assert_eq!(vs.iter().map(|e| (e.key.as_str(), e.experiment)).collect::<Vec<_>>(), [("var/a", None)]);
+    s.report(vec![e("var/b", 2, 3).in_experiment(x)], vec![], Some(3));
+    lg.read(c);
+    // After a reconnect: each key with the id of its last write.
+    lg.kill();
+    s.pump();
+    lg.restart();
+    lp.advance(Duration::from_secs(1));
+    s.pump();
+    let c = lg.accept_one();
+    let msgs = lg.read(c);
+    let Msg::Values(vs) = &msgs[0] else { unreachable!() };
+    assert_eq!(vs.iter().map(|e| (e.key.as_str(), e.experiment)).collect::<Vec<_>>(), [("var/a", None), ("var/b", x)]);
 }
 
 /// A clear goes first, before the entries and the checkpoint reported

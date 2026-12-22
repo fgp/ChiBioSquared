@@ -279,7 +279,6 @@ enum Op {
     Report { entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>, if_changed: bool },
     Clear { pattern: ClearPattern, stamp: u64 },
     Pump,
-    Resend,
     Timer,
     HungUp,
     Close,
@@ -391,8 +390,10 @@ impl DataSink {
     /// checkpoint now). Sends at once, non-blocking.
     ///
     /// A key's metadata goes out with the first value on a connection and
-    /// whenever it changes; a key reported with the value and metadata it
-    /// already has at the datalogger is not sent again.
+    /// whenever it changes; a key reported with the value, metadata and
+    /// experiment it already has at the datalogger is not sent again. Each
+    /// entry and event keeps the experiment its owner tagged it with, also
+    /// when it is sent again after a reconnect.
     pub fn report(&self, entries: Vec<Entry>, events: Vec<EventRecord>, checkpoint: Option<u64>) {
         Inner::submit(&self.inner, Op::Report { entries, events, checkpoint, if_changed: false });
     }
@@ -438,14 +439,6 @@ impl DataSink {
     /// sink then reconnects and sends its full state), or any time.
     pub fn pump(&self) {
         Inner::submit(&self.inner, Op::Pump);
-    }
-
-    /// Sends every key the sink holds again, as after a reconnect, with
-    /// the next checkpoint: for an owner whose keys the datalogger has but
-    /// must take again (docs/datasink.md 5.2: at `run`, after "record X",
-    /// the adapters thread sends all its keys again).
-    pub fn resend(&self) {
-        Inner::submit(&self.inner, Op::Resend);
     }
 
     /// The owner's poll saw `POLLRDHUP` on the connection it got from the
@@ -555,13 +548,6 @@ impl Inner {
                 true
             }
             Op::Pump => true,
-            Op::Resend => {
-                for (k, e) in st.shadow.drain() {
-                    st.pending.entry(k).or_insert(Pending { entry: e, resend: true });
-                }
-                st.checkpoint = Some(st.checkpoint.unwrap_or(0).max(st.latest_stamp));
-                true
-            }
             Op::Timer => {
                 st.timer_pending = false;
                 if st.timer_backoff {
@@ -606,7 +592,7 @@ impl Inner {
         let cannot_send = Self::cannot_send(st);
         match st.pending.get_mut(&e.key) {
             Some(p) => {
-                if p.entry.value == e.value && p.entry.meta == e.meta {
+                if same(&p.entry, &e) {
                     return false;
                 }
                 if cannot_send && !p.resend {
@@ -616,7 +602,7 @@ impl Inner {
                 *p = Pending { entry: e, resend: false };
             }
             None => {
-                if st.shadow.get(&e.key).is_some_and(|s| s.value == e.value && s.meta == e.meta) {
+                if st.shadow.get(&e.key).is_some_and(|s| same(s, &e)) {
                     return false;
                 }
                 st.pending.insert(e.key.clone(), Pending { entry: e, resend: false });
@@ -872,8 +858,8 @@ impl Inner {
             let m = encode_msg(event::ID, &event::Request { batch: EventBatch { records: batch.records } });
             if m.len() > MAX_MESSAGE {
                 tracing::warn!(conn = %self.name, len = m.len(), "data sink: an event too large for a message; dropped");
-                st.dropped += 1;
-                st.stats.dropped_events_total += 1;
+                st.dropped += n as u64;
+                st.stats.dropped_events_total += n as u64;
             } else {
                 self.send_msg(st, &m)?;
             }
@@ -885,6 +871,13 @@ impl Inner {
         }
         Ok(())
     }
+}
+
+/// Whether `b` says nothing new over `a`: the same value, metadata and
+/// experiment (a value written again in another experiment is sent again,
+/// docs/design.md 6.10).
+fn same(a: &Entry, b: &Entry) -> bool {
+    a.value == b.value && a.meta == b.meta && a.experiment == b.experiment
 }
 
 // ---------------------------------------------------------------------------

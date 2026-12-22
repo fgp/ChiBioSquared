@@ -164,6 +164,12 @@ pub struct TimerState {
 /// `experiments/<folder>/experiment.sqlite`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentFile {
+    /// The experiment's id (random, drawn at the creation): what the
+    /// reactors running it tag their values and events with (design.md
+    /// 6.10). Unlike the folder name, never repeated. 0 in the listing of
+    /// a half-created experiment's temporary folder (its database is not
+    /// read).
+    pub id: crate::ids::ExperimentId,
     /// The name exactly as the user typed it.
     pub name: String,
     /// The folder name (`<created>_<sanitised name>[-n]`).

@@ -7,6 +7,7 @@
 //! |---|---|
 //! | [`DeviceId`] | the raw IR-thermometer ID, e.g. `"49163623021729157794"` |
 //! | [`ManualSession`] | the raw id, 1-64 of `[0-9A-Za-z_-]` |
+//! | [`ExperimentId`] | 16 lowercase hex digits (MessagePack: a `u64`) |
 //! | [`Slot`] | `"M0"` … `"M7"` |
 //! | [`Output`] | `"LEDA"` … `"LEDI"`, `"UV"`, `"LASER650"`, `"STIR"`, `"HEAT"` |
 //! | [`Resource`] | an [`Output`] string, or `"PUMP1"` … `"PUMP4"` |
@@ -138,6 +139,83 @@ impl FromStr for ManualSession {
 impl fmt::Display for ManualSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ExperimentId
+// ---------------------------------------------------------------------------
+
+/// An experiment's identity (docs/design.md 6.10, 7.2): 64 random bits,
+/// drawn by the manager at the creation and written into the experiment
+/// database (`experiment.experiment_id`). Folder names may repeat (a
+/// deleted experiment's folder made again); the id does not.
+///
+/// Every checkpoint of the data stream names the experiment its items
+/// belong to: the datalogger stores them only in the experiment of that id,
+/// and every value, history row and event of its live stream (and of the
+/// manager's) carries the id of the checkpoint that applied it.
+///
+/// String form (JSON, logs, the database): 16 lowercase hex digits; in
+/// MessagePack (the command queue) the plain `u64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExperimentId(u64);
+
+impl ExperimentId {
+    /// The id of `bits` (the manager draws them from `/dev/urandom`).
+    pub const fn from_bits(bits: u64) -> ExperimentId {
+        ExperimentId(bits)
+    }
+
+    /// The bits.
+    pub const fn bits(&self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for ExperimentId {
+    type Err = ParseError;
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        let ok = s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        match u64::from_str_radix(s, 16) {
+            Ok(v) if ok => Ok(ExperimentId(v)),
+            _ => Err(ParseError::new("ExperimentId", s)),
+        }
+    }
+}
+
+impl fmt::Display for ExperimentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+impl Serialize for ExperimentId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // A JSON number would lose bits in a browser: text there.
+        if s.is_human_readable() { s.collect_str(self) } else { s.serialize_u64(self.0) }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExperimentId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Either form, whatever the format says it is: a flattened struct
+        // is decoded through serde's buffer, which calls itself human
+        // readable also for MessagePack.
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = ExperimentId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an experiment id (16 lowercase hex digits, or a u64)")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<ExperimentId, E> {
+                Ok(ExperimentId(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ExperimentId, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -587,5 +665,15 @@ mod tests {
         assert!(DeviceId::new("").is_err());
         assert!(DeviceId::new("../etc").is_err());
         assert!(serde_json::from_str::<DeviceId>("\"a/b\"").is_err());
+    }
+
+    #[test]
+    fn experiment_ids_are_hex_text_in_json() {
+        let id = ExperimentId::from_bits(0x00ab_cdef_0123_4567);
+        assert_eq!(id.to_string(), "00abcdef01234567");
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"00abcdef01234567\"");
+        assert_eq!(serde_json::from_str::<ExperimentId>("\"00abcdef01234567\"").unwrap(), id);
+        assert!("abcdef01234567".parse::<ExperimentId>().is_err());
+        assert!("00ABCDEF01234567".parse::<ExperimentId>().is_err());
     }
 }

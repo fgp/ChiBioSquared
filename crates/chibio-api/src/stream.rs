@@ -23,8 +23,11 @@
 //!   docs/design.md "Time"): nothing between the stack's processes knows
 //!   the mapping to real time, which the manager adds for its clients
 //!   (`t_real`, always `None` here);
-//! * `t_exp` is `Option`: the items of a device that is not recorded
-//!   have none (docs/datasink.md 5.2);
+//! * every value and event carries the experiment it belongs to
+//!   (`experiment`, tagged by its writer; `None` outside any experiment);
+//!   the datalogger stores only those of the experiment it has open;
+//! * `t_exp` is `Option`: an item that is not stored (of no experiment,
+//!   or of another than the open one) has none (docs/design.md 6.10);
 //! * a `Values` / `Events` stream item carries its entries / records
 //!   directly, not a nested batch.
 
@@ -34,7 +37,7 @@ use std::fmt;
 use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{DeviceId, Slot};
+use crate::ids::{DeviceId, ExperimentId, Slot};
 use crate::vars::{Owner, Value, VarKind, VarName, VarRole, VarType};
 
 // ---------------------------------------------------------------------------
@@ -568,22 +571,38 @@ pub struct Entry {
     /// in microseconds (docs/datasink.md 5.5). 0 where nothing stamps.
     #[serde(default)]
     pub stamp: u64,
+    /// The experiment the value belongs to, tagged by its writer when it
+    /// was written (like the stamp): the run's id while the reactor runs
+    /// one, `None` outside any experiment (docs/design.md 6.10). The
+    /// datalogger stores the value only if this is the id of the
+    /// experiment it has open, and passes it on to its live view, the
+    /// manager to its clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentId>,
 }
 
 impl Entry {
-    /// An entry setting `key` to `value`, without metadata or stamp.
+    /// An entry setting `key` to `value`, without metadata, stamp or
+    /// experiment.
     pub fn set(key: impl Into<String>, value: impl Into<PlainValue>) -> Entry {
-        Entry { key: key.into(), value: Some(value.into()), meta: None, stamp: 0 }
+        Entry { key: key.into(), value: Some(value.into()), meta: None, stamp: 0, experiment: None }
     }
 
-    /// An entry setting `key` to null, without metadata or stamp.
+    /// An entry setting `key` to null, without metadata, stamp or
+    /// experiment.
     pub fn null(key: impl Into<String>) -> Entry {
-        Entry { key: key.into(), value: None, meta: None, stamp: 0 }
+        Entry { key: key.into(), value: None, meta: None, stamp: 0, experiment: None }
     }
 
     /// The same entry with source stamp `stamp` (boot time, µs).
     pub fn stamped(mut self, stamp: u64) -> Entry {
         self.stamp = stamp;
+        self
+    }
+
+    /// The same entry tagged with `experiment`.
+    pub fn in_experiment(mut self, experiment: Option<ExperimentId>) -> Entry {
+        self.experiment = experiment;
         self
     }
 }
@@ -613,6 +632,22 @@ pub struct CheckpointArgs {
     /// could be sent (docs/datasink.md 5.4).
     #[serde(default)]
     pub dropped: u64,
+}
+
+/// The answer of the datalogger's `open_experiment` (docs/design.md 7.3,
+/// 8.1): the experiment's id, read from its database, and this boot's row
+/// of its time base, which the datalogger wrote first if there was none.
+/// The manager sends them with every join (`JoinRequest::time_offset_s`,
+/// `segment`) and `run` (`RunRequest::experiment_id`); it never writes or
+/// computes a time base row itself.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenedExperiment {
+    pub id: ExperimentId,
+    /// This boot's segment.
+    pub segment: u32,
+    /// `exp - boot` of this boot's row: experiment time = boot time (s)
+    /// plus this.
+    pub time_offset_s: f64,
 }
 
 /// The keys a `clear` removes from a device's live view
@@ -686,22 +721,33 @@ pub struct EventRecord {
     /// (docs/datasink.md 5.5). 0 where nothing stamps.
     #[serde(default)]
     pub stamp: u64,
+    /// The experiment it belongs to, tagged when it was made (like
+    /// [`Entry::experiment`]); `None` outside any experiment. Stored only
+    /// in the experiment of that id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentId>,
 }
 
 impl EventRecord {
     /// An immediate event.
     pub fn immediate(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
-        EventRecord { source: source.into(), event: event.into(), data, transactional: false, stamp: 0 }
+        EventRecord { source: source.into(), event: event.into(), data, transactional: false, stamp: 0, experiment: None }
     }
 
     /// A transactional event (part of a handler run's state change).
     pub fn transactional(source: impl Into<String>, event: impl Into<String>, data: serde_json::Value) -> EventRecord {
-        EventRecord { source: source.into(), event: event.into(), data, transactional: true, stamp: 0 }
+        EventRecord { source: source.into(), event: event.into(), data, transactional: true, stamp: 0, experiment: None }
     }
 
     /// The same event with source stamp `stamp` (boot time, µs).
     pub fn stamped(mut self, stamp: u64) -> EventRecord {
         self.stamp = stamp;
+        self
+    }
+
+    /// The same event tagged with `experiment`.
+    pub fn in_experiment(mut self, experiment: Option<ExperimentId>) -> EventRecord {
+        self.experiment = experiment;
         self
     }
 }
@@ -747,8 +793,8 @@ pub struct Record {
     pub data: serde_json::Value,
     /// Experiment time (s) of the event's source stamp (a transactional
     /// one: its checkpoint's), from the current boot's `time_base` row;
-    /// `None` for a device that is not recorded (or before the
-    /// experiment's time base of this boot was written).
+    /// `None` for an event that is not stored (its experiment is not the
+    /// open one).
     pub t_exp: Option<f64>,
     /// Real time of `t_exp`: only in the manager's answers to its clients
     /// (translated from the experiment's `time_base` table); always `None`
@@ -757,12 +803,17 @@ pub struct Record {
     pub t_real: Option<EpochMs>,
     /// The device's slot.
     pub slot: Option<Slot>,
+    /// The experiment the event was tagged with by its sender
+    /// ([`EventRecord::experiment`]; the datalogger's own: the open
+    /// experiment's); `None` outside any experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentId>,
 }
 
 impl Record {
     /// The event as its sender made it.
     pub fn event_record(&self) -> EventRecord {
-        EventRecord::immediate(self.source.clone(), self.event.clone(), self.data.clone())
+        EventRecord::immediate(self.source.clone(), self.event.clone(), self.data.clone()).in_experiment(self.experiment)
     }
 }
 
@@ -808,8 +859,8 @@ pub struct CheckpointItem {
     pub device: DeviceId,
     /// The highest `seq` given to the device before it.
     pub seq: u64,
-    /// Experiment time of the checkpoint's stamp; `None` for a device
-    /// that is not recorded.
+    /// Experiment time of the checkpoint's stamp; `None` if it applied
+    /// nothing that is stored (nothing of the open experiment).
     pub t_exp: Option<f64>,
 }
 
@@ -834,6 +885,10 @@ pub struct HistoryItem {
     /// Its value; `None` where it was set to null (a gap: readers stop
     /// filling forward).
     pub value: Option<Value>,
+    /// The experiment the value was tagged with ([`Entry::experiment`]);
+    /// `None` outside any experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentId>,
 }
 
 /// What a subscription receives, in order (design.md 7.7): `Reset`, `Start`,
@@ -989,7 +1044,7 @@ mod tests {
         m.min = Some(0.0);
         m.choices = vec![Value::Int(1)];
         let entries = vec![
-            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), meta: Some(m), stamp: 12 },
+            Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(1.0)), meta: Some(m), stamp: 12, experiment: None },
             Entry::set(
                 "script/a/h",
                 PlainValue::Map(
@@ -1012,6 +1067,7 @@ mod tests {
                 t_exp: Some(7.5),
                 t_real: None,
                 slot: Some(Slot::M3),
+                experiment: Some(ExperimentId::from_bits(0xfeed)),
             }],
         };
         let j = serde_json::to_string(&item).unwrap();

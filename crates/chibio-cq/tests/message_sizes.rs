@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use chibio_api::clock::EpochMs;
-use chibio_api::ids::{DeviceId, Slot};
+use chibio_api::ids::{DeviceId, ExperimentId, Slot};
 use chibio_api::limits::{MAX_EVENT_TEXT, MAX_MESSAGE};
 use chibio_api::stream::{
     CheckpointArgs, CheckpointItem, ClearPattern, DataloggerLiveness, DeviceStart, Entry, EventBatch, EventRecord, HistoryItem, KeyKind,
@@ -67,7 +67,7 @@ fn big_entry() -> Entry {
         advanced: true,
         overview: true,
     };
-    Entry { key: format!("var/{}", "k".repeat(60)), value: Some(PlainValue::String("v".repeat(1000))), meta: Some(m), stamp: u64::MAX }
+    Entry { key: format!("var/{}", "k".repeat(60)), value: Some(PlainValue::String("v".repeat(1000))), meta: Some(m), stamp: u64::MAX, experiment: Some(ExperimentId::from_bits(u64::MAX)) }
 }
 
 /// A script error with a text cut to `MAX_EVENT_TEXT`.
@@ -82,6 +82,7 @@ fn big_event() -> EventRecord {
         }),
         transactional: true,
         stamp: u64::MAX,
+        experiment: Some(ExperimentId::from_bits(u64::MAX)),
     }
 }
 
@@ -95,6 +96,7 @@ fn big_record() -> Record {
         t_exp: Some(f64::MAX),
         t_real: Some(EpochMs(i64::MAX)),
         slot: Some(Slot::M7),
+        experiment: e.experiment,
     }
 }
 
@@ -160,7 +162,7 @@ fn round_trips() {
     }
     let entries = vec![
         big_entry(),
-        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), stamp: 1 },
+        Entry { key: "var/a.b".into(), value: Some(PlainValue::Float(2.0)), meta: Some(m), stamp: 1, experiment: None },
         Entry::set("var/a.i", 3i64),
         Entry::set("var/a.f", f64::INFINITY),
         Entry::set("script/a/hist", PlainValue::Array(vec![PlainValue::Map([("t".to_string(), PlainValue::Float(-0.5))].into())])),
@@ -169,6 +171,10 @@ fn round_trips() {
     round_trip(&ValueBatch { entries: entries.clone() });
     round_trip(&EventBatch { records: vec![big_event(), EventRecord::immediate("x", "y", serde_json::Value::Null)] });
     round_trip(&CheckpointArgs { stamp: 5, dropped: 1 });
+    // An experiment id is a plain u64 on the command queue (text in JSON).
+    let id = ExperimentId::from_bits(u64::MAX);
+    round_trip(&id);
+    assert_eq!(encode(&id).unwrap().len(), 9);
     round_trip(&ClearPattern::script_keys());
     round_trip(&ClearPattern { prefixes: vec!["a/".into()], except: Vec::new() });
     round_trip(&big_record());
@@ -199,6 +205,7 @@ fn round_trips() {
             slot: None,
             var: var(),
             value: Some(Value::Float(0.25)),
+            experiment: Some(ExperimentId::from_bits(u64::MAX)),
         }),
         StreamItem::History(HistoryItem {
             device: device(1),
@@ -208,6 +215,7 @@ fn round_trips() {
             slot: Some(Slot::M0),
             var: var(),
             value: None,
+            experiment: None,
         }),
         StreamItem::Committed { device: device(1), committed_seq: 5 },
         StreamItem::Connection { device: device(1), connected: false },

@@ -496,6 +496,7 @@ pub fn experiment_info(current: bool) -> ExperimentInfo {
     names.insert(m0(), "Reactor 1".to_string());
     ExperimentInfo {
         file: ExperimentFile {
+            id: chibio_api::ids::ExperimentId::from_bits(0x0123_4567_89ab_cdef),
             name: "test".into(),
             folder: "2026-12-08T15-30-00_test".into(),
             created: EpochMs(1_796_743_800_000),

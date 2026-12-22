@@ -203,6 +203,10 @@ pub struct RunRequest {
     pub experiment: String,
     pub generation: u64,
     pub chunks: u32,
+    /// The experiment's id (the datalogger's `open_experiment` answer):
+    /// from `run` to `stop` every value the reactor writes and every event
+    /// it makes is tagged with it (docs/design.md 6.10).
+    pub experiment_id: crate::ids::ExperimentId,
 }
 
 /// One handler run.
