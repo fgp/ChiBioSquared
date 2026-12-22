@@ -12,8 +12,9 @@
 // Nominal means "against `chemostat.flow`", which is a setting and may be wrong. Nothing
 // here assumes it is right: kappa is the factor between it and the pump's real flow, and
 // the implied real flow (`turbidostat.flow` = kappa * chemostat.flow) is published for
-// whoever is willing to act on it. `dose_limit` is read as real ml and divided by kappa
-// before it caps a request. Note what this cannot do: at steady state a dilution and a
+// whoever is willing to act on it, held inside the plausible range `chemostat.flow_min`
+// to `flow_max` however far the filter wanders; `dose_limit` is read as real ml through
+// the same bounded kappa. Note what this cannot do: at steady state a dilution and a
 // growth rate that cancel are indistinguishable, so kappa and mu are degenerate there
 // and only the prior holds kappa in place. A dilution phase (the zigzag's) is what
 // separates them, which is why it is the zigzag that acts on the estimate.
@@ -41,12 +42,8 @@ own(["chemostat.pump1_rate", "chemostat.pump2_rate", "chemostat.pump1_plan"]);
 declare_variable("target", #{ direction: "bidirectional", defaultvalue: 0.5, min: 0.01, max: 10.0, unit: "OD", record: true, label: "OD target", plot: "OD", overview: true, group: "Regulation", step: 0.05, precision: 3 });
 declare_variable("volume", #{ direction: "input", defaultvalue: 20.0, min: 1.0, max: 50.0, unit: "ml", label: "Culture volume", group: "Regulation" });
 declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Regulation", step: 0.1, precision: 2,
-                        description: "the most medium pumped per cycle, as real ml: it is interpreted against the estimated flow" });
+                        description: "the most medium a cycle may bring in, as real ml. It is the vial's spare headroom, not a control setting: what a dilution normally doses is set by how fast the zigzag walks its set-point down. It matters whenever the medium can go in without the waste leaving first" });
 
-declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, lowest", group: "Pumps", step: 0.05, precision: 2,
-                        description: "the pump's flow is never taken to be below this, whatever the filter says" });
-declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
-                        description: "nor above this" });
 declare_variable("horizon", #{ direction: "input", defaultvalue: 3.0, min: 1.0, max: 20.0, unit: "cycles", label: "Correction horizon", group: "Regulation", precision: 1,
                         description: "an OD off the target is brought back over this many cycles" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 3, min: 0, max: 10, label: "Planned cycles", group: "Regulation",
@@ -147,11 +144,13 @@ fn handle_regulate(info) {
     let hold_rate = x[1] * turbidostat.volume / (60.0 * x[2]);
     let err = x[0] - turbidostat.target.ln();        // > 0: above the target
     let corr = err * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle);
-    // `dose_limit` is real ml, so the nominal request it allows is that over kappa. The
-    // limit is a safety bound, so it uses a kappa held inside the pump's plausible flow
-    // range however far the filter has wandered: a small kappa would otherwise raise the
-    // cap without bound.
-    let k = clamp(x[2], turbidostat.flow_min / persist.flow_used, turbidostat.flow_max / persist.flow_used);
+    // What a cycle normally doses is settled elsewhere: by the set-point it is asked to
+    // track, which the planning zigzag walks down at the rate it wants the dilution to
+    // take. `dose_limit` is the vial's spare headroom, and it binds only when something
+    // asks for more than that at once. It is real ml, so the nominal request it allows is
+    // that over kappa, with kappa held inside the pump's plausible flow range however far
+    // the filter has wandered: a small kappa would otherwise raise the cap without bound.
+    let k = clamp(x[2], chemostat.flow_min / persist.flow_used, chemostat.flow_max / persist.flow_used);
     let cap = turbidostat.dose_limit / (k * chemostat.cycle);
     let rate = clamp(hold_rate + corr, 0.0, cap);
 
@@ -258,7 +257,10 @@ fn publish() {
     turbidostat.od_estimate = persist.x[0].exp();
     turbidostat.growth_rate = persist.x[1];
     turbidostat.flow_factor = persist.x[2];
-    turbidostat.flow = persist.x[2] * persist.flow_used;
+    // Published already inside the plausible range: whoever acts on it should not have
+    // to know how a pump can behave, and the filter is the only thing here that
+    // estimates the flow at all.
+    turbidostat.flow = clamp(persist.x[2] * persist.flow_used, chemostat.flow_min, chemostat.flow_max);
     turbidostat.flow_var = persist.p[2][2] / (persist.x[2] * persist.x[2]);
 }
 

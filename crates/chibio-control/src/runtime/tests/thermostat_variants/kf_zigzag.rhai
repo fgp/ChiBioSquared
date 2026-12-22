@@ -45,10 +45,10 @@ declare_variable("surprise_od", #{ direction: "input", defaultvalue: 0.05, min: 
                         description: "and by how much OD it must miss: both tests must fire" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 6, min: 0, max: 20, label: "Planned cycles", group: "Zigzag",
                         description: "how many cycles of coming OD set-points to publish in turbidostat.od_plan" });
-declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, lowest", group: "Pumps", step: 0.05, precision: 2,
-                        description: "the pump flow is never believed to be below this" });
-declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.05, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
-                        description: "nor above this" });
+declare_variable("dilution_share", #{ direction: "input", defaultvalue: 0.35, min: 0.05, max: 0.9, label: "Dilution share", group: "Zigzag", step: 0.05, precision: 2,
+                        description: "the fraction of a zigzag period the dilution is to take. It sets the dose, so it is the handle on the thermal step: diluting over a third of the period asks for three times the growth rate in medium" });
+declare_variable("dose_min", #{ direction: "input", defaultvalue: 0.2, min: 0.05, max: 2.0, unit: "ml", label: "Smallest dose", group: "Zigzag", step: 0.05, precision: 2,
+                        description: "the descent is never made so gentle that a cycle's dose falls below this: a pump run much under 0.2 s cannot be placed accurately" });
 declare_variable("learn_flow", #{ direction: "input", defaultvalue: true, label: "Learn the pump flow", group: "Pumps",
                         description: "adopt the turbidostat's estimate of the medium pump's flow into chemostat.flow, within the bounds" });
 declare_variable("growth_rate", #{ defaultvalue: 2.0, unit: "1/h", record: true, label: "Growth rate", group: "Growth", plot: "Growth rate", precision: 3 });
@@ -79,6 +79,7 @@ state.switched = 0;                      // the reading at which `growing` last 
 state.last_od = 0.0;
 state.last_time = -1.0;
 state.left = -1;                         // cycles until the announced dilution (< 0: none)
+state.dil_ln = 0.0;                      // the dilution set-point, in ln OD, as it descends
 state.pred_ln = 0.0;                     // ln OD this reading was predicted to be
 state.have_pred = false;
 state.resid = RESID_MIN;                 // how far readings usually land from the prediction
@@ -145,6 +146,8 @@ fn handle_od(info, value) {
         }
         if switching {
             state.growing = false;
+            // The descent starts where the culture is, not at the top of the band.
+            state.dil_ln = max(value, high).ln();
             state.switched = state.readings;
             state.left = -1;
             zigzag.switches += 1;
@@ -160,6 +163,7 @@ fn handle_od(info, value) {
         // Back to growing once the culture has arrived. Nothing is announced: the doses
         // have already stopped, so finding out a cycle late costs nothing.
         state.growing = true;
+        state.dil_ln = high.ln();
         state.switched = state.readings;
         state.left = -1;
         zigzag.switches += 1;
@@ -172,13 +176,19 @@ fn handle_od(info, value) {
     // The set-point now, and the ones the coming cycles will see: while the growth phase
     // has cycles left, the set-point that stops dosing; from the announced switch on,
     // `low` to the end of the horizon.
-    turbidostat.target = if state.growing { high + ABOVE } else { low };
+    let step = descent_per_cycle();
+    if !state.growing {
+        state.dil_ln = max(state.dil_ln - step, low.ln());
+    }
+    turbidostat.target = if state.growing { high + ABOVE } else { max(state.dil_ln.exp(), low) };
     let plan = "";
     let left = state.left;
+    let ln_t = state.dil_ln;
     for k in 1..(zigzag.plan_cycles + 1) {
         let growing = state.growing && left != 0;
         if left > 0 { left -= 1; }
-        let tgt = if growing { high + ABOVE } else { low };
+        if !growing { ln_t = max(ln_t - step, low.ln()); }
+        let tgt = if growing { high + ABOVE } else { max(ln_t.exp(), low) };
         if k > 1 { plan += ","; }
         plan += `${(tgt * 1000.0).round() / 1000.0}`;
     }
@@ -205,15 +215,43 @@ fn cycles_to_high(fc, high) {
 
 // Takes the turbidostat's estimate of the pump's real flow into chemostat.flow, which is
 // what every script converts a rate into a pump run with. Three things hold it down: the
-// bounds, which say what a Chi.Bio pump can be; the filter's own variance, which says
-// whether this phase measured anything; and a step limit, so one odd phase cannot move
-// the setting far. Nothing else in the loop trusts the configured value.
+// plausible range, which belongs to the turbidostat since that is what estimates the
+// flow, and which it applies before publishing; the filter's own variance, which says
+// whether this phase measured anything; and a step limit here, so one odd phase cannot
+// move the setting far. Nothing else in the loop trusts the configured value.
+// How far the dilution set-point descends in one cycle, in ln OD.
+//
+// Over a period the OD rises by ln(high/low) while growing and falls by as much while
+// diluting, so with a growth rate mu the growing leg takes ln(high/low)/mu. For the
+// diluting leg to be a share s of the whole it must remove ln(high/low) in s/(1-s) of
+// that time while the culture still grows, which needs a dilution rate of exactly mu/s:
+// the band and the volume cancel, and only the growth rate and the share are left. The
+// OD then falls at mu/s - mu, which is what this returns, per cycle.
+//
+// Walking the set-point down at that rate is what sets the dose, so there is no dose
+// limit anywhere in this loop: the turbidostat asks for what tracking the set-point
+// needs, and the chemostat's own cap, which keeps a cycle's medium within what its waste
+// run can carry away, is the only hard bound. The floor is on the dose a cycle would
+// ask for, since a pump cannot place a run much under 0.2 s.
+fn descent_per_cycle() {
+    let mu = max(zigzag.growth_rate, 0.0);
+    let cycles_per_h = 60.0 / chemostat.cycle;
+    let step = mu * (1.0 / zigzag.dilution_share - 1.0) / cycles_per_h;
+    // What a cycle of that descent asks the pump for, in real ml: the whole fall,
+    // growth included, is mu/s over the hour.
+    let ml = turbidostat.volume * (mu / zigzag.dilution_share) / cycles_per_h;
+    if ml < zigzag.dose_min && ml > 0.0 {
+        return step * zigzag.dose_min / ml;
+    }
+    step
+}
+
 fn adopt_flow() {
     if !zigzag.learn_flow { return; }
     let f = turbidostat.flow;
     if f <= 0.0 || turbidostat.flow_var > FLOW_VAR_MAX { return; }
     let now = chemostat.flow;
-    let want = clamp(f, zigzag.flow_min, zigzag.flow_max);
+    let want = f;                       // the turbidostat publishes it already bounded
     let step = FLOW_STEP * now;
     let next = clamp(want, now - step, now + step);
     if (next - now).abs() > 0.001 * now {

@@ -51,6 +51,13 @@ declare_variable("pump1_plan", #{ defaultvalue: "", direction: "bidirectional", 
 declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
                            description: "what the ramp will still pump of the rates requested so far (nominal)" });
 declare_variable("flow", #{ direction: "bidirectional", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
+// The range the flow is believed to lie in. The chemostat itself never reads these: they
+// live here so that whoever measures the flow sets all three in one place. A script that
+// estimates the flow (the Kalman turbidostat) is held to them.
+declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow, lowest", group: "Pumps", step: 0.05, precision: 2,
+                       description: "a pump of this device is not believed to deliver less than this; whoever estimates the flow is held to it" });
+declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
+                       description: "nor more than this" });
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });

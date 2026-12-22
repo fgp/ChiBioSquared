@@ -488,9 +488,12 @@ fn nextgen_chemostat_raises_a_low_waste_rate() {
     let set = |name: &str, v| r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
     set("chemostat.pump1_rate", 12.0);
     r.rig.run_for(10.0 * 60.0);
-    assert!((r.var("chemostat.pump2_rate") - 64.8).abs() < 1e-9);
+    // 12 ml/min at 4 ml/s is a 3 s medium run; the waste run it needs is twice that,
+    // plus twice the 2 s that counts as short, plus the 4.2 s clearing run: 14.2 s,
+    // which is 56.8 ml/min.
+    assert!((r.var("chemostat.pump2_rate") - 56.8).abs() < 1e-9);
     let (p1, p2) = (on(PumpId::P1), on(PumpId::P2));
-    assert!((p1 - 30.0).abs() < 4.0 && (p2 - 162.0).abs() < 18.0, "{p1} s, {p2} s");
+    assert!((p1 - 30.0).abs() < 4.0 && (p2 - 142.0).abs() < 18.0, "{p1} s, {p2} s");
     // The waste pump may run longer, or alone.
     for (p1, p2) in [(12.0, 96.0), (0.0, 24.0)] {
         set("chemostat.pump1_rate", p1);
@@ -599,7 +602,9 @@ fn nextgen_chemostat_turbidostat_tells_growth_from_noise() {
     }
 }
 
-/// A rate beyond what the pumps can deliver: they run nearly all the time.
+/// A rate beyond what the pumps can deliver: the waste pump runs as long as a cycle
+/// allows, and the medium pump is cut to what that waste run can carry away. The vial
+/// overflows if it is not, so the medium gives way, not the ratio.
 #[test]
 fn nextgen_chemostat_runs_the_pumps_at_most_all_the_time() {
     let r = Run::new(CHEMOSTAT.split_at(2).0, 0.5, 0.0);
@@ -609,7 +614,11 @@ fn nextgen_chemostat_runs_the_pumps_at_most_all_the_time() {
     }
     r.rig.run_for(600.0);
     let (p1, p2) = (on(PumpId::P1), on(PumpId::P2));
-    assert!(p1 > 500.0 && p2 >= p1 - 2.0, "{p1} s, {p2} s");
+    // 45 s of waste per cycle (the cycle less the lead into its pumping), which carries
+    // (45 - 4.2 - 2*2)/2 = 18.4 s of medium.
+    assert!((p2 / 10.0 - 45.0).abs() < 1.0, "waste {p2} s in 10 cycles");
+    assert!((p1 / 10.0 - 18.4).abs() < 1.0, "medium {p1} s in 10 cycles");
+    assert!(p2 >= 2.0 * p1, "{p1} s medium against {p2} s waste");
     r.rig.stop(&r.c);
     assert!(failures(&r.rig).is_empty(), "{:?}", failures(&r.rig));
 }

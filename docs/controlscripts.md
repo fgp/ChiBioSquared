@@ -1650,13 +1650,17 @@ If `pump2_rate` falls short only of the ramp's tail (the medium request has alre
 dropped), it is raised without a warning.
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after
-pump 1 last ran: every cycle it runs for at least 4 times as long as pump 1
-plus 4.2 s, also without medium, and every fifth cycle for at least 15 s, to keep
+pump 1 last ran: every cycle it runs for at least as long as the rule below asks for,
+also without medium, and every fifth cycle for at least 15 s, to keep
 its tubes clear. `pump2_rate` does not show these runs.
 
-Pump 2 must remove more than pump 1 adds: if `pump2_rate` is
-below that (4 × `pump1_rate` + 4.2 s × `flow` / `cycle`; legacy's formula) when it is time to pump, the script
-raises it to that and logs a warning. The rates are not limited: with high
+Pump 2 must remove more than pump 1 adds. For a medium run of `t` seconds the waste
+run must be at least `2 t + 2 min(t, 2 s) + 4.2 s`: four times the medium for short
+runs, where a pump places a run least accurately, falling to twice it for long ones,
+plus the 4.2 s that clears the tubes. If `pump2_rate` is below that when it is time to
+pump, the script raises it and logs a warning. Should the waste run not fit in a cycle
+even so, the medium is cut to what the waste run that does fit can carry away, with a
+warning: the vial overflows otherwise. The rates are not limited: with high
 ones pump 2 still runs at the next cycle's measurement. Only the
 turbidostat limits its own.
 
@@ -1723,7 +1727,7 @@ calibration are in the history.
 Keeps the OD at `target` by setting the chemostat's pump rates after each OD
 measurement: legacy's PI controller (`RegulateOD`, app.py:1949-2062), with at
 most `dose_limit` ml of medium per cycle (at most 5 ml; legacy: 4.8 ml, i.e. 1.2 s at 4 ml/s), and for
-pump 2 4 times what pump 1 pumps plus 4.2 s, while pump 1 runs. The maximum protects against overflows when the
+pump 2 enough to carry that away (the rule in section 5.3), while pump 1 runs. The maximum protects against overflows when the
 OD is wrong, e.g. because of a biofilm. It uses the chemostat's `flow`.
 Each new OD is first emitted as the condition `od_updated` (with the OD as
 its argument); the turbidostat regulates once that is released, so that a
@@ -1944,7 +1948,7 @@ All of it rests on three things:
 | **An OD that was measured too slowly is not used** | When `od`'s hold runs out, the chemostat may already be stirring. `od` then ignores the result | `od`: `on(expired(..))`, `state.measuring` |
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
 | **The pumps don't run while the culture is stirred** | They start only in `handle_measured`, when the stirrer is off. It is switched on when pump 2 is done (`pumped_out`), and pump 1 is done by then, because it runs for less than a quarter of the time (at most for as long, if both run all the time) | `chemostat`: `handle_measured`, `handle_pumped_out` |
-| **More waste is removed than medium is added** | `pump2_rate` is raised to 4 × `pump1_rate` + 4.2 s of pumping per cycle if it is lower | `chemostat`: `handle_measured` |
+| **More waste is removed than medium is added** | `pump2_rate` is raised so the waste run is `2 t + 2 min(t, 2 s) + 4.2 s` for a medium run of `t`, and the medium is cut if that run does not fit in the cycle | `chemostat`: `handle_measured` |
 | **The turbidostat adds no medium without a new OD** | It sets both rates to 0 at every `settled`, and to something else only when `od.value` is updated. Without an OD they are still 0 when the chemostat pumps. The first OD after the turbidostat is switched on doesn't lead to pumping either, nor does one that is much higher than the last (noise; section 10.5) | `turbidostat`: `handle_settled`, `handle_regulate`, `regulate` |
 | **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
 | **Only the turbidostat sets the pump rates while it is on** | It owns them (section 4.3). When it is switched off, they go back to what they were before | `turbidostat`: `own` |

@@ -82,8 +82,10 @@ Nothing has been run on the device.
 The convergence measurement of 2026-12-10
 (\path{docs/measurements/thermostat-convergence-2026-12-10.md}) fits a first-order
 model to the vial: gain $K = \SIrange{62}{75}{K}$ per unit duty and time constant
-$\tau = \SIrange{2100}{2340}{s}$. The dosing data of 2026-12-18 additionally show a
-heater lag of about \SI{30}{s}. With $u\in[0,1]$ the duty, $h$ the heater's effective
+$\tau = \SIrange{2100}{2340}{s}$. That fit puts the dead time between \SI{0}{s} and
+\SI{15}{s}; nothing archived measures the heater's own lag $\tau_h$ more closely, and
+\S\ref{sec:lag} shows that the convergence record cannot settle it, so it is carried
+as an unknown throughout. With $u\in[0,1]$ the duty, $h$ the heater's effective
 level and $T_a$ the effective ambient temperature:
 \begin{align}
   \dot T &= \frac{K h - (T - T_a)}{\tau} = a\,h - \lambda (T - T_a), &
@@ -92,7 +94,8 @@ level and $T_a$ the effective ambient temperature:
 with $a = K/\tau \approx \SI{0.032}{K/s}$ and $\lambda = 1/\tau$. The vial sits on the
 resistive heater under its own weight; the contact, and with it $\tau_h$, differs
 between reactors and changes when the vial is re-inserted. We assume
-$\tau_h \in [\SI{10}{s}, \SI{90}{s}]$.
+$\tau_h \in [\SI{10}{s}, \SI{90}{s}]$. The simulations below use \SI{40}{s} unless
+they say otherwise, and every conclusion that depends on it is given across that range.
 
 \subsection{Medium}
 A dose of $v$ ml of medium at temperature $T_m$ mixes into $V \approx \SI{20}{ml}$ of
@@ -106,29 +109,111 @@ chemostat doses once per cycle (default \SI{1}{min}) and runs the medium pump fo
 $r c / f_{\mathrm{nom}}$ seconds: $r$ is the rate it is given (ml/min), $c$ the cycle
 in minutes, and $f_{\mathrm{nom}}$ the flow it assumes (default \SI{4}{ml/s}, as in
 legacy). The pump actually delivers $\kappa\,v_{\mathrm{nom}}$, with
-$v_{\mathrm{nom}} = r c$ and $\kappa$ unknown. On the device $\kappa \approx 0.26$
-(\SI{1.05}{ml/s} measured), and it is known only within a factor of 2--5. $\kappa$
-also scatters from dose to dose and drifts slowly. $T_m$ is unknown too. The external
+$v_{\mathrm{nom}} = r c$ and $\kappa$ unknown. The dilution experiment of
+\path{docs/measurements/flowrate.tex} puts the medium pump's effective flow at
+\SI{1.12(14)}{\milli\litre\per\second} on M0, and the hardware notes specify ``up to
+\SI{1}{ml/s}''; the \num{4} the scripts default to is legacy's gain constant, not a
+flow. So $\kappa \approx 0.26$ at that default, known to about \SI{13}{\percent}
+through the flow and no better than the culture volume is known. $\kappa$ also scatters
+from dose to dose and drifts slowly. $T_m$ is unknown too. The external
 MCP9808 cannot supply it: it reads 37--\SI{40}{\celsius} inside the electronics'
 enclosure. The cooling per nominal millilitre is therefore one unknown lump:
 \begin{equation}
   g \;=\; \kappa\,\frac{T - T_m}{V}\quad[\si{K} \text{ per nominal ml}],\qquad
   \Delta T_{\mathrm{dose}} = -g\,v_{\mathrm{nom}}.
 \end{equation}
-On the device, the extra duty during dosing was about 0.23 per ml/min actually
-delivered. In the mixing model this corresponds to $T_m \approx \SI{29}{\celsius}$,
-which is the value used in the simulations below. The cold-medium scenario uses
-\SI{18}{\celsius}.
+On the device, the extra duty during dosing was about \num{0.23} per ml/min actually
+delivered. In the mixing model this corresponds to $T_m \approx \SI{29}{\celsius}$ for
+an effective thermal mass of \SI{20}{ml}, which is the value used in the simulations
+below; the same datum reads as room temperature once the glass and the heater plate are
+counted in, which would make the instantaneous step per millilitre about half again as
+large. Only the instantaneous figures depend on that split --- the mean duty, and with it
+the heater's authority, does not. That duty figure comes from a device run of 2026-12-18
+whose log is not in the repository, so it rests on one observation; the cold-medium
+scenario uses \SI{18}{\celsius}.
 
 \subsection{Simulator}
 \texttt{chibio-sim} (\path{crates/chibio-sim/src/physics.rs}) now models
 \eqref{eq:plant} and \eqref{eq:mix} with device-fitted defaults ($\tau=\SI{2200}{s}$,
-$K=\SI{70}{K}$, $\tau_h=\SI{30}{s}$, $T_m = T_a$ unless set). Pump randomness is also
-modelled: each pump run's flow is multiplied by $e^{\xi}$, $\xi\sim N(0,\sigma_j)$, and
-by a slow factor $e^{\eta(t)}$, where $\eta$ is an Ornstein--Uhlenbeck process with
-stationary $\sigma_d$ and correlation time \SI{2}{h}. The tests use $\sigma_j = 0.15$,
-$\sigma_d = 0.25$ and IR noise \SI{0.12}{\celsius}. Housing warm-up is not modelled; it
-only shifts the heat loss slowly, and the filter tracks that.
+$K=\SI{70}{K}$, $\tau_h=\SI{30}{s}$, $T_m = T_a$ unless set). Pump randomness is modelled where it comes
+from: the pump is driven for a time, and it is the time that is imprecise. Each run's
+duration carries an error $\varepsilon \sim N(0, \SI{0.1}{s})$ --- a run that overshoots
+delivers for $\varepsilon$ longer, and one that undershoots starts $|\varepsilon|$ late
+--- on top of a flow that is multiplied by $e^{\xi}$, $\xi \sim N(0, 0.02)$, and by a
+slow factor $e^{\eta(t)}$, where $\eta$ is an Ornstein--Uhlenbeck process with stationary
+$\sigma_d = 0.10$ and correlation time \SI{2}{h}. The duration error dominates, and it
+makes small doses relatively much worse: at \SI{1.05}{ml/s} a \SI{0.2}{ml} dose is a
+\SI{0.2}{s} run, which \SI{0.1}{s} scatters by half.
+
+The OD reading carries \SI{7}{\percent} of noise on the photodiode count, which gives a
+one-step standard deviation of \num{0.022} OD at \num{0.5} --- the figure measured in
+\path{docs/measurements/flowrate.tex}, and held there by a test
+(\texttt{od\_reading\_noise\_matches\_the\_device}). IR noise is \SI{0.12}{\celsius},
+which the cold-start comparison of \S\ref{sec:lag} puts between the device's own two
+reactors (\SI{0.10}{} and \SI{0.16}{\celsius}). Housing warm-up is not modelled; it only
+shifts the heat loss slowly, and the filter tracks that.
+
+\section{The simulator against the device}
+\label{sec:lag}
+Two device records exist to check the plant against, and both are used here. Everything
+after this section rests on them.
+
+\subsection{The cold start, and what it says about the heater lag}
+The convergence run of 2026-12-10 started M0 at \SI{25.9}{\celsius} and M2 at
+\SI{25.5}{\celsius} and drove both to \SI{35}{\celsius} with the legacy PI. Replaying
+that in the simulator at four heater lags, three seeds each
+(\texttt{cold\_start\_against\_the\_device}):
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+ & full duty until & \SI{34.0}{\celsius} at & \SI{34.5}{\celsius} at & settled duty & IR sd \\
+\midrule
+device M0            & \SI{241}{s} & \SI{241}{s} & \SI{351}{s} & 0.121 & \SI{0.16}{\celsius} \\
+device M2            & \SI{271}{s} & \SI{361}{s} & \SI{411}{s} & 0.126 & \SI{0.10}{\celsius} \\
+\midrule
+simulated, $\tau_h=\SI{0}{s}$  & \SI{230}{s} & \SI{330}{s} & \SI{427}{s} & 0.128 & \SI{0.12}{\celsius} \\
+$\tau_h=\SI{15}{s}$ & \SI{260}{s} & \SI{300}{s} & \SI{383}{s} & 0.128 & \SI{0.12}{\celsius} \\
+$\tau_h=\SI{40}{s}$ & \SI{290}{s} & \SI{320}{s} & \SI{347}{s} & 0.130 & \SI{0.13}{\celsius} \\
+$\tau_h=\SI{85}{s}$ & \SI{320}{s} & \SI{360}{s} & \SI{390}{s} & 0.133 & \SI{0.13}{\celsius} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The settled duty and the reading's scatter match, which is what validates the heat loss
+and the IR noise. The lag does not: every value from \SIrange{0}{85}{s} lands inside the
+spread between the device's own two reactors, because a \SI{30}{s} sample-and-hold and a
+\SI{2200}{s} time constant dominate a step this large. \emph{The archived record cannot
+settle the heater lag.} That matters, because the lag is exactly what the medium ramp and
+the dose plan work against, so \S\ref{sec:ramp} and \S\ref{sec:lookahead} give their
+results across the range rather than at one value.
+
+\subsection{A dosing train}
+The other observation is that on 2026-12-18 a train of medium cooled the culture by about
+\SI{1}{\celsius} and it overshot by about as much afterwards. That run had the device's
+configuration: legacy PI, no medium ramp, and \texttt{chemostat.flow} at its default of
+\num{4} against a pump really delivering \SI{1.05}{ml/s}, so the \SI{5}{ml} dose limit
+really admitted \SI{1.3}{ml} a cycle. Reproducing that
+(\texttt{dosing\_droop\_against\_the\_device}, three seeds, worst 1-minute means):
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+ & coldest & warmest & real ml per dosing cycle \\
+\midrule
+as the device ran it                  & \SI{-0.96}{\celsius} & \SI{+0.68}{\celsius} & 1.27 \\
+with this branch's ramp               & \SI{-0.39}{\celsius} & \SI{+0.34}{\celsius} & 0.58 \\
+told the truth, the same real dose    & \SI{-0.85}{\celsius} & \SI{+0.73}{\celsius} & 1.28 \\
+told the truth, the declared \SI{5}{ml} & \SI{-2.19}{\celsius} & \SI{+0.73}{\celsius} & 3.69 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The first row is the device's own configuration and reproduces its \SI{1}{\celsius}. The
+last row is the trap: \texttt{dose\_limit} is nominal millilitres, so correcting the flow
+without correcting the limit nearly triples the dose and makes the thermal problem far
+worse than the mis-set flow ever did. Every comparison below therefore sets the limit to
+the volume that was meant.
 
 \section{The four loops}
 \label{sec:loops}
@@ -902,27 +987,32 @@ typical $\uss$). The filter keeps predicting meanwhile.
   $\le\SI{37}{\celsius}$, legacy actuator envelope.
 \item The ramp is on by default (4 cycles); dilutions take effect about 2 cycles later.
   The zigzag's growth fit with the ramp should be checked over longer runs.
-\item The per-dose sawtooth (about $g v$, roughly 0.4--\SI{0.9}{\celsius} in the
-  simulator; about $\pm\SI{0.2}{\celsius}$ seen on the device) cannot be removed by a
-  heater with a \SI{30}{s}+ lag. The aim centres it. Train starts and ends leave
-  about $\pm g v/2$ plus the heater's stored heat, because the turbidostat decides
-  each cycle anew.
+\item The per-dose sawtooth, about $g v$, cannot be removed by a heater whose lag is
+  comparable with the cycle; the aim centres it, and what is left is half the dose step.
+  Its size is set by the dose, so by \texttt{dose\_limit} for the loop as it stands and
+  by the zigzag's \texttt{dilution\_share} for the planned one.
 \item $g$ is proportional to $T - T_m$. After a set-point change during dosing it is
   wrong by that ratio and is relearnt within a few doses. Rescaling it would need
   $T_m$.
 \item $a$ and $\lambda$ are nominal (\SI{70}{K}, \SI{2200}{s}). $\eta$ and $d$ absorb
   gain errors, but an error in $\lambda$ only shows when the set-point changes.
-\item \textbf{The pump's real flow is the largest unknown in this report.} Every zigzag
-  figure depends on it (section~\ref{sec:fourway}): with a calibrated pump a dilution
-  takes \SI{5}{min} and the loop as it stands is \SI{1.2}{\celsius} off on a typical
-  train; with the device's measured \SI{1.05}{ml/s} it takes \SI{36}{min} and the same
-  loop is \SI{0.5}{\celsius} off. That \SI{1.05}{ml/s} rests on a single experiment
-  (2026-12-18) and is known only within a factor of 2--5. Measuring it per reactor, and
-  per medium, is worth more than any further work on the controller.
-\item The IR period stays at \SI{30}{s} (legacy) in the design, but \SI{10}{s} is worth
-  about a quarter of the deviation in every loop measured here, and more than that for
-  the loop as it stands while zigzagging. Whether the bus can carry it is the open
-  question, not whether it helps.
+\item \textbf{The flow and the dose limit have to be set together.} \texttt{dose\_limit}
+  is nominal millilitres for the production turbidostat, so what it really allows depends
+  on what \texttt{chemostat.flow} is set to. At the device's setting of \num{4} against a
+  real \SI{1.05}{ml/s}, the declared \SI{5}{ml} is \SI{1.3}{ml}; correct the flow and
+  keep the number, and the same setting lets a fifth of the vial in within one cycle,
+  which droops the culture by \SI{2.2}{\celsius}. Whoever measures the flow must set the
+  limit to the volume that was meant.
+\item \textbf{The heater lag is not measured.} The archived cold start cannot separate
+  \SIrange{0}{85}{s} (\S\ref{sec:lag}), and the \SI{40}{s} the simulations use comes
+  from an unarchived dosing observation. The lag is what the ramp and the plan work
+  against, so measuring it --- a duty step with the IR read every \SI{1}{s}, per reactor
+  --- is worth more than further work on the controller.
+\item The IR period stays at \SI{30}{s} (legacy) in the design; \S\ref{sec:fourway}
+  measures what \SI{10}{s} is worth for each loop. Whether the bus can carry it is the
+  open question, not whether it helps. The gain assumes the IR noise is white and
+  independent between readings, which is not established: the sensor filters internally,
+  and M0's record carries spikes of \SIrange{0.6}{1}{\celsius}.
 \end{itemize}
 
 \end{document}
