@@ -1,10 +1,10 @@
 # Reactor data stream by key owner (`DataSink`) — design proposal
 
-Status: proposal, agreed in discussion with the user (2026-12-21/22), including every finding of
-the regression review (section 7; finding ids B, G, M refer to that review, whose text with
-file:line evidence is summarised there). Implementation in progress on this branch; until it is
-merged, design.md, the code and the other docs describe the current design (shared keyed `View`,
-coordinator). Changes Phase 1 contracts (`chibio-api`, design.md).
+Status: implemented on `proposal-datasink`; design.md describes the result. This document stays
+as the record of the proposal, agreed in discussion with the user (2026-12-21/22), including every
+finding of the regression review (section 7; finding ids B, G, M refer to that review, whose text
+with file:line evidence is summarised there). Where the implementation differs from it, design.md
+and the code are authoritative. Changes Phase 1 contracts (`chibio-api`, design.md).
 
 ## 1. Principles
 

@@ -161,10 +161,11 @@ runs, no output driven), `running`.
   off, leases released); then reads each script from
   `<experiment>/scripts/<path>`, checks its SHA-256, compiles the set.
   A missing file, a hash mismatch or a compile error refuses it
-  (`Script`); the reactor stays `idle` and publishes the error under
-  `status/`. On success: `loaded`. It keeps its own deadline check while
-  it waits for the lifecycle lock. `activate` is used only at a first
-  start; a resume takes the active set from its chunks. A `join` takes
+  (`Script`); the reactor stays `idle` (the manager keeps the error in
+  its join status, `manager/join/<device>`). On success: `loaded`. It
+  keeps its own deadline check while it waits for the lifecycle lock. No
+  script is switched on by the join: a first start runs every script
+  inactive, a resume takes the active set from its chunks. A `join` takes
   about 170 B per script; a set too large for one message fails at the
   manager when it encodes the call (no count or size check beforehand).
 * **`add_script`**, only while `running` (also paused) in the named run
@@ -172,8 +173,10 @@ runs, no output driven), `running`.
   its SHA-256 as `join` does, checks the running set plus this script as
   `join` does (`Script` or `InvalidArgument`; nothing changes), compiles
   it, declares its controller variables and adds it switched off; the other scripts go
-  on. Then `run/config/<name>`, a `script_added` event and a commit
-  checkpoint with `sync`. It keeps its own deadline check while it waits
+  on. Its thread starts and sends its keys; the lifecycle lane sends a
+  `script_added` event. Later resumes include the script because the
+  manager added it to the member's scripts before the call (its own
+  record, design.md 7.4). It keeps its own deadline check while it waits
   for the lifecycle lock. Not forwarded: clients use the manager's
   `add_script`.
 * **`resume`**, only in `loaded`: stores one chunk. The reactor applies
@@ -182,15 +185,17 @@ runs, no output driven), `running`.
   index from 0 to `chunks - 1` arrived exactly once (the manager then
   sends `stop` and starts over). `chunks = 0` is a first start, anything
   else a resume; what the reactor sends and restores is in design.md 6.3.
-  Both end with a commit checkpoint (with `sync` at a first start).
-  `run` neither waits for nor depends on the datalogger; the manager
-  confirms the join with a `flush` after it (design.md 7.10).
+  Every loaded script's thread starts and sends the script's full state;
+  the adapters thread sends all its keys again. `run` neither waits for
+  nor depends on the datalogger; the manager confirms the run with a
+  `flush` with `sync` after it (design.md 7.10).
 * **`stop`**, from any phase, in this order: every script deactivated
-  (`experiment_end`) and its thread shut down, manual sessions ended, leases released (outputs off); its last
-  values and events sent, then a checkpoint with `commit` and `sync`
-  (not waited for; the manager `flush`es after the `stop`s of an end);
-  only then the run state removed (`run/experiment`,
-  `run/generation`, …); `idle`.
+  (`experiment_end`) and its thread shut down (each sends its last values
+  and events, never waiting), manual sessions ended, leases released
+  (outputs off), the `record` overrides of `hw.*` back to the
+  declarations; `idle`; then the lifecycle lane sends a `clear` of the
+  device's script keys (live view only). The manager `flush`es with
+  `sync` after the `stop`s of an end.
 * **`lifecycle_state`** is `Inline`: it reads a snapshot kept under a
   leaf lock, never the lifecycle lock (held across a compile).
 * **`var/<variable>/meta.record`** (design.md 7.14) is the user's override
@@ -208,14 +213,15 @@ runs, no output driven), `running`.
   switch; the heater is refused there), keys no writer stands behind
   (`status/…`: `NotFound`), and the `run/` keys other than
   `run/timer/<script>/<handler>` and `run/last_run/<script>/<handler>`
-  (`InvalidArgument`): the run context, `run/joined` and
-  the active set are the reactor's own and change only through the
-  lifecycle (`run`, `stop`, `activate_script`, …).
+  (`InvalidArgument`): `run/slot` and the active set are the reactor's
+  own and change only through the device and the lifecycle (`run`,
+  `stop`, `activate_script`, …).
 * **Resume chunks** (the manager's split, design.md 7.10): each `ResumeChunk`
   encodes below `MAX_MESSAGE` with its header and holds at least one
   entry. The chunks are plain slices of the device's `state` rows
-  (`var/`, `script/`, `run/`; never `status/`), in key order, split only
-  between entries.
+  (`var/`, `script/`, `run/`; never `status/`, never a null), in key
+  order, split only between entries. The reactor uses the `run/timer/`
+  keys only of the scripts whose `run/active` is `true`.
 
 ### Supervisor (`control.sock`, `control.ext.sock`)
 
@@ -237,22 +243,20 @@ its health and reactor list are keyed state in the stream (`hal/…`,
 
 * **`presence_ping`**: the supervisor re-sends the presence of every
   reactor it runs, once, with the usual retry.
-* **The system state.** The supervisor sends the datalogger
-  `value(ValueBatch)` without a device and without checkpoints, one-way
-  and non-blocking, as keyed entries (design.md 6.10): `hal/…` from its liveness
+* **The system state.** The supervisor's publishing thread sends the
+  datalogger `value(ValueBatch)` without a device, one-way and
+  non-blocking, as keyed entries (design.md 6.10) through its own
+  `DataSink` (connection `supervisor/watch`): `hal/…` from its liveness
   poll of the HAL's `health`, `system/…` its own (processes, reactors,
   clock trust). States are sent when they change, counters
-  (`hal/counters`) at most every 10 s, everything after a new
-  connection, in slices. It sends no events (a process death in the
-  experiment's records is a todo, docs/todos.md). Each publishing
-  thread sends directly, non-blocking, on its own connection
-  (`supervisor/<thread>`), every entry with its write version, with no
-  lock; there is no sender or connect thread. When a thread's
-  connection is down, its next send reconnects and sends its own keys
-  blocking, like a reactor's thread; the thread that watches the
-  processes sends the whole system state, woken by `cq-dispatch` when
-  its connection closes (design.md 6.10). Only that
-  thread waits; otherwise the supervisor never waits on the datalogger.
+  (`hal/counters`) at most every 10 s; a key that goes away (a reactor
+  removed, the HAL unreachable) is sent as null. It sends no events (a
+  process death in the experiment's records is a todo, docs/todos.md)
+  and no checkpoints of its own (the datalogger applies system values as
+  they arrive). After a new connection the sink sends every key it holds
+  again. The thread waits for a hang-up of its sink's connection
+  (`POLLRDHUP`) in its own `poll`, so a datalogger restart is noticed at
+  once; the supervisor never waits on the datalogger.
 
 ### Datalogger (`datalogger.sock`, `datalogger.ext.sock`)
 
@@ -263,57 +267,71 @@ the data stream are in [design.md](design.md) 6.10 and 7.3–7.8.
 | Id | Method | Class | Kind | Deadline | Caller |
 |---|---|---|---|---|---|
 | 1 | `health() -> DataloggerLiveness` | Inline | read | DEFAULT | supervisor (long timeout, design.md 3.3) |
-| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each marked immediate or transactional by the call site: transactional is only a successful handler run's own state change (today: a script switching itself off with `deactivate()`), which waits for its connection's next checkpoint; all others immediate, design.md 7.6) |
+| 2 | `event(EventBatch)` | OneWay | — | — | reactor (event records, each with its source stamp and marked immediate or transactional by the call site: transactional is only a successful handler run's own state change (today: a script switching itself off with `deactivate()`), which waits for its connection's next checkpoint; all others immediate, design.md 7.6) |
 | 3 | `value(ValueBatch)` | OneWay | — | — | reactor; supervisor (system state, no device) |
-| 5 | `checkpoint(commit: bool, sync: bool)` | OneWay | — | — | reactor, each thread for its own connection (`commit` at `run`, `stop`, the restart for a wedged script and shutdown; `sync`, which implies `commit`, at a first start's `run` and at `stop`) |
+| 5 | `checkpoint(stamp: u64, dropped: u64)` | OneWay | — | — | reactor, each owner for its own connection: the end of a consistent step, with its source stamp and the updates the sink dropped since its last checkpoint that went out |
+| 6 | `clear(pattern: ClearPattern, stamp: u64)` | OneWay | — | — | reactor: the adapters thread at the process start, the lifecycle lane at `stop` (the device's script keys, live view only) |
 | 12 | `open_experiment(folder) -> ()` | Lane(store) | always | DEFAULT | manager (idempotent) |
 | 13 | `close_experiment(folder) -> ()` | Lane(store) | always | LONG | manager (commits, runs a `TRUNCATE` WAL checkpoint, closes; a `TRUNCATE` that finds a reader is logged, not an error) |
-| 14 | `flush() -> ()` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager, before it reads a resume state and after the `stop`s of an end |
+| 14 | `flush(sync: bool) -> ()` | Deferred (a barrier on `cq-dispatch`, then the committer) | always | LONG | manager: without `sync` before it reads a resume state; with `sync` to confirm a run (after `run`) and after the `stop`s of an end |
+| 15 | `record(device) -> ()` | Lane(store) | always | DEFAULT | manager, at a member's first start (after the boot's `time_base` row, before `run`) |
+| 16 | `stop_recording(device) -> ()` | Lane(store) | always | DEFAULT | manager, at the end (a member that could not be stopped at once, the others after the end's `flush`) |
 | 20 | `listen(ListenRequest)`, then stream items | Listen | read | — | manager only (`datalogger.ext.sock`) |
 
-* **One connection per sending thread.** Each of a reactor's sending
-  threads (scripts, coordinator, lanes `api` and `lifecycle`) has its
-  own connection for its `event`, `value` and `checkpoint`, named in
-  the hello (`reactor-<device>/<thread>-<n>`, numbered per OS thread,
-  the coordinator's `reactor-<device>/coordinator`, with the process's
-  `instance_id`); the three methods carry no device. The supervisor's
-  connections (`supervisor/<thread>`) are the device-less system
-  sender. Live sends are non-blocking, with no lock and no sender or
-  connect thread. When a thread's connection is down, its next send
-  reconnects and sends, blocking, its full state (its keys and kept
-  removals; every thread's is the whole keyed view
-  as last seen, and `cq-dispatch` wakes the coordinator on
-  `EPOLLRDHUP`), then a `records_lost` event if it dropped events, its
-  own update, its queued events and a checkpoint; a live send's `EAGAIN` loses the send
-  and closes that connection (design.md 6.10). Each
+* **One connection per key owner.** Every key has one owner thread,
+  and only the owner sends it (design.md 6.10): a reactor's script
+  threads (`script:<s>`), its adapters thread (`adapters`), its script
+  monitor (`monitor`) and its lanes (`lifecycle`, `api`, `measure`, which
+  send only events) each have their own connection for their `event`,
+  `value`, `clear` and `checkpoint`, through their own `DataSink`, named
+  in the hello `reactor-<device>/<owner>` (stable for the owner's life,
+  with the process's `instance_id`); the methods carry no device. The
+  supervisor's connection (`supervisor/watch`) is the device-less system
+  sender. Sends are non-blocking, with no lock and no sender or connect
+  thread. A step goes out as its changed entries (each the key's full
+  current value, its metadata when it changed, and its source stamp),
+  its events, then a checkpoint; a `clear` goes first. On `EAGAIN` the
+  rest stays in the sink and goes out with a retry after a back-off
+  (32 ms, doubled on each further `EAGAIN`, at most 4 s; back to 32 ms
+  once a send got everything out); a newer value of a waiting key
+  replaces it (counted as dropped). When a connection is dead, the sink
+  waits 1 s, reconnects (once per second) and sends every key it holds,
+  its queued events and a checkpoint. A dead connection found by any
+  owner raises a process-wide counter that wakes the other owners, which
+  then reconnect too (the adapters thread watches its connection for
+  `POLLRDHUP`, so a datalogger restart is noticed at once). Each
   connection's messages are processed in order, with no order between
-  connections: the newest version wins per key, `checkpoint` covers
-  its own connection, and a device's consistent state combines its
-  connections' last checkpoints; a commit checkpoint first reads the
-  device's other connections to their current end (those the
-  dispatcher hasn't accepted yet included; never a connection that is
-  being read already, which reaches its own checkpoint first). The
-  datalogger never stops reading its senders (a full queue drops and
-  counts events and history rows, design.md 7.3). A batch splits
-  between any two entries or events, below `MAX_MESSAGE`.
+  connections: per key the last value received wins (each key has one
+  sender), `checkpoint` applies its own connection's values, and a
+  device's state combines its owners' last checkpoints. A new connection
+  of an owner whose old one is still open has the old one read to its
+  end and closed first. The datalogger never stops reading its senders
+  (a full queue drops and counts events and history rows, design.md
+  7.3). A batch splits between any two entries or events, below
+  `MAX_MESSAGE`.
 * **`health`** answers only `DataloggerLiveness {incarnation, healthy}`
   (about 50 B); the datalogger's health data are `datalogger/…` keys in
   its stream (`experiment`, `last_commit`, `alert/<kind>`,
   `device/<device>`).
-* **`flush`** is a barrier (design.md 7.7): the ext dispatcher posts it to
+* **`flush(sync)`** is a barrier (design.md 7.7): the ext dispatcher posts it to
   `cq-dispatch`, which first accepts the connections waiting on the
   listener, then reads each sender's connection (a just-connected one
   too, before its hello has been seen) to its current end with a bounded
-  amount of work per connection, puts the barrier into
-  each device's held queue as a marker and queues a commit. The answer
-  comes when every item read before the barrier is applied and
-  committed (for a device holding behind a commit checkpoint: after its
-  marker comes out of the held queue). If that commit fails (a failed
-  commit is never tried again), the flush fails with `Unavailable`,
-  also when its marker waits behind the failed commit. It answers just
-  OK. A device without its coordinator's checkpoint since its state
-  started over (the datalogger's start, a restarted reactor) has nothing
-  written; `flush` never waits for a checkpoint.
+  amount of work per connection, and asks for a commit (with `sync`
+  forced to flash, `synchronous=FULL`). The answer comes when that
+  commit is done: everything read before it that a checkpoint covered is
+  in the database. If that commit fails (a failed commit is never tried
+  again), the flush fails with `Unavailable`. It answers just OK; it
+  never waits for a checkpoint (an owner's values after its last
+  checkpoint are not part of it).
+* **`record(device)`, `stop_recording(device)`** (`InvalidState` without
+  an open experiment): only the devices the manager named, and the
+  system, are stored in the open experiment; the others are relayed to
+  the live view only. `record` stores what the device sends from then on
+  (nothing sent before), starting with each owner's full history row; the
+  set is kept in the experiment's database (`recorded` table), so a
+  restarted datalogger records the same devices again.
+  `close_experiment` ends every recording.
 * **`ListenRequest {devices: Option<Vec<DeviceId>>, after:
   BTreeMap<DeviceId, u64>}`**. Every stream carries the state snapshot
   (design.md 7.7).
@@ -322,24 +340,30 @@ the data stream are in [design.md](design.md) 6.10 and 7.3–7.8.
   - `Start {incarnation}`, then one `DeviceStart {device,
     first_seq_held, last_seq, committed_seq, connected, covered}` per
     device;
+  - `Cleared {device, keys}`: keys a `clear` removed from the device's
+    live view, sent at the clearing connection's checkpoint before its
+    values (never from the stored state);
   - `Values`: a device (none for the system state) and a `ValueBatch`,
     split between entries; a device's are the entries a checkpoint
-    changed in its consistent state, sent just before that checkpoint;
+    changed, sent just before that checkpoint; a value `None` is null
+    (the key stays, without a value);
   - `Events`: a device (none for the device-less `system` records:
     today only the datalogger's own `records_lost`) and stored `Record`s,
     each with the datalogger's `seq`, experiment time and slot, split
     between events;
-  - `Checkpoint {device, seq, t_exp, commit, sync}`: `seq` the
-    highest given to the device before it;
+  - `Checkpoint {device, seq, t_exp}`: one owner's checkpoint; `seq`
+    the highest given to the device before it, `t_exp` its stamp in
+    experiment time (`None` for a device not recorded);
   - `History {device, seq, t_exp, t_real, slot, var, value}`: one history
     value. On the command queue only experiment time travels: `t_real`
     (also of a `Record`) is always `None` there; the manager fills it in
     from the experiment's time base before it hands an item out
     (design.md 8.4);
   - `Committed {device, committed_seq}`;
-  - `Connection {device, connected}`: connected means the device's state
-    starts over (the datalogger's start, a restarted reactor); not
-    connected, none of its connections is open.
+  - `Connection {device, connected}`: connected, the device's first
+    sender connection opened; not connected, its last one ended (its
+    state is stale). Nothing starts over: each owner's keys stay until it
+    sends them again.
 
 ### Manager
 
@@ -356,8 +380,12 @@ coalesced to the newest state per device. The manager answers it by
 asking the reactor's `lifecycle_state` and acting on it (design.md 7.10), so a
 repeated notice is harmless; one sequence per device at a time, a failed
 step retried with a back-off of 1 s doubling to 60 s (no cap on
-attempts), shown in the device's join status. At a `Gone` notice it
-drops the device's live state.
+attempts), shown in the device's join status. The join status is the
+manager's live key `manager/join/<device>` (runs, failures, back-off,
+last failure and action, generation, `experiment`: the folder of the run
+the manager confirmed, `join_error`: the error of the last refused
+`join`, `resume` or `run`, cleared by a run that starts). At a `Gone`
+notice it drops the device's live state.
 
 #### Its tarpc API to clients
 
@@ -397,10 +425,10 @@ limit: a reactor's status and variables are read from the manager's
 
 | Method | Deadline | Meaning |
 |---|---|---|
-| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of design.md 7.12: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the reactor's status and the device's join status. `ExperimentActive` if one is current; the clock must be trusted (the first row of the time base is anchored at the creation): if it is not and the request has `confirm_time`, the clock is set to it and confirmed first (the supervisor's `confirm_time`); `ClockUnconfirmed` if it is still not trusted |
-| `end_experiment() -> ExperimentInfo` | LONG | end in the order of design.md 7.12: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); `flush` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); end written; `close_experiment`; pointer cleared |
+| `create_experiment(request: CreateExperiment) -> ExperimentInfo` | LONG | create in the order of design.md 7.12: folder with database, copy of the library parsed, `members`; rename; pointer; `open_experiment` (if it fails, the create fails with `Unavailable` and the pointer is cleared again: the folder stays half-created, for `delete_experiment`); answers then. The joins run in the background per device, their errors in the device's join status (`manager/join/<device>`). `ExperimentActive` if one is current; the clock must be trusted (the first row of the time base is anchored at the creation): if it is not and the request has `confirm_time`, the clock is set to it and confirmed first (the supervisor's `confirm_time`); `ClockUnconfirmed` if it is still not trusted |
+| `end_experiment() -> ExperimentInfo` | LONG | end in the order of design.md 7.12: "ending" mark; `stop` to every member and every other present reactor (a failing one gets `restart_reactor` and comes back `idle`; one that can't be stopped or restarted is logged, its next join sequence stops it; the end goes on either way); a member that could not be stopped gets `stop_recording` at once and is not waited for (stopped when it comes back running the ended experiment); `flush` with `sync` (sent again each second while `Unavailable`, up to the deadline; still failing: the error, and the experiment is half-ended); `stop_recording` of the stopped members; end written; `close_experiment`; pointer cleared |
 | `add_device(member: MemberSpec) -> ()` | DEFAULT | adds a device to the current experiment, at any time: a new `members` row, then the join as for a late device. A device that is already a member is refused (`InvalidState`). There is no leave: a device stays a member until the end |
-| `add_script(device, script: ScriptSpec) -> ()` | DEFAULT | adds a script of the current experiment's copy of the library to a member's running reactor, switched off (design.md 7.4): `InvalidState` unless the experiment is current and not ending, the device a member and its reactor running this experiment with a join the manager confirmed; `NotFound` for a path not in the experiment's `scripts` table; then the reactor's `add_script` with the recorded hash (its refusals passed on). `members` is not changed. There is no removal |
+| `add_script(device, script: ScriptSpec) -> ()` | DEFAULT | adds a script of the current experiment's copy of the library to a member's running reactor, switched off (design.md 7.4): `InvalidState` unless the experiment is current and not ending, the device a member and its reactor running this experiment with a join the manager confirmed; `NotFound` for a path not in the experiment's `scripts` table; then the script added to the member's scripts in `members` (a resume joins with them), then the reactor's `add_script` with the recorded hash (its refusals passed on; a definite refusal takes the script out of `members` again, a timeout or an unavailable reactor keeps it). There is no removal |
 | `delete_experiment(experiment: String) -> ()` | DEFAULT | deletes a past experiment's folder (also a half-created one); refused for the current one. A half-ended experiment is finished by `end_experiment` again |
 | `set_notes(experiment: Option<String>, notes: String) -> ExperimentInfo` | DEFAULT | replaces the notes |
 | `set_name(device, name: Option<String>) -> ()` | DEFAULT | names a reactor in the current experiment |
@@ -435,7 +463,8 @@ limit: a reactor's status and variables are read from the manager's
   grid and `last_seq` of its first page, so the pages join without
   overlap and `watch_next` continues after that `last_seq`.
 * **`watch_next`** (design.md 7.8). The window holds one `State` item per
-  checkpoint (the entries it changed, removed keys without a value; the
+  checkpoint (the entries it changed, nulls as keys without a value; after
+  a clear removed keys, the device's full state, marked `full`; the
   checkpoint's `seq` and time). `filter` is a set of `WatchFilter
   {device, prefix}`, empty for everything: `State` items are cut to the
   entries under a prefix of their device; `Records`, `History`,
@@ -491,9 +520,14 @@ limit: a reactor's status and variables are read from the manager's
 
 ### Experiment database
 
-* **`members`**: per chosen device, its first start's scripts (name,
-  path, SHA-256) and which to activate. No leave: a member stays one
-  until the end.
+* **`members (device_id, scripts, added_at, joined_at)`**: the
+  manager's own record per chosen device: its scripts (name, path,
+  SHA-256; the first start's plus every `add_script`, which a resume
+  joins with) and when its first start was confirmed (`joined_at`, NULL
+  until then: a member without it starts afresh). No leave: a member
+  stays one until the end.
+* **`recorded`**: the devices the datalogger records (`record`,
+  `stop_recording`), read back when it opens the experiment.
 * **The "ending" mark**: the column `ending` of `experiment`, written
   first by `end_experiment`.
 * **`clean_stop`**: the datalogger's clean-stop mark (design.md 7.7), written when
@@ -513,8 +547,8 @@ limit: a reactor's status and variables are read from the manager's
 ### Key types
 
 * `JoinRequest {experiment: ExperimentRef, generation: u64, scripts:
-  Vec<ScriptRow {name, path, sha256}>, activate: Vec<String>,
-  time_offset_s: f64, segment: u32}`: `generation` is random per join;
+  Vec<ScriptRow {name, path, sha256}>, time_offset_s: f64, segment:
+  u32}`: `generation` is random per join;
   `time_offset_s` (`exp - boot`) and `segment` are those of the current
   boot's row of the experiment's time base: the reactor's experiment time
   is `CLOCK_BOOTTIME` (s) plus the offset (design.md 8.1).
@@ -528,11 +562,14 @@ limit: a reactor's status and variables are read from the manager's
   phase, experiment or join flag.
 * Limits (`chibio_api::limits`): `MAX_MESSAGE` 4 KiB, header
   included; `MAX_EVENT_TEXT` 1 KiB (every free text, cut where made);
-  the byte caps `MAX_UNSENT_EVENT_BYTES` (per sending thread, 256 KiB)
+  the byte caps `MAX_UNSENT_EVENT_BYTES` (a sink's unsent events, 32 KiB;
+  beyond it events are dropped and counted)
   and `MAX_HELD_BYTES` (the datalogger's whole queue of held and
   uncommitted items, 4 MiB; when full it drops and counts new events
-  and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`,
-  the longest time from a change to its checkpoint (about 1 s). Messages
+  and history rows and keeps reading, design.md 7.3); `CHECKPOINT_DELAY`
+  (1 s), the adapters thread's longest time from a change to its
+  checkpoint. A data sink's socket send buffer is
+  `sock::DATA_SINK_BUFFER`, 32 KiB. Messages
   are small by design; there are no bounds per key, value or list and
   no worst-case sizes. What doesn't fit 4 KiB fails where it is encoded:
   a call gets a local `TooLarge` error (`NotDelivered`), a one-way
@@ -541,13 +578,19 @@ limit: a reactor's status and variables are read from the manager's
   a lost connection). Lists that really exceed 4 KiB are split: a
   reactor's state to the datalogger, resume chunks, `wait_events`, the
   manager's history and records pages.
-* `Entry {key: String, value: Option<Value>, version: u64, meta:
-  Option<Meta>}`: one kind of entry. `version` is the sender's store
-  write version (one counter per process, removals included); the
-  datalogger keeps the highest per key. Keys (design.md 6.10): `var/<name>`, `script/<script>/<field>`,
-  `run/…` (`run/experiment`, `run/generation`, `run/slot`,
-  `run/active/<script>`, `run/timer/<script>/<id>`,
-  `run/last_run/<script>/<handler>`, `run/config/<script>`), `status/…`. `value: None` removes the key.
+* `Entry {key: String, value: Option<Value>, meta: Option<Meta>, stamp:
+  u64}`: one kind of entry. `stamp` is its source stamp, boot time
+  (`CLOCK_BOOTTIME`) in µs when it was written (a handler run's writes:
+  the run's end); the datalogger turns it into experiment time; 0 means
+  "when the datalogger read it". Per key the last received wins. Keys
+  (design.md 6.10): `var/<name>` (and `var/<name>/meta.record`),
+  `script/<script>/<field>`, `run/…` (`run/slot`, `run/active/<script>`,
+  `run/timer/<script>/<id>`, `run/last_run/<script>/<handler>`),
+  `status/…` (incl. `status/script/<s>`, `status/stalled/<s>`,
+  `status/alerts`), and the system's `system/…`, `hal/…`,
+  `datalogger/…` (incl. `datalogger/dropped_updates`). `value: None` is
+  null: the key stays, without a value (a sensor never measured, a
+  status that does not apply).
   `Value` is any plain data (scalar, array, map), passed through
   unchanged; consumers that need scalars check.
 * `Meta {type, owner, role, direction, unit, description, record: bool,
@@ -560,26 +603,37 @@ limit: a reactor's status and variables are read from the manager's
   No value of its own.
   `record` only selects the `var/` keys that get history rows.
 * `ValueBatch {entries: Vec<Entry>}` (method `value`): changed entries
-  only; after a new connection all of them, in slices, split between any
-  two entries. No device. From the supervisor: the system state.
+  only; after a new connection all the sink holds, in slices, split
+  between any two entries. No device. From the supervisor: the system
+  state.
+* `ClearPattern {prefixes, except}` (method `clear`): matches keys
+  starting with one of `prefixes` and none of `except`;
+  `ClearPattern::script_keys()` is `var/`, `script/`, `run/timer/`,
+  `run/last_run/`, `run/active/`, `status/script/`, `status/stalled/`,
+  except `var/hw.`. A clear removes the matching keys of the device
+  whose last value is stamped at or before it, from the live view only.
 * `EventBatch {records: Vec<EventRecord>}` (method `event`): event
   records in the order made, split between events. `EventRecord {source,
-  event, data}`, without device, `seq` or times; the datalogger adds the
-  device (from the connection), `seq`, `t_exp` and `slot`, giving the
-  stored `Record`. `records_lost` (source `reactor` or `datalogger`):
-  `data` = `{count: Option<u64>, from, to}` (experiment times if known).
-* `checkpoint(commit: bool, sync: bool)`, its only arguments, for the
-  connection it is sent on: `commit` asks the datalogger to commit the
-  device's consistent state now, `sync` (implies
-  `commit`) also to force it to flash; nothing answers.
+  event, data, transactional, stamp}`, without device, `seq` or times;
+  the datalogger adds the device (from the connection), `seq`, `t_exp`
+  (from the stamp; a transactional event's from its checkpoint's) and
+  `slot`, giving the stored `Record`. `records_lost` (source
+  `datalogger`, records the datalogger read but could not store):
+  `data` = `{count: Option<u64>, from, to, first_seq, last_seq}`.
+* `checkpoint(stamp: u64, dropped: u64)`, its only arguments, for the
+  connection it is sent on: the owner's values before it are consistent
+  as of `stamp`; `dropped` is the number of updates the sink dropped
+  since its last checkpoint that went out (events beyond its cap, values
+  overwritten while they could not be sent), added up by the datalogger
+  in `datalogger/dropped_updates`; nothing answers. A checkpoint never
+  asks for a commit.
 * `PresenceNotice {device: DeviceId, presence: Present | Gone}`: no
   process number.
 * `HalHealth` (paged by slot), `HalInfo {backend, version, started_at,
   safety}`, `DeviceSummary` (device, slot, state, LED version): see the
   HAL.
 * `CreateExperiment {name, confirm_time, default_config, members:
-  Vec<MemberSpec {device, scripts: Vec<ScriptSpec>, activate:
-  Vec<String>}>}`: the manager adds the hashes from the experiment's
+  Vec<MemberSpec {device, scripts: Vec<ScriptSpec>}>}`: the manager adds the hashes from the experiment's
   `scripts` table. `confirm_time` (the web UI sends the browser's time)
   is used only while the clock is untrusted: the supervisor sets the
   clock to it first.

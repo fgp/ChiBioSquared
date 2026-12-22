@@ -107,8 +107,12 @@ shown as badges:
   `joined` (in the experiment) or `paused` (joined, but the device is
   absent or faulted; see section 7).
 
-**Alerts.** The reactor reports problems as short messages (for example a
-database write that failed). The reactor's card on the Dashboard shows the latest two.
+**Alerts.** The reactor reports problems with its device as short
+messages: a locked heater, and a run paused because the device is absent
+or faulted or the HAL is down. An alert goes away by itself once its cause
+does. The reactor's card on the Dashboard shows the latest two. A
+controller's failed run is not an alert: it shows on the controller
+(section 2.7).
 
 **Clock confirmation.** The device has no battery-backed clock. After a
 power-up its time is wrong until it synchronises over the network (NTP) or
@@ -331,7 +335,10 @@ The Dashboard tab (the default) shows:
 
 * the current values: those of the reactor's card on the Dashboard,
   the internal and external temperature, stirring and the experiment time,
-  with the controllers' status lines below them;
+  with the controllers' status lines below them. The temperatures are
+  those of the last measurement: the Thermostat measures every 30 seconds
+  while it is on, **Measure > Temperatures** at any time; nothing else
+  measures them, so a reactor without such a controller shows none;
 * the attached controllers, each with its state badge (section 2.7); click one
   to go to its panel on the Controllers tab. A banner shows the error if a
   controller's last run failed;
@@ -610,7 +617,7 @@ Values are parsed as `true`/`false`, integer, number or text.
 
 | Command | Does | Example |
 |---|---|---|
-| `status` | Lifecycle phase and the reactor's `status/` values: HAL state, heater lock, scripts with state and last error, alerts | `chibioctl reactor M0 status` |
+| `status` | Lifecycle phase and the reactor's `status/` values: HAL state, heater lock, scripts with state and last error, alerts; and the manager's join status: the experiment it joined, the last join error, retries | `chibioctl reactor M0 status` |
 | `vars [--all] [--prefix P]` | Variables with value, unit, kind and owner | `chibioctl reactor M0 vars --prefix od` |
 | `join [--std] [--script NAME=PATH] [--config FILE]` | Add the reactor to the current experiment (the system then starts it). Without options: the standard set (thermostat, chemostat, od, turbidostat, zigzag, fluorescence). `PATH` names a script of the experiment's copy of the script directory (`std/od.rhai`, section 4.1) | `chibioctl reactor M0 join --std` |
 | `add-script PATH [--name NAME]` | Add a controller to the reactor while it runs in the experiment, switched off (section 2.7). `PATH` names a script of the experiment's copy (`std/zigzag.rhai`); the name is the file's stem unless given | `chibioctl reactor M0 add-script std/zigzag.rhai` |
@@ -882,7 +889,7 @@ reactor, the data records, the saved controller state (checkpoints) and
 the notes; `scripts/` holds the scripts the reactors run (their hashes are
 in the database). A reactor whose copied script is missing or was changed
 refuses to join or, after a restart, to resume (the error shows in its
-status). Data is
+join status: `chibioctl reactor <dev> status`). Data is
 committed about once a minute (all reactors together, by the datalogger):
 the data of the last minute can be lost in a power cut or when the
 datalogger crashes. When a reactor's own process crashes, only about the
@@ -902,6 +909,47 @@ comment on its first line; a missing one as a file holding only a comment
 that says so. `chibioctl export --device DEV` gives one reactor's CSV file
 instead. The data is sent while it is read, so the download starts at once
 and nothing is written on the device.
+It is safe while the experiment runs, but it reads the database only, so it
+holds what is committed: up to one commit interval (a minute by default,
+section 8.4) of the most recent data is not in it yet.
+
+Each row is one moment at which at least one recorded value changed: a
+controller's recorded values after one of its runs, or the reactor's
+device values (temperatures, outputs; at most one row per second), in
+experiment-time order. Values that did not change are repeated
+from the earlier rows, so every row is complete; a value that has not been
+recorded yet, or that has no value (a temperature not measured yet), is
+empty. The columns, in order:
+
+| Column | Meaning |
+|---|---|
+| `reactor` | Name of the reactor in the experiment, or its device ID |
+| `device_id` | Permanent device ID |
+| `seq` | Record number (increases by one per record, per reactor) |
+| `time_utc` | Real (clock) time, ISO 8601 with milliseconds and `Z`; empty if it is not known (see below) |
+| `t_real_ms` | The same as milliseconds since 1970 |
+| `t_exp_s`, `t_exp_h` | Experiment time in seconds and in hours |
+| `slot` | Slot at the time of recording |
+| `source` | Who recorded the row: a script name, or the runtime |
+| then one column per recorded value | Sorted by name; empty only before the value's first recording |
+
+The value columns are variable names such as `hw.temp.ir`, `hw.temp.internal`,
+`hw.temp.external`, `hw.heater.duty`, `hw.stir.level`,
+`thermostat.target`, and the values the scripts record, written as
+`<script>.<name>`, for example `od.value`, `od.raw`, `turbidostat.target`,
+`chemostat.pump1_rate` and `chemostat.pump2_rate`.
+Which columns exist depends on the controllers used. The format: comma
+separated, decimal point, `\n` line ends, text in quotes where needed.
+
+**Both times.** Every row has experiment time and real time. Real time is
+exact for every boot of the controller in which the clock was synchronised
+(NTP) or set at some point (any time before the next reboot). For a boot
+in which it never was, the real times continue those of the boot before,
+as if the controller had not been down (section 6).
+
+### 5.3 Copying data off the device
+
+Stream the export to your computer over `ssh`:
 
 ```sh
 ssh root@<device> chibioctl export - > data.zip

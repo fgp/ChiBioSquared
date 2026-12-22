@@ -47,9 +47,9 @@ Rhai itself is documented at <https://rhai.rs/book/>.
 * A script never waits. A handler does a short piece of work and returns;
   whatever comes later is another handler, started by a timer, an event
   or the result of a measurement (section 9, "continuation-passing style").
-* Each active script runs on its own thread. Handlers of one script never
-  overlap; different scripts run in parallel and talk through controller
-  variables and named events.
+* Each loaded script has its own thread; only an active script's thread
+  runs handlers. Handlers of one script never overlap; different scripts
+  run in parallel and talk through controller variables and named events.
 * A handler run is a transaction: all its effects apply together when it
   returns, or not at all (section 3).
 
@@ -440,9 +440,9 @@ the measurements, then a self-deactivation (no measurement is started in a
 run that deactivates the script). A run that ends with an error (a
 `throw`, the time limit, a deactivation in the middle) has **no effects at all**. Only log messages are written at once.
 
-The history of recorded variables follows from this: the runtime marks
-a consistent state after the effects of one or more runs (a
-checkpoint), and each checkpoint gives recorded variables that changed
+The history of recorded variables follows from this: after each run the
+script's thread sends what changed and marks a consistent state (a
+checkpoint), and each checkpoint gives the recorded variables that changed
 one history row (section 5.4). A failed run changes nothing, so it adds
 nothing to the history.
 
@@ -603,7 +603,7 @@ handler:
 
 | Event | When | What the handler may do |
 |---|---|---|
-| `check` | at a switch-on only (by the user, or of the scripts switched on when the reactor joins), first | only read: variables, `now()`. Hardware calls, writes, `emit`, `on` and changes to `persist` / `state` are errors. A throw refuses the switch-on with the thrown message, and nothing changes |
+| `check` | at a switch-on only (by the user), first | only read: variables, `now()`. Hardware calls, writes, `emit`, `on` and changes to `persist` / `state` are errors. A throw refuses the switch-on with the thrown message, and nothing changes |
 | `enabled` | once per switch-on, after `check`, once the script owns its resources | everything a handler may do. An error refuses the switch-on like a refusing `check`: the run's effects are discarded, the resources released, the script stays off |
 | `started` | every time the script starts running: after `enabled` at a switch-on, and alone each time the reactor process resumes the script after a restart | everything a handler may do; an error is a failed run as any other (the script stays on) |
 
@@ -614,21 +614,19 @@ when the reactor is paused; a `started` that falls into a pause (the
 device is not ready) runs when the pause ends, before anything else.
 
 **When a switch-on counts.** A switch-on counts once `check` and `enabled`
-have run and the reactor's state with the script switched on is
-committed. If the reactor crashes before, the script comes back off.
-When a reactor joins an experiment, the scripts switched on at the start
-are switched on as part of the join, and the join counts only once their
-`check` and `enabled` have run and the join is committed (the manager
-confirms the commit; [design.md](design.md), "Lifecycle of experiments
-and scripts"). A join that fails before (a refusing `check`, an error in
-`enabled`, a crash, a commit that cannot be confirmed) is made again from
-the start, and `check` and `enabled` run again.
+have run and the script's state with the script switched on (`run/active`)
+is committed by the datalogger. If the reactor crashes before, the script
+comes back off, and a new switch-on runs `check` and `enabled` again.
+Joining an experiment switches no script on: every script starts
+inactive, and the user switches them on ([design.md](design.md),
+"Lifecycle of experiments and scripts").
 
 So "exactly once" holds for what is recorded: the effects on `persist`,
 `state`, variables and events of `enabled` are kept once or not at all.
 **Hardware actions in `enabled`** (a pump run, a pulse) may happen again
-when a join is retried; an `enabled` handler must allow that (dose by
-setting levels and targets rather than by counting pulses).
+when a switch-on is repeated after a crash; an `enabled` handler must
+allow that (dose by setting levels and targets rather than by counting
+pulses).
 
 ## 4. Device variables
 
@@ -740,10 +738,14 @@ names them in `own` too, e.g. the turbidostat
 | `hw.led_version` | int | no | LED board version |
 | `hw.boot_epoch` | int | no | counts the re-initialisations of the reactor's chips (power losses) |
 
-All of these are read-only for scripts. The temperatures are refreshed
-every 10 s by the runtime and by each measurement of the temperatures. Reading
+All of these are read-only for scripts. The temperatures change only when
+they are measured: by a script's measurement of the temperatures (the
+thermostat measures every 30 s, `legacy_control` in its cycle) or by a
+manual measurement; nothing samples them periodically. A reactor with no
+script that measures them shows no temperature (the value is null until
+the first measurement, and records a gap rather than a default). Reading
 `hw.temp.internal`, `hw.temp.external` or `hw.temp.ir` before its first successful
-sample is a script error; a sensor that fails later keeps its last value
+measurement is a script error; a sensor that fails later keeps its last value
 (measuring the temperatures reports a missing reading as `()`).
 
 The OD zero is not a device variable: it is measured per experiment by the
@@ -921,18 +923,22 @@ history is no part of its behaviour. What the user cannot do is take away a
 `record: true` the script declares — a script that records a variable keeps
 it recorded.
 
-* The runtime marks a consistent state after the effects of one or more
-  handler runs, at the latest about a second after a change (a
-  checkpoint, [design.md](design.md) 6.10).
-* At each checkpoint the recorded variables that changed since the
-  previous one get one history row, with that checkpoint's time: one
-  value per variable and checkpoint. A variable that changed twice
-  between two checkpoints keeps only its last value; one that didn't
-  change gets no row, and readers carry its last value forward.
+* A script's thread marks a consistent state after each handler run (a
+  checkpoint, [design.md](design.md) 6.10), stamped with the time the run
+  ended. The device variables (`hw.*`) are sent by the reactor's adapters
+  thread, which checkpoints at most once a second.
+* At each checkpoint the recorded variables of that sender that changed
+  since its previous one get one history row, with that checkpoint's
+  time: one value per variable and checkpoint. A variable that changed
+  twice between two checkpoints keeps only its last value; one that
+  didn't change gets no row, and readers carry its last value forward. A
+  variable without a value (a sensor never measured) gives a gap, not a
+  value.
 * So record what has a meaning at any time (a set-point, a status, a
   controller output) and the results of a step, each as its own
   controller variable written in the step's run. Results written in one
-  run land in the same row.
+  run land in the same row; the `hw.*` values the run wrote land in a row
+  of the adapters thread, up to a second later.
 
 The history plots of the web UI and the CSV export read these rows
 ([design.md](design.md), "Experiments and data").
@@ -952,7 +958,7 @@ most of the design of a script.
 | Written by | the script or the user, by `direction` | the script | the script |
 | Recorded | if `record: true` | no | no |
 | At a deactivation (user, self, end of the experiment) | kept; outputs with `persist: false` go back to their default | **kept** | **reset to the defaults** |
-| After a restart of the reactor process | restored from the checkpoint; outputs with `persist: false` only if the script was active, otherwise at their default | restored | restored if the script was active, otherwise at the defaults |
+| After a restart of the reactor process | restored from the stored state; outputs with `persist: false` only if the script was active, otherwise at their default | restored | restored if the script was active, otherwise at the defaults |
 | In a new experiment | defaults | defaults | defaults |
 | Typical use | set-points, user parameters, results, status | controller integrals, histories, counters, anything that must survive switching the controller off and on | bookkeeping of the current activation: the step of a sequence, the start time of a sequence, "warning already given" |
 
@@ -963,7 +969,7 @@ the script computes and that should also be shown or plotted is kept in
 `persist` or `state` *and* copied to a controller variable when it changes.
 
 `state` is not lost at a restart of the reactor process: the scripts that
-were active continue where the last checkpoint left them. It is lost at
+were active continue where their last checkpoint left them. It is lost at
 every deactivation, by design, so that an activation always starts a
 sequence from its beginning.
 
@@ -1014,17 +1020,18 @@ A script has at most 256 such keys (its fields, timers and last runs);
 one more is an error, at load for a
 declared field, else of the run that would create it.
 
-After a handler run the runtime sends the changed entries and a
-**checkpoint**: everything sent before it is a consistent state. It
-coalesces runs and sends the checkpoint within about a second. A
-checkpoint always holds committed memory, never the working copy of a run
-in progress. The datalogger writes the latest checkpoint into the
-experiment's database with its next periodic commit (every 60 s), and at
-once when the reactor starts or stops the experiment, restarts itself,
-or its process ends.
+After a handler run the script's thread sends the script's changed
+entries and a **checkpoint**: everything it sent before is a consistent
+state of the script (the device's other keys are sent by their own
+owners, each with its own checkpoints). A checkpoint always holds
+committed memory, never the working copy of a run in progress. The
+datalogger writes the latest checkpoint of each sender into the
+experiment's database with its next periodic commit (every 60 s), at once
+when a sender's connection ends (its process ended), and when the manager
+asks for it (after it starts or stops the reactor's run).
 
 After a crash of the reactor process a script therefore continues from
-its last checkpoint, normally about a second old; after a crash of the
+its last checkpoint, normally that of its last run; after a crash of the
 datalogger it can be up to a minute old, and after a power loss of the
 controller older ([design.md](design.md), "Experiments and data", for
 when commits become durable). A script must tolerate being set back: it
@@ -1068,7 +1075,8 @@ rejected write) and a run over its limit of time or operations end that run
 and discard its effects. The runtime logs the failure (a warning in the
 reactor process's log with the script, handler, error message, line and column;
 `journalctl -u chibiosq TARGET=script_failure`), sets the script's "last
-run failed" status and raises an alert that the UI shows. It writes no
+run failed" status (`last_error` in `status/script/<script>`, which the
+UI shows). It writes no
 record: a failed run changes no state. The event that triggered the run is
 consumed.
 
@@ -1094,21 +1102,18 @@ queues behind measurements), and the HAL's deadlines bound that wait. Its
 outputs are no longer renewed by the adapters (as if its owner were
 unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot
 be recovered in this process (a thread cannot be killed), so the reactor
-process restarts itself, committing its transactions first:
+process restarts itself:
 
-1. the failure is reported (log, status, alert; the message says the
-   script is wedged);
-2. the process **saves**: the records and events, and a forced checkpoint
-   (the active set, each script's last committed `state` and `persist`,
-   timers, variables); the wedged run's own effects are discarded as for any
-   failed run. The save does not wait for the wedged thread; every step that
-   might need a lock it holds runs with a bound (10 s for the lifecycle
-   lock, 20 s in all). Past it the process logs and leaves anyway: the run
-   then resumes from the previous checkpoint;
-3. the leases are released (outputs go safe; the HAL's TTL and lease cover
-   whatever this misses) and the process exits with code 70;
-4. the supervisor respawns it with its usual back-off, and the reactor
-   resumes from the checkpoint like after any restart (section 8, item 7):
+1. the failure is reported (log, the script's status, and the key
+   `status/stalled/<script>`, which the script monitor sends because the
+   wedged thread cannot; the message says the script is wedged);
+2. the leases are released (outputs go safe; the HAL's TTL and lease cover
+   whatever this misses; bounded, the process leaves after 5 s anyway) and
+   the process exits with code 70. Nothing extra is saved: every script's
+   last checkpoint is already with the datalogger, and the wedged run's
+   own effects are discarded as for any failed run;
+3. the supervisor respawns it with its usual back-off, and the reactor
+   resumes from the stored state like after any restart (section 8, item 7):
    the scripts that were active are activated again without the activation
    check, their outputs are re-applied, and what became due runs once.
 
@@ -1176,16 +1181,17 @@ stateDiagram-v2
 ```
 
 The states are those the status API reports (`loaded` before the join,
-then `inactive`, `idle`, `in_handler`). Whether the last run failed is not a
+then `inactive`, `idle`, `in_handler`; in the key `status/script/<script>`,
+which the UI shows, a run appears as `in_handler` only once it has taken
+100 ms). Whether the last run failed is not a
 state but an indication next to it (`last_error`, set by a failed run,
 cleared by the next successful one or by an activation).
 
 1. **Join.** Once per experiment and reactor: the configuration is
    validated, the scripts are loaded from the experiment's copy of the
    library (section 2.2), each top level runs, the controller variables are declared in the store. Every script
-   is inactive. Experiment time runs from here. The scripts chosen to be
-   switched on at the start are then activated (item 3); the join counts
-   once that is done and committed (section 3.8). A script **added** to
+   is inactive, also once the run starts; the user switches scripts on
+   (item 3). Experiment time runs from here. A script **added** to
    the running reactor later (design.md 7.4) goes through the same: its
    file is checked, the set validated with it, its top level run, its
    controller variables declared; it is inactive, and the others are not touched.
@@ -1224,7 +1230,7 @@ cleared by the next successful one or by an activation).
    in every state of a joined reactor, also while paused.
 7. **Restart of the reactor process** (crash, update between experiments,
    reboot): the scripts are loaded again, memory and variables are
-   restored from the checkpoint, and the scripts that were active are
+   restored from the stored state (each script's last checkpoint), and the scripts that were active are
    activated again **without** `lifecycle("check")` and
    `lifecycle("enabled")`: only `lifecycle("started")` runs, first. Their
    outputs are re-applied, their timers continue (pending one-shots and
@@ -1484,7 +1490,8 @@ of the hardware or the biology that is not written down anywhere.
 
 * Let a run fail (throw, or do not catch) when the step cannot be
   completed and repeating it at the next event is right. The script stays
-  active and the failure is shown to the user (alert, "last run failed");
+  active and the failure is shown to the user ("last run failed" in the
+  script's status);
   a script that cannot work and should stop trying says so with
   `log_error` and `deactivate()`.
 * Catch, clean up and return normally when the hardware must be left in a
@@ -1999,7 +2006,7 @@ Limits of this:
   on at the next cycle's measurement, as pump 2 may with high rates.
 * `fluorescence`, unlike `od`, uses a result that comes too late. The log then has a warning about
   the expired hold.
-* After a crash of the reactor process the scripts continue from a checkpoint
+* After a crash of the datalogger the scripts continue from a checkpoint
   up to a minute old (section 6.2): they may measure less than 5 s
   after the stirrer stopped, or give a hand-set dose a second time.
 * With hand-set rates the chemostat pumps in every cycle, whatever the OD.
@@ -2071,7 +2078,7 @@ chibioctl script test my_ctrl.rhai --sim 6h --lib std/thermostat.rhai \
 | `--json` | print the result as one JSON document |
 
 It runs the complete reactor runtime (variable store, adapters, script
-host, coordinator, storage in a temporary directory) on the simulator
+host, the reactor's lifecycle, a datalogger in a temporary directory) on the simulator
 backend of the HAL with its default safety limits and a trusted clock. It joins the scripts, applies `--init`,
 activates **every** attached script in the order library scripts, then
 the script under test, runs for the given time and prints the records, the
@@ -2111,7 +2118,7 @@ the simulated culture's density.
   of `legacy_control`.
 
 The chemostat, the OD calibration and the turbidostat are tested in
-`crates/chibio-control/src/coordinator/tests/nextgen.rs`.
+`crates/chibio-control/src/reactor/tests/nextgen.rs`.
 
 A new control script that ports legacy logic should get the same two
 kinds of test: vectors from `app.py` for its control law, and a simulated

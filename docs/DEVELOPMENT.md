@@ -43,7 +43,7 @@ crates/
                         level: declarations, configuration checks, the
                         script library                                     (lib)
   chibio-control/       the reactor process: variable store, adapters,
-                        Rhai runtime, coordinator; bin `chibio-reactor`    (lib + bin)
+                        Rhai runtime, the reactor; bin `chibio-reactor`    (lib + bin)
   chibio-supervisor/    bin `chibio-supervisor`: starts and watches the
                         processes, clock trust, system state               (bin)
   chibio-web/           bin `chibio-web`: web service, serves `web/`; talks
@@ -521,7 +521,7 @@ demos) use `--sim-initial-od 0.05` (`ReactorConfig::initial_od`).
   resets 60 s later unless systemd's restart pets it again. Don't pass it
   to a supervisor started by hand or by a test.
 * **SIGTERM/SIGINT:** the manager gets SIGTERM first (10 s), then the
-  reactors (final values and a commit checkpoint, runs resume later; 45 s,
+  reactors (each owner sends its last values, runs resume later; 45 s,
   then SIGKILL), then the datalogger (writes what still arrives,
   clean-stop mark; 40 s), then the HAL (all-off, watchdog stop; 30 s),
   then the control socket is removed; exit 0.
