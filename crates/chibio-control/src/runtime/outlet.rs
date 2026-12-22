@@ -115,16 +115,17 @@ pub(super) fn open_sink(env: &Env, owner: &str, wake: &Signal, timers: &LoopTime
 /// The entries of a variable as its owner sends it: its key with the value
 /// (null for a sensor never read or an output never written, review G10:
 /// a declared default is not a measurement), its metadata (with the
-/// `record` override) and stamp; and its `var/<v>/meta.record` key once
-/// it had an override.
+/// `record` override), stamp and experiment (both of its last change);
+/// and its `var/<v>/meta.record` key once it had an override.
 pub fn var_entries(v: &VarState, out: &mut Vec<Entry>) {
     let key = keys::var(&v.meta.name);
     let unset = !v.written && matches!(v.meta.kind, VarKind::Sensor | VarKind::Output);
     let value = (!unset).then(|| PlainValue::from(v.value.clone()));
     if let Some(o) = v.record_override {
-        out.push(Entry { key: keys::meta(&key, META_RECORD), value: o.map(PlainValue::Bool), meta: None, stamp: v.stamp });
+        let value = o.map(PlainValue::Bool);
+        out.push(Entry { key: keys::meta(&key, META_RECORD), value, meta: None, stamp: v.stamp, experiment: v.experiment });
     }
-    out.push(Entry { key, value, meta: Some(Meta::of_var(&v.meta)), stamp: v.stamp });
+    out.push(Entry { key, value, meta: Some(Meta::of_var(&v.meta)), stamp: v.stamp, experiment: v.experiment });
 }
 
 /// A script's status key's value: its [`ScriptStatus`] without the parts
@@ -138,14 +139,19 @@ pub(super) fn status_value(mut st: ScriptStatus) -> Option<PlainValue> {
 /// Every key of script `slot` (docs/datasink.md 2): its variables, its
 /// committed fields, `run/active`, its `every` timers (while active), its
 /// handlers' last runs and its status. `stamp`: of the keys that are not
-/// variables (the report's time; only changed keys go out).
+/// variables (the report's time; only changed keys go out); they are
+/// tagged with the experiment the reactor runs now, the variables with
+/// that of their last change (design.md 6.10).
 pub(super) fn script_entries(env: &Env, slot: &Slot, stamp: u64) -> Vec<Entry> {
     let name = &slot.info.name;
+    let exp = env.store.experiment();
     let mut out = Vec::new();
     for v in env.store.vars_of(name) {
         var_entries(&v, &mut out);
     }
-    let run = |key: String, v: PlainValue| Entry { key, value: Some(v), meta: Some(Meta::new(KeyKind::Run)), stamp };
+    let run = |key: String, v: PlainValue| {
+        Entry { key, value: Some(v), meta: Some(Meta::new(KeyKind::Run)), stamp, experiment: exp }
+    };
     // Fields, timers and last runs in one critical section with a commit.
     let (fields, timers, last_runs, active) = {
         let t = lock(&slot.timers);
@@ -165,7 +171,7 @@ pub(super) fn script_entries(env: &Env, slot: &Slot, stamp: u64) -> Vec<Entry> {
     for (f, v, persist) in fields {
         let kind = if persist { KeyKind::Persist } else { KeyKind::State };
         let value = PlainValue::from_json(&v);
-        out.push(Entry { key: keys::script(name, &f), value, meta: Some(Meta::new(kind)), stamp });
+        out.push(Entry { key: keys::script(name, &f), value, meta: Some(Meta::new(kind)), stamp, experiment: exp });
     }
     out.push(run(keys::run_active(name), PlainValue::Bool(active)));
     for t in timers {
@@ -182,14 +188,15 @@ pub(super) fn script_entries(env: &Env, slot: &Slot, stamp: u64) -> Vec<Entry> {
     for (h, t) in last_runs {
         out.push(run(keys::run_last_run(name, &h), PlainValue::Float(t)));
     }
-    out.push(status_entry(slot, stamp));
+    out.push(status_entry(env, slot, stamp));
     out
 }
 
 /// The script's `status/script/<s>` key.
-pub(super) fn status_entry(slot: &Slot, stamp: u64) -> Entry {
+pub(super) fn status_entry(env: &Env, slot: &Slot, stamp: u64) -> Entry {
     let value = status_value(slot.status());
-    Entry { key: keys::status(&format!("script/{}", slot.info.name)), value, meta: Some(Meta::new(KeyKind::Status)), stamp }
+    let key = keys::status(&format!("script/{}", slot.info.name));
+    Entry { key, value, meta: Some(Meta::new(KeyKind::Status)), stamp, experiment: env.store.experiment() }
 }
 
 /// Who controls each variable of script `name` (review G5).
@@ -239,6 +246,7 @@ impl Outlet {
     /// change no checkpoint goes out.
     pub fn report(&self, env: &Env, slot: &Slot, stamp: Option<u64>) {
         let stamp = stamp.unwrap_or_else(|| stamp_of(&*env.clock));
+        let exp = env.store.experiment();
         let mut evs: Vec<EventRecord> = Vec::new();
         // (Taken before the keys: an ownership change made after this is
         // in the next report.)
@@ -250,7 +258,7 @@ impl Outlet {
                 if &from != to {
                     let who = |o: &Option<String>| o.clone().map_or(Owner::None, Owner::Script).to_string();
                     let data = serde_json::json!({"resource": var, "from": who(&from), "to": who(to)});
-                    evs.push(EventRecord::immediate("runtime", events::OWNERSHIP_CHANGED, data).stamped(stamp));
+                    evs.push(EventRecord::immediate("runtime", events::OWNERSHIP_CHANGED, data).stamped(stamp).in_experiment(exp));
                 }
             }
             *before = now;
@@ -261,7 +269,7 @@ impl Outlet {
             let now: std::collections::BTreeSet<String> = entries.iter().map(|e| e.key.clone()).collect();
             let mut before = self.keys.borrow_mut();
             for k in before.difference(&now) {
-                entries.push(Entry { key: k.clone(), value: None, meta: None, stamp });
+                entries.push(Entry { key: k.clone(), value: None, meta: None, stamp, experiment: exp });
             }
             *before = now;
         }
@@ -292,7 +300,7 @@ impl Outlet {
         self.in_handler_sent.set(true);
         if let Some(s) = &self.sink {
             let stamp = stamp_of(&*env.clock);
-            s.report(vec![status_entry(slot, stamp)], Vec::new(), Some(stamp));
+            s.report(vec![status_entry(env, slot, stamp)], Vec::new(), Some(stamp));
         }
     }
 

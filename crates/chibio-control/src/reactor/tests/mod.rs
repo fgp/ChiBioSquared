@@ -1,7 +1,8 @@
 //! Reactor tests: `HalCore<SimBackend>` in-process on a `VirtualClock`,
 //! a temporary data directory, a datalogger served in-process on a
-//! temporary socket (on the same clock) that records the rig's device (as
-//! the manager tells it, docs/datasink.md 5.2), inline scripts. Every
+//! temporary socket (on the same clock) with the rig's experiment open
+//! (it stores what is tagged with the experiment's id: the rig's device
+//! from its `run` to its `stop`, design.md 6.10), inline scripts. Every
 //! thread that does simulated work (HAL core, adapters, scripts, monitor)
 //! is a clock participant; the test thread drives time with `run_until`.
 
@@ -147,6 +148,8 @@ pub(super) struct Rig {
     pub dir: tempfile::TempDir,
     pub id: DeviceId,
     pub exp: ExperimentRef,
+    /// The experiment's id (its `run`s carry it).
+    pub exp_id: chibio_api::ids::ExperimentId,
     pub exps: ExperimentStore,
     pub poll: Duration,
     /// The datalogger, with the rig's experiment open (as the supervisor
@@ -219,8 +222,9 @@ impl Rig {
         };
         let sock_dir = dir.path().join("sock");
         let (ds, server) = serve_datalogger(&clock, dir.path(), &sock_dir, &exp.folder);
-        DataloggerClient::new(ext_socket_path(&sock_dir), "test").record(&id).unwrap();
+        let exp_id = e.id;
         Rig {
+            exp_id,
             reconnects: chibio_cq::services::datalogger::Reconnects::new(),
             run_scripts: Default::default(),
             logs,
@@ -296,7 +300,7 @@ impl Rig {
         let req = self.join_request(scripts);
         let generation = req.generation;
         c.join(req).unwrap();
-        c.run(RunRequest { experiment: self.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+        c.run(RunRequest { experiment: self.exp.folder.clone(), generation, chunks: 0, experiment_id: self.exp_id }).unwrap();
         self.settle();
         for a in activate {
             c.activate_script(a).unwrap();
@@ -563,6 +567,12 @@ pub(super) fn running(c: &Reactor) -> bool {
 
 /// The offset and segment of the experiment's newest `time_base` row (the
 /// rigs don't reboot: this boot's), as the manager sends them with `join`.
+/// The experiment's id (what its `run` carries).
+pub(super) fn experiment_id(experiment: &chibio_api::control::ExperimentRef) -> chibio_api::ids::ExperimentId {
+    let db = chibio_datalogger::db::db_path(std::path::Path::new(&experiment.path));
+    chibio_store_read::DbReader::open(&db).unwrap().experiment().unwrap().id
+}
+
 pub(super) fn boot_time(experiment: &chibio_api::control::ExperimentRef) -> (f64, u32) {
     let db = chibio_datalogger::db::db_path(std::path::Path::new(&experiment.path));
     let tb = chibio_store_read::DbReader::open(&db).unwrap().time_base().unwrap();
@@ -595,6 +605,7 @@ pub(super) fn resume_stored_at(
 ) -> u64 {
     use chibio_api::control::{JoinRequest, ReactorControl, RunRequest};
     let folder = experiment.folder.clone();
+    let folder_ref = experiment.clone();
     let generation = random_generation();
     let req = JoinRequest { experiment, generation, scripts, time_offset_s, segment };
     ReactorControl::join(ctl, req).unwrap();
@@ -604,6 +615,7 @@ pub(super) fn resume_stored_at(
     for c in chunks {
         ReactorControl::resume(ctl, c).unwrap();
     }
-    ReactorControl::run(ctl, RunRequest { experiment: folder, generation, chunks: n }).unwrap();
+    let experiment_id = experiment_id(&folder_ref);
+    ReactorControl::run(ctl, RunRequest { experiment: folder, generation, chunks: n, experiment_id }).unwrap();
     generation
 }

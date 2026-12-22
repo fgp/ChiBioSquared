@@ -2061,6 +2061,7 @@ fn monitor_thread(
     let report = |slots: &[Arc<Slot>], stalled: &[Option<String>]| {
         let Some(sink) = &sink else { return };
         let stamp = stamp_of(&*env.clock);
+        let experiment = env.store.experiment();
         let entries = slots
             .iter()
             .zip(stalled)
@@ -2069,6 +2070,7 @@ fn monitor_thread(
                 value: why.clone().map(PlainValue::String),
                 meta: Some(Meta::new(KeyKind::Status)),
                 stamp,
+                experiment,
             })
             .collect();
         sink.report_changes(entries, Vec::new(), stamp);

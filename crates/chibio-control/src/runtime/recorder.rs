@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use chibio_api::ids::ExperimentId;
 use chibio_api::stream::EventRecord;
 
 use chibio_api::control::HandlerRun;
@@ -33,15 +34,21 @@ thread_local! {
 /// that thread's owner sends it with its next report
 /// ([`take_thread_events`]): a script thread after its run, a lane at the
 /// end of its call, the adapters thread at the end of its step. Stamped
-/// when made (boot time in µs, from `stamp`).
+/// and tagged with the experiment when made (boot time in µs, from
+/// `stamp`; the experiment the reactor runs, from `experiment`; design.md
+/// 6.10).
 pub struct ThreadRecorder {
     stamp: Arc<dyn Fn() -> u64 + Send + Sync>,
+    experiment: Arc<dyn Fn() -> Option<ExperimentId> + Send + Sync>,
 }
 
 impl ThreadRecorder {
-    /// A recorder stamping with `stamp`.
-    pub fn new(stamp: Arc<dyn Fn() -> u64 + Send + Sync>) -> ThreadRecorder {
-        ThreadRecorder { stamp }
+    /// A recorder stamping with `stamp`, tagging with `experiment`.
+    pub fn new(
+        stamp: Arc<dyn Fn() -> u64 + Send + Sync>,
+        experiment: Arc<dyn Fn() -> Option<ExperimentId> + Send + Sync>,
+    ) -> ThreadRecorder {
+        ThreadRecorder { stamp, experiment }
     }
 }
 
@@ -51,7 +58,7 @@ impl Recorder for ThreadRecorder {
             EventKind::Immediate => EventRecord::immediate(source, event, data),
             EventKind::Transactional => EventRecord::transactional(source, event, data),
         };
-        let r = r.stamped((self.stamp)());
+        let r = r.stamped((self.stamp)()).in_experiment((self.experiment)());
         let _ = PENDING.try_with(|p| p.borrow_mut().push(r));
     }
 }

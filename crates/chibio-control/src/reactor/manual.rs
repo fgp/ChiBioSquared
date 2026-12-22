@@ -95,11 +95,7 @@ impl Inner {
 
     fn manual_renew(&self, session: &ManualSession) {
         let deadline = self.clock.now() + self.cfg.manual_session_ttl;
-        if lock(&self.manual).insert(session.clone(), deadline).is_none() {
-            // A new session: the adapters thread sends the persisted
-            // `hw.*` again (docs/datasink.md 5.2).
-            self.full_report.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        lock(&self.manual).insert(session.clone(), deadline);
         // The adapters thread re-plans its wake-up for the new deadline.
         self.wake.raise();
     }

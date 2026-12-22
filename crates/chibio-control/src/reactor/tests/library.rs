@@ -95,7 +95,7 @@ fn no_command_queue_message_carries_script_text() {
     let generation = join.generation;
     let mut bytes = vec![("join (request)".to_string(), chibio_cq::codec::encode(&join).unwrap())];
     c.join(join).unwrap();
-    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0, experiment_id: rig.exp_id }).unwrap();
     rig.settle();
     c.activate_script("v").unwrap();
     rig.run_for(150.0);

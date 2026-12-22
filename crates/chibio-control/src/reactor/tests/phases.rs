@@ -87,7 +87,7 @@ fn run_is_refused_unless_every_chunk_arrived_once() {
     let c = rig.reactor();
     let folder = rig.exp.folder.clone();
     let chunk = |generation: u64, index: u32| chunks(generation).swap_remove(index as usize);
-    let run = |generation: u64| c.run(RunRequest { experiment: folder.clone(), generation, chunks: n });
+    let run = |generation: u64| c.run(RunRequest { experiment: folder.clone(), generation, chunks: n, experiment_id: rig.exp_id });
     let scripts = rig.scripts(&[("probe", PROBE)]);
 
     // A missing chunk.
@@ -136,11 +136,11 @@ fn messages_of_another_generation_are_refused() {
     c.join(new).unwrap();
     let stale = |e: ControlResult<()>| assert!(matches!(e, Err(ControlError::InvalidState { .. })), "{e:?}");
     stale(c.resume(ResumeChunk { experiment: folder.clone(), generation: g_old, index: 0, entries: vec![Entry::set("var/probe.n", 7)] }));
-    stale(c.run(RunRequest { experiment: folder.clone(), generation: g_old, chunks: 1 }));
-    stale(c.run(RunRequest { experiment: "other".into(), generation: g, chunks: 0 }));
+    stale(c.run(RunRequest { experiment: folder.clone(), generation: g_old, chunks: 1, experiment_id: rig.exp_id }));
+    stale(c.run(RunRequest { experiment: "other".into(), generation: g, chunks: 0, experiment_id: rig.exp_id }));
     stale(c.stop(&folder, g_old));
     assert_eq!(c.lifecycle_state().unwrap().generation, Some(g));
-    c.run(RunRequest { experiment: folder.clone(), generation: g, chunks: 0 }).unwrap();
+    c.run(RunRequest { experiment: folder.clone(), generation: g, chunks: 0, experiment_id: rig.exp_id }).unwrap();
     rig.settle();
     assert!(running(&c));
     stale(c.stop(&folder, g_old));

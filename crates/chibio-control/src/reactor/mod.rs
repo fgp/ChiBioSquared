@@ -255,9 +255,6 @@ pub(crate) struct Inner {
     /// (`ownership_changed` of a raw namespace, `manual_released`;
     /// docs/datasink.md, review G5).
     device_events: Arc<Mutex<Vec<EventRecord>>>,
-    /// The adapters thread sends all its keys again (at `run`, at the start
-    /// of a manual session).
-    full_report: AtomicBool,
     /// Live manual sessions: id -> the time by which it must be renewed
     /// (`manual.rs`). Not persisted.
     /// Shared with the adapters (`SessionLiveness`): a session whose
@@ -356,7 +353,11 @@ impl Reactor {
         };
         let recorder: Arc<dyn Recorder> = {
             let c = clock.clone();
-            Arc::new(ThreadRecorder::new(Arc::new(move || stamp_of(&*c))))
+            let st = Arc::downgrade(&store);
+            Arc::new(ThreadRecorder::new(
+                Arc::new(move || stamp_of(&*c)),
+                Arc::new(move || st.upgrade().and_then(|s| s.experiment())),
+            ))
         };
         let env = RuntimeEnv::new(store.clone(), clock.clone(), health)
             .with_hardware(hw.clone())
@@ -394,7 +395,6 @@ impl Reactor {
             }),
             wake,
             device_events,
-            full_report: AtomicBool::new(false),
             manual,
             shutting_down: AtomicBool::new(false),
             started: clock.now(),
@@ -502,11 +502,14 @@ fn subscribe_device(store: &Arc<Store>, clock: &Arc<dyn Clock>, wake: &Signal, q
             .collect(),
     );
     let (clock, wake, queue) = (clock.clone(), wake.clone(), queue.clone());
+    let st = Arc::downgrade(store);
     store.subscribe(Arc::new(move |ev: &StoreEvent| match ev {
         StoreEvent::Owner { namespace, owner } if !namespace.contains('.') => {
             let from = lock(&prev).insert(namespace.clone(), owner.clone()).unwrap_or(Owner::None);
             let data = json!({"resource": namespace, "from": from.to_string(), "to": owner.to_string()});
-            lock(&queue).push(EventRecord::immediate("runtime", events::OWNERSHIP_CHANGED, data).stamped(stamp_of(&*clock)));
+            let exp = st.upgrade().and_then(|s| s.experiment());
+            let e = EventRecord::immediate("runtime", events::OWNERSHIP_CHANGED, data).stamped(stamp_of(&*clock));
+            lock(&queue).push(e.in_experiment(exp));
             wake.raise();
         }
         // (Only a change: the step itself writes some keys again and again,
@@ -612,7 +615,8 @@ impl Inner {
     /// An event the adapters thread sends, made on another thread
     /// (`manual_released`, docs/datasink.md, review G5).
     fn device_event(&self, source: &str, event: &str, data: serde_json::Value) {
-        lock(&self.device_events).push(EventRecord::immediate(source, event, data).stamped(stamp_of(&*self.clock)));
+        let e = EventRecord::immediate(source, event, data).stamped(stamp_of(&*self.clock));
+        lock(&self.device_events).push(e.in_experiment(self.store.experiment()));
         self.wake.raise();
     }
 
@@ -792,25 +796,18 @@ impl Inner {
         self.wake.raise();
     }
 
-    /// Whether a run or a manual session is on: only then the adapters
-    /// thread sends the persisted `hw.*` (docs/datasink.md 5.2).
-    fn sends_persisted(&self) -> bool {
-        let running = self.status.read().unwrap_or_else(|e| e.into_inner()).lifecycle.phase == LifecyclePhase::Running;
-        running || !lock(&self.manual).is_empty()
-    }
-
-    /// The adapters thread's keys (docs/datasink.md 2): `hw.*` (the
-    /// persisted ones only if `persisted`), `run/slot`, the HAL status keys
-    /// and `status/alerts`. `stamp`: of the keys that are not variables.
-    fn device_entries(&self, stamp: u64, persisted: bool) -> Vec<Entry> {
+    /// The adapters thread's keys (docs/datasink.md 2): `hw.*`, `run/slot`,
+    /// the HAL status keys and `status/alerts`. `stamp`: of the keys that
+    /// are not variables; they are tagged with the experiment the reactor
+    /// runs now, the variables with that of their last change (design.md
+    /// 6.10).
+    fn device_entries(&self, stamp: u64) -> Vec<Entry> {
         use chibio_api::stream::{KeyKind, Meta};
         let mut out = Vec::new();
         for v in self.store.vars_of(chibio_api::vars::DEVICE_NAMESPACE) {
-            if v.meta.persist && !persisted {
-                continue;
-            }
             crate::runtime::var_entries(&v, &mut out);
         }
+        let experiment = self.store.experiment();
         let alerts = self.alerts();
         let adapter_epoch = self.adapters.status().boot_epoch;
         let st = self.status.read().unwrap_or_else(|e| e.into_inner());
@@ -821,6 +818,7 @@ impl Inner {
             value: slot.map(|s| PlainValue::String(s.to_string())),
             meta: Some(Meta::new(KeyKind::Run)),
             stamp,
+            experiment,
         });
         let paused = match &st.run_state {
             RunState::Paused { reason } => Some(reason.clone()),
@@ -838,7 +836,8 @@ impl Inner {
         ];
         let meta = Meta::new(KeyKind::Status);
         for (k, v) in parts {
-            out.push(Entry { key: keys::status(k), value: PlainValue::from_json(&v), meta: Some(meta.clone()), stamp });
+            let value = PlainValue::from_json(&v);
+            out.push(Entry { key: keys::status(k), value, meta: Some(meta.clone()), stamp, experiment });
         }
         out
     }
@@ -948,9 +947,13 @@ impl Inner {
         };
         *lock(&self.time) = Some(time.clone());
         let t_exp = time.t_exp(&*self.clock);
+        // From now on every change and event belongs to the experiment, and
+        // so does every variable the reactor brings into it (design.md 6.10).
+        self.store.set_experiment(Some(req.experiment_id));
         // Paused until the run is set up: no handler runs before.
         if let Err(e) = self.host.start(StartOptions { t_exp, restore, paused: true }) {
             *lock(&self.time) = None;
+            self.store.set_experiment(None);
             return Err(e);
         }
         j.running = true;
@@ -965,8 +968,6 @@ impl Inner {
         } else {
             self.event("runtime", events::RESUME, json!({"segment": segment}));
         }
-        // The adapters thread sends all its keys again (docs/datasink.md 5.2).
-        self.full_report.store(true, Ordering::SeqCst);
         tracing::info!(%experiment, first, segment, "running");
         self.publish_phase(&life, RunState::Running);
         if self.device_ready() {
@@ -981,7 +982,9 @@ impl Inner {
     /// `stop`, from any phase: script threads shut down (each sends its
     /// last values), manual sessions ended, leases released, `hw.*`
     /// `record` overrides back to the declarations; the live view's script
-    /// keys cleared; `idle`.
+    /// keys cleared; `idle`. All of it still belongs to the experiment
+    /// (tagged with its id when written, design.md 6.10); from then on
+    /// nothing does.
     pub(crate) fn stop(&self, experiment: &str, generation: u64) -> ControlResult<()> {
         let mut life = self.life_by(None)?;
         if life.joined.is_none() {
@@ -1003,6 +1006,7 @@ impl Inner {
         self.publish_phase(&life, RunState::Idle);
         // An idle reactor shows no scripts (docs/datasink.md 3).
         data::lane_clear(self.id, &self.data, ClearPattern::script_keys(), stamp_of(&*self.clock));
+        self.store.set_experiment(None);
         self.wake.raise();
         tracing::info!(%experiment, "stopped: idle");
         Ok(())

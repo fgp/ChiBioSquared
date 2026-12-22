@@ -41,7 +41,9 @@ fn standard_experiment_48h() {
     // Data: every record, contiguous, with slot and experiment time.
     let recs = all_records(&rig, &c);
     assert_gaps_marked(&recs);
-    assert_eq!(recs[0].seq, 1);
+    // The process's records before the run (its start's events) are
+    // numbered but not stored: the experiment's begin after them.
+    assert!(recs[0].seq > 1 && events(&recs, "joined")[0].seq < 10, "{:?}", &recs[..3]);
     let odd: Vec<_> = recs.iter().filter(|r| r.slot != Some(Slot::M0)).collect();
     assert!(odd.is_empty(), "{:?}", &odd[..odd.len().min(5)]);
     // History rows for the `record` variables when they change: the

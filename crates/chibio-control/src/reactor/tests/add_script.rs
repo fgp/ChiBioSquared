@@ -191,7 +191,7 @@ fn only_a_running_reactor_takes_a_script() {
         c.add_script(&rig.exp.folder, generation, row.clone()),
         Err(ControlError::InvalidState { .. })
     ));
-    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0 }).unwrap();
+    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0, experiment_id: rig.exp_id }).unwrap();
     rig.settle();
     // Another generation.
     assert!(matches!(

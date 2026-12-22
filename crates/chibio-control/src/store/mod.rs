@@ -46,6 +46,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use chibio_api::ids::ExperimentId;
 use chibio_api::{ManualSession, RAW_RESOURCES};
 use chibio_api::control::{ControlError, ControlResult};
 use chibio_api::safety::{MAX_SETPOINT_C, MIN_SETPOINT_C};
@@ -109,6 +110,10 @@ struct Slot {
     /// When the value or metadata last changed: boot time in µs
     /// (docs/datasink.md 5.5, review G12), the key's stamp on the stream.
     stamp: u64,
+    /// The experiment the reactor ran when the value or metadata last
+    /// changed (design.md 6.10): the change's tag on the stream, taken
+    /// like the stamp.
+    experiment: Option<ExperimentId>,
     /// The user's `record` override (design.md 7.14), applied to
     /// `meta.record`; the declared value is in `declared_record`.
     record_override: Option<bool>,
@@ -121,6 +126,9 @@ struct Slot {
 struct Inner {
     vars: BTreeMap<VarName, Slot>,
     version: u64,
+    /// The experiment the reactor runs ([`Store::set_experiment`]): every
+    /// change is tagged with it.
+    experiment: Option<ExperimentId>,
 }
 
 /// The source of the stores' stamps (boot time in µs).
@@ -135,6 +143,8 @@ pub struct VarState {
     pub value: Value,
     pub written: bool,
     pub stamp: u64,
+    /// The experiment of its last change.
+    pub experiment: Option<ExperimentId>,
     /// `Some`: the `var/<v>/meta.record` key exists, with this value (`None`: null).
     pub record_override: Option<Option<bool>>,
 }
@@ -239,6 +249,7 @@ impl Store {
             inner: RwLock::new(Inner {
                 vars: BTreeMap::new(),
                 version: 0,
+                experiment: None,
             }),
             hooks: Mutex::new(Vec::new()),
             stamps: std::sync::OnceLock::new(),
@@ -254,6 +265,31 @@ impl Store {
     /// A stamp for now.
     pub fn stamp_now(&self) -> u64 {
         self.stamps.get().map_or(0, |f| f())
+    }
+
+    /// From now on every change is tagged with experiment `id` (`None`:
+    /// outside any experiment; design.md 6.10). Entering an experiment
+    /// (`Some`) re-tags every variable with it, so that what the reactor
+    /// brings into the run (the device's identity and calibration, values
+    /// set before) belongs to it; leaving it re-tags nothing. Wakes no
+    /// owner: the caller does.
+    pub fn set_experiment(&self, id: Option<ExperimentId>) {
+        let mut g = self.lock();
+        if g.experiment == id {
+            return;
+        }
+        g.experiment = id;
+        if id.is_some() {
+            for s in g.vars.values_mut() {
+                s.experiment = id;
+            }
+        }
+        g.version = chibio_api::stream::next_version();
+    }
+
+    /// The experiment changes are tagged with.
+    pub fn experiment(&self) -> Option<ExperimentId> {
+        self.read().experiment
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {
@@ -334,6 +370,7 @@ impl Store {
                 saved: None,
                 claimed: Vec::new(),
                 stamp: self.stamp_now(),
+                experiment: g.experiment,
                 record_override: None,
                 override_seen: false,
                 declared_record: meta.record,
@@ -525,6 +562,7 @@ impl Store {
         let mut stored = Vec::with_capacity(writes.len());
         {
             let mut g = self.lock();
+            let exp = g.experiment;
             let mut checked = Vec::with_capacity(writes.len());
             let mut claims: Vec<String> = Vec::new();
             for (name, value) in writes {
@@ -551,6 +589,7 @@ impl Store {
                 let old = std::mem::replace(&mut slot.value, v.clone());
                 slot.written = true;
                 slot.stamp = stamp;
+                slot.experiment = exp;
                 events.push(StoreEvent::Value {
                     name: n,
                     old,
@@ -770,6 +809,7 @@ impl Store {
             }
         }
         if let Owner::Script(s) = owner {
+            let exp = g.experiment;
             for n in vars {
                 let slot = g.vars.get_mut(&n).expect("checked above");
                 if slot.meta.controlled_by.is_some() {
@@ -777,6 +817,7 @@ impl Store {
                 }
                 slot.meta.controlled_by = Some(s.clone());
                 slot.stamp = self.stamp_now();
+                slot.experiment = exp;
                 slot.saved = Some(slot.value.clone());
                 if !slot.claimed.contains(s) {
                     slot.claimed.push(s.clone());
@@ -796,6 +837,7 @@ impl Store {
         events: &mut Vec<StoreEvent>,
     ) {
         let stamp = self.stamp_now();
+        let exp = g.experiment;
         for slot in g
             .vars
             .values_mut()
@@ -803,6 +845,7 @@ impl Store {
         {
             slot.meta.owner = owner.clone();
             slot.stamp = stamp;
+            slot.experiment = exp;
             if slot.meta.kind == VarKind::Raw && slot.value != slot.meta.default {
                 let old = std::mem::replace(&mut slot.value, slot.meta.default.clone());
                 slot.written = true;
@@ -860,12 +903,14 @@ impl Store {
         let mut released = Vec::new();
         {
             let mut g = self.lock();
+            let exp = g.experiment;
             for slot in g.vars.values_mut() {
                 if slot.meta.controlled_by.as_deref() != Some(script) {
                     continue;
                 }
                 slot.meta.controlled_by = None;
                 slot.stamp = self.stamp_now();
+                slot.experiment = exp;
                 let saved = slot.saved.take().and_then(|v| validate(&slot.meta, v).ok());
                 if let Some(v) = saved.filter(|v| *v != slot.value) {
                     let old = std::mem::replace(&mut slot.value, v.clone());
@@ -898,6 +943,7 @@ impl Store {
                 value: s.value.clone(),
                 written: s.written,
                 stamp: s.stamp,
+                experiment: s.experiment,
                 record_override: s.override_seen.then_some(s.record_override),
             })
             .collect()
@@ -910,12 +956,14 @@ impl Store {
         let n = Self::parse(name)?;
         let r = {
             let mut g = self.lock();
+            let exp = g.experiment;
             let stamp = self.stamp_now();
             let slot = g.vars.get_mut(&n).ok_or_else(|| Self::unknown(name))?;
             slot.record_override = record;
             slot.override_seen |= record.is_some();
             slot.meta.record = record.unwrap_or(slot.declared_record);
             slot.stamp = stamp;
+            slot.experiment = exp;
             let r = slot.meta.record;
             g.version = chibio_api::stream::next_version();
             r

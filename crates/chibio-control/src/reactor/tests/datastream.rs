@@ -1,7 +1,9 @@
 //! The reactor's side of the data stream (docs/datasink.md): every owner's
 //! keys reach the datalogger with checkpoints, history comes from the
-//! `record` variables, an idle reactor sends no persisted state but in a
-//! manual session, the live view's script keys are cleared at a process
+//! `record` variables, only what is tagged with the open experiment's id
+//! is stored (an idle reactor, a manual session on it, a process before
+//! its resume, another experiment: shown only), the live view's script
+//! keys are cleared at a process
 //! start and at `stop`, a restarted datalogger gets every owner's state
 //! back.
 
@@ -178,12 +180,28 @@ fn persisted_hw(c: &Reactor, key: &str) -> bool {
         .is_some_and(|m| m.persist)
 }
 
-/// An idle reactor sends no persisted state (docs/datasink.md 5.2): the
-/// status keys, `run/slot` and the other `hw.*` (a sensor never measured is
-/// null: absent here), not the raw outputs or `hw.led_v.scale`; a manual
-/// session sends them, and a run.
+/// The value of `key` as a float (an int too).
+fn num(m: &BTreeMap<String, PlainValue>, key: &str) -> Option<f64> {
+    match m.get(key) {
+        Some(PlainValue::Float(x)) => Some(*x),
+        Some(PlainValue::Int(x)) => Some(*x as f64),
+        _ => None,
+    }
+}
+
+/// A script that owns the heater and the stirrer and switches both on.
+const HEATSTIR: &str = r#"
+own(["heater", "stir"]);
+on(every(30.0), "c");
+fn c(info) { hw.heater.duty = 0.4; hw.stir.level = 0.5; }
+"#;
+
+/// An idle reactor sends all its keys, the persisted `hw.*` included, but
+/// tagged with no experiment: nothing is stored (design.md 6.10). A manual
+/// session on it is shown, and so is its end (review finding 1: the
+/// released stirrer shows 0, not the session's 0.5).
 #[test]
-fn an_idle_reactor_sends_no_persisted_state_but_a_manual_session_does() {
+fn an_idle_reactor_is_shown_and_not_stored_also_in_a_manual_session() {
     let rig = Rig::new();
     let c = rig.reactor();
     rig.run_for(3.0);
@@ -192,22 +210,99 @@ fn an_idle_reactor_sends_no_persisted_state_but_a_manual_session_does() {
     assert!(rel.contains_key("status/hal_state"), "{:?}", keys_of(&rel));
     assert!(rel.contains_key(keys::RUN_SLOT), "{:?}", keys_of(&rel));
     assert!(rel.contains_key("var/hw.id"), "{:?}", keys_of(&rel));
-    assert!(!rel.keys().any(|k| persisted_hw(&c, k)), "{:?}", keys_of(&rel));
-    assert!(!rel.contains_key("var/hw.stir.level"));
+    assert!(rel.keys().any(|k| persisted_hw(&c, k)), "{:?}", keys_of(&rel));
     assert!(!rel.keys().any(|k| k.starts_with("var/hw.temp.")), "never measured: null");
-    let st = db_state(&rig);
-    assert!(!st.keys().any(|k| persisted_hw(&c, k)), "{:?}", keys_of(&st));
+    assert!(db_state(&rig).is_empty(), "no experiment: nothing stored");
 
-    // A manual session: the persisted part goes out (and, the device being
-    // recorded, is stored: accepted, docs/datasink.md 5.2).
+    // A manual session: shown, not stored; it expires: the release shown.
     let s = chibio_api::ids::ManualSession::new("m").unwrap();
     c.manual_set(&s, &VarName::new("hw.stir.level").unwrap(), Value::Float(0.5)).unwrap();
-    rig.run_for(1.5);
-    let rel = relayed(&rig, Duration::from_millis(300));
-    assert_eq!(rel.get("var/hw.stir.level"), Some(&PlainValue::Float(0.5)), "{:?}", keys_of(&rel));
-    assert!(rel.contains_key("var/hw.led_v.scale"), "{:?}", keys_of(&rel));
-    c.release_manual(&s, "stir").unwrap();
+    rig.run_for(3.0);
+    assert_eq!(num(&live_state(&rig), "var/hw.stir.level"), Some(0.5));
+    rig.run_for(20.0);
+    assert_eq!(rig.sim.output_level(Slot::M0, chibio_api::ids::Output::Stir).unwrap(), 0.0);
+    assert_eq!(num(&live_state(&rig), "var/hw.stir.level"), Some(0.0), "the session's end is shown");
+    assert!(db_state(&rig).is_empty(), "nothing stored");
     drop(c);
+}
+
+/// `stop` releases the scripts' outputs; the released values are written
+/// while the run is current, so they are the experiment's (tagged with its
+/// id when written, design.md 6.10) even though the adapters thread sends
+/// them after the reactor went idle: shown and stored as 0 (review finding
+/// 1), also with a HAL whose operations take 50 ms.
+#[test]
+fn stop_shows_and_stores_the_released_outputs() {
+    for slow in [false, true] {
+        let rig = Rig::new();
+        let c = rig.reactor();
+        rig.start(&c, &[("hs", HEATSTIR)]);
+        rig.run_for(35.0);
+        let st = db_state(&rig);
+        assert_eq!((num(&st, "var/hw.heater.duty"), num(&st, "var/hw.stir.level")), (Some(0.4), Some(0.5)), "slow {slow}");
+        if slow {
+            rig.sim.set_slow(Slot::M0, Duration::from_millis(50), None);
+        }
+        rig.leave(&c);
+        rig.run_for(5.0);
+        assert_eq!(rig.sim.output_level(Slot::M0, chibio_api::ids::Output::Heat).unwrap(), 0.0);
+        let (live, st) = (live_state(&rig), db_state(&rig));
+        for k in ["var/hw.heater.duty", "var/hw.stir.level"] {
+            assert_eq!(num(&live, k), Some(0.0), "{k} shown, slow {slow}");
+            assert_eq!(num(&st, k), Some(0.0), "{k} stored, slow {slow}");
+        }
+        drop(c);
+    }
+}
+
+/// A restarted reactor process stores nothing before its resume (it is
+/// idle: its values carry no experiment), though it is shown; the resume
+/// tags its state with the experiment again, and storing goes on.
+#[test]
+fn a_restarted_process_stores_nothing_before_its_resume() {
+    let rig = Rig::new();
+    let c = rig.reactor();
+    rig.start(&c, &[("hs", HEATSTIR)]);
+    rig.run_for(35.0);
+    rig.crash(c);
+    let before = db_state(&rig);
+    assert_eq!(num(&before, "var/hw.heater.duty"), Some(0.4));
+    let c = rig.reactor();
+    rig.run_for(3.0);
+    assert_eq!(num(&live_state(&rig), "var/hw.heater.duty"), Some(0.0), "the new process's value is shown");
+    assert_eq!(db_state(&rig), before, "nothing stored before the resume");
+    rig.resume(&c);
+    c.activate_script("hs").unwrap();
+    rig.run_for(31.0);
+    let after = db_state(&rig);
+    assert_eq!(num(&after, "var/hw.heater.duty"), Some(0.4));
+    assert_ne!(after.get("status/hal_state"), None);
+    rig.crash(c);
+}
+
+/// A reactor that runs another experiment than the open one (an ended one
+/// it was not stopped in, a mistake) is shown but stores nothing: its
+/// values carry the other experiment's id. The datalogger warns once per
+/// connection.
+#[test]
+fn a_reactor_running_another_experiment_stores_nothing() {
+    let rig = Rig::new();
+    let c = rig.reactor();
+    let req = rig.join_request(rig.scripts(&[("probe", PROBE)]));
+    let generation = req.generation;
+    c.join(req).unwrap();
+    let other = chibio_api::ids::ExperimentId::from_bits(!rig.exp_id.bits());
+    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: 0, experiment_id: other }).unwrap();
+    rig.settle();
+    c.activate_script("probe").unwrap();
+    rig.run_for(65.0);
+    assert_eq!(live_state(&rig).get("var/probe.n"), Some(&PlainValue::Int(2)), "shown");
+    assert!(db_state(&rig).is_empty(), "nothing stored: {:?}", db_state(&rig));
+    let warned = rig.ds.inspect(|b| b.foreign_warnings());
+    assert!(warned >= 1, "warned");
+    rig.run_for(30.0);
+    assert_eq!(rig.ds.inspect(|b| b.foreign_warnings()), warned, "once per connection and id");
+    rig.crash(c);
 }
 
 /// `stop` deactivates every script (each thread sends its last values:

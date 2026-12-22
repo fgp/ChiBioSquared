@@ -145,8 +145,6 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         name: e.name.clone(),
     };
     let sha256 = chibio_store_read::sha256_hex(PROBE.as_bytes());
-    // The manager's part: the device is recorded (docs/datasink.md 5.2).
-    DataloggerClient::new(ext_socket_path(&sock_dir), "test").record(&id).unwrap();
     client
         .join(JoinRequest {
             experiment,
@@ -157,7 +155,7 @@ fn reactor_control_over_rpc_with_a_simulated_hal() {
         })
         .unwrap();
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Loaded);
-    client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0 }).unwrap();
+    client.run(RunRequest { experiment: e.folder.clone(), generation, chunks: 0, experiment_id: e.id }).unwrap();
     assert_eq!(client.lifecycle_state().unwrap().phase, LifecyclePhase::Running);
     client.activate_script("probe").unwrap();
     wait_for("three runs", || {

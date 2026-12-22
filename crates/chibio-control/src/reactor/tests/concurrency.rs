@@ -279,7 +279,7 @@ fn expired_lifecycle_calls_do_nothing() {
 
     // A call within its deadline works as before.
     c.join_by(req.clone(), Instant::now() + Duration::from_secs(600)).unwrap();
-    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation: req.generation, chunks: 0 }).unwrap();
+    c.run(RunRequest { experiment: rig.exp.folder.clone(), generation: req.generation, chunks: 0, experiment_id: rig.exp_id }).unwrap();
     rig.settle();
     assert!(running(&c));
     // A deactivation is never dropped, however long it waited.

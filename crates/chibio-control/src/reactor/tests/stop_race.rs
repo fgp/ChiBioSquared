@@ -82,7 +82,7 @@ impl Ops for Recording {
         );
         self.inner.clear(call)
     }
-    fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<()>) {
+    fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<chibio_api::stream::OpenedExperiment>) {
         self.inner.open_experiment(call, reply)
     }
     fn close_experiment(&self, call: Call<wire::close_experiment::Request>, reply: R<()>) {
@@ -90,12 +90,6 @@ impl Ops for Recording {
     }
     fn flush(&self, call: Call<wire::flush::Request>, reply: R<()>) {
         self.inner.flush(call, reply)
-    }
-    fn record(&self, call: Call<wire::record::Request>, reply: R<()>) {
-        self.inner.record(call, reply)
-    }
-    fn stop_recording(&self, call: Call<wire::stop_recording::Request>, reply: R<()>) {
-        self.inner.stop_recording(call, reply)
     }
     fn listen(&self, call: Call<wire::listen::Request>, sink: Sink<StreamItem>) {
         self.inner.listen(call, sink)
@@ -265,6 +259,7 @@ fn the_stops_clear_and_the_scripts_last_reports_agree_in_any_order() {
         experiment: rig.exp.folder.clone(),
         generation,
         chunks: 0,
+        experiment_id: rig.exp_id,
     })
     .unwrap();
     rig.settle();

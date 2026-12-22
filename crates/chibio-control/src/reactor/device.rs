@@ -106,10 +106,7 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, new_pol
         // The keys and events: a report at every wake (only what changed
         // goes out), a checkpoint at most once a second.
         let stamp = stamp_of(&*clock);
-        if i.full_report.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            sink.resend();
-        }
-        let entries = i.device_entries(stamp, i.sends_persisted());
+        let entries = i.device_entries(stamp);
         let mut events = take_thread_events();
         events.append(&mut lock(&i.device_events));
         events.sort_by_key(|e| e.stamp);
