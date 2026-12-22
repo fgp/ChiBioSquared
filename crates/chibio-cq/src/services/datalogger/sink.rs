@@ -21,7 +21,10 @@
 //!   made progress); doubled after a retry that sent nothing, at most
 //!   [`BACKOFF_MAX`]; none once a send got everything out.
 //! * **Disconnected** (the peer gone, a connect failed): the next connect
-//!   is the retry timer's, one [`RETRY_INTERVAL`] later. After a connect: the hello, every key the sink
+//!   is the retry timer's, one [`RETRY_INTERVAL`] later; but an unwatched
+//!   sink (no waker, no connection callback: a lane's) that finds its
+//!   connection dead at a call connects at once (once; the timer if that
+//!   fails). After a connect: the hello, every key the sink
 //!   holds (the shadow overlaid with the pending changes, with their
 //!   metadata), the queued events, then a checkpoint carrying the dropped
 //!   count. A full state that does not fit the socket buffer goes out over
@@ -663,6 +666,7 @@ impl Inner {
     }
 
     fn flush(&self, this: &Rc<Inner>, st: &mut State) {
+        let had = st.conn.is_some();
         // Older than the counter: another sink found the datalogger gone.
         if st.conn.as_ref().is_some_and(|c| c.at != self.opts.reconnects.current()) {
             tracing::debug!(conn = %self.name, "data sink: the datalogger went away; reconnecting");
@@ -674,6 +678,14 @@ impl Inner {
         }
         if st.conn.is_some() {
             self.read_incoming(st);
+        }
+        // An owner nobody wakes (a lane: no waker, no hang-up watch) finds
+        // a dead connection only at its next call, mostly long after the
+        // datalogger came back: one connect now, not a retry interval
+        // later (what it reports now, e.g. at `stop`, must go before the
+        // calls that follow it). The retry timer only if that fails.
+        if had && st.conn.is_none() && self.waker_id == 0 && self.on_connect.is_none() {
+            st.wait_connect = false;
         }
         if st.conn.is_none() && !st.wait_connect {
             self.connect(st);
