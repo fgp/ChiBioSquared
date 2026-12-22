@@ -1,20 +1,35 @@
-// kf_zigzag.rhai (proposal, docs/thermostat-v2/report.tex section 6): the zigzag, but it
-// says in advance when it will switch instead of only reacting when the OD crosses the
-// band.
+// kf_zigzag.rhai (proposal, docs/thermostat-v2/report.tex): the zigzag, announcing its
+// coming OD set-points instead of only moving the current one.
 //
-// Legacy announces nothing: it sets the turbidostat's target high while growing and low
-// while diluting, so the turbidostat learns of a dilution phase only once the OD has
-// crossed, and the thermostat learns of the first dose only when it is pumped.
+// The OD set-point gets the same interface as the medium rate: the value now
+// (`turbidostat.target`) and the values planned for the cycles after this one
+// (`turbidostat.od_plan`). The turbidostat regulates against that plan when it works out
+// the rates it will ask for, those go into `chemostat.pump1_plan`, and the thermostat
+// reads the dose rate one heater lag ahead out of that. So a dilution phase announced
+// here reaches the heater before its first dose, through two controllers that each only
+// pass on what they plan to do.
 //
-// This version publishes `turbidostat.od_plan`: the OD targets it will ask for in the
-// coming cycles. The Kalman turbidostat plans its doses against them and publishes those
-// in `chemostat.pump1_plan`, so the thermostat heats before the first dose of a dilution
-// phase rather than after it.
+// The zigzag keeps no model of the culture at all. The turbidostat publishes where its
+// own plan takes the OD (`turbidostat.od_forecast`); the zigzag looks for the cycle at
+// which that forecast crosses the top of the band, and marks the switch there in the
+// set-points it plans. Where a dilution phase ends needs no marking: the plan says `low`
+// to the end of the horizon, and the turbidostat's planned rates fall away by themselves
+// as its forecast reaches the set-point, so the thermostat sees the train end without
+// anybody predicting it. The switch back to growth then happens when the OD arrives, and
+// being late with it costs nothing -- the doses have already stopped.
 //
-// The phases themselves are legacy's, switched by the OD crossing the band: a prediction
-// that fired early would cut a growth phase short, and the growth phase is the whole
-// point of the zigzag. The prediction is used only to say what comes next, so a
-// prediction that is a cycle out costs a slightly wrong plan and nothing else.
+// What is worth announcing is the other switch, where a dilution phase begins: that is
+// where the train starts, and that is what the thermostat needs warning of. Announcing is
+// only worth something if it is kept, so the announcement also carries a prediction of
+// the OD, which makes "the culture is not where we said" measurable. The plan is dropped
+// only when the forecast was catastrophically wrong: the reading must miss its prediction
+// both by more than `surprise_od` in OD and by more than `surprise` times the scale of
+// the script's own recent errors. Either test alone would fire too readily -- a tight
+// culture shrinks the scale until a harmless miss looks significant, and a fixed absolute
+// bound alone would fire on a noisy sensor. The comparison is the raw reading against the
+// turbidostat's filtered forecast, so the scale it learns already includes the sensor's
+// own noise. Reaching the threshold a cycle early, or not quite reaching it, changes
+// nothing.
 
 describe(#{ title: "Zigzag (planning)", standard: false,
             description: "Lets the OD rise and fall around the target to measure the growth rate, and says in advance when it will switch." });
@@ -24,23 +39,60 @@ own(["turbidostat.target", "turbidostat.od_plan"]);
 declare_variable("target", #{ direction: "input", defaultvalue: 0.5, min: 0.01, max: 5.0, unit: "OD", label: "OD target", group: "Zigzag", step: 0.05, precision: 3 });
 declare_variable("width",  #{ direction: "input", defaultvalue: 0.04, min: 0.0, max: 1.0, unit: "OD", label: "Width", group: "Zigzag", step: 0.01, precision: 3,
                         description: "how far the OD goes above and below the target" });
+declare_variable("surprise", #{ direction: "input", defaultvalue: 4.0, min: 1.0, max: 20.0, label: "Surprise", group: "Zigzag", precision: 1,
+                        description: "how many times its usual prediction error a reading must miss by before an announced switch is dropped" });
+declare_variable("surprise_od", #{ direction: "input", defaultvalue: 0.05, min: 0.0, max: 2.0, unit: "OD", label: "Surprise (OD)", group: "Zigzag", step: 0.01, precision: 3,
+                        description: "and by how much OD it must miss: both tests must fire" });
 declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 6, min: 0, max: 20, label: "Planned cycles", group: "Zigzag",
-                        description: "how many cycles of coming OD targets to publish in turbidostat.od_plan" });
+                        description: "how many cycles of coming OD set-points to publish in turbidostat.od_plan" });
 declare_variable("growth_rate", #{ defaultvalue: 2.0, unit: "1/h", record: true, label: "Growth rate", group: "Growth", plot: "Growth rate", precision: 3 });
+declare_variable("switches", #{ defaultvalue: 0, record: true, label: "Switches", group: "Zigzag",
+                        description: "how often it has changed between growing and diluting" });
+declare_variable("retractions", #{ defaultvalue: 0, record: true, label: "Retractions", group: "Zigzag",
+                        description: "how often a reading was surprising enough to drop the announced switch" });
 
-// A target this far above the band stops the turbidostat dosing (as in legacy).
+// A set-point this far above the band stops the turbidostat dosing (as in legacy).
 const ABOVE = 0.15;
+// The smallest prediction error worth believing in (ln OD): the OD reading's own noise.
+// Without it a quiet stretch would shrink the scale until anything looked surprising.
+const RESID_MIN = 0.02;
+// However well the plan is going, the culture does not leave this band (in widths): a
+// guard for the hardware, set far enough out that a working plan never reaches it.
+const RUNAWAY = 2.0;
 
 state.growing = true;
 state.readings = 0;
 state.switched = 0;                      // the reading at which `growing` last changed
 state.last_od = 0.0;
 state.last_time = -1.0;
-state.left = -1;                         // cycles until the switch is predicted (< 0: unknown)
+state.left = -1;                         // cycles until the announced dilution (< 0: none)
+state.pred_ln = 0.0;                     // ln OD this reading was predicted to be
+state.have_pred = false;
+state.resid = RESID_MIN;                 // how far readings usually land from the prediction
 
 on(event("turbidostat.od_updated"), "handle_od");
 
+// Where the turbidostat's plan takes the OD. It was worked out last cycle, after this
+// script ran (regulation waits for `od_updated` to be released), so entry 0 is the
+// prediction for the reading in hand and entry j the one j cycles after it.
+fn forecast() {
+    let text = turbidostat.od_forecast;      // a copy: a method call on the variable writes it back
+    let v = [];
+    if text != "" {
+        try {
+            for t in text.split(",") {
+                let od = parse_float(t);
+                if od > 0.0 { v.push(od); }
+            }
+        } catch (e) {
+            v = [];
+        }
+    }
+    v
+}
+
 fn handle_od(info, value) {
+    if value <= 0.0 { return; }
     let last = if state.last_time >= 0.0 { state.last_od } else { value };
     let dt = now() - state.last_time;
     state.readings += 1;
@@ -49,58 +101,86 @@ fn handle_od(info, value) {
 
     let low = max(zigzag.target - zigzag.width, 0.01);
     let high = zigzag.target + zigzag.width;
+    let fc = forecast();
 
     // The growth rate, from the growth phase only (there the pump does not enter), and
-    // not right after a change: the medium pumped last may still be mixing in.
-    if state.growing && state.readings > 6 && state.readings - state.switched > 5 && value > 0.0 && last > 0.0 && dt > 0.0 {
+    // not right after a switch: the medium pumped last may still be mixing in.
+    if state.growing && state.readings > 6 && state.readings - state.switched > 5 && last > 0.0 && dt > 0.0 {
         let growth = (value / last).ln() * 3600.0 / dt;
         zigzag.growth_rate = 0.95 * zigzag.growth_rate + 0.05 * growth;
     }
 
-    // Grow or dilute: the OD crossing the band, as in legacy.
-    if state.growing && value > high && last > high {
-        state.growing = false;
-        state.switched = state.readings;
-    } else if !state.growing && value < low && last < zigzag.target {
+    // Is the culture where the announcement said it would be? Only the growth phase
+    // predicts, so only it can be surprised.
+    let surprising = false;
+    if state.have_pred && state.readings > 3 {
+        let err = (value.ln() - state.pred_ln).abs();
+        surprising = (value - state.pred_ln.exp()).abs() > zigzag.surprise_od
+                  && err > zigzag.surprise * max(state.resid, RESID_MIN);
+        state.resid = 0.9 * state.resid + 0.1 * err;
+    }
+    state.have_pred = false;
+
+    if state.growing {
+        // Dilute at the announced cycle, whether or not the OD has quite arrived ...
+        let switching = state.left == 0;
+        let runaway = value > high + RUNAWAY * zigzag.width;
+        // ... unless the reading cannot be explained, or the culture has run away.
+        if !switching && (surprising || runaway) {
+            zigzag.retractions += 1;
+            if value >= high { switching = true; } else { state.left = -1; }
+        }
+        if switching {
+            state.growing = false;
+            state.switched = state.readings;
+            state.left = -1;
+            zigzag.switches += 1;
+        } else if state.left > 0 {
+            state.left -= 1;
+        }
+    } else if value <= low {
+        // Back to growing once the culture has arrived. Nothing is announced: the doses
+        // have already stopped, so finding out a cycle late costs nothing.
         state.growing = true;
         state.switched = state.readings;
+        state.left = -1;
+        zigzag.switches += 1;
     }
 
-    // When will this phase end? The turbidostat's estimates say how fast the OD moves,
-    // so the answer is a number of cycles, and it is known before it happens.
-    state.left = cycles_left(value, low, high);
+    // When will the growth phase end? The cycle at which the turbidostat's forecast
+    // crosses the top of the band. A dilution phase gets no announcement at all.
+    if state.growing && state.left < 0 { state.left = cycles_to_high(fc, high); }
 
-    // This cycle's target, and the ones the coming cycles will see.
-    turbidostat.target = phase_target(state.growing, high, low);
+    // The set-point now, and the ones the coming cycles will see: while the growth phase
+    // has cycles left, the set-point that stops dosing; from the announced switch on,
+    // `low` to the end of the horizon.
+    turbidostat.target = if state.growing { high + ABOVE } else { low };
     let plan = "";
-    let growing = state.growing;
     let left = state.left;
     for k in 1..(zigzag.plan_cycles + 1) {
-        if left == 0 { growing = !growing; left = -1; } else if left > 0 { left -= 1; }
+        let growing = state.growing && left != 0;
+        if left > 0 { left -= 1; }
+        let tgt = if growing { high + ABOVE } else { low };
         if k > 1 { plan += ","; }
-        plan += `${(phase_target(growing, high, low) * 1000.0).round() / 1000.0}`;
+        plan += `${(tgt * 1000.0).round() / 1000.0}`;
     }
     turbidostat.od_plan = plan;
-}
 
-// How many cycles until the OD reaches the end of the band it is heading for: growing at
-// the estimated growth rate, diluting at the dose limit (the turbidostat knows its pump).
-fn cycles_left(value, low, high) {
-    if value <= 0.0 { return -1; }
-    let mu = max(turbidostat.growth_rate, 0.0) / 60.0;           // per minute
-    let cycle = max(chemostat.cycle, 0.01);
-    if state.growing {
-        if mu <= 1.0e-6 { return -1; }
-        return clamp(((high / value).ln() / (mu * cycle)).round().to_int(), 0, 1000);
+    // What the next reading should be: the turbidostat works that out once this script
+    // has written the set-points above, and the next reading compares itself with it.
+    // That comparison is what licenses holding to an announced switch.
+    if fc.len() > 1 {
+        state.pred_ln = fc[1].ln();
+        state.have_pred = true;
     }
-    let rate = turbidostat.dose_limit / cycle;                   // nominal ml/min
-    let drop = max(turbidostat.flow_factor, 0.01) * rate / max(turbidostat.volume, 0.01) - mu;
-    if drop <= 1.0e-6 { return -1; }
-    clamp(((value / low).ln() / (drop * cycle)).round().to_int(), 0, 1000)
 }
 
-// While growing, a target above every OD: no pumping. While diluting, the bottom of the
-// band, which the turbidostat reaches by itself (it knows its pump).
-fn phase_target(growing, high, low) {
-    if growing { high + ABOVE } else { low }
+// The cycle at which the forecast crosses the top of the band, counted from the reading
+// in hand. -1 if the forecast does not reach it: then nothing is announced yet, and the
+// phase ends reactively, as in legacy.
+fn cycles_to_high(fc, high) {
+    for j in 0..fc.len() {
+        if fc[j] >= high { return j; }
+    }
+    -1
 }

@@ -40,6 +40,13 @@ declare_variable("plan_cycles", #{ direction: "input", defaultvalue: 3, min: 0, 
 // Written by whoever sets the target ahead of time (the planning zigzag): the OD targets
 // of the coming cycles. The planner doses against them, so a dilution phase announced
 // before it starts reaches chemostat.pump1_plan, and from there the thermostat.
+// Where its own plan takes the culture: the OD predicted for each of the coming cycles
+// (comma-separated). Whoever sets the set-points reads it to see when the OD will reach a
+// threshold, instead of keeping a model of the culture of its own.
+declare_variable("od_forecast", #{ defaultvalue: "", record: true, label: "OD forecast", group: "Regulation",
+                        description: "the OD predicted for the coming cycles under the current plan (comma-separated)" });
+declare_variable("forecast_cycles", #{ direction: "input", defaultvalue: 12, min: 0, max: 60, label: "Forecast cycles", group: "Regulation",
+                        description: "how many cycles of predicted OD to publish in od_forecast (the rate plan itself is plan_cycles long)" });
 declare_variable("od_plan", #{ direction: "bidirectional", defaultvalue: "", label: "OD target plan", group: "Regulation",
                         description: "the OD targets expected in the cycles after this one (comma-separated; empty: the target stays)" });
 declare_variable("growth_rate", #{ defaultvalue: 0.0, unit: "1/h", record: true, label: "Growth rate (estimated)", group: "Regulation", plot: "Growth", precision: 3 });
@@ -135,16 +142,21 @@ fn handle_regulate(info) {
         }
     }
     let plan = [];
+    let ods = [];
     let l = x[0];
     let n = turbidostat.plan_cycles;
+    // The forecast runs further than the rate plan: whoever sets the set-points needs to
+    // see a threshold coming, which can be many cycles off.
+    let far = max(n, turbidostat.forecast_cycles);
     let r = rate;
-    for i in 0..n {
+    for i in 0..far {
         l += x[1] * chemostat.cycle / 60.0 - x[2] * r * chemostat.cycle / turbidostat.volume;
+        ods.push(l.exp());
         let tgt = if i < targets.len() { targets[i] } else if targets.len() > 0 { targets[targets.len() - 1] } else { turbidostat.target };
         let e = l - tgt.ln();
         r = clamp(x[1] * turbidostat.volume / (60.0 * x[2]) + e * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle),
                   0.0, turbidostat.dose_limit / chemostat.cycle);
-        plan.push(r);
+        if i < n { plan.push(r); }
     }
     state.plan = plan;
 
@@ -156,6 +168,12 @@ fn handle_regulate(info) {
         text += `${(plan[i] * 1000.0).round() / 1000.0}`;
     }
     chemostat.pump1_plan = text;
+    let fc = "";
+    for i in 0..ods.len() {
+        if i > 0 { fc += ","; }
+        fc += `${(ods[i] * 10000.0).round() / 10000.0}`;
+    }
+    turbidostat.od_forecast = fc;
 }
 
 fn start_filter(value) {

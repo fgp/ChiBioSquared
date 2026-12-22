@@ -64,26 +64,16 @@
 
 \begin{abstract}
 The legacy thermostat is a PI controller with a slow integral. Every train of medium
-doses cools the culture by about \SI{1}{\celsius}, and when the train ends it
-overshoots by about as much (device experiment of 2026-12-18). This report derives a
-replacement: an extended Kalman filter (EKF) on a model of vial, heater and medium,
-combined with a model-based control law. The filter learns four unknowns while it
-runs: the heat loss, the cooling per nominal millilitre of medium, the heater's
-efficiency, and the heater's lag. It needs neither the medium temperature nor the
-pump's true flow. Its only input besides the IR thermometer is the medium rate the
-chemostat sets. The design is compared with the legacy PI and with a PI controller
-that learns a gain on the medium rate. The comparison runs in a Python prototype over
-randomized plants and in the Rust simulator, which now models heater lag, cooling by
-medium and random pump delivery. In the simulator the new controller keeps the
-1-minute mean during dosing at an rms of \SIrange{0.2}{0.3}{\celsius}. The PI with a
-learned gain reaches \SIrange{0.3}{0.4}{\celsius}, and legacy \SIrange{0.7}{0.8}{\celsius}.
-It reaches a new set-point about twice as fast as legacy, with at most \SI{0.2}{\celsius} of overshoot, for any
-heater lag between \SI{10}{s} and \SI{90}{s}. A medium bottle that runs empty causes an
-overshoot of at most \SI{0.6}{\celsius}. A matched pair of filters (a ramp of the
-medium rate in the chemostat, its inverse with the learnt lag in the thermostat, and the
-pending medium in the turbidostat) roughly halves what remains during dosing, and cuts
-the temperature dips of zigzag dilutions from about \SI{2.8}{\celsius} to
-\SI{0.5}{\celsius} (section~\ref{sec:ramp}). Nothing has been run on the device yet.
+doses cools the culture by about \SI{1}{\celsius}, and when the train ends it overshoots
+by about as much (device experiment of 2026-12-18). This report compares four loops on
+the same simulated plant: the loop as it stands; the same PI with a learnt gain on the
+medium rate; an extended Kalman filter (EKF) that estimates that gain along with the heat
+loss, the heater's efficiency and the heater's lag; and a planned loop, in which a
+Kalman turbidostat publishes the doses it will ask for, a planning zigzag announces when
+it will switch, and the thermostat heats against both. Each is run at the legacy control
+period of \SI{30}{s} and at \SI{10}{s}. The report then asks how close the best of them
+comes to what the plant allows at all, and what the remaining distance is made of.
+Nothing has been run on the device.
 \end{abstract}
 
 \section{Plant model}
@@ -140,16 +130,20 @@ stationary $\sigma_d$ and correlation time \SI{2}{h}. The tests use $\sigma_j = 
 $\sigma_d = 0.25$ and IR noise \SI{0.12}{\celsius}. Housing warm-up is not modelled; it
 only shifts the heat loss slowly, and the filter tracks that.
 
-\section{Controllers}
+\section{The four loops}
+\label{sec:loops}
+All four share the plant above, the chemostat, the OD script and the turbidostat; they
+differ in the thermostat and, in the last one, in what the turbidostat and the zigzag
+tell it. The first is what the device runs today.
 
-\subsection{Legacy PI (baseline)}
+\subsection{As it stands: the legacy PI}
 Every $\Delta=\SI{30}{s}$, with $e = \Tr - T$: if $|e|<\SI{2}{\celsius}$ then
 $I \mathrel{+}= 0.015\,e$ and $P = 0.25\,e$, otherwise $P = 0.5\,e$ and $I$ is frozen.
 $I$ is reset on a set-point jump of more than \SI{2}{\celsius} and clamped to $[0,1]$;
 $u = \mathrm{clamp}(P+I)$. Legacy's feed-forward $2.5\,(T-T_{\mathrm{ext}})\,r$ needs
 $T_m$ and is dropped, since $T_{\mathrm{ext}}$ is the enclosure.
 
-\subsection{PI with a learned gain on the medium rate (baseline)}
+\subsection{The PI with a learnt gain on the medium rate}
 $u = P + I + G\,q$, where $q$ is the nominal medium rate of the current cycle
 (ml/min). The integral's increment $0.015\,e$ goes to $G$ while medium is dosed
 ($G \mathrel{+}= 0.015\,e/q$ for $q > \SI{0.05}{ml/min}$), and to $I$ otherwise.
@@ -157,7 +151,7 @@ At steady state $G\,q$ then carries the dosing's share of the duty. $G$ is relea
 slowly whenever $\kappa$ or $T_m$ change. Set-point handling is as in legacy
 (\path{crates/chibio-control/src/runtime/tests/thermostat_variants/pi_ff.rhai}).
 
-\subsection{Extended Kalman filter}
+\subsection{The Kalman thermostat}
 \label{sec:ekf}
 State $x = (T, h, d, g, \eta, s)$. $d$ is the heat loss at $T_{\mathrm{ref}} =
 \SI{37}{\celsius}$ in duty units, $\eta$ the heater's efficiency relative to the
@@ -230,82 +224,224 @@ the part of the last dose that the feed-forward will make up by the next one:
 $\Tp \mathrel{+}= g v (\tfrac12 - \phi)$, where $\phi$ is the fraction of the cycle
 elapsed since the dose. This puts the cycle's mean on the target rather than its peak.
 
-\subsection{Blind runs}
-Unchanged in effect from the current script. Without a usable reading the duty starts
-at the estimated $\uss$ and drops by 0.02 per run (to 0 within about 4 minutes at a
-typical $\uss$). The filter keeps predicting meanwhile.
+\subsection{The medium ramp, and the matched filter}
+\label{sec:ramp}
 
-\section{Robustness against the heater lag}
+Let the dosing side pass the requested rate $r$ through a known smoothing filter $S$, so
+that the dosed rate is $q = S r$. The heat reaching the vial is $L u$, where
+$L = 1/(1+\tau_h s)$ is the heater's lag. Heat that tracks the dosing needs
+\[
+  u \;\propto\; L^{-1} S\, r .
+\]
+$L^{-1}$ alone is a pure lead and needs the future. $L^{-1}S$ can be built as long as
+$S$ smooths at least as much as $L$ delays: the smoothing pays for the inversion. The
+chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
+\texttt{chemostat.pump1\_smoothing}, default 4; 1 is off, as in legacy):
+\[
+  q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
+\]
+It publishes $q_k$ (\texttt{pump1\_dosed}). Whoever sets the requests may publish the
+ones it expects next, $r_{k+1}, r_{k+2}, \dots$ (\texttt{pump1\_plan}, a comma-separated
+string, as controller variables hold no lists; a forecast, revised as rarely as
+possible; empty: the request stays). The chemostat does not use the plan. The
+thermostat keeps the requests it has seen, extends them with the plan (then the last
+request), and runs them through $S$ to get the coming doses $q_{k+1}, q_{k+2}, \dots$;
+It evaluates its medium feed-forward at the rate
+one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$. The two scripts
+do not share a clock: the thermostat runs twice per chemostat cycle (more at
+\SI{10}{s}), and the chemostat pumps once the culture has settled and been measured, not
+on a tick of its own. $q_{k+j}$ is therefore the dose of the cycle beginning at the last
+dose $t_d$, and the lead is counted from $t_d$ rather than from this tick: with
+\[
+  a = \frac{(t - t_d) + \tau_h}{60\,c}\ \text{cycles}\quad (c\ \text{the cycle in minutes}),
+  \qquad i = \lfloor a \rfloor,
+\]
+\[
+  q_{\mathrm{ahead}} = q_{k+i} + (a - i)(q_{k+i+1}-q_{k+i}),
+\]
+and the last planned rate beyond the plan. Dropping the $t - t_d$ term costs most of the
+lead: it is zero just after a dose and a full cycle just before the next, so the
+feed-forward would run on average half a cycle late --- \SI{30}{s} of a \SI{40}{s} lag.
+$\tau_h$ may exceed a cycle. The lag used is the one the filter has learnt, so a lag that
+is off by $\Delta\tau_h$ leaves about $\Delta\tau_h/(N c)$ of the bump.
 
-\paragraph{Linear margins.} The loop is broken at the plant input. The plant is
-discretised exactly with the \emph{true} lag. The controller is the steady-state filter
-plus the linearised law, built with the lag it \emph{believes}: either the prior
-\SI{40}{s} (before it has learnt anything) or the true lag (after learning). The
-margins are set mainly by the filter's bandwidth (crossover near
-\SI{5e-3}{rad/s}), not by $k$.
+\subsection{The turbidostat needs the matched filter too}
+The turbidostat's proportional term doses the volume that would bring the OD to the
+target within one cycle, $\ln(\mathrm{OD}/\mathrm{OD}^\ast)\,V$. With a ramp, that volume
+arrives over $N$ cycles, so the turbidostat keeps requesting what is already on its way.
+In the eight-reactor simulation (below) this made the OD swing between 0.37 and 0.57
+instead of 0.48--0.53, and the zigzag reactors over-dilute to OD 0.29. The chemostat
+therefore also publishes what it still owes of past requests,
+\[
+  P_k = c \sum_{j=0}^{N-1} r_{k-j}\,\frac{N-1-j}{N}\quad\text{(nominal ml, \texttt{pump1\_pending})},
+\]
+and the turbidostat regulates the OD those doses will leave,
+$\mathrm{OD}_{\mathrm{ahead}} = \mathrm{OD}\,e^{-P_k/V}$ (a Smith predictor in nominal
+volumes). The proportional term and the fast integral use $\mathrm{OD}_{\mathrm{ahead}}$.
+The slow integral stays on the measured OD: the prediction is only as good as the
+nominal flow, which is off by the factor $\kappa$, and the slow integral removes the
+bias this leaves. Without a ramp, $P_k = 0$ and the turbidostat is unchanged.
 
-\begin{center}
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{lcccccc}
-\toprule
-true $\tau_h$ (s) & 10 & 20 & 30 & 45 & 60 & 90\\
-\midrule
-EKF, believes \SI{40}{s}: phase margin (\si{\degree}) & 66.0 & 63.0 & 60.0 & 55.7 & 51.7 & 44.7\\
-\quad gain margin (dB) / min $|1+L|$ & 25.1/0.85 & 21.5/0.82 & 19.9/0.79 & 18.8/0.75 & 18.2/0.71 & 17.5/0.63\\
-EKF, lag learnt: phase margin (\si{\degree}) & 61.1 & 59.4 & 58.1 & 56.7 & 55.9 & 55.4\\
-\quad gain margin (dB) / min $|1+L|$ & 25.6/0.82 & 21.8/0.80 & 20.1/0.78 & 18.8/0.75 & 18.1/0.74 & 17.4/0.72\\
-legacy PI: phase margin (\si{\degree}) & 68.1 & 63.5 & 59.1 & 53.1 & 47.9 & 39.6\\
-\quad gain margin (dB) / min $|1+L|$ & 23.1/0.84 & 20.3/0.79 & 19.4/0.75 & 18.6/0.70 & 18.1/0.65 & 17.5/0.57\\
-\bottomrule
-\end{tabular}}
-\end{center}
+\subsection{The planned loop}
+\label{sec:planned}
+The three loops above only react: the thermostat learns of a dose when it is pumped, and
+of a zigzag's dilution phase when the OD has already crossed the band. The fourth tells
+it beforehand. Two scripts change, both prototypes beside the standard ones.
 
-Even before learning, the margins stay above \SI{44}{\degree} and \SI{17}{dB} over the
-whole range. Once the lag is learnt they stay above \SI{55}{\degree}. Legacy drops to
-\SI{40}{\degree} at \SI{90}{s}.
 
-\paragraph{Large-signal effect.} Linear margins miss the main failure of a fixed-lag
-design. During a set-point approach at full duty the stored heat
-$a\tau_h(h-\uss)$ is misjudged by $a\,\Delta\tau_h\,(1-\uss)$, about
-\SI{0.8}{\celsius} for a lag that is off by \SI{30}{s}. With the lag fixed at
-\SI{30}{s}, a reactor with a \SI{60}{s} lag overshoots a cold start by
-\SI{1}{\celsius}, and one with \SI{90}{s} by \SI{1.75}{\celsius}. Learning $\eta$ alone
-makes this worse, because the filter attributes the lag error to the efficiency.
-With $\tau_h$ in the state, the filter learns it during the first ramp (estimates
-14, 39 and \SI{89}{s} for true 10, 40 and \SI{90}{s} in the simulator). The overshoot
-is then at most \SI{0.2}{\celsius} for every lag. A lag that changes in operation
-(vial re-inserted, $30\to\SI{75}{s}$ during dosing) is relearnt within about an hour
-(Fig.~\ref{fig:lagstep}).
+The prototype (\texttt{kf\_turbidostat.rhai}) keeps, per cycle,
+\[
+  l = \ln \mathrm{OD}, \qquad \mu\ \text{(growth rate, 1/h)}, \qquad
+  \kappa\ \text{(ml really delivered per nominal ml)},
+\]
+with
+\[
+  l \;\to\; l + \mu\,\Delta t/3600 - \kappa\,v/V, \qquad \mu,\kappa:\ \text{random walks},
+\]
+where $v$ is the nominal volume dosed and $V$ the culture volume. A reading of the OD
+updates all three (an extended Kalman filter, as in section~\ref{sec:ekf}): the growth
+between doses identifies $\mu$, the drop at a dose identifies $\kappa$. Neither is known
+to legacy's PI controller, which only reacts.
 
-\section{Simulation results}
+With the culture known, the rate that holds the OD is $r^\ast = \mu V/(60\kappa)$
+nominal ml/min; the controller asks for $r^\ast$ plus what brings the OD back to the
+target over \texttt{horizon} cycles, and publishes the rates it expects to ask for in
+the next \texttt{plan\_cycles} cycles.
 
-\subsection{Python prototype, randomized plants}
-Eight random plants: $\tau_h \sim U(10,90)$ s, $K\sim U(60,80)$,
-$\tau\sim U(1900,2500)$ s, $T_a\sim U(21,28)$ \si{\celsius}. Pump scatter 0.15 and
-drift 0.25; IR noise \SI{0.12}{\celsius} with 2\,\% spikes of \SI{0.6}{\celsius}. The
-mean over the plants is shown, and the worst case in brackets. Deviations of the
-1-minute mean are in \si{\celsius}; rms is of the samples every \SI{30}{s}, so it
-includes the per-dose sawtooth.
+
+\paragraph{The planning zigzag} (\texttt{kf\_zigzag.rhai}) predicts, from those same
+estimates, how many cycles the current phase has left, and publishes the targets the
+coming cycles will see (\texttt{turbidostat.od\_plan}). The Kalman turbidostat plans its
+doses against them, so a dilution phase reaches \texttt{pump1\_plan}, and from there the
+thermostat, before its first dose.
+
+Announcing is only worth something if it is kept: a switch announced for cycle $k$ and
+then moved takes the lead away again. The announcement therefore also carries a
+prediction of the OD itself, which makes ``the culture is not where we said'' a
+measurable claim. Writing $\hat l_k$ for the predicted $\ln \mathrm{OD}$ of the next
+reading and $l_k$ for the reading, the script keeps the scale of its own prediction
+errors,
+\[
+  \sigma \;\leftarrow\; 0.9\,\sigma + 0.1\,|l_k - \hat l_k| ,
+\]
+and drops the announced switch only when
+\[
+  |l_k - \hat l_k| \;>\; \texttt{surprise} \cdot \max(\sigma, \sigma_{\min}),
+  \qquad \texttt{surprise} = 4,\ \sigma_{\min} = 0.02 .
+\]
+Otherwise the switch happens at the announced cycle whether or not the OD has arrived:
+reaching the threshold a cycle early, or not quite reaching it, changes nothing. A growth
+estimate that is a little off moves a switch by a cycle and retracts nothing; one that is
+wrong enough to matter shows up as a surprise within a cycle or two, and the plan is
+recomputed from where the culture actually is. $\sigma$ is learnt rather than set so that
+the test follows the culture and the sensor: a quiet culture makes the test strict, a
+noisy one lenient. A wide guard (two widths outside the band) switches regardless, for
+the hardware's sake; on a working plan it never fires.
+
+\section{Results}
+\label{sec:results}
+\subsection{The four loops compared}
+\label{sec:fourway}
+The whole loop in the simulator: OD script, chemostat, turbidostat, thermostat, and in
+the zigzag rows a zigzag. A culture doubling in \SI{20}{min}, the device-like pump
+($\kappa = 0.26$, scatter and drift), medium at \SI{29}{\celsius}, IR noise
+\SI{0.12}{\celsius}, heater lag \SI{40}{s}, chemostat cycle \SI{1}{min}, ramp $N = 4$.
+Three seeds of \SI{4}{h} each, measured from the second hour on; 1-minute means of the
+temperature, in \si{\celsius}. ``Per train'' is the worst deviation of a single dose
+train (a run of minutes with dosing, plus the two after it), averaged over trains: loops
+that dose at different rates are comparable on that but not on the whole-run figures.
 
 \begin{center}\small
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{lcccccc}
+\begin{tabular}{llcccccc}
 \toprule
-& \multicolumn{2}{c}{cold start 25$\to$\SI{37}{\celsius}} & \multicolumn{2}{c}{step 30$\to$\SI{37}{\celsius}} & turbidostat-like & trains 12/12 min\\
-& settle (s) & overshoot & settle (s) & overshoot & rms & rms\\
+& & \multicolumn{3}{c}{steady} & \multicolumn{3}{c}{zigzag}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+period & loop & rms & worst & per train & rms & worst & per train\\
 \midrule
-legacy PI & 1080 (1290) & 0.28 (0.60) & 783 (1110) & 0.22 (0.50) & 0.32 (0.48) & 0.69 (0.89)\\
-PI + learned gain & 1080 (1290) & 0.28 (0.60) & 783 (1110) & 0.22 (0.50) & 0.20 (0.31) & 0.41 (0.57)\\
-KF, lag fixed \SI{30}{s} & 986 (1290) & 0.54 (1.32) & 584 (963) & 0.51 (0.99) & 0.16 (0.24) & 0.32 (0.43)\\
-EKF $+\eta$, lag fixed & 1040 (1440) & 0.67 (1.48) & 670 (1170) & 0.56 (1.15) & 0.16 (0.22) & 0.32 (0.45)\\
-\textbf{EKF $+\eta+\tau_h$} & \textbf{547 (603)} & \textbf{0.13 (0.19)} & \textbf{378 (453)} & \textbf{0.10 (0.15)} & \textbf{0.14 (0.20)} & \textbf{0.29 (0.38)}\\
+\SI{30}{s} & as it stands (PI)      & 0.085 & 0.29 & 0.22 & 0.218 & 0.55 & 0.47\\
+           & PI, learnt medium gain & 0.082 & 0.32 & 0.24 & 0.116 & 0.47 & 0.31\\
+           & Kalman thermostat      & 0.088 & 0.26 & 0.23 & 0.087 & 0.34 & \textbf{0.21}\\
+           & planned loop           & 0.085 & 0.25 & 0.24 & 0.105 & 0.35 & 0.22\\
+\midrule
+\SI{10}{s} & as it stands (PI)      & 0.063 & 0.20 & 0.19 & 0.199 & 0.52 & 0.48\\
+           & PI, learnt medium gain & 0.056 & 0.20 & 0.17 & 0.092 & 0.36 & 0.23\\
+           & Kalman thermostat      & 0.065 & 0.23 & 0.17 & 0.064 & 0.21 & 0.15\\
+           & planned loop           & 0.062 & 0.23 & 0.19 & 0.069 & 0.27 & \textbf{0.13}\\
 \bottomrule
-\end{tabular}}
+\end{tabular}
 \end{center}
-Settling means staying within \SI{0.3}{\celsius} for \SI{10}{min}. The minimum time
-at full duty is about \SI{420}{s} for 25$\to$\SI{37}{\celsius}.
 
-\subsection{Rust simulator}
+\emph{In steady operation all four are the same.} The turbidostat doses a little every
+minute, the dose steps are small, and every controller handles them; the differences are
+within the seed noise. What the planned loop buys there is on the OD, not the
+temperature: it holds the OD in 0.47--0.52 where the others wander over 0.45--0.62.
+
+\emph{The zigzag is where the thermostats separate.} Its dilution phases dose several
+times harder, and the loop as it stands loses a factor of two to three: rms
+\SI{0.218}{\celsius} against \SI{0.087}{\celsius}, per train \SI{0.47}{\celsius} against
+\SI{0.21}{\celsius}. Most of that gap is closed by the learnt medium gain alone
+(\SI{0.31}{\celsius} per train): knowing roughly how much a millilitre cools is worth
+more than anything else in this report. The Kalman thermostat then adds a further third,
+and at \SI{30}{s} the planned loop adds nothing on top of it.
+
+\emph{Looking three times more often is worth about as much as the filter.} Every loop
+improves by a quarter to a third from \SI{30}{s} to \SI{10}{s}, and the two effects
+compose: the best figure in the table, \SI{0.13}{\celsius} per train, is the planned loop
+at \SI{10}{s}. The planned loop is the only one that improves on the plain Kalman
+thermostat at \SI{10}{s} and not at \SI{30}{s}, which is consistent with what
+section~\ref{sec:lookahead} finds about the lookahead: the plan is read one heater lag
+ahead, and at \SI{30}{s} the controller cannot act on it finely enough to use what it
+sees.
+
+\paragraph{The zigzags are not the same zigzags.} The whole-run rms hides a structural
+difference, which is why the per-train column is there:
+
+\begin{center}\small
+\begin{tabular}{llccccc}
+\toprule
+zigzag & thermostat & dilution (min) & growth (min) & growth share & trains & retracted\\
+\midrule
+legacy   & PI (\SI{30}{s})      & 35.2 & 9.0 & 20\,\% & 10 & ---\\
+legacy   & PI + gain            & 36.4 & 8.9 & 20\,\% & 11 & ---\\
+legacy   & Kalman (\SI{30}{s})  & 37.2 & 8.8 & 19\,\% & 11 & ---\\
+legacy   & Kalman (\SI{10}{s})  & 43.0 & 9.0 & 17\,\% & 10 & ---\\
+planning & Kalman (\SI{30}{s})  & \textbf{9.0} & 7.1 & \textbf{44\,\%} & 24 & 0\\
+planning & Kalman (\SI{10}{s})  & \textbf{7.8} & 7.0 & \textbf{47\,\%} & 28 & 0\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The phase lengths are taken from the set-point the zigzag gives the turbidostat (above
+the band: growing), not from whether the pump ran in a given minute.
+
+\emph{A legacy dilution takes \SIrange{35}{46}{min}; the planned loop's takes
+\SIrange{8}{9}{min}.} The band is only $\pm 0.04$ wide, so at this growth rate a
+dilution that doses at the pump's limit is over in about five minutes. The legacy
+turbidostat does not: its proportional term shrinks with the error, so it approaches the
+bottom of the band asymptotically and the phase ends only when a reading finally falls
+through it. The Kalman turbidostat corrects over a fixed horizon instead --- it knows
+$\kappa$, so it can work out the dose that arrives at the set-point rather than feeling
+its way --- and it gets there in a few cycles. The thermostat makes no difference to
+this: all four legacy-zigzag rows sit at \SIrange{35}{46}{min}, as they should, since the
+thermostat does not touch the medium.
+
+The consequence is that the zigzag's purpose is served four times better: the growth
+phase, which is the only part that identifies the growth rate, is 44--47\,\% of the run
+instead of 17--20\,\%. The cost is that the loop dilutes two and a half times as often
+(24--28 trains against 10--11), which is the whole of the planned loop's worse whole-run
+rms at \SI{30}{s}: per train it matches the plain Kalman thermostat (0.22 against 0.21)
+and at \SI{10}{s} beats it (0.13 against 0.15).
+
+\paragraph{Retractions.} The planning zigzag retracted \emph{no} announced switch in any
+of the runs above, at either period. The test is strict by construction --- a reading must
+miss the turbidostat's forecast by more than \SI{0.05}{OD} \emph{and} by more than four
+times the scale of the script's own recent errors, the scale being learnt from those
+errors --- and the forecast is never that
+wrong in a culture that is merely growing. The cost of a retraction therefore could not
+be measured here; it would have to be provoked (a bottle running empty, a step in the
+growth rate) to put a number on it.
+
+\subsection{Scenario by scenario}
 These runs use the scripts themselves: \path{scripts/std/thermostat.rhai} (new) and
 the two baselines in \path{crates/chibio-control/src/runtime/tests/thermostat_variants/}.
 Each runs with \texttt{chemostat.rhai} on the full stack (runtime, adapters,
@@ -376,65 +512,7 @@ bottle is no design goal; the overshoot only has to stay harmless.}
 \end{figure}
 
 
-\section{Matched smoothing of the medium}
-\label{sec:ramp}
-
-\subsection{Why the remaining bumps}
-What the controller above leaves are bumps at the start and end of each train. The
-first dose of a train cools the vial at once, while any heat sent in response reaches
-it only after the heater's lag. At the end of a train the heater holds about
-$a\tau_h\,\Delta u \approx \SI{0.9}{K}$ of stored heat, which flows into the vial after the
-duty has dropped to 0, with no dose left to cancel it. No feedback can avoid either
-bump without knowing what the dosing will do.
-
-\subsection{Matched filters}
-Let the dosing side pass the requested rate $r$ through a known smoothing filter $S$, so
-that the dosed rate is $q = S r$. The heat reaching the vial is $L u$, where
-$L = 1/(1+\tau_h s)$ is the heater's lag. Heat that tracks the dosing needs
-\[
-  u \;\propto\; L^{-1} S\, r .
-\]
-$L^{-1}$ alone is a pure lead and needs the future. $L^{-1}S$ can be built as long as
-$S$ smooths at least as much as $L$ delays: the smoothing pays for the inversion. The
-chemostat implements $S$ as a moving average over $N$ cycles (an FIR filter;
-\texttt{chemostat.pump1\_smoothing}, default 4; 1 is off, as in legacy):
-\[
-  q_k = \frac1N \sum_{j=0}^{N-1} r_{k-j}.
-\]
-It publishes $q_k$ (\texttt{pump1\_dosed}). Whoever sets the requests may publish the
-ones it expects next, $r_{k+1}, r_{k+2}, \dots$ (\texttt{pump1\_plan}, a comma-separated
-string, as controller variables hold no lists; a forecast, revised as rarely as
-possible; empty: the request stays). The chemostat does not use the plan. The
-thermostat keeps the requests it has seen, extends them with the plan (then the last
-request), and runs them through $S$ to get the coming doses $q_{k+1}, q_{k+2}, \dots$;
-It evaluates its medium feed-forward at the rate
-one learnt lag ahead, which for the piecewise-linear ramp is $L^{-1}$: with
-$a = \tau_h/(60\,c)$ cycles ($c$ the cycle in minutes) and $i = \lfloor a \rfloor$,
-\[
-  q_{\mathrm{ahead}} = q_{k+i} + (a - i)(q_{k+i+1}-q_{k+i}),
-\]
-and the last planned rate beyond the plan. $\tau_h$ may exceed a cycle. The lag used
-is the one the filter has learnt, so a lag that is off by $\Delta\tau_h$ leaves about
-$\Delta\tau_h/(N c)$ of the bump.
-
-\subsection{The turbidostat needs the matched filter too}
-The turbidostat's proportional term doses the volume that would bring the OD to the
-target within one cycle, $\ln(\mathrm{OD}/\mathrm{OD}^\ast)\,V$. With a ramp, that volume
-arrives over $N$ cycles, so the turbidostat keeps requesting what is already on its way.
-In the eight-reactor simulation (below) this made the OD swing between 0.37 and 0.57
-instead of 0.48--0.53, and the zigzag reactors over-dilute to OD 0.29. The chemostat
-therefore also publishes what it still owes of past requests,
-\[
-  P_k = c \sum_{j=0}^{N-1} r_{k-j}\,\frac{N-1-j}{N}\quad\text{(nominal ml, \texttt{pump1\_pending})},
-\]
-and the turbidostat regulates the OD those doses will leave,
-$\mathrm{OD}_{\mathrm{ahead}} = \mathrm{OD}\,e^{-P_k/V}$ (a Smith predictor in nominal
-volumes). The proportional term and the fast integral use $\mathrm{OD}_{\mathrm{ahead}}$.
-The slow integral stays on the measured OD: the prediction is only as good as the
-nominal flow, which is off by the factor $\kappa$, and the slow integral removes the
-bias this leaves. Without a ramp, $P_k = 0$ and the turbidostat is unchanged.
-
-\subsection{Results}
+\subsection{What the ramp is worth}
 Thermostat alone, with the dosing schedules of the previous section (requested rates,
 heater lag \SI{40}{s}). Values are 1-minute mean deviations in \si{\celsius}, from the
 second train on.
@@ -481,56 +559,6 @@ cool the vial six times less, and the turbidostat reactors are unchanged. The zi
 take a little longer, because their dilution now ramps in, and the growth estimate after
 3 h is 2.3/h instead of 2.6/h (true 2.8/h; it starts at 2.0 and converges per zigzag).
 
-\subsection{No delay before the ramp}
-We also tried starting each request $k$ cycles late (the first $k$ FIR coefficients
-0), so that the thermostat learns of a train before its first dose. Ramp $N = 4$, worst
-1-minute mean: trains with a heater lag of \SI{85}{s} 0.48 (no delay) and
-\SI{0.39}{\celsius} ($k = 1$); for the scenarios with a lag of 30--\SI{75}{s} it made no
-clear difference (trains rms 0.12 for $k = 0, 1, 2$; turbidostat-like 0.13, 0.13, 0.15).
-With the ramp, what remains is mostly the per-dose sawtooth, pump scatter and the
-learning of $g$, which no delay changes. A delay also postpones every dilution, which
-lets the OD overshoot with fast growth: with a doubling time of \SI{20}{min} about
-$e^{\ln 2 \cdot 3/20} - 1 \approx 11\,\%$ in 3 minutes. A turbidostat that plans ahead
-gives the thermostat the same lead through \texttt{pump1\_plan} without that cost, so
-the delay was dropped. Announcing the next two requests in \texttt{pump1\_plan} gives
-the same result as the delay (lag \SI{85}{s}: worst 1-minute mean 0.48 $\to$
-\SI{0.39}{\celsius}, rms 0.12 either way).
-
-\begin{figure}[p]
-\centering
-\rampfig{trains}{50}{300}{35.5}{38.5}{Medium trains, without and with the ramp}\\[0.5em]
-\rampfig{turbidostat}{50}{600}{34.5}{39}{Turbidostat-like dosing, without and with the ramp}
-\caption{The Kalman thermostat with the dosing as requested (blue) and with the
-chemostat's 4-cycle ramp (red). The lower panels show the dosed rate.}
-\end{figure}
-\clearpage
-\section{A planning turbidostat, and the limit of the loop}
-\label{sec:planning}
-The ramp lets the thermostat see a change of the medium rate coming. It cannot help
-with what it does not know: when the turbidostat will ask for a change at all. A
-turbidostat that estimates the culture instead of reacting to it can say so in advance,
-which is what \texttt{pump1\_plan} is for.
-
-\subsection{The controller}
-The prototype (\texttt{kf\_turbidostat.rhai}) keeps, per cycle,
-\[
-  l = \ln \mathrm{OD}, \qquad \mu\ \text{(growth rate, 1/h)}, \qquad
-  \kappa\ \text{(ml really delivered per nominal ml)},
-\]
-with
-\[
-  l \;\to\; l + \mu\,\Delta t/3600 - \kappa\,v/V, \qquad \mu,\kappa:\ \text{random walks},
-\]
-where $v$ is the nominal volume dosed and $V$ the culture volume. A reading of the OD
-updates all three (an extended Kalman filter, as in section~\ref{sec:ekf}): the growth
-between doses identifies $\mu$, the drop at a dose identifies $\kappa$. Neither is known
-to legacy's PI controller, which only reacts.
-
-With the culture known, the rate that holds the OD is $r^\ast = \mu V/(60\kappa)$
-nominal ml/min; the controller asks for $r^\ast$ plus what brings the OD back to the
-target over \texttt{horizon} cycles, and publishes the rates it expects to ask for in
-the next \texttt{plan\_cycles} cycles.
-
 \subsection{How much does a lookahead of $k$ cycles buy?}
 \label{sec:lookahead}
 The lookahead is \texttt{plan\_cycles}: the turbidostat publishes the doses of the next
@@ -569,6 +597,13 @@ heater lag ahead, so it can use at most $\lceil \tau_h / c \rceil$ cycles of it 
 for a \SI{40}{s} lag and a \SI{1}{min} cycle. A lag of \SI{85}{s} would use two. Buying
 more lookahead than that is buying information the controller never reads.
 
+These figures were measured with the legacy zigzag and before the lead was corrected to
+count from the last dose (section~\ref{sec:ramp}); the conclusion that $k$ beyond
+$\lceil \tau_h/c \rceil$ buys nothing follows from the control law rather than from the
+measurement, and section~\ref{sec:fourway} bears it out: the planned loop improves on the
+plain Kalman thermostat at \SI{10}{s}, where the controller can act on what the plan
+tells it, and not at \SI{30}{s}.
+
 \subsection{Is the point-sample the right strategy for a given $k$?}
 Using the plan at one point is not obviously the best use of it, so the obvious
 candidate for a better strategy is one that spends the extra cycles pre-charging the
@@ -585,6 +620,8 @@ and well-behaved at a step, where the derivative form is not. With a first-order
 and no saturation, there is nothing in the plan beyond that one point for the controller
 to exploit. A strategy that used more of it would have to model something this plant
 does not have.
+
+\section{The limit of the loop}
 
 \subsection{How far from the physically ideal controller}
 \label{sec:ideal}
@@ -671,41 +708,49 @@ I2C traffic for a third of the rms and no better worst case is a poor trade, so 
 period stays at legacy's \SI{30}{s}; \SI{15}{s} would be the one to try if the average
 mattered more than the bus.
 
-\subsection{What the zigzag costs the temperature}
-\label{sec:zigzag}
-The zigzag's swings are dilution bursts, and bursts are what costs temperature, because
-they make the doses --- and so the step each one causes --- several times larger than a
-steady turbidostat's. Three seeds of \SI{4}{h}:
+\section{Robustness}
 
-\begin{center}\small
-\begin{tabular}{lccc}
+\subsection{A changed heater lag}
+
+\paragraph{Linear margins.} The loop is broken at the plant input. The plant is
+discretised exactly with the \emph{true} lag. The controller is the steady-state filter
+plus the linearised law, built with the lag it \emph{believes}: either the prior
+\SI{40}{s} (before it has learnt anything) or the true lag (after learning). The
+margins are set mainly by the filter's bandwidth (crossover near
+\SI{5e-3}{rad/s}), not by $k$.
+
+\begin{center}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccc}
 \toprule
-loop & OD range & $T$ rms & $T$ worst\\
+true $\tau_h$ (s) & 10 & 20 & 30 & 45 & 60 & 90\\
 \midrule
-legacy turbidostat + zigzag & 0.44--0.58 & 0.092 & 0.34\\
-Kalman turbidostat + zigzag & 0.43--0.58 & 0.102 & 0.36\\
-Kalman turbidostat, no zigzag & 0.47--0.52 & 0.085 & 0.25\\
+EKF, believes \SI{40}{s}: phase margin (\si{\degree}) & 66.0 & 63.0 & 60.0 & 55.7 & 51.7 & 44.7\\
+\quad gain margin (dB) / min $|1+L|$ & 25.1/0.85 & 21.5/0.82 & 19.9/0.79 & 18.8/0.75 & 18.2/0.71 & 17.5/0.63\\
+EKF, lag learnt: phase margin (\si{\degree}) & 61.1 & 59.4 & 58.1 & 56.7 & 55.9 & 55.4\\
+\quad gain margin (dB) / min $|1+L|$ & 25.6/0.82 & 21.8/0.80 & 20.1/0.78 & 18.8/0.75 & 18.1/0.74 & 17.4/0.72\\
+legacy PI: phase margin (\si{\degree}) & 68.1 & 63.5 & 59.1 & 53.1 & 47.9 & 39.6\\
+\quad gain margin (dB) / min $|1+L|$ & 23.1/0.84 & 20.3/0.79 & 19.4/0.75 & 18.6/0.70 & 18.1/0.65 & 17.5/0.57\\
 \bottomrule
-\end{tabular}
+\end{tabular}}
 \end{center}
 
-So a zigzag costs about \SI{0.09}{\celsius} of worst-case 1-minute mean, and the
-planning turbidostat does not recover it: its plan forecasts what it will \emph{request},
-and with a legacy zigzag the switch is a decision the turbidostat learns of only once the
-OD has crossed the band. The planning zigzag (\texttt{kf\_zigzag.rhai}) closes that gap:
-it keeps legacy's phases, switched by the OD crossing, but publishes in
-\texttt{turbidostat.od\_plan} the targets the coming cycles will see, predicted from the
-turbidostat's own estimates. That is what makes the $k = 1$ gain in
-section~\ref{sec:lookahead} possible at all.
+Even before learning, the margins stay above \SI{44}{\degree} and \SI{17}{dB} over the
+whole range. Once the lag is learnt they stay above \SI{55}{\degree}. Legacy drops to
+\SI{40}{\degree} at \SI{90}{s}.
 
-The filter is otherwise robust to what breaks estimators: a \SI{10}{min} burst of bad OD
-readings moves the OD by \SI{0.005}{OD} more than an undisturbed run and raises the
-largest dose from 2.8 to \SI{3.5}{\milli\litre\per\minute} (it does not dump medium on
-an artefact), and a pump that suddenly weakens by a third is compensated within the hour
-with the OD held throughout. Its growth figure, though, is only as good as the last
-growth phase: halve the true rate mid-run and it reports one \SI{0.44}{\per\hour} too
-high, absorbing the change into the pump's strength, while holding the OD to
-\SI{0.010}{OD}.
+\paragraph{Large-signal effect.} Linear margins miss the main failure of a fixed-lag
+design. During a set-point approach at full duty the stored heat
+$a\tau_h(h-\uss)$ is misjudged by $a\,\Delta\tau_h\,(1-\uss)$, about
+\SI{0.8}{\celsius} for a lag that is off by \SI{30}{s}. With the lag fixed at
+\SI{30}{s}, a reactor with a \SI{60}{s} lag overshoots a cold start by
+\SI{1}{\celsius}, and one with \SI{90}{s} by \SI{1.75}{\celsius}. Learning $\eta$ alone
+makes this worse, because the filter attributes the lag error to the efficiency.
+With $\tau_h$ in the state, the filter learns it during the first ramp (estimates
+14, 39 and \SI{89}{s} for true 10, 40 and \SI{90}{s} in the simulator). The overshoot
+is then at most \SI{0.2}{\celsius} for every lag. A lag that changes in operation
+(vial re-inserted, $30\to\SI{75}{s}$ during dosing) is relearnt within about an hour
+(Fig.~\ref{fig:lagstep}).
 
 \subsection{Randomized plants}
 Each run draws its own heater lag (10--\SI{90}{s}), pump flow (0.8--\SI{2.0}{\milli\
@@ -731,23 +776,10 @@ No plant diverges, and the spread is narrow: the loop behaves the same from a
 plants that do worst are the fast-growing ones with cold medium, as the ablation
 predicts, since both enlarge the per-dose step.
 
-\subsection{Open questions}
-\begin{itemize}
-\item The planning turbidostat replaces legacy's \texttt{RegulateOD}, a larger departure
-  than the ramp, and is so far a prototype beside the standard script, not a
-  replacement for it.
-\item The zigzag should state its intent (an \texttt{od\_plan} of the targets it will
-  ask for) rather than lie about the target, so that the thermostat can heat into each
-  dilution phase, and should trade a small, bounded excursion past its bounds against
-  revising a plan. Not implemented. How often it must run is an experimental question:
-  between zigzags the growth figure is only as good as the pump's assumed strength
-  (section~\ref{sec:zigzag}).
-\item The turbidostat could report how much to trust its growth figure (the filter's own
-  variance for $\mu$ grows between excitations), so that a stale number does not look
-  like a fresh one.
-\item Robustness of the OD filter against artefacts (bubbles, a stirring change) and
-  against a growth rate that changes abruptly (lag phase, diauxie) is untested.
-\end{itemize}
+\subsection{Blind runs}
+Unchanged in effect from the current script. Without a usable reading the duty starts
+at the estimated $\uss$ and drops by 0.02 per run (to 0 within about 4 minutes at a
+typical $\uss$). The filter keeps predicting meanwhile.
 
 \section{Implementation and deviations}
 \begin{itemize}

@@ -342,14 +342,19 @@ fn update(ir) {
 // The control law
 // ---------------------------------------------------------------------------
 
-// The nominal medium rate (ml/min) of the current chemostat cycle, 0 if it is over.
 // The medium rate (nominal ml/min) one heater lag ahead: the heat sent now arrives then.
 // The doses of the next cycles are known from the requests so far, the plan of whoever
 // sets them, and the chemostat's ramp (`handle_pumping`); between the doses the rate is
 // interpolated, after them it stays at the last one.
+//
+// `seq[j]` is the dose of the cycle starting at `dose_t + j * cycle`, so the lead counts
+// from the last dose, not from this tick: the thermostat ticks twice a chemostat cycle,
+// and the chemostat pumps when the culture has settled and been measured, not on a tick.
+// Counting from the tick would make the lead short by the time since the dose -- half a
+// cycle on average, most of the heater's lag.
 fn medium_rate() {
     if now() - state.dose_t > DOSE_TIMEOUT * 60.0 * state.dose_cycle { return 0.0; }
-    let ahead = persist.x[5].exp() / (60.0 * state.dose_cycle);   // in cycles
+    let ahead = (now() - state.dose_t + persist.x[5].exp()) / (60.0 * state.dose_cycle);
     let seq = [state.dose_v] + state.plan_v;
     let i = min(ahead.floor().to_int(), seq.len() - 1);
     let w = if i + 1 < seq.len() { seq[i] + (ahead - i) * (seq[i + 1] - seq[i]) } else { seq[i] };
