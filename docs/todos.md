@@ -144,7 +144,7 @@ resume need an order. (User, 2026-12-18.)
 `add_script` adds a script to a running reactor (design.md 7.4); there is
 no removal: a script once added stays, and can only be switched off. A
 `remove_script` would take only an inactive script, drop its controller variables and
-its `run/config` key. Not wanted for now (user, 2026-12-18). Also left
+its entry in the manager's `members.scripts`. Not wanted for now (user, 2026-12-18). Also left
 out: adding a library script that was added after the experiment was
 created (the manager would copy the new file into the experiment's
 `scripts/`).
@@ -158,6 +158,28 @@ completions, one-shots run) to the data stream as `event` records, so
 they show in the log and the live view. (User, 2026-12-16.)
 
 ## Web UI and web service
+
+### Web UI: adapt to the per-owner data stream
+`web/app/` is not adapted to the per-owner data stream yet (design.md
+6.10). To change, all from backend state:
+* "joined" and the join error: from the manager's `manager/join/<device>`
+  key (`experiment`, `join_error`), not `run/experiment`, `run/joined`,
+  `run/config` or `status/join_error`, which are gone
+  (`web/app/store.js:115`: every reactor shows as not joined);
+* null values: a key whose value is null stays, with its metadata (a gap
+  in the history, "no value" in the overview), not deleted;
+* clears: a `StateItem` with `full: true` is the device's whole state,
+  replacing, not merged (`crates/chibio-api/src/watch.rs`);
+* history order (review G7): experiment time is not monotonic in `seq`;
+  insert live rows in `t_exp` order (ties by `seq`), fill forward in that
+  order; the device's time is the highest `t_exp` seen;
+* alerts: `status/alerts` is computed from state (heater lock, pause),
+  script errors are in the script's status; `status/stalled/<script>`
+  exists only while a script is wedged; `run/active/<script>` is false
+  when a script is off;
+* switching a script on while the run is paused is refused (resume
+  instead): show the API's error.
+(docs/datasink.md 8; user, 2026-12-22.)
 
 ### Web UI: event log view
 The web UI has no events tab: the UI holds no business logic and does not
@@ -270,57 +292,19 @@ fail. Two guards do not fit the 32-requests-in-flight limit as it stands.
 When a stack process dies (a crash, a kill by the 1 s real-time limit, a
 wedge restart), the supervisor logs the cause only to the journal
 (`chibiosq.service`). The experiment DB shows a restarted reactor only
-indirectly, by its next `joined` event and maybe `records_lost`, without the
-cause. The supervisor could also send a system event to the datalogger
+indirectly, by its next `joined` event, without the cause. The supervisor could also send a system event to the datalogger
 ("reactor M3 killed: exceeded the real-time limit", "HAL exited: signal 9,
 respawning"), for every death of a stack process, so the experiment's own
 record explains the gap.
 
-### A resume records every variable's declared default before the stored value
-
-On the resume of an open experiment, a variable's declared default reaches
-the datalogger before the stored value is restored, so the history of every
-recorded variable gains one spurious sample at the restart. Seen on M0 in
-the 2026-12-18 run when the stack was upgraded under it (2026-12-19 17:45):
-the history bucket at `t_exp` 96617.2 holds two `od.value` samples, 0.0 and
-4.4967, so its mean plots as 2.2484 — a dip to half, in `od.raw`
-(0 and 216.0) and `od.zero` (0 and 20305.2) alike. No measurement dipped:
-the readings either side are 4.4967 and 4.4926. Nothing acted on the zero
-here (the turbidostat was inactive on that reactor, and an OD below the band
-means grow, not dilute), but a controller that reads a variable on the cycle
-of the restart would see the default rather than the stored value, which is
-the part worth fixing. Only M0 of the four showed it, the last reactor to
-rejoin, which fits the earlier writes falling before the datalogger was
-listening — not confirmed. Restore the stored state before the recorder
-sees the script's variables, or suppress the write of a default that a
-stored value is about to replace.
-
-### A send lost on one connection is not re-sent by any other
-
-`DataSink` keeps one keyed `View` but one data-stream connection per thread.
-`View::update` (`crates/chibio-cq/src/keyed.rs:158`) folds the new values in
-and returns only what changed, and `DataSink::send` updates the view *before*
-it sends. So when a send comes back `Sent::Lost` (EAGAIN) or
-`Sent::NotConnected` (`crates/chibio-cq/src/services/datalogger.rs:316-335`),
-the entries are gone while the view already holds them: no other thread will
-produce them again, and the coordinator's 1 s sweep diffs against the same
-view and finds nothing. The values return only at that thread's next send, at
-any thread's reconnect, or at the next commit. A variable written once from
-the API lane and then left alone can therefore stay stale in the datalogger's
-state — and the `state` rows are what a resume restores, so a restart would
-silently revert it. Fix: in `DataSink::label_and_send`, when a non-coordinator
-thread gets `Lost` or `NotConnected`, raise the `hung_up` flag and wake the
-coordinator (the `set_hangup_watch`/`take_hangup` path), so it reconnects and
-re-sends the whole view within a second. (Review of message loss and
-convergence, 2026-12-19.)
-
-### Lost data-stream sends are invisible
-`Sent::Lost` and `Sent::NotConnected` are only `tracing::debug!` lines
-(`crates/chibio-control/src/coordinator/sink.rs:361-362`). There is no
-counter, no `status/` key and no event, so nobody can tell after a run whether
-the stream dropped anything: events have `records_lost`, values have nothing.
-Export a per-reactor count of lost and not-connected sends as a `status/` key.
-(Review of message loss and convergence, 2026-12-19.)
+### Recording the datalogger's own keys
+What the data sinks drop is counted in `datalogger/dropped_updates`
+(design.md 7.6), in memory only, since the datalogger's start. The
+system device has no history rows and `record` overrides exist only for a
+reactor's variables (design.md 7.14), so the count cannot be recorded.
+Needs a record override for the system device's keys (an API) and the
+manager's plumbing to set it, so that users who care can switch on its
+recording. (docs/datasink.md 5.4, M4; user, 2026-12-22.)
 
 ### Claiming a namespace before restoring its values
 `ScriptHost::start` claims the active slots before `store.restore`
@@ -331,14 +315,15 @@ at every resume in which a declared default is applied to hardware before the
 stored value arrives. The defaults are 0, the safe direction, and the HAL had
 safed the outputs across a restart, so this is a glitch rather than a hazard:
 confirm it on the simulator and, if it is real, claim after restoring. (Found
-while reviewing the resume-defaults entry above, 2026-12-19.)
+while reviewing the resume of declared defaults, 2026-12-19.)
 
 ### `send_oneway` can be ignored silently
 `CqClient::send_oneway` (`crates/chibio-cq/src/client.rs:282`) returns
 `NotDelivered(Busy)` and keeps the connection; one-way messages carry no
 sequence number, so a caller that ignores that error loses a message with no
-resync possible. Every caller today handles it (the data stream closes and
-resyncs, presence retries), but nothing enforces it. A `#[must_use]`-style
+resync possible. Every caller today handles it (presence retries; the
+data sinks do not use it: they keep what did not go and retry), but
+nothing enforces it. A `#[must_use]`-style
 discipline, or a rule in design.md 3.2 that a one-way sender must either
 resync or retry. (Review of message loss and convergence, 2026-12-19.)
 
@@ -398,13 +383,13 @@ versions and uptimes, so the System page has no Versions card and the HAL
 card does not show `hal_info`. Export them as
 `system/…` keys (small, set at start). (WP13c, 2026-12-16.)
 
-### Testkit: script timers and experiment time not in the keys
+### Testkit: script timers and experiment time not in the observations
 `crates/chibio-testkit/src/observe.rs::status_from_keys` rebuilds a
-`ReactorStatus` from the manager's `state`: script timers, last runs,
-`t_exp` and `segment` are not exported as `status/` keys, so the stack
-tier's observations have them empty (the in-process tier still reads them
-from the coordinator). Export them if an invariant needs them. (WP13c,
-2026-12-16.)
+`ReactorStatus` from the manager's `state`: it does not read the script
+timers and last runs (keys `run/timer/…`, `run/last_run/…`), and `t_exp`
+and `segment` are not keys, so the stack tier's observations have them
+empty (the in-process tier reads them from the reactor). Read or export
+them if an invariant needs them. (WP13c, 2026-12-16.)
 
 ### Readable owner in `ResourceBusy` for manual sessions
 The message reads "pump2 is controlled by manual:web-14eeb8-…"
@@ -412,17 +397,10 @@ The message reads "pump2 is controlled by manual:web-14eeb8-…"
 browser page (manual control)") would be better for display; keep `owner`
 as it is. (Web session, 2026-12-10.)
 
-### Alerts: clearing and persistence
-Alerts (`crates/chibio-control/src/coordinator/sink.rs`, `MAX_ALERTS` 20)
-are never cleared (except "heater locked", which goes with the lock) and
-not persisted: a stale "run paused" stays until 20
-newer alerts push it out, and a restart of the reactor process forgets
-them. (Documentation clean-up, 2026-12-10.)
-
 ### HAL-timed manual doses
 Manual outputs are plain on/off/value; a timed manual pump dose is timed by
 the browser, and after a browser crash the pump runs until the manual
-session expires (`CoordinatorConfig::manual_session_ttl`, 10 s). If exact
+session expires (`ReactorConfig::manual_session_ttl`, 10 s). If exact
 manual doses are needed, add a manual call that uses the HAL's timed
 `pump_run`. (UI backend B8, 2026-12-09.)
 
@@ -515,15 +493,15 @@ unless a crate is named. (Post-merge review, 2026-12-10.)
   `chibio-api/src/time.rs`, `chibioctl/src/fmt.rs`).
 * `RuntimeEnv` and `Env` carry largely the same fields
   (`runtime/mod.rs`); `manual_renew` / `manual_keepalive`
-  compute the same deadline (`coordinator/manual.rs`).
+  compute the same deadline (`reactor/manual.rs`).
 * Test-only accessors in production code: `Store::declare`, `contains`; `ScriptHost::is_running`, `active_scripts`;
-  `MemoryRecorder`; `DbReader::{tail, run_config, last_seq}`.
+  `MemoryRecorder`; `DbReader::{tail, last_seq}`.
 
 ### One experiment-time clock instead of two
 Experiment time is kept twice and held in step by hand: the runtime's
 `Timeline` (`crates/chibio-control/src/runtime/mod.rs`) and the
-sink's `TimeBase` (the join's offset, `crates/chibio-control/src/coordinator/sink.rs`);
-the runtime's is set from the sink's at each start (`host.rs`). One
+reactor's `TimeBase` (the join's offset, `crates/chibio-control/src/reactor/mod.rs`);
+the runtime's is set from the reactor's at each start (`host.rs`). One
 shared timeline would remove a class of drift bugs.
 (Independent review S8, 2026-12-09.)
 
@@ -649,7 +627,7 @@ mechanically. The same thread-local can assert "no HAL state lock held" in
 `Inner::wait`, the one-shot waits and the backend entry points, as
 `gpio::sleep` already does for the bus lock. The lock order is written at
 the top of `chibio-hal-core/src/lib.rs` and `runtime/host.rs`; the
-coordinator, adapters and supervisor headers describe their rules only in
+reactor, adapters and supervisor headers describe their rules only in
 prose.
 (Concurrency review section 5, items 1-2, 2026-12-09.)
 
