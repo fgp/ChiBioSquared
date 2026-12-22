@@ -623,6 +623,7 @@ mod page_tests {
             slot: None,
             var: VarName::new(var).unwrap(),
             value: v.map(Value::Float),
+            experiment: None,
         }
     }
 

@@ -18,6 +18,8 @@ use super::{DbError, Result, json_err, open_ro};
 /// The `experiment` row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExperimentMeta {
+    /// The experiment's id (random, drawn at the creation; design.md 7.2).
+    pub id: chibio_api::ids::ExperimentId,
     /// Folder name (`<created>_<sanitised name>[-n]`).
     pub folder: String,
     /// The name as the user typed it.
@@ -401,7 +403,7 @@ impl DbReader {
 pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     let row = conn
         .query_row(
-            "SELECT folder, name, created, created_clock, ended, notes, default_config, ending FROM experiment WHERE id = 1",
+            "SELECT folder, name, created, created_clock, ended, notes, default_config, ending, experiment_id FROM experiment WHERE id = 1",
             [],
             |r| {
                 Ok((
@@ -413,6 +415,7 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
                     r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             },
         )
@@ -421,7 +424,9 @@ pub fn read_experiment(conn: &Connection) -> Result<ExperimentMeta> {
     let created_clock: ClockTrust =
         serde_json::from_value(serde_json::Value::String(row.3)).map_err(json_err("created_clock"))?;
     let default_config = row.6.map(|s| serde_json::from_str(&s)).transpose().map_err(json_err("default_config"))?;
+    let id = row.8.parse().map_err(|e| DbError::Invalid(format!("experiment id {:?}: {e}", row.8)))?;
     Ok(ExperimentMeta {
+        id,
         folder: row.0,
         name: row.1,
         created: EpochMs(row.2),

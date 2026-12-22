@@ -6,12 +6,11 @@
 //! its own connection. The datalogger keeps per device a state (per key the
 //! last value received, applied at its connection's checkpoint) and per
 //! connection the updates since its checkpoint, numbers what it reads,
-//! derives a history row at each checkpoint, and commits the changed keys
-//! of the recorded devices with their events and history rows (the
+//! derives a history row at each checkpoint, and commits what is tagged
+//! with the open experiment's id (keys, events, history rows; every value
+//! and event carries the experiment its writer tagged it with) (the
 //! **committer**): at the interval, at the end of a connection and at
-//! `flush` (with `sync` forced to flash). Which devices are recorded, the
-//! manager says (`record`, `stop_recording`); the set is kept in the
-//! experiment's database. A failed commit is never tried again: its events
+//! `flush` (with `sync` forced to flash). A failed commit is never tried again: its events
 //! and history rows are dropped and reported by a `records_lost` event, the
 //! keys go with the next commit. The datalogger never stops reading its
 //! senders: beyond a byte bound it drops events and history rows and
@@ -22,10 +21,10 @@
 //! Everything is stamped with experiment time only: the senders' source
 //! stamps (boot time, `CLOCK_BOOTTIME`, docs/datasink.md 5.5) plus the
 //! offset of the open experiment's row of this boot in its `time_base`
-//! table, which the manager writes (the first at the creation, one per
-//! boot at its first resume) and the datalogger reads at
-//! `open_experiment` (again at a repeated one). The datalogger
-//! *anchors* that row: while the clock is trusted (`system/time`) it sets
+//! table. The datalogger is the table's only writer: when it opens the
+//! experiment (at its own start, or `open_experiment`) in a boot without a
+//! row, it writes one first (the first row, at the creation's real time,
+//! when the table is empty). It *anchors* that row: while the clock is trusted (`system/time`) it sets
 //! the row's real time, back-projected to the row's instant, when the clock
 //! turns trusted and whenever the real-time clock is set
 //! ([`clockwatch`], [`Datalogger::clock_was_set`]); the last anchor wins.
@@ -59,9 +58,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use chibio_api::ids::DeviceId;
 use chibio_api::stream::{
-    CheckpointArgs, ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, RecordsLostData, StreamItem, ValueBatch,
+    CheckpointArgs, ClearPattern, DataloggerLiveness, EventBatch, ListenRequest, OpenedExperiment, RecordsLostData, StreamItem,
+    ValueBatch,
 };
 use chibio_clock::{Clock, Signal};
 
@@ -144,9 +143,6 @@ pub enum DataloggerError {
     /// A commit failed (`flush`).
     #[error("commit failed: {0}")]
     Commit(String),
-    /// No experiment is open (`record`, `stop_recording`).
-    #[error("no experiment is open")]
-    NotOpen,
     #[error("{0}")]
     Db(#[from] DbError),
 }
@@ -388,35 +384,34 @@ impl Datalogger {
 
     // ---- the `store` lane ---------------------------------------------------------
 
-    /// The row of this boot in the open experiment's `time_base` (read
-    /// from the database) goes onto the board.
-    fn load_time_base(&self, db: &ExperimentDb, folder: &str) -> Result<()> {
+    /// This boot's row of the open experiment's `time_base`, written first
+    /// if there is none (design.md 8.1), goes onto the board; with the
+    /// experiment's id, the answer of `open_experiment`.
+    fn load_time_base(&self, db: &ExperimentDb, folder: &str) -> Result<OpenedExperiment> {
         let boot_id = self.boot_id();
-        let tb = db.time_base()?;
-        let row = tb.of_boot(&boot_id).map(|r| BootRow {
-            segment: r.segment,
-            offset: r.offset(),
-            boot: r.boot,
-            anchored: r.real.is_some(),
-        });
-        match &row {
-            Some(r) => tracing::info!(folder, segment = r.segment, offset = r.offset, "experiment time of this boot"),
-            None => tracing::info!(folder, "no time base row of this boot yet (the manager writes it at its first resume)"),
-        }
         let s = self.stamp();
+        let (r, new) = db.boot_row(&boot_id, s.boot_ns as f64 / 1e9, s.wall)?;
+        if new {
+            tracing::info!(folder, segment = r.segment, exp = r.exp, "a new boot of the experiment: its time base row written");
+        } else {
+            tracing::info!(folder, segment = r.segment, offset = r.offset(), "experiment time of this boot");
+        }
+        let row = BootRow { segment: r.segment, offset: r.offset(), boot: r.boot, anchored: r.real.is_some() };
         self.with_board(|b| {
-            b.set_time_base(row);
+            b.set_time_base(Some(row));
             b.anchor_now(s);
         });
-        Ok(())
+        Ok(OpenedExperiment { id: db.experiment_id()?, segment: r.segment, time_offset_s: r.offset() })
     }
 
     /// `open_experiment`: starts writing `folder` (idempotent; a repeated
-    /// one reads the experiment's time base again: the manager calls it
-    /// after it wrote a new boot's row). The counters continue above the
-    /// database's highest `seq`; without a clean-stop mark each device with
-    /// rows gets a `records_lost` event from its last commit on.
-    pub fn open_experiment(&self, folder: &str) -> Result<()> {
+    /// one reads the experiment's time base again). This boot's row of the
+    /// time base is written first if there is none, before anything is
+    /// stored. The counters continue above the database's highest `seq`;
+    /// without a clean-stop mark each device with rows gets a
+    /// `records_lost` event from its last commit on. Answers the
+    /// experiment's id and this boot's row.
+    pub fn open_experiment(&self, folder: &str) -> Result<OpenedExperiment> {
         check_folder(folder)?;
         let mut w = lock(&self.writer);
         match &*w {
@@ -430,15 +425,14 @@ impl Datalogger {
         if db.ended()?.is_some() {
             return Err(DataloggerError::Ended(folder.into()));
         }
+        let id = db.experiment_id()?;
         let last = db.last_seqs()?;
         let exp_times = db.last_exp_times()?;
-        let recorded = db.recorded()?;
         let clean = db.take_clean_stop()?;
-        if !recorded.is_empty() {
-            tracing::info!(folder, devices = ?recorded, "recording the devices named before");
-        }
+        // The time base first: nothing is stored without this boot's row.
+        let opened = self.load_time_base(&db, folder)?;
         self.with_board(|b| {
-            b.open_experiment(folder, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect(), recorded);
+            b.open_experiment(folder, id, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect());
             match clean {
                 Some(at) => tracing::info!("{folder}: the last stop was clean ({at:?}): nothing was lost"),
                 None if !last.is_empty() => {
@@ -454,10 +448,9 @@ impl Datalogger {
             }
             b.publish_own();
         });
-        tracing::info!("experiment {folder} open");
-        self.load_time_base(&db, folder)?;
+        tracing::info!(experiment = %id, "experiment {folder} open");
         *w = Some(Writer { folder: folder.to_string(), db });
-        Ok(())
+        Ok(opened)
     }
 
     /// `close_experiment`: commits, runs a `TRUNCATE` WAL checkpoint and
@@ -481,36 +474,6 @@ impl Datalogger {
         });
         *wg = None;
         tracing::info!("experiment {folder} closed");
-        Ok(())
-    }
-
-    /// `record`: from now on what `device` sends is stored in the open
-    /// experiment (nothing it sent before); kept in its database, so a
-    /// restarted datalogger records it again (docs/datasink.md 5.2).
-    pub fn record(&self, device: &DeviceId) -> Result<()> {
-        self.set_recorded(device, true)
-    }
-
-    /// `stop_recording`: what `device` sends is no longer stored.
-    pub fn stop_recording(&self, device: &DeviceId) -> Result<()> {
-        self.set_recorded(device, false)
-    }
-
-    fn set_recorded(&self, device: &DeviceId, on: bool) -> Result<()> {
-        let wg = lock(&self.writer);
-        let Some(w) = wg.as_ref() else { return Err(DataloggerError::NotOpen) };
-        if lock(&self.board).recorded().contains(device) != on {
-            w.db.set_recorded(device, on)?;
-            tracing::info!(device = %device, folder = %w.folder, "{}", if on { "recording" } else { "recording stopped" });
-        }
-        self.with_board(|b| {
-            if on {
-                b.record(device);
-            } else {
-                b.stop_recording(device);
-            }
-            b.publish_own();
-        });
         Ok(())
     }
 

@@ -7,8 +7,8 @@
 //!
 //! | Handle | Process | Writes |
 //! |---|---|---|
-//! | [`ManagerDb`] | the manager | creates the file; the `experiment` row, `members`, the ending mark, the end, `devices.name`; a `time_base` row per boot (the first at the creation) |
-//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows; the `real` of the current boot's `time_base` row (anchoring) |
+//! | [`ManagerDb`] | the manager | creates the file; the `experiment` row (with the experiment's id), `members`, the ending mark, the end, `devices.name` |
+//! | [`ExperimentDb`] | the datalogger | the device rows of every device in one transaction: device registration, `state`, `state_commits`, events, history rows; the `time_base` rows (a boot's row when it opens the experiment in a boot without one, the first included) and the `real` of the current boot's row (anchoring) |
 //! | [`DbReader`] | anyone | nothing (read-only connection, `chibio-store-read`) |
 //!
 //! # Durability

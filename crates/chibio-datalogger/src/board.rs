@@ -2,7 +2,7 @@
 //! without locks or I/O. Per device the state (per key the last value
 //! received, applied at its connection's checkpoint), per connection the
 //! updates since its last checkpoint, the uncommitted rows (events and
-//! history rows) and a window of committed ones; the recorded devices; the
+//! history rows) and a window of committed ones; the open experiment; the
 //! system state; the subscribers.
 //!
 //! # Owners and consistency (docs/datasink.md 5.1)
@@ -14,16 +14,20 @@
 //! checkpoint. A value without a value is null: the key stays (review B3).
 //! The end of a connection drops what it sent after its last checkpoint.
 //!
-//! # What is stored (docs/datasink.md 5.2)
-//! Only the devices the manager named (`record`), and the system device
-//! (while an experiment is open). Of a recorded device the keys it changes
-//! (the `state` table, nulls as NULL), its events and its history rows are
-//! written; nothing it sent before it was named. The other devices are
-//! relayed to the subscribers only.
+//! # What is stored (docs/design.md 6.10, 7.3)
+//! Every value and event carries the experiment its writer tagged it with.
+//! Of a reactor, what is tagged with the open experiment's id is stored
+//! (its keys in the `state` table, nulls as NULL, its events and history
+//! rows); everything else is relayed to the subscribers only, without
+//! experiment time, with the id it came with. A value or event with an id
+//! that is not the open experiment's is a sender's mistake (or the resend
+//! of an ended experiment's values after a restart): logged once per
+//! connection and id. The system device's events are stored while an
+//! experiment is open.
 //!
 //! # Times (docs/datasink.md 5.5)
 //! Every value, event and checkpoint carries its sender's stamp (boot time,
-//! µs); the experiment time of a recorded device's items is that stamp
+//! µs); the experiment time of a stored item is that stamp
 //! through the current boot's `time_base` row. A transactional event and
 //! a history row have their checkpoint's stamp. A stamp of 0 (a sender
 //! that stamps nothing) stands for the time the datalogger read it.
@@ -47,7 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
-use chibio_api::ids::{DeviceId, Slot};
+use chibio_api::ids::{DeviceId, ExperimentId, Slot};
 use chibio_api::limits::MAX_HELD_BYTES;
 use chibio_api::stream::{
     CheckpointArgs, CheckpointItem, ClearPattern, DeviceStart, Entry, EventRecord, HistoryItem, KeyKind, ListenRequest,
@@ -131,6 +135,8 @@ struct KeyState {
     /// Removed from the live view by a clear (kept until its value is
     /// written, if it is to be).
     cleared: bool,
+    /// The experiment its value was tagged with.
+    experiment: Option<ExperimentId>,
 }
 
 /// A sender's connection.
@@ -150,9 +156,11 @@ struct Conn {
     /// The variable keys (`var/<name>`) received on it: the owner's.
     vars: BTreeSet<String>,
     /// Its next history row holds every recorded variable it sent (review
-    /// G6): the first checkpoint of the connection, and the first after
-    /// `record`, a new time base row, or lost history rows of the device.
+    /// G6): the first checkpoint of the connection, and the first after a
+    /// new time base row, or lost history rows of the device.
     hist_all: bool,
+    /// The foreign experiment ids it sent that were logged (once each).
+    warned: BTreeSet<ExperimentId>,
 }
 
 /// Records of a device that were lost (dropped beyond the byte bound, or
@@ -185,8 +193,8 @@ impl Lost {
 struct Dev {
     conns: BTreeSet<ConnId>,
     state: BTreeMap<String, KeyState>,
-    /// Keys changed while the device is recorded and not written yet, with
-    /// the change's tick.
+    /// Keys changed with the open experiment's id and not written yet,
+    /// with the change's tick.
     dirty: BTreeMap<String, u64>,
     /// The clears applied, the newest stamp per pattern.
     clears: Vec<(ClearPattern, u64)>,
@@ -201,8 +209,8 @@ struct Dev {
     /// The highest experiment time of its checkpoints (the live device
     /// time, review G7).
     t_max: Option<f64>,
-    /// The `state_commits` row to write (the last checkpoint while
-    /// recorded), and the one written.
+    /// The `state_commits` row to write (the last checkpoint that applied
+    /// something stored), and the one written.
     commit_mark: Option<StateCommit>,
     commit_written: Option<StateCommit>,
 }
@@ -269,9 +277,8 @@ pub struct Board {
     /// The open experiment's row of this boot (`None`: none open, or the
     /// manager hasn't written it yet).
     time: Option<BootRow>,
-    open: Option<String>,
-    /// The devices whose items are stored (docs/datasink.md 5.2).
-    recorded: BTreeSet<DeviceId>,
+    /// The open experiment: its folder and id.
+    open: Option<(String, ExperimentId)>,
     devs: BTreeMap<DevKey, Dev>,
     conns: HashMap<ConnId, Conn>,
     subs: Vec<Sub>,
@@ -290,6 +297,8 @@ pub struct Board {
     sync_upto: u64,
     flushes: Vec<FlushWaiter>,
     tick: u64,
+    /// The warnings about items of a foreign experiment (tests).
+    foreign_warnings: u64,
     /// The senders' dropped updates since the start (docs/datasink.md
     /// 5.4).
     dropped_updates: u64,
@@ -318,7 +327,6 @@ impl Board {
             time: None,
             window_ns: window.as_nanos().min(i64::MAX as u128) as i64,
             open: None,
-            recorded: BTreeSet::new(),
             devs,
             conns: HashMap::new(),
             subs: Vec::new(),
@@ -332,6 +340,7 @@ impl Board {
             sync_upto: 0,
             flushes: Vec::new(),
             tick: 0,
+            foreign_warnings: 0,
             dropped_updates: 0,
             last_commit: None,
             commit_error: None,
@@ -339,7 +348,12 @@ impl Board {
     }
 
     pub fn open(&self) -> Option<&str> {
-        self.open.as_deref()
+        self.open.as_ref().map(|(f, _)| f.as_str())
+    }
+
+    /// The open experiment's id.
+    pub fn open_id(&self) -> Option<ExperimentId> {
+        self.open.as_ref().map(|(_, id)| *id)
     }
 
     /// The byte bound is reached: new events and history rows are dropped
@@ -370,10 +384,9 @@ impl Board {
             }
             let name = k.as_ref().map_or("system".to_string(), |d| d.to_string());
             out.push_str(&format!(
-                " {name}: waiting {n} items {held} B, uncommitted {} rows {unc} B, conns {:?}, recorded {};",
+                " {name}: waiting {n} items {held} B, uncommitted {} rows {unc} B, conns {:?};",
                 d.uncommitted.len(),
                 d.conns,
-                self.is_recorded(k),
             ));
         }
         out
@@ -397,10 +410,33 @@ impl Board {
         self.request(false)
     }
 
-    /// Whether `key`'s items are stored: a device the manager named, or
-    /// the system, while an experiment is open.
-    fn is_recorded(&self, key: &DevKey) -> bool {
-        self.open.is_some() && key.as_ref().is_none_or(|d| self.recorded.contains(d))
+    /// Whether an item of `key` tagged `experiment` is stored: a reactor's
+    /// if it is tagged with the open experiment's id (and this boot's time
+    /// base row is there: it always is while open), the system's while an
+    /// experiment is open.
+    fn stores(&self, key: &DevKey, experiment: Option<ExperimentId>) -> bool {
+        match key {
+            None => self.open.is_some(),
+            Some(_) => experiment.is_some() && experiment == self.open_id() && self.time.is_some(),
+        }
+    }
+
+    /// Logs a value or event of connection `conn` tagged with an experiment
+    /// that is not the open one (once per connection and id).
+    fn check_tag(&mut self, conn: ConnId, experiment: Option<ExperimentId>) {
+        let Some(id) = experiment else { return };
+        let open = self.open_id();
+        if open == Some(id) {
+            return;
+        }
+        let Some(c) = self.conns.get_mut(&conn) else { return };
+        if c.warned.insert(id) {
+            self.foreign_warnings += 1;
+            match open {
+                Some(o) => tracing::warn!(conn = %c.name, experiment = %id, open = %o, "items of another experiment than the open one: relayed, not stored"),
+                None => tracing::warn!(conn = %c.name, experiment = %id, "items of an experiment while none is open: relayed, not stored"),
+            }
+        }
     }
 
     /// Experiment time of a source stamp (µs; 0: `arrival`), `None`
@@ -410,12 +446,16 @@ impl Board {
         self.time.map(|t| boot + t.offset)
     }
 
-    /// The times of an item of `key` stamped `stamp_us`: experiment time
-    /// only for a recorded device (experiment time is the experiment's).
-    fn times(&self, key: &DevKey, stamp_us: u64, arrival: Stamp) -> RowTimes {
-        let t_exp = if self.is_recorded(key) { self.t_exp(stamp_us, arrival) } else { None };
+    /// The times of an item of `key` stamped `stamp_us` and tagged
+    /// `experiment`: experiment time only for one that is stored
+    /// (experiment time is the experiment's).
+    fn times(&self, key: &DevKey, stamp_us: u64, arrival: Stamp, experiment: Option<ExperimentId>) -> RowTimes {
+        let store = self.stores(key, experiment);
+        let t_exp = if store { self.t_exp(stamp_us, arrival) } else { None };
         let slot = self.devs.get(key).and_then(|d| d.value(keys::RUN_SLOT)).and_then(as_str).map(str::to_string);
-        RowTimes { t_exp, slot }
+        // The system's events are the open experiment's.
+        let experiment = if key.is_none() && store { self.open_id() } else { experiment };
+        RowTimes { t_exp, slot, experiment }
     }
 
     // ---- connections -----------------------------------------------------------
@@ -441,6 +481,7 @@ impl Board {
                 events: Vec::new(),
                 vars: BTreeSet::new(),
                 hist_all: true,
+                warned: BTreeSet::new(),
             },
         );
         if let (Some(device), true) = (dev, first) {
@@ -477,6 +518,9 @@ impl Board {
                     self.system_values(entries);
                     return;
                 }
+                for e in &entries {
+                    self.check_tag(conn, e.experiment);
+                }
                 let Some(c) = self.conns.get_mut(&conn) else { return };
                 for mut e in entries {
                     if keys::var_name(&e.key).is_some() {
@@ -499,6 +543,11 @@ impl Board {
                 }
             }
             Input::Events(events) => {
+                if key.is_some() {
+                    for e in &events {
+                        self.check_tag(conn, e.experiment);
+                    }
+                }
                 // The system has no checkpoints: its events are immediate.
                 let (tx, now): (Vec<EventRecord>, Vec<EventRecord>) =
                     events.into_iter().partition(|e| e.transactional && key.is_some());
@@ -506,10 +555,9 @@ impl Board {
                     let now = now.into_iter().map(|e| (e.stamp, e)).collect();
                     self.events(&key, now, arrival);
                 }
-                let recorded = self.is_recorded(&key);
                 for e in tx {
                     if self.full() {
-                        if recorded {
+                        if self.stores(&key, e.experiment) {
                             let t = self.t_exp(e.stamp, arrival);
                             self.devs.get_mut(&key).expect("on the board").lost.add(1, t, None);
                         }
@@ -538,17 +586,17 @@ impl Board {
         }
     }
 
-    /// Numbers, relays and (for a recorded device) stores events, each
+    /// Numbers, relays and (those of the open experiment) stores events, each
     /// with its source stamp. Beyond the byte bound a stored event is
     /// dropped and counted instead.
     fn events(&mut self, key: &DevKey, events: Vec<(u64, EventRecord)>, arrival: Stamp) {
         if events.is_empty() {
             return;
         }
-        let store = self.is_recorded(key);
         let mut records = Vec::with_capacity(events.len());
         for (stamp, e) in events {
-            let times = self.times(key, stamp, arrival);
+            let store = self.stores(key, e.experiment);
+            let times = self.times(key, stamp, arrival, e.experiment);
             let row = Row { seq: 0, times, body: RowBody::Event { source: e.source, event: e.event, data: e.data } };
             let b = row_bytes(&row);
             let full = store && self.full();
@@ -573,7 +621,7 @@ impl Board {
     /// experiment time of the device's newest stored record (the event's
     /// own, so experiment time never goes back).
     pub fn own_event(&mut self, device: &DevKey, event: &str, data: serde_json::Value, exp: Option<f64>) {
-        let times = RowTimes { t_exp: exp, slot: None };
+        let times = RowTimes { t_exp: exp, slot: None, experiment: self.open_id() };
         let d = self.devs.entry(device.clone()).or_insert_with(|| Dev::new(1));
         let seq = d.next_seq;
         d.next_seq += 1;
@@ -593,7 +641,8 @@ impl Board {
 
     /// A connection's checkpoint: its clears, then its values, then its
     /// transactional events and its history row, all at the checkpoint's
-    /// stamp (docs/datasink.md 5.5).
+    /// stamp (docs/datasink.md 5.5). What is tagged with the open
+    /// experiment's id is stored; the rest goes to the live view only.
     fn checkpoint(&mut self, key: &DevKey, conn: ConnId, args: CheckpointArgs, arrival: Stamp) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         let pending = std::mem::take(&mut c.pending);
@@ -603,7 +652,7 @@ impl Board {
         let owned: Vec<String> = if hist_all { c.vars.iter().cloned().collect() } else { Vec::new() };
         self.bytes -= std::mem::take(&mut c.pending_bytes);
         self.bytes -= tx_events.iter().map(|(_, b)| b).sum::<usize>();
-        let recorded = self.is_recorded(key);
+        let open = self.open_id().filter(|_| self.time.is_some());
         self.tick += 1;
         let tick = self.tick;
         let device = key.clone().expect("a reactor");
@@ -627,6 +676,7 @@ impl Board {
         }
 
         // The values: per key the last received wins.
+        let mut stored = false;
         let mut changed: Vec<Entry> = Vec::new();
         let mut hist_keys: Vec<String> = Vec::new();
         for (k, e) in pending {
@@ -639,7 +689,8 @@ impl Board {
             if keys::var_name(&k).is_some() {
                 hist_keys.push(k.clone());
             }
-            if recorded {
+            if e.experiment.is_some() && e.experiment == open {
+                stored = true;
                 d.dirty.insert(k.clone(), tick);
             }
             if !hidden {
@@ -648,12 +699,11 @@ impl Board {
                 let relay_meta = if e.meta.is_some() || live { e.meta.clone() } else { meta.clone() };
                 changed.push(Entry { meta: relay_meta, ..e.clone() });
             }
-            d.state.insert(k, KeyState { value: e.value, meta, stamp: e.stamp, cleared: hidden });
+            d.state.insert(k, KeyState { value: e.value, meta, stamp: e.stamp, cleared: hidden, experiment: e.experiment });
         }
-        if !recorded {
-            // Nothing of it is written: cleared keys go at once.
-            d.state.retain(|_, s| !s.cleared);
-        }
+        // Cleared keys are kept only until they are written.
+        let dirty = &d.dirty;
+        d.state.retain(|k, s| !s.cleared || dirty.contains_key(k));
         if !removed.is_empty() {
             for item in chibio_cq::batch::cleared_items(device.clone(), removed.into_iter().collect()).unwrap_or_default() {
                 self.relay(item);
@@ -665,30 +715,32 @@ impl Board {
 
         // The connection's transactional events and its history row, at the
         // checkpoint's stamp.
+        stored |= tx_events.iter().any(|(e, _)| e.experiment.is_some() && e.experiment == open);
         self.events(key, tx_events.into_iter().map(|(e, _)| (args.stamp, e)).collect(), arrival);
-        let times = self.times(key, args.stamp, arrival);
         let candidates = if hist_all { owned } else { hist_keys };
-        self.history(key, &candidates, hist_all, &times);
+        self.history(key, &candidates, hist_all, args.stamp, arrival);
 
+        let t_exp = if stored { self.t_exp(args.stamp, arrival) } else { None };
         let d = self.devs.get_mut(key).expect("on the board");
-        if let Some(t) = times.t_exp {
+        if let Some(t) = t_exp {
             d.t_max = Some(d.t_max.map_or(t, |m| m.max(t)));
         }
-        let ck = CheckpointItem { device, seq: d.next_seq - 1, t_exp: times.t_exp };
-        if recorded {
+        let ck = CheckpointItem { device, seq: d.next_seq - 1, t_exp };
+        if stored {
             d.commit_mark = Some(StateCommit { seq: d.next_seq - 1, t_exp: d.t_max });
         }
         d.last_checkpoint = Some(ck.clone());
         self.relay(StreamItem::Checkpoint(ck));
     }
 
-    /// The history row of a checkpoint: the recorded variables among
-    /// `candidates` (`var/` keys), each with its current value (null: a
-    /// gap), at `times`. A `full` row leaves out keys a clear removed.
-    fn history(&mut self, key: &DevKey, candidates: &[String], full: bool, times: &RowTimes) {
-        let store = self.is_recorded(key);
+    /// The history rows of a checkpoint stamped `stamp`: the recorded
+    /// variables among `candidates` (`var/` keys), each with its current
+    /// value (null: a gap). One row per experiment the values are tagged
+    /// with (normally one): the open experiment's is stored, the others
+    /// are relayed only. A `full` row leaves out keys a clear removed.
+    fn history(&mut self, key: &DevKey, candidates: &[String], full: bool, stamp: u64, arrival: Stamp) {
         let d = self.devs.get_mut(key).expect("on the board");
-        let mut values = Vec::new();
+        let mut groups: BTreeMap<Option<ExperimentId>, Vec<(String, Option<Value>)>> = BTreeMap::new();
         for k in candidates {
             // Only a variable's own key can be a history row: never a key
             // that carries another's metadata (`var/<v>/meta.record`,
@@ -698,6 +750,7 @@ impl Board {
             if !s.meta.as_ref().is_some_and(|m| m.record) || (full && s.cleared) {
                 continue;
             }
+            let values = groups.entry(s.experiment).or_default();
             match &s.value {
                 None => values.push((name.to_string(), None)),
                 Some(v) => match v.as_scalar() {
@@ -711,27 +764,31 @@ impl Board {
                 },
             }
         }
-        if values.is_empty() {
-            return;
-        }
-        let row = Row { seq: 0, times: times.clone(), body: RowBody::History { values } };
-        let b = row_bytes(&row);
-        if store && self.full() {
-            // Dropped: the next row of every owner of the device writes all
-            // its record variables again.
-            self.history_lost(key, times.t_exp, None);
-            return;
-        }
-        let d = self.devs.get_mut(key).expect("on the board");
-        let row = Row { seq: d.next_seq, ..row };
-        d.next_seq += 1;
-        let items = history_items(key.as_ref().expect("a reactor"), &row);
-        if store {
-            self.bytes += b;
-            d.uncommitted.push((row, b));
-        }
-        for i in items {
-            self.relay(i);
+        for (experiment, values) in groups {
+            if values.is_empty() {
+                continue;
+            }
+            let store = self.stores(key, experiment);
+            let times = self.times(key, stamp, arrival, experiment);
+            let row = Row { seq: 0, times, body: RowBody::History { values } };
+            let b = row_bytes(&row);
+            if store && self.full() {
+                // Dropped: the next row of every owner of the device writes
+                // all its record variables again.
+                self.history_lost(key, row.times.t_exp, None);
+                continue;
+            }
+            let d = self.devs.get_mut(key).expect("on the board");
+            let row = Row { seq: d.next_seq, ..row };
+            d.next_seq += 1;
+            let items = history_items(key.as_ref().expect("a reactor"), &row);
+            if store {
+                self.bytes += b;
+                d.uncommitted.push((row, b));
+            }
+            for i in items {
+                self.relay(i);
+            }
         }
     }
 
@@ -758,7 +815,7 @@ impl Board {
         }
         let keys: Vec<DevKey> = self.devs.iter().filter(|(_, d)| d.lost.count > 0).map(|(k, _)| k.clone()).collect();
         for key in keys {
-            let times = self.times(&key, 0, now);
+            let times = self.times(&key, 0, now, self.open_id());
             let d = self.devs.get_mut(&key).expect("on the board");
             let l = std::mem::take(&mut d.lost);
             let data = RecordsLostData { count: Some(l.count), from: l.from, to: l.to, first_seq: l.first_seq, last_seq: l.last_seq };
@@ -791,7 +848,7 @@ impl Board {
         let d = self.devs.get_mut(key).expect("on the board");
         d.conns.remove(&conn);
         let stale = !d.connected();
-        if self.is_recorded(key) {
+        if self.open.is_some() {
             self.request(false);
         }
         if let (Some(device), true) = (key.clone(), stale) {
@@ -809,7 +866,7 @@ impl Board {
                 trust = Some(time_trusted(e.value.as_ref()));
             }
             let meta = e.meta.clone().or_else(|| sys.state.get(&e.key).and_then(|s| s.meta.clone()));
-            sys.state.insert(e.key.clone(), KeyState { value: e.value.clone(), meta, stamp: e.stamp, cleared: false });
+            sys.state.insert(e.key.clone(), KeyState { value: e.value.clone(), meta, stamp: e.stamp, cleared: false, experiment: None });
         }
         if let Some(t) = trust {
             self.set_trusted(t);
@@ -892,7 +949,7 @@ impl Board {
         if prev.is_some_and(|s| s.value == value) || (prev.is_none() && value.is_none()) {
             return;
         }
-        let mut e = Entry { key, value, meta: None, stamp: 0 };
+        let mut e = Entry { key, value, meta: None, stamp: 0, experiment: None };
         if prev.is_none() {
             e.meta = Some(Meta::new(KeyKind::Status));
         }
@@ -909,7 +966,6 @@ impl Board {
                 let k = k.clone()?;
                 let mut m = BTreeMap::new();
                 m.insert("connected".to_string(), PlainValue::Bool(d.connected()));
-                m.insert("recorded".to_string(), PlainValue::Bool(self.recorded.contains(&k) && self.open.is_some()));
                 m.insert("last_seq".to_string(), PlainValue::Int((d.next_seq - 1) as i64));
                 m.insert("committed_seq".to_string(), PlainValue::Int(d.committed_seq as i64));
                 m.insert("uncommitted".to_string(), PlainValue::Int(d.uncommitted.len() as i64));
@@ -923,7 +979,7 @@ impl Board {
         self.set_own(format!("{}alert/queue_full", keys::DATALOGGER), full);
         let err = self.commit_error.clone().map(PlainValue::String);
         self.set_own(format!("{}alert/commit", keys::DATALOGGER), err);
-        let exp = self.open.clone().map(PlainValue::String);
+        let exp = self.open().map(|f| PlainValue::String(f.to_string()));
         self.set_own(format!("{}experiment", keys::DATALOGGER), exp);
         let lc = self.last_commit.map(PlainValue::Float);
         self.set_own(format!("{}last_commit", keys::DATALOGGER), lc);
@@ -938,11 +994,10 @@ impl Board {
 
     // ---- experiments -----------------------------------------------------------
 
-    /// `open_experiment`: `last` the database's highest `seq` per device,
-    /// `recorded` the devices it records (kept in its database).
-    pub fn open_experiment(&mut self, folder: &str, last: &BTreeMap<DeviceId, u64>, recorded: BTreeSet<DeviceId>) {
-        self.open = Some(folder.to_string());
-        self.recorded = recorded;
+    /// `open_experiment`: `folder` with its `id`; `last` the database's
+    /// highest `seq` per device.
+    pub fn open_experiment(&mut self, folder: &str, id: ExperimentId, last: &BTreeMap<DeviceId, u64>) {
+        self.open = Some((folder.to_string(), id));
         let sys = system_device();
         for (device, &seq) in last {
             let key = if *device == sys { None } else { Some(device.clone()) };
@@ -965,7 +1020,6 @@ impl Board {
         self.open = None;
         self.time = None;
         self.anchor = None;
-        self.recorded.clear();
         for d in self.devs.values_mut() {
             d.lost = Lost::default();
             d.dirty.clear();
@@ -973,32 +1027,10 @@ impl Board {
         }
     }
 
-    /// The devices recorded.
-    pub fn recorded(&self) -> &BTreeSet<DeviceId> {
-        &self.recorded
-    }
-
-    /// `record`: from now on `device`'s items are stored; nothing it sent
-    /// before (docs/datasink.md 5.2).
-    pub fn record(&mut self, device: &DeviceId) {
-        if self.recorded.insert(device.clone()) {
-            let key = Some(device.clone());
-            for c in self.conns.values_mut().filter(|c| c.dev == key) {
-                c.hist_all = true;
-            }
-        }
-    }
-
-    /// `stop_recording`: from now on `device`'s items are relayed only;
-    /// what was taken before is still written.
-    pub fn stop_recording(&mut self, device: &DeviceId) {
-        self.recorded.remove(device);
-    }
-
     // ---- commits ---------------------------------------------------------------
 
     /// What a commit writes now: every device's uncommitted rows and its
-    /// keys changed while it was recorded.
+    /// keys changed with the open experiment's id.
     pub fn plan(&self) -> Plan {
         let ticket = self.requested;
         let mut writes = Vec::new();
@@ -1192,7 +1224,13 @@ impl Board {
                 .state
                 .iter()
                 .filter(|(_, s)| !s.cleared)
-                .map(|(k, s)| Entry { key: k.clone(), value: s.value.clone(), meta: s.meta.clone(), stamp: s.stamp })
+                .map(|(k, s)| Entry {
+                    key: k.clone(),
+                    value: s.value.clone(),
+                    meta: s.meta.clone(),
+                    stamp: s.stamp,
+                    experiment: s.experiment,
+                })
                 .collect();
             if !entries.is_empty() {
                 out.extend(chibio_cq::batch::values_items(key.clone(), entries).unwrap_or_default());
@@ -1258,6 +1296,11 @@ impl Board {
 
     /// The live device time of `device`: the highest experiment time of its
     /// checkpoints (review G7).
+    /// How many times items of a foreign experiment were logged.
+    pub fn foreign_warnings(&self) -> u64 {
+        self.foreign_warnings
+    }
+
     pub fn device_time(&self, device: &DevKey) -> Option<f64> {
         self.devs.get(device).and_then(|d| d.t_max)
     }
@@ -1298,6 +1341,7 @@ fn record_of(r: &Row) -> Record {
         t_exp: r.times.t_exp,
         t_real: None,
         slot: slot_of(&r.times.slot),
+        experiment: r.times.experiment,
     }
 }
 
@@ -1315,6 +1359,7 @@ fn history_items(device: &DeviceId, r: &Row) -> Vec<StreamItem> {
                 slot: slot_of(&r.times.slot),
                 var: VarName::new(name).ok()?,
                 value: v.clone(),
+                experiment: r.times.experiment,
             }))
         })
         .collect()

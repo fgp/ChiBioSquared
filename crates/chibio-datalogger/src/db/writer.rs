@@ -1,12 +1,12 @@
 //! [`ExperimentDb`]: the datalogger's writer of the device rows (design.md
 //! 7.3): every device of one commit in one transaction;
 //! its `state` rows, `state_commits` row, events and history rows; and the
-//! recorded devices (docs/datasink.md 5.2).
+//! experiment's time base: the only writer of its rows (design.md 8.1).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use chibio_api::ids::DeviceId;
+use chibio_api::ids::{DeviceId, ExperimentId};
 use chibio_api::stream::{Meta, PlainValue};
 use chibio_api::vars::Value;
 use chibio_clock::EpochMs;
@@ -22,6 +22,9 @@ use chibio_store_read::json_err;
 pub struct RowTimes {
     pub t_exp: Option<f64>,
     pub slot: Option<String>,
+    /// The experiment the item was tagged with (stored rows: the open
+    /// one's; for the live stream only, not a column).
+    pub experiment: Option<chibio_api::ids::ExperimentId>,
 }
 
 /// One `records` row to write.
@@ -136,26 +139,45 @@ impl ExperimentDb {
         Ok(out)
     }
 
-    /// The devices recorded (the `recorded` table).
-    pub fn recorded(&self) -> Result<BTreeSet<DeviceId>> {
-        let ids: Vec<String> = self
-            .conn
-            .prepare("SELECT device_id FROM recorded ORDER BY device_id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        ids.into_iter()
-            .map(|id| DeviceId::new(&id).map_err(|e| DbError::Invalid(format!("recorded device id {id:?}: {e}"))))
-            .collect()
+    /// The experiment's id (written by the manager at the creation).
+    pub fn experiment_id(&self) -> Result<ExperimentId> {
+        let id: String = self.conn.query_row("SELECT experiment_id FROM experiment WHERE id = 1", [], |r| r.get(0))?;
+        id.parse().map_err(|e| DbError::Invalid(format!("experiment id {id:?}: {e}")))
     }
 
-    /// Adds `device` to the recorded devices, or (`on` false) takes it out.
-    pub fn set_recorded(&self, device: &DeviceId, on: bool) -> Result<()> {
-        if on {
-            self.conn.execute("INSERT OR IGNORE INTO recorded (device_id) VALUES (?1)", [device.as_str()])?;
-        } else {
-            self.conn.execute("DELETE FROM recorded WHERE device_id = ?1", [device.as_str()])?;
+    /// The `time_base` row of boot `boot_id`, written first if the
+    /// experiment has none for it (design.md 8.1), in one transaction;
+    /// `boot_now` is this boot's time (s), `wall_now` the real time now.
+    /// With no row at all, the first: segment 0 at experiment time 0, the
+    /// creation (`experiment.created`, a trusted time: creating needs one)
+    /// projected back into this boot's time. Else the next segment, at the
+    /// highest experiment time stored so far (records and stored states of
+    /// every device; at least the last row's), `boot` 0 (the device is
+    /// taken to have rebooted right after its last stored time), `real`
+    /// unknown. Returns the row and whether it is new.
+    pub fn boot_row(&self, boot_id: &str, boot_now: f64, wall_now: EpochMs) -> Result<(chibio_store_read::TimeBaseRow, bool)> {
+        use chibio_store_read::{TimeBaseRow, insert_time_base, max_stored_exp, read_time_base};
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tb = read_time_base(&tx)?;
+        if let Some(r) = tb.of_boot(boot_id) {
+            let r = r.clone();
+            tx.commit()?;
+            return Ok((r, false));
         }
-        Ok(())
+        let row = match tb.last() {
+            None => {
+                let created: i64 = tx.query_row("SELECT created FROM experiment WHERE id = 1", [], |r| r.get(0))?;
+                let ago_s = (wall_now.0 - created) as f64 / 1000.0;
+                TimeBaseRow { segment: 0, exp: 0.0, boot: boot_now - ago_s, real: Some(EpochMs(created)), boot_id: boot_id.to_string() }
+            }
+            Some(last) => {
+                let exp = max_stored_exp(&tx)?.map_or(last.exp, |m| m.max(last.exp));
+                TimeBaseRow { segment: last.segment + 1, exp, boot: 0.0, real: None, boot_id: boot_id.to_string() }
+            }
+        };
+        insert_time_base(&tx, &row)?;
+        tx.commit()?;
+        Ok((row, true))
     }
 
     /// Per device, the experiment time of its newest record that has one:

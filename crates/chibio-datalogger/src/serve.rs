@@ -11,8 +11,7 @@
 //! * `flush` (from `cq-dispatch-ext`) is posted to `cq-dispatch`, which
 //!   reads every connection to its current end and then asks for a commit
 //!   (with `sync` forced to flash); it answers when that commit is done.
-//! * `open_experiment`, `close_experiment`, `record`, `stop_recording` run
-//!   on the `store` lane.
+//! * `open_experiment`, `close_experiment` run on the `store` lane.
 //! * `listen` sends the start of the stream with retries (at most
 //!   [`START_LIMIT`](crate::START_LIMIT) in all), then registers a
 //!   [`Subscriber`] that pushes each live item's cached encoding without
@@ -25,7 +24,7 @@ use std::time::Duration;
 
 use chibio_api::control::ControlError;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
-use chibio_api::stream::{CheckpointArgs, DataloggerLiveness, StreamItem};
+use chibio_api::stream::{CheckpointArgs, DataloggerLiveness, OpenedExperiment, StreamItem};
 use chibio_cq::service::{Call, Reply, Sink};
 use chibio_cq::services::datalogger::{self as wire, Ops};
 use chibio_cq::{ConnId, Drain, Poster, Server, ServerBuilder, StreamError, StreamSink};
@@ -67,7 +66,6 @@ pub fn control_error(e: DataloggerError) -> ControlError {
         DataloggerError::OtherOpen { .. } | DataloggerError::Ended(_) => ControlError::InvalidState { message: e.to_string() },
         DataloggerError::BadFolder(_) => ControlError::InvalidArgument { message: e.to_string() },
         DataloggerError::Commit(_) => ControlError::Unavailable { message: e.to_string() },
-        DataloggerError::NotOpen => ControlError::InvalidState { message: e.to_string() },
         DataloggerError::Db(e) => ControlError::Io { message: e.to_string() },
     }
 }
@@ -103,7 +101,7 @@ impl Ops for DataloggerService {
         (!old.is_empty()).then_some(Drain { conns: old, close: true, then: None })
     }
 
-    fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<()>) {
+    fn open_experiment(&self, call: Call<wire::open_experiment::Request>, reply: R<OpenedExperiment>) {
         reply.send(self.ds.open_experiment(&call.args.folder).map_err(control_error));
     }
 
@@ -121,14 +119,6 @@ impl Ops for DataloggerService {
             // Not served (in-process): nothing to read.
             None => done(),
         }
-    }
-
-    fn record(&self, call: Call<wire::record::Request>, reply: R<()>) {
-        reply.send(self.ds.record(&call.args.device).map_err(control_error));
-    }
-
-    fn stop_recording(&self, call: Call<wire::stop_recording::Request>, reply: R<()>) {
-        reply.send(self.ds.stop_recording(&call.args.device).map_err(control_error));
     }
 
     fn listen(&self, call: Call<wire::listen::Request>, sink: Sink<StreamItem>) {
@@ -268,14 +258,14 @@ pub fn current_experiment(ds: &Datalogger) -> Option<String> {
     }
 }
 
-/// At start: opens the experiment the pointer names, if it hasn't ended,
-/// with the devices it recorded (kept in its database), before the
-/// reactors reconnect: so their records are stored without the manager
-/// (docs/datasink.md 5.2, review G3). Returns the folder opened.
+/// At start: opens the experiment the pointer names, if it hasn't ended
+/// (writing this boot's time base row first if there is none), before the
+/// reactors reconnect: so what they send tagged with its id is stored
+/// without the manager (docs/design.md 7.3). Returns the folder opened.
 pub fn resume_current_experiment(ds: &Datalogger) -> Option<String> {
     let folder = current_experiment(ds)?;
     match ds.open_experiment(&folder) {
-        Ok(()) => Some(folder),
+        Ok(_) => Some(folder),
         Err(e) => {
             tracing::error!("cannot open the current experiment {folder}: {e}");
             None

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chibio_api::ids::DeviceId;
+use chibio_api::ids::{DeviceId, ExperimentId};
 use chibio_api::stream::{
     CheckpointArgs, ClearPattern, Entry, EventBatch, EventRecord, KeyKind, ListenRequest, Meta, PlainValue,
     RecordsLostData, StreamItem, ValueBatch, keys,
@@ -24,28 +24,28 @@ pub(crate) fn dev(s: &str) -> DeviceId {
     DeviceId::new(s).unwrap()
 }
 
-/// A datalogger on a temporary data root with the experiment open and
-/// `DEV` recorded.
+/// A datalogger on a temporary data root with the experiment open; `DEV`
+/// is a member running it (its senders tag their items with the
+/// experiment's id, [`connect`]).
 pub(crate) struct Rig {
     pub _tmp: tempfile::TempDir,
     pub clock: Arc<VirtualClock>,
     pub ds: Arc<Datalogger>,
     pub folder: String,
+    /// The experiment's id.
+    pub id: ExperimentId,
 }
 
-/// The first `time_base` row of an experiment created now on `clock`.
-pub(crate) fn start_row(clock: &VirtualClock) -> TimeBaseRow {
-    TimeBaseRow {
-        segment: 0,
-        exp: 0.0,
-        boot: clock.boot_ns() as f64 / 1e9,
-        real: Some(clock.wall()),
-        boot_id: clock.boot_id(),
-    }
+/// The experiment of [`meta`] created now on `clock`.
+pub(crate) fn meta_now(clock: &VirtualClock) -> crate::db::ExperimentMeta {
+    let mut m = meta();
+    m.created = clock.wall();
+    m
 }
 
 impl Rig {
-    /// The experiment is created 100 s into the boot of a virtual clock.
+    /// The experiment is created 100 s into the boot of a virtual clock
+    /// (the datalogger's first open writes its first time base row).
     pub fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let folder = meta().folder;
@@ -54,24 +54,19 @@ impl Rig {
         let cfg = DataloggerConfig::new(tmp.path());
         let p = cfg.db_path(&folder);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        drop(ManagerDb::create(&p, &meta(), &start_row(&clock), &script_files(), &[]).unwrap());
+        drop(ManagerDb::create(&p, &meta_now(&clock), &script_files(), &[]).unwrap());
         let ds = Datalogger::new(clock.clone(), cfg);
-        ds.open_experiment(&folder).unwrap();
-        ds.record(&dev(DEV)).unwrap();
-        Rig { _tmp: tmp, clock, ds, folder }
+        let opened = ds.open_experiment(&folder).unwrap();
+        assert_eq!(opened.id, meta().id);
+        Rig { _tmp: tmp, clock, ds, folder, id: meta().id }
     }
 
     /// The same data root, a new datalogger (a restart); it opens the
-    /// experiment again, with its recorded devices.
+    /// experiment again.
     pub fn restart(&mut self) {
         let cfg = self.ds.config().clone();
         self.ds = Datalogger::new(self.clock.clone(), cfg);
         self.ds.open_experiment(&self.folder).unwrap();
-    }
-
-    /// The manager's handle of the experiment.
-    pub fn manager_db(&self) -> ManagerDb {
-        ManagerDb::open(&self.ds.config().db_path(&self.folder)).unwrap()
     }
 
     /// The stored time base.
@@ -190,19 +185,32 @@ pub(crate) struct Tx<'a> {
     pub ds: &'a Datalogger,
     pub clock: &'a VirtualClock,
     pub conn: ConnId,
+    /// The experiment its items are tagged with from now on.
+    pub tag: std::cell::Cell<Option<ExperimentId>>,
 }
 
 /// Connects owner `owner` of `device` as `conn`: its old connection of the
 /// same name is "read" to its end and closed first (design.md 7.7).
+/// `DEV`'s items are tagged with the rig's experiment (a member running
+/// it), every other device's with none (idle).
 pub(crate) fn connect<'a>(rig: &'a Rig, conn: ConnId, device: &str, owner: &str) -> Tx<'a> {
-    connect_to(&rig.ds, &rig.clock, conn, device, owner)
+    let tag = (device == DEV).then_some(rig.id);
+    connect_to(&rig.ds, &rig.clock, conn, device, owner, tag)
 }
 
-pub(crate) fn connect_to<'a>(ds: &'a Datalogger, clock: &'a VirtualClock, conn: ConnId, device: &str, owner: &str) -> Tx<'a> {
+/// The same, tagging the sender's items with `tag`.
+pub(crate) fn connect_to<'a>(
+    ds: &'a Datalogger,
+    clock: &'a VirtualClock,
+    conn: ConnId,
+    device: &str,
+    owner: &str,
+    tag: Option<ExperimentId>,
+) -> Tx<'a> {
     for c in ds.hello(conn, &format!("reactor-{device}/{owner}")) {
         ds.closed(c);
     }
-    Tx { ds, clock, conn }
+    Tx { ds, clock, conn, tag: std::cell::Cell::new(tag) }
 }
 
 pub(crate) fn rec_meta() -> Meta {
@@ -216,6 +224,12 @@ impl Tx<'_> {
         stamp_of(self.clock)
     }
 
+    /// From now on its items are tagged with `tag`.
+    pub fn tagged(&self, tag: Option<ExperimentId>) -> &Self {
+        self.tag.set(tag);
+        self
+    }
+
     /// A value (a `var/` key with recording metadata), stamped now.
     pub fn set(&self, key: &str, value: impl Into<PlainValue>) -> &Self {
         self.set_at(self.now(), key, value)
@@ -223,7 +237,7 @@ impl Tx<'_> {
 
     /// The same with stamp `stamp`.
     pub fn set_at(&self, stamp: u64, key: &str, value: impl Into<PlainValue>) -> &Self {
-        let mut e = Entry::set(key, value).stamped(stamp);
+        let mut e = Entry::set(key, value).stamped(stamp).in_experiment(self.tag.get());
         if key.starts_with(keys::VAR) {
             e.meta = Some(rec_meta());
         }
@@ -233,7 +247,7 @@ impl Tx<'_> {
 
     /// A value without recording.
     pub fn plain(&self, key: &str, value: impl Into<PlainValue>) -> &Self {
-        let mut e = Entry::set(key, value).stamped(self.now());
+        let mut e = Entry::set(key, value).stamped(self.now()).in_experiment(self.tag.get());
         e.meta = Some(Meta::new(KeyKind::Output { persist: true }));
         self.ds.value(self.conn, ValueBatch { entries: vec![e] });
         self
@@ -241,18 +255,18 @@ impl Tx<'_> {
 
     /// A null.
     pub fn null(&self, key: &str) -> &Self {
-        self.ds.value(self.conn, ValueBatch { entries: vec![Entry::null(key).stamped(self.now())] });
+        self.ds.value(self.conn, ValueBatch { entries: vec![Entry::null(key).stamped(self.now()).in_experiment(self.tag.get())] });
         self
     }
 
     pub fn event(&self, name: &str) -> &Self {
-        let r = EventRecord::immediate("test", name, serde_json::json!({})).stamped(self.now());
+        let r = EventRecord::immediate("test", name, serde_json::json!({})).stamped(self.now()).in_experiment(self.tag.get());
         self.ds.event(self.conn, EventBatch { records: vec![r] });
         self
     }
 
     pub fn tx_event(&self, name: &str) -> &Self {
-        let r = EventRecord::transactional("test", name, serde_json::json!({})).stamped(self.now());
+        let r = EventRecord::transactional("test", name, serde_json::json!({})).stamped(self.now()).in_experiment(self.tag.get());
         self.ds.event(self.conn, EventBatch { records: vec![r] });
         self
     }
@@ -430,7 +444,7 @@ fn a_reconnecting_owner_sends_its_full_state_others_are_untouched() {
     b.set("var/s.x", 2i64); // not checkpointed
     assert_eq!(rig.ds.hello(12, &format!("reactor-{DEV}/script:s")), vec![11], "the old connection of the name");
     rig.ds.closed(11);
-    let b2 = Tx { ds: &rig.ds, clock: &rig.clock, conn: 12 };
+    let b2 = Tx { ds: &rig.ds, clock: &rig.clock, conn: 12, tag: std::cell::Cell::new(Some(rig.id)) };
     assert_eq!(rig.live(DEV)["var/s.x"], int(1), "nothing after the old connection's last checkpoint");
     assert_eq!(rig.live(DEV)["var/hw.t"], Some(PlainValue::Float(31.0)), "the other owner untouched");
     b2.set("var/s.x", 3i64).set("var/s.z", 4i64).checkpoint();
@@ -449,52 +463,60 @@ fn a_reconnecting_owner_sends_its_full_state_others_are_untouched() {
     assert_eq!(s["var/s.x"], PlainValue::Int(3));
 }
 
-/// Only the devices the manager names are stored, and the system device;
-/// nothing a device sent before "record"; `stop_recording` stops it
-/// (docs/datasink.md 5.2). The set is kept in the experiment's database.
+/// Only what is tagged with the open experiment's id is stored
+/// (docs/design.md 6.10): an idle reactor's items (no id) and those of
+/// another experiment are relayed only, without experiment time; the same
+/// connection's items with the id are stored. Items of a foreign id are
+/// logged once per connection and id.
 #[test]
-fn only_named_devices_are_recorded_from_record_to_stop_recording() {
-    let mut rig = Rig::new();
+fn only_items_of_the_open_experiment_are_stored() {
+    let rig = Rig::new();
     let sub = listen(&rig.ds);
     let o = connect(&rig, 20, DEV2, "adapters");
     o.set("var/hw.t", 1.0).plain("hw.id", "x").event("before").checkpoint();
     let items = sub.take();
     assert!(values_of(&items).contains(&("var/hw.t".into(), Some(PlainValue::Float(1.0)))), "relayed");
     assert!(items.iter().any(|i| matches!(i, StreamItem::Checkpoint(c) if c.device == dev(DEV2) && c.t_exp.is_none())), "no experiment time: {items:?}");
+    assert!(items.iter().any(|i| matches!(i, StreamItem::History(h) if h.experiment.is_none() && h.t_exp.is_none())), "{items:?}");
     rig.ds.commit_now().unwrap();
     assert!(rig.seqs(DEV2).is_empty() && rig.stored(DEV2).is_empty());
-    // Named: from now on; its owners' next rows are full rows.
-    rig.ds.record(&dev(DEV2)).unwrap();
-    o.set("var/hw.u", 2.0).event("after").checkpoint();
+    let warnings = || rig.ds.inspect(|b| b.foreign_warnings());
+    assert_eq!(warnings(), 0, "no id: no warning");
+    // Tagged with the experiment: stored, and relayed with its id.
+    o.tagged(Some(rig.id)).set("var/hw.u", 2.0).event("after").checkpoint();
     rig.ds.commit_now().unwrap();
     assert_eq!(rig.stored(DEV2).keys().cloned().collect::<Vec<_>>(), vec!["var/hw.u".to_string()], "nothing sent before");
     assert_eq!(rig.events(DEV2).into_iter().map(|e| e.1).collect::<Vec<_>>(), vec!["after"]);
-    assert_eq!(rig.rows(DEV2)[0].2.len(), 2, "a full row after record");
-    // Kept in the database: a restarted datalogger records it again.
-    rig.restart();
-    assert!(rig.ds.inspect(|b| b.recorded().contains(&dev(DEV2)) && b.recorded().contains(&dev(DEV))));
-    // Stopped: relayed only.
-    rig.ds.stop_recording(&dev(DEV2)).unwrap();
-    let o = connect(&rig, 21, DEV2, "adapters");
-    o.set("var/hw.u", 3.0).event("stopped").checkpoint();
+    let items = sub.take();
+    assert!(items.iter().any(|i| matches!(i, StreamItem::Values { entries, .. } if entries.iter().any(|e| e.key == "var/hw.u" && e.experiment == Some(rig.id)))));
+    assert!(items.iter().any(|i| matches!(i, StreamItem::Events { records, .. } if records[0].experiment == Some(rig.id) && records[0].t_exp.is_some())));
+    // Another experiment's: relayed only, and warned about once.
+    let other = Some(ExperimentId::from_bits(0xdead));
+    o.tagged(other).set("var/hw.u", 3.0).event("foreign").checkpoint();
+    o.set("var/hw.u", 4.0).checkpoint();
     rig.ds.commit_now().unwrap();
     assert_eq!(rig.stored(DEV2)["var/hw.u"], PlainValue::Float(2.0));
-    assert!(!rig.events(DEV2).iter().any(|e| e.1 == "stopped"));
-    rig.restart();
-    assert!(!rig.ds.inspect(|b| b.recorded().contains(&dev(DEV2))));
-    // The system device is always stored; `record` needs an open experiment.
+    assert!(!rig.events(DEV2).iter().any(|e| e.1 == "foreign"));
+    assert_eq!(rig.live(DEV2)["var/hw.u"], Some(PlainValue::Float(4.0)), "the live view has it");
+    assert_eq!(warnings(), 1, "once per connection and id");
+    // Once per connection and id: another connection warns again.
+    let o2 = connect(&rig, 21, DEV2, "script:s");
+    o2.tagged(other).set("var/s.x", 1.0).checkpoint();
+    assert_eq!(warnings(), 2);
+    // With no experiment open: relayed only, warned about.
     rig.ds.close_experiment(&rig.folder).unwrap();
-    assert!(matches!(rig.ds.record(&dev(DEV2)), Err(DataloggerError::NotOpen)));
+    let o3 = connect(&rig, 22, DEV, "script:s");
+    o3.set("var/s.x", 2.0).checkpoint();
+    assert_eq!(warnings(), 3);
 }
 
 /// A datalogger restart (nothing uncommitted survives it) with the owners
 /// coming back in any order, each sending its full state first (as a sink
-/// does on a new connection): the recorded set comes from the database,
+/// does on a new connection, with the ids its values were written with):
 /// the stored state of each device is each owner's last checkpointed state.
 #[test]
 fn after_a_datalogger_restart_owners_come_back_in_any_order() {
     let mut rig = Rig::new();
-    rig.ds.record(&dev(DEV2)).unwrap();
     let owners = ["adapters", "lifecycle", "script:a", "script:b"];
     let key = |o: &str| format!("var/{}.v", o.replace("script:", "").replace("lifecycle", "c").replace("adapters", "hw"));
     let mut want: BTreeMap<(&str, String), i64> = BTreeMap::new();
@@ -507,7 +529,7 @@ fn after_a_datalogger_restart_owners_come_back_in_any_order() {
         };
         for (d, o) in order {
             conn += 1;
-            let t = connect(&rig, conn, d, o);
+            let t = connect_to(&rig.ds, &rig.clock, conn, d, o, Some(rig.id));
             let k = key(o);
             // The full state of the new connection, then a step.
             if let Some(v) = want.get(&(d, k.clone())) {
@@ -523,7 +545,6 @@ fn after_a_datalogger_restart_owners_come_back_in_any_order() {
             rig.ds.commit_now().unwrap();
         }
         rig.restart();
-        assert!(rig.ds.inspect(|b| b.recorded().len()) == 2, "the recorded set from the database");
     }
     for d in [DEV, DEV2] {
         let s = rig.stored(d);
@@ -655,9 +676,9 @@ fn transactional_events_wait_for_their_connections_checkpoint() {
     assert_eq!(t, vec![0, 5, 10, 10], "the event's stamp (ms); a transactional one its checkpoint's");
 }
 
-/// Items of a recorded device get the experiment time of their source
-/// stamps through this boot's row: boot time plus its offset. A device
-/// not recorded gets none.
+/// Stored items get the experiment time of their source stamps through
+/// this boot's row: boot time plus its offset. Items of no experiment get
+/// none.
 #[test]
 fn times_are_the_experiment_time_of_this_boots_row() {
     let rig = Rig::new();
@@ -686,10 +707,11 @@ fn times_are_the_experiment_time_of_this_boots_row() {
     assert_eq!(rig.reader().state_commit(&dev(DEV)).unwrap().unwrap().t_exp, Some(2.5));
 }
 
-/// A new boot (a reboot of the virtual clock): until the manager writes
-/// its row nothing has experiment time; after a repeated `open_experiment`
-/// (the manager's, after it wrote the row) items continue from the highest
-/// stored time, and the old row stays as it is.
+/// A new boot (a reboot of the virtual clock): the datalogger, opening the
+/// experiment at its start, writes the boot's row before it stores
+/// anything (the only writer of the time base, design.md 8.1); items
+/// continue from the highest stored time, a repeated `open_experiment`
+/// answers the same row, and the old row stays as it is.
 #[test]
 fn a_new_boot_continues_from_its_row() {
     let mut rig = Rig::new();
@@ -700,10 +722,13 @@ fn a_new_boot_continues_from_its_row() {
     rig.clock.reboot();
     rig.clock.advance(Duration::from_secs(30));
     rig.restart();
-    let (row, new) = rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
-    assert!(new);
-    assert_eq!((row.segment, row.exp, row.boot, row.real), (1, 10.0, 0.0, None));
-    rig.ds.open_experiment(&rig.folder).unwrap();
+    let tb = rig.time_base();
+    assert_eq!(tb.len(), 2);
+    assert_eq!((tb[1].segment, tb[1].exp, tb[1].boot, tb[1].real), (1, 10.0, 0.0, None));
+    assert_eq!(tb[1].boot_id, rig.clock.boot_id());
+    let opened = rig.ds.open_experiment(&rig.folder).unwrap();
+    assert_eq!((opened.id, opened.segment, opened.time_offset_s), (rig.id, 1, 10.0));
+    assert_eq!(rig.time_base().len(), 2, "a repeated open writes nothing");
     let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 2i64).checkpoint();
     rig.ds.commit_now().unwrap();
@@ -738,8 +763,6 @@ fn the_current_row_is_anchored_on_trust_and_on_a_clock_setting() {
     rig.clock.reboot();
     rig.clock.advance(Duration::from_secs(20));
     rig.restart();
-    rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
-    rig.ds.open_experiment(&rig.folder).unwrap();
     let old = rig.time_base()[0].clone();
     // Not trusted: a clock setting changes nothing.
     rig.system_time(false);
@@ -766,17 +789,16 @@ fn the_current_row_is_anchored_on_trust_and_on_a_clock_setting() {
     assert_eq!(rig.time_base()[1].real, Some(EpochMs(1_900_000_070_000)));
 }
 
-/// A row the manager writes while the clock is trusted already is anchored
-/// as soon as the datalogger reads it.
+/// A new boot's row written while the clock is trusted already is
+/// anchored at once.
 #[test]
 fn a_new_row_under_a_trusted_clock_is_anchored_at_once() {
     let mut rig = Rig::new();
     rig.clock.reboot();
     rig.clock.advance(Duration::from_secs(7));
-    rig.restart();
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
     rig.system_time(true);
-    rig.ds.commit_now().unwrap();
-    rig.manager_db().boot_row(&rig.clock.boot_id()).unwrap();
     rig.ds.open_experiment(&rig.folder).unwrap();
     rig.ds.commit_now().unwrap();
     let wall = rig.clock.wall();
@@ -827,16 +849,12 @@ fn a_setting_of_the_system_clock_re_anchors_the_current_row() {
     let folder = meta().folder;
     let p = cfg.db_path(&folder);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    let start = TimeBaseRow {
-        segment: 0,
-        exp: 0.0,
-        boot: clock.boot_ns() as f64 / 1e9,
-        real: Some(clock.wall()),
-        boot_id: clock.boot_id(),
-    };
-    drop(ManagerDb::create(&p, &meta(), &start, &script_files(), &[]).unwrap());
+    let mut m = meta();
+    m.created = clock.wall();
+    drop(ManagerDb::create(&p, &m, &script_files(), &[]).unwrap());
     let ds = Datalogger::new(clock.clone(), cfg);
     ds.open_experiment(&folder).unwrap();
+    let start = chibio_store_read::DbReader::open(&p).unwrap().time_base().unwrap().rows[0].clone();
     ds.spawn_clock_watch().expect("the clock watch");
     system_time(&ds, true);
     ds.commit_now().unwrap();
@@ -1054,7 +1072,7 @@ fn a_full_queue_drops_and_counts_and_never_stops_reading() {
     let big = "x".repeat(1000);
     let mut n = 0;
     while !rig.ds.full() {
-        let r = EventRecord::immediate("t", "e", serde_json::json!({ "x": big }));
+        let r = EventRecord::immediate("t", "e", serde_json::json!({ "x": big })).in_experiment(Some(rig.id));
         rig.ds.event(10, EventBatch { records: vec![r] });
         n += 1;
         assert!(n < 100_000);
@@ -1088,10 +1106,13 @@ fn a_full_queue_drops_and_counts_and_never_stops_reading() {
     assert!(lost[0].count.unwrap() >= 111 && lost[0].first_seq.is_none(), "{lost:?}");
 }
 
-/// A new experiment with the same reactor processes: "record" makes each
-/// owner's next row a full row.
+/// A new experiment with the same reactor processes: what they send tagged
+/// with the old experiment's id is not stored in the new one; the values
+/// tagged with the new id (the reactor re-tags its values at `run`) are,
+/// each owner's first row with every one of them. The new experiment's
+/// first time base row is the datalogger's, at its creation.
 #[test]
-fn a_new_experiment_starts_with_full_history_rows() {
+fn a_new_experiment_stores_only_its_own_items() {
     let rig = Rig::new();
     let c = connect(&rig, 10, DEV, "lifecycle");
     c.set("var/a.x", 1i64).set("var/a.y", 2i64).checkpoint();
@@ -1099,14 +1120,20 @@ fn a_new_experiment_starts_with_full_history_rows() {
     rig.ds.commit_now().unwrap();
     assert_eq!(rig.history(DEV).len(), 3);
     rig.ds.close_experiment(&rig.folder).unwrap();
-    let mut m = meta();
+    let mut m = meta_now(&rig.clock);
     m.folder = "2026-12-10T08-00-00_second".into();
+    m.id = ExperimentId::from_bits(0xb);
     let p = rig.ds.config().db_path(&m.folder);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(ManagerDb::create(&p, &m, &start_row(&rig.clock), &script_files(), &[]).unwrap());
-    rig.ds.open_experiment(&m.folder).unwrap();
-    rig.ds.record(&dev(DEV)).unwrap();
+    drop(ManagerDb::create(&p, &m, &script_files(), &[]).unwrap());
+    rig.clock.advance(Duration::from_secs(3));
+    let opened = rig.ds.open_experiment(&m.folder).unwrap();
+    assert_eq!((opened.id, opened.segment), (m.id, 0));
+    assert!((opened.time_offset_s + rig.clock.boot_ns() as f64 / 1e9 - 3.0).abs() < 1e-6, "time 0 at the creation: {opened:?}");
     c.plain("status/x", 1i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert!(rig.history_in(&m.folder, DEV).is_empty(), "the old experiment's items stay out");
+    c.tagged(Some(m.id)).set("var/a.x", 3i64).set("var/a.y", 2i64).checkpoint();
     rig.ds.commit_now().unwrap();
     let h: Vec<(String, Option<f64>)> = rig.history_in(&m.folder, DEV).into_iter().map(|(_, n, v)| (n, v)).collect();
     assert_eq!(h, vec![("a.x".into(), Some(3.0)), ("a.y".into(), Some(2.0))], "B's first row has every record variable");
@@ -1138,4 +1165,40 @@ fn system_events_are_stored_only_with_an_experiment_open() {
     rig.ds.commit_now().unwrap();
     let ev: Vec<String> = rig.events("system").into_iter().map(|e| e.1).filter(|e| e != RECORDS_LOST).collect();
     assert_eq!(ev, vec!["fault_open"]);
+}
+
+/// After a reboot every stored item has experiment time (review finding
+/// 2): the datalogger writes the new boot's row when it opens the
+/// experiment, before it stores anything; what arrives before it opens it
+/// is relayed only.
+#[test]
+fn after_a_reboot_nothing_is_stored_without_experiment_time() {
+    let mut rig = Rig::new();
+    let c = connect(&rig, 10, DEV, "adapters");
+    rig.clock.advance(Duration::from_secs(10));
+    c.set("var/hw.stir.level", 0.5f64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    rig.clock.reboot();
+    rig.clock.advance(Duration::from_secs(5));
+    // A new datalogger: a reactor is faster than its open.
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    let c = connect(&rig, 11, DEV, "adapters");
+    c.set("var/hw.stir.level", 0.6f64).event("early").checkpoint();
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    c.set("var/hw.stir.level", 0.7f64).event("heater_locked").checkpoint();
+    rig.ds.commit_now().unwrap();
+    let rows: Vec<(i64, i64, Option<f64>)> = rig
+        .reader()
+        .connection()
+        .prepare("SELECT seq, kind, t_exp FROM records ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(rows.iter().all(|r| r.2.is_some()), "rows without experiment time: {rows:?}");
+    assert_eq!(rig.events(DEV).into_iter().map(|e| e.1).filter(|e| e != RECORDS_LOST).collect::<Vec<_>>(), vec!["heater_locked"]);
+    assert_eq!(rig.stored(DEV)["var/hw.stir.level"], PlainValue::Float(0.7));
+    assert_eq!(rig.time_base().len(), 2);
 }

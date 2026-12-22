@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use chibio_api::clock::EpochMs;
 use chibio_api::data::{CurrentExperimentFile, SCHEMA_VERSION};
-use chibio_api::ids::DeviceId;
+use chibio_api::ids::{DeviceId, ExperimentId};
 use chibio_api::stream::{Entry, EventRecord, KeyKind, ListenRequest, Meta, PlainValue, StreamItem};
 use chibio_api::time::ClockTrust;
 use chibio_clock::{Clock, SystemClock};
@@ -22,7 +22,7 @@ use chibio_cq::services::datalogger::{
 };
 use chibio_datalogger::db::ManagerDb;
 use chibio_datalogger::{Datalogger, DataloggerConfig, serve};
-use chibio_store_read::{DbReader, ExperimentMeta, TimeBaseRow};
+use chibio_store_read::{DbReader, ExperimentMeta};
 
 const FOLDER: &str = "2026-12-09T08-00-00_test";
 const DEV: &str = "49163623021729157794";
@@ -32,11 +32,15 @@ fn dev(s: &str) -> DeviceId {
     DeviceId::new(s).unwrap()
 }
 
+/// The experiment's id: what the owners tag their items with.
+const ID: ExperimentId = ExperimentId::from_bits(0x5eed);
+
 fn meta() -> ExperimentMeta {
     ExperimentMeta {
+        id: ID,
         folder: FOLDER.into(),
         name: "test".into(),
-        created: EpochMs(1_796_800_000_000),
+        created: SystemClock.wall(),
         created_clock: ClockTrust::UserConfirmed,
         ending: None,
         ended: None,
@@ -57,15 +61,8 @@ fn data_root(dir: &Path) -> DataloggerConfig {
     let cfg = DataloggerConfig::new(dir.join("data"));
     let p = cfg.db_path(FOLDER);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    drop(ManagerDb::create(&p, &meta(), &start_row(), &[], &[]).unwrap());
+    drop(ManagerDb::create(&p, &meta(), &[], &[]).unwrap());
     cfg
-}
-
-/// The first `time_base` row of an experiment created now in this boot.
-fn start_row() -> TimeBaseRow {
-    use chibio_clock::Clock;
-    let c = SystemClock;
-    TimeBaseRow { segment: 0, exp: 0.0, boot: c.boot_ns() as f64 / 1e9, real: Some(c.wall()), boot_id: c.boot_id() }
 }
 
 struct Rig {
@@ -154,8 +151,9 @@ fn stored_in(cfg: &DataloggerConfig, d: &str) -> BTreeMap<String, PlainValue> {
     DbReader::open(&cfg.db_path(FOLDER)).unwrap().state(&dev(d)).unwrap().into_iter().filter_map(|e| Some((e.key, e.value?))).collect()
 }
 
+/// An event of the experiment, stamped now.
 fn event(name: &str) -> EventRecord {
-    EventRecord::immediate("test", name, serde_json::json!({})).stamped(now_us())
+    EventRecord::immediate("test", name, serde_json::json!({})).stamped(now_us()).in_experiment(Some(ID))
 }
 
 /// The source stamp of now (boot time, µs).
@@ -163,9 +161,9 @@ fn now_us() -> u64 {
     (SystemClock.boot_ns() / 1000) as u64
 }
 
-/// A value with metadata, stamped now.
+/// A value of the experiment with metadata, stamped now.
 fn val(key: &str, v: impl Into<PlainValue>) -> Entry {
-    let mut e = Entry::set(key, v).stamped(now_us());
+    let mut e = Entry::set(key, v).stamped(now_us()).in_experiment(Some(ID));
     e.meta = Some(Meta::new(KeyKind::Output { persist: true }));
     e
 }
@@ -252,19 +250,22 @@ impl Drop for Owner {
     }
 }
 
-/// Two owners of a device: their values, events and checkpoints land in the
-/// database once the manager said "record" (docs/datasink.md 5.2); before,
-/// nothing; after "stop recording", nothing new.
+/// Two owners of a device: their values, events and checkpoints tagged
+/// with the experiment's id land in the database (docs/design.md 6.10);
+/// untagged ones (before, after) are not stored.
 #[test]
 fn two_owners_values_events_and_checkpoints_land_in_the_database() {
     let rig = Rig::new();
     let a = rig.owner("adapters");
     let s = rig.owner("script:s");
-    a.step(vec![val("hw.id", "x")], vec![event("before")]);
+    let untagged = |mut e: Entry| {
+        e.experiment = None;
+        e
+    };
+    a.step(vec![untagged(val("hw.id", "x"))], vec![event("before").in_experiment(None)]);
     a.settle();
     rig.client().flush(false).unwrap();
-    assert!(rig.stored().is_empty(), "not recorded yet");
-    rig.client().record(&dev(DEV)).unwrap();
+    assert!(rig.stored().is_empty(), "not of the experiment");
     s.step(vec![val("var/s.x", 1i64)], vec![event("ran")]);
     s.step(vec![val("var/s.x", 2i64)], vec![]);
     a.step(vec![val("var/hw.t", 30.0)], vec![event("stop")]);
@@ -272,13 +273,12 @@ fn two_owners_values_events_and_checkpoints_land_in_the_database() {
     a.settle();
     rig.client().flush(true).unwrap();
     let st = rig.stored();
-    assert_eq!(st.keys().cloned().collect::<Vec<_>>(), vec!["var/hw.t", "var/s.x"], "nothing sent before record: {st:?}");
+    assert_eq!(st.keys().cloned().collect::<Vec<_>>(), vec!["var/hw.t", "var/s.x"], "nothing untagged: {st:?}");
     assert_eq!(st["var/s.x"], PlainValue::Int(2));
     let mut names: Vec<String> = rig.events(DEV).into_iter().map(|e| e.0).collect();
     names.sort();
     assert_eq!(names, vec!["ran", "stop"]);
-    rig.client().stop_recording(&dev(DEV)).unwrap();
-    s.step(vec![val("var/s.x", 3i64)], vec![]);
+    s.step(vec![untagged(val("var/s.x", 3i64))], vec![]);
     s.settle();
     rig.client().flush(false).unwrap();
     assert_eq!(rig.stored()["var/s.x"], PlainValue::Int(2));
@@ -290,7 +290,6 @@ fn two_owners_values_events_and_checkpoints_land_in_the_database() {
 #[test]
 fn a_full_state_larger_than_the_buffers_is_delivered_and_so_is_a_snapshot() {
     let rig = Rig::new();
-    rig.client().record(&dev(DEV)).unwrap();
     let big = "y".repeat(1500);
     // 12 owners of ~150 KB each, ~1.8 MB in all: above the sinks' send
     // buffers and the datalogger's. (One owner's 1.8 MB would take minutes:
@@ -325,7 +324,6 @@ fn a_full_state_larger_than_the_buffers_is_delivered_and_so_is_a_snapshot() {
 #[test]
 fn the_end_of_a_crashed_owners_connection_commits_its_last_checkpoint_at_once() {
     let rig = Rig::with(|c| c.commit_interval = Duration::from_secs(600));
-    rig.client().record(&dev(DEV)).unwrap();
     let o = rig.owner("script:s");
     o.step(vec![val("var/s.x", 1i64)], vec![]);
     o.settle();
@@ -343,7 +341,6 @@ fn the_end_of_a_crashed_owners_connection_commits_its_last_checkpoint_at_once() 
 #[test]
 fn flush_answers_with_an_owner_that_keeps_sending() {
     let rig = Rig::new();
-    rig.client().record(&dev(DEV)).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let sock = rig.sock();
     let stop2 = stop.clone();
@@ -406,13 +403,12 @@ fn the_supervisor_never_blocks_and_its_state_arrives_once_the_datalogger_is_up()
 
 /// A datalogger restart: the owners reconnect (the one that sends first,
 /// the others by the wake of their process's reconnect counter) and send
-/// their full state; the recorded set comes from the database; the stored
+/// their full state (with the ids of their values); the stored
 /// state is every owner's last checkpointed state; `flush` never waits
 /// for an owner.
 #[test]
 fn after_a_datalogger_restart_the_owners_full_states_are_stored() {
     let mut rig = Rig::new();
-    rig.client().record(&dev(DEV)).unwrap();
     let rc = Reconnects::new();
     let owners: Vec<Owner> = ["adapters", "lifecycle", "script:s"]
         .iter()
@@ -493,11 +489,11 @@ fn set_pointer(cfg: &DataloggerConfig) {
     std::fs::write(&pointer, serde_json::to_string(&p).unwrap()).unwrap();
 }
 
-/// The binary restarted after a kill resumes the current experiment with
-/// its recorded devices before the owners reconnect (review G3); a SIGTERM
+/// The binary restarted after a kill resumes the current experiment
+/// before the owners reconnect (review G3); a SIGTERM
 /// stop marks a clean stop; an ended experiment is never reopened.
 #[test]
-fn the_binary_resumes_the_current_experiment_with_its_recorded_devices() {
+fn the_binary_resumes_the_current_experiment() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = data_root(tmp.path());
     set_pointer(&cfg);
@@ -505,7 +501,6 @@ fn the_binary_resumes_the_current_experiment_with_its_recorded_devices() {
     let sock_dir = tmp.path().join("sock");
     let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
     wait_until("the binary to serve", || client.health().is_ok());
-    client.record(&dev(DEV)).unwrap();
     let o = Owner::new(socket_path(&sock_dir), &format!("reactor-{DEV}"), "lifecycle", Reconnects::new());
     o.step(vec![val("var/c.x", 1i64)], vec![event("a"), event("b")]);
     o.settle();
@@ -518,7 +513,7 @@ fn the_binary_resumes_the_current_experiment_with_its_recorded_devices() {
     o.step(vec![val("var/c.x", 2i64)], vec![event("c")]);
     o.settle();
     client.flush(true).unwrap();
-    assert_eq!(stored_in(&cfg, DEV)["var/c.x"], PlainValue::Int(2), "stored without a new record");
+    assert_eq!(stored_in(&cfg, DEV)["var/c.x"], PlainValue::Int(2), "stored without the manager");
     drop(o);
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
@@ -551,9 +546,6 @@ fn a_stop_under_load_from_eight_reactors_loses_nothing_and_ends_in_time() {
     let client = DataloggerClient::new(wire::ext_socket_path(&sock_dir), "m");
     wait_until("the binary to serve", || client.health().is_ok());
     let devices: Vec<String> = (0..8).map(|i| format!("4916362302172915{i:04}")).collect();
-    for d in &devices {
-        client.record(&dev(d)).unwrap();
-    }
     let halfway = Arc::new(std::sync::Barrier::new(devices.len() + 1));
     let threads: Vec<_> = devices
         .iter()
@@ -624,7 +616,7 @@ impl Rng {
 /// database locked by another writer (failed commits). After the chaos:
 /// the stored state of every device is each owner's last value; per
 /// variable the history rows grow in time and value; per owner the stored
-/// events keep their order; the recorded set survived every restart; the
+/// events keep their order; the
 /// binary never panicked and its memory stayed bounded.
 /// `STRESS_SECS` (default 60), `STRESS_SEED` (default: the time).
 #[test]
@@ -640,9 +632,6 @@ fn stress_owners_against_a_killed_stalled_and_locked_binary() {
     let proc = Arc::new(Mutex::new(spawn_binary_with(tmp.path(), &cfg, 1)));
     wait_until("the binary to serve", || client.health().is_ok());
     let devices: Vec<String> = (0..4).map(|i| format!("4916362302172915{i:04}")).collect();
-    for d in &devices {
-        client.record(&dev(d)).unwrap();
-    }
     let owners = ["adapters", "lifecycle", "script:a", "script:b"];
     let stop = Arc::new(AtomicBool::new(false));
     let threads: Vec<_> = devices
@@ -669,7 +658,9 @@ fn stress_owners_against_a_killed_stalled_and_locked_binary() {
                         // Now and then a large value.
                         es.push(val(&format!("script/{o}/big"), "z".repeat(3000 + i as usize % 1000)));
                     }
-                    let ev = (i % 5 == 0).then(|| EventRecord::immediate(o.clone(), "n", serde_json::json!({ "n": i })).stamped(now_us()));
+                    let ev = (i % 5 == 0).then(|| {
+                        EventRecord::immediate(o.clone(), "n", serde_json::json!({ "n": i })).stamped(now_us()).in_experiment(Some(ID))
+                    });
                     let t0 = Instant::now();
                     own.step(es, ev.into_iter().collect());
                     longest = longest.max(t0.elapsed());

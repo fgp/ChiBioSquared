@@ -21,6 +21,7 @@ pub(crate) fn dev(s: &str) -> DeviceId {
 
 pub(crate) fn meta() -> ExperimentMeta {
     ExperimentMeta {
+        id: chibio_api::ids::ExperimentId::from_bits(0x1234_5678_9abc_def0),
         folder: "2026-12-09T08-00-00_test".into(),
         name: "test".into(),
         created: EpochMs(1_796_800_000_000),
@@ -66,9 +67,13 @@ pub(crate) fn start() -> TimeBaseRow {
     TimeBaseRow { segment: 0, exp: 0.0, boot: 100.0, real: Some(meta().created), boot_id: BOOT_A.into() }
 }
 
-/// A database as the supervisor creates it, with [`script_files`].
+/// A database as the manager creates it, with [`script_files`], and its
+/// first time base row as the datalogger writes it at its first open
+/// (100 s into boot `boot-a`, at the creation).
 pub(crate) fn create_db(p: &Path) -> ManagerDb {
-    ManagerDb::create(p, &meta(), &start(), &script_files(), &[]).unwrap()
+    let s = ManagerDb::create(p, &meta(), &script_files(), &[]).unwrap();
+    assert_eq!(ExperimentDb::open(p).unwrap().boot_row(BOOT_A, 100.0, meta().created).unwrap(), (start(), true));
+    s
 }
 
 pub(crate) fn new_db(dir: &Path) -> (PathBuf, ManagerDb) {
@@ -81,7 +86,7 @@ pub(crate) fn new_db(dir: &Path) -> (PathBuf, ManagerDb) {
 pub(crate) fn hist(seq: u64, values: &[(&str, Option<Value>)]) -> Row {
     Row {
         seq,
-        times: RowTimes { t_exp: Some(seq as f64 * 1.5), slot: Some(Slot::M0.to_string()) },
+        times: RowTimes { t_exp: Some(seq as f64 * 1.5), slot: Some(Slot::M0.to_string()), experiment: None },
         body: RowBody::History { values: values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() },
     }
 }
@@ -107,7 +112,7 @@ fn create_open_and_header() {
     let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     assert_eq!(ps, schema::PAGE_SIZE as i64);
     assert!(!tmp.path().join("experiment.sqlite.tmp").exists());
-    assert!(matches!(ManagerDb::create(&p, &meta(), &start(), &[], &[]), Err(DbError::AlreadyExists(_))));
+    assert!(matches!(ManagerDb::create(&p, &meta(), &[], &[]), Err(DbError::AlreadyExists(_))));
     // The copy of the library as recorded at the creation, declarations and
     // load errors included, by path.
     let r = DbReader::open(&p).unwrap();
@@ -212,18 +217,13 @@ fn a_new_database_has_the_current_schema() {
     assert_eq!(idx, 1);
 }
 
-/// The recorded devices (docs/datasink.md 5.2) and null state values.
+/// Null state values.
 #[test]
-fn the_recorded_set_and_null_values_are_kept() {
+fn null_values_are_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let (p, _s) = new_db(tmp.path());
     let mut w = ExperimentDb::open(&p).unwrap();
-    assert!(w.recorded().unwrap().is_empty());
-    w.set_recorded(&dev(DEV_A), true).unwrap();
-    w.set_recorded(&dev(DEV_A), true).unwrap();
-    w.set_recorded(&dev(DEV_B), true).unwrap();
-    w.set_recorded(&dev(DEV_B), false).unwrap();
-    assert_eq!(w.recorded().unwrap().into_iter().collect::<Vec<_>>(), vec![dev(DEV_A)]);
+    assert_eq!(w.experiment_id().unwrap(), meta().id);
     let up = |v: Option<chibio_api::stream::PlainValue>| DeviceWrite {
         device: dev(DEV_A),
         upserts: vec![("status/paused".into(), v, None)],
@@ -237,8 +237,6 @@ fn the_recorded_set_and_null_values_are_kept() {
         .query_row("SELECT count(*), max(value) FROM state WHERE key = 'status/paused'", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!(n, (1, None), "a null is a NULL row, not a deletion");
-    drop(w);
-    assert_eq!(ExperimentDb::open(&p).unwrap().recorded().unwrap().len(), 1);
 }
 
 #[test]
@@ -267,20 +265,22 @@ fn a_sync_commit_runs_with_synchronous_full() {
     assert_eq!(w.synchronous_at_commit, 1, "NORMAL again");
 }
 
-/// The creation writes the first row: segment 0 at 0 s, with the boot
-/// time and real time of the creation. A first row without a real time
-/// (or not at 0) is refused.
+/// The creation writes no time base: the datalogger's first open of the
+/// experiment writes the first row (segment 0 at 0 s), the creation's real
+/// time projected back into the boot time of the open.
 #[test]
-fn the_first_time_base_row_is_written_at_the_creation() {
+fn the_first_time_base_row_is_the_datalogger_s() {
     let tmp = tempfile::tempdir().unwrap();
-    let (p, s) = new_db(tmp.path());
-    assert_eq!(s.time_base().unwrap().rows, vec![start()]);
+    let p = db_path(tmp.path());
+    let s = ManagerDb::create(&p, &meta(), &[], &[]).unwrap();
+    assert!(s.time_base().unwrap().rows.is_empty());
+    // Opened 2.5 s after the creation, 102.5 s into the boot.
+    let w = ExperimentDb::open(&p).unwrap();
+    let (row, new) = w.boot_row(BOOT_A, 102.5, EpochMs(meta().created.0 + 2500)).unwrap();
+    assert!(new);
+    assert_eq!(row, start());
     assert_eq!(DbReader::open(&p).unwrap().time_base().unwrap().rows, vec![start()]);
-    let other = tmp.path().join("other.sqlite");
-    let floating = TimeBaseRow { real: None, ..start() };
-    assert!(matches!(ManagerDb::create(&other, &meta(), &floating, &[], &[]), Err(DbError::Invalid(_))));
-    let late = TimeBaseRow { exp: 5.0, ..start() };
-    assert!(matches!(ManagerDb::create(&other, &meta(), &late, &[], &[]), Err(DbError::Invalid(_))));
+    assert_eq!(DbReader::open(&p).unwrap().experiment().unwrap().id, meta().id);
 }
 
 /// A new boot's row: the next segment, at the highest experiment time
@@ -289,10 +289,11 @@ fn the_first_time_base_row_is_written_at_the_creation() {
 #[test]
 fn a_new_boot_gets_a_row_at_the_highest_stored_time() {
     let tmp = tempfile::tempdir().unwrap();
-    let (p, s) = new_db(tmp.path());
-    // The boot of the creation has its row.
-    assert_eq!(s.boot_row(BOOT_A).unwrap(), (start(), false));
+    let (p, _s) = new_db(tmp.path());
     let mut w = ExperimentDb::open(&p).unwrap();
+    let boot_row = |w: &ExperimentDb, b: &str| w.boot_row(b, 3.0, now()).unwrap();
+    // The boot of the creation has its row.
+    assert_eq!(boot_row(&w, BOOT_A), (start(), false));
     // Device A's records up to 4 x 1.5 = 6 s, device B's stored state at 7.25 s.
     write(&mut w, DEV_A, (1..=4).map(|i| hist(i, &[("x.v", Some(Value::Int(1)))])).collect(), now());
     let commit = DeviceWrite {
@@ -302,13 +303,13 @@ fn a_new_boot_gets_a_row_at_the_highest_stored_time() {
         commit: Some(StateCommit { seq: 0, t_exp: Some(7.25) }),
     };
     w.commit(&[commit], now(), false).unwrap();
-    let (row, new) = s.boot_row("boot-b").unwrap();
+    let (row, new) = boot_row(&w, "boot-b");
     assert!(new);
     assert_eq!(row, TimeBaseRow { segment: 1, exp: 7.25, boot: 0.0, real: None, boot_id: "boot-b".into() });
     assert_eq!(row.offset(), 7.25);
-    assert_eq!(s.boot_row("boot-b").unwrap(), (row.clone(), false));
+    assert_eq!(boot_row(&w, "boot-b"), (row.clone(), false));
     // A boot that stores nothing: the next one starts where it started.
-    let (row_c, _) = s.boot_row("boot-c").unwrap();
+    let (row_c, _) = boot_row(&w, "boot-c");
     assert_eq!((row_c.segment, row_c.exp), (2, 7.25));
     let tb = DbReader::open(&p).unwrap().time_base().unwrap();
     assert_eq!(tb.rows, vec![start(), row, row_c]);
@@ -318,9 +319,9 @@ fn a_new_boot_gets_a_row_at_the_highest_stored_time() {
 #[test]
 fn anchoring_sets_one_rows_real_time() {
     let tmp = tempfile::tempdir().unwrap();
-    let (p, s) = new_db(tmp.path());
-    let (row, _) = s.boot_row("boot-b").unwrap();
+    let (p, _s) = new_db(tmp.path());
     let w = ExperimentDb::open(&p).unwrap();
+    let (row, _) = w.boot_row("boot-b", 3.0, now()).unwrap();
     w.anchor(row.segment, EpochMs(1_900_000_000_000)).unwrap();
     w.anchor(row.segment, EpochMs(1_900_000_005_000)).unwrap();
     let tb = w.time_base().unwrap();
@@ -337,7 +338,7 @@ fn the_samples_view_has_both_times() {
     let mut w = ExperimentDb::open(&p).unwrap();
     write(&mut w, DEV_A, vec![hist(2, &[("x.v", Some(Value::Int(1)))])], now());
     // Boot b (floating) at 3 s, its row at boot 0 s; a sample at 4.5 s.
-    s.boot_row("boot-b").unwrap();
+    w.boot_row("boot-b", 3.0, now()).unwrap();
     write(&mut w, DEV_A, vec![hist(3, &[("x.v", Some(Value::Int(2)))])], now());
     let rows: Vec<(f64, i64)> = s
         .connection()

@@ -16,6 +16,9 @@ pub const SCHEMA: &str = r#"
 -- Experiment metadata; the manager's.
 CREATE TABLE experiment (
   id INTEGER PRIMARY KEY CHECK (id = 1),
+  -- The experiment's id (16 hex digits, random, drawn at the creation):
+  -- what every value and event of the data stream names (design.md 6.10).
+  experiment_id TEXT NOT NULL,
   folder TEXT NOT NULL,
   name TEXT NOT NULL,
   created INTEGER NOT NULL,
@@ -76,23 +79,17 @@ CREATE TABLE scripts (
 -- instant in three bases: exp (experiment time, s), boot (CLOCK_BOOTTIME of
 -- that boot, s) and real (epoch ms; NULL: floating, the boot's real time is
 -- not known). The first row (segment 0) is the start (exp 0) and always has
--- real; a later row is a boot's instant (boot 0) at the highest experiment
--- time stored before it. Written by the manager (a row per boot, at its
--- first resume) and the datalogger (real, while the clock is trusted;
--- only the current boot's row). boot_id finds the current boot's row.
+-- real (the creation's trusted time); a later row is a boot's instant
+-- (boot 0) at the highest experiment time stored before it. Written only
+-- by the datalogger: a boot's row when it opens the experiment in a boot
+-- that has none (before it stores anything), `real` of the current boot's
+-- row while the clock is trusted. boot_id finds the current boot's row.
 CREATE TABLE time_base (
   segment INTEGER PRIMARY KEY,
   exp REAL NOT NULL,
   boot REAL NOT NULL,
   real INTEGER,
   boot_id TEXT NOT NULL UNIQUE
-) STRICT;
-
--- The devices the datalogger records (docs/datasink.md 5.2): named by the
--- manager (`record`, `stop_recording`), read back when the datalogger opens
--- the experiment again after its restart. Written by the datalogger.
-CREATE TABLE recorded (
-  device_id TEXT PRIMARY KEY
 ) STRICT;
 
 -- The data stream (design.md 6.10): numbered per device by the
@@ -136,9 +133,9 @@ CREATE TABLE sample_values (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX sample_values_var ON sample_values(dev, var, seq);
 
--- A recorded device's state as of its last commit (docs/datasink.md 5.1):
--- one row per key it sent while recorded, each owner's part as of its last
--- checkpoint. Scalars as SQLite values, arrays and maps as JSON text, null
+-- A device's state as of its last commit (design.md 7.5): one row per key
+-- it sent tagged with this experiment's id, each owner's part as of its
+-- last checkpoint. Scalars as SQLite values, arrays and maps as JSON text, null
 -- as NULL; meta the key's metadata as JSON. Rows are only ever overwritten.
 CREATE TABLE state (
   dev INTEGER NOT NULL REFERENCES devices,
