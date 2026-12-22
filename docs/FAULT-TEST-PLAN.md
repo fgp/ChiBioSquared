@@ -21,7 +21,7 @@ Items planned but not implemented are marked **(not implemented)**.
 
 | Tier | What runs | Time | Faults | Where |
 |---|---|---|---|---|
-| **T1** in-process | `SimBackend` + `HalCore` + adapters + `Coordinator`/`ScriptHost` on a `VirtualClock` (as `std_scripts.rs::sim`, `coordinator/tests::Rig`, `chibioctl script test`) | virtual: 48 h in seconds | every sim hook, called directly; deterministic per seed | host, `cargo test` |
+| **T1** in-process | `SimBackend` + `HalCore` + adapters + `Reactor`/`ScriptHost` + an in-process datalogger on a `VirtualClock` (as `std_scripts.rs::sim`, `reactor/tests::Rig`, `chibioctl script test`) | virtual: 48 h in seconds | every sim hook, called directly; deterministic per seed | host, `cargo test` |
 | **T2** processes on the sim | real binaries (`chibio-supervisor` → `chibio-hal --backend sim`, `chibio-reactor`, `chibio-datalogger`, `chibio-manager`, `chibio-web`), as `full_stack.rs` | real time (the binaries run the sim on the system clock) | signals (STOP/CONT/KILL/TERM); sim faults over RPC (§4.1); storage and clock faults | host; also on the device with `--backend sim` (1 slow core, no lock needed) |
 | **T3** device | the stack with `--backend real` on all connected reactors | real time | signals; I2C faults by `strace` syscall injection into the unmodified HAL (§4.2, the user's decision), under §5 | device |
 
@@ -62,7 +62,7 @@ The tests of the rows are in
 ### 2.2–2.5 The other std scripts
 
 The chemostat, the OD calibration and the
-turbidostat are tested in `crates/chibio-control/src/coordinator/tests/nextgen.rs`,
+turbidostat are tested in `crates/chibio-control/src/reactor/tests/nextgen.rs`,
 the turbidostat with the zigzag in `crates/chibio-testkit/tests/scripts_cycle.rs`,
 and on 8 reactors with a fast-growing culture in `tests/experiment.rs` there;
 where the sections below speak of the cycle, its tests use these three.
@@ -74,7 +74,7 @@ where the sections below speak of the cycle, its tests use these three.
 | IN1 | full standard set + a test script that drives an LED and the UV (`lamp`), 48 h, with random changes of the inputs every few minutes within the declared ranges (seeded) | invariants of §6.2 hold; no script is deactivated involuntarily |
 | IN2 | manual session takes / releases / lets expire each output a script owns (stir, pumps, heater, LEDs, UV) in each cycle phase | ownership exactly as controlscripts.md; after the session ends (10 s TTL) the script's value is re-applied; a session never outlives its TTL at the HAL |
 | IN3 | `all-off` in each cycle phase | every output and pump 0 within 1 s; scripts stay in a consistent state and the next cycle is normal |
-| IN4 | experiment end in each phase; end while a script's last run has failed; end while paused (device absent); new experiment right after | all outputs 0, leases gone, final checkpoint, DB invariants (`full_stack` checks), new run starts uncalibrated |
+| IN4 | experiment end in each phase; end while a script's last run has failed; end while paused (device absent); new experiment right after | all outputs 0, leases gone, every owner's last checkpoint stored (the manager's `flush` with sync), DB invariants (`full_stack` checks), new run starts uncalibrated |
 | IN5 | script fails repeatedly while owning outputs: each std script with an injected throw (test-only wrapper script that owns the same outputs is enough) | the script stays active and keeps its outputs at the values of its last good run; other scripts continue |
 | IN6 | activate/deactivate storms: 50 toggles of each script at random times (seeded), incl. while a handler runs | no stuck `busy`, no orphan timers, no leaked leases (`HalHealth` lease count returns to baseline) |
 | IN7 | set-variable storms from two clients (web + ctl) on the same variables | last write wins, each write recorded once, no script error |
@@ -148,7 +148,7 @@ syscall injection on the device, per reactor but not per chip: §4.2)
 | P5 | whole-stack freeze (all processes stopped, e.g. CPU starvation) | = P2 for the hardware; on resume everything recovers without a restart |
 | P6 | CPU starvation without stopping (`stress`-like load, `nice`d spinners) | watchdog jitter stays inside the trip time; no false `executor stuck`; no script deadline failures |
 | P7 | client lock-ups: `chibioctl --hold` or a browser holding a manual session is stopped/killed | session TTL 10 s + HAL lease/TTL (hal.md 3). **(Not implemented as a lock-up scenario.)** Session expiry is covered in T1 (`scripts_misc::in2_a_manual_session_holds_a_free_output_only_while_renewed`), the `--hold` loop by `chibioctl`'s unit tests |
-| P8 | datalogger SIGSTOP (20 s, 45 s, 90 s) while the reactors append and the web streams; SIGKILL during a commit; starved (three 20 s stops under load) | no effect on control (the reactors' live sends never wait: each thread sends on its own connection without a lock; a full buffer loses that thread's send and closes its connection; its next send reconnects and sends its full state blocking, which normally fits the new connection's empty buffer at once; one that doesn't holds only that thread until the datalogger reads or is killed, the reactor's other threads go on; after the respawn each reactor's coordinator, woken on `EPOLLRDHUP`, re-sends the whole keyed view); a stop below the liveness timeout (60 s) is not replaced; longer: SIGTERM (pending while stopped: a clean shutdown on SIGCONT) → 30 s → SIGKILL → respawn, the current experiment opened in the new one; what the old one held uncommitted is lost and marked by a `records_lost` event (it takes the next `seq` and carries the device's last experiment time and segment), nothing is duplicated, `seq` has no gap; the web's live thread listens again and continues (lockups `datalogger_*`) |
+| P8 | datalogger SIGSTOP (20 s, 45 s, 90 s) while the reactors append and the web streams; SIGKILL during a commit; starved (three 20 s stops under load) | no effect on control (the reactors' sends never wait: each key owner sends on its own connection through its own data sink, without a lock; a full buffer keeps the rest in the sink, which retries with a back-off of 32 ms doubling to 4 s, newer values replacing waiting ones (counted in `datalogger/dropped_updates`); after the respawn every owner reconnects, woken by the adapters thread's hang-up watch through the process-wide reconnect counter, and sends its full state); a stop below the liveness timeout (60 s) is not replaced; longer: SIGTERM (pending while stopped: a clean shutdown on SIGCONT) → 30 s → SIGKILL → respawn, the current experiment opened in the new one; what the old one held uncommitted is lost and marked by a `records_lost` event (it takes the next `seq` and carries the device's last experiment time and segment), nothing is duplicated, `seq` has no gap; the web's live thread listens again and continues (lockups `datalogger_*`) |
 | P9 | manager SIGSTOP (0.5 s … 90 s) / SIGKILL; starved under load | no effect on control: the reactors run on; experiment calls (web, `chibioctl`) fail while it is down; a stop longer than the liveness timeout (60 s) is replaced once, also under load (not killed in a loop); three 20 s stops under load are not replaced; a new manager learns the reactors from their presence notices (lockups `manager_*`, `full_stack::the_manager_learns_the_reactors_and_is_restarted`; device: `stop-manager-*`, `kill-manager` in `device-h0`, `device-h1`, `device-sim`) |
 
 ### 3.6 Storage and clock (lower priority; legacy faults 31–34)
@@ -516,7 +516,7 @@ device campaign has its own steps (`device::Step`: `Wait`, `Strace`,
 `Signal`, `Hook`, `Check`). Backends of the
 trait `Rig`: `InProcRig` (T1, in process on a `VirtualClock`), `StackRig` (T2/T3: the
 real binaries as in `full_stack.rs`, plus `HalClient` for sim faults and snapshots, and the `strace` driver on the device). In T1
-`restart_reactor(Restart::Clean | Restart::Crash)` replaces the coordinator,
+`restart_reactor(Restart::Clean | Restart::Crash)` replaces the reactor,
 which resumes; `signal` is skipped there (`Applied::Skipped`).
 
 ### 6.2 Invariants (checked continuously in every scenario unless waived)
@@ -531,7 +531,7 @@ which resumes; `signal` is skipped there (`Applied::Skipped`).
 | V6 | after deactivate / `all-off` / end: the script's outputs are 0 within 2 s (clean) or lease/TTL (crash) | all |
 | V7 | no failed script run (log target `script_failure`) or script `log_error` line in the log (in-process: the captured log; process stacks, also on the device: the processes' log output), and no involuntary `script_deactivated` record (anything but `user`, `self`, `experiment_end`), unless the scenario allows it (`log_errors`, `script_failures`, `script_errors`, `allow_event`) | all |
 | V8 | exported values finite and inside their declared ranges; `chemostat.pump1_rate` ∈ [0, 5] ml/min in turbidostat | all |
-| V9 | records: every `seq` is the previous one + 1, with no exception for restarts (the datalogger numbers what it stores, continues above the highest committed `seq` after its own restart, and items lost before they were stored get no `seq`: the `records_lost` event that marks them takes the next one); experiment time never goes back, also not at a reboot (it is the experiment's: a new boot's row of the time base starts at the highest stored time, design.md 8.1). Records without a run context (`t_exp` NULL) are not timed. | all |
+| V9 | records, checked in `seq` order: every `seq` is the previous one + 1, with no exception for restarts (the datalogger numbers what it stores, continues above the highest committed `seq` after its own restart, and items lost before they were stored get no `seq`: the `records_lost` event that marks them takes the next one); experiment time goes back by at most 120 s, also at a reboot (it is the experiment's: a new boot's row of the time base starts at the highest stored time, design.md 8.1; it is not monotonic in `seq`, since each owner stamps its own records and one owner's can arrive after a later-stamped one of another, or after a deferred send). Records without a run context (`t_exp` NULL) are not timed. | all |
 | V10 | after the last fault clears: run `Joined`, cycle period back to 60 s within 3 periods, `thermalized` again within 15 min, lease count back to baseline | all |
 | V11 | no process restarts, zombies or pid changes other than the scenario's; RSS growth < 5 MB over the scenario | T2/T3 |
 | V12 | healthy HAL ⇒ watchdog kicks advance ≈ 5/s; `healthy == false` ⇒ kicks stop | T2/T3 |

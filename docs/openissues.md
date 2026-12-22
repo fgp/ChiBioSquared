@@ -41,7 +41,7 @@ change. Stale lower epoch reports are ignored (`note_epoch`,
 that still carries the old epoch and is processed after another thread
 reported the new one counts as a restart (two more re-applies; narrow
 window), and after a HAL restart the adapter's re-acquire grant and the
-coordinator's `force_reapply` can each trigger one. Each re-apply sends
+adapters thread's HAL poll (`force_reapply`) can each trigger one. Each re-apply sends
 every desired output again and restarts the run of a pump that is on
 (`hw.pumpN.dir`); nothing is dosed. Suggested: key the epoch on the HAL's
 `started_at`.
@@ -60,35 +60,26 @@ microseconds. Fix: check the stop flag under the lock that `reset_memory`
 takes, or reset after the script thread has ended.
 (UI backend review, minor 4, 2026-12-10; re-checked 2026-12-10.)
 
-### Raw values of a manual session are checkpointed and restored unowned
-Raw variables are `persist: true`, so `Store::persisted_values`
-(`crates/chibio-control/src/store/mod.rs`), used by the checkpoints
-(`RuntimeHost::snapshot`), includes e.g.
-`hw.pump1.dir = 1` set by a manual session. After a resume
-`store.restore` (`runtime/host.rs`) writes that value back with no
-owner. Not unsafe: the adapters drive owned resources only, and the next
-claim resets the value. But the UI shows an output as on that is off.
-(UI backend review, minor 8, 2026-12-10; re-checked 2026-12-10.)
-
-### A checkpoint is not atomic with a commit that emits events
-A handler's commit that emits locks every script's timers
-(`crates/chibio-control/src/runtime/host.rs`); `snapshot` locks
-one script at a time. A checkpoint taken across such a
-commit can hold the emitter's new state without the event queued for a
-subscriber that was read before (lost on resume), or the reverse. The
-store's values are read before the states, so variables and `state` can be
-one run apart as well. Window: microseconds; effect only after a crash at
-that checkpoint. Fix: take all timers locks in `snapshot` and read
-`persisted_values()` inside.
-(Events review, minor 1, 2026-12-09; re-checked by reading 2026-12-10.)
+### Raw values of a manual session are stored and restored unowned
+Raw variables are `persist: true`, so the adapters thread sends them while
+the reactor runs an experiment or a manual session is on
+(`Inner::device_entries`, `crates/chibio-control/src/reactor/mod.rs`),
+e.g. `hw.pump1.dir = 1` set by a manual session on a running member, and
+the datalogger stores them for a recorded device. After a resume the
+reactor writes that value back from the resume chunks (`restored`,
+`ScriptHost::start`) with no owner. Not unsafe: the adapters drive owned
+resources only, and the next claim resets the value. But the UI shows an
+output as on that is off. A manual session on a member between a
+restart of its process and its resume does the same (accepted,
+docs/datasink.md 5.2).
+(UI backend review, minor 8, 2026-12-10; re-checked 2026-12-22.)
 
 ### An interrupted handler run consumes its one-shot or event
 `Timers::fire` removes a one-shot or a queued event when the handler
 starts (`crates/chibio-control/src/runtime/timers.rs`). A run that
-is interrupted by shutdown has no effects, and the final checkpoint then
-holds neither the timer nor the effects; the same holds for a periodic
-checkpoint taken while the handler runs, if the process dies before the
-run commits. After the resume the chain link is missing. The standard scripts
+is interrupted by shutdown has no effects, and the script's last
+checkpoint then holds neither the timer nor the effects; the same holds
+if the process dies before the run commits. After the resume the chain link is missing. The standard scripts
 recover at the next minute's tick; a
 custom script with a pure event chain would stall. Either re-queue on an
 aborted run or document it.
@@ -279,11 +270,14 @@ nothing else waits for that lock. Only when the flag file is absent.
 `{error: true}`, so `needLoad` stays false until the range or the updates
 epoch changes; the charts stay empty. (Post-merge review, 2026-12-10.)
 
-### Web UI: overview shows defaults as measurements
-`web/app/pages/overview.js:44`, `web/app/reactor/dashboard.js` (the metric
-row): controller variables are never null, so the default of an `overview` variable
-(the OD: 0.000) shows before the first measurement. Use
-`vars[name].updated == null`. (Post-merge review, 2026-12-10.)
+### Web UI: a variable set to null disappears with its metadata
+The reactor sends an output or sensor that was never written as null
+(the OD before its first measurement, `hw.temp.*` without a script that
+measures them), not as its declared default. The web's store drops a key
+whose value is null, metadata included (`web/app/store.js`, `apply`), so
+such a variable is missing from the overview, the dashboard's metric row
+and the Variables tab instead of being shown without a value. (Post-merge
+review, 2026-12-10; changed by the per-owner data stream, 2026-12-22.)
 
 ### Web UI: one setting cannot be set anywhere
 `hw.led_v.scale`.
@@ -319,7 +313,13 @@ outside, for example in a debugger.
 ### Datalogger memory grows during a long run
 The datalogger's RSS grew from 10 to 22 MB in 29 minutes with eight
 simulated reactors and a burst, and was flattening. A longer run (the
-sim-experiment test) must show that it stops.
+sim-experiment test) must show that it stops. With the per-owner data
+stream each reactor has a connection per loaded script (about 3 more per
+reactor), each with a 32 KiB send buffer. In the host stress runs of
+2026-12-22 (two reactors, 40 minutes each) its RSS stayed at or below
+13 MB; at the full byte bound (4 MiB held, about 50 000 rows) it reached
+73 MB, since the bound's estimate of a row's size is far below the heap
+it uses.
 (Device-sim soak, 2026-12-16; to watch.)
 
 ## Simulator and tests
@@ -395,11 +395,13 @@ nothing resumes, and a reactor that restarts meanwhile stays `idle` until
 the manager is back. Running reactors are not affected.
 
 ### A stalled process costs connections, not a queue
-A full socket buffer closes the connection of a slow subscriber or of a
-data-stream sender, and a request that finds the buffer full fails with
-`Unavailable`. The outcome of calls pending on a closed connection is
-unknown: callers read the state again and decide. The data stream re-sends
-its full state at the next send.
+A full socket buffer closes the connection of a slow subscriber, and a
+request that finds the buffer full fails with `Unavailable`. The outcome
+of calls pending on a closed connection is unknown: callers read the state
+again and decide. A data-stream sender keeps what did not fit and retries
+with a back-off (32 ms doubling to 4 s); newer values replace waiting
+ones, and what was overwritten or dropped is counted in
+`datalogger/dropped_updates`.
 
 ### A database that cannot be written loses data
 If the datalogger cannot commit (disk full, I/O error, a long transaction of
