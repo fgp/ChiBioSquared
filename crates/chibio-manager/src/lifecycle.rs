@@ -10,11 +10,11 @@
 //! * **End** (docs/datasink.md G8): the "ending" mark; `stop` to every
 //!   member and every other reactor present (a failing one is restarted by
 //!   the supervisor and comes back idle; a member that can't be reached is
-//!   absent: the datalogger stops recording it at once and nobody waits for
-//!   it; if its reactor comes back still running the ended experiment, its
-//!   join sequence stops it); `flush` with sync, again each second while
-//!   the datalogger is unavailable, up to the caller's deadline; "stop
-//!   recording" of the stopped members; the end written;
+//!   absent: nobody waits for it, and once the experiment is closed nothing
+//!   it sends tagged with the experiment's id is stored; if its reactor
+//!   comes back still running the ended experiment, its join sequence
+//!   stops it); `flush` with sync, again each second while the datalogger
+//!   is unavailable, up to the caller's deadline; the end written;
 //!   `close_experiment` (its own deadline, `LONG`: a large database on
 //!   slow flash); the pointer cleared. A step that fails leaves the
 //!   experiment half-ended (still current); ending it again runs the same
@@ -35,12 +35,15 @@
 //!   joins with them) and whether a member's first start joined
 //!   (`members.joined_at`); the reactor sends no run keys. The error of a
 //!   refused `join`, `resume` or `run` is the join status' `join_error`.
-//! * **A join counts once it is confirmed** (docs/datasink.md 5.3): a first
-//!   start tells the datalogger "record device X" (after the boot's
-//!   `time_base` row, before `run`: G3, G4; once per member, the datalogger
-//!   keeps it across its restarts), then `join`, `run` (no script is
-//!   switched on), the system defaults, then `flush` with sync, and only
-//!   then records the join. A member without a recorded join starts afresh,
+//! * **A join counts once it is confirmed** (docs/datasink.md 5.3): every
+//!   sequence opens the experiment in the datalogger (idempotent), which
+//!   answers the experiment's id and this boot's `time_base` row (it
+//!   writes the row if the boot has none: the datalogger is the table's
+//!   only writer); the join carries the row, the `run` the id, which the
+//!   reactor tags everything it writes with until it stops (design.md
+//!   6.10). A first start is `join`, `run` (no script is switched on), the
+//!   system defaults, then `flush` with sync, and only then the join
+//!   recorded. A member without a recorded join starts afresh,
 //!   running `lifecycle("check")` and `lifecycle("enabled")` again; one
 //!   with it resumes its stored state. A resume is confirmed the same way
 //!   (`flush` with sync). A reactor found running whose run this manager
@@ -48,6 +51,8 @@
 //!   manager) is confirmed by the flush alone: a failed flush is retried
 //!   with back-off, the reactor is never restarted for it (G8; once the
 //!   datalogger is back every owner reconnects with its full state).
+//!   While the flush keeps failing, `manager/alert/join/<device>` says so
+//!   (a warning; null once confirmed, or once the device is gone).
 //!
 //! Lifecycle operations are serialised (`op`) and each runs in a task of
 //! its own: a caller that gives up (its deadline, a closed connection)
@@ -65,7 +70,7 @@ use chibio_api::control::{
 };
 use chibio_api::data::ExperimentFile;
 use chibio_api::ids::DeviceId;
-use chibio_api::stream::{Entry, PlainValue, keys};
+use chibio_api::stream::{Entry, OpenedExperiment, PlainValue, keys};
 use chibio_api::time::{ClockTrust, TimeStatus};
 use chibio_clock::Clock;
 #[cfg(test)]
@@ -77,7 +82,7 @@ use chibio_script::library::ScriptLibrary;
 use tokio::sync::Notify;
 
 use crate::forward::{Forwarder, Target};
-use crate::live::{EXPERIMENT_KEY, Live, join_key, name_key};
+use crate::live::{EXPERIMENT_KEY, Live, join_alert_key, join_key, name_key};
 use crate::local::PresenceRecord;
 
 /// The intervals of the lifecycle; tests shorten them.
@@ -142,6 +147,9 @@ struct DeviceJoin {
     status: Mutex<JoinStatus>,
     /// The generation whose join this manager confirmed (committed).
     confirmed: Mutex<Option<u64>>,
+    /// Since when its run's confirmation keeps failing
+    /// (`manager/alert/join/<device>`).
+    unconfirmed_since: Mutex<Option<chibio_clock::EpochMs>>,
 }
 
 /// How a join sequence failed.
@@ -213,8 +221,6 @@ pub struct Lifecycle {
     fwd: Arc<Forwarder>,
     presence: Arc<PresenceRecord>,
     clock: Arc<dyn Clock>,
-    /// This boot's ID: its `time_base` row in the current experiment.
-    boot_id: String,
     timing: Timing,
     /// Serialises create, end, `add_device`, `add_script` and delete.
     op: tokio::sync::Mutex<()>,
@@ -233,11 +239,10 @@ impl Lifecycle {
         library: Arc<ScriptLibrary>,
         fwd: Arc<Forwarder>,
         presence: Arc<PresenceRecord>,
-        boot_id: String,
         timing: Timing,
         live: Arc<Live>,
     ) -> Arc<Lifecycle> {
-        let clock: Arc<dyn Clock> = Arc::new(BootIdClock { inner: chibio_clock::SystemClock::shared(), boot_id: boot_id.clone() });
+        let clock: Arc<dyn Clock> = chibio_clock::SystemClock::shared();
         let defaults = Arc::new(crate::defaults::DefaultsFile::new(&data_root));
         Arc::new(Lifecycle {
             defaults,
@@ -246,7 +251,6 @@ impl Lifecycle {
             fwd,
             presence,
             clock,
-            boot_id,
             timing,
             op: tokio::sync::Mutex::new(()),
             devices: Mutex::new(BTreeMap::new()),
@@ -412,7 +416,7 @@ impl Lifecycle {
                 };
                 let Some(c) = cur.filter(|c| c.ending.is_none() && c.ended.is_none()) else { return };
                 match me.open_in_datalogger(&c.folder).await {
-                    Ok(()) => {
+                    Ok(_) => {
                         tracing::info!(folder = %c.folder, "current experiment open in the datalogger");
                         return;
                     }
@@ -468,7 +472,9 @@ impl Lifecycle {
         self.supervisor(m::NAME, m::ID, &m::Request {}, m::DEADLINE).await
     }
 
-    async fn open_in_datalogger(&self, folder: &str) -> ControlResult<()> {
+    /// `open_experiment`: the experiment's id and this boot's time base
+    /// row (the datalogger writes it if there is none).
+    async fn open_in_datalogger(&self, folder: &str) -> ControlResult<OpenedExperiment> {
         use dl_wire::open_experiment as m;
         let req = m::Request { folder: folder.to_string() };
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
@@ -481,18 +487,6 @@ impl Lifecycle {
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { sync }, Self::deadline(d)).await
     }
 
-    /// "Record device X" (docs/datasink.md 5.2): the datalogger stores what
-    /// `device` sends from now on in the open experiment.
-    async fn record(&self, device: &DeviceId, d: Duration) -> ControlResult<()> {
-        use dl_wire::record as m;
-        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { device: device.clone() }, Self::deadline(d)).await
-    }
-
-    /// "Stop recording device X" (docs/datasink.md 5.2).
-    async fn stop_recording(&self, device: &DeviceId, d: Duration) -> ControlResult<()> {
-        use dl_wire::stop_recording as m;
-        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &m::Request { device: device.clone() }, Self::deadline(d)).await
-    }
 
     // -----------------------------------------------------------------
     // Reading
@@ -610,6 +604,8 @@ impl Lifecycle {
                 Listed::Temporary { folder, modified } => ExperimentEntry {
                     info: self.info(
                         ExperimentFile {
+                            // (Its database is not read: no id.)
+                            id: chibio_api::ids::ExperimentId::from_bits(0),
                             name: folder.clone(),
                             folder,
                             created: modified,
@@ -879,30 +875,20 @@ impl Lifecycle {
         // is asked all the same). The end goes on whatever fails: a reactor
         // that can't be stopped nor restarted now is stopped by its next
         // join sequence (it runs in an experiment that is not current). A
-        // member not stopped is absent: the datalogger stops recording it
-        // now, and the end does not wait for it (docs/datasink.md G8).
+        // member not stopped is absent: the end does not wait for it
+        // (docs/datasink.md G8); once the experiment is closed nothing it
+        // sends is stored (design.md 6.10).
         let (store, f) = (self.store.clone(), folder.to_string());
-        let (file, members) = blocking(move || {
-            Ok((store.read_experiment(&f).map_err(io_err)?, store.members(&f).map_err(io_err)?))
-        })
-        .await?;
-        let members: BTreeSet<DeviceId> = members.into_iter().map(|m| m.device).collect();
+        let file = blocking(move || store.read_experiment(&f).map_err(io_err)).await?;
         let mut devices: BTreeSet<DeviceId> = file.devices.into_iter().collect();
         devices.extend(
             self.presence.snapshot().into_iter().filter(|(_, p)| *p == Presence::Present).map(|(d, _)| d),
         );
         let devices: Vec<DeviceId> = devices.into_iter().collect();
         let stops = devices.iter().map(|d| self.stop_for_end(d, folder));
-        let mut stopped = Vec::new();
         for (r, d) in futures::future::join_all(stops).await.into_iter().zip(&devices) {
-            match r {
-                Ok(()) => stopped.push(d.clone()),
-                Err(e) => {
-                    tracing::warn!(device = %d, %folder, "not stopped at the end: {e} (its next join sequence stops it)");
-                    if members.contains(d) {
-                        self.end_recording(d, folder).await;
-                    }
-                }
+            if let Err(e) = r {
+                tracing::warn!(device = %d, %folder, "not stopped at the end: {e} (its next join sequence stops it)");
             }
         }
         // 3. Everything the reactors sent is committed and synced.
@@ -922,11 +908,6 @@ impl Lifecycle {
                     });
                 }
             }
-        }
-        // ... and the stopped members are no longer recorded (the close
-        // below ends every recording too; this matters only if it fails).
-        for d in stopped.iter().filter(|d| members.contains(*d)) {
-            self.end_recording(d, folder).await;
         }
         // 4. The end, durable, before the close.
         let (store, f, at) = (self.store.clone(), folder.to_string(), self.clock.wall());
@@ -954,15 +935,6 @@ impl Lifecycle {
         .await?;
         tracing::info!(%folder, devices = ended.devices.len(), "experiment ended");
         Ok(self.info(ended, false))
-    }
-
-    /// "Stop recording" of `device` at the end (failures logged: the
-    /// close ends every recording too).
-    async fn end_recording(&self, device: &DeviceId, folder: &str) {
-        match self.stop_recording(device, self.timing.call).await {
-            Ok(()) => tracing::info!(%device, %folder, "no longer recorded"),
-            Err(e) => tracing::warn!(%device, %folder, "stop_recording at the end: {e}"),
-        }
     }
 
     /// Stops `device`'s reactor if it runs in `folder` (after its join
@@ -1075,6 +1047,8 @@ impl Lifecycle {
             loop {
                 if !self.present(&device) {
                     lock(&dj.status).backoff = None;
+                    // Gone: its run is no longer this manager's to confirm.
+                    self.set_unconfirmed(&device, &dj, false);
                     break;
                 }
                 let r = {
@@ -1143,6 +1117,7 @@ impl Lifecycle {
     /// being stopped): the join status says so.
     fn forget_run(&self, device: &DeviceId, dj: &DeviceJoin) {
         *lock(&dj.confirmed) = None;
+        self.set_unconfirmed(device, dj, false);
         let st = {
             let mut st = lock(&dj.status);
             st.experiment = None;
@@ -1215,11 +1190,13 @@ impl Lifecycle {
             return Ok("nothing".into());
         };
         // Everything received committed: the stored state (a resume reads
-        // it) and the highest experiment time stored (a new boot's row).
+        // it).
         self.flush(false, self.timing.call).await.map_err(|e| Fail::Retry(format!("flush: {e}")))?;
-        // This boot's time base row, written before any reactor of the boot
-        // starts.
-        let row = self.boot_row(&c.folder).await?;
+        // The experiment's id and this boot's time base row: the
+        // datalogger's (it writes the row when it opens the experiment in a
+        // boot without one, before it stores anything).
+        let opened =
+            self.open_in_datalogger(&c.folder).await.map_err(|e| Fail::Retry(format!("open_experiment: {e}")))?;
         let experiment = self.exp_ref(&c);
         let generation = crate::random_generation();
         lock(&dj.status).generation = Some(generation);
@@ -1228,19 +1205,16 @@ impl Lifecycle {
             // No join recorded (none yet, or one that was not confirmed): a
             // first start, with `lifecycle("check")` and
             // `lifecycle("enabled")` of the scripts switched on later.
-            // "Record device X" first: after the boot's row (G4), before
-            // `run`, whose events are the experiment's (G3).
-            self.record(device, self.timing.call).await.map_err(|e| Fail::Retry(format!("record: {e}")))?;
             let names: Vec<String> = member.scripts.iter().map(|r| r.name.clone()).collect();
             let req = JoinRequest {
                 experiment,
                 generation,
                 scripts: member.scripts,
-                time_offset_s: row.offset(),
-                segment: row.segment,
+                time_offset_s: opened.time_offset_s,
+                segment: opened.segment,
             };
             self.start_call(device, dj, (join::NAME, join::ID), &join::Request { request: req }, self.timing.call).await?;
-            let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0 };
+            let req = RunRequest { experiment: c.folder.clone(), generation, chunks: 0, experiment_id: opened.id };
             self.start_call(device, dj, (run::NAME, run::ID), &run::Request { request: req }, run::DEADLINE).await?;
             lock(&dj.status).join_error = None;
             self.write_defaults(device, &names).await;
@@ -1254,37 +1228,19 @@ impl Lifecycle {
             experiment,
             generation,
             scripts: member.scripts,
-            time_offset_s: row.offset(),
-            segment: row.segment,
+            time_offset_s: opened.time_offset_s,
+            segment: opened.segment,
         };
         self.start_call(device, dj, (join::NAME, join::ID), &join::Request { request: req }, self.timing.call).await?;
         let n = chunks.len() as u32;
         for chunk in chunks {
             self.start_call(device, dj, (resume::NAME, resume::ID), &resume::Request { chunk }, self.timing.call).await?;
         }
-        let req = RunRequest { experiment: c.folder.clone(), generation, chunks: n };
+        let req = RunRequest { experiment: c.folder.clone(), generation, chunks: n, experiment_id: opened.id };
         self.start_call(device, dj, (run::NAME, run::ID), &run::Request { request: req }, run::DEADLINE).await?;
         lock(&dj.status).join_error = None;
         self.confirm(device, &c.folder, generation, dj).await?;
         Ok(format!("resumed in {} ({n} chunks)", c.folder))
-    }
-
-    /// This boot's row of `folder`'s time base. The first resume of a boot
-    /// writes it (`exp`: the highest experiment time stored, by any device;
-    /// floating until the datalogger anchors it), then opens the experiment
-    /// in the datalogger again, which reads it, before any reactor starts.
-    async fn boot_row(&self, folder: &str) -> Result<chibio_store_read::TimeBaseRow, Fail> {
-        let path = self.store.db_path(folder);
-        let boot_id = self.boot_id.clone();
-        let (row, new) = blocking(move || {
-            chibio_datalogger::db::ManagerDb::open(&path).and_then(|db| db.boot_row(&boot_id)).map_err(internal)
-        })
-        .await?;
-        if new {
-            tracing::info!(%folder, segment = row.segment, exp = row.exp, "a new boot of the experiment");
-            self.open_in_datalogger(folder).await.map_err(|e| Fail::Retry(format!("open_experiment: {e}")))?;
-        }
-        Ok(row)
     }
 
     /// `device`'s stored state in `folder`, without `status/` and nulls
@@ -1318,9 +1274,10 @@ impl Lifecycle {
     /// (docs/datasink.md 5.3). A failed flush is retried by the engine,
     /// with back-off; the reactor runs on meanwhile (G8).
     async fn confirm(&self, device: &DeviceId, folder: &str, generation: u64, dj: &DeviceJoin) -> Result<(), Fail> {
-        self.flush(true, self.timing.call)
-            .await
-            .map_err(|e| Fail::Retry(format!("confirming the run in {folder}: flush: {e}")))?;
+        if let Err(e) = self.flush(true, self.timing.call).await {
+            self.set_unconfirmed(device, dj, true);
+            return Err(Fail::Retry(format!("confirming the run in {folder}: flush: {e}")));
+        }
         let (store, f, d, at) = (self.store.clone(), folder.to_string(), device.clone(), self.clock.wall());
         blocking(move || {
             let members = store.members(&f).map_err(io_err)?;
@@ -1332,7 +1289,31 @@ impl Lifecycle {
         .await?;
         *lock(&dj.confirmed) = Some(generation);
         lock(&dj.status).experiment = Some(folder.to_string());
+        self.set_unconfirmed(device, dj, false);
         Ok(())
+    }
+
+    /// `manager/alert/join/<device>` (a warning, design.md 7.10): set at the
+    /// first failed confirmation of `device`'s run (kept, with its time, at
+    /// the next ones), null once it is confirmed or no longer pending.
+    fn set_unconfirmed(&self, device: &DeviceId, dj: &DeviceJoin, failing: bool) {
+        let mut since = lock(&dj.unconfirmed_since);
+        match (failing, *since) {
+            (true, None) => {
+                let at = self.clock.wall();
+                *since = Some(at);
+                let text = format!(
+                    "join not confirmed: the datalogger's flush keeps failing since {}",
+                    crate::storage::export::iso_utc(at)
+                );
+                self.live.set_key(join_alert_key(device), Some(PlainValue::String(text)));
+            }
+            (false, Some(_)) => {
+                *since = None;
+                self.live.set_key(join_alert_key(device), None);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1354,6 +1335,7 @@ mod tests {
 
     fn file(folder: &str, ending: bool, ended: bool) -> ExperimentFile {
         ExperimentFile {
+            id: chibio_api::ids::ExperimentId::from_bits(1),
             name: "x".into(),
             folder: folder.into(),
             created: EpochMs(0),
@@ -1380,32 +1362,3 @@ mod tests {
     }
 }
 
-/// The system clock with the boot ID the manager was given (tests give one
-/// of their own, to simulate a reboot): the first `time_base` row of an
-/// experiment names it.
-#[derive(Debug)]
-struct BootIdClock {
-    inner: Arc<dyn Clock>,
-    boot_id: String,
-}
-
-impl Clock for BootIdClock {
-    fn now(&self) -> chibio_clock::MonoTime {
-        self.inner.now()
-    }
-    fn wall(&self) -> chibio_clock::EpochMs {
-        self.inner.wall()
-    }
-    fn boot_ns(&self) -> i64 {
-        self.inner.boot_ns()
-    }
-    fn boot_id(&self) -> String {
-        self.boot_id.clone()
-    }
-    fn wait_until(&self, deadline: Option<chibio_clock::MonoTime>, signal: Option<&chibio_clock::Signal>) -> chibio_clock::WaitOutcome {
-        self.inner.wait_until(deadline, signal)
-    }
-    fn set_system_time(&self, wall: chibio_clock::EpochMs) -> Result<(), chibio_clock::ClockError> {
-        self.inner.set_system_time(wall)
-    }
-}

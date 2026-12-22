@@ -124,6 +124,7 @@ fn experiment_file(r: &DbReader) -> Result<ExperimentFile> {
         }
     }
     Ok(ExperimentFile {
+        id: m.id,
         name: m.name,
         folder: m.folder,
         created: m.created,
@@ -272,6 +273,7 @@ impl ExperimentStore {
                 }
             };
         let meta = ExperimentMeta {
+            id: crate::random_experiment_id(),
             folder: folder.clone(),
             name: new.name.clone(),
             created: new.created,
@@ -282,18 +284,10 @@ impl ExperimentStore {
             default_config: new.default_config.clone(),
         };
         {
-            // The first time base row: the creation in experiment time (0),
-            // boot time and real time (the clock is trusted: the caller
-            // checked).
-            let ago_s = (self.clock.wall().0 - new.created.0) as f64 / 1000.0;
-            let start = chibio_store_read::TimeBaseRow {
-                segment: 0,
-                exp: 0.0,
-                boot: self.clock.boot_ns() as f64 / 1e9 - ago_s,
-                real: Some(new.created),
-                boot_id: self.clock.boot_id(),
-            };
-            let db = ManagerDb::create(&db_path(&tmp_dir), &meta, &start, &scripts, &members)?;
+            // No time base: the datalogger writes its first row, at the
+            // creation (trusted: the caller checked), when it first opens
+            // the experiment (design.md 8.1).
+            let db = ManagerDb::create(&db_path(&tmp_dir), &meta, &scripts, &members)?;
             for (d, n) in &new.reactor_names {
                 db.set_name(d, Some(n))?;
             }

@@ -79,6 +79,13 @@ pub fn join_key(device: &DeviceId) -> String {
     format!("{MANAGER}join/{device}")
 }
 
+/// `manager/alert/join/<device>`: a warning while the confirmation of a
+/// device's join keeps failing (a text; null otherwise). Like every
+/// `<owner>/alert/…` key: non-null is a warning (design.md 7.9).
+pub fn join_alert_key(device: &DeviceId) -> String {
+    format!("{MANAGER}alert/join/{device}")
+}
+
 /// `manager/experiment`: the current experiment (`ExperimentInfo` as plain
 /// data); null without one.
 pub const EXPERIMENT_KEY: &str = "manager/experiment";
@@ -730,6 +737,7 @@ mod tests {
             slot: None,
             var: VarName::new("od.value").unwrap(),
             value: Some(Value::String("x".repeat(200))),
+            experiment: None,
         };
         WatchItem::History { device: device.clone(), rows: (from..from + n).map(row).collect() }
     }

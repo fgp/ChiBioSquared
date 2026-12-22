@@ -270,7 +270,14 @@ impl Rig {
     }
 
     fn start_datalogger(&mut self) {
-        let ds = Datalogger::new(SystemClock::shared(), DataloggerConfig::new(self.h.data.path()));
+        self.start_datalogger_in(chibio_clock::boot_id());
+    }
+
+    /// The datalogger started in boot `boot_id` (another one than the
+    /// system's: a reboot).
+    fn start_datalogger_in(&mut self, boot_id: &str) {
+        let clock = Arc::new(BootIdClock { inner: SystemClock::shared(), boot_id: boot_id.to_string() });
+        let ds = Datalogger::new(clock, DataloggerConfig::new(self.h.data.path()));
         // (At its start it opens the pointer's experiment, as the binary does.)
         if let Some(f) = self.store().current_folder().unwrap() {
             ds.open_experiment(&f).unwrap();
@@ -290,15 +297,15 @@ impl Rig {
         &self.dl.as_ref().unwrap().0
     }
 
-    /// Whether the datalogger records `d`.
-    fn recorded(&self, d: &DeviceId) -> bool {
-        self.ds().inspect(|b| b.recorded().contains(d))
+    /// The experiment id `d`'s last `run` carried (what it tags its
+    /// values and events with).
+    fn run_id(&self, d: &DeviceId) -> Option<ExperimentId> {
+        self.r(d).st().runs.last().map(|r| r.experiment_id)
     }
 
-    fn start_manager(&mut self, boot_id: Option<&str>) {
+    fn start_manager(&mut self, _: Option<&str>) {
         let mut cfg = self.h.config();
         cfg.local.timing = timing();
-        cfg.local.boot_id = boot_id.map(str::to_string);
         self.manager = Some(Manager::start(cfg).unwrap());
     }
 
@@ -342,10 +349,14 @@ impl Rig {
             .unwrap()
     }
 
-    /// What one of `d`'s owners sends: `entries`, `events` and a
-    /// checkpoint; once the datalogger has applied it, its connection ends
-    /// and everything is committed.
+    /// What one of `d`'s owners sends: `entries`, `events` (tagged with
+    /// the experiment id of `d`'s last `run`, as a running reactor tags
+    /// them) and a checkpoint; once the datalogger has applied it, its
+    /// connection ends and everything is committed.
     fn send(&self, d: &DeviceId, entries: Vec<Entry>, events: Vec<EventRecord>) {
+        let id = self.run_id(d);
+        let entries: Vec<Entry> = entries.into_iter().map(|e| e.in_experiment(id)).collect();
+        let events: Vec<EventRecord> = events.into_iter().map(|e| e.in_experiment(id)).collect();
         let o = DataSinkOptions::new(dl_wire::socket_path(self.h.dir.path()), format!("reactor-{d}"), "test");
         let s = DataSink::new(o, chibio_cq::timers::schedule);
         let want: Vec<(String, Option<PlainValue>)> = entries.iter().map(|e| (e.key.clone(), e.value.clone())).collect();
@@ -391,8 +402,8 @@ fn gate(r: &LcReactor) -> Gate {
 
 // ---------------------------------------------------------------------------
 
-/// A first start (recorded at the datalogger, the join recorded by the
-/// manager), `add_device`, a reactor killed after a checkpoint (resumes the
+/// A first start (its `run` carries the experiment's id, the join
+/// recorded by the manager), `add_device`, a reactor killed after a checkpoint (resumes the
 /// stored state, with the member's scripts), killed mid-resume (`Loaded`:
 /// stop and a resume), a running reactor left alone, the end with a failing
 /// stop.
@@ -408,8 +419,8 @@ fn joins_resumes_and_the_end() {
     assert_eq!(e.file.devices, vec![m0()]);
     wait_for("M0's first start", || r0.phase() == LifecyclePhase::Running);
     wait_for("M0's join recorded", || rig.member(&folder, &m0()).joined_at.is_some());
-    assert!(rig.recorded(&m0()), "recorded at the datalogger");
-    assert!(!rig.recorded(&m2()));
+    assert_eq!(rig.run_id(&m0()), Some(e.file.id), "the run carries the experiment's id");
+    assert_eq!(rig.run_id(&m2()), None);
     {
         let s = r0.st();
         assert_eq!(s.joins.len(), 1);
@@ -488,8 +499,7 @@ fn joins_resumes_and_the_end() {
     assert_eq!(r0.st().joins.len(), joins0, "a running reactor is left alone");
     assert_eq!(r0.phase(), LifecyclePhase::Running);
 
-    // The end: M2's stop fails → restart_reactor; the end completes and
-    // no member is recorded any more.
+    // The end: M2's stop fails → restart_reactor; the end completes.
     r2.st().fail_stop = true;
     let ended = rig.c().end_experiment().unwrap();
     assert!(ended.file.ended.is_some() && ended.file.ending.is_some());
@@ -498,16 +508,6 @@ fn joins_resumes_and_the_end() {
     assert!(rig.c().current_experiment().unwrap().is_none());
     let list = rig.c().experiments().unwrap();
     assert_eq!(list[0].condition, ExperimentCondition::Complete);
-    let recorded: Vec<String> = chibio_store_read::DbReader::open(Path::new(&ended.db_path))
-        .unwrap()
-        .connection()
-        .prepare("SELECT device_id FROM recorded")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(recorded.is_empty(), "stop_recording after the stop: {recorded:?}");
     assert_eq!(rig.lc().join_status()[&m0()].experiment, None);
     // A presence notice after the end joins nothing.
     rig.present(&m0());
@@ -519,10 +519,11 @@ fn joins_resumes_and_the_end() {
     rig.stop_manager();
 }
 
-/// The first resume after a reboot (another boot ID) writes the boot's
-/// `time_base` row before the reactor starts: the next segment, at the
-/// highest experiment time stored, floating; the join carries its offset.
-/// The creation's row stays as it is.
+/// After a reboot (another boot ID) the datalogger writes the boot's
+/// `time_base` row when it opens the experiment at its start, before the
+/// reactor starts: the next segment, at the highest experiment time
+/// stored, floating; the join carries its offset, read from the
+/// datalogger. The creation's row (also the datalogger's) stays as it is.
 #[test]
 fn a_resume_after_a_reboot_continues_the_experiment_time() {
     let mut rig = Rig::new();
@@ -541,9 +542,12 @@ fn a_resume_after_a_reboot_continues_the_experiment_time() {
     assert!(t_exp > 0.0);
     let first = db().time_base().unwrap().rows[0].clone();
     assert!(first.real.is_some(), "the creation's row is anchored");
-    // The reboot: a new manager in another boot; the reactor comes back.
+    // The reboot: a new datalogger and manager in another boot; the
+    // reactor comes back.
     rig.stop_manager();
-    rig.start_manager(Some("another-boot"));
+    rig.stop_datalogger();
+    rig.start_datalogger_in("another-boot");
+    rig.start_manager(None);
     r0.restart();
     rig.present(&m0());
     wait_for("M0 resumed", || r0.phase() == LifecyclePhase::Running && r0.st().joins.len() == 2);
@@ -685,7 +689,7 @@ fn a_new_experiments_history_ignores_the_previous_experiments_rows() {
     let hb = rig.c().history(m0(), None, q, None).unwrap();
     assert!(hb.range.to_t_exp < ha.range.to_t_exp - 1.0, "B {:?}, A {:?}", hb.range, ha.range);
     assert_eq!(points(&hb, 1).last(), Some(&22.0));
-    assert!(points(&hb, 0).is_empty(), "nothing sent before B's \"record\" is B's: {hb:?}");
+    assert!(points(&hb, 0).is_empty(), "nothing tagged with A's id is B's: {hb:?}");
     rig.stop_manager();
 }
 
@@ -854,6 +858,53 @@ fn a_join_whose_flush_fails_is_confirmed_later_without_a_restart() {
     rig.stop_manager();
 }
 
+/// While the confirmation of a join keeps failing (here: the database is
+/// locked, every commit fails; the subscription is up),
+/// `manager/alert/join/<device>` says so; once the run is confirmed it is
+/// null again. The reactor runs on meanwhile (activation stays allowed).
+#[test]
+fn an_unconfirmed_join_is_an_alert_until_it_is_confirmed() {
+    let mut rig = Rig::new();
+    rig.start_manager(None);
+    let r0 = rig.r(&m0()).clone();
+    let g = gate(&r0);
+    rig.present(&m0());
+    let e = rig.create(&[m0()]);
+    let folder = e.file.folder.clone();
+    g.entered.recv_timeout(WAIT).expect("the first start's run");
+    // Another writer holds the database: the datalogger's commits fail
+    // (it has something of the run to commit).
+    let lock = rusqlite::Connection::open(&e.db_path).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let o = DataSinkOptions::new(dl_wire::socket_path(rig.h.dir.path()), format!("reactor-{}", m0()), "test");
+    let sink = DataSink::new(o, chibio_cq::timers::schedule);
+    sink.report(vec![Entry::set("var/thermostat.target", 33.0).in_experiment(Some(e.file.id))], Vec::new(), Some(0));
+    let k = Some(m0());
+    wait_for("the value applied", || rig.ds().inspect(|b| b.state_of(&k)).contains_key("var/thermostat.target"));
+    g.release.send(()).unwrap();
+    r0.st().on_run = None;
+    let key = format!("manager/alert/join/{}", m0());
+    let live = rig.manager.as_ref().unwrap().live().clone();
+    let alert = || {
+        live.state(None, &key).ok().and_then(|v| v.into_iter().find(|e| e.key == key)).and_then(|e| e.value)
+    };
+    wait_for("the alert", || alert().is_some());
+    let Some(PlainValue::String(text)) = alert() else { panic!("{:?}", alert()) };
+    assert!(text.starts_with("join not confirmed: the datalogger's flush keeps failing since 20"), "{text}");
+    assert_eq!(r0.phase(), LifecyclePhase::Running, "runs on");
+    // The next failures keep it as it is (the time of the first).
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(alert(), Some(PlainValue::String(text)));
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    drop(sink);
+    wait_for("confirmed", || rig.member(&folder, &m0()).joined_at.is_some());
+    wait_for("the alert gone", || {
+        live.state(None, &key).is_ok_and(|v| v.iter().any(|e| e.key == key && e.value.is_none()))
+    });
+    rig.stop_manager();
+}
+
 /// The manager killed in a first start after `run`, before the join was
 /// recorded: at its next start the running reactor's run is confirmed by a
 /// flush and the join recorded; nothing is joined again. A first start
@@ -978,8 +1029,8 @@ fn the_end_stops_members_that_are_not_present() {
 }
 
 /// A member whose reactor can't be reached at the end is absent: the end
-/// does not wait for it and the datalogger stops recording it at once
-/// (docs/datasink.md G8). When its reactor comes back still running the
+/// does not wait for it (docs/datasink.md G8), and once the experiment is
+/// closed nothing it sends is stored. When its reactor comes back still running the
 /// ended experiment, the manager stops it.
 #[test]
 fn an_absent_member_is_not_waited_for_and_stopped_when_it_comes_back() {
@@ -993,7 +1044,7 @@ fn an_absent_member_is_not_waited_for_and_stopped_when_it_comes_back() {
     wait_for("both joined", || {
         rig.member(&folder, &m0()).joined_at.is_some() && rig.member(&folder, &m2()).joined_at.is_some()
     });
-    assert!(rig.recorded(&m2()));
+    assert_eq!(rig.run_id(&m2()), Some(e.file.id));
     // M2's process can't be reached (and the supervisor has not noticed).
     rig.unreachable(&m2());
     let t0 = Instant::now();
@@ -1002,7 +1053,12 @@ fn an_absent_member_is_not_waited_for_and_stopped_when_it_comes_back() {
     assert!(ended.file.ended.is_some());
     assert_eq!(r0.phase(), LifecyclePhase::Idle);
     assert_eq!(r2.phase(), LifecyclePhase::Running, "never reached");
-    assert!(!rig.recorded(&m2()) && !rig.recorded(&m0()));
+    // What it sends now, tagged with the ended experiment's id, is not
+    // stored (nothing is open).
+    let before = chibio_store_read::DbReader::open(Path::new(&ended.db_path)).unwrap().state(&m2()).unwrap();
+    rig.send(&m2(), vec![Entry::set("var/thermostat.target", 36.0)], Vec::new());
+    let after = chibio_store_read::DbReader::open(Path::new(&ended.db_path)).unwrap().state(&m2()).unwrap();
+    assert_eq!(before, after, "nothing stored after the end");
     // It comes back, still running the ended experiment: stopped.
     rig.serve_reactor(&m2());
     rig.present(&m2());
@@ -1086,7 +1142,6 @@ fn an_end_cut_after_the_ending_mark_with_reactors_running_is_finished_by_ending_
     assert_eq!(r0.st().stops, 1);
     assert_eq!(cond(&folder), Some(ExperimentCondition::Complete));
     assert!(rig.c().current_experiment().unwrap().is_none());
-    assert!(!rig.recorded(&m0()));
     rig.stop_manager();
 }
 
@@ -1209,4 +1264,32 @@ fn system_defaults_are_set_at_a_first_start() {
     assert!(r0.st().runs.last().unwrap().chunks > 0, "a resume");
     assert_eq!(r0.st().sets.len(), 1);
     rig.stop_manager();
+}
+
+/// The system clock in another boot (a reboot, for the datalogger).
+#[derive(Debug)]
+struct BootIdClock {
+    inner: Arc<dyn Clock>,
+    boot_id: String,
+}
+
+impl Clock for BootIdClock {
+    fn now(&self) -> chibio_clock::MonoTime {
+        self.inner.now()
+    }
+    fn wall(&self) -> EpochMs {
+        self.inner.wall()
+    }
+    fn boot_ns(&self) -> i64 {
+        self.inner.boot_ns()
+    }
+    fn boot_id(&self) -> String {
+        self.boot_id.clone()
+    }
+    fn wait_until(&self, deadline: Option<chibio_clock::MonoTime>, signal: Option<&chibio_clock::Signal>) -> chibio_clock::WaitOutcome {
+        self.inner.wait_until(deadline, signal)
+    }
+    fn set_system_time(&self, wall: EpochMs) -> Result<(), chibio_clock::ClockError> {
+        self.inner.set_system_time(wall)
+    }
 }

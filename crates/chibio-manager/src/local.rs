@@ -50,9 +50,6 @@ pub struct LocalConfig {
     pub system_script_dir: Option<PathBuf>,
     /// The lifecycle's intervals.
     pub timing: Timing,
-    /// The boot ID a stored commit is compared with (`None`: this boot's;
-    /// tests set another one).
-    pub boot_id: Option<String>,
     /// Where `logs` reads the journal (default: `journalctl`).
     pub log_source: Arc<dyn LogSource>,
 }
@@ -66,7 +63,6 @@ impl LocalConfig {
             script_dir,
             system_script_dir,
             timing: Timing::default(),
-            boot_id: None,
             log_source: Arc::new(JournalCtl::default()),
         }
     }
@@ -143,7 +139,6 @@ impl Local {
             library.clone(),
             fwd,
             presence.clone(),
-            cfg.boot_id.clone().unwrap_or_else(|| chibio_clock::boot_id().to_string()),
             cfg.timing.clone(),
             live.clone(),
         );

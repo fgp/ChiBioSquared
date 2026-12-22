@@ -54,6 +54,9 @@ fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, reco
     use chibio_api::stream::{KeyKind, Meta, PlainValue};
     use super::db::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes};
     let mut db = ExperimentDb::open(&s.db_path(folder)).unwrap();
+    // The first time base row, as the datalogger's first open writes it.
+    let created = chibio_store_read::DbReader::open(&s.db_path(folder)).unwrap().experiment().unwrap().created;
+    db.boot_row("boot-1", 0.0, created).unwrap();
     let next = db.last_seqs().unwrap().get(device).map_or(0, |(s, _)| *s) + 1;
     let rows = records
         .into_iter()
@@ -71,7 +74,7 @@ fn write_dev_removing(s: &ExperimentStore, folder: &str, device: &DeviceId, reco
             };
             Row {
                 seq: next + i as u64,
-                times: RowTimes { t_exp: Some(r.t_exp), slot: r.slot.map(|s| s.to_string()) },
+                times: RowTimes { t_exp: Some(r.t_exp), slot: r.slot.map(|s| s.to_string()), experiment: None },
                 body,
             }
         })
@@ -356,11 +359,12 @@ fn csv_export() {
     let e = s.create_experiment(&super::NewExperiment { reactor_names: names, ..super::NewExperiment::named("exp", T0, ClockTrust::Synced) }, &[library()], &chibio_script::library::undescribed).unwrap();
     s.set_current(&e.folder, T0).unwrap();
     write_dev(&s, &e.folder, &dev("D1"), vec![sample_at(3600.0, 0.5), event("start", 0.0)]);
-    // A reboot at 3600 s; its row anchored at T0 + 10 000 s.
-    let m = super::db::ManagerDb::open(&s.db_path(&e.folder)).unwrap();
-    let (row, _) = m.boot_row("boot-2").unwrap();
+    // A reboot at 3600 s (the datalogger writes its row); its row anchored
+    // at T0 + 10 000 s.
+    let w = super::db::ExperimentDb::open(&s.db_path(&e.folder)).unwrap();
+    let (row, _) = w.boot_row("boot-2", 0.0, T0).unwrap();
     assert_eq!(row.exp, 3600.0);
-    super::db::ExperimentDb::open(&s.db_path(&e.folder)).unwrap().anchor(row.segment, EpochMs(T0.0 + 10_000_000)).unwrap();
+    w.anchor(row.segment, EpochMs(T0.0 + 10_000_000)).unwrap();
     write_dev(
         &s,
         &e.folder,

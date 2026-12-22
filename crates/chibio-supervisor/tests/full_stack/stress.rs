@@ -846,11 +846,6 @@ impl Stress {
             });
             assert!(ok, "{d}: script keys left in a live view after the end: {last:?}");
         }
-        // Nothing recorded.
-        let c = rusqlite::Connection::open(&e.db).unwrap();
-        let n: i64 = c.query_row("SELECT count(*) FROM recorded", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 0, "devices still recorded after the end");
-        drop(c);
         self.check_history(e);
     }
 

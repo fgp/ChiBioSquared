@@ -260,10 +260,6 @@ impl InProcRig {
                     chibio_datalogger::serve::serve(chibio_datalogger::serve::server_builder(&sock), ds.clone())
                         .expect("serving the datalogger");
                 let db = exps.db_path(&e.folder);
-                // The manager's part: the device is recorded (docs/datasink.md 5.2).
-                chibio_cq::services::datalogger::DataloggerClient::new(chibio_cq::services::datalogger::ext_socket_path(&sock), "testkit")
-                    .record(&d.device_id)
-                    .expect("record the device");
                 let exp = ExperimentRef {
                     path: exps
                         .layout()
@@ -409,7 +405,8 @@ impl InProcRig {
         let (time_offset_s, segment) = boot_time(&u.db);
         c.join(JoinRequest { experiment: u.exp.clone(), generation, scripts, time_offset_s, segment })
             .expect("join the run");
-        c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0 }).expect("start the run");
+        let experiment_id = experiment_id(&u.db);
+        c.run(RunRequest { experiment: u.exp.folder.clone(), generation, chunks: 0, experiment_id }).expect("start the run");
         self.settle();
         self.units[i].reactor = Some(c);
     }
@@ -807,7 +804,12 @@ fn resume_stored(
     for ch in chunks {
         ReactorControl::resume(c, ch)?;
     }
-    ReactorControl::run(c, RunRequest { experiment: folder, generation, chunks: n })
+    ReactorControl::run(c, RunRequest { experiment: folder, generation, chunks: n, experiment_id: experiment_id(&db) })
+}
+
+/// The experiment's id (what a `run` carries; design.md 6.10).
+fn experiment_id(db: &std::path::Path) -> chibio_api::ids::ExperimentId {
+    chibio_manager::storage::db::DbReader::open(db).and_then(|r| r.experiment()).expect("reading the experiment").id
 }
 
 /// Runs the blocking call `f` on a helper thread (not a clock participant:

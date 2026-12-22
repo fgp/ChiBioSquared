@@ -57,6 +57,17 @@ use std::path::{Path, PathBuf};
 
 pub use chibio_cq::service::deadlines;
 
+/// A new experiment's id: 8 bytes of `/dev/urandom` (design.md 6.10).
+pub fn random_experiment_id() -> chibio_api::ids::ExperimentId {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+        Ok(()) => chibio_api::ids::ExperimentId::from_bits(u64::from_le_bytes(b)),
+        // (Never on Linux; the hasher's seed is random too.)
+        Err(_) => chibio_api::ids::ExperimentId::from_bits(random_generation()),
+    }
+}
+
 /// A random join generation or live-stream epoch (design.md 6.3: never repeats
 /// across restarts).
 pub fn random_generation() -> u64 {
