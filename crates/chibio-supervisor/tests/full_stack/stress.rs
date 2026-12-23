@@ -2215,7 +2215,8 @@ impl Stress {
     /// their row's time base); a completion is matched to the newest
     /// request with its number (mod 10) before its start; it is judged
     /// only if the requests from that one to the first after the start
-    /// count up by one (none lost, no restart between).
+    /// count up by one (none lost) and no restart of the reactor's process
+    /// came between.
     fn check_starts(&mut self, e: &Exp, d: &DeviceId, recs: &[Record]) {
         let samples = |name: &str| -> Vec<(i64, i64)> {
             let mut v: Vec<(i64, i64)> = recs
@@ -2257,7 +2258,14 @@ impl Stress {
             }
             let after = s.iter().position(|(_, t)| *t > r.start_ms + 500);
             let unbroken = after.is_some_and(|j| (c..j).all(|i| s[i + 1].0 == s[i].0 + 1));
-            if !unbroken {
+            // A restart in between: the new process resumes the count from
+            // its checkpoint, so a request of the old one whose record was
+            // lost has the number of a later one.
+            let t_c = s[c].1;
+            let restarted = self.log.windows.iter().any(|w| {
+                w.restart && w.device.as_ref().is_none_or(|x| x == d) && w.from <= r.start_ms + 1000 && t_c <= w.to.max(w.from) + 15_000
+            });
+            if !unbroken || restarted {
                 self.log.starts_unjudged += 1;
                 continue;
             }
