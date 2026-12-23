@@ -59,7 +59,14 @@ step "variables update"
 vars() { ctl reactor M0 vars --all; }
 now=$(vars)
 grep -q 'thermostat.target' <<<"$now" || fail "thermostat.target not among the variables"
-grep -Eq '^hw\.heater\.duty +[0-9.]*[1-9]' <<<"$now" || fail "thermostat does not drive the heater (hw.heater.duty is 0)"
+# The live view is fed through the datalogger: the adapters thread reports
+# the heater after its next HAL step, so allow a few seconds.
+heats=
+for _ in $(seq 1 30); do
+    grep -Eq '^hw\.heater\.duty +[0-9.]*[1-9]' <<<"$(vars)" && { heats=1; break; }
+    sleep 0.5
+done
+[ -n "$heats" ] || fail "thermostat does not drive the heater within 15 s (hw.heater.duty is 0)"
 # The reactor samples the temperatures every few seconds: wait for a change.
 temps() { vars | grep -E '^hw\.temp\.(internal|external|ir) '; }
 t0=$(temps)
