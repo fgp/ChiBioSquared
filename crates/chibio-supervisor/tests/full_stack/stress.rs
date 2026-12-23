@@ -2281,19 +2281,25 @@ impl Stress {
     /// were released, at their default (0) with owner none (the end waits
     /// for the stop report's exact entries, design.md 7.10). A member whose
     /// report the manager says it did not see, whose stop failed or that it
-    /// could not stop (down during the end: it stores nothing then,
-    /// design.md 7.3) is only counted.
+    /// did not stop (down or restarted idle during the end: what it sends
+    /// then is not stored, design.md 7.10) is only counted.
     fn check_released(&mut self, e: &Exp, marks: &BTreeMap<PathBuf, usize>) {
         use chibio_api::vars::Owner;
         let mut excused = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
         for (p, _) in self.log_marks() {
             let text = std::fs::read(&p).unwrap_or_default();
             let from = marks.get(&p).copied().unwrap_or(0).min(text.len());
             for l in String::from_utf8_lossy(&text[from..]).lines() {
-                if l.contains("they may not be stored") || l.contains("stop at the end failed") || l.contains("not stopped at the end") {
-                    for d in &e.members {
-                        if l.contains(&d.to_string()) {
+                let ex = l.contains("they may not be stored") || l.contains("stop at the end failed") || l.contains("not stopped at the end");
+                let st = l.contains("chibio_manager::lifecycle") && l.contains(": reactor stopped");
+                for d in &e.members {
+                    if l.contains(&d.to_string()) {
+                        if ex {
                             excused.insert(d.clone());
+                        }
+                        if st {
+                            stopped.insert(d.clone());
                         }
                     }
                 }
@@ -2316,7 +2322,7 @@ impl Stress {
             }
             if bad.is_empty() {
                 self.log.count("end: outputs released");
-            } else if excused.contains(d) {
+            } else if excused.contains(d) || !stopped.contains(d) {
                 eprintln!("[stress] end of {}: {d}: outputs not released in the stored state (not stopped, or its stop report not seen): {bad:?}", e.folder);
                 self.log.count("end: outputs not released, not stopped or report not seen");
             } else {
