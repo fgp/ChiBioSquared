@@ -71,11 +71,29 @@
 //! a culture is warmer than 33.5 °C, a cold reactor heats, or a heater is
 //! locked; the outputs and temperatures are also checked against the live
 //! view after every step.
+//!
+//! Also on the device (it has no fault injection in the HAL, and the
+//! adapters thread's calls are split calls there): the HAL stopped for
+//! 15-60 s (the reactors answer meanwhile and their runs pause; past the
+//! supervisor's liveness limit the HAL is replaced; a fault during the
+//! resume now and then), at most one HAL kill in 90 s, bursts of two or
+//! three overlapping faults on different processes (also at the end), the
+//! adapters thread hung while its HAL calls are out (the HAL stopped), the
+//! measure lane hung during manual measurements, a HAL executor slowed
+//! (13). More load: `fast` (eight recorded variables once a second),
+//! a churn thread that switches it on and off, sets manual overrides and
+//! writes an input all the time (paused while the views are checked), and
+//! with `CHIBIO_STACK_WEB=<port>` a `chibio-web` with two clients of its
+//! stream (the manager's live view; it must go on after every fault). The
+//! safety thread's readings must go on too.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, Write as _};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chibio_api::control::{ExperimentCondition, ScriptState};
+use chibio_api::control::{ExperimentCondition, MeasureRequest, ScriptState};
 use chibio_api::hal::Reactor as _;
 use chibio_api::ids::ManualSession;
 use chibio_api::stream::{ClearPattern, ListenRequest, StreamItem, keys};
@@ -101,6 +119,27 @@ declare_variable("x", #{ direction: "input", defaultvalue: 0, record: true });
 declare_variable("y", #{ direction: "input", defaultvalue: 0 });
 "#;
 
+/// Eight recorded variables, written once a second (`every` takes at
+/// least 1 s; on the device: more load on the script threads and the
+/// sinks; switched on and off all the time by the churn thread).
+const FAST: &str = r#"
+declare_variable("a", #{ defaultvalue: 0.0, record: true });
+declare_variable("b", #{ defaultvalue: 0.0, record: true });
+declare_variable("c", #{ defaultvalue: 0.0, record: true });
+declare_variable("d", #{ defaultvalue: 0.0, record: true });
+declare_variable("e", #{ defaultvalue: 0.0, record: true });
+declare_variable("f", #{ defaultvalue: 0.0, record: true });
+declare_variable("g", #{ defaultvalue: 0.0, record: true });
+declare_variable("h", #{ defaultvalue: 0.0, record: true });
+on(every(1.0), "tick");
+state.i = 0;
+fn tick(info) {
+    state.i += 1;
+    let x = state.i * 1.0;
+    fast.a = x; fast.b = x * 2.0; fast.c = x * 3.0; fast.d = x * 4.0; fast.e = x * 5.0; fast.f = x * 6.0; fast.g = x * 7.0; fast.h = x * 8.0;
+}
+"#;
+
 /// A second probe, added to a running member.
 const PROBE2: &str = r#"
 declare_variable("n", #{ defaultvalue: 0, record: true });
@@ -122,6 +161,7 @@ fn scripts() -> Vec<ScriptSpec> {
             spec("noisy", "test/noisy.rhai"),
             spec("writer", "test/writer.rhai"),
             spec("spin", "test/spin.rhai"),
+            spec("fast", "test/fast.rhai"),
         ];
     }
     vec![
@@ -194,7 +234,8 @@ enum Sig {
     Stop(Duration),
 }
 
-/// The kinds of [`Stress::fault_soon`].
+/// The kinds of [`Stress::fault_soon`] (on the device two more: a long HAL
+/// stop and a slow HAL executor).
 const FAULT_KINDS: u64 = 12;
 
 /// `pid` exited (no process, or a zombie not reaped yet).
@@ -287,6 +328,10 @@ struct Log {
     counts: BTreeMap<String, u32>,
     /// Missing probe steps per kind.
     gaps: BTreeMap<String, i64>,
+    /// Reactor RPC latencies while the HAL was stopped long (ms).
+    hal_rpc_ms: Vec<u64>,
+    /// Per long HAL stop and member: how long until the run paused (s).
+    pause_s: Vec<f64>,
     experiments: u32,
     /// Foreign-id warnings of the datalogger at the ends (a member stopped
     /// late, absent, or one whose report the end did not wait for).
@@ -458,6 +503,173 @@ struct Stress {
     real: bool,
     /// The thermostat's target per device (on the device).
     targets: BTreeMap<DeviceId, f64>,
+    /// On the device: the churn thread and the web service's clients.
+    churn: Option<Churn>,
+    web: Option<Web>,
+    /// The HAL's last kill by the test (on the device at most one in 90 s).
+    last_hal_kill: Option<Instant>,
+}
+
+/// On the device: a thread that switches `fast` on and off, sets manual
+/// overrides (left to expire) and writes the user's `writer.y`, on random
+/// members, all the time. It pauses while the test checks the views or
+/// ends the experiment (`gate`).
+struct Churn {
+    gate: Arc<Mutex<()>>,
+    members: Arc<Mutex<Vec<DeviceId>>>,
+    ops: Arc<AtomicU64>,
+}
+
+impl Churn {
+    fn start(sock: PathBuf, seed: u64) -> Churn {
+        let gate = Arc::new(Mutex::new(()));
+        let members = Arc::new(Mutex::new(Vec::<DeviceId>::new()));
+        let ops = Arc::new(AtomicU64::new(0));
+        let (g, m, o) = (gate.clone(), members.clone(), ops.clone());
+        std::thread::spawn(move || {
+            let mut rng = Rng(seed | 1);
+            let led = VarName::new("hw.led_b.level").unwrap();
+            for n in 0u64..=u64::MAX {
+                std::thread::sleep(rng.secs(0.2, 1.5));
+                let _held = g.lock().unwrap_or_else(|e| e.into_inner());
+                let list = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if list.is_empty() {
+                    continue;
+                }
+                let d = rng.pick(&list).clone();
+                let r = ReactorClient::new(reactor_wire::ext_socket_path(&sock, &d), "churn").with_deadline(Duration::from_secs(10));
+                let ok = match rng.below(5) {
+                    0 => r.deactivate_script("fast").is_ok(),
+                    1 => r.activate_script("fast").is_ok(),
+                    2 | 3 => {
+                        let s = ManualSession::new(format!("churn-{n}")).unwrap();
+                        let level = 0.1 + 0.05 * rng.below(5) as f64;
+                        r.manual_set(&s, &led, chibio_api::vars::Value::Float(level)).is_ok()
+                    }
+                    _ => r.set_value("var/writer.y", PlainValue::Int(n as i64)).is_ok(),
+                };
+                if ok {
+                    o.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        Churn { gate, members, ops }
+    }
+}
+
+/// On the device: a `chibio-web` on the stack's sockets and two clients
+/// reading its `/api/v2/stream` all the time (the manager's live view
+/// under load); they count the `items` events.
+struct Web {
+    child: Child,
+    items: Arc<AtomicU64>,
+    reconnects: Arc<AtomicU64>,
+}
+
+impl Web {
+    fn start(st: &Stack, port: u16) -> Web {
+        let log = std::fs::File::create(st.log_dir.join("web.log")).unwrap();
+        let child = Command::new(bin_dir().join("chibio-web"))
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--socket-dir")
+            .arg(st.sock.path())
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("spawning chibio-web");
+        let items = Arc::new(AtomicU64::new(0));
+        let reconnects = Arc::new(AtomicU64::new(0));
+        for _ in 0..2 {
+            let (items, reconnects) = (items.clone(), reconnects.clone());
+            std::thread::spawn(move || loop {
+                if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
+                    if c.write_all(b"GET /api/v2/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n").is_ok() {
+                        let mut r = std::io::BufReader::new(c);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match r.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if line.starts_with("event: items") => {
+                                    items.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    reconnects.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            });
+        }
+        Web { child, items, reconnects }
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A fault running on a helper thread: what, the device, its window.
+type Pending = (String, Option<DeviceId>, std::thread::JoinHandle<(i64, i64)>);
+
+/// The safety thread's last complete reading of every reactor (wall ms).
+static SAFETY_READ_MS: AtomicI64 = AtomicI64::new(0);
+
+/// What makes the safety thread stop the stack: a culture warmer than
+/// [`MAX_IR`], a locked heater, a cold reactor that heats.
+fn unsafe_reading(ir: Option<f64>, heater_lock: bool, duty: f64, target: f64) -> Option<String> {
+    if ir.is_some_and(|ir| ir > MAX_IR) {
+        return Some(format!("IR {ir:?} degC"));
+    }
+    if heater_lock {
+        return Some("heater locked".into());
+    }
+    (target <= COLD_TARGET && duty > 0.0).then(|| format!("heats ({duty}) with its target {target} below the ambient"))
+}
+
+/// A hung thread: every syscall of a thread of `pid` whose `comm` starts
+/// with `name` (the `pick`th of them) delayed by `delay` (`strace`
+/// `delay_enter`), for `len`.
+fn strace_hang(pid: u32, name: &str, delay: Duration, len: Duration, pick: u64) -> String {
+    let tids: Vec<(i32, String)> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let tid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let comm = std::fs::read_to_string(e.path().join("comm")).ok()?.trim_end().to_string();
+            comm.starts_with(name).then_some((tid, comm))
+        })
+        .collect();
+    if tids.is_empty() {
+        return format!("no thread {name} in {pid}");
+    }
+    let (tid, comm) = tids[pick as usize % tids.len()].clone();
+    let child = std::process::Command::new("strace")
+        .args(["-qq", "-o", "/dev/null", "-p", &tid.to_string(), "-e", "trace=all", "-e"])
+        .arg(format!("inject=all:delay_enter={}", delay.as_micros()))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return "strace not started".into() };
+    std::thread::sleep(len);
+    sigterm_pid(child.id());
+    let t0 = Instant::now();
+    while child.try_wait().ok().flatten().is_none() {
+        if t0.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    format!("thread {comm} hung ({delay:?} per syscall) {len:?}")
 }
 
 impl Stress {
@@ -480,37 +692,31 @@ impl Stress {
     /// prefix of its `comm`) of `pid` delayed by `delay` (`strace`
     /// `delay_enter`), for `len`.
     fn hang_thread(&mut self, pid: u32, name: &str, delay: Duration, len: Duration) -> String {
-        let tids: Vec<(i32, String)> = std::fs::read_dir(format!("/proc/{pid}/task"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let tid: i32 = e.file_name().to_str()?.parse().ok()?;
-                let comm = std::fs::read_to_string(e.path().join("comm")).ok()?.trim_end().to_string();
-                comm.starts_with(name).then_some((tid, comm))
-            })
-            .collect();
-        if tids.is_empty() {
-            return format!("no thread {name} in {pid}");
+        let pick = self.rng.below(1000);
+        strace_hang(pid, name, delay, len, pick)
+    }
+
+    fn fault_kinds(&self) -> u64 {
+        if self.real { FAULT_KINDS + 2 } else { FAULT_KINDS }
+    }
+
+    /// Whether the test may kill the HAL now: on the device at most once
+    /// in 90 s (the bus recovers in between).
+    fn hal_kill_ok(&mut self) -> bool {
+        if self.real && self.last_hal_kill.is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            return false;
         }
-        let (tid, comm) = self.rng.pick(&tids).clone();
-        let child = std::process::Command::new("strace")
-            .args(["-qq", "-o", "/dev/null", "-p", &tid.to_string(), "-e", "trace=all", "-e"])
-            .arg(format!("inject=all:delay_enter={}", delay.as_micros()))
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else { return "strace not started".into() };
-        std::thread::sleep(len);
-        sigterm_pid(child.id());
-        let t0 = Instant::now();
-        while child.try_wait().ok().flatten().is_none() {
-            if t0.elapsed() > Duration::from_secs(30) {
-                let _ = child.kill();
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        self.last_hal_kill = Some(Instant::now());
+        true
+    }
+
+    /// The churn thread acts on these members (none: it pauses).
+    fn churn_on(&self, members: &[DeviceId]) {
+        if let Some(c) = &self.churn {
+            *c.members.lock().unwrap() = members.to_vec();
+            // (An operation in flight finished.)
+            drop(c.gate.lock().unwrap());
         }
-        format!("thread {comm} hung ({delay:?} per syscall) {len:?}")
     }
 
     fn sample_rss(&mut self) {
@@ -589,11 +795,27 @@ impl Stress {
             let v = manager_view(&self.st)?;
             self.devices.iter().all(|d| reactor_pid(&self.st, d).is_some_and(|p| v.get(d) == Some(&p))).then_some(())
         });
+        // On the device: the safety thread reads every reactor again, and
+        // the web service's stream goes on.
+        if self.real {
+            let since = wall_ms();
+            wait_for(&format!("{what}: the safety thread reads every reactor"), Duration::from_secs(60), || {
+                (SAFETY_READ_MS.load(Ordering::Relaxed) > since).then_some(())
+            });
+        }
+        if let Some(w) = &self.web {
+            let n0 = w.items.load(Ordering::Relaxed);
+            wait_for(&format!("{what}: items on the web stream"), Duration::from_secs(60), || (w.items.load(Ordering::Relaxed) > n0 + 1).then_some(()));
+        }
         self.log.healed();
+        // (The churn waits meanwhile.)
+        let gate = self.churn.as_ref().map(|c| c.gate.clone());
+        let held = gate.as_ref().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
         let t1 = Instant::now();
         self.check_views(e, what);
         let t2 = Instant::now();
         self.check_ids_and_outputs(e, what);
+        drop(held);
         eprintln!(
             "[stress] {what}: converged in {:.1} s, views {:.1} s, ids {:.1} s",
             (t1 - t0).as_secs_f64(),
@@ -861,10 +1083,24 @@ impl Stress {
         let dlp = self.st.datalogger_pid();
         let mp = self.st.manager_pid();
         let rp = target.and_then(|d| reactor_pid(&self.st, d));
-        // On the device the HAL is killed rarely, and stopped mostly for less
-        // than the hardware watchdog's ~2 s (longer: the reactors lose power).
-        let kind = if self.real && kind == 11 && self.rng.below(3) != 0 { 10 } else { kind };
-        let len = if self.real && kind == 10 { self.hal_stop_len() } else { self.rng.secs(1.0, 12.0) };
+        // On the device the HAL is killed at most once in 90 s, and stopped
+        // mostly for less than the hardware watchdog's ~2 s (longer: the
+        // reactors lose power), now and then for 15-45 s (12); 13: its
+        // executor of the target slow (strace).
+        let kind = if self.real && kind == 11 && (self.rng.below(2) != 0 || !self.hal_kill_ok()) { 10 } else { kind };
+        let len = match kind {
+            10 if self.real => self.hal_stop_len(),
+            12 => self.rng.secs(15.0, 45.0),
+            13 => self.rng.secs(2.0, 15.0),
+            _ => self.rng.secs(1.0, 12.0),
+        };
+        let slot = if kind == 13 {
+            target.and_then(|d| self.st.hal().devices().ok()?.into_iter().find(|x| &x.device_id == d).map(|x| x.slot.to_string()))
+        } else {
+            None
+        };
+        let delay = self.rng.secs(0.05, 0.8);
+        let pick = self.rng.below(1000);
         let db = db.map(Path::to_path_buf);
         let hp = self.st.hal_pid();
         let what = match kind {
@@ -878,8 +1114,9 @@ impl Stress {
             7 => "reactor term".into(),
             8 => format!("reactor stop {:.1}s", len.as_secs_f64()),
             9 => format!("manager stop {:.1}s", len.as_secs_f64()),
-            10 => format!("hal stop {:.1}s", len.as_secs_f64()),
-            _ => "hal kill".into(),
+            10 | 12 => format!("hal stop {:.1}s", len.as_secs_f64()),
+            11 => "hal kill".into(),
+            _ => format!("reactor hal-exec slow {delay:?} {:.1}s", len.as_secs_f64()),
         };
         let h = std::thread::spawn(move || {
             std::thread::sleep(at);
@@ -898,7 +1135,12 @@ impl Stress {
                 5 => dlp.into_iter().for_each(sigterm_pid),
                 6 => mp.into_iter().for_each(sigterm_pid),
                 7 => rp.into_iter().for_each(sigterm_pid),
-                8..=10 => {
+                13 => {
+                    if let (Some(p), Some(slot)) = (hp, slot) {
+                        strace_hang(p, &format!("hal-exec-{slot}"), delay, len, pick);
+                    }
+                }
+                8..=10 | 12 => {
                     let p = match kind {
                         8 => rp,
                         9 => mp,
@@ -911,7 +1153,7 @@ impl Stress {
                     }
                 }
                 11 => hp.into_iter().for_each(sigkill),
-                4 | 12.. => {
+                4 | 14.. => {
                     if let Some(db) = db {
                         let c = rusqlite::Connection::open(db).unwrap();
                         c.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -962,8 +1204,8 @@ impl Stress {
     /// killed manager leaves are deleted and the create repeated.
     fn create(&mut self, i: u32) -> Exp {
         let m0 = self.devices[0].clone();
-        let kind = self.rng.below(FAULT_KINDS + 3);
-        let fault = (kind < FAULT_KINDS && kind != 4).then(|| {
+        let kind = self.rng.below(self.fault_kinds() + 3);
+        let fault = (kind < self.fault_kinds() && kind != 4).then(|| {
             let at = self.rng.secs(0.0, 3.0);
             self.fault_soon(at, kind, Some(&m0), None)
         });
@@ -1032,6 +1274,7 @@ impl Stress {
             (l.phase == LifecyclePhase::Running && l.experiment.as_deref() == Some(e.folder.as_str())).then_some(())
         });
         self.converge_first(&mut e, &m0);
+        self.churn_on(&e.members);
         e
     }
 
@@ -1063,8 +1306,8 @@ impl Stress {
 
     /// The next device joins, a fault on the way.
     fn add_member(&mut self, e: &mut Exp, m2: DeviceId) {
-        let kind = self.rng.below(FAULT_KINDS + 3);
-        let fault = (kind < FAULT_KINDS).then(|| {
+        let kind = self.rng.below(self.fault_kinds() + 3);
+        let fault = (kind < self.fault_kinds()).then(|| {
             let at = self.rng.secs(0.0, 4.0);
             self.fault_soon(at, kind, Some(&m2), Some(&e.db.clone()))
         });
@@ -1087,6 +1330,7 @@ impl Stress {
             (l.phase == LifecyclePhase::Running && l.experiment.as_deref() == Some(e.folder.as_str())).then_some(())
         });
         self.converge_first(e, &m2);
+        self.churn_on(&e.members);
     }
 
     /// One fault mid-run, then healed and checked.
@@ -1095,8 +1339,20 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        // On the device a hung thread (17) is drawn more often: 5 in 26.
-        let action = self.rng.below(if self.real { 26 } else { 22 });
+        // On the device a hung thread (17) is drawn more often (5 in 32),
+        // and there are the long HAL stops, the bursts, the adapters thread
+        // hung while its HAL calls are out and the measure lane hung in
+        // manual measurements.
+        let action = self.rng.below(if self.real { 32 } else { 22 });
+        if self.real && action >= 26 {
+            let what = match action {
+                26 | 27 => return self.long_hal_stop(e, k),
+                28 | 29 => self.burst_step(e),
+                30 => self.adapters_in_hal_stop(&d),
+                _ => self.measure_lane_hang(&d),
+            };
+            return self.converge(e, &format!("step {k}: {what}"));
+        }
         let action = if action >= 22 { 17 } else { action };
         let what = match action {
             0 | 1 => {
@@ -1111,7 +1367,7 @@ impl Stress {
                         done = true;
                         match extra {
                             0 => s.kill_reactor(&dd, "in a datalogger stop"),
-                            1 => {
+                            1 if s.hal_kill_ok() => {
                                 if let Some(p) = s.st.hal_pid() {
                                     sigkill(p);
                                     s.log.count("hal kill in a datalogger stop");
@@ -1191,7 +1447,7 @@ impl Stress {
                 self.log.count("manual expiry");
                 "manual expiry".into()
             }
-            8 if self.real && self.rng.below(3) != 0 => {
+            8 if self.real && (self.rng.below(2) != 0 || !self.hal_kill_ok()) => {
                 let len = self.hal_stop_len();
                 self.signal(Proc::Hal, Sig::Stop(len))
             }
@@ -1213,6 +1469,10 @@ impl Stress {
             10 => self.signal(Proc::Datalogger, Sig::Term),
             11 => self.signal(Proc::Manager, Sig::Term),
             12 => self.signal(Proc::Reactor(d.clone()), Sig::Term),
+            13 if self.real && !self.hal_kill_ok() => {
+                let len = self.hal_stop_len();
+                self.signal(Proc::Hal, Sig::Stop(len))
+            }
             13 => self.signal(Proc::Hal, Sig::Term),
             14 => {
                 let len = self.rng.secs(1.0, 12.0);
@@ -1336,7 +1596,7 @@ impl Stress {
                 self.kill_reactor(&d, "before a fault in its resume");
                 wait_for("the reactor respawned", Duration::from_secs(60), || reactor_pid(&self.st, &d).filter(|p| Some(*p) != old));
                 std::thread::sleep(self.rng.secs(0.0, 2.0));
-                let kind = self.rng.below(FAULT_KINDS);
+                let kind = self.rng.below(self.fault_kinds());
                 let (what, h) = self.fault_soon(Duration::ZERO, kind, Some(&d), Some(&e.db.clone()));
                 let (from, to) = h.join().unwrap();
                 self.note_fault(&format!("{what} in a resume"), Some(&d), from, to);
@@ -1344,6 +1604,155 @@ impl Stress {
             }
         };
         self.converge(e, &format!("step {k}: {what}"));
+    }
+
+    /// Two or three faults on different processes (the datalogger, the
+    /// manager, the HAL, each member), each at 0-`spread` s from now.
+    fn burst(&mut self, e: &Exp, spread: f64) -> Vec<Pending> {
+        let mut groups: Vec<(&[u64], Option<DeviceId>)> = vec![(&[0, 1, 4, 5], None), (&[3, 6, 9], None), (&[10, 11, 12, 13], None)];
+        for m in &e.members {
+            groups.push((&[2, 7, 8], Some(m.clone())));
+        }
+        let n = 2 + self.rng.below(2) as usize;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let (kinds, dev) = groups.swap_remove(self.rng.below(groups.len() as u64) as usize);
+            let kind = *self.rng.pick(kinds);
+            let dev = dev.or_else(|| (kind == 13).then(|| self.rng.pick(&e.members).clone()));
+            let at = self.rng.secs(0.0, spread);
+            let (what, h) = self.fault_soon(at, kind, dev.as_ref(), Some(&e.db.clone()));
+            out.push((what, dev, h));
+        }
+        out
+    }
+
+    fn burst_step(&mut self, e: &Exp) -> String {
+        let mut whats = Vec::new();
+        for (what, dev, h) in self.burst(e, 4.0) {
+            let (from, to) = h.join().unwrap();
+            self.note_fault(&format!("{what} in a burst"), dev.as_ref(), from, to);
+            whats.push(what);
+        }
+        format!("burst: {}", whats.join(" + "))
+    }
+
+    /// The HAL stopped for 15-60 s: the hardware watchdog cuts the
+    /// reactors' power after about 2 s, and past the supervisor's liveness
+    /// limit (5 polls) the HAL is killed and replaced. Meanwhile the
+    /// reactors answer at once (the adapters thread never waits for the
+    /// HAL), and each run pauses after three failed polls; after it they
+    /// resume. Half the time a fault during the resume.
+    fn long_hal_stop(&mut self, e: &mut Exp, k: u32) {
+        let len = if self.rng.below(3) == 0 { self.rng.secs(40.0, 60.0) } else { self.rng.secs(15.0, 40.0) };
+        let Some(hp) = self.st.hal_pid() else { return self.converge(e, &format!("step {k}: no HAL")) };
+        let from = wall_ms();
+        sigstop(hp);
+        let t0 = Instant::now();
+        let mut paused: BTreeMap<DeviceId, f64> = BTreeMap::new();
+        while t0.elapsed() < len {
+            for m in &e.members {
+                let r = self.rx(m);
+                let t = Instant::now();
+                if r.set_value("var/writer.y", PlainValue::Int(t0.elapsed().as_millis() as i64)).is_ok() && r.lifecycle_state().is_ok() {
+                    self.log.hal_rpc_ms.push(t.elapsed().as_millis() as u64);
+                }
+                if !paused.contains_key(m) && manager_view_of(&self.st, m).is_some_and(|v| v.contains_key("status/paused")) {
+                    paused.insert(m.clone(), t0.elapsed().as_secs_f64());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let replaced = gone(hp);
+        sigcont(hp);
+        let stopped = t0.elapsed();
+        self.log.window(&format!("hal stop {:.1}s", stopped.as_secs_f64()), None, from - 2000, 0, false);
+        if replaced {
+            self.log.count("hal replaced by the supervisor");
+        }
+        eprintln!("[stress] step {k}: HAL stopped {stopped:?} (replaced: {replaced}); paused after {paused:?}");
+        self.log.pause_s.extend(paused.values());
+        if stopped >= Duration::from_secs(30) {
+            let missing: Vec<&DeviceId> = e.members.iter().filter(|m| !paused.contains_key(*m)).collect();
+            assert!(missing.is_empty(), "step {k}: the HAL stopped {stopped:?}, but {missing:?} never paused");
+        }
+        let mut what = format!("hal long stop {:.1}s{}", stopped.as_secs_f64(), if replaced { " (replaced)" } else { "" });
+        if self.rng.below(2) == 0 {
+            std::thread::sleep(self.rng.secs(0.0, 3.0));
+            let kind = *self.rng.pick(&[0, 1, 2, 3, 5, 7, 8]);
+            let d = self.rng.pick(&e.members).clone();
+            let (w, h) = self.fault_soon(Duration::ZERO, kind, Some(&d), Some(&e.db.clone()));
+            let (from, to) = h.join().unwrap();
+            self.note_fault(&format!("{w} in a resume after a HAL hang"), Some(&d), from, to);
+            what = format!("{what}, then {w} in the resume");
+        }
+        self.converge(e, &format!("step {k}: {what}"));
+        for m in &e.members {
+            wait_for(&format!("step {k}: {m} not paused"), Duration::from_secs(30), || {
+                (!manager_view_of(&self.st, m)?.contains_key("status/paused")).then_some(())
+            });
+        }
+    }
+
+    /// The HAL stopped for 1-12 s (its calls out), and meanwhile the
+    /// adapters thread of `d` hung (it handles the late replies slowly).
+    fn adapters_in_hal_stop(&mut self, d: &DeviceId) -> String {
+        let hlen = self.rng.secs(1.0, 12.0);
+        let alen = self.rng.secs(3.0, 15.0);
+        let delay = self.rng.secs(0.05, 0.5);
+        let hp = self.st.hal_pid();
+        let from = wall_ms();
+        let h = std::thread::spawn(move || {
+            if let Some(p) = hp {
+                sigstop(p);
+                std::thread::sleep(hlen);
+                sigcont(p);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let what = match reactor_pid(&self.st, d) {
+            Some(p) => self.hang_thread(p, "adapters", delay, alen),
+            None => "no reactor".into(),
+        };
+        h.join().unwrap();
+        self.log.window(&format!("hal stop {:.1}s", hlen.as_secs_f64()), None, from - 2000, wall_ms() + 2000, false);
+        self.log.window(&format!("reactor thread {what} in a HAL stop"), Some(d), from - 2000, 0, true);
+        format!("{what} in a HAL stop of {:.1}s", hlen.as_secs_f64())
+    }
+
+    /// Manual measurements (temperatures, OD) on `d` one after the other,
+    /// while its measure lane is hung for 5-20 s.
+    fn measure_lane_hang(&mut self, d: &DeviceId) -> String {
+        let len = self.rng.secs(5.0, 20.0);
+        let delay = self.rng.secs(0.1, 1.0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sock, dd, st) = (self.st.sock.path().to_path_buf(), d.clone(), stop.clone());
+        let from = wall_ms();
+        let h = std::thread::spawn(move || {
+            let r = ReactorClient::new(reactor_wire::ext_socket_path(&sock, &dd), "measure").with_deadline(Duration::from_secs(60));
+            let (mut ok, mut failed) = (0, 0);
+            for i in 0u64..=u64::MAX {
+                if st.load(Ordering::Relaxed) {
+                    break;
+                }
+                let req = if i % 2 == 0 { MeasureRequest::Temperatures } else { MeasureRequest::Od { n: 4 } };
+                match r.measure(req) {
+                    Ok(_) => ok += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            (ok, failed)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let what = match reactor_pid(&self.st, d) {
+            Some(p) => self.hang_thread(p, "cq-lane-measure", delay, len),
+            None => "no reactor".into(),
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        let (ok, failed) = h.join().unwrap();
+        let what = format!("{what} (manual measurements: {ok} ok, {failed} failed)");
+        self.log.window(&format!("reactor thread {what}"), Some(d), from - 2000, 0, true);
+        what
     }
 
     /// `sig` to `p`; for a stop, `SIGCONT` after its time. Waits for the
@@ -1390,21 +1799,28 @@ impl Stress {
 
     /// The end, a fault on the way, repeated until done; then the checks.
     fn end(&mut self, e: &Exp) {
+        self.churn_on(&[]);
         let d = self.rng.pick(&e.members).clone();
-        let kind = self.rng.below(FAULT_KINDS + 3);
-        let fault = (kind < FAULT_KINDS).then(|| {
+        let kind = self.rng.below(self.fault_kinds() + 3);
+        // On the device a burst now and then.
+        let faults = if self.real && self.rng.below(4) == 0 {
+            self.burst(e, 6.0)
+        } else if kind < self.fault_kinds() {
             // Early: during the stops and the end's wait for their reports.
             let at = if self.rng.below(2) == 0 { self.rng.secs(0.0, 1.5) } else { self.rng.secs(0.0, 6.0) };
-            self.fault_soon(at, kind, Some(&d), Some(&e.db.clone()))
-        });
+            let (what, h) = self.fault_soon(at, kind, Some(&d), Some(&e.db.clone()));
+            vec![(what, Some(d.clone()), h)]
+        } else {
+            Vec::new()
+        };
         let foreign = self.foreign_warnings();
         let marks = self.log_marks();
         let mut r = self.st.control_long().end_experiment();
-        let fault_what = fault.as_ref().map(|(w, _)| w.clone()).unwrap_or_default();
-        if let Some((what, h)) = fault {
+        let fault_what = faults.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(" + ");
+        for (what, dev, h) in faults {
             let (from, to) = h.join().unwrap();
             eprintln!("[stress] end with {what}: {:?}", r.as_ref().map(|_| ()));
-            self.note_fault(&format!("{what} at the end"), Some(&d), from, to);
+            self.note_fault(&format!("{what} at the end"), dev.as_ref().or(Some(&d)), from, to);
         }
         let mut tries = 0;
         while let Err(err) = &r {
@@ -1442,7 +1858,7 @@ impl Stress {
                 new.contains("they may not be stored") || new.contains("stop at the end failed")
             });
             let by_fault =
-                ["datalogger", "reactor", "hal"].iter().any(|p| fault_what.starts_with(p)) || self.log.datalogger_faulted;
+                fault_what.split(" + ").any(|w| ["datalogger", "reactor", "hal"].iter().any(|p| w.starts_with(p))) || self.log.datalogger_faulted;
             assert!(logged || by_fault, "end of {}: foreign-id warnings without a reason (fault: {fault_what:?})", e.folder);
         }
         self.log.foreign_at_ends += n - foreign;
@@ -1622,22 +2038,31 @@ fn safety_thread(st: &Stack, targets: BTreeMap<DeviceId, f64>) {
         };
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            let mut all = true;
             for (d, target) in &targets {
                 let r = hal.reactor(d);
-                if let Ok(t) = r.read_temperatures() {
-                    if t.ir.is_some_and(|ir| ir > MAX_IR) {
-                        stop(format!("{d}: IR {:?} degC", t.ir));
+                let ir = match r.read_temperatures() {
+                    Ok(t) => t.ir,
+                    Err(_) => {
+                        all = false;
+                        None
                     }
+                };
+                match r.info() {
+                    Ok(i) => {
+                        let duty = i.outputs.iter().find(|o| o.output == chibio_api::ids::Output::Heat).map_or(0.0, |o| o.level);
+                        if let Some(why) = unsafe_reading(ir, i.heater_lock.is_some(), duty, *target) {
+                            stop(format!("{d}: {why} (lock {:?})", i.heater_lock));
+                        }
+                    }
+                    Err(_) => all = false,
                 }
-                if let Ok(i) = r.info() {
-                    if let Some(l) = &i.heater_lock {
-                        stop(format!("{d}: heater locked: {l:?}"));
-                    }
-                    let duty = i.outputs.iter().find(|o| o.output == chibio_api::ids::Output::Heat).map_or(0.0, |o| o.level);
-                    if *target <= COLD_TARGET && duty > 0.0 {
-                        stop(format!("{d}: heats ({duty}) with its target {target} below the ambient"));
-                    }
+                if let Some(why) = unsafe_reading(ir, false, 0.0, *target) {
+                    stop(format!("{d}: {why}"));
                 }
+            }
+            if all {
+                SAFETY_READ_MS.store(wall_ms(), Ordering::Relaxed);
             }
         }
     });
@@ -1654,6 +2079,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     std::fs::write(st.library.join("test/noisy.rhai"), NOISY).unwrap();
     std::fs::write(st.library.join("test/writer.rhai"), WRITER).unwrap();
     std::fs::write(st.library.join("test/probe2.rhai"), PROBE2).unwrap();
+    std::fs::write(st.library.join("test/fast.rhai"), FAST).unwrap();
     let real = real_backend();
     if real {
         let std = std::fs::read_to_string(st.library.join("std/chemostat.rhai")).unwrap();
@@ -1675,9 +2101,27 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
             eprintln!("[stress] {d} in {slot}: thermostat target {t}");
             targets.insert(d.clone(), t);
         }
+        // (Its trigger.)
+        assert!(unsafe_reading(Some(MAX_IR + 0.1), false, 0.0, 30.0).is_some() && unsafe_reading(Some(25.0), true, 0.0, 30.0).is_some());
+        assert!(unsafe_reading(None, false, 0.1, COLD_TARGET).is_some() && unsafe_reading(Some(30.0), false, 0.3, 30.0).is_none());
         safety_thread(&st, targets.clone());
     }
-    let mut s = Stress { st, rng: Rng(seed), log: Log::default(), devices, foreign: 0, dl_pid: None, marks: BTreeMap::new(), real, targets };
+    let churn = real.then(|| Churn::start(st.sock.path().to_path_buf(), seed.rotate_left(17)));
+    let web = std::env::var("CHIBIO_STACK_WEB").ok().and_then(|p| p.parse().ok()).map(|port| Web::start(&st, port));
+    let mut s = Stress {
+        st,
+        rng: Rng(seed),
+        log: Log::default(),
+        devices,
+        foreign: 0,
+        dl_pid: None,
+        marks: BTreeMap::new(),
+        real,
+        targets,
+        churn,
+        web,
+        last_hal_kill: None,
+    };
     s.dl_pid = s.st.datalogger_pid();
     let t0 = Instant::now();
     let mut i = 0;
@@ -1707,11 +2151,15 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     let mut rpc = log.rpc_ms.clone();
     rpc.sort();
     let pct = |p: f64| rpc.get(((rpc.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0);
+    let mut hal_rpc = log.hal_rpc_ms.clone();
+    hal_rpc.sort();
+    let hpct = |p: f64| hal_rpc.get(((hal_rpc.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0);
     eprintln!(
         "[stress] done: {} experiments in {:.0} s (seed {seed}); faults {:?}; probe steps missing {:?}; \
          dropped_updates in stalls {}; reactor RPCs in stalls: {} calls, median {} ms, p99 {} ms, max {} ms; \
          HAL lease time left in stalls: min {:?} ms of max {} ms; stalls (s, probe steps, s until live): {:?}; RSS max kB {:?}; \
-         foreign-id warnings at the ends {}",
+         foreign-id warnings at the ends {}; reactor RPCs in long HAL stops: {} calls, p99 {} ms, max {} ms; \
+         runs paused after (s): {:?}; churn operations {}; web stream items {}, reconnects {}",
         log.experiments,
         t0.elapsed().as_secs_f64(),
         log.counts,
@@ -1725,11 +2173,19 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         log.lease_max_ms,
         log.stall_advance,
         log.rss_max,
-        log.foreign_at_ends
+        log.foreign_at_ends,
+        hal_rpc.len(),
+        hpct(0.99),
+        hal_rpc.last().copied().unwrap_or(0),
+        log.pause_s,
+        s.churn.as_ref().map_or(0, |c| c.ops.load(Ordering::Relaxed)),
+        s.web.as_ref().map_or(0, |w| w.items.load(Ordering::Relaxed)),
+        s.web.as_ref().map_or(0, |w| w.reconnects.load(Ordering::Relaxed)),
     );
     let stall_gaps: i64 = log.gaps.iter().filter(|(k, _)| k.ends_with("stall")).map(|(_, v)| v).sum();
     assert!(stall_gaps as u64 <= log.dropped_in_stalls, "{stall_gaps} probe steps lost in stalls, {} counted", log.dropped_in_stalls);
     assert!(pct(0.99) < 1000, "reactor RPCs blocked in a datalogger stall");
+    assert!(hpct(0.99) < 1000, "reactor RPCs blocked in a long HAL stop");
     for (n, kb) in &log.rss_max {
         assert!(*kb < 150_000, "{n}: {kb} kB");
     }
