@@ -311,7 +311,7 @@ $q = (10^{-5}, 10^{-6}, 10^{-7}, 10^{-5}, 10^{-8}, 10^{-6})$ per second for
 $(T,h,d,g,\eta,s)$. Initial variances: $(R, 0.01, 0.04, 1, 0.04, 0.36)$, with
 $d_0 = 0.15$, $g_0 = 0$, $\eta_0 = 1$, $\tau_{h,0} = \SI{40}{s}$. A
 $\pm2\sigma$ range of $s$ covers 12--\SI{130}{s}. $q_g$ trades the rate at which $g$
-follows changes of $\kappa$ against noise. With $10^{-5}$ it follows the pump's drift
+follows changes of the pump or of $T_m$ against noise. With $10^{-5}$ it follows the pump's drift
 and unlearns an empty bottle within a few doses. $q_s = 10^{-6}$ relearns a changed
 lag within about an hour of normal operation.
 
@@ -431,24 +431,91 @@ either (\S\ref{sec:kappalimit}).
 
 \paragraph{Where $\beta$ can be learnt at all.}
 \label{sec:kappa}
-What one cycle observes of the pair $(\mu, \beta)$ is the single direction
-$(\Delta t/3600,\, -v)$: the reading constrains one combination of them and says nothing
-about the other. A second, independent direction comes only from a cycle whose dilution
-differs from the last ones. Hold it constant --- which is what a reactor sitting at its
-target does --- and a growth rate and a dilution that cancel are indistinguishable for
-ever.
+Over a stretch in which $\mu$ and $\beta$ are constant the OD falls per cycle by
+$\mu\Delta t/3600 - \beta v$, where $v$ is the medium run, and that is all a reading sees
+of the pair. Solving for $\beta$ and perturbing $\mu$ gives
+$\delta\beta = \delta\mu\,(\Delta t/3600)/v$. Write $r$ for the run that exactly holds the
+OD, $\mu\Delta t/(3600\beta)$ --- the \texttt{hold\_rate} the control law already
+computes --- and $c = v/r$ for how hard a cycle dosed relative to merely holding. Then
+\[
+  \frac{\delta\beta}{\beta} \;=\; \frac{\delta\mu/\mu}{c} .
+\]
+$\beta$ inherits the growth rate's relative error, divided by $c$. A leg of constant
+dilution therefore measures $\beta$ perfectly well as long as it dilutes hard; what it
+cannot do is measure it from nothing, and holding the OD is exactly $c = 1$, where
+$\beta$ inherits all of $\mu$'s error and learns nothing of its own. That is plain
+turbidostat operation, by the definition of holding. $\mu$ itself comes from the cycles
+where $\beta$ is held, chiefly the growth legs, where $v = 0$ leaves it the only thing the
+readings see.
 
-A filter that keeps a random walk on $\beta$ regardless lets the pair run away: the
-process noise moves $\beta$, the next reading moves $\mu$ to cancel it, and both drift
-with nothing to stop them. So $\beta$ is learnt only while the set-point moves, and held
-fixed --- no process noise, and a zero in its row of the Kalman gain --- otherwise; the
-residual then goes to $l$ and $\mu$, which the reading does constrain. The test is the
-operating mode, not a statistic: a zigzag's dilution leg walks its set-point down every
-cycle and is informative, and plain turbidostat operation never moves the set-point at
-all, so it never moves $\beta$. \S\ref{sec:growth} measures what that leaves, and
-\S\ref{sec:kappalimit} what the estimate is and is not relied on for.
+\paragraph{The gate.} $\beta$'s row of the Kalman gain is forced to zero, and its process
+noise with it, unless the cycle this reading closes dosed at more than $C_{\min} = 2$
+times the holding run; $\mu$ is learnt whenever $\beta$ is not. Held means held properly:
+a random walk on a state the readings barely see is a licence to wander --- the other
+state drifts to cancel it, and both run away, each explaining the other. An earlier gate
+that keyed only on the set-point having moved, and so let both float through a dilution
+leg, put $\beta$ 46 to \SI{155}{\percent} high with $\mu$ drifting up alongside to keep the
+books.
 
-Forcing a zero into the gain means the gain is no longer the one the filter would have
+The gate is on the dosing, not on the mode. A reactor held at its set-point is $c = 1$ and
+fails it; a set-point that never moves can never satisfy it; $v = 0$ fails it outright.
+Nothing in it asks whether a zigzag is configured.
+
+Two further points are measured rather than assumed. First, $c$ is formed from the
+filter's own $\beta$, because the alternative --- reading the dosing's share off the OD's
+own fall, which needs no belief about the pump --- gates on a noisy number and therefore
+selects the noise: the cycles that happen to read low are the ones let through, and
+$\beta$ takes the credit. Judging a window of three cycles rather than one blunts that and
+does not cure it, because a loop that doses the same run every cycle never separates the
+pair at all however far the OD falls --- a faster culture and a stronger pump fit it
+equally well, and the two ratchet up together. Both variants were built and measured:
+gating on the per-cycle fall put $\beta$ at \num{1.9} \si{ml/s} against a true \num{1.05}
+with $\mu$ at \num{2.8} against \num{2.1}, and the three-cycle window at \num{2.0} and
+\num{2.8}, both learning on about a third of all cycles in a reactor that was merely
+holding its OD.
+
+Second, no single reading is decisive. While $\beta$ is held its variance does not shrink,
+so the first reading after a long hold meets a gain built on hours-old ignorance; one
+noisy point can then throw $\beta$ across its whole range, which is what sent one seed to
+the lower bound. A reading may move $\beta$ by at most \SI{5}{\percent} of itself. The
+gate says which readings carry information; this says that no one of them carries all of
+it.
+
+\paragraph{What it costs, and what it does.} Forming $c$ from $\beta$ has one price, and
+it is one-sided. Since $r = \mu\Delta t/(3600\beta)$, a $\beta$ believed too low makes $r$
+large, so the controller asks for a run the dose limit will not grant, the cycle never
+counts as dosing hard, and the estimate stays where it is. $\beta$ can be brought down but
+not up past the limit. This also bounds $c$ outright: with the holding run at
+\SI{0.66}{s} here, the default \SI{1.25}{s} limit caps $c$ at \num{1.9} and a
+\SI{4}{s} limit raises it to \num{6.4}.
+
+Measured over \num{4}\,h, three seeds, a true flow of \SI{1.05}{ml/s} and a filter seeded
+from the bounds at \SI{1.26}{ml/s}:
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+ & estimate, early $\to$ late & learning & $\mu$ (true \num{2.08})\\
+\midrule
+held at a set-point        & \num{1.27} $\to$ \num{1.31} & \SI{1}{\percent} & \num{2.45}\\
+zigzag                     & \num{1.29} $\to$ \num{1.12} & \SI{16}{\percent} & \num{2.00}\\
+zigzag, band \num{0.005}   & \num{1.30} $\to$ \num{1.28} & \SI{1}{\percent} & \num{2.17}\\
+zigzag, seeded \num{0.40}  & \num{0.40} $\to$ \num{0.40} & \SI{0}{\percent} & \num{1.88}\\
+\bottomrule
+\end{tabular}
+\end{center}
+Only the zigzag is asked to learn, and it does. The others are asked to stay put. The
+third is a band of \num{0.005} OD, narrower than the reading noise, so its switches are
+driven by scatter rather than by the culture and its legs come out short and ragged: the
+estimate does not move, which is the required behaviour, not a disappointment. The fourth
+is the one-sided cost above, with bounds of \num{0.1} and \SI{1.6}{ml/s} putting the seed
+at \SI{0.4}{ml/s}: it is stuck, and stuck is what the test holds it to. Each of the four
+behaves the same whether the chemostat was told the flow correctly or told \SI{4}{ml/s},
+which is the point of the whole exercise. The practical rule follows from the asymmetry:
+set the bounds so that their geometric mean is at or above the flow you measured, and
+raise the dose limit if you want the estimate to improve on it.
+
+\paragraph{The covariance, with a gain that is not the filter's own.} Forcing a zero into
+either row means the gain is no longer the one the filter would have
 chosen, and the usual short covariance update $P \gets P - KHP$ is valid only for that
 optimal gain. With $K_2 = 0$ it leaves $P$ asymmetric, and it leaves $P_{20}$ --- the
 covariance between $\beta$ and the OD --- untouched, while \texttt{predict} adds
@@ -509,7 +576,9 @@ the zigzag rows a zigzag. A culture doubling in \SI{20}{min}, medium at
 \SI{29}{\celsius}, IR noise \SI{0.12}{\celsius}, heater lag \SI{40}{s}, chemostat cycle
 \SI{1}{min}, and the pump of \S\ref{sec:lag}: \SI{1.05}{ml/s}, \SI{0.1}{s} of duration
 error, \SI{2}{\percent} jitter and \SI{10}{\percent} drift. The scripts are told that
-flow, and the dose limit is the \SI{1.3}{ml} the device's own runs delivered. \emph{No
+flow where they still ask for one, and \texttt{dose\_limit} is left at its default
+\SI{1.25}{s}, which against this pump is the \SI{1.31}{ml} the device's own runs
+delivered. \emph{No
 arm has the medium ramp}: the three upper loops dose as master does, and the planned loop
 shapes its own dosing, so putting a ramp under it would smooth the dose twice. What the
 ramp alone is worth, under a controller that does not plan, is measured separately in
@@ -1024,7 +1093,7 @@ the temperature only through how much medium it causes to be asked for. (Subtrac
 linearly, as an earlier version of this section did, flatters whichever source is removed
 first and put the OD reading ahead of the thermometer.)
 
-The filter learns the pump's mean strength ($g$, and $\kappa$ in the turbidostat), but a
+The filter learns the pump's mean strength ($g$, and $\beta$ in the turbidostat), but a
 \SI{0.1}{s} error on a \SI{0.7}{s} run is by definition unpredictable: how much a given
 run delivered is known only afterwards, from the temperature drop it caused. A tighter
 temperature therefore needs better hardware --- a metered pump, a quieter OD reading, or
@@ -1256,127 +1325,62 @@ Whether the rule holds is also checked from the other end: every loop run in thi
 reads the simulator's \texttt{overflow\_ml} at the end and fails if the vial spilt at all.
 Nothing has spilt in any run.
 
-\section{Can $\kappa$ be trusted to translate the dose limit?}
+\section{The dose limit, and whether an estimate stands in its way}
 \label{sec:kappalimit}
-\texttt{chemostat.dose\_limit} is the vial's spare headroom, in \emph{real} millilitres.
-The Kalman turbidostat turns it into a request by dividing by its own $\kappa$, which
-makes a safety bound depend on an estimate. The estimate can be wrong either way, and the
-two failures are opposite: too small a $\kappa$ raises the cap and the vial takes more
-than its headroom, too large a $\kappa$ lowers it below what a growing culture needs and
-the reactor starves. Both were measured --- eight hours, past the four every other table
-stops at, three seeds, each of four settings of the flow and the headroom, with and
-without a zigzag; real flow \SI{1.05}{ml/s} throughout, culture doubling in \SI{20}{min}
-(\texttt{kappa\_against\_the\_dose\_limit}). $\hat\kappa$ is read over the last hour and
-compared with the real flow over whatever \texttt{chemostat.flow} is by then, since the
-planning zigzag moves that setting under it.
+It does not, by construction. \texttt{chemostat.dose\_limit} is a number of pump seconds
+and the turbidostat's request is a number of pump seconds, so nothing is converted and no
+estimate stands between the setting and what the pump does. The chemostat applies it
+again when it commands the run, so the guarantee does not rest on the turbidostat being
+the script in charge, or on its filter believing anything in particular. The user sets it
+from a flow they measured, or from the fastest the pumps can go if they want a bound that
+holds whatever the calibration turns out to be.
 
-\begin{center}\small
-\begin{tabular}{llcccc}
-\toprule
-flow setting & headroom & mode & $\hat\kappa$ / true & worst dose / headroom & learnt\\
-\midrule
-told the truth & \SI{1.3}{ml} & steady & 0.85--1.47 & 0.7--2.6 & 4--6\,\%\\
-               &              & zigzag & 0.94--1.18 & 1.2--2.6 & 73--84\,\%\\
-               & \SI{5}{ml}   & steady & 0.77--1.47 & 0.2--1.2 & 4--6\,\%\\
-               &              & zigzag & 1.04--1.22 & 0.4--0.9 & 70--75\,\%\\
-mis-told 4.0   & \SI{1.3}{ml} & steady & 0.95--3.91 & 0.3--2.6 & 1--5\,\%\\
-               &              & zigzag & 0.98--1.15 & 1.0--2.6 & 64--72\,\%\\
-               & \SI{5}{ml}   & steady & 0.80--1.52 & 0.2--2.6 & 4--9\,\%\\
-               &              & zigzag & 0.98--1.29 & 0.4--2.6 & 69--74\,\%\\
-\bottomrule
-\end{tabular}
-\end{center}
+That is worth stating plainly because it was not always so. The limit used to be given in
+real millilitres and divided by the filter's own $\kappa$, which made a safety bound
+depend on an estimate, and the two failures were opposite: too small a $\kappa$ raised the
+cap and the vial took more than its headroom, too large a $\kappa$ lowered it below what a
+growing culture needs. Measured, the breach reached \num{2.6} times the headroom, and no
+single value of the estimate could avoid both failures --- the bound was only as good as
+the width of the believed flow range, a factor of ten with the default bounds. Changing
+the unit of the setting removed the question rather than answering it.
 
-\emph{Zigzagging, $\kappa$ is trustworthy; in plain turbidostat mode it is not.} With a
-zigzag the estimate lands within $-8$ to $+29$\,\% of the truth whatever
-the flow was set to, and the dilution legs make two cycles in three informative. Without
-one, \SIrange{1}{9}{\percent} of cycles are informative and the estimate is off by
-anything from $-23$ to $+291$\,\%: told the truth it ends between 0.77 and 1.47 against a
-true \num{1.00}, and mis-told it ends between \num{0.21} and \num{1.03} against a true
-\num{0.263}. \textbf{So the answer to the question in the title is no: outside a zigzag,
-$\hat\kappa$ cannot carry a safety bound.} This is the identifiability argument of
-\S\ref{sec:kappa} measured rather than reasoned, and \S\ref{sec:growth} is the same
-statement about $\mu$.
+What remains to be measured is only that the limit is obeyed.
+\texttt{the\_dose\_limit\_holds\_whatever\_the\_filter\_believes} runs twelve cases ---
+two limits (the \SI{1.25}{s} default and \SI{4.2}{s}), with and without a zigzag, three
+seeds --- against a real flow of \SI{1.05}{ml/s} while the chemostat is told \SI{4}{ml/s}.
+The worst cycle delivers \numrange{0.80}{1.00} times what the limit allows at the default
+and \numrange{0.25}{0.41} at the looser one, never above it, and nothing spills in any run.
+The limit binds almost every cycle at the default, which is what caps $c$ at \num{1.9} and
+so decides whether $\beta$ can be learnt at all (\S\ref{sec:kappa}).
 
-\emph{The headroom is breached, in every configuration, by up to a factor \num{2.6}.}
-That factor is not incidental: the cap is $\texttt{dose\_limit}/\hat\kappa$ with
-$\hat\kappa$ clamped into the plausible flow range, so the real volume one cycle can
-deliver is at most
-\[
-  \texttt{dose\_limit}\cdot\frac{\kappa_{\mathrm{true}}}{\hat\kappa}
-  \;\le\; \texttt{dose\_limit}\cdot\frac{\text{real flow}}{\texttt{flow\_min}} ,
-\]
-which for a real \SI{1.05}{ml/s} against the default $\texttt{flow\_min} = \SI{0.4}{ml/s}$
-is \num{2.625}. The runs reach exactly that: \SI{3.41}{ml} delivered against a
-\SI{1.3}{ml} headroom, and \SI{13.12}{} against \SI{5}{}. It is reached even in runs whose
-final $\hat\kappa$ is right, because the cap follows $\hat\kappa$ \emph{at every moment}
-and a transient dip to the clamp is enough. The clamp bounds the breach; it does not
-prevent it.
-
-\emph{The mirror failure cost a culture.} One run of the twenty-four --- mis-told,
-\SI{1.3}{ml}, steady, seed 21 --- ended at OD \num{1.95} against a target of \num{0.5}. Its
-$\hat\kappa$ settled at \num{1.03} where the truth was \num{0.263}, so its cap was
-\SI{0.33}{} real ml a cycle against the \SI{0.69}{ml\per\minute} a culture doubling in
-\SI{20}{min} in \SI{20}{ml} needs merely to stand still. It was the least informative run
-in the study (36 of 2880 cycles). This is the trap predicted in an earlier version of this
-report: pinned at a cap, the dilution rate is constant, at which $\kappa$ is not
-identifiable and is held --- so a wrong $\hat\kappa$ has no way back. It is \emph{not}
-latent in the report's other figures, as that version claimed: every one of them either
-has a zigzag, where $\kappa$ is identified, or is told the truth, where a wrong landing is
-close to the right one. The \SI{6}{h} run in which it was first seen
-(\texttt{loop\_planning\_comparison}, steady, told the truth) now holds the OD to within
-\num{0.034} of its target in all five arms.
-
-\emph{Nothing spilt, in any of the twenty-four runs.} Medium and waste run concurrently
-and the rule of \S\ref{sec:waste} removes two to four times what the medium brings, so a
-breach of the \emph{dose} limit is not yet a breach of the \emph{vial}. The limit matters
-as a vial bound only in the sequential mode that is planned but not built, where medium
-goes in before waste comes out. The breach above is therefore latent, and it is latent in
-the thing that bound is for.
-
-\paragraph{What follows for the two settings.} A cap that can never starve the culture
-needs $\hat\kappa$ at or below the truth; a cap that can never exceed the headroom needs
-it at or above. One number cannot do both, so the honest reading is that
-\texttt{dose\_limit} is a bound only to within the width of the believed flow range:
-\[
-  \texttt{dose\_limit}\cdot\frac{\text{real flow}}{\texttt{flow\_max}}
-  \;\le\; \text{what a cycle may deliver} \;\le\;
-  \texttt{dose\_limit}\cdot\frac{\text{real flow}}{\texttt{flow\_min}} .
-\]
-With the defaults (\SIrange{0.4}{4}{ml/s}, a factor of ten) the limit is neither a bound
---- it is breached by \num{2.6} --- nor safe against starvation, since the lower end of
-that interval, \SI{0.34}{ml} for a \SI{1.3}{ml} limit, is below what the culture consumes.
-With the bounds set to $\pm\SI{25}{\percent}$ of a \emph{measured} flow the interval
-narrows to \SIrange{0.8}{1.33}{} of the limit, which is a bound worth the name. That is
-the case for measuring the pump and setting \texttt{flow\_min} and \texttt{flow\_max}
-honestly, and the default range is too wide to be a default. Whether to narrow it, or to
-translate the limit by \texttt{flow\_max} and accept the loss of dilution authority, is a
-design decision this report does not take.
+Two things the limit still does not do. It is a bound on one cycle's medium run, not on
+the vial: while medium and waste run concurrently and the rule of \S\ref{sec:waste}
+removes two to four times what the medium brings, the vial is guarded by the waste pump,
+and the limit becomes the vial's bound only in the sequential mode that is planned but not
+built. And a run that the chemostat cuts to the limit is not subtracted from
+\texttt{pump1\_pending}, so the shortfall is re-requested rather than forgotten --- which
+is right for a ramp and wrong if the limit is binding every cycle, as it is here.
 
 \section{Limitations and next steps}
 \label{sec:next}
 \begin{itemize}
-\item \textbf{The dose limit is a bound only to within the believed flow range.}
-  \S\ref{sec:kappalimit} is the measurement: a single cycle delivers up to
-  $\texttt{dose\_limit}\cdot(\text{real flow})/\texttt{flow\_min}$ real millilitres, which
-  with the default range is \num{2.6} times the stated headroom, and the lower end of the
-  same interval is below what a growing culture consumes. Nothing overflowed in any run,
-  because medium and waste run concurrently; the breach bites in the sequential mode that
-  is planned but not built, which is exactly what the setting exists for. The decision ---
-  narrow the default range, or translate the limit by \texttt{flow\_max} and lose dilution
-  authority --- is open.
-\item \textbf{$\kappa$ cannot be trusted outside a zigzag.} In plain turbidostat mode
-  \SIrange{1}{9}{\percent} of cycles are informative and the estimate ends anywhere from
-  \SI{23}{\percent} below the truth to \num{3.9} times it (\S\ref{sec:kappalimit}). Nothing
-  in the report depends on it there, because every figure either has a zigzag or is told
-  the pump's true flow --- but a user who turns the zigzag off and has mis-set the flow is
-  in the one case that lost a culture. What that case needs, and what is not built, is for
-  the turbidostat to notice that the \emph{cap} rather than the set-point is deciding the
-  dose, which is the state the trap consists of.
-\item \textbf{The pathological $\kappa$ cases are still not exercised.} An estimate that
-  is confidently wrong, an adoption that walks the flow the wrong way and stays there, and
-  a $\kappa$ that moves because the tubing was re-seated mid-run: the variance gate and the
-  quarter-step limit that guard against these are reasoning, not measurements.
+\item \textbf{$\beta$ can be brought down but not up.} The gate forms $c$ from the
+  filter's own $\beta$, so a $\beta$ believed too low asks for a run the dose limit will
+  not grant and never concludes that it dosed hard: seeded at \SI{0.4}{ml/s} against a
+  true \num{1.05} it learns on no cycle at all and stays there (\S\ref{sec:kappa}). The
+  behaviour is safe --- stuck, not wandering --- and the remedy is a setting, not code:
+  bounds whose geometric mean is at or above the measured flow. The two alternatives that
+  would remove the asymmetry both gate on a noisy quantity and were measured running away;
+  a third, noticing that the \emph{cap} rather than the set-point is deciding the dose, is
+  not built.
+\item \textbf{A run cut to the limit is still re-requested.} \texttt{pump1\_pending} is not
+  reduced by what the chemostat cut, so the shortfall comes back next cycle. That is right
+  for a ramp and wrong when the limit binds every cycle, which at the default it does.
+\item \textbf{Not every pathological $\beta$ is exercised.} A seed below the truth and a
+  band narrower than the noise now are (\S\ref{sec:kappa}); a $\beta$ that genuinely moves
+  mid-run because the tubing was re-seated is not, and neither is a growth rate that steps
+  while a dilution leg is in progress --- the case the whole arrangement rests on, since
+  $\beta$ is learnt given a $\mu$ measured in the leg before.
 \item \textbf{Not run on hardware.} A device test would first check the cold start
   (lag learning) and then a dosing train, under the heater rules: target
   $\le\SI{37}{\celsius}$, legacy actuator envelope.

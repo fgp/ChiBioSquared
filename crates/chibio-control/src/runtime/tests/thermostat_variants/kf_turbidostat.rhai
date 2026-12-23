@@ -75,6 +75,14 @@ declare_variable("od_estimate", #{ defaultvalue: 0.0, unit: "OD", record: true, 
 const SIG_OD = 0.023;         // OD reading noise (OD units at the target; relative below).
                               // The device's one-step sd, docs/measurements/flowrate.tex.
 const Q_MU = 0.0004;          // random walk of mu per cycle ((1/h)^2)
+// How long after the set-point last moved the reactor still counts as zigzagging. One
+// period is well under this; a reactor held at a set-point leaves it behind at once.
+// How far above the run that merely holds the OD a cycle must dose before its reading
+// is allowed to move beta. Beta inherits the growth rate's relative error divided by
+// this (see the gate), so 2 halves it; larger is more accurate and learns less often.
+const C_MIN = 2.0;
+// The most one reading may move beta, as a fraction of it.
+const BETA_STEP = 0.05;
 const Q_KAPPA_REL = 0.02;     // random walk of beta per cycle, as a fraction of it: a
                               // walk of fixed size would be a different thing at a slow
                               // pump than at a fast one
@@ -119,7 +127,6 @@ fn handle_od(info, value) {
 }
 
 state.od = 0.0;
-state.last_target = -1.0;     // the target at the last reading (< 0: none yet)
 
 fn handle_regulate(info) {
     release("chemostat.settled");
@@ -134,19 +141,53 @@ fn handle_regulate(info) {
     if persist.x.len() == 0 {
         start_filter(value);
     } else {
-        // Is beta identifiable from this reading? What a cycle observes of (mu, beta) is
-        // the one direction (dt, -v): a second, independent direction only comes from a
-        // cycle whose dilution differs from the last ones. A reactor held at a set-point
-        // never provides one -- a growth rate and a dilution that cancel look identical
-        // for ever -- so beta is learnt only while the set-point moves, which is a
-        // zigzag's dilution leg, and held fixed everywhere else. Plain turbidostat
-        // operation therefore never moves it: the residual goes to mu and the OD.
-        let learning = v > 0.0 && (turbidostat.target - state.last_target).abs() > 1.0e-9;
-        turbidostat.flow_learning = learning;
-        predict(dt, v, learning);
-        update(value, learning);
+        // Which of (mu, beta) does a reading say anything about? Over a stretch where
+        // both are constant the OD falls per cycle by mu*dt/3600 - beta*v, and that is
+        // all a reading sees of the pair. Solving for beta and perturbing mu gives
+        //
+        //     d(beta) = d(mu) * (dt/3600) / v
+        //
+        // so write r for the run that exactly holds the OD -- mu*dt/(3600*beta), the same
+        // `hold_rate` the control law uses below -- and c for v/r. Then
+        //
+        //     d(beta)/beta = (d(mu)/mu) / c
+        //
+        // Beta inherits the growth rate's relative error, divided by how hard the cycle
+        // dosed relative to merely holding. A leg of constant dilution therefore measures
+        // beta perfectly well, as long as it dilutes hard: what it cannot do is measure
+        // it from nothing, and holding the OD is exactly c = 1, where beta inherits all
+        // of mu's error and learns nothing of its own. That is plain turbidostat
+        // operation, by the definition of holding.
+        //
+        // The gate tests c, and must form it from the filter's own beta. The alternative
+        // is to read the dosing's share off the OD's fall, which needs no belief about the
+        // pump -- but gating on a noisy number selects the noise: the cycles that happen
+        // to read low are the ones let through, and beta takes the credit for them.
+        // Judging a window of cycles rather than one blunts that and does not cure it,
+        // because a loop that doses the same run every cycle never separates the pair at
+        // all, however far the OD falls -- a faster culture and a stronger pump fit it
+        // equally well, and the two then ratchet up together. Both were measured; both
+        // ran away where this does not.
+        //
+        // Forming c from beta costs one thing, recorded with the limitations: a beta
+        // believed too low asks for a run longer than the dose limit allows, so it never
+        // concludes that it dosed hard, and stays low. The estimate can be brought down
+        // but not up past the limit, which is why the bounds it is seeded from matter.
+        //
+        // So beta is learnt only while c exceeds C_MIN, and mu whenever beta is not. The
+        // state that is held gets no process noise and a zero in its row of the Kalman
+        // gain. A random walk on a state the readings barely see is a licence to wander:
+        // the other state drifts to cancel it, and both run away, each explaining the
+        // other. The gate is on the dosing, not on the mode: v = 0 fails it outright,
+        // holding the OD is exactly c = 1 and fails it, and a band too narrow to drive c
+        // above the threshold simply never learns beta -- it stays where it was seeded.
+        let xp = persist.x;
+        let hold = if xp[2] > 0.0 { xp[1] * dt / (3600.0 * xp[2]) } else { 0.0 };
+        let learn_beta = v > 0.0 && v > C_MIN * max(hold, 0.0);
+        turbidostat.flow_learning = learn_beta;
+        predict(dt, v, learn_beta);
+        update(value, learn_beta);
     }
-    state.last_target = turbidostat.target;
     publish();
 
     // The run that holds the OD, and the correction that brings it to the target.
@@ -228,7 +269,7 @@ fn start_filter(value) {
 }
 
 // l -> l + mu dt/3600 - beta v; mu and beta unchanged.
-fn predict(dt, v, learning) {
+fn predict(dt, v, learn_beta) {
     let x = persist.x;
     let vv = v;
     x[0] += x[1] * dt / 3600.0 - x[2] * vv;
@@ -237,12 +278,12 @@ fn predict(dt, v, learning) {
     let a = dt / 3600.0;
     let p = persist.p;
     let f = [[1.0, a, -vv], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    persist.p = add_q(mul(mul(f, p), transpose(f)), dt / (60.0 * chemostat.cycle), learning);
+    persist.p = add_q(mul(mul(f, p), transpose(f)), dt / (60.0 * chemostat.cycle), learn_beta);
 }
 
 // A reading of the OD: h(x) = exp(l), measured with a noise of SIG_OD at the target and
 // proportional above it (the OD curve's error grows with the reading).
-fn update(value, learning) {
+fn update(value, learn_beta) {
     let x = persist.x;
     let p = persist.p;
     let od_hat = x[0].exp();
@@ -252,11 +293,18 @@ fn update(value, learning) {
     let s = p[0][0] * od_hat * od_hat + r;
     // beta is only moved by a reading that can see it. Held fixed otherwise, the
     // residual goes to the OD and the growth rate, which the reading does see.
-    let k = [p[0][0] * od_hat / s, p[1][0] * od_hat / s, if learning { p[2][0] * od_hat / s } else { 0.0 }];
+    let k = [p[0][0] * od_hat / s,
+             if learn_beta { 0.0 } else { p[1][0] * od_hat / s },
+             if learn_beta { p[2][0] * od_hat / s } else { 0.0 }];
     let nu = value - od_hat;
     x[0] += k[0] * nu;
     x[1] = clamp(x[1] + k[1] * nu, 0.0, MU_MAX);
-    x[2] = clamp(x[2] + k[2] * nu, chemostat.flow_min / turbidostat.volume, chemostat.flow_max / turbidostat.volume);
+    // No single reading is decisive about beta. While it is held its variance does not
+    // shrink, so the first reading after a long hold meets a gain built on hours-old
+    // ignorance and can throw beta across its whole range on one noisy point. The gate
+    // says which readings carry information; this says no one of them carries all of it.
+    let step = clamp(k[2] * nu, -BETA_STEP * x[2], BETA_STEP * x[2]);
+    x[2] = clamp(x[2] + step, chemostat.flow_min / turbidostat.volume, chemostat.flow_max / turbidostat.volume);
     persist.x = x;
     // P = (I - K H) P (I - K H)' + K R K'. The short form P -= K H P is only right for the
     // gain the filter would have chosen itself; here the beta row of the gain is forced to
@@ -300,15 +348,14 @@ fn publish() {
     turbidostat.flow_var = persist.p[2][2] / (persist.x[2] * persist.x[2]);
 }
 
-fn add_q(p, cycles, learning) {
+fn add_q(p, cycles, learn_beta) {
     p[0][0] += Q_L * cycles;
-    p[1][1] += Q_MU * cycles;
-    // Only while beta is being learnt. A random walk on a state the readings cannot see
-    // is a licence to wander: the growth rate would drift to cancel it and both would run
-    // away, each explaining the other.
-    if learning {
+    // Each walks only where it is being learnt (see the gate above).
+    if learn_beta {
         let q = Q_KAPPA_REL * persist.x[2];
         p[2][2] += q * q * cycles;
+    } else {
+        p[1][1] += Q_MU * cycles;
     }
     p
 }

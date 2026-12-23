@@ -1547,15 +1547,13 @@ fn the_four_loops() {
     let steady = |_: f64| 0.5;
     let seeds = [21u64, 22, 23];
     // The medium pump's real flow, and the flow the scripts are told (`chemostat.flow`).
-    // The turbidostat counts what it owes in nominal ml, so the two must agree or every
-    // dilution is scaled: with a flow of 1.05 against an assumed 4 the controller thinks
-    // it has dosed four times what it has. The third case is the device's measured
-    // flow with the scripts told the truth: the same volume per cycle, pumped over four
-    // times as long. Only the first two run the steady mode; the zigzag is where the
-    // calibration shows.
-    // What the scripts are told about the pump, and the dose limit that goes with it:
-    // 5 nominal ml at a mis-set flow of 4 is the 1.3 real ml the device delivered, so
-    // telling the truth means asking for that volume, not keeping the number.
+    // Only the legacy turbidostat still reads that setting: it counts what it owes in
+    // millilitres, so a flow of 1.05 told as 4 makes it believe it has dosed four times
+    // what it has. The planned loop reads it nowhere, so its two rows differ only by
+    // chance. The dose limit is a time and is left at its default in both, which is the
+    // 1.31 real ml the device delivered: nothing about it depends on what anything was
+    // told. Only the zigzag mode runs mis-told; steady is where the calibration cannot
+    // show.
     for (cal, flow, told, limit) in [("told", 1.05f64, 1.05f64, 0.0f64), ("mis-told", 1.05, 4.0, 0.0)] {
         let phys = PhysicsParams {
             mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0,
@@ -1750,10 +1748,36 @@ fn kappa_is_held_where_it_is_not_identifiable() {
     };
     let truth = 60.0 * std::f64::consts::LN_2 / 20.0;
     for (what, told) in [("told the truth", 1.05f64), ("mis-told 4.0", 4.0)] {
-        for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
-            let (mut early, mut late, mut mu) = (Vec::new(), Vec::new(), Vec::new());
+        // The third case is a band so narrow that the OD noise (0.003 relative, about
+        // 0.0015 at this OD) is half of it: the switches are then driven by noise rather
+        // than by the culture, and the legs come out short and ragged.
+        // Three bands and a seed. The narrow band is narrower than the OD noise (0.003
+        // relative, about 0.0015 here), so its switches are driven by noise rather than
+        // by the culture and its legs come out short and ragged. The last case seeds the
+        // filter low -- bounds of 0.1 and 1.6 ml/s put the geometric mean at 0.4 -- to see
+        // whether it can climb: dosing is capped, so a filter that thinks the pump weak
+        // asks for more than the cap allows, and may never dose hard enough to find out.
+        for (mode, zig, width) in [
+            ("steady", None, 0.0),
+            ("zigzag", Some(KF_ZIGZAG), 0.0),
+            ("narrow zigzag", Some(KF_ZIGZAG), 0.005),
+            ("zigzag, seeded low", Some(KF_ZIGZAG), -1.0),
+        ] {
+            let narrow: &dyn Fn(&Sim, f64) = &|s, t| {
+                if t == 0.0 {
+                    crate::adapters::testutil::api_write(&s.store, "zigzag.width", Value::Float(0.005)).unwrap();
+                }
+            };
+            let low: &dyn Fn(&Sim, f64) = &|s, t| {
+                if t == 0.0 {
+                    crate::adapters::testutil::api_write(&s.store, "chemostat.flow_min", Value::Float(0.1)).unwrap();
+                    crate::adapters::testutil::api_write(&s.store, "chemostat.flow_max", Value::Float(1.6)).unwrap();
+                }
+            };
+            let at: &dyn Fn(&Sim, f64) = if width > 0.0 { narrow } else if width < 0.0 { low } else { &|_, _| {} };
+            let (mut early, mut late, mut mu, mut learnt) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for seed in [21u64, 22, 23] {
-                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, 0.0, 0.0);
+                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, at, told, 0.0, 0.0);
                 let est = |t0: f64, t1: f64| -> Vec<f64> {
                     rows.iter().filter(|r| r.t > t0 && r.t <= t1 && r.est_flow.is_finite() && r.est_flow > 0.0).map(|r| r.est_flow).collect()
                 };
@@ -1767,20 +1791,27 @@ fn kappa_is_held_where_it_is_not_identifiable() {
                 if !g.is_empty() {
                     mu.push(g.iter().sum::<f64>() / g.len() as f64);
                 }
+                let on = rows.iter().filter(|r| r.learning).count();
+                learnt.push(on as f64 / rows.len() as f64);
             }
             let mean = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
             let msg = format!(
-                "{what} / {mode}: the estimated flow goes {:.2} -> {:.2} ml/s (really {flow}); growth estimate {:.2} of a true {truth:.2} /h",
-                mean(&early), mean(&late), mean(&mu)
+                "{what} / {mode}: the estimated flow goes {:.2} -> {:.2} ml/s (really {flow}); growth estimate {:.2} of a true {truth:.2} /h; learning {:.0}% of the time",
+                mean(&early), mean(&late), mean(&mu), 100.0 * mean(&learnt)
             );
             eprintln!("{msg}");
             // Steady: nothing to learn from, so nothing may move far, whatever it was
             // told. Zigzagging: the dilution legs are informative, so it must arrive.
-            if mode == "steady" {
+            // Only the plain zigzag is asked to learn. The other three are asked to stay
+            // put: a band narrower than the noise teaches nothing, and neither does a
+            // reactor held at its set-point. The low seed is the gate's one weakness --
+            // c is formed from beta, so a beta believed too low never admits it dosed
+            // hard -- and the test holds it to being stuck rather than wandering.
+            if mode == "zigzag" {
+                assert!((mean(&late) / flow - 1.0).abs() < 0.5, "{msg}");
+            } else {
                 let (a, b) = (mean(&early), mean(&late));
                 assert!((b / a - 1.0).abs() < 0.25, "the estimate wandered with nothing to learn from: {msg}");
-            } else {
-                assert!((mean(&late) / flow - 1.0).abs() < 0.5, "{msg}");
             }
             // The growth rate must not run away to cancel a drifting kappa.
             assert!(mean(&mu) > 0.5 * truth && mean(&mu) < 1.6 * truth, "{msg}");
