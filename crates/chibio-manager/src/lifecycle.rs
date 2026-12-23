@@ -495,6 +495,13 @@ impl Lifecycle {
         self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
     }
 
+    /// `close_experiment` (its own deadline, `LONG`; idempotent).
+    async fn close_in_datalogger(&self, folder: &str) -> ControlResult<()> {
+        use dl_wire::close_experiment as m;
+        let req = m::Request { folder: folder.to_string() };
+        self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await
+    }
+
     /// The datalogger's `flush`: everything it read committed; with `sync`
     /// also synced to disk (docs/datasink.md 5.3).
     async fn flush(&self, sync: bool, d: Duration) -> ControlResult<()> {
@@ -764,6 +771,13 @@ impl Lifecycle {
                 if let Err(c) = blocking(move || store.clear_current().map_err(io_err)).await {
                     tracing::error!(folder = %exp.folder, "clearing the pointer after a failed create: {c}");
                 }
+                // Then closed (idempotent): the datalogger may have opened
+                // it after all (its own retry, or a late end of this call).
+                // An open that ends after this close finds the pointer
+                // cleared and closes it itself (review 3, B1).
+                if let Err(c) = me.close_in_datalogger(&exp.folder).await {
+                    tracing::warn!(folder = %exp.folder, "close_experiment after a failed create: {c}");
+                }
                 return Err(ControlError::Unavailable {
                     message: format!(
                         "the datalogger could not open the experiment ({e}); it is left half-created in {}: delete it and create it again",
@@ -929,15 +943,9 @@ impl Lifecycle {
         let ended = blocking(move || store.end_experiment(&f, at).map_err(io_err)).await?;
         // 5. The datalogger closes it (its own deadline: a truncating
         // checkpoint of a large database on slow flash).
-        {
-            use dl_wire::close_experiment as m;
-            let req = m::Request { folder: folder.to_string() };
-            let r: ControlResult<()> =
-                self.fwd.call(Target::Datalogger, m::NAME, m::ID, false, &req, Self::deadline(m::DEADLINE)).await;
-            r.map_err(|e| ControlError::Unavailable {
-                message: format!("close_experiment: {e}; the experiment is half-ended"),
-            })?;
-        }
+        self.close_in_datalogger(folder).await.map_err(|e| ControlError::Unavailable {
+            message: format!("close_experiment: {e}; the experiment is half-ended"),
+        })?;
         // 6. The pointer.
         let store = self.store.clone();
         let f = folder.to_string();

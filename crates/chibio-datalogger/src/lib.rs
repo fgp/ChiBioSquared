@@ -432,9 +432,11 @@ impl Datalogger {
         let id = db.experiment_id()?;
         let last = db.last_seqs()?;
         let exp_times = db.last_exp_times()?;
-        let clean = db.take_clean_stop()?;
         // The time base first: nothing is stored without this boot's row.
         let opened = self.load_time_base(&db, folder)?;
+        // The clean-stop mark only once the row is written: an open that
+        // fails before (and is tried again) leaves it (review 3, B2).
+        let clean = db.take_clean_stop()?;
         self.with_board(|b| {
             b.open_experiment(folder, id, &last.iter().map(|(d, (s, _))| (d.clone(), *s)).collect());
             match clean {
@@ -489,14 +491,34 @@ impl Datalogger {
     /// while nothing is open. While the pointer names an experiment that
     /// cannot be opened, `datalogger/alert/open` says why, and the events
     /// and history rows that would have been stored are counted: the open
-    /// reports them as lost (`records_lost`). Returns the folder opened.
+    /// reports them as lost (`records_lost`). An experiment the pointer no
+    /// longer names once it is open (a create that failed meanwhile) is
+    /// closed again. Returns the folder opened.
     pub fn open_current(&self) -> Option<String> {
         let why = match serve::current_experiment(self) {
             serve::Current::None => None,
             serve::Current::Unreadable { folder, error } => Some(format!("experiment {folder} not open: {error}")),
             serve::Current::Folder(folder) => match self.open_experiment(&folder) {
-                // (The open cleared the alert.)
-                Ok(_) => return Some(folder),
+                // (The open cleared the alert.) The pointer is read again:
+                // a create whose own open failed meanwhile has cleared it
+                // (and then closes the experiment, which this open may
+                // have come after): the experiment is closed again, else
+                // nothing would close it, and every later create would
+                // find it open (review 3, B1).
+                Ok(_) => {
+                    let still = match serve::current_experiment(self) {
+                        serve::Current::Folder(f) | serve::Current::Unreadable { folder: f, .. } => f == folder,
+                        serve::Current::None => false,
+                    };
+                    if still {
+                        return Some(folder);
+                    }
+                    tracing::warn!("{folder}: no longer the current experiment after its open: closed again");
+                    if let Err(e) = self.close_experiment(&folder) {
+                        tracing::error!("{folder}: closing it again: {e}");
+                    }
+                    return None;
+                }
                 // Opened meanwhile by the manager's call: not ours to judge.
                 Err(DataloggerError::OtherOpen { .. }) => return None,
                 Err(e) => Some(format!("experiment {folder} not open: {e}")),

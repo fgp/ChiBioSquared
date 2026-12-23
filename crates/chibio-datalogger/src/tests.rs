@@ -743,6 +743,62 @@ fn no_current_experiment_clears_the_open_alert() {
     assert_eq!(open_alert(&rig.ds), None);
 }
 
+/// The create's race (review 3, B1): the retry reads the pointer while the
+/// manager's own open holds the writer; that open fails and the manager
+/// clears the pointer; the retry's open, which then succeeds, finds the
+/// pointer cleared and closes the experiment again (else nothing would
+/// close it, and every later create would find it open).
+#[test]
+fn an_open_retry_after_a_failed_create_closes_the_experiment_again() {
+    let mut rig = Rig::new();
+    set_pointer(&rig);
+    // A new boot: the retry's open writes its row (so it is seen to run).
+    rig.clock.reboot();
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    let pointer = serve::current_pointer(&rig.ds.config().data_root);
+    let retry = {
+        // The manager's open, in progress.
+        let _manager = lock(&rig.ds.writer);
+        let ds = rig.ds.clone();
+        let h = std::thread::spawn(move || ds.open_current());
+        // The retry has read the pointer and waits for the writer.
+        std::thread::sleep(Duration::from_millis(500));
+        // The manager's open failed: the pointer goes.
+        std::fs::remove_file(&pointer).unwrap();
+        h
+    };
+    assert_eq!(retry.join().unwrap(), None);
+    assert_eq!(rig.time_base().len(), 2, "the retry's open ran");
+    assert!(lock(&rig.ds.writer).is_none(), "closed again");
+    assert!(rig.ds.inspect(|b| b.open().is_none()));
+}
+
+/// An open that fails after the clean-stop mark was read (here: writing
+/// this boot's time base row) leaves the mark: the retry finds the stop
+/// clean and marks nothing lost (review 3, B2).
+#[test]
+fn a_failed_open_leaves_the_clean_stop_mark_for_the_next_one() {
+    let mut rig = Rig::new();
+    connect(&rig, 10, DEV, "lifecycle").event("a").checkpoint().end();
+    rig.ds.commit_now().unwrap();
+    rig.ds.begin_stop();
+    rig.ds.finish_stop(true).unwrap();
+    rig.clock.reboot();
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    let side = rusqlite::Connection::open(rig.ds.config().db_path(&rig.folder)).unwrap();
+    side.execute_batch("CREATE TRIGGER no_row BEFORE INSERT ON time_base BEGIN SELECT RAISE(ABORT, 'no row'); END")
+        .unwrap();
+    assert!(rig.ds.open_experiment(&rig.folder).is_err());
+    side.execute_batch("DROP TRIGGER no_row").unwrap();
+    drop(side);
+    rig.ds.open_experiment(&rig.folder).unwrap();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.events(DEV), vec![(1, "a".to_string())]);
+    assert!(rig.lost(DEV).is_empty(), "{:?}", rig.lost(DEV));
+}
+
 /// `datalogger/dropped_updates`: the sum of the checkpoints' `dropped`
 /// since the datalogger's start, in memory (docs/datasink.md 5.4).
 #[test]

@@ -1784,9 +1784,12 @@ experiment is closed (nothing is open, or another experiment with another
 id). A datalogger restarted during a run opens the experiment again at
 its own start, before the reactors reconnect, and goes on storing what
 they resend (each value with its original id) without the manager. If
-that open fails (e.g. the database is busy), the datalogger tries again
-every 5 s (`OPEN_RETRY`) as long as the supervisor's pointer names an
-experiment that has not ended and none is open; meanwhile
+that open fails (e.g. the database is busy), the datalogger tries again:
+every 5 s (`OPEN_RETRY`) while none is open, it reads the supervisor's
+pointer and opens the experiment it names, if that has not ended. After
+such an open it reads the pointer again: if it no longer names the
+experiment (a create whose own open failed meanwhile, 7.12), it closes
+the experiment again. Meanwhile
 `datalogger/alert/open` says why (`experiment <folder> not open: <error>`;
 null once it is open). What the reactors resent meanwhile is kept in the
 live view: the open marks every value that carries the experiment's id
@@ -2472,11 +2475,15 @@ is not complete is shown for the user to decide.
 A half-ended experiment holds data, so it can only be finished, then
 deleted like any other. Reactors still running a half-ended experiment go
 on until the user ends it. A create whose `open_experiment` fails at the
-datalogger fails, and the manager clears the pointer again: the folder is
+datalogger fails, and the manager clears the pointer again, then sends
+`close_experiment` (idempotent: the datalogger may have opened it after
+all, by its own retry or at the late end of the failed call; a retry's
+open that ends after this close finds the pointer cleared and closes it
+itself, 7.3): the folder is
 left half-created, for the user to delete. The manager at its start re-opens the
 current experiment at the datalogger (`open_experiment`, idempotent), and
 the datalogger itself reads the pointer at its start (and every 5 s while
-it names an experiment the datalogger could not open, 7.3).
+no experiment is open, opening the one it names, 7.3).
 
 ### 7.13 System defaults of script settings
 
