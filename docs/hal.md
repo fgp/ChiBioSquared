@@ -595,6 +595,11 @@ that is merely slow.
 | everything else | 30 s | not executed |
 
 * Safety operations are never abandoned.
+* A caller that must not wait (the reactor's adapters thread, design.md
+  6.5) sends its calls as split calls with the same deadlines. A safety
+  operation it cannot send (no connection within the connect timeout of
+  1 s, rather than the blocking client's whole deadline) counts as an
+  unknown outcome and is sent again after the retry interval.
 * No thread waits for a reactor: the server starts the operation in its
   completion form and the executor (or `hal-maint`, or the event hub)
   answers when it is done. A slow or stuck reactor holds up only its own

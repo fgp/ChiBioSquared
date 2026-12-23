@@ -735,7 +735,8 @@ implements `ReactorControl`. There is no central thread: everything
 periodic belongs to the thread that owns it.
 
 * **The adapters thread** (`adapters`) runs the adapters' step (lease
-  renewals, applies, section 6.5) and besides it
+  renewals, applies, timed actions, section 6.5; split calls it never
+  waits for) and besides it
   * polls the HAL's `info` and `hal_info` every 2 s as split calls it never
     waits for: it sends both requests on its own HAL connection, goes on
     with its loop and handles the replies when that connection becomes
@@ -1080,7 +1081,35 @@ queued as an `ownership_changed` event for the adapters thread (6.10).
 
 The adapters (`chibio-control/src/adapters/`) connect the store to the
 HAL. One adapter thread loops: do what is due, then wait until the next
-due time or until a store change wakes it.
+due time, until a store change wakes it, or until a HAL reply comes.
+
+**The adapters thread never waits for the HAL.** Every HAL call of the
+adapters (acquire, renew, release, `set_outputs` with the TTL refreshes,
+the pump runs, the timed actions) is a split call on the thread's HAL
+connection (6.1): sent, and its reply handled when it comes, with the
+deadline of the blocking call ([hal.md](hal.md) 2.9; no reply by then is a
+`Timeout`, an unknown outcome). What follows a reply (the outputs after an
+acquire, the TTL refresh after a renewal, the retry after an unknown
+outcome, the re-apply after a new boot epoch) happens when it is handled,
+in the order the blocking calls had. While a call for an output, a pump or
+a lease is out, nothing else is sent for it; a value written meanwhile goes
+out after the reply (only the newest: the store holds no other). A reply
+about a lease the adapters no longer hold changes nothing; one that a newer
+belief overtook (a TTL refresh, a re-apply, a timed action) does not
+overwrite it. So a hung HAL delays neither the poll nor anything else on the
+thread: the run pauses after three failed polls (6.2), however many calls
+are out. With an in-process HAL (tests, the simulation) the calls block and
+their replies are there at once.
+
+Script threads do not call the HAL through the adapters. A timed action
+(`pump_run`, `pulse`) is a request to the adapters thread, which makes the
+call (after the lease, if a just-activated script's lease is still being
+taken) and hands the HAL's answer back; a measurement first asks the
+adapters thread to bring the outputs in line and waits until no
+output-changing call (acquire, release, levels, pump runs, actions) is out
+any more. Both wait at most 35 s (the HAL deadline of 30 s and a margin).
+The measurements themselves (6.5, below) and `read_temperatures` stay
+blocking calls on the measuring thread.
 
 **Leases follow ownership.** For every owner that holds raw resources the
 adapters hold a lease at the HAL (holder `<device-id>/<owner>`, 30 s,
@@ -1099,7 +1128,8 @@ afresh.
 | `hw.pump1.dir` … `hw.pump4.dir` (−1, 0, 1) | 1 or −1: `run_pump(direction, 60 s)`, repeated every 30 s; 0 stops the pump |
 
 Scripts can also start a HAL-timed action directly (`pump_run`, `pulse`);
-the adapters issue it under the script's lease.
+the adapters issue it under the script's lease (on the adapters thread,
+above).
 
 **Liveness.** The adapters renew leases and TTLs, repeat pump runs and
 apply non-zero outputs **only for a healthy owner**. A script is healthy

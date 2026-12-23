@@ -86,13 +86,16 @@ and the code are authoritative. Changes Phase 1 contracts (`chibio-api`, design.
 
 | Job of the maintenance loop | New home |
 |---|---|
-| HAL `info`/`hal_info` poll every 2 s | adapters thread, without waiting for the reply (M1) |
+| HAL `info`/`hal_info` poll every 2 s | adapters thread, without waiting for the reply (M1); its own HAL calls (applies, renewals, timed actions) are split calls too |
 | pause and resume (`housekeeping`: try the lifecycle lock, retry in 50 ms) | adapters thread, outside its step lock (the lifecycle lock comes first, design.md 11.2) |
 | expiry of manual sessions | adapters thread |
 | the data sweep every 1 s, the whole view after a datalogger restart, the hang-up watch | gone: each owner sends its own keys and reconnects itself |
 
 Cost on the adapters thread: two HAL requests per 2 s, never waited for; pause and resume are a flag plus wakes. Lease
-renewals run every third of the lease, so a few ms of extra latency cannot expire one.
+renewals run every third of the lease, so a few ms of extra latency cannot expire one. The thread
+never waits for the HAL at all (design.md 6.5): a blocking apply or renewal of up to 30 s would
+otherwise hold back the poll, and a hung HAL would pause the run only after minutes instead of
+three polls.
 
 The type `Coordinator` (holds store, adapters, script host, implements `ReactorControl`) stays as
 the API's entry point; rename it (e.g. `Reactor`). Today's shared `DataSink` (view, run context,
@@ -487,7 +490,10 @@ Each item: the problem in short, and how it was resolved.
   this thread's connection's fd. The poll merges today's two callers of `info()` (the
   coordinator's `poll_device` every 2 s, with `hal_info()`; the adapters' `refresh_info` in the
   10 s sampler tick) into one.
-  Other HAL requests (output applies, lease renewals) go out at once while a poll is outstanding.
+  Other HAL requests (output applies, lease renewals) go out at once while a poll is outstanding;
+  they are split calls as well (design.md 6.5), so nothing on the thread waits for the HAL. Script
+  threads' timed actions and the measurements' "outputs in line first" are requests to the adapters
+  thread, answered when the HAL replied.
   **Requirement: every cq method with a reply must handle overlapping requests on one
   connection.** Checked: the cq server is built for it (the dispatcher reads up to `READ_BATCH`
   16 messages per connection per wake, each request gets its own `Responder` with its id, and
@@ -540,7 +546,7 @@ Each item: the problem in short, and how it was resolved.
 |---|---|
 | `chibio-control` `coordinator/` | the shared `DataSink` (view, run context, alerts), the maintenance loop, `collect`, `status_keys`, the run keys, `status/join_error` and every commit checkpoint (`run`, `stop`, shutdown, wedge restart) go; `Coordinator` renamed |
 | `chibio-control` `runtime/host.rs` | a thread per loaded script, started at `run` after the restore; activation without spawn/reap; the timer in the loop; source stamps at the end of a handler run; script errors out of the alerts; the monitor owns the stall key; resume ignores timers of inactive scripts |
-| `chibio-control` `adapters/` | HAL poll, pause/resume, manual expiry; owns `hw.*`, `run/slot` and the HAL status keys; its `DataSink` with checkpoints at most once a second; no temperature sampler |
+| `chibio-control` `adapters/` | HAL poll, pause/resume, manual expiry; every HAL call of the step a split call (`ops.rs`), timed actions and `apply_now` as requests to the adapters thread; owns `hw.*`, `run/slot` and the HAL status keys; its `DataSink` with checkpoints at most once a second; no temperature sampler |
 | `chibio-cq` `services/datalogger.rs`, `keyed.rs` | `DataStream`'s per-thread connection logic becomes the per-owner `DataSink` (non-blocking, timer-driven); `View` goes (or becomes the per-owner shadow) |
 | `chibio-cq` `sock.rs`, `services/datalogger.rs` | the data stream's send buffer 1 MiB → 32 KiB, its own constant (`STREAM_BUFFER` also sizes multiplexed connections and subscriptions, not decided here) (M3); the sink's EAGAIN back-off 32 ms → 4 s |
 | `chibio-api` `limits.rs` | `MAX_UNSENT_EVENT_BYTES` 256 KiB → 32 KiB |
