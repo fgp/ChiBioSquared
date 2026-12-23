@@ -151,10 +151,11 @@ impl fmt::Display for ManualSession {
 /// database (`experiment.experiment_id`). Folder names may repeat (a
 /// deleted experiment's folder made again); the id does not.
 ///
-/// Every checkpoint of the data stream names the experiment its items
-/// belong to: the datalogger stores them only in the experiment of that id,
-/// and every value, history row and event of its live stream (and of the
-/// manager's) carries the id of the checkpoint that applied it.
+/// Every value and event of the data stream carries the id of the
+/// experiment it was written in (tagged by its writer; checkpoints carry
+/// none): the datalogger stores it only if that is the open experiment's
+/// id, and every value, history row and event of its live stream (and of
+/// the manager's) carries the id it came with.
 ///
 /// String form (JSON, logs, the database): 16 lowercase hex digits; in
 /// MessagePack (the command queue) the plain `u64`.

@@ -171,7 +171,7 @@ The bar at the top is on every page:
 | Experiment name, age, **End experiment** | The current experiment. Click the name to open the Experiments page. |
 | "No experiment" and **New experiment** | Shown instead when there is no current experiment. |
 | Clock badge | "Clock synced" or "Clock confirmed" (green), or the button **Clock unconfirmed - confirm** (section 6). |
-| System badge | "System OK", "HAL unhealthy", "HAL down", "N process(es) down", "Manager unreachable" or "Datalogger unreachable". Click for the System page. |
+| System badge | "System OK", "HAL unhealthy", "HAL down", "N process(es) down", "N warning(s)" (for example a join not confirmed, or the datalogger's commits failing; listed under Warnings on the System page), "Manager unreachable" or "Datalogger unreachable". Click for the System page. |
 | "Connecting..." / "Connection lost" | State of the live connection. |
 
 The Reactors page lists the reactors on the left (by name, or "Reactor M0"
