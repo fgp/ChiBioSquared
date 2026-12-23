@@ -1,8 +1,9 @@
-//! The adapters' step lock: a mutex that is held across HAL calls and
+//! The adapters' step lock: a mutex that may be held across HAL calls and
 //! therefore waits for it **through the clock**.
 //!
-//! The step lock is held by `step` (adapter thread), `start_action` (script
-//! threads) and `shutdown` across their HAL calls, and a HAL call may wait on
+//! With an in-process HAL ([`SyncHalOps`](super::ops::SyncHalOps)) the step
+//! lock is held by `step` (adapter thread; `start_action` and `apply_now`
+//! without it) across its HAL calls, and a HAL call may wait on
 //! virtual time (a slow or hanging bus in the simulator, a pump run on the
 //! executor). A thread blocked on a plain `std::sync::Mutex` is "running" for
 //! a `VirtualClock`, so if one participant blocked on the lock while another

@@ -5,18 +5,42 @@
 //! *desired* values in the variable store, and feed the sensor variables.
 //!
 //! # How it runs
-//! One adapter thread ([`RawAdapters::spawn`]) loops: `step()` does everything
-//! that is due and returns when to wake next; then it waits on the [`Clock`]
-//! until that time or until the store's change hook raises its wake signal.
+//! One adapter thread ([`RawAdapters::spawn`], or the reactor's loop through
+//! [`RawAdapters::spawn_with`]) loops: `step()` does everything that is due
+//! and returns when to wake next; then it waits on the [`Clock`] until that
+//! time, until the store's change hook raises its wake signal, or until the
+//! HAL connection is readable ([`RawAdapters::ops_fd`]).
 //! Tests (and the script runtime's tests) can call [`RawAdapters::step`]
 //! directly, on any clock. All waits are `Clock` waits.
 //!
+//! # HAL calls: never waited for
+//! The step makes its HAL calls through [`ops::HalOps`]: in the reactor
+//! process split calls on the adapters thread's HAL connection
+//! ([`ops::CqHalOps`], docs/datasink.md 3), so the thread never waits for
+//! the HAL; with an in-process HAL blocking ones ([`ops::SyncHalOps`]), whose
+//! replies are there at once (a step then behaves as with blocking calls).
+//! A step handles the replies that came in, then starts what is due; what
+//! depends on a reply (the apply after an acquire, the TTL refresh after a
+//! renewal, the retry after an unknown outcome) follows in the step that
+//! handles it, in the same order as with blocking calls. While a call for
+//! an output, a pump or a lease is out, no other call for it is started:
+//! the store holds only the newest desired value, which goes out after the
+//! reply. A reply about a lease no longer held changes nothing; one to a
+//! call that a newer belief overtook (`State::out_gen`) does not overwrite
+//! it. A call without a reply times out at its deadline (the blocking
+//! call's, docs/hal.md 2.9) and counts as an unknown outcome.
+//!
+//! Script threads do not call the HAL through the adapters:
+//! [`start_action`](RawAdapters::start_action) and
+//! [`apply_now`](RawAdapters::apply_now) ask the adapters thread and wait
+//! for its answer (at most [`REPLY_WAIT`]).
+//!
 //! # Locks
-//! `st` (the believed state) is the *step lock*: only `step` and `shutdown`
-//! take it, and they hold it across their HAL calls. Everything that serves an
-//! API call or a script (`status`, `read_temperatures`, `observe_boot_epoch`)
-//! uses leaf locks (`view`, `known_epoch`, ...) instead, so none of
-//! them waits for a HAL call of the adapter thread.
+//! `st` (the believed state) is the *step lock*: `step`, `shutdown` and
+//! the reply collection take it; with split calls never across a wait for
+//! the HAL. Everything that serves an API call or a script (`status`,
+//! `read_temperatures`, `observe_boot_epoch`) uses leaf locks (`view`,
+//! `known_epoch`, ...) instead, so none of them waits for the adapter thread.
 //!
 //! # Leases
 //! Resources owned by a script or by a manual session are leased from the HAL: one
@@ -79,6 +103,7 @@
 //! declarations in [`vars`].
 
 pub mod measure;
+pub mod ops;
 mod steplock;
 pub mod vars;
 
@@ -88,11 +113,12 @@ mod tests;
 pub(crate) mod testutil;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ops::{Done, HalOps, Op, SyncHalOps};
 use steplock::{StepGuard, StepLock};
 
 use chibio_api::RAW_RESOURCES;
@@ -277,7 +303,6 @@ struct PumpState {
     next_due: Option<MonoTime>,
 }
 
-#[derive(Default)]
 struct State {
     leases: Vec<LeaseRec>,
     /// What the HAL is believed to have per output (absent = 0; NaN = unknown).
@@ -288,7 +313,132 @@ struct State {
     /// until the lease expires.
     pending_release: Vec<(LeaseId, u32)>,
     dropped: bool,
+    /// The HAL calls: split calls on the adapters thread (the reactor
+    /// process), or blocking ones ([`SyncHalOps`]).
+    ops: Box<dyn HalOps>,
+    /// The calls out, by ticket.
+    out: HashMap<u64, Pending>,
+    /// Replies read by [`RawAdapters::collect_ops`], handled by the next
+    /// step.
+    ready: Vec<(u64, HalResult<Done>)>,
+    /// Timed actions waiting for the acquire of their lease.
+    actions: Vec<ActionReq>,
+    /// A call failed since the step began: the next one in
+    /// `retry_interval`.
+    failed: bool,
+    /// Counts the times the device was gone (a pass stops there).
+    gone: u64,
+    /// Counts the shutdowns: a grant of an acquire started before the last
+    /// one is released.
+    shutdowns: u64,
+    /// Per output and pump: raised whenever the believed state is
+    /// replaced while a call may be out (a TTL refresh, a re-apply, a
+    /// timed action, a shutdown). A reply to a call started under an older
+    /// value does not overwrite the belief.
+    out_gen: HashMap<Output, u64>,
+    pump_gen: HashMap<PumpId, u64>,
 }
+
+impl State {
+    fn new(ops: Box<dyn HalOps>) -> State {
+        State {
+            leases: Vec::new(),
+            applied: HashMap::new(),
+            pumps: HashMap::new(),
+            pending_release: Vec::new(),
+            dropped: false,
+            ops,
+            out: HashMap::new(),
+            ready: Vec::new(),
+            actions: Vec::new(),
+            failed: false,
+            gone: 0,
+            shutdowns: 0,
+            out_gen: HashMap::new(),
+            pump_gen: HashMap::new(),
+        }
+    }
+}
+
+/// A call out, and what its reply means.
+enum Pending {
+    Acquire { owner: Owner, resources: Vec<Resource>, shutdowns: u64 },
+    Renew { lease: LeaseId, resources: Vec<Resource> },
+    /// `attempts`: of this release before this one.
+    Release { lease: LeaseId, attempts: u32 },
+    /// The levels, each with its output's `out_gen` at the start.
+    Outputs { lease: LeaseId, levels: Vec<(OutputLevel, u64)> },
+    /// A run of `hw.pumpN.dir` (`dir`; 0: the stop), started at `at`.
+    Pump { lease: LeaseId, pump: PumpId, dir: f64, run: Duration, at: MonoTime, stamp: u64 },
+    /// A timed action of a script, whose thread waits for `reply`.
+    Action { lease: LeaseId, resource: Resource, reply: Arc<Reply<HalResult<()>>> },
+}
+
+/// A timed action asked for by a script thread ([`RawAdapters::start_action`]).
+struct ActionReq {
+    owner: Owner,
+    action: chibio_api::hal::TimedAction,
+    duration: Duration,
+    tag: Option<chibio_api::hal::ActionTag>,
+    reply: Arc<Reply<HalResult<()>>>,
+    /// The acquire it waits for (its lease was not there yet).
+    wait_for: Option<u64>,
+}
+
+/// An answer another thread waits for, through the clock.
+struct Reply<T> {
+    v: Mutex<Option<T>>,
+    sig: Signal,
+}
+
+impl<T> Reply<T> {
+    fn new() -> Arc<Reply<T>> {
+        Arc::new(Reply { v: Mutex::new(None), sig: Signal::new() })
+    }
+    fn set(&self, v: T) {
+        *lock(&self.v) = Some(v);
+        self.sig.raise();
+    }
+    fn take(&self) -> Option<T> {
+        lock(&self.v).take()
+    }
+    /// The answer, once it is there; `None` at `until`.
+    fn wait(&self, clock: &dyn Clock, until: MonoTime) -> Option<T> {
+        loop {
+            self.sig.clear();
+            if let Some(v) = self.take() {
+                return Some(v);
+            }
+            if clock.now() >= until {
+                return None;
+            }
+            clock.wait_until(Some(until), Some(&self.sig));
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn gen_of<K: std::hash::Hash + Eq>(m: &HashMap<K, u64>, k: K) -> u64 {
+    m.get(&k).copied().unwrap_or(0)
+}
+
+fn bump<K: std::hash::Hash + Eq>(m: &mut HashMap<K, u64>, k: K) {
+    *m.entry(k).or_default() += 1;
+}
+
+/// How long a script thread waits for its timed action to be started, and
+/// a measurement for the outputs to be applied ([`RawAdapters::apply_now`]):
+/// the HAL call's deadline (30 s, docs/hal.md 2.9) and a margin. The
+/// adapters thread answers by then (a call without a reply times out at
+/// its deadline); the bound is for an adapters thread that does not.
+pub const REPLY_WAIT: Duration = Duration::from_secs(35);
+
+/// While calls are out, the step looks for their replies at least this
+/// often.
+const OPS_RECHECK: Duration = Duration::from_millis(500);
 
 /// How often a failed `release` is retried before it is left to the lease
 /// expiry (≤ 30 s) and the output TTLs.
@@ -374,13 +524,23 @@ pub struct RawAdapters {
     stopped: AtomicBool,
     reapply: AtomicBool,
     known_epoch: Mutex<Option<u64>>,
-    /// The step lock: `step`, `shutdown` and `start_action` (script threads)
-    /// take it and hold it across their HAL calls, which also serialises
-    /// concurrent steps. It waits through the clock (see [`steplock`]), so
-    /// it may be held across HAL calls that wait on virtual time. Status
-    /// reads use `view`.
+    /// The step lock: `step` and `shutdown` take it (and
+    /// `start_action` / `apply_now` without the adapters thread). With
+    /// split calls it is never held across a wait for the HAL; with
+    /// [`SyncHalOps`] (an in-process HAL) across its calls. It waits
+    /// through the clock (see [`steplock`]), so it may be held across HAL
+    /// calls that wait on virtual time. Status reads use `view`.
     st: StepLock<State>,
     view: Mutex<View>,
+    /// The timed actions asked for and not yet seen by a step.
+    requests: Mutex<Vec<ActionReq>>,
+    /// The adapters thread runs (see [`RawAdapters::spawn_with`]).
+    thread_running: AtomicBool,
+    /// The ops are split calls (only the adapters thread may use them).
+    split: AtomicBool,
+    /// Counts the `apply_now` requests; the waiting ones by number.
+    apply_req: AtomicU64,
+    apply_waiters: Mutex<Vec<(u64, Arc<Reply<()>>)>>,
 }
 
 impl RawAdapters {
@@ -410,7 +570,6 @@ impl RawAdapters {
         liveness.subscribe(wake.clone());
         Arc::new(RawAdapters {
             store,
-            reactor,
             clock,
             liveness,
             cfg,
@@ -418,8 +577,14 @@ impl RawAdapters {
             stopped: AtomicBool::new(false),
             reapply: AtomicBool::new(false),
             known_epoch: Mutex::new(None),
-            st: StepLock::new(State::default()),
+            st: StepLock::new(State::new(Box::new(SyncHalOps::new(reactor.clone())))),
             view: Mutex::new(View::default()),
+            requests: Mutex::new(Vec::new()),
+            thread_running: AtomicBool::new(false),
+            split: AtomicBool::new(false),
+            apply_req: AtomicU64::new(0),
+            apply_waiters: Mutex::new(Vec::new()),
+            reactor,
         })
     }
 
@@ -625,10 +790,26 @@ impl RawAdapters {
         v.errors.insert(key.to_string(), msg);
     }
 
+    // ---- requests of other threads -----------------------------------------------
+
+    /// Whether the adapters thread runs (and serves the requests of
+    /// [`start_action`](Self::start_action) and [`apply_now`](Self::apply_now)).
+    /// Without it (tests that step by hand) they are served on the caller's
+    /// thread.
+    fn on_thread(&self) -> bool {
+        self.thread_running.load(Ordering::SeqCst)
+    }
+
     /// Starts a tagged timed action for `owner` under its lease
     /// (`pump_run` / `pulse` of a script, docs/controlscripts.md, "Timed actions"): a pump run
     /// or a pulse of an output, stopped by the HAL at its deadline, whose end
     /// the HAL reports with `tag`. A pump run of 0 s stops the pump.
+    ///
+    /// The adapters thread makes the call (its next step, at once: the
+    /// request wakes it) and this waits for the HAL's answer, at most
+    /// [`REPLY_WAIT`]. If `owner` has no lease of the resource yet (a
+    /// script only just switched on: its first handler can run before the
+    /// lease is taken), the action waits for the lease being acquired.
     ///
     /// The caller has checked that the pump's `dir` / the output's level is
     /// 0, so the reconciliation leaves it alone; the
@@ -643,58 +824,141 @@ impl RawAdapters {
         duration: Duration,
         tag: Option<chibio_api::hal::ActionTag>,
     ) -> HalResult<()> {
-        use chibio_api::hal::TimedAction;
         if !self.healthy(owner) {
             return Err(HalError::InvalidArgument {
                 message: format!("{owner} is not healthy: no new actions"),
             });
         }
-        let resource = match action {
-            TimedAction::Pump { pump, .. } => Resource::Pump(*pump),
-            TimedAction::Pulse { output, .. } => Resource::Output(*output),
+        let reply = Reply::new();
+        let req = ActionReq {
+            owner: owner.clone(),
+            action: *action,
+            duration,
+            tag,
+            reply: reply.clone(),
+            wait_for: None,
         };
-        let mut st = self.lock_st();
-        let find = |st: &State| {
-            st.leases
-                .iter()
-                .find(|l| &l.owner == owner && l.resources.contains(&resource))
-                .map(|l| l.id)
-        };
-        let mut lease = find(&st);
-        if lease.is_none() {
-            // A script that was only just switched on: its first handler can
-            // run before the adapter thread has taken the lease.
-            self.reconcile(&mut st, self.clock.now(), &mut false);
+        lock(&self.requests).push(req);
+        if !self.on_thread() {
+            if self.split.load(Ordering::SeqCst) {
+                return Err(HalError::Unavailable {
+                    message: "the adapters thread is not running".into(),
+                });
+            }
+            let mut st = self.lock_st();
+            let now = self.clock.now();
+            self.drain(&mut st, now);
+            self.serve_actions(&mut st, now, true);
             self.publish(&st);
-            lease = find(&st);
-        }
-        let Some(id) = lease else {
-            return Err(HalError::InvalidArgument {
-                message: format!("no lease of {owner} covers {resource}"),
+            drop(st);
+            return reply.take().unwrap_or_else(|| {
+                Err(HalError::Internal {
+                    message: "the action was not served".into(),
+                })
             });
-        };
-        let r = match action {
+        }
+        self.wake.raise();
+        let until = self.clock.now() + REPLY_WAIT;
+        reply.wait(&*self.clock, until).unwrap_or_else(|| {
+            Err(HalError::Timeout {
+                message: "the adapters thread did not start the action in time".into(),
+            })
+        })
+    }
+
+    /// Brings the HAL in line with the store, e.g. before a measurement:
+    /// asks the adapters thread for a step and waits (at most
+    /// [`REPLY_WAIT`]) until it has no call that changes an output out any
+    /// more (acquire, release, output levels, pump runs, timed actions),
+    /// i.e. until what the store held when this was called is applied, or
+    /// failed (as a step does, a failure is retried later; the
+    /// measurement goes on). Without the adapters thread: a step on the
+    /// caller's thread.
+    pub fn apply_now(&self) {
+        if !self.on_thread() {
+            if !self.split.load(Ordering::SeqCst) {
+                self.step();
+            }
+            return;
+        }
+        let reply = Reply::new();
+        {
+            // Numbered under the lock, so the list stays in order.
+            let mut w = lock(&self.apply_waiters);
+            let n = self.apply_req.fetch_add(1, Ordering::SeqCst) + 1;
+            w.push((n, reply.clone()));
+        }
+        self.wake.raise();
+        let until = self.clock.now() + REPLY_WAIT;
+        if reply.wait(&*self.clock, until).is_none() {
+            tracing::warn!("the outputs were not applied in time before a measurement");
+        }
+    }
+
+    /// Serves the timed actions: the new requests and those waiting for
+    /// their lease. `reconcile`: take a missing lease here (the caller's
+    /// thread, without the adapters thread; the step has just reconciled).
+    fn serve_actions(&self, st: &mut State, now: MonoTime, reconcile: bool) {
+        use chibio_api::hal::TimedAction;
+        let mut queue = std::mem::take(&mut st.actions);
+        queue.append(&mut lock(&self.requests));
+        for mut a in queue {
+            let resource = match a.action {
+                TimedAction::Pump { pump, .. } => Resource::Pump(pump),
+                TimedAction::Pulse { output, .. } => Resource::Output(output),
+            };
+            let find = |st: &State| {
+                st.leases
+                    .iter()
+                    .find(|l| l.owner == a.owner && l.resources.contains(&resource))
+                    .map(|l| l.id)
+            };
+            let mut lease = find(st);
+            if lease.is_none() && reconcile {
+                self.reconcile(st, now);
+                self.drain(st, now);
+                self.publish(st);
+                lease = find(st);
+            }
+            if let Some(id) = lease {
+                self.start_timed(st, id, resource, a, now);
+                continue;
+            }
+            // An acquire for it is out: wait for that one (only: if it
+            // fails, so does the action, as without split calls).
+            let acquiring = |t: &u64| {
+                matches!(st.out.get(t), Some(Pending::Acquire { owner, resources, .. })
+                    if *owner == a.owner && resources.contains(&resource))
+            };
+            if a.wait_for.is_none() {
+                a.wait_for = st.out.keys().copied().find(|t| acquiring(t));
+            }
+            if a.wait_for.as_ref().is_some_and(|t| st.out.contains_key(t)) {
+                st.actions.push(a);
+                continue;
+            }
+            a.reply.set(Err(HalError::InvalidArgument {
+                message: format!("no lease of {} covers {resource}", a.owner),
+            }));
+        }
+    }
+
+    fn start_timed(&self, st: &mut State, id: LeaseId, resource: Resource, a: ActionReq, now: MonoTime) {
+        use chibio_api::hal::TimedAction;
+        let op = match a.action {
             TimedAction::Pump { pump, direction } => {
-                let r = self.reactor.run_pump(id, *pump, *direction, duration, tag);
-                st.pumps.insert(*pump, PumpState::default());
-                r
+                st.pumps.insert(pump, PumpState::default());
+                bump(&mut st.pump_gen, pump);
+                Op::RunPump { lease: id, pump, direction, duration: a.duration, tag: a.tag }
             }
             TimedAction::Pulse { output, level } => {
-                let r = self.reactor.pulse(id, *output, *level, duration, tag);
-                st.applied.insert(*output, 0.0);
-                r
+                st.applied.insert(output, 0.0);
+                bump(&mut st.out_gen, output);
+                Op::Pulse { lease: id, output, level, duration: a.duration, tag: a.tag }
             }
         };
-        if let Err(e) = &r {
-            self.note(&resource.to_string(), e);
-            match classify(e) {
-                ErrClass::LeaseGone => self.drop_lease(&mut st, id),
-                ErrClass::DeviceGone => self.device_gone(&mut st),
-                _ => {}
-            }
-            self.wake.raise();
-        }
-        r
+        self.start(st, op, Pending::Action { lease: id, resource, reply: a.reply });
+        self.drain(st, now);
     }
 
     fn drop_lease(&self, st: &mut State, id: LeaseId) {
@@ -724,23 +988,270 @@ impl RawAdapters {
         st.pending_release.clear();
         st.applied.clear();
         st.pumps.clear();
+        st.gone += 1;
+    }
+
+    // ---- HAL calls ------------------------------------------------------------------
+
+    /// Starts `op` (never waits for the HAL); its reply is handled by a
+    /// later [`drain`](Self::drain).
+    fn start(&self, st: &mut State, op: Op, p: Pending) {
+        let t = st.ops.start(op);
+        st.out.insert(t, p);
+    }
+
+    /// Handles every reply that is there (with [`SyncHalOps`]: the calls
+    /// just made).
+    fn drain(&self, st: &mut State, now: MonoTime) {
+        loop {
+            let mut done = std::mem::take(&mut st.ready);
+            done.append(&mut st.ops.collect());
+            if done.is_empty() {
+                return;
+            }
+            for (t, r) in done {
+                if let Some(p) = st.out.remove(&t) {
+                    self.finish(st, p, r, now);
+                }
+            }
+        }
+    }
+
+    /// Reads the replies that are there without handling them (the next
+    /// step does): the adapters thread calls it after the other reads of
+    /// its HAL connection (the poll), which may have taken them off the
+    /// connection, so none waits for a readable connection that never
+    /// comes. Returns whether there were any.
+    pub fn collect_ops(&self) -> bool {
+        let mut st = self.lock_st();
+        let mut r = st.ops.collect();
+        let any = !r.is_empty();
+        st.ready.append(&mut r);
+        any
+    }
+
+    /// The connection to wait for while calls are out (`None`: none out,
+    /// or not split calls).
+    pub fn ops_fd(&self) -> Option<std::os::fd::RawFd> {
+        let st = self.lock_st();
+        if st.out.is_empty() { None } else { st.ops.fd() }
+    }
+
+    /// Replaces the HAL calls (default: [`SyncHalOps`] over the reactor
+    /// handle). Before the adapters thread starts.
+    pub fn set_ops(&self, ops: Box<dyn HalOps>) {
+        let mut st = self.lock_st();
+        self.split.store(ops.is_split(), Ordering::SeqCst);
+        st.ops = ops;
+    }
+
+    /// Handles the reply `r` to the call `p`. A reply about a lease the
+    /// adapters no longer hold changes nothing but the error status (its
+    /// resources were forgotten with it); one that a newer belief
+    /// overtook (a TTL refresh, a re-apply, a timed action:
+    /// [`State::out_gen`]) does not overwrite it.
+    fn finish(&self, st: &mut State, p: Pending, r: HalResult<Done>, now: MonoTime) {
+        let live = |st: &State, id: LeaseId| st.leases.iter().any(|l| l.id == id);
+        match p {
+            Pending::Acquire { owner, resources, shutdowns } => match r {
+                Ok(Done::Grant(g)) if shutdowns != st.shutdowns => {
+                    // Asked for before a shutdown released everything.
+                    self.start(st, Op::Release { lease: g.lease }, Pending::Release { lease: g.lease, attempts: 0 });
+                }
+                Ok(Done::Grant(g)) => {
+                    self.clear_err("acquire");
+                    self.forget_resources(st, &resources);
+                    st.leases.push(LeaseRec {
+                        id: g.lease,
+                        owner,
+                        resources,
+                        renew_at: now + self.cfg.renew_every(),
+                    });
+                    self.observe_grant_epoch(g.boot_epoch);
+                }
+                Ok(Done::Unit) => {}
+                Err(e) => {
+                    self.note("acquire", &e);
+                    st.failed = true;
+                    if classify(&e) == ErrClass::DeviceGone {
+                        self.device_gone(st);
+                    }
+                }
+            },
+            Pending::Renew { lease, resources } => match r {
+                Ok(Done::Grant(g)) => {
+                    self.clear_err("renew");
+                    if live(st, lease) {
+                        if let Some(l) = st.leases.iter_mut().find(|l| l.id == lease) {
+                            l.renew_at = now + self.cfg.renew_every();
+                        }
+                        // TTL outputs are re-set with a fresh TTL: forget the
+                        // believed state so the apply pass sends them again
+                        // (one whose set is out: after its reply).
+                        for r in &resources {
+                            if let Resource::Output(o @ (Output::Heat | Output::Uv)) = r {
+                                let setting = st.out.values().any(|p| {
+                                    matches!(p, Pending::Outputs { levels, .. } if levels.iter().any(|(l, _)| l.output == *o && l.level != 0.0))
+                                });
+                                if setting || st.applied.get(o).is_some_and(|v| *v != 0.0) {
+                                    st.applied.insert(*o, f64::NAN);
+                                    bump(&mut st.out_gen, *o);
+                                }
+                            }
+                        }
+                    }
+                    self.observe_grant_epoch(g.boot_epoch);
+                }
+                Ok(Done::Unit) => {}
+                Err(e) => {
+                    self.note("renew", &e);
+                    st.failed = true;
+                    match classify(&e) {
+                        ErrClass::LeaseGone => self.drop_lease(st, lease),
+                        ErrClass::DeviceGone => self.device_gone(st),
+                        _ => {
+                            if let Some(l) = st.leases.iter_mut().find(|l| l.id == lease) {
+                                l.renew_at = now + self.cfg.retry_interval;
+                            }
+                        }
+                    }
+                }
+            },
+            Pending::Release { lease, attempts } => match r {
+                Ok(_) => self.clear_err("release"),
+                // Gone (expired or released before), device gone (the HAL
+                // safed it) or rejected: nothing more to do. Unknown
+                // outcome: retried on the next passes, a few times (the
+                // HAL may never have seen it).
+                Err(e) if classify(&e) == ErrClass::Ambiguous => {
+                    self.note("release", &e);
+                    st.failed = true;
+                    if attempts + 1 < MAX_RELEASE_ATTEMPTS {
+                        st.pending_release.push((lease, attempts + 1));
+                    } else {
+                        tracing::error!(lease = ?lease, "giving up releasing a lease; it expires by itself");
+                    }
+                }
+                Err(_) => {}
+            },
+            Pending::Outputs { lease, levels } => match r {
+                Ok(_) => {
+                    let current = live(st, lease);
+                    for (l, g) in &levels {
+                        if current && gen_of(&st.out_gen, l.output) == *g {
+                            st.applied.insert(l.output, l.level);
+                        }
+                        self.clear_err(&l.output.to_string());
+                    }
+                }
+                Err(e) => {
+                    st.failed = true;
+                    for (l, _) in &levels {
+                        self.note(&l.output.to_string(), &e);
+                    }
+                    match classify(&e) {
+                        ErrClass::LeaseGone => self.drop_lease(st, lease),
+                        ErrClass::DeviceGone => self.device_gone(st),
+                        ErrClass::Ambiguous => {
+                            if live(st, lease) {
+                                for (l, _) in &levels {
+                                    st.applied.insert(l.output, f64::NAN);
+                                }
+                            }
+                        }
+                        ErrClass::Rejected => {}
+                    }
+                }
+            },
+            Pending::Pump { lease, pump, dir, run, at, stamp: g } => {
+                let key = pump.to_string();
+                match r {
+                    Ok(_) => {
+                        if live(st, lease) && gen_of(&st.pump_gen, pump) == g {
+                            let ps = st.pumps.entry(pump).or_default();
+                            if dir == 0.0 {
+                                ps.dir = 0.0;
+                                ps.next_due = None;
+                            } else {
+                                ps.dir = dir;
+                                ps.next_due = Some(at + run / 2);
+                            }
+                        }
+                        self.clear_err(&key);
+                    }
+                    Err(e) => {
+                        st.failed = true;
+                        self.note(&key, &e);
+                        match classify(&e) {
+                            ErrClass::LeaseGone => self.drop_lease(st, lease),
+                            ErrClass::DeviceGone => self.device_gone(st),
+                            _ => {
+                                if live(st, lease) {
+                                    if let Some(ps) = st.pumps.get_mut(&pump) {
+                                        ps.dir = f64::NAN;
+                                        ps.next_due = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Pending::Action { lease, resource, reply } => {
+                if let Err(e) = &r {
+                    self.note(&resource.to_string(), e);
+                    match classify(e) {
+                        ErrClass::LeaseGone => self.drop_lease(st, lease),
+                        ErrClass::DeviceGone => self.device_gone(st),
+                        _ => {}
+                    }
+                    self.wake.raise();
+                }
+                reply.set(r.map(|_| ()));
+            }
+        }
+    }
+
+    fn output_busy(st: &State, o: Output) -> bool {
+        st.out.values().any(|p| match p {
+            Pending::Outputs { levels, .. } => levels.iter().any(|(l, _)| l.output == o),
+            Pending::Action { resource, .. } => *resource == Resource::Output(o),
+            _ => false,
+        })
+    }
+
+    fn pump_busy(st: &State, pump: PumpId) -> bool {
+        st.out.values().any(|p| match p {
+            Pending::Pump { pump: q, .. } => *q == pump,
+            Pending::Action { resource, .. } => *resource == Resource::Pump(pump),
+            _ => false,
+        })
+    }
+
+    fn renewing(st: &State, lease: LeaseId) -> bool {
+        st.out.values().any(|p| matches!(p, Pending::Renew { lease: l, .. } if *l == lease))
     }
 
     // ---- the step -----------------------------------------------------------------
 
     /// Does everything that is due now and returns the time of the next
     /// wake-up (never earlier than now; `None`: nothing is due until the
-    /// next wake). Safe to call from several threads
-    /// (calls are serialised), but normally only the adapter thread calls it.
+    /// next wake). Never waits for the HAL (with split calls): it handles
+    /// the replies that are there and starts the calls that are due. Safe
+    /// to call from several threads (calls are serialised), but normally
+    /// only the adapters thread calls it (split calls must).
     pub fn step(&self) -> Option<MonoTime> {
+        let req = self.apply_req.load(Ordering::SeqCst);
         let now = self.clock.now();
         let mut st = self.lock_st();
-        let failed = self.apply(&mut st, now);
+        st.failed = false;
+        self.drain(&mut st, now);
+        self.apply(&mut st, now);
 
         let mut next: Option<MonoTime> = None;
         let mut at = |t: MonoTime| next = Some(next.map_or(t, |n: MonoTime| n.min(t)));
         for rec in &st.leases {
-            if self.healthy(&rec.owner) {
+            if self.healthy(&rec.owner) && !Self::renewing(&st, rec.id) {
                 at(rec.renew_at);
             }
         }
@@ -751,96 +1262,78 @@ impl RawAdapters {
             .collect();
         for (p, ps) in &st.pumps {
             if let (Some(d), Some(o)) = (ps.next_due, owners.get(&Resource::Pump(*p))) {
-                if ps.dir != 0.0 && self.healthy(o) {
+                if ps.dir != 0.0 && self.healthy(o) && !Self::pump_busy(&st, *p) {
                     at(d);
                 }
             }
         }
-        if failed || st.dropped {
+        if st.failed || st.dropped {
             at(now + self.cfg.retry_interval);
+        }
+        if !st.out.is_empty() {
+            // Replies are also looked for without a readable connection
+            // (another read of it may have taken them; a timeout leaves
+            // none).
+            at(now + OPS_RECHECK);
+        }
+        let settled = !st.out.values().any(|p| !matches!(p, Pending::Renew { .. }));
+        drop(st);
+        if settled {
+            let mut w = lock(&self.apply_waiters);
+            let k = w.iter().take_while(|(n, _)| *n <= req).count();
+            for (_, r) in w.drain(..k) {
+                r.set(());
+            }
         }
         next.map(|n| n.max(now))
     }
 
-    /// Brings the HAL in line with the store now, e.g. before a measurement.
-    pub fn apply_now(&self) {
-        let mut st = self.lock_st();
-        let now = self.clock.now();
-        self.apply(&mut st, now);
-    }
-
-    /// Reconciles the leases and applies the desired outputs. Returns whether
-    /// something failed and is to be tried again.
-    fn apply(&self, st: &mut State, now: MonoTime) -> bool {
-        let mut failed = false;
+    /// Reconciles the leases and applies the desired outputs, as far as no
+    /// call for them is out (a value that changed meanwhile goes out after
+    /// the reply: the store holds only the newest).
+    fn apply(&self, st: &mut State, now: MonoTime) {
         for _ in 0..4 {
             if self.reapply.swap(false, Ordering::SeqCst) {
                 st.applied.clear();
                 st.pumps.clear();
+                for o in Output::ALL {
+                    bump(&mut st.out_gen, o);
+                }
+                for p in PumpId::ALL {
+                    bump(&mut st.pump_gen, p);
+                }
             }
             st.dropped = false;
-            self.reconcile(st, now, &mut failed);
+            self.reconcile(st, now);
             self.publish(st);
-            self.renew(st, now, &mut failed);
+            self.serve_actions(st, now, false);
+            self.renew(st, now);
             self.publish(st);
             if st.dropped || self.reapply.load(Ordering::SeqCst) {
                 continue;
             }
             if let Some(desired) = self.read_desired() {
-                self.apply_outputs(st, &desired, &mut failed);
-                self.apply_pumps(st, &desired, now, &mut failed);
+                self.apply_outputs(st, &desired, now);
+                self.apply_pumps(st, &desired, now);
             }
             self.publish(st);
             if !st.dropped && !self.reapply.load(Ordering::SeqCst) {
                 break;
             }
         }
-        failed
     }
 
-    /// Releases a lease the adapters no longer want. If the outcome is
-    /// unknown (transport / bus error, timeout) the release is retried on the
-    /// next passes, a few times: the HAL may never have seen it.
-    fn release_lease(&self, st: &mut State, id: LeaseId, failed: &mut bool) {
-        match self.reactor.release(id) {
-            Ok(()) => {
-                self.clear_err("release");
-            }
-            // Gone (expired or released before), device gone (the HAL safed
-            // it) or rejected: nothing more to do. Unknown outcome: retry.
-            Err(e) if classify(&e) == ErrClass::Ambiguous => {
-                self.note("release", &e);
-                *failed = true;
-                st.pending_release.push((id, 1));
-            }
-            Err(_) => {}
-        }
-    }
-
-    fn retry_releases(&self, st: &mut State, failed: &mut bool) {
+    fn retry_releases(&self, st: &mut State) {
         for (id, attempts) in std::mem::take(&mut st.pending_release) {
-            match self.reactor.release(id) {
-                Ok(()) => {
-                    self.clear_err("release");
-                }
-                Err(e) if classify(&e) == ErrClass::Ambiguous => {
-                    self.note("release", &e);
-                    *failed = true;
-                    if attempts + 1 < MAX_RELEASE_ATTEMPTS {
-                        st.pending_release.push((id, attempts + 1));
-                    } else {
-                        tracing::error!(lease = ?id, "giving up releasing a lease; it expires by itself");
-                    }
-                }
-                Err(_) => {}
-            }
+            self.start(st, Op::Release { lease: id }, Pending::Release { lease: id, attempts });
         }
     }
 
     /// Takes leases for newly owned resources and releases leases whose
-    /// resources changed owner.
-    fn reconcile(&self, st: &mut State, now: MonoTime, failed: &mut bool) {
-        self.retry_releases(st, failed);
+    /// resources changed owner. Resources whose acquire is out count as
+    /// leased.
+    fn reconcile(&self, st: &mut State, now: MonoTime) {
+        self.retry_releases(st);
         let owned = self.owned_resources();
         // Release leases that no longer match ownership.
         let mut i = 0;
@@ -852,18 +1345,24 @@ impl RawAdapters {
                 .any(|r| owned.get(r) != Some(&rec.owner))
             {
                 let rec = st.leases.remove(i);
-                self.release_lease(st, rec.id, failed);
+                self.start(st, Op::Release { lease: rec.id }, Pending::Release { lease: rec.id, attempts: 0 });
                 self.forget_resources(st, &rec.resources);
                 continue;
             }
             i += 1;
         }
+        self.drain(st, now);
         // Lease what is owned but not yet leased.
-        let leased: HashSet<Resource> = st
+        let mut leased: HashSet<Resource> = st
             .leases
             .iter()
             .flat_map(|l| l.resources.iter().copied())
             .collect();
+        for p in st.out.values() {
+            if let Pending::Acquire { resources, .. } = p {
+                leased.extend(resources.iter().copied());
+            }
+        }
         let mut groups: BTreeMap<Owner, Vec<Resource>> = BTreeMap::new();
         for (r, o) in &owned {
             if !leased.contains(r) {
@@ -871,80 +1370,43 @@ impl RawAdapters {
             }
         }
         let dev = self.reactor.device_id().to_string();
+        let gone = st.gone;
         for (owner, resources) in groups {
             if !self.healthy(&owner) {
                 continue;
             }
-            match self.reactor.acquire(
-                &holder_name(&dev, &owner),
-                &resources,
-                self.cfg.lease_duration,
-            ) {
-                Ok(g) => {
-                    self.clear_err("acquire");
-                    self.forget_resources(st, &resources);
-                    st.leases.push(LeaseRec {
-                        id: g.lease,
-                        owner,
-                        resources,
-                        renew_at: now + self.cfg.renew_every(),
-                    });
-                    self.observe_grant_epoch(g.boot_epoch);
-                }
-                Err(e) => {
-                    self.note("acquire", &e);
-                    *failed = true;
-                    if classify(&e) == ErrClass::DeviceGone {
-                        self.device_gone(st);
-                        return;
-                    }
-                }
+            let op = Op::Acquire {
+                holder: holder_name(&dev, &owner),
+                resources: resources.clone(),
+                duration: self.cfg.lease_duration,
+            };
+            let shutdowns = st.shutdowns;
+            self.start(st, op, Pending::Acquire { owner, resources, shutdowns });
+            self.drain(st, now);
+            if st.gone != gone {
+                return;
             }
         }
     }
 
     /// Renews due leases of healthy owners and schedules the TTL refresh.
-    fn renew(&self, st: &mut State, now: MonoTime, failed: &mut bool) {
+    fn renew(&self, st: &mut State, now: MonoTime) {
         let due: Vec<LeaseRec> = st
             .leases
             .iter()
-            .filter(|l| l.renew_at <= now && self.healthy(&l.owner))
+            .filter(|l| l.renew_at <= now && self.healthy(&l.owner) && !Self::renewing(st, l.id))
             .cloned()
             .collect();
+        let gone = st.gone;
         for rec in due {
-            match self.reactor.renew(rec.id, self.cfg.lease_duration) {
-                Ok(g) => {
-                    self.clear_err("renew");
-                    if let Some(l) = st.leases.iter_mut().find(|l| l.id == rec.id) {
-                        l.renew_at = now + self.cfg.renew_every();
-                    }
-                    // TTL outputs are re-set with a fresh TTL: forget the
-                    // believed state so the apply pass sends them again.
-                    for r in &rec.resources {
-                        if let Resource::Output(o @ (Output::Heat | Output::Uv)) = r {
-                            if st.applied.get(o).is_some_and(|v| *v != 0.0) {
-                                st.applied.insert(*o, f64::NAN);
-                            }
-                        }
-                    }
-                    self.observe_grant_epoch(g.boot_epoch);
-                }
-                Err(e) => {
-                    self.note("renew", &e);
-                    *failed = true;
-                    match classify(&e) {
-                        ErrClass::LeaseGone => self.drop_lease(st, rec.id),
-                        ErrClass::DeviceGone => {
-                            self.device_gone(st);
-                            return;
-                        }
-                        _ => {
-                            if let Some(l) = st.leases.iter_mut().find(|l| l.id == rec.id) {
-                                l.renew_at = now + self.cfg.retry_interval;
-                            }
-                        }
-                    }
-                }
+            if !st.leases.iter().any(|l| l.id == rec.id) {
+                continue;
+            }
+            let op = Op::Renew { lease: rec.id, duration: self.cfg.lease_duration };
+            self.start(st, op, Pending::Renew { lease: rec.id, resources: rec.resources });
+            self.drain(st, now);
+            if st.gone != gone {
+                return;
             }
         }
     }
@@ -957,8 +1419,9 @@ impl RawAdapters {
         }
     }
 
-    fn apply_outputs(&self, st: &mut State, desired: &Desired, failed: &mut bool) {
+    fn apply_outputs(&self, st: &mut State, desired: &Desired, now: MonoTime) {
         let recs: Vec<LeaseRec> = st.leases.clone();
+        let gone = st.gone;
         for rec in recs {
             if !st.leases.iter().any(|l| l.id == rec.id) {
                 continue; // dropped meanwhile
@@ -968,7 +1431,8 @@ impl RawAdapters {
             // 0, so the HAL treats the call as `safety`: no deadline,
             // never stale), the other levels together, and each TTL output
             // on its own. A zero batched with a switch-on would make the
-            // whole call a `mutate`.
+            // whole call a `mutate`. An output whose call is out waits
+            // for its reply.
             let mut offs: Vec<OutputLevel> = Vec::new();
             let mut plain: Vec<OutputLevel> = Vec::new();
             let mut ttl_calls: Vec<OutputLevel> = Vec::new();
@@ -978,7 +1442,7 @@ impl RawAdapters {
                     continue;
                 };
                 let have = st.applied.get(o).copied().unwrap_or(0.0);
-                if want == have || (want != 0.0 && !healthy) {
+                if want == have || (want != 0.0 && !healthy) || Self::output_busy(st, *o) {
                     continue;
                 }
                 let lvl = OutputLevel::new(*o, want);
@@ -1002,42 +1466,22 @@ impl RawAdapters {
                 batches.push((vec![l], ttl));
             }
             for (levels, ttl) in batches {
-                match self.reactor.set_outputs(rec.id, &levels, ttl) {
-                    Ok(()) => {
-                        for l in &levels {
-                            st.applied.insert(l.output, l.level);
-                            self.clear_err(&l.output.to_string());
-                        }
-                    }
-                    Err(e) => {
-                        *failed = true;
-                        for l in &levels {
-                            self.note(&l.output.to_string(), &e);
-                        }
-                        match classify(&e) {
-                            ErrClass::LeaseGone => {
-                                self.drop_lease(st, rec.id);
-                                break;
-                            }
-                            ErrClass::DeviceGone => {
-                                self.device_gone(st);
-                                return;
-                            }
-                            ErrClass::Ambiguous => {
-                                for l in &levels {
-                                    st.applied.insert(l.output, f64::NAN);
-                                }
-                            }
-                            ErrClass::Rejected => {}
-                        }
-                    }
+                if st.gone != gone {
+                    return;
                 }
+                if !st.leases.iter().any(|l| l.id == rec.id) {
+                    break; // the lease is gone (its last call said so)
+                }
+                let tagged = levels.iter().map(|l| (*l, gen_of(&st.out_gen, l.output))).collect();
+                self.start(st, Op::SetOutputs { lease: rec.id, levels, ttl }, Pending::Outputs { lease: rec.id, levels: tagged });
+                self.drain(st, now);
             }
         }
     }
 
-    fn apply_pumps(&self, st: &mut State, desired: &Desired, now: MonoTime, failed: &mut bool) {
+    fn apply_pumps(&self, st: &mut State, desired: &Desired, now: MonoTime) {
         let recs: Vec<LeaseRec> = st.leases.clone();
+        let gone = st.gone;
         for rec in recs {
             if !st.leases.iter().any(|l| l.id == rec.id) {
                 continue;
@@ -1045,79 +1489,81 @@ impl RawAdapters {
             let healthy = self.healthy(&rec.owner);
             for r in &rec.resources {
                 let Resource::Pump(p) = r else { continue };
+                if st.gone != gone {
+                    return;
+                }
+                if !st.leases.iter().any(|l| l.id == rec.id) {
+                    break;
+                }
                 let Some(&dir) = desired.pumps.get(p) else {
                     continue;
                 };
-                let key = p.to_string();
+                if Self::pump_busy(st, *p) {
+                    continue;
+                }
                 let ps = st.pumps.entry(*p).or_default();
-                let result = if dir == 0.0 {
+                let (direction, run) = if dir == 0.0 {
                     if ps.dir == 0.0 {
                         continue;
                     }
-                    self.reactor
-                        .run_pump(rec.id, *p, Direction::Forward, Duration::ZERO, None)
-                        .map(|()| {
-                            ps.dir = 0.0;
-                            ps.next_due = None;
-                        })
+                    (Direction::Forward, Duration::ZERO)
                 } else if healthy {
                     if ps.dir == dir && ps.next_due.is_some_and(|d| now < d) {
                         continue;
                     }
                     let d = if dir > 0.0 { Direction::Forward } else { Direction::Reverse };
-                    let run = PUMP_RUN.min(self.cfg.max_pump_run);
-                    self.reactor.run_pump(rec.id, *p, d, run, None).map(|()| {
-                        ps.dir = dir;
-                        ps.next_due = Some(now + run / 2);
-                    })
+                    (d, PUMP_RUN.min(self.cfg.max_pump_run))
                 } else {
                     continue;
                 };
-                match result {
-                    Ok(()) => {
-                        self.clear_err(&key);
-                    }
-                    Err(e) => {
-                        *failed = true;
-                        self.note(&key, &e);
-                        match classify(&e) {
-                            ErrClass::LeaseGone => {
-                                self.drop_lease(st, rec.id);
-                                break;
-                            }
-                            ErrClass::DeviceGone => {
-                                self.device_gone(st);
-                                return;
-                            }
-                            _ => {
-                                if let Some(ps) = st.pumps.get_mut(p) {
-                                    ps.dir = f64::NAN;
-                                    ps.next_due = None;
-                                }
-                            }
-                        }
-                    }
-                }
+                let g = gen_of(&st.pump_gen, *p);
+                let op = Op::RunPump { lease: rec.id, pump: *p, direction, duration: run, tag: None };
+                self.start(st, op, Pending::Pump { lease: rec.id, pump: *p, dir, run, at: now, stamp: g });
+                self.drain(st, now);
             }
         }
     }
 
     /// Releases every lease (the HAL safes all outputs and stops the pumps).
-    /// Called on shutdown; idempotent.
+    /// Called on shutdown, on the caller's thread (the adapters thread may
+    /// be stopped or stuck): blocking `release` calls, without the step
+    /// lock. A grant for an acquire still out is released when it arrives
+    /// (if the adapters thread still runs; else the lease expires).
+    /// Waiting timed actions fail. Idempotent.
     pub fn shutdown(&self) {
-        let mut st = self.lock_st();
-        let recs = std::mem::take(&mut st.leases);
-        let mut ids: Vec<LeaseId> = std::mem::take(&mut st.pending_release)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        ids.extend(recs.iter().map(|r| r.id));
+        let (ids, waiting) = {
+            let mut st = self.lock_st();
+            st.shutdowns += 1;
+            let recs = std::mem::take(&mut st.leases);
+            let mut ids: Vec<LeaseId> = std::mem::take(&mut st.pending_release)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            ids.extend(recs.iter().map(|r| r.id));
+            st.applied.clear();
+            st.pumps.clear();
+            for o in Output::ALL {
+                bump(&mut st.out_gen, o);
+            }
+            for p in PumpId::ALL {
+                bump(&mut st.pump_gen, p);
+            }
+            self.publish(&st);
+            let mut waiting = std::mem::take(&mut st.actions);
+            waiting.append(&mut lock(&self.requests));
+            (ids, waiting)
+        };
+        for (_, r) in lock(&self.apply_waiters).drain(..) {
+            r.set(());
+        }
+        for a in waiting {
+            a.reply.set(Err(HalError::Unavailable {
+                message: "the adapters are shutting down".into(),
+            }));
+        }
         for id in ids {
             let _ = self.reactor.release(id);
         }
-        st.applied.clear();
-        st.pumps.clear();
-        self.publish(&st);
     }
 
     // ---- thread ------------------------------------------------------------------
@@ -1153,8 +1599,10 @@ impl RawAdapters {
         let handle = std::thread::Builder::new().name("adapters".into()).spawn(chibio_cq::logging::inherit(move || {
             chibio_cq::rt::set_current("adapters", chibio_cq::rt::prio::REACTOR);
             let _p = this.clock.participant("adapters");
+            this.thread_running.store(true, Ordering::SeqCst);
             let _ = reg_tx.send(());
             body(&this);
+            this.thread_running.store(false, Ordering::SeqCst);
         }))?;
         let _ = reg_rx.recv();
         Ok(AdapterThread { adapters: self.clone(), handle: Some(handle) })

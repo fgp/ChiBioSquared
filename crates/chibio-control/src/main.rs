@@ -31,7 +31,7 @@ use anyhow::Context;
 use chibio_api::hal::Controller;
 use chibio_api::ids::DeviceId;
 use chibio_clock::SystemClock;
-use chibio_control::reactor::{CqHalPoll, Reactor, ReactorConfig};
+use chibio_control::reactor::{CqHalOps, CqHalPoll, Reactor, ReactorConfig};
 use chibio_cq::service::CallOptions;
 use chibio_cq::services::datalogger::socket_path;
 use chibio_cq::services::hal::HalClient;
@@ -164,7 +164,9 @@ fn main() -> anyhow::Result<()> {
     let mut cfg = ReactorConfig::new(device.clone());
     // The adapters thread polls with split calls, never waiting
     // (docs/datasink.md 3).
-    cfg.hal_poll = Some(CqHalPoll::factory(client, device.clone()));
+    cfg.hal_poll = Some(CqHalPoll::factory(client.clone(), device.clone()));
+    // Its HAL calls too: the adapters thread never waits for the HAL.
+    cfg.hal_ops = Some(CqHalOps::factory(client, device.clone()));
     let reactor = Reactor::new(cfg, SystemClock::shared(), hal, ds_socket)
         .map_err(|e| anyhow::anyhow!("starting the reactor: {e}"))?;
 

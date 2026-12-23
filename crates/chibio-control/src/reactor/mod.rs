@@ -77,6 +77,7 @@ mod library;
 mod manual;
 mod poll;
 mod served;
+pub use crate::adapters::ops::{CqHalOps, HalOpsFactory};
 pub use poll::{CqHalPoll, HAL_POLL_DEADLINE, HalPoll, HalPollFactory, PollResult, SyncHalPoll};
 pub use served::{Served, serve};
 
@@ -155,6 +156,10 @@ pub struct ReactorConfig {
     /// calls of the controller, for an in-process HAL; the reactor process
     /// passes [`CqHalPoll`]).
     pub hal_poll: Option<HalPollFactory>,
+    /// The adapters' HAL calls (default: blocking calls of the reactor
+    /// handle, for an in-process HAL; the reactor process passes
+    /// [`CqHalOps`](crate::adapters::ops::CqHalOps), split calls).
+    pub hal_ops: Option<HalOpsFactory>,
     /// The data sinks' reconnect counter (default: the process's; tests
     /// with several simulated processes give each its own).
     pub reconnects: Arc<Reconnects>,
@@ -182,6 +187,7 @@ impl ReactorConfig {
             poll_interval: Duration::from_secs(2),
             manual_session_ttl: Duration::from_secs(10),
             hal_poll: None,
+            hal_ops: None,
             reconnects: Reconnects::process(),
             on_wedged: None,
         }
@@ -334,6 +340,9 @@ impl Reactor {
             )),
             AdapterConfig::from_safety(&safety),
         );
+        if let Some(f) = &cfg.hal_ops {
+            adapters.set_ops(f());
+        }
         let hw = Hardware::new(
             reactor.clone(),
             clock.clone(),

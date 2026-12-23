@@ -1,12 +1,14 @@
 //! The adapters thread (docs/datasink.md 2, 3): the adapters' step (lease
-//! renewals, applies), the HAL poll as split calls it never waits for,
+//! renewals, applies, timed actions; split calls it never waits for), the
+//! HAL poll as split calls too,
 //! pause and resume, manual-session expiry, and the device's keys and
 //! events on its own sink, checkpointed at most once a second
 //! ([`CHECKPOINT_DELAY`]).
 //!
 //! Its wait covers its timers (the step's, the poll's, the sink's), its
-//! wake (writes of `hw.*`, the lifecycle, the reconnect counter), the HAL
-//! connection while a poll is out and its sink's connection (a hang-up
+//! wake (writes of `hw.*`, the lifecycle, the reconnect counter, the
+//! requests of script threads), the HAL connection while a poll or a call
+//! of the step is out and its sink's connection (a hang-up
 //! there means the datalogger went: it reconnects with its full state,
 //! review B6). On a virtual clock the fds are not waited for: replies
 //! and hang-ups are then seen at the next wake (the poll's at the latest).
@@ -93,6 +95,11 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, new_pol
                 i.apply_poll((Err(lost()), Err(lost())));
             }
         }
+        // The poll may have read replies to the step's calls off the
+        // connection: then the step runs again at once.
+        if ad.collect_ops() {
+            deadline = now;
+        }
         deadline = match poll_out {
             Some(at) => deadline.min(now + POLL_RECHECK).min((at + HAL_POLL_DEADLINE + POLL_RECHECK).max(now)),
             None => deadline.min(next_poll),
@@ -128,6 +135,11 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, new_pol
         }
         if poll_out.is_some() {
             if let Some(fd) = poll.fd() {
+                fds.push((fd, libc::POLLIN));
+            }
+        }
+        if let Some(fd) = ad.ops_fd() {
+            if !fds.iter().any(|(f, _)| *f == fd) {
                 fds.push((fd, libc::POLLIN));
             }
         }

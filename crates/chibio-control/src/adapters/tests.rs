@@ -848,6 +848,7 @@ fn an_expired_manual_session_is_not_kept_alive_without_a_reaper() {
 }
 
 mod conc;
+mod split;
 
 #[test]
 fn measure_od_readings_returns_the_single_readings() {
