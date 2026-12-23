@@ -1339,17 +1339,29 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        // On the device a hung thread (17) is drawn more often (5 in 32),
+        // On the device a hung thread (17) is drawn more often (5 in 34),
+        // a HAL kill too (at most one in 90 s),
         // and there are the long HAL stops, the bursts, the adapters thread
         // hung while its HAL calls are out and the measure lane hung in
         // manual measurements.
-        let action = self.rng.below(if self.real { 32 } else { 22 });
+        let action = self.rng.below(if self.real { 34 } else { 22 });
         if self.real && action >= 26 {
             let what = match action {
                 26 | 27 => return self.long_hal_stop(e, k),
                 28 | 29 => self.burst_step(e),
                 30 => self.adapters_in_hal_stop(&d),
-                _ => self.measure_lane_hang(&d),
+                31 => self.measure_lane_hang(&d),
+                _ if self.hal_kill_ok() => {
+                    if let Some(p) = self.st.hal_pid() {
+                        sigkill(p);
+                        self.log.window("hal kill", None, wall_ms() - 1000, 0, false);
+                    }
+                    "hal kill".into()
+                }
+                _ => {
+                    let len = self.hal_stop_len();
+                    self.signal(Proc::Hal, Sig::Stop(len))
+                }
             };
             return self.converge(e, &format!("step {k}: {what}"));
         }
@@ -1636,14 +1648,16 @@ impl Stress {
         format!("burst: {}", whats.join(" + "))
     }
 
-    /// The HAL stopped for 15-60 s: the hardware watchdog cuts the
+    /// The HAL stopped for 15-65 s: the hardware watchdog cuts the
     /// reactors' power after about 2 s, and past the supervisor's liveness
     /// limit (5 polls) the HAL is killed and replaced. Meanwhile the
     /// reactors answer at once (the adapters thread never waits for the
     /// HAL), and each run pauses after three failed polls; after it they
     /// resume. Half the time a fault during the resume.
     fn long_hal_stop(&mut self, e: &mut Exp, k: u32) {
-        let len = if self.rng.below(3) == 0 { self.rng.secs(40.0, 60.0) } else { self.rng.secs(15.0, 40.0) };
+        // (The supervisor replaces it after some 55 s: 5 polls, then
+        // SIGTERM and SIGKILL.)
+        let len = if self.rng.below(3) == 0 { self.rng.secs(50.0, 65.0) } else { self.rng.secs(15.0, 50.0) };
         let Some(hp) = self.st.hal_pid() else { return self.converge(e, &format!("step {k}: no HAL")) };
         let from = wall_ms();
         sigstop(hp);
