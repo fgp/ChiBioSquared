@@ -1428,10 +1428,10 @@ experiment's from its first join on. A **resume** (`run` with the stored
 state) tags nothing of what the new process holds: what it restores (the
 persisted values: raw outputs and raw config such as `hw.led_v.scale`) is
 written with the id; an output nobody owns is at its default, as stored; a
-sensor is written again at its next measurement; the device's info
-(`hw.id`, `hw.slot`) keeps the value stored at the first join (a `hw.slot`
-changed by a re-plug between the first join and the resume stays stale in
-the stored state until it changes again). So a resume whose `run` fails
+sensor is written again at its next measurement; `hw.slot`,
+`hw.led_version` and `hw.boot_epoch` are written again at the adapters'
+next HAL poll (every poll writes them); `hw.id`, which never changes,
+keeps the value stored at the first join. So a resume whose `run` fails
 (and leaves the experiment again) leaves no idle value tagged that could
 overwrite the stored state, and a first start that fails stores what a
 successful one would. Keys that are not variables (`status/`, `run/`,
