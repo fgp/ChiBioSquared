@@ -284,6 +284,33 @@ Needs a record override for the system device's keys (an API) and the
 manager's plumbing to set it, so that users who care can switch on its
 recording. (docs/datasink.md 5.4, M4; user, 2026-12-22.)
 
+### Maybe: an end that knows every value reached the database
+Today the end stops each member, waits up to 5 s for the `hw.*` values the
+stop released (the stop report), then does `flush`(sync) and closes. What
+a thread wrote during the stop is not guaranteed to be stored: a script
+thread's last values get one send attempt when its sink closes, and the
+lifecycle lane's stop items (the clear, `script_deactivated {by:
+experiment_end}`) can arrive after the close when its connection is dead or
+full, typically after a datalogger restart it has not noticed yet. They are
+then lost, with a foreign-id warning in the datalogger's log. Low priority:
+the datalogger shouldn't crash, the last few values of an experiment are
+rarely the critical ones, and with the datalogger gone the system health is
+not OK, so users don't end experiments then. If it is ever done:
+* `stop` answers only once every thread of the run has drained its sink
+  (script threads before they exit; the adapters thread after applying and
+  reporting the released outputs, with an immediate checkpoint; the lane),
+  bounded; a thread that times out keeps its sink and keeps trying. The
+  stop report and the manager's wait go.
+* `end` without force returns an error naming what did not drain (or which
+  member was unreachable) and leaves the experiment open in an "ending"
+  state the manager records (no resume after a manager restart); a retry
+  waits again for what is still undrained. `end` with force makes the same
+  best effort, then `flush`(sync) and closes. The UI tries without force
+  and offers to force on an error; `chibioctl experiment end --force`.
+* Check first that `flush`(sync) covers what is in the sockets' buffers
+  when it is called.
+(User, 2026-12-23.)
+
 ### Claiming a namespace before restoring its values
 `ScriptHost::start` claims the active slots before `store.restore`
 (`crates/chibio-control/src/runtime/host.rs:616-648`), and a claim resets the
