@@ -368,7 +368,7 @@ fn start_action_goes_through_the_adapters_thread() {
     let ad = t.ad.clone();
     let o2 = o.clone();
     let h = std::thread::spawn(move || {
-        ad.start_action(&o2, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Forward }, 5 * SEC, None)
+        ad.start_action(&o2, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Forward }, 5 * SEC, None, in_secs(10.0))
     });
     let acq = started(&t.ops, |op| matches!(op, Op::Acquire { .. }));
     t.ops.grant(acq, 1);
@@ -376,4 +376,89 @@ fn start_action_goes_through_the_adapters_thread() {
     t.ops.reply(run, Err(HalError::InvalidArgument { message: "no".into() }));
     let r = h.join().unwrap();
     assert!(matches!(r, Err(HalError::InvalidArgument { .. })), "{r:?}");
+}
+
+/// An absolute deadline `secs` from now (the threaded rig's system clock).
+fn in_secs(secs: f64) -> MonoTime {
+    SystemClock.now() + Duration::from_secs_f64(secs)
+}
+
+/// A pump run of 5 s for script `a` with `deadline`, started on a helper
+/// thread (the script's): its result.
+fn pump_run(t: &T, deadline: MonoTime) -> std::thread::JoinHandle<HalResult<()>> {
+    use chibio_api::hal::TimedAction;
+    let o = Owner::Script("a".into());
+    t.store.claim(&["pump1"], &o).unwrap();
+    let ad = t.ad.clone();
+    std::thread::spawn(move || ad.start_action(&o, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Forward }, 5 * SEC, None, deadline))
+}
+
+/// A request whose deadline passes while it waits (here for the acquire of
+/// its lease) is not sent: the script gets `Timeout` at about the
+/// deadline, and a late grant starts nothing (review 2, finding 5).
+#[test]
+fn a_timed_action_late_for_its_deadline_is_not_sent() {
+    let t = threaded();
+    let t0 = std::time::Instant::now();
+    let h = pump_run(&t, in_secs(0.3));
+    let acq = started(&t.ops, |op| matches!(op, Op::Acquire { .. }));
+    let r = h.join().unwrap();
+    assert!(matches!(r, Err(HalError::Timeout { .. })), "{r:?}");
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(1500), "{took:?}");
+    t.ops.grant(acq, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    let calls = t.ops.take();
+    assert!(!calls.iter().any(|(_, op)| matches!(op, Op::RunPump { .. })), "{calls:?}");
+}
+
+/// The HAL call carries the request's own deadline (the time left until
+/// it), and the script waits for the call's end without a timeout of its
+/// own: here the `Timeout` that a HAL or cq answers at that deadline.
+#[test]
+fn a_timed_action_goes_to_the_hal_with_its_deadline() {
+    let t = threaded();
+    let t0 = std::time::Instant::now();
+    let h = pump_run(&t, in_secs(2.0));
+    let acq = started(&t.ops, |op| matches!(op, Op::Acquire { .. }));
+    t.ops.grant(acq, 1);
+    let calls = {
+        let mut c = Vec::new();
+        for _ in 0..200 {
+            c.extend(t.ops.take());
+            if c.iter().any(|(_, op)| matches!(op, Op::RunPump { .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c
+    };
+    let (run, d) = calls
+        .iter()
+        .find_map(|(n, op)| match op {
+            Op::RunPump { deadline, .. } => Some((*n, *deadline)),
+            _ => None,
+        })
+        .expect("started");
+    let d = d.expect("the request's deadline");
+    let left = Duration::from_secs(2).saturating_sub(t0.elapsed());
+    assert!(d <= Duration::from_secs(2) && d + Duration::from_millis(100) >= left, "{d:?}, {left:?} left");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!h.is_finished(), "waits for the call's end");
+    t.ops.reply(run, Err(HalError::Timeout { message: "past its deadline".into() }));
+    let r = h.join().unwrap();
+    assert!(matches!(r, Err(HalError::Timeout { .. })), "{r:?}");
+}
+
+/// A start well before the deadline: the HAL's answer.
+#[test]
+fn a_timed_action_started_in_time_succeeds() {
+    let t = threaded();
+    let h = pump_run(&t, in_secs(10.0));
+    let acq = started(&t.ops, |op| matches!(op, Op::Acquire { .. }));
+    t.ops.grant(acq, 1);
+    let run = started(&t.ops, |op| matches!(op, Op::RunPump { deadline: Some(d), .. } if *d > Duration::from_secs(8)));
+    t.ops.ok(run);
+    let r = h.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
 }

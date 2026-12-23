@@ -164,13 +164,6 @@ enum Phase {
     /// Waiting for a timer due at this time (`None`: for an event, a resume
     /// or a stop): must wake within `Limits::stall` after it.
     Waiting(Option<chibio_clock::MonoTime>),
-    /// Starting a committed run's timed actions: waiting for the HAL (and
-    /// for the adapters' step lock, held across their own HAL calls). Not a
-    /// stall: a slow bus queues the call behind measurements, and the HAL's
-    /// own deadlines bound it (the RPC deadline, the executor's stuck
-    /// limit), so the thread comes back (docs/controlscripts.md, "A wedged
-    /// script").
-    Hal,
     /// The thread ended.
     Ended,
 }
@@ -1370,7 +1363,7 @@ fn judge(
     grace: &mut Option<(chibio_clock::MonoTime, chibio_clock::MonoTime)>,
 ) -> (Option<String>, Option<chibio_clock::MonoTime>) {
     match phase {
-        Phase::Waiting(None) | Phase::Hal => (None, None),
+        Phase::Waiting(None) => (None, None),
         Phase::Ended => (Some("the script thread ended unexpectedly".to_string()), None),
         Phase::Busy(t) | Phase::Waiting(Some(t)) if now < t + stall => (None, Some(t + stall)),
         Phase::Busy(t) | Phase::Waiting(Some(t)) => match *grace {
@@ -1725,6 +1718,9 @@ fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<chibio_
     super::progress_now();
     let script = &slot.info.name;
     let mut failed: Option<String> = None;
+    // One deadline for the run's requests: every start fits in it (each
+    // waits for its answer without a timeout of its own).
+    let deadline = env.clock.now() + crate::adapters::ACTION_START_DEADLINE;
     for a in actions {
         let what = if matches!(a.action, chibio_api::hal::TimedAction::Pump { .. }) { "pump_run" } else { "pulse" };
         if let Some(first) = &failed {
@@ -1744,7 +1740,7 @@ fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<chibio_
                 requested: a.duration.as_secs_f64(),
             })
         });
-        let r = hw.adapters.start_action(&slot.ctx.owner, &a.action, a.duration, tag);
+        let r = hw.adapters.start_action(&slot.ctx.owner, &a.action, a.duration, tag, deadline);
         if let (Some(tag), Err(_)) = (&tag, &r) {
             lock(&hw.actions).pending.remove(tag);
         }
@@ -1979,7 +1975,9 @@ fn run_handler(
     });
     let ok = res.is_ok();
     if ok && !effects.actions.is_empty() {
-        slot.set_phase(Phase::Hal, monitor);
+        // Starting them counts like the run (`Limits::stall`): their
+        // deadline (`ACTION_START_DEADLINE`) bounds the wait.
+        slot.set_phase(Phase::Busy(env.clock.now()), monitor);
         start_actions(env, slot, all, effects.actions);
         slot.set_phase(Phase::Busy(env.clock.now()), monitor);
     }

@@ -26,8 +26,12 @@ pub enum Op {
     Renew { lease: LeaseId, duration: Duration },
     Release { lease: LeaseId },
     SetOutputs { lease: LeaseId, levels: Vec<OutputLevel>, ttl: Option<Duration> },
-    RunPump { lease: LeaseId, pump: PumpId, direction: Direction, duration: Duration, tag: Option<ActionTag> },
-    Pulse { lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag> },
+    /// `deadline`: the time left until the start's absolute deadline (a
+    /// script's timed action, `ACTION_START_DEADLINE`), as the call's
+    /// deadline instead of the method's default (the call goes out at
+    /// once: the same instant). `None`: the default.
+    RunPump { lease: LeaseId, pump: PumpId, direction: Direction, duration: Duration, tag: Option<ActionTag>, deadline: Option<Duration> },
+    Pulse { lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>, deadline: Option<Duration> },
 }
 
 /// What a call returned: a grant (`acquire`, `renew`) or nothing.
@@ -73,16 +77,22 @@ impl SyncHalOps {
     }
 }
 
-/// Makes `op` on `r` (blocking).
+/// Makes `op` on `r` (blocking). A timed action whose deadline has passed
+/// is not made (`Timeout`).
 pub fn call_blocking(r: &dyn Reactor, op: Op) -> HalResult<Done> {
     let unit = |x: HalResult<()>| x.map(|()| Done::Unit);
+    if let Op::RunPump { deadline: Some(d), .. } | Op::Pulse { deadline: Some(d), .. } = &op {
+        if d.is_zero() {
+            return Err(HalError::Timeout { message: "the action's start deadline passed".into() });
+        }
+    }
     match op {
         Op::Acquire { holder, resources, duration } => r.acquire(&holder, &resources, duration).map(Done::Grant),
         Op::Renew { lease, duration } => r.renew(lease, duration).map(Done::Grant),
         Op::Release { lease } => unit(r.release(lease)),
         Op::SetOutputs { lease, levels, ttl } => unit(r.set_outputs(lease, &levels, ttl)),
-        Op::RunPump { lease, pump, direction, duration, tag } => unit(r.run_pump(lease, pump, direction, duration, tag)),
-        Op::Pulse { lease, output, level, duration, tag } => unit(r.pulse(lease, output, level, duration, tag)),
+        Op::RunPump { lease, pump, direction, duration, tag, .. } => unit(r.run_pump(lease, pump, direction, duration, tag)),
+        Op::Pulse { lease, output, level, duration, tag, .. } => unit(r.pulse(lease, output, level, duration, tag)),
     }
 }
 
@@ -206,14 +216,14 @@ impl HalOps for CqHalOps {
                 let d = deadline!(self.client, set_outputs, &r);
                 (self.send(wire::set_outputs::ID, wire::set_outputs::NAME, &r, d), wire::set_outputs::NAME, false, None)
             }
-            Op::RunPump { lease, pump, direction, duration, tag } => {
+            Op::RunPump { lease, pump, direction, duration, tag, deadline } => {
                 let r = wire::run_pump::Request { device: dev, lease, pump, direction, duration, tag, seq: seq(&self.client, lease) };
-                let d = deadline!(self.client, run_pump, &r);
+                let d = deadline.unwrap_or_else(|| deadline!(self.client, run_pump, &r));
                 (self.send(wire::run_pump::ID, wire::run_pump::NAME, &r, d), wire::run_pump::NAME, false, None)
             }
-            Op::Pulse { lease, output, level, duration, tag } => {
+            Op::Pulse { lease, output, level, duration, tag, deadline } => {
                 let r = wire::pulse::Request { device: dev, lease, output, level, duration, tag, seq: seq(&self.client, lease) };
-                let d = deadline!(self.client, pulse, &r);
+                let d = deadline.unwrap_or_else(|| deadline!(self.client, pulse, &r));
                 (self.send(wire::pulse::ID, wire::pulse::NAME, &r, d), wire::pulse::NAME, false, None)
             }
         };

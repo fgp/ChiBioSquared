@@ -33,7 +33,9 @@
 //! Script threads do not call the HAL through the adapters:
 //! [`start_action`](RawAdapters::start_action) and
 //! [`apply_now`](RawAdapters::apply_now) ask the adapters thread and wait
-//! for its answer (at most [`REPLY_WAIT`]).
+//! for its answer: a timed action's start until it is answered (its
+//! deadline, [`ACTION_START_DEADLINE`], bounds every path to the answer),
+//! `apply_now` at most [`REPLY_WAIT`].
 //!
 //! # Locks
 //! `st` (the believed state) is the *step lock*: `step`, `shutdown` and
@@ -383,6 +385,9 @@ struct ActionReq {
     reply: Arc<Reply<HalResult<()>>>,
     /// The acquire it waits for (its lease was not there yet).
     wait_for: Option<u64>,
+    /// The start's absolute deadline: not sent after it (answered with
+    /// `Timeout`), and the HAL call's deadline.
+    deadline: MonoTime,
 }
 
 /// An answer another thread waits for, through the clock.
@@ -401,6 +406,16 @@ impl<T> Reply<T> {
     }
     fn take(&self) -> Option<T> {
         lock(&self.v).take()
+    }
+    /// The answer, however long it takes.
+    fn wait_answer(&self, clock: &dyn Clock) -> T {
+        loop {
+            self.sig.clear();
+            if let Some(v) = self.take() {
+                return v;
+            }
+            clock.wait_until(None, Some(&self.sig));
+        }
     }
     /// The answer, once it is there; `None` at `until`.
     fn wait(&self, clock: &dyn Clock, until: MonoTime) -> Option<T> {
@@ -429,12 +444,21 @@ fn bump<K: std::hash::Hash + Eq>(m: &mut HashMap<K, u64>, k: K) {
     *m.entry(k).or_default() += 1;
 }
 
-/// How long a script thread waits for its timed action to be started, and
-/// a measurement for the outputs to be applied ([`RawAdapters::apply_now`]):
-/// the HAL call's deadline (30 s, docs/hal.md 2.9) and a margin. The
-/// adapters thread answers by then (a call without a reply times out at
-/// its deadline); the bound is for an adapters thread that does not.
+/// How long a measurement waits for the outputs to be applied
+/// ([`RawAdapters::apply_now`]): the HAL call's deadline (30 s,
+/// docs/hal.md 2.9) and a margin. The adapters thread answers by then (a
+/// call without a reply times out at its deadline); the bound is for an
+/// adapters thread that does not.
 pub const REPLY_WAIT: Duration = Duration::from_secs(35);
+
+/// The default deadline of a timed action's start
+/// ([`RawAdapters::start_action`]), from the script's request: everything
+/// for the start (the acquire of a missing lease, the HAL call) fits in
+/// it; a request still waiting at its deadline is not sent, and the HAL
+/// call carries the same deadline (the HAL drops it if late). The HAL
+/// answers in milliseconds; an OD measurement of many samples can hold
+/// the bus for seconds.
+pub const ACTION_START_DEADLINE: Duration = Duration::from_secs(10);
 
 /// While calls are out, the step looks for their replies at least this
 /// often.
@@ -806,10 +830,17 @@ impl RawAdapters {
     /// the HAL reports with `tag`. A pump run of 0 s stops the pump.
     ///
     /// The adapters thread makes the call (its next step, at once: the
-    /// request wakes it) and this waits for the HAL's answer, at most
-    /// [`REPLY_WAIT`]. If `owner` has no lease of the resource yet (a
-    /// script only just switched on: its first handler can run before the
-    /// lease is taken), the action waits for the lease being acquired.
+    /// request wakes it) and this waits for the answer, without a timeout
+    /// of its own: `deadline` (absolute, normally the script's request
+    /// plus [`ACTION_START_DEADLINE`]) bounds every path to it. A request
+    /// still waiting at `deadline` is not sent (`Timeout`); the HAL call
+    /// carries the same deadline, so the HAL drops it if it is late, and
+    /// without a reply by then the call ends with `Timeout`; a dropped
+    /// connection fails it; the adapters' shutdown fails what waits. If
+    /// `owner` has no lease of the resource yet (a script only just
+    /// switched on: its first handler can run before the lease is taken),
+    /// the action waits for the lease being acquired, within the same
+    /// deadline.
     ///
     /// The caller has checked that the pump's `dir` / the output's level is
     /// 0, so the reconciliation leaves it alone; the
@@ -823,6 +854,7 @@ impl RawAdapters {
         action: &chibio_api::hal::TimedAction,
         duration: Duration,
         tag: Option<chibio_api::hal::ActionTag>,
+        deadline: MonoTime,
     ) -> HalResult<()> {
         if !self.healthy(owner) {
             return Err(HalError::InvalidArgument {
@@ -837,6 +869,7 @@ impl RawAdapters {
             tag,
             reply: reply.clone(),
             wait_for: None,
+            deadline,
         };
         lock(&self.requests).push(req);
         if !self.on_thread() {
@@ -858,12 +891,7 @@ impl RawAdapters {
             });
         }
         self.wake.raise();
-        let until = self.clock.now() + REPLY_WAIT;
-        reply.wait(&*self.clock, until).unwrap_or_else(|| {
-            Err(HalError::Timeout {
-                message: "the adapters thread did not start the action in time".into(),
-            })
-        })
+        reply.wait_answer(&*self.clock)
     }
 
     /// Brings the HAL in line with the store, e.g. before a measurement:
@@ -907,6 +935,13 @@ impl RawAdapters {
                 TimedAction::Pump { pump, .. } => Resource::Pump(pump),
                 TimedAction::Pulse { output, .. } => Resource::Output(output),
             };
+            // Late (waiting for its lease, or for this step): not sent.
+            if now >= a.deadline {
+                a.reply.set(Err(HalError::Timeout {
+                    message: format!("{resource}: not started within its deadline ({ACTION_START_DEADLINE:?} by default)"),
+                }));
+                continue;
+            }
             let find = |st: &State| {
                 st.leases
                     .iter()
@@ -945,16 +980,18 @@ impl RawAdapters {
 
     fn start_timed(&self, st: &mut State, id: LeaseId, resource: Resource, a: ActionReq, now: MonoTime) {
         use chibio_api::hal::TimedAction;
+        // The request's own deadline (the call goes out now).
+        let deadline = Some(a.deadline.saturating_duration_since(now));
         let op = match a.action {
             TimedAction::Pump { pump, direction } => {
                 st.pumps.insert(pump, PumpState::default());
                 bump(&mut st.pump_gen, pump);
-                Op::RunPump { lease: id, pump, direction, duration: a.duration, tag: a.tag }
+                Op::RunPump { lease: id, pump, direction, duration: a.duration, tag: a.tag, deadline }
             }
             TimedAction::Pulse { output, level } => {
                 st.applied.insert(output, 0.0);
                 bump(&mut st.out_gen, output);
-                Op::Pulse { lease: id, output, level, duration: a.duration, tag: a.tag }
+                Op::Pulse { lease: id, output, level, duration: a.duration, tag: a.tag, deadline }
             }
         };
         self.start(st, op, Pending::Action { lease: id, resource, reply: a.reply });
@@ -1517,7 +1554,7 @@ impl RawAdapters {
                     continue;
                 };
                 let g = gen_of(&st.pump_gen, *p);
-                let op = Op::RunPump { lease: rec.id, pump: *p, direction, duration: run, tag: None };
+                let op = Op::RunPump { lease: rec.id, pump: *p, direction, duration: run, tag: None, deadline: None };
                 self.start(st, op, Pending::Pump { lease: rec.id, pump: *p, dir, run, at: now, stamp: g });
                 self.drain(st, now);
             }
@@ -1549,15 +1586,22 @@ impl RawAdapters {
                 bump(&mut st.pump_gen, p);
             }
             self.publish(&st);
-            let mut waiting = std::mem::take(&mut st.actions);
-            waiting.append(&mut lock(&self.requests));
+            let mut waiting: Vec<Arc<Reply<HalResult<()>>>> = std::mem::take(&mut st.actions).into_iter().map(|a| a.reply).collect();
+            waiting.extend(lock(&self.requests).drain(..).map(|a| a.reply));
+            // The actions whose call is out: nobody collects their replies
+            // any more (their callers wait without a timeout).
+            for (_, p) in st.out.iter() {
+                if let Pending::Action { reply, .. } = p {
+                    waiting.push(reply.clone());
+                }
+            }
             (ids, waiting)
         };
         for (_, r) in lock(&self.apply_waiters).drain(..) {
             r.set(());
         }
-        for a in waiting {
-            a.reply.set(Err(HalError::Unavailable {
+        for r in waiting {
+            r.set(Err(HalError::Unavailable {
                 message: "the adapters are shutting down".into(),
             }));
         }

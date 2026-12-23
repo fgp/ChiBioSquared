@@ -1109,10 +1109,20 @@ their replies are there at once.
 Script threads do not call the HAL through the adapters. A timed action
 (`pump_run`, `pulse`) is a request to the adapters thread, which makes the
 call (after the lease, if a just-activated script's lease is still being
-taken) and hands the HAL's answer back; a measurement first asks the
-adapters thread to bring the outputs in line and waits until no
-output-changing call (acquire, release, levels, pump runs, actions) is out
-any more. Both wait at most 35 s (the HAL deadline of 30 s and a margin).
+taken) and hands the HAL's answer back. The start has an absolute
+deadline, `ACTION_START_DEADLINE` (10 s) from the script's request (one
+for all the actions of a run): a request still waiting at it is not sent
+(`Timeout`), and the HAL call carries the same deadline (the HAL drops a
+late one; without a reply by then the call ends with `Timeout`), so
+everything for the start, a lease's acquire included, fits in it. The
+script waits for the answer without a timeout of its own: the HAL's
+reply, the `Timeout` at the deadline, a dropped connection or the
+adapters' shutdown ends every wait (the HAL answers in milliseconds; an
+OD measurement of many samples can hold the bus for seconds). A
+measurement first asks the adapters thread to bring the outputs in line
+and waits until no output-changing call (acquire, release, levels, pump
+runs, actions) is out any more, at most 35 s (the HAL deadline of 30 s
+and a margin).
 The measurements themselves (6.5, below) and `read_temperatures` stay
 blocking calls on the measuring thread.
 
@@ -1273,7 +1283,7 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | operations of one handler run | 1 000 000 | the run fails |
 | call depth, string, array and map sizes, size of the private memory | 32; 64 KiB; 10 000; 256 KiB | the run fails |
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
-| a script thread without progress (waiting for the HAL to start a run's timed actions does not count) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
+| a script thread without progress (also while it waits for the start of a run's timed actions: their 10 s deadline bounds that wait, so past 30 s the adapters thread is stuck or a reply was lost) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
 
 A failed run is only a diagnostic: it is logged (target `script_failure`,
 no record), the status shows "last run failed"

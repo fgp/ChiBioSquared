@@ -527,7 +527,11 @@ a second RPC.
   and ignored.
 * **Never repeated.** The HAL never re-issues an action, and a request
   whose deadline passed before it started is not executed, so a dose cannot
-  be applied twice by the HAL.
+  be applied twice by the HAL. The reactor's adapters send a script's
+  action with the start's own deadline (10 s from the script's request,
+  design.md 6.5) instead of the default, and do not send it at all once
+  that has passed: a script told that the start failed never gets it
+  started later.
 
 ### 2.8 Events and `wait_events`
 

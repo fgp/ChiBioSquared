@@ -879,8 +879,12 @@ whole reactor process dies in the meantime. This is what replaces
   in this run's writes: otherwise it would
   fight the action. It stays 0 while the action runs.
 * The action starts **when the run returns** (section 3.4), in call order.
-  A failed run starts nothing. If an action fails to start (the HAL
-  rejects it), the later actions of the same run are not started either:
+  A failed run starts nothing. The run's actions must start within 10 s
+  of the run's end (`ACTION_START_DEADLINE`, for all of them together): a
+  start that cannot be made by then (a bus held by a long measurement, a
+  HAL that does not answer) is not made, and fails with `Timeout`; it is
+  never made later. If an action fails to start (the HAL rejects it, or
+  its deadline passed), the later actions of the same run are not started either:
   each is an error in the script's log, and its `done` event occurs at once.
   So a script that starts the waste pump before the medium pump pumps no
   medium when the waste pump could not be started.
@@ -1096,9 +1100,9 @@ more power over their own activation.
 
 **A wedged script.** A script thread that makes no progress for 30 s (in a
 run that hangs in a native call, or late for a timer) is *wedged*. Starting
-a run's timed actions (`pump_run`, `pulse`, after the run) does not count:
-it waits for the HAL, which a slow bus can delay beyond 30 s (the call
-queues behind measurements), and the HAL's deadlines bound that wait. Its
+a run's timed actions (`pump_run`, `pulse`, after the run) counts like
+the run: a start has a deadline of 10 s, after which it fails (see 5.3),
+so only a stuck reactor makes that wait longer. Its
 outputs are no longer renewed by the adapters (as if its owner were
 unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot
 be recovered in this process (a thread cannot be killed), so the reactor
