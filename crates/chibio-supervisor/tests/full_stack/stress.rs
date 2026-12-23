@@ -1339,15 +1339,15 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        // On the device a hung thread (17) is drawn more often (5 in 34),
+        // On the device a hung thread (17) is drawn more often (5 in 35),
         // a HAL kill too (at most one in 90 s),
         // and there are the long HAL stops, the bursts, the adapters thread
         // hung while its HAL calls are out and the measure lane hung in
         // manual measurements.
-        let action = self.rng.below(if self.real { 34 } else { 22 });
+        let action = self.rng.below(if self.real { 35 } else { 22 });
         if self.real && action >= 26 {
             let what = match action {
-                26 | 27 => return self.long_hal_stop(e, k),
+                26 | 27 | 34 => return self.long_hal_stop(e, k),
                 28 | 29 => self.burst_step(e),
                 30 => self.adapters_in_hal_stop(&d),
                 31 => self.measure_lane_hang(&d),
@@ -1650,13 +1650,13 @@ impl Stress {
 
     /// The HAL stopped for 15-65 s: the hardware watchdog cuts the
     /// reactors' power after about 2 s, and past the supervisor's liveness
-    /// limit (5 polls) the HAL is killed and replaced. Meanwhile the
+    /// limit (5 polls: SIGTERM, which ends it at the `SIGCONT`, SIGKILL 30 s
+    /// later) the HAL is replaced. Meanwhile the
     /// reactors answer at once (the adapters thread never waits for the
     /// HAL), and each run pauses after three failed polls; after it they
     /// resume. Half the time a fault during the resume.
     fn long_hal_stop(&mut self, e: &mut Exp, k: u32) {
-        // (The supervisor replaces it after some 55 s: 5 polls, then
-        // SIGTERM and SIGKILL.)
+        // (The supervisor sends SIGTERM after some 52 s: 5 polls.)
         let len = if self.rng.below(3) == 0 { self.rng.secs(50.0, 65.0) } else { self.rng.secs(15.0, 50.0) };
         let Some(hp) = self.st.hal_pid() else { return self.converge(e, &format!("step {k}: no HAL")) };
         let from = wall_ms();
@@ -1676,9 +1676,11 @@ impl Stress {
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        let replaced = gone(hp);
         sigcont(hp);
         let stopped = t0.elapsed();
+        // Killed by the supervisor, or ending by its pending SIGTERM.
+        std::thread::sleep(Duration::from_secs(2));
+        let replaced = gone(hp);
         self.log.window(&format!("hal stop {:.1}s", stopped.as_secs_f64()), None, from - 2000, 0, false);
         if replaced {
             self.log.count("hal replaced by the supervisor");
