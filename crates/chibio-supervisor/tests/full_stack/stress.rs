@@ -1499,15 +1499,16 @@ impl Stress {
         let w0 = self.log.windows.len();
         let marks = self.log_marks();
         let wedged0 = self.log_count(": restarting the process");
-        let deadline0 = self.log_count("not started within its deadline");
+        let late_starts = |s: &Stress| s.log_count("not started within its deadline") + s.log_count(": timeout: pulse: no reply by the deadline") + s.log_count(": timeout: run_pump: no reply by the deadline");
+        let deadline0 = late_starts(self);
         self.step_fault(e, k);
         let wedged = self.log_count(": restarting the process") - wedged0;
-        let late = self.log_count("not started within its deadline") - deadline0;
+        let late = late_starts(self) - deadline0;
         if wedged > 0 {
             *self.log.restarts.entry("script wedged (log lines)".into()).or_default() += wedged as u32;
         }
         if late > 0 {
-            *self.log.restarts.entry("action starts past their deadline (log lines)".into()).or_default() += late as u32;
+            *self.log.restarts.entry("action starts failed at their deadline (log lines)".into()).or_default() += late as u32;
         }
         for (d, p) in pids {
             if reactor_pid(&self.st, &d) == p {
@@ -2279,8 +2280,9 @@ impl Stress {
     /// The ended experiment's stored state: the outputs the scripts owned
     /// were released, at their default (0) with owner none (the end waits
     /// for the stop report's exact entries, design.md 7.10). A member whose
-    /// report the manager says it did not see (or whose stop failed) is
-    /// only counted.
+    /// report the manager says it did not see, whose stop failed or that it
+    /// could not stop (down during the end: it stores nothing then,
+    /// design.md 7.3) is only counted.
     fn check_released(&mut self, e: &Exp, marks: &BTreeMap<PathBuf, usize>) {
         use chibio_api::vars::Owner;
         let mut excused = BTreeSet::new();
@@ -2288,7 +2290,7 @@ impl Stress {
             let text = std::fs::read(&p).unwrap_or_default();
             let from = marks.get(&p).copied().unwrap_or(0).min(text.len());
             for l in String::from_utf8_lossy(&text[from..]).lines() {
-                if l.contains("they may not be stored") || l.contains("stop at the end failed") {
+                if l.contains("they may not be stored") || l.contains("stop at the end failed") || l.contains("not stopped at the end") {
                     for d in &e.members {
                         if l.contains(&d.to_string()) {
                             excused.insert(d.clone());
@@ -2315,8 +2317,8 @@ impl Stress {
             if bad.is_empty() {
                 self.log.count("end: outputs released");
             } else if excused.contains(d) {
-                eprintln!("[stress] end of {}: {d}: outputs not released in the stored state (its stop report not seen): {bad:?}", e.folder);
-                self.log.count("end: outputs not released, report not seen");
+                eprintln!("[stress] end of {}: {d}: outputs not released in the stored state (not stopped, or its stop report not seen): {bad:?}", e.folder);
+                self.log.count("end: outputs not released, not stopped or report not seen");
             } else {
                 self.print_warnings_since(marks);
                 panic!("end of {}: {d}: the stored state after the end: {bad:?}", e.folder);
