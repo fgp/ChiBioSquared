@@ -221,54 +221,48 @@ pub fn current_pointer(data_root: &Path) -> PathBuf {
     data_root.join("state").join("current_experiment.json")
 }
 
+/// What the current-experiment pointer names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Current {
+    /// No pointer, an unreadable one, or an experiment that has ended.
+    None,
+    /// An experiment that hasn't ended.
+    Folder(String),
+    /// An experiment whose database cannot be read (whether it has ended
+    /// is unknown).
+    Unreadable { folder: String, error: String },
+}
+
 /// The experiment the current-experiment pointer names, if it exists and
 /// hasn't ended. The pointer belongs to the supervisor: this only reads it
 /// (no repair, no scan for another experiment).
-pub fn current_experiment(ds: &Datalogger) -> Option<String> {
+pub fn current_experiment(ds: &Datalogger) -> Current {
     let path = current_pointer(&ds.config().data_root);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Current::None,
         Err(e) => {
             tracing::warn!("{}: {e}", path.display());
-            return None;
+            return Current::None;
         }
     };
     let folder = match serde_json::from_str::<CurrentExperimentFile>(&text) {
         Ok(p) if p.schema == SCHEMA_VERSION => p.folder,
         Ok(p) => {
             tracing::warn!("{}: schema {} (expected {SCHEMA_VERSION})", path.display(), p.schema);
-            return None;
+            return Current::None;
         }
         Err(e) => {
             tracing::warn!("{}: {e}", path.display());
-            return None;
+            return Current::None;
         }
     };
     match DbReader::open(&ds.config().db_path(&folder)).and_then(|r| r.experiment()) {
-        Ok(m) if m.ended.is_none() => Some(folder),
+        Ok(m) if m.ended.is_none() => Current::Folder(folder),
         Ok(_) => {
-            tracing::info!("the current experiment {folder} has ended; none open");
-            None
+            tracing::debug!("the current experiment {folder} has ended; none open");
+            Current::None
         }
-        Err(e) => {
-            tracing::warn!("current experiment {folder}: {e}; none open");
-            None
-        }
-    }
-}
-
-/// At start: opens the experiment the pointer names, if it hasn't ended
-/// (writing this boot's time base row first if there is none), before the
-/// reactors reconnect: so what they send tagged with its id is stored
-/// without the manager (docs/design.md 7.3). Returns the folder opened.
-pub fn resume_current_experiment(ds: &Datalogger) -> Option<String> {
-    let folder = current_experiment(ds)?;
-    match ds.open_experiment(&folder) {
-        Ok(_) => Some(folder),
-        Err(e) => {
-            tracing::error!("cannot open the current experiment {folder}: {e}");
-            None
-        }
+        Err(e) => Current::Unreadable { folder, error: e.to_string() },
     }
 }

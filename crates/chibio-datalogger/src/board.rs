@@ -213,18 +213,41 @@ impl Lost {
     }
 }
 
+/// Events and history rows of one experiment id that arrived while the
+/// current experiment could not be opened ([`Board::set_not_open`]): only
+/// relayed, never stored. Counted with their boot times (s), so the open
+/// can report them as lost in experiment time.
+#[derive(Clone, Copy, Debug)]
+struct Unopened {
+    count: u64,
+    from: f64,
+    to: f64,
+}
+
+/// A key changed with the open experiment's id and not written yet: the
+/// value and metadata it came with (a later value of the key with another
+/// id or none replaces the live view's, not this), and the change's tick.
+#[derive(Clone, Debug)]
+struct Dirty {
+    tick: u64,
+    value: Option<PlainValue>,
+    meta: Option<Meta>,
+}
+
 /// A device on the board.
 #[derive(Debug, Default)]
 struct Dev {
     conns: BTreeSet<ConnId>,
     state: BTreeMap<String, KeyState>,
-    /// Keys changed with the open experiment's id and not written yet,
-    /// with the change's tick.
-    dirty: BTreeMap<String, u64>,
+    /// Keys changed with the open experiment's id and not written yet.
+    dirty: BTreeMap<String, Dirty>,
     /// The clears applied, the newest stamp per pattern.
     clears: Vec<(ClearPattern, u64)>,
     /// Records lost since the last `records_lost` event.
     lost: Lost,
+    /// Per experiment id (the system's: `None`), the events and history
+    /// rows relayed only while the current experiment could not be opened.
+    unopened: BTreeMap<Option<ExperimentId>, Unopened>,
     next_seq: u64,
     committed_seq: u64,
     uncommitted: Vec<(Row, usize)>,
@@ -330,6 +353,10 @@ pub struct Board {
     /// The experiment time of the last commit (for the datalogger's keys).
     pub last_commit: Option<f64>,
     pub commit_error: Option<String>,
+    /// An experiment is current but could not be opened: why
+    /// (`datalogger/alert/open`). Meanwhile its events and history rows are
+    /// counted as lost ([`Dev::unopened`]).
+    not_open: Option<String>,
 }
 
 /// The device of a sender's connection name (`reactor-<device>/<owner>`,
@@ -369,6 +396,7 @@ impl Board {
             dropped_updates: 0,
             last_commit: None,
             commit_error: None,
+            not_open: None,
         }
     }
 
@@ -467,8 +495,26 @@ impl Board {
     /// Experiment time of a source stamp (µs; 0: `arrival`), `None`
     /// without the current boot's row.
     fn t_exp(&self, stamp_us: u64, arrival: Stamp) -> Option<f64> {
-        let boot = if stamp_us == 0 { arrival.boot_ns as f64 / 1e9 } else { stamp_us as f64 / 1e6 };
+        let boot = boot_s(stamp_us, arrival);
         self.time.map(|t| boot + t.offset)
+    }
+
+    /// An event or history row of `key` tagged `experiment`, stamped
+    /// `stamp_us`, was relayed only: while the current experiment could not
+    /// be opened it is counted, to be reported as lost if the experiment
+    /// it would have been stored in is opened (a reactor's untagged items
+    /// would not have been stored anyway).
+    fn lost_unopened(&mut self, key: &DevKey, experiment: Option<ExperimentId>, stamp_us: u64, arrival: Stamp) {
+        if self.not_open.is_none() || (key.is_some() && experiment.is_none()) {
+            return;
+        }
+        let tag = if key.is_some() { experiment } else { None };
+        let b = boot_s(stamp_us, arrival);
+        let d = self.devs.get_mut(key).expect("on the board");
+        let u = d.unopened.entry(tag).or_insert(Unopened { count: 0, from: b, to: b });
+        u.count += 1;
+        u.from = u.from.min(b);
+        u.to = u.to.max(b);
     }
 
     /// The times of an item of `key` stamped `stamp_us` and tagged
@@ -642,6 +688,8 @@ impl Board {
             if store {
                 self.bytes += b;
                 d.uncommitted.push((row, b));
+            } else {
+                self.lost_unopened(key, e.experiment, stamp, arrival);
             }
         }
         self.relay_records(key, records);
@@ -722,7 +770,7 @@ impl Board {
             }
             if e.experiment.is_some() && e.experiment == open {
                 stored = true;
-                d.dirty.insert(k.clone(), tick);
+                d.dirty.insert(k.clone(), Dirty { tick, value: e.value.clone(), meta: meta.clone() });
             }
             if !hidden {
                 removed.remove(&k);
@@ -820,6 +868,8 @@ impl Board {
             if store {
                 self.bytes += b;
                 d.uncommitted.push((row, b));
+            } else {
+                self.lost_unopened(key, experiment, stamp, arrival);
             }
             for i in items {
                 self.relay(i);
@@ -1014,6 +1064,8 @@ impl Board {
         self.set_own(format!("{}alert/queue_full", keys::DATALOGGER), full);
         let err = self.commit_error.clone().map(PlainValue::String);
         self.set_own(format!("{}alert/commit", keys::DATALOGGER), err);
+        let not_open = self.not_open.clone().map(PlainValue::String);
+        self.set_own(format!("{}alert/open", keys::DATALOGGER), not_open);
         let exp = self.open().map(|f| PlainValue::String(f.to_string()));
         self.set_own(format!("{}experiment", keys::DATALOGGER), exp);
         let lc = self.last_commit.map(PlainValue::Float);
@@ -1033,6 +1085,19 @@ impl Board {
     /// highest `seq` per device.
     pub fn open_experiment(&mut self, folder: &str, id: ExperimentId, last: &BTreeMap<DeviceId, u64>) {
         self.open = Some((folder.to_string(), id));
+        // What arrived while it could not be opened, and would have been
+        // stored, is lost: reported by the next commit's `records_lost`
+        // (in this boot's experiment time; the stamps are of this boot).
+        self.not_open = None;
+        let offset = self.time.map(|t| t.offset);
+        for (k, d) in self.devs.iter_mut() {
+            let tag = if k.is_some() { Some(id) } else { None };
+            if let Some(u) = d.unopened.remove(&tag) {
+                d.lost.add(u.count, offset.map(|o| u.from + o), None);
+                d.lost.add(0, offset.map(|o| u.to + o), None);
+            }
+            d.unopened.clear();
+        }
         let sys = system_device();
         for (device, &seq) in last {
             let key = if *device == sys { None } else { Some(device.clone()) };
@@ -1044,16 +1109,16 @@ impl Board {
         }
         // Nothing sent before belongs to this experiment, but what carries
         // its id: values that arrived before the open (a datalogger whose
-        // open at its start failed, opened again by the manager once the
-        // owners had sent their full states) are stored with the next
-        // commit, else a value that does not change again would never be.
+        // open at its start failed, opened by its retry once the owners had
+        // sent their full states) are stored with the next commit, else a
+        // value that does not change again would never be.
         self.tick += 1;
         let tick = self.tick;
         for d in self.devs.values_mut() {
             d.dirty.clear();
             for (k, st) in &d.state {
                 if st.experiment == Some(id) {
-                    d.dirty.insert(k.clone(), tick);
+                    d.dirty.insert(k.clone(), Dirty { tick, value: st.value.clone(), meta: st.meta.clone() });
                 }
             }
             d.commit_mark = None;
@@ -1068,9 +1133,25 @@ impl Board {
         self.anchor = None;
         for d in self.devs.values_mut() {
             d.lost = Lost::default();
+            d.unopened.clear();
             d.dirty.clear();
             d.state.retain(|_, s| !s.cleared);
         }
+    }
+
+    /// Why the current experiment (the supervisor's pointer names one) is
+    /// not open (`None`: it is open, or none is current). While set, its
+    /// events and history rows that arrive are counted
+    /// ([`lost_unopened`](Self::lost_unopened)); set to `None` without an
+    /// open, the count goes. Shown as `datalogger/alert/open`
+    /// ([`publish_own`](Self::publish_own)). Returns the reason before.
+    pub fn set_not_open(&mut self, why: Option<String>) -> Option<String> {
+        if why.is_none() {
+            for d in self.devs.values_mut() {
+                d.unopened.clear();
+            }
+        }
+        std::mem::replace(&mut self.not_open, why)
     }
 
     // ---- commits ---------------------------------------------------------------
@@ -1087,10 +1168,10 @@ impl Board {
             let device = key.clone().unwrap_or_else(system_device);
             let mut w = DeviceWrite { device, upserts: Vec::new(), rows, commit: None };
             if key.is_some() {
-                for k in d.dirty.keys() {
-                    if let Some(s) = d.state.get(k) {
-                        w.upserts.push((k.clone(), s.value.clone(), s.meta.clone()));
-                    }
+                // What came with the open experiment's id, not what came
+                // last (a value without it may have replaced it since).
+                for (k, x) in &d.dirty {
+                    w.upserts.push((k.clone(), x.value.clone(), x.meta.clone()));
                 }
                 if d.commit_mark != d.commit_written {
                     w.commit = d.commit_mark.clone();
@@ -1100,7 +1181,8 @@ impl Board {
                 continue;
             }
             writes.push(w);
-            marks.push((key.clone(), top, d.dirty.clone(), d.commit_mark.clone()));
+            let ticks = d.dirty.iter().map(|(k, x)| (k.clone(), x.tick)).collect();
+            marks.push((key.clone(), top, ticks, d.commit_mark.clone()));
         }
         Plan { ticket, sync: self.sync_upto > self.done, writes, marks, anchor: self.anchor }
     }
@@ -1122,7 +1204,7 @@ impl Board {
                 d.committed_seq = d.committed_seq.max(top);
             }
             for (k, t) in dirty {
-                if d.dirty.get(k) == Some(t) {
+                if d.dirty.get(k).is_some_and(|x| x.tick == *t) {
                     d.dirty.remove(k);
                 }
             }
@@ -1360,6 +1442,11 @@ impl Board {
     pub fn device_time(&self, device: &DevKey) -> Option<f64> {
         self.devs.get(device).and_then(|d| d.t_max)
     }
+}
+
+/// Boot time (s) of a source stamp (µs; 0: `arrival`).
+fn boot_s(stamp_us: u64, arrival: Stamp) -> f64 {
+    if stamp_us == 0 { arrival.boot_ns as f64 / 1e9 } else { stamp_us as f64 / 1e6 }
 }
 
 fn as_str(v: &PlainValue) -> Option<&str> {

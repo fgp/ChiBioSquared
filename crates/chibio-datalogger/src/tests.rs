@@ -628,6 +628,121 @@ fn values_of_the_experiment_read_before_its_open_are_stored() {
     assert_eq!(st["script/s/n"], PlainValue::Int(2));
 }
 
+/// A key changed with the open experiment's id and sent again without it
+/// before the commit (a restarted reactor process's idle values, the
+/// untagged status after a `stop`) is stored with the value and metadata
+/// that carried the id; the live view has the newest (review 2, finding 2).
+#[test]
+fn a_changed_key_is_stored_with_the_value_that_carried_the_id() {
+    let rig = Rig::new();
+    let a = connect(&rig, 10, DEV, "adapters");
+    a.set("var/hw.heat", 0.7).plain("status/x", 1i64).checkpoint();
+    a.end();
+    let b = connect(&rig, 11, DEV, "adapters");
+    b.tagged(None).set("var/hw.heat", 0.0).plain("status/x", 0i64).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let st = rig.stored(DEV);
+    assert_eq!(st["var/hw.heat"], PlainValue::Float(0.7), "{st:?}");
+    assert_eq!(st["status/x"], PlainValue::Int(1), "{st:?}");
+    assert_eq!(rig.live(DEV)["var/hw.heat"], Some(PlainValue::Float(0.0)), "the live view has the newest");
+    // A later value with the id is stored again.
+    b.tagged(Some(rig.id)).set("var/hw.heat", 0.2).checkpoint();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/hw.heat"], PlainValue::Float(0.2));
+}
+
+/// The supervisor's pointer naming the rig's experiment.
+fn set_pointer(rig: &Rig) {
+    let pointer = serve::current_pointer(&rig.ds.config().data_root);
+    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    let p = chibio_api::data::CurrentExperimentFile {
+        schema: chibio_api::data::SCHEMA_VERSION,
+        folder: rig.folder.clone(),
+        set_at: rig.clock.wall(),
+    };
+    std::fs::write(&pointer, serde_json::to_string(&p).unwrap()).unwrap();
+}
+
+/// `datalogger/alert/open` (null: none).
+fn open_alert(ds: &Datalogger) -> Option<PlainValue> {
+    ds.inspect(|b| b.state_of(&None)).get("datalogger/alert/open").cloned().flatten()
+}
+
+/// A restarted datalogger that cannot open the current experiment (the
+/// database locked) tries again on its own. Meanwhile
+/// `datalogger/alert/open` says why, and what would have been stored is
+/// relayed only and counted: once open, a `records_lost` event marks it,
+/// and the state catches up (review 2, finding 1).
+#[test]
+fn a_current_experiment_that_cannot_be_opened_is_retried_alerted_and_its_gap_marked() {
+    let mut rig = Rig::new();
+    set_pointer(&rig);
+    let a = connect(&rig, 10, DEV, "adapters");
+    a.set("var/hw.t", 1.0).checkpoint();
+    rig.ds.commit_now().unwrap();
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    {
+        let _b = Blocker::new(&rig);
+        assert_eq!(rig.ds.open_current(), None);
+        let al = open_alert(&rig.ds);
+        assert!(matches!(&al, Some(PlainValue::String(s)) if s.contains(&rig.folder) && s.contains("not open")), "{al:?}");
+        let a = connect(&rig, 11, DEV, "adapters");
+        let o = connect(&rig, 12, DEV2, "adapters");
+        rig.clock.advance(Duration::from_secs(1));
+        // An event and a history row of the experiment, and an untagged
+        // event (never stored anyway).
+        a.set("var/hw.t", 2.0).event("e1").checkpoint();
+        o.event("idle");
+        rig.clock.advance(Duration::from_secs(1));
+        a.event("e2").checkpoint();
+        assert!(rig.ds.inspect(|b| b.open().is_none()));
+    }
+    // The committer's retry, every OPEN_RETRY while nothing is open.
+    rig.ds.spawn_committer().unwrap();
+    while rig.clock.participant_count() == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.clock.advance(Duration::ZERO);
+    rig.clock.advance(OPEN_RETRY);
+    assert_eq!(rig.ds.inspect(|b| b.open().map(str::to_string)), Some(rig.folder.clone()));
+    assert_eq!(open_alert(&rig.ds), None, "cleared by the open");
+    rig.ds.shutdown_committer();
+    rig.ds.commit_now().unwrap();
+    assert_eq!(rig.stored(DEV)["var/hw.t"], PlainValue::Float(2.0), "the state catches up");
+    assert!(!rig.events(DEV).iter().any(|e| e.1 == "e1" || e.1 == "e2"));
+    // The unclean stop's event (count unknown), and the one for the gap.
+    let lost = rig.lost(DEV);
+    let gap: Vec<&RecordsLostData> = lost.iter().filter(|l| l.count.is_some()).collect();
+    assert_eq!(gap.len(), 1, "{lost:?}");
+    assert_eq!(gap[0].count, Some(3), "two events and a history row: {lost:?}");
+    let (from, to) = (gap[0].from.unwrap(), gap[0].to.unwrap());
+    assert!((to - from - 1.0).abs() < 1e-6, "{lost:?}");
+    assert!(rig.lost(DEV2).iter().all(|l| l.count.is_none()), "nothing of DEV2 would have been stored");
+}
+
+/// A pointer that names no experiment any more clears the alert without
+/// an open; an ended experiment is not opened.
+#[test]
+fn no_current_experiment_clears_the_open_alert() {
+    let mut rig = Rig::new();
+    set_pointer(&rig);
+    let cfg = rig.ds.config().clone();
+    rig.ds = Datalogger::new(rig.clock.clone(), cfg);
+    {
+        let _b = Blocker::new(&rig);
+        assert_eq!(rig.ds.open_current(), None);
+    }
+    assert!(open_alert(&rig.ds).is_some());
+    std::fs::remove_file(serve::current_pointer(&rig.ds.config().data_root)).unwrap();
+    assert_eq!(rig.ds.open_current(), None);
+    assert_eq!(open_alert(&rig.ds), None);
+    set_pointer(&rig);
+    ManagerDb::open(&rig.ds.config().db_path(&rig.folder)).unwrap().end(rig.clock.wall()).unwrap();
+    assert_eq!(rig.ds.open_current(), None);
+    assert_eq!(open_alert(&rig.ds), None);
+}
+
 /// `datalogger/dropped_updates`: the sum of the checkpoints' `dropped`
 /// since the datalogger's start, in memory (docs/datasink.md 5.4).
 #[test]
@@ -1164,8 +1279,8 @@ fn a_full_queue_drops_and_counts_and_never_stops_reading() {
 
 /// A new experiment with the same reactor processes: what they send tagged
 /// with the old experiment's id is not stored in the new one; the values
-/// tagged with the new id (the reactor re-tags its values at `run`) are,
-/// each owner's first row with every one of them. The new experiment's
+/// tagged with the new id (the reactor re-tags its values at a first
+/// start's `run`) are, each owner's first row with every one of them. The new experiment's
 /// first time base row is the datalogger's, at its creation.
 #[test]
 fn a_new_experiment_stores_only_its_own_items() {

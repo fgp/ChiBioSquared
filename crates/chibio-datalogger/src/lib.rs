@@ -82,6 +82,10 @@ pub const STOP_WAIT: Duration = Duration::from_secs(30);
 pub const SHUTDOWN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval of the `PASSIVE` WAL checkpoint after a periodic commit.
 pub const DEFAULT_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// How often the datalogger tries again to open the current experiment
+/// (the supervisor's pointer names it) while it cannot
+/// ([`Datalogger::open_current`]).
+pub const OPEN_RETRY: Duration = Duration::from_secs(5);
 /// The longest a subscription's start may take (it runs on the
 /// datalogger's `cq-dispatch-ext`); a subscriber that takes longer is
 /// dropped and listens again.
@@ -477,6 +481,40 @@ impl Datalogger {
         Ok(())
     }
 
+    /// Opens the experiment the supervisor's current-experiment pointer
+    /// names, if it hasn't ended (writing this boot's time base row first
+    /// if there is none): at the start, before the reactors reconnect, so
+    /// what they send tagged with its id is stored without the manager
+    /// (docs/design.md 7.3); then by the committer every [`OPEN_RETRY`]
+    /// while nothing is open. While the pointer names an experiment that
+    /// cannot be opened, `datalogger/alert/open` says why, and the events
+    /// and history rows that would have been stored are counted: the open
+    /// reports them as lost (`records_lost`). Returns the folder opened.
+    pub fn open_current(&self) -> Option<String> {
+        let why = match serve::current_experiment(self) {
+            serve::Current::None => None,
+            serve::Current::Unreadable { folder, error } => Some(format!("experiment {folder} not open: {error}")),
+            serve::Current::Folder(folder) => match self.open_experiment(&folder) {
+                // (The open cleared the alert.)
+                Ok(_) => return Some(folder),
+                // Opened meanwhile by the manager's call: not ours to judge.
+                Err(DataloggerError::OtherOpen { .. }) => return None,
+                Err(e) => Some(format!("experiment {folder} not open: {e}")),
+            },
+        };
+        self.with_board(|b| {
+            let before = b.set_not_open(why.clone());
+            if before != why {
+                match &why {
+                    Some(w) => tracing::error!("{w}; again in {OPEN_RETRY:?}"),
+                    None => tracing::info!("no current experiment to open any more"),
+                }
+            }
+            b.publish_own();
+        });
+        None
+    }
+
     // ---- the committer ------------------------------------------------------------
 
     /// One commit of everything (as the committer does).
@@ -539,8 +577,10 @@ impl Datalogger {
     /// Starts the committer thread: a commit every `commit_interval` and
     /// whenever one is wanted (a failed one is not tried again); a
     /// `PASSIVE` WAL checkpoint after a periodic commit every
-    /// `wal_checkpoint_interval`. Registers as a participant of a virtual
-    /// clock.
+    /// `wal_checkpoint_interval`; while no experiment is open, every
+    /// [`OPEN_RETRY`] the open of the current one
+    /// ([`open_current`](Self::open_current)). Registers as a participant
+    /// of a virtual clock.
     pub fn spawn_committer(self: &Arc<Self>) -> std::io::Result<()> {
         let me = Arc::clone(self);
         let h = std::thread::Builder::new().name("ds-committer".into()).spawn(move || me.committer_loop())?;
@@ -553,18 +593,26 @@ impl Datalogger {
         let interval = self.config.commit_interval;
         let mut next = self.clock.now() + interval;
         let mut next_wal = self.clock.now() + self.config.wal_checkpoint_interval;
+        let mut next_open = self.clock.now() + OPEN_RETRY;
         // The WAL alert is up (it is logged once, and again after a
         // recovery).
         let mut wal_over = false;
         loop {
             if !self.wake.is_raised() {
-                self.clock.wait_until(Some(next), Some(&self.wake));
+                self.clock.wait_until(Some(next.min(next_open)), Some(&self.wake));
             }
             self.wake.take();
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
             let now = self.clock.now();
+            if now >= next_open {
+                next_open = now + OPEN_RETRY;
+                let idle = lock(&self.writer).is_none();
+                if idle {
+                    self.open_current();
+                }
+            }
             let mut periodic = false;
             if now >= next {
                 lock(&self.board).request_commit();

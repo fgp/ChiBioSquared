@@ -6,7 +6,8 @@
 //! `<socket-dir>/datalogger.lock` (with its pid) for its whole life.
 //!
 //! At start it opens the experiment the supervisor's current-experiment
-//! pointer names, if that hasn't ended. On SIGTERM, SIGINT or the end of
+//! pointer names, if that hasn't ended; while that fails it tries again
+//! every 5 s (`datalogger/alert/open` says why). On SIGTERM, SIGINT or the end of
 //! its parent pipe (`--parent-pipe`) it runs the stop sequence of design.md
 //! 7.7: it commits what it holds, writes what still arrives until every
 //! reactor's connection has ended (at most 30 s), writes the clean-stop
@@ -126,7 +127,8 @@ fn run(args: &Args) -> Result<(), String> {
 
     let cfg = DataloggerConfig { commit_interval: args.commit_interval, ..DataloggerConfig::new(&args.data_root) };
     let ds = Datalogger::new(SystemClock::shared(), cfg);
-    match serve::resume_current_experiment(&ds) {
+    // (If it can't be opened, the committer tries again, `OPEN_RETRY`.)
+    match ds.open_current() {
         Some(folder) => tracing::info!("current experiment {folder} open"),
         None => tracing::info!("no current experiment open"),
     }
