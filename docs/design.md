@@ -2360,14 +2360,18 @@ at once:
 1. `stop` (a failing one gets `restart_reactor`; a member that is absent
    or cannot be reached is not waited for: once the experiment is closed
    nothing it sends is stored). `stop` answers its **stop report**: the
-   `hw.*` values the stop changed (the outputs it released), tagged with
-   the run's experiment id, which the reactor's adapters thread sends
-   after `stop` returned, after its current HAL step and with its next
-   checkpoint (at most once a second, 6.10). A value the stop did not
-   change is not in it, so the report names only values certain to come.
+   `hw.*` variables the stop changed (the outputs it released), each with
+   its value and full metadata as the release wrote them (owner none),
+   tagged with the run's experiment id, which the reactor's adapters
+   thread sends after `stop` returned, after its current HAL step and
+   with its next checkpoint (at most once a second, 6.10). A released
+   output is in it even when its value was at its default already (its
+   owner changed); a variable the stop did not touch is not, so the
+   report names only entries certain to come.
 2. The manager watches its live view of the device until it shows each
-   of them (the same value with the same experiment id: applied by the
-   datalogger at a checkpoint, so committed by the next flush), at most
+   of them exactly (the same value, metadata and experiment id, as the
+   sink compares them: applied by the datalogger at a checkpoint, so
+   committed by the next flush), at most
    `STOP_REPORT_WAIT` (5 s); after that a warning in its log, and the end
    goes on: those values may then miss the experiment (shown, not
    stored). The reactor's stop itself waits for nothing.

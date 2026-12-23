@@ -981,8 +981,8 @@ impl Lifecycle {
         self.supervisor(m::NAME, m::ID, &m::Request { device: device.clone() }, m::DEADLINE).await
     }
 
-    /// Waits until the live view shows every value of `report` (the same
-    /// value with the same experiment id: applied by the datalogger at a
+    /// Waits until the live view shows every entry of `report` exactly (the
+    /// same value, metadata and experiment id: applied by the datalogger at a
     /// checkpoint, so stored by the end's `flush`), at most
     /// `stop_report_wait`; then a warning. Only values certain to come
     /// (design.md 7.10).
@@ -993,7 +993,12 @@ impl Lifecycle {
         let shown = || {
             let Ok(state) = self.live.state(Some(device), keys::VAR) else { return false };
             let by_key: BTreeMap<&str, &Entry> = state.iter().map(|e| (e.key.as_str(), e)).collect();
-            report.pending.iter().all(|p| by_key.get(p.key.as_str()).is_some_and(|e| e.value == p.value && e.experiment == p.experiment))
+            // Exactly the reported entry: value, metadata (the release's
+            // owner change) and id, as the sink's `same`.
+            report
+                .pending
+                .iter()
+                .all(|p| by_key.get(p.key.as_str()).is_some_and(|e| e.value == p.value && e.meta == p.meta && e.experiment == p.experiment))
         };
         let until = tokio::time::Instant::now() + self.timing.stop_report_wait;
         while !shown() {

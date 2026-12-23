@@ -252,6 +252,10 @@ fn stop_shows_and_stores_the_released_outputs() {
             assert_eq!(pending.get(k), Some(&(Some(PlainValue::Float(0.0)), Some(rig.exp_id))), "{k} in {pending:?}");
         }
         assert!(!pending.contains_key("var/hw.pump1.dir"), "unchanged: not in the report: {pending:?}");
+        // With the release's metadata: owner none (review 2, finding 4).
+        for e in &report.pending {
+            assert!(e.meta.as_ref().is_some_and(|m| m.owner == Some(chibio_api::vars::Owner::None)), "{e:?}");
+        }
         rig.run_for(5.0);
         assert_eq!(rig.sim.output_level(Slot::M0, chibio_api::ids::Output::Heat).unwrap(), 0.0);
         let (live, st) = (live_state(&rig), db_state(&rig));

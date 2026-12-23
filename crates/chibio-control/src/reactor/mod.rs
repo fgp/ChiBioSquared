@@ -1032,12 +1032,15 @@ impl Inner {
         Ok(report)
     }
 
-    /// The `hw.*` values written since `since` in the experiment the
+    /// The `hw.*` variables written since `since` in the experiment the
     /// reactor still runs (the outputs `stop` released): the adapters thread
-    /// sends them after `stop` returns. Values only (no metadata, no
-    /// `meta.record` keys). A value that did not change keeps its older
-    /// stamp and is left out; one the sink skips (the datalogger has it
-    /// already) is in the live view already.
+    /// sends them after `stop` returns. Each with its value and its full
+    /// metadata as the release wrote them (the owner is none now), no
+    /// `meta.record` keys. A released output is in it even if its value
+    /// did not change (the release changed its owner, and stamped it); a
+    /// variable the stop did not touch keeps its older stamp and is left
+    /// out. One the sink skips (the datalogger has it already, the same
+    /// value, metadata and id) is in the live view already.
     fn stop_report(&self, since: u64) -> StopReport {
         let Some(exp) = self.store.experiment() else { return StopReport::default() };
         let mut pending = Vec::new();
@@ -1047,7 +1050,7 @@ impl Inner {
             }
             let mut out = Vec::new();
             crate::runtime::var_entries(&v, &mut out);
-            pending.extend(out.into_iter().filter(|e| keys::var_name(&e.key).is_some()).map(|e| Entry { meta: None, ..e }));
+            pending.extend(out.into_iter().filter(|e| keys::var_name(&e.key).is_some()));
         }
         StopReport { pending }
     }
