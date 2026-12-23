@@ -30,7 +30,8 @@
 //! * the manager's live view agrees with the datalogger's, the stored state
 //!   with both (the user's value, every live variable stored, the values
 //!   that did not change around a flush stored as they are live); every
-//!   variable of a member carries the experiment's id; the stirrer's level
+//!   variable of a member carries the experiment's id (a `var/hw.*` one
+//!   written before a resume none); the stirrer's level
 //!   in the live view is the HAL's;
 //! * no item of another experiment arrives at the datalogger during a run
 //!   (its foreign-id warning); at the ends they are counted;
@@ -874,7 +875,10 @@ impl Stress {
     }
 
     /// Every key of a member carries the experiment's id (in the
-    /// manager's live view); its stirrer's level in the live view is the
+    /// manager's live view), but a `var/hw.*` key may carry none: a
+    /// resume re-tags nothing, so what a restarted process wrote before
+    /// it (`hw.id`, `hw.slot`, a sensor not measured since) keeps no id
+    /// (design.md 6.10). Its stirrer's level in the live view is the
     /// HAL's (the od cycle and the monitor change it: until they agree).
     fn check_ids_and_outputs(&mut self, e: &Exp, what: &str) {
         let hal = self.st.hal();
@@ -888,7 +892,7 @@ impl Stress {
                 };
                 let foreign: Vec<String> = entries
                     .iter()
-                    .filter(|x| x.experiment != Some(e.id))
+                    .filter(|x| x.experiment != Some(e.id) && !(x.experiment.is_none() && x.key.starts_with("var/hw.")))
                     .map(|x| format!("{} {:?}", x.key, x.experiment))
                     .collect();
                 let live = entries.iter().find(|x| x.key == "var/hw.stir.level").and_then(|x| x.value.clone());

@@ -264,8 +264,9 @@ fn stop_shows_and_stores_the_released_outputs() {
 }
 
 /// A restarted reactor process stores nothing before its resume (it is
-/// idle: its values carry no experiment), though it is shown; the resume
-/// tags its state with the experiment again, and storing goes on.
+/// idle: its values carry no experiment), though it is shown; what the
+/// resume restores and what is written from then on carries the
+/// experiment's id, and storing goes on.
 #[test]
 fn a_restarted_process_stores_nothing_before_its_resume() {
     let rig = Rig::new();
@@ -285,6 +286,69 @@ fn a_restarted_process_stores_nothing_before_its_resume() {
     let after = db_state(&rig);
     assert_eq!(num(&after, "var/hw.heater.duty"), Some(0.4));
     assert_ne!(after.get("status/hal_state"), None);
+    rig.crash(c);
+}
+
+/// The `var/hw.*` keys of a state.
+fn hw_of(m: &BTreeMap<String, PlainValue>) -> BTreeMap<String, PlainValue> {
+    m.iter().filter(|(k, _)| k.starts_with("var/hw.")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// A resume whose `run` fails after the join (here: a thread that cannot
+/// be spawned) leaves the stored `hw.*` state alone: a resume re-tags
+/// nothing, so the new process's idle values (outputs at their defaults)
+/// stay untagged and are only shown (review 2, finding 3).
+#[test]
+fn a_failed_resume_leaves_the_stored_hw_state_alone() {
+    let rig = Rig::new();
+    let c = rig.reactor();
+    rig.start(&c, &[("hs", HEATSTIR)]);
+    rig.run_for(35.0);
+    rig.crash(c);
+    let before = hw_of(&db_state(&rig));
+    assert_eq!(num(&before, "var/hw.heater.duty"), Some(0.4));
+    let c = rig.reactor();
+    rig.run_for(3.0);
+    // The manager's resume, its `run` failing.
+    let mut state = db_state(&rig);
+    state.retain(|k, _| !k.starts_with("status/"));
+    let scripts = rig.run_scripts.lock().unwrap().values().cloned().collect();
+    let (time_offset_s, segment) = boot_time(&rig.exp);
+    let generation = random_generation();
+    ReactorControl::join(&*c, JoinRequest { experiment: rig.exp.clone(), generation, scripts, time_offset_s, segment }).unwrap();
+    let entries = state.into_iter().map(|(k, v)| Entry::set(k, v)).collect();
+    let chunks = chibio_cq::batch::resume_chunks(&rig.exp.folder, generation, entries, usize::MAX).unwrap();
+    let n = chunks.len() as u32;
+    assert!(n > 0);
+    for ch in chunks {
+        ReactorControl::resume(&*c, ch).unwrap();
+    }
+    *c.host().fail_spawn.lock().unwrap() = Some(0);
+    let r = ReactorControl::run(&*c, RunRequest { experiment: rig.exp.folder.clone(), generation, chunks: n, experiment_id: rig.exp_id });
+    assert!(r.is_err(), "{r:?}");
+    rig.run_for(5.0);
+    assert_eq!(num(&live_state(&rig), "var/hw.heater.duty"), Some(0.0), "the new process's value is shown");
+    assert_eq!(hw_of(&db_state(&rig)), before, "nothing of the idle process stored");
+    rig.crash(c);
+}
+
+/// A first join stores the device's full `hw.*` state: at its `run` every
+/// variable the reactor holds is re-tagged with the experiment, also those
+/// that never change (`hw.id`, `hw.slot`, the calibration).
+#[test]
+fn a_first_join_stores_the_full_hw_state() {
+    let rig = Rig::new();
+    let c = rig.reactor();
+    rig.run_for(3.0);
+    assert!(db_state(&rig).is_empty());
+    let live = hw_of(&live_state(&rig));
+    assert!(live.contains_key("var/hw.id") && live.contains_key("var/hw.slot"), "{:?}", live.keys().collect::<Vec<_>>());
+    rig.join_and_run(&c, rig.scripts(&[("probe", PROBE)]), &[]);
+    rig.run_for(3.0);
+    let st = hw_of(&db_state(&rig));
+    let missing: Vec<&String> = live.keys().filter(|k| !st.contains_key(*k)).collect();
+    assert!(missing.is_empty(), "not stored: {missing:?}");
+    assert!(st.keys().any(|k| persisted_hw(&c, k)), "{:?}", st.keys().collect::<Vec<_>>());
     rig.crash(c);
 }
 

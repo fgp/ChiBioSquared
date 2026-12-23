@@ -126,8 +126,8 @@ struct Slot {
 struct Inner {
     vars: BTreeMap<VarName, Slot>,
     version: u64,
-    /// The experiment the reactor runs ([`Store::set_experiment`]): every
-    /// change is tagged with it.
+    /// The experiment the reactor runs ([`Store::set_experiment`],
+    /// [`Store::join_experiment`]): every change is tagged with it.
     experiment: Option<ExperimentId>,
 }
 
@@ -268,21 +268,27 @@ impl Store {
     }
 
     /// From now on every change is tagged with experiment `id` (`None`:
-    /// outside any experiment; design.md 6.10). Entering an experiment
-    /// (`Some`) re-tags every variable with it, so that what the reactor
-    /// brings into the run (the device's identity and calibration, values
-    /// set before) belongs to it; leaving it re-tags nothing. Wakes no
-    /// owner: the caller does.
+    /// outside any experiment; design.md 6.10). Re-tags nothing: a resume
+    /// and the leaving of an experiment. Wakes no owner: the caller does.
     pub fn set_experiment(&self, id: Option<ExperimentId>) {
         let mut g = self.lock();
         if g.experiment == id {
             return;
         }
         g.experiment = id;
-        if id.is_some() {
-            for s in g.vars.values_mut() {
-                s.experiment = id;
-            }
+        g.version = chibio_api::stream::next_version();
+    }
+
+    /// A first join: from now on every change is tagged with experiment
+    /// `id`, and every variable is re-tagged with it, so that what the
+    /// reactor brings into the run (the device's identity and calibration,
+    /// values set before) belongs to it (design.md 6.10). Wakes no owner:
+    /// the caller does.
+    pub fn join_experiment(&self, id: ExperimentId) {
+        let mut g = self.lock();
+        g.experiment = Some(id);
+        for s in g.vars.values_mut() {
+            s.experiment = Some(id);
         }
         g.version = chibio_api::stream::next_version();
     }

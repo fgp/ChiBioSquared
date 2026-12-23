@@ -286,7 +286,7 @@ pub struct ScriptHost {
     live: LiveSlots,
     /// Tests: fail the n-th (0-based) thread spawn of the next `start`.
     #[cfg(test)]
-    pub(super) fail_spawn: Mutex<Option<usize>>,
+    pub(crate) fail_spawn: Mutex<Option<usize>>,
 }
 
 impl ScriptHost {

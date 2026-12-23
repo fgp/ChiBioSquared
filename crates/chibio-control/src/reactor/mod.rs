@@ -956,9 +956,17 @@ impl Inner {
         };
         *lock(&self.time) = Some(time.clone());
         let t_exp = time.t_exp(&*self.clock);
-        // From now on every change and event belongs to the experiment, and
-        // so does every variable the reactor brings into it (design.md 6.10).
-        self.store.set_experiment(Some(req.experiment_id));
+        // From now on every change and event belongs to the experiment. At
+        // a first start so does every variable the reactor brings into it
+        // (design.md 6.10); a resume re-tags nothing: what it restores is
+        // written with the id, the rest is stored from the first start (or
+        // written again: the next measurement), and a resume that fails
+        // leaves no idle value tagged to overwrite the stored state.
+        if first {
+            self.store.join_experiment(req.experiment_id);
+        } else {
+            self.store.set_experiment(Some(req.experiment_id));
+        }
         // Paused until the run is set up: no handler runs before.
         if let Err(e) = self.host.start(StartOptions { t_exp, restore, paused: true }) {
             *lock(&self.time) = None;
