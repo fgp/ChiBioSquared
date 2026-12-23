@@ -39,6 +39,11 @@ impl<B: Backend> Inner<B> {
                 // Clear before computing the deadline: a wake raised after
                 // this point is seen by the wait below.
                 self.wake.take();
+                // The wake just taken may have been the shutdown's: it
+                // raises `stop` before `wake`, so check it here.
+                if self.stop.is_raised() {
+                    return;
+                }
                 let target = self.next_timer().map_or(next, |t| t.min(next));
                 if target > self.now()
                     && {
