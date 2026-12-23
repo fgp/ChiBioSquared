@@ -166,12 +166,16 @@ fn tick(info) { state.n += 1; probe2.n = state.n; }
 /// every 5 s (2 s, level 0.10-0.19: the request's number mod 10 in its
 /// level), a pump 3 run every 120 s (0.5-1.4 s, the number mod 10 in its
 /// duration: on the device the tubing is not connected, so at most 2 s).
-/// `pulser.n` / `pulser.p` are recorded at each request: the test matches
+/// `pulser.req` / `pulser.preq` are recorded at each request: its number
+/// and its experiment time (`n * 1e5 + now()`: a history row lost and its
+/// value sent again later keeps the request's own time); the test matches
 /// the HAL's completions to them (a start never later than its deadline).
 const PULSER: &str = r#"
 own(["led_d", "pump3"]);
 declare_variable("n", #{ defaultvalue: 0, record: true });
 declare_variable("p", #{ defaultvalue: 0, record: true });
+declare_variable("req", #{ defaultvalue: 0.0, record: true });
+declare_variable("preq", #{ defaultvalue: 0.0, record: true });
 declare_variable("done", #{ defaultvalue: 0, record: true });
 declare_event("lit");
 declare_event("pumped");
@@ -184,10 +188,12 @@ state.d = 0;
 fn tick(info) {
     state.n += 1;
     pulser.n = state.n;
+    pulser.req = state.n * 100000.0 + now();
     pulse("led_d", 0.10 + 0.01 * (state.n % 10), 2.0, #{ done: "lit" });
     if state.n % 24 == 0 {
         state.p += 1;
         pulser.p = state.p;
+        pulser.preq = state.p * 100000.0 + now();
         pump_run("pump3", 0.5 + 0.1 * (state.p % 10), #{ done: "pumped" });
     }
 }
@@ -758,8 +764,8 @@ fn pulser_code(r: &Ran) -> Option<(&'static str, i64)> {
     use chibio_api::hal::TimedAction;
     use chibio_api::ids::{Led, Output};
     match &r.action {
-        TimedAction::Pulse { output: Output::Led(Led::D), level } => Some(("pulser.n", ((level - 0.10) / 0.01).round() as i64)),
-        TimedAction::Pump { .. } => Some(("pulser.p", ((r.requested.as_secs_f64() - 0.5) / 0.1).round() as i64)),
+        TimedAction::Pulse { output: Output::Led(Led::D), level } => Some(("pulser.req", ((level - 0.10) / 0.01).round() as i64)),
+        TimedAction::Pump { .. } => Some(("pulser.preq", ((r.requested.as_secs_f64() - 0.5) / 0.1).round() as i64)),
         _ => None,
     }
 }
@@ -2204,28 +2210,39 @@ impl Stress {
 
     /// The pulser's timed actions the HAL ran in this experiment started at
     /// most [`ACTION_START_LIMIT_MS`] after their request (a start past its
-    /// deadline is never made, design.md 6.5). A completion is matched to
-    /// the newest request record with its number (mod 10) before its start;
-    /// it is judged only if the records from that request to the first
-    /// after the start count up by one (none lost, no restart between).
+    /// deadline is never made, design.md 6.5). The requests are the values
+    /// of `pulser.req` / `pulser.preq` (number and time, in real time by
+    /// their row's time base); a completion is matched to the newest
+    /// request with its number (mod 10) before its start; it is judged
+    /// only if the requests from that one to the first after the start
+    /// count up by one (none lost, no restart between).
     fn check_starts(&mut self, e: &Exp, d: &DeviceId, recs: &[Record]) {
         let samples = |name: &str| -> Vec<(i64, i64)> {
-            recs.iter()
+            let mut v: Vec<(i64, i64)> = recs
+                .iter()
                 .filter_map(|r| match &r.body {
                     RecordBody::Sample { values } => match values.get(name) {
-                        Some(Value::Int(n)) => Some((*n, r.t_real.map_or(0, |t| t.0))),
+                        Some(Value::Float(x)) if *x >= 100000.0 => {
+                            let n = (x / 100000.0).floor();
+                            let t = x - n * 100000.0;
+                            let real = r.t_real?.0 as f64 - (r.t_exp - t) * 1000.0;
+                            Some((n as i64, real.round() as i64))
+                        }
                         _ => None,
                     },
                     _ => None,
                 })
-                .collect()
+                .collect();
+            v.sort_by_key(|&(n, t)| (t, n));
+            v.dedup();
+            v
         };
-        let (pn, pp) = (samples("pulser.n"), samples("pulser.p"));
+        let (pn, pp) = (samples("pulser.req"), samples("pulser.preq"));
         let Some(&(_, first)) = pn.first() else { return };
         let ran: Vec<Ran> = self.actions.ran.lock().unwrap().get(d).cloned().unwrap_or_default();
         for r in ran.iter().filter(|r| r.start_ms >= first && r.start_ms <= wall_ms()) {
             let Some((name, k)) = pulser_code(r) else { continue };
-            let s = if name == "pulser.n" { &pn } else { &pp };
+            let s = if name == "pulser.req" { &pn } else { &pp };
             let Some(c) = s.iter().rposition(|(n, t)| n.rem_euclid(10) == k && *t <= r.start_ms + 500) else {
                 self.log.starts_unjudged += 1;
                 continue;
