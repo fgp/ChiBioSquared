@@ -131,11 +131,6 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
   out (progress) also starts anew at 32 ms; only a retry that sends nothing doubles. Only one
   timer is pending at a time; a back-off timer ends a block, never the wait for a reconnect.
 * **Disconnected** (peer gone, connect failed): wait 1 s, then try to connect once per second.
-  Except for an owner that nobody wakes (a lane: no waker, no hang-up watch): it finds a dead
-  connection only at its next call, mostly long after the datalogger came back, and connects at
-  once (once; the wait if that fails). Otherwise what a lane reports at `stop` (the clear, the
-  `script_deactivated {by: experiment_end}` events) would go a second later, after the end's
-  `flush`(sync) and the close: relayed, not stored.
   After a connect: the hello, **every key it holds** (the shadow overlaid with the pending
   changes: the sink keeps the newest value of each changed key anyway, to coalesce and to retry,
   so together they are the owner's current state; no full-state callback), then the queued

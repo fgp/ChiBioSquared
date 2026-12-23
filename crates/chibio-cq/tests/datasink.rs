@@ -571,55 +571,6 @@ fn timers_are_one_shot_at_most_one_and_ignored_after_close() {
     assert!(lg.try_accept().is_none(), "a closed sink connected");
 }
 
-/// An owner nobody wakes (a lane) finds its connection dead only at its
-/// next call, mostly after the datalogger came back: it connects at once,
-/// so what it reports goes before the calls after it (the end's flush).
-/// With the datalogger still down: the retry timer, as usual.
-#[test]
-fn an_unwatched_sink_reconnects_at_once_when_it_finds_its_connection_dead() {
-    let lg = FakeLogger::new();
-    let lp = FakeLoop::new();
-    let rc = Reconnects::new();
-    let s = DataSink::new(opts(&lg, "lifecycle", &rc), lp.schedule());
-    s.report(vec![e("var/a", 1, 1)], vec![], Some(1));
-    let c = lg.accept_one();
-    lg.read(c);
-    // Restarted while the owner was idle.
-    lg.kill();
-    lg.restart();
-    s.report(vec![e("var/a", 2, 2)], vec![ev(1, 2)], Some(2));
-    assert!(s.connected());
-    assert_eq!(s.stats().connects, 2);
-    let c = lg.accept_one();
-    let model = Model::from(&lg.read(c));
-    assert_eq!(model.committed["var/a"].value, Some(PlainValue::Int(2)));
-    assert_eq!(model.events.len(), 1);
-    assert_eq!(model.checkpoints, [(2, 0)]);
-    // Another sink found the datalogger gone first and raised the
-    // counter (it is back): the same.
-    let t = DataSink::new(opts(&lg, "api", &rc), lp.schedule());
-    t.report(vec![e("var/t", 1, 1)], vec![], Some(1));
-    lg.accept_one();
-    lg.kill();
-    lg.restart();
-    let before = rc.current();
-    t.report(vec![e("var/t", 2, 2)], vec![], Some(2));
-    assert_eq!(rc.current(), before + 1);
-    s.report(vec![e("var/a", 3, 3)], vec![], Some(3));
-    assert!(s.connected());
-    let got = lg.drain_all();
-    assert_eq!(got["reactor-x/lifecycle"].committed["var/a"].value, Some(PlainValue::Int(3)));
-    // Still down: no connection, the retry timer.
-    lg.kill();
-    s.report(vec![e("var/a", 4, 4)], vec![], Some(4));
-    assert!(!s.connected());
-    assert_eq!(lp.pending(), 1);
-    lg.restart();
-    lp.advance(Duration::from_secs(1));
-    assert!(s.connected());
-    assert_eq!(s.stats().connects, 4);
-}
-
 #[test]
 fn one_reconnect_generation_per_datalogger_restart() {
     let lg = FakeLogger::new();

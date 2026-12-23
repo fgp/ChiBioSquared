@@ -291,6 +291,11 @@ struct Log {
     /// Foreign-id warnings of the datalogger at the ends (a member stopped
     /// late, absent, or one whose report the end did not wait for).
     foreign_at_ends: usize,
+    /// The datalogger had a fault (kill, term, stop, a hung thread, the
+    /// database lock) since the last end: a script thread's last values or
+    /// a lane's stop items may then miss the end (its sink reconnects only
+    /// after the retry interval).
+    datalogger_faulted: bool,
 }
 
 impl Log {
@@ -302,6 +307,9 @@ impl Log {
         // (A reactor stopped or stuck long enough is killed by the
         // supervisor: a restart too.)
         let restart = what.starts_with("reactor ") || what.starts_with("spin");
+        if what.starts_with("datalogger") || what.starts_with("db lock") {
+            self.datalogger_faulted = true;
+        }
         self.windows.push(Window { what: what.into(), device: device.cloned(), from, to, loses, stall, restart });
         self.count(what.split(' ').take(2).collect::<Vec<_>>().join(" ").as_str());
     }
@@ -1423,7 +1431,8 @@ impl Stress {
         if n > foreign {
             eprintln!("[stress] end of {}: {} foreign-id warnings", e.folder, n - foreign);
             self.print_warnings_since(&marks);
-            // Explained: a fault on a process the data pass through, or
+            // Explained: a fault on a process the data pass through (at
+            // the end, or on the datalogger earlier in the experiment), or
             // the manager's word for a stop report not seen or a failed
             // stop.
             let logged = self.log_marks().keys().any(|p| {
@@ -1432,10 +1441,12 @@ impl Stress {
                 let new = String::from_utf8_lossy(&text[from..]).into_owned();
                 new.contains("they may not be stored") || new.contains("stop at the end failed")
             });
-            let by_fault = ["datalogger", "reactor", "hal"].iter().any(|p| fault_what.starts_with(p));
+            let by_fault =
+                ["datalogger", "reactor", "hal"].iter().any(|p| fault_what.starts_with(p)) || self.log.datalogger_faulted;
             assert!(logged || by_fault, "end of {}: foreign-id warnings without a reason (fault: {fault_what:?})", e.folder);
         }
         self.log.foreign_at_ends += n - foreign;
+        self.log.datalogger_faulted = false;
         self.foreign = n;
         self.dl_pid = self.st.datalogger_pid();
         self.marks = self.log_marks();
