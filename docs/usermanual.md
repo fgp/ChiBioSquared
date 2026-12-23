@@ -783,20 +783,19 @@ being measured or stirred. How this is ensured is in
 |---|---|
 | Stirring level | Default 0.9 (legacy: 0.5). |
 | Idle stirring level | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
-| Medium pump rate, waste pump rate | How much pumps 1 and 2 pump, in ml/min. Set them yourself for a chemostat; while the turbidostat is on, it sets them. If the waste pump rate is too low for the medium pump rate, the chemostat raises it (to 4 × the medium pump rate + 4.2 s of pumping per cycle), so that the waste pump keeps up. The rates are not limited, but keep the waste pump below about 45 s per cycle (180 ml/min with the default settings; the medium pump below 40 ml/min): above that it does not finish in time, the culture is not stirred, and with a cycle of a minute the OD is measured while it pumps. |
-| Medium ramp | Over how many cycles a change of the medium pump rate takes effect (default 1, i.e. at once, as in legacy). Set above 1 and the medium pump doses the mean of the rates of the last that many cycles: a sudden start or stop of the medium cools the culture by up to a degree, or warms it after a train of doses, because the heater reacts with a delay, and ramped the thermostat can heat ahead of it. The price is that the medium arrives later than the turbidostat asked for it, so check that dilutions still finish — above all if the flow rate above is set higher than what the pump really delivers. |
+| Medium pump run, waste pump run | How long pumps 1 and 2 run in each cycle, in seconds. Set them yourself for a chemostat; while the turbidostat is on, it sets them. If the waste run is too short for the medium run, the chemostat raises it (to 4 × the medium run + 4.2 s), so that the waste pump keeps up. The medium run is capped by *Dose limit*; the waste run is not, so keep it below about 45 s per cycle: above that it does not finish in time, the culture is not stirred, and with a cycle of a minute the OD is measured while it pumps. What a run is worth in millilitres is for you to know: nothing in the chemostat converts between the two. |
+| Medium ramp | Over how many cycles a change of the medium pump rate takes effect (default 1, i.e. at once, as in legacy). Set above 1 and the medium pump doses the mean of the rates of the last that many cycles: a sudden start or stop of the medium cools the culture by up to a degree, or warms it after a train of doses, because the heater reacts with a delay, and ramped the thermostat can heat ahead of it. The price is that the medium arrives later than the turbidostat asked for it, so check that dilutions still finish. |
 | Cycle time | How often to measure and pump, in whole minutes (default 1). With a longer cycle the pumps run less often, and for longer. |
-| Flow rate when pumping | What a pump delivers while it runs (default 4 ml/s). To measure it, run a pump from the Manual tab for a known time into a measuring cylinder. The real flow of the medium pump is nearer 1 ml/s, so measuring it is worth the few minutes: everything a script asks for in ml/min is converted into a pump run with this number. |
-| Dose limit | The most medium one cycle may bring in (default 5 ml). It is the vial's spare headroom, not a way to steer the culture: set it from how much room is above the liquid, and remember that it is read against the flow rate above, so correcting the flow without correcting it can let several times as much in. |
-| Slowest, fastest flow believed | The range the medium pump's flow is taken to lie in (default 0.4 to 4 ml/s). The chemostat itself never uses them; a script that estimates the flow while the culture runs is held to them, so a bad estimate cannot run away. Set them around what you measured. |
+| Dose limit | The longest the medium pump may run in one cycle (default 1.25 s). This is the vial's guard, and the only one: whatever a controller asks for and whatever any script believes about the pump, the chemostat runs the medium pump no longer than this. To set it, run the medium pump from the Manual tab at full tilt for a known time into a measuring cylinder, and divide the room above the liquid by the flow you measure. The default is 5 ml of headroom at the 4 ml/s the pumps are rated for; a real medium pump is nearer 1 ml/s, so measuring it usually buys you a good deal more room. |
+| Flow rate when pumping | What a pump is believed to deliver while it runs (default 4 ml/s). Only the standard turbidostat uses it, because its control law is written in millilitres; nothing else — not the chemostat, not the pump runs above, not the dose limit — depends on it. |
+| Slowest, fastest flow believed | The range the medium pump's flow is taken to lie in (default 0.4 to 4 ml/s). Nothing uses them either, except a script that estimates the flow from the culture itself: it starts in the middle of the range and is held inside it, so a bad estimate cannot run away. Set them around what you measured. They bound an estimate, not the vial — that is the dose limit's job. |
 | Stirring override (Advanced) | Used by the stirring monitor to pulse the stirrer; −1 (off) otherwise. It has an effect only while the monitor measures. |
 
 **Pumps 3 and 4.** The controllers *Pump 3 (manual)* and *Pump 4 (manual)*
 (under *More controllers*; they need the chemostat) run their pump for a fixed
 time in every cycle, starting together with pumps 1 and 2. Their one setting,
 *On time per cycle*, is in seconds (0, the default: the pump stays off; at
-most 300). At the default flow of 4 ml/s, 1 s per one-minute cycle is about
-4 ml/min.
+most 300), as are pumps 1 and 2.
 
 ### 4.4 OD
 
@@ -813,9 +812,9 @@ whole experiment, including restarts.
 
 Holds the OD at the *OD target* (default 0.5) by setting the chemostat's pump
 rates after every OD measurement. Needs the chemostat and the OD. *Culture
-volume* sizes the pump rate. *Dose limit* is the most medium it pumps per
-cycle (at most and by default 5 ml), in case the OD is wrong; lower it to
-limit the dilution rate (dose limit ÷ culture volume per cycle). While it is on, you
+volume* sizes the pump rate. *Dose limit* (in the chemostat) caps how long it
+may run the medium pump in a cycle, in case the OD is wrong; lower it to limit
+the dilution rate. While it is on, you
 cannot change the chemostat's pump rates; when you switch it off, they go back
 to what they were before (normally 0, i.e. no pumping).
 

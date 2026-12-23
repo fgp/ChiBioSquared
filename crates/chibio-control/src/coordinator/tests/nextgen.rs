@@ -196,10 +196,10 @@ fn nextgen_chemostat_turbidostat_uses_the_time_between_runs() {
     };
     assert_eq!(reading(10.0), 0.0, "the first reading");
     // Integral 2 adds 0.01 x 0.02 per reading.
-    // The share of the time; 240 ml/min is all the time.
+    // The share of the time; 60 s of pumping is all of a one-minute cycle.
     let p = |dt: f64| 0.7 * (0.52f64 / 0.5).ln() * 20.0 / (4.0 * dt);
     for (k, dt) in [60.0, 120.0, 60.0].into_iter().enumerate() {
-        let (rate, want) = (reading(dt - 0.5), 240.0 * (p(dt) + 0.0002 * (k + 1) as f64));
+        let (rate, want) = (reading(dt - 0.5), 60.0 * (p(dt) + 0.0002 * (k + 1) as f64));
         assert!((rate - want).abs() < 5e-3, "after {dt} s: {rate}, not {want}");
     }
     r.rig.stop(&r.c); // (not `finish`: late readings let a hold expire, which is a warning)
@@ -429,7 +429,7 @@ fn nextgen_chemostat_alone_pumps_at_the_set_rates() {
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     r.rig.run_for(120.0);
     assert_eq!((on(PumpId::P1), on(PumpId::P2)), (0.0, 0.0));
-    for (name, v) in [("chemostat.pump1_rate", 4.8), ("chemostat.pump2_rate", 36.0)] {
+    for (name, v) in [("chemostat.pump1_rate", 1.2), ("chemostat.pump2_rate", 9.0)] {
         r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
     }
     r.rig.run_for(20.0 * 60.0);
@@ -486,16 +486,16 @@ fn nextgen_chemostat_raises_a_low_waste_rate() {
     r.c.store().write("chemostat.pump1_smoothing", Value::Int(1), crate::store::Writer::Api).unwrap();
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     let set = |name: &str, v| r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
-    set("chemostat.pump1_rate", 12.0);
+    set("chemostat.dose_limit", 10.0);   // not the subject here: it must not cut the run
+    set("chemostat.pump1_rate", 3.0);
     r.rig.run_for(10.0 * 60.0);
-    // 12 ml/min at 4 ml/s is a 3 s medium run; the waste run it needs is twice that,
-    // plus twice the 2 s that counts as short, plus the 4.2 s clearing run: 14.2 s,
-    // which is 56.8 ml/min.
-    assert!((r.var("chemostat.pump2_rate") - 56.8).abs() < 1e-9);
+    // The waste run a 3 s medium run needs is twice that, plus twice the 2 s that counts
+    // as short, plus the 4.2 s clearing run: 14.2 s.
+    assert!((r.var("chemostat.pump2_rate") - 14.2).abs() < 1e-9);
     let (p1, p2) = (on(PumpId::P1), on(PumpId::P2));
     assert!((p1 - 30.0).abs() < 4.0 && (p2 - 142.0).abs() < 18.0, "{p1} s, {p2} s");
     // The waste pump may run longer, or alone.
-    for (p1, p2) in [(12.0, 96.0), (0.0, 24.0)] {
+    for (p1, p2) in [(3.0, 24.0), (0.0, 6.0)] {
         set("chemostat.pump1_rate", p1);
         set("chemostat.pump2_rate", p2);
         r.rig.run_for(180.0);
@@ -514,7 +514,8 @@ fn nextgen_chemostat_with_a_longer_cycle() {
     r.c.store().write("chemostat.pump1_smoothing", Value::Int(1), crate::store::Writer::Api).unwrap();
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
     r.c.store().write("chemostat.cycle", Value::Int(3), crate::store::Writer::Api).unwrap();
-    for (name, v) in [("chemostat.pump1_rate", 4.8), ("chemostat.pump2_rate", 36.0)] {
+    r.c.store().write("chemostat.dose_limit", Value::Float(10.0), crate::store::Writer::Api).unwrap();
+    for (name, v) in [("chemostat.pump1_rate", 3.6), ("chemostat.pump2_rate", 27.0)] {
         r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
     }
     r.rig.run_for(30.0 * 60.0 - 1.0); // (the first cycle starts at once)
@@ -609,6 +610,8 @@ fn nextgen_chemostat_turbidostat_tells_growth_from_noise() {
 fn nextgen_chemostat_runs_the_pumps_at_most_all_the_time() {
     let r = Run::new(CHEMOSTAT.split_at(2).0, 0.5, 0.0);
     let on = |p| r.rig.sim.pump_on_total_s(Slot::M0, p).unwrap();
+    // The dose limit out of the way: what binds here is the cycle, not the limit.
+    r.c.store().write("chemostat.dose_limit", Value::Float(30.0), crate::store::Writer::Api).unwrap();
     for name in ["chemostat.pump1_rate", "chemostat.pump2_rate"] {
         r.c.store().write(name, Value::Float(1e6), crate::store::Writer::Api).unwrap();
     }

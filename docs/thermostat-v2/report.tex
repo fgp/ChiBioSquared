@@ -108,22 +108,20 @@ culture almost at once:
 \end{equation}
 The waste pump removes culture at the culture's temperature and changes nothing
 thermally, but it bounds what the medium pump may do; \S\ref{sec:waste} is that rule. The
-chemostat doses once per cycle (default \SI{1}{min}) and runs the medium pump for
-$r c / f_{\mathrm{nom}}$ seconds: $r$ is the rate it is given (ml/min), $c$ the cycle
-in minutes, and $f_{\mathrm{nom}}$ the flow it assumes (default \SI{4}{ml/s}, as in
-legacy). The pump actually delivers $\kappa\,v_{\mathrm{nom}}$, with
-$v_{\mathrm{nom}} = r c$ and $\kappa$ unknown. The dilution experiment of
+chemostat doses once per cycle (default \SI{1}{min}) and runs the medium pump for the
+number of seconds it is asked for, capped by \texttt{dose\_limit}. It converts nothing:
+what a pump second is worth in millilitres, $f$, appears nowhere in it, and the vial is
+protected by a bound on the time rather than on a volume (\S\ref{sec:waste},
+\S\ref{sec:kappalimit}). The dilution experiment of
 \path{docs/measurements/flowrate.tex} puts the medium pump's effective flow at
 \SI{1.12(14)}{\milli\litre\per\second} on M0, and the hardware notes specify ``up to
-\SI{1}{ml/s}''; the \num{4} the scripts default to is legacy's gain constant, not a
-flow. So $\kappa \approx 0.26$ at that default, known to about \SI{13}{\percent}
-through the flow and no better than the culture volume is known. $\kappa$ also scatters
-from dose to dose and drifts slowly. $T_m$ is unknown too. The external
-MCP9808 cannot supply it: it reads 37--\SI{40}{\celsius} inside the electronics'
-enclosure. The cooling per nominal millilitre is therefore one unknown lump:
+\SI{1}{ml/s}'' --- known to about \SI{13}{\percent}, and no better than the culture
+volume is known. It also scatters from dose to dose and drifts slowly. $T_m$ is unknown
+too. The external MCP9808 cannot supply it: it reads 37--\SI{40}{\celsius} inside the
+electronics' enclosure. The cooling per second of pumping is therefore one unknown lump:
 \begin{equation}
-  g \;=\; \kappa\,\frac{T - T_m}{V}\quad[\si{K} \text{ per nominal ml}],\qquad
-  \Delta T_{\mathrm{dose}} = -g\,v_{\mathrm{nom}}.
+  g \;=\; f\,\frac{T - T_m}{V}\quad[\si{K} \text{ per pump second}],\qquad
+  \Delta T_{\mathrm{dose}} = -g\,v, \quad v = \text{the run in seconds}.
 \end{equation}
 On the device, the extra duty during dosing was about \num{0.23} per ml/min actually
 delivered. In the mixing model this corresponds to $T_m \approx \SI{29}{\celsius}$ for
@@ -262,11 +260,11 @@ $u = \mathrm{clamp}(P+I)$. Legacy's feed-forward $2.5\,(T-T_{\mathrm{ext}})\,r$ 
 $T_m$ and is dropped, since $T_{\mathrm{ext}}$ is the enclosure.
 
 \subsection{The PI with a learnt gain on the medium rate}
-$u = P + I + G\,q$, where $q$ is the nominal medium rate of the current cycle
-(ml/min). The integral's increment $0.015\,e$ goes to $G$ while medium is dosed
-($G \mathrel{+}= 0.015\,e/q$ for $q > \SI{0.05}{ml/min}$), and to $I$ otherwise.
+$u = P + I + G\,q$, where $q$ is the current cycle's medium rate in pump seconds per
+minute. The integral's increment $0.015\,e$ goes to $G$ while medium is dosed
+($G \mathrel{+}= 0.015\,e/q$ for $q > \SI{0.05}{s\per\minute}$), and to $I$ otherwise.
 At steady state $G\,q$ then carries the dosing's share of the duty. $G$ is relearnt
-slowly whenever $\kappa$ or $T_m$ change. Set-point handling is as in legacy
+slowly whenever the pump's flow or $T_m$ changes. Set-point handling is as in legacy
 (\path{crates/chibio-control/src/runtime/tests/thermostat_variants/pi_ff.rhai}).
 
 \subsection{The Kalman thermostat}
@@ -296,7 +294,7 @@ Jacobian's non-trivial entries are
 using $\partial c/\partial s = c - \varepsilon$ and $\partial\varepsilon/\partial s =
 \varepsilon\Delta/\tau_h$. $P^+ = F P F^\top + \mathrm{diag}(q)\Delta$.
 
-\paragraph{Dose.} At \texttt{chemostat.pumping} with nominal volume $v$:
+\paragraph{Dose.} At \texttt{chemostat.pumping} with a medium run of $v$ seconds:
 $T \mathrel{-}= g v$, and $P \to J P J^\top$ with $J = I - v\,e_T e_g^\top$. This is how
 $g$ becomes observable: each dose predicts a jump of $g v$, and the next readings
 confirm or correct it. The duty is recomputed at once, without waiting for the next
@@ -318,7 +316,7 @@ and unlearns an empty bottle within a few doses. $q_s = 10^{-6}$ relearns a chan
 lag within about an hour of normal operation.
 
 \subsection{Control law}
-The duty that holds $\Tr$ at the current nominal medium rate $q$ is
+The duty that holds $\Tr$ at the current medium rate $q$ (pump seconds a minute) is
 \begin{equation}
   \uss = \frac{1}{\eta}\Bigl(d + \frac{\lambda}{a}(\Tr - T_{\mathrm{ref}}) + \frac{g\,q}{60\,a}\Bigr).
 \end{equation}
@@ -392,14 +390,14 @@ In the eight-reactor simulation (below) this made the OD swing between 0.37 and 
 instead of 0.48--0.53, and the zigzag reactors over-dilute to OD 0.29. The chemostat
 therefore also publishes what it still owes of past requests,
 \[
-  P_k = c \sum_{j=0}^{N-1} r_{k-j}\,\frac{N-1-j}{N}\quad\text{(nominal ml, \texttt{pump1\_pending})},
+  P_k = \sum_{j=0}^{N-1} r_{k-j}\,\frac{N-1-j}{N}\quad\text{(pump seconds, \texttt{pump1\_pending})},
 \]
 and the turbidostat regulates the OD those doses will leave,
-$\mathrm{OD}_{\mathrm{ahead}} = \mathrm{OD}\,e^{-P_k/V}$ (a Smith predictor in nominal
-volumes). The proportional term and the fast integral use $\mathrm{OD}_{\mathrm{ahead}}$.
-The slow integral stays on the measured OD: the prediction is only as good as the
-nominal flow, which is off by the factor $\kappa$, and the slow integral removes the
-bias this leaves. Without a ramp, $P_k = 0$ and the turbidostat is unchanged.
+$\mathrm{OD}_{\mathrm{ahead}} = \mathrm{OD}\,e^{-f P_k/V}$ (a Smith predictor). The
+proportional term and the fast integral use $\mathrm{OD}_{\mathrm{ahead}}$.
+The slow integral stays on the measured OD: this prediction is only as good as the
+\texttt{flow} setting $f$, which is the one number the legacy control law still needs,
+and the slow integral removes the bias a wrong one leaves. Without a ramp, $P_k = 0$ and the turbidostat is unchanged.
 
 \subsection{The planned loop}
 \label{sec:planned}
@@ -411,56 +409,62 @@ it beforehand. Two scripts change, both prototypes beside the standard ones.
 The prototype (\texttt{kf\_turbidostat.rhai}) keeps, per cycle,
 \[
   l = \ln \mathrm{OD}, \qquad \mu\ \text{(growth rate, 1/h)}, \qquad
-  \kappa\ \text{(ml really delivered per nominal ml)},
+  \beta\ \text{(dilution per second of the medium pump, 1/s)},
 \]
 with
 \[
-  l \;\to\; l + \mu\,\Delta t/3600 - \kappa\,v/V, \qquad \mu,\kappa:\ \text{random walks},
+  l \;\to\; l + \mu\,\Delta t/3600 - \beta\,v, \qquad \mu,\beta:\ \text{random walks},
 \]
-where $v$ is the nominal volume dosed and $V$ the culture volume. A reading of the OD
-updates all three (an extended Kalman filter, as in section~\ref{sec:ekf}): the growth
-between doses identifies $\mu$, the drop at a dose identifies $\kappa$. Neither is known
-to legacy's PI controller, which only reacts.
+where $v$ is how long the medium pump ran. A reading of the OD updates all three (an
+extended Kalman filter, as in section~\ref{sec:ekf}): the growth between doses identifies
+$\mu$, the drop at a dose identifies $\beta$. Neither is known to legacy's PI controller,
+which only reacts.
 
-\paragraph{Where $\kappa$ can be learnt at all.}
+Nothing in this loop is in millilitres. The pump is known only by what a second of it
+does to the culture, which is the only thing the readings can see; $\beta V$ is reported
+in \si{ml\per\second} for the user to hold against a measurement, and nothing acts on
+that number. What the pump is \emph{believed} to deliver is therefore not a setting of
+this loop at all: $\beta$ starts at the geometric mean of the range
+\texttt{flow\_min}..\texttt{flow\_max} over $V$ and is held inside it, and the one bound
+that protects the vial --- the dose limit --- is a pump time, so it needs no estimate
+either (\S\ref{sec:kappalimit}).
+
+\paragraph{Where $\beta$ can be learnt at all.}
 \label{sec:kappa}
-What one cycle observes of the pair $(\mu, \kappa)$ is the single direction
-$(\Delta t/3600,\, -v/V)$: the reading constrains one combination of them and says nothing
+What one cycle observes of the pair $(\mu, \beta)$ is the single direction
+$(\Delta t/3600,\, -v)$: the reading constrains one combination of them and says nothing
 about the other. A second, independent direction comes only from a cycle whose dilution
-rate $v/\Delta t$ differs from the last ones. Hold that rate constant --- which is what a
-reactor sitting at its target does --- and a growth rate and a dilution that cancel are
-indistinguishable for ever.
+differs from the last ones. Hold it constant --- which is what a reactor sitting at its
+target does --- and a growth rate and a dilution that cancel are indistinguishable for
+ever.
 
-A filter that keeps a random walk on $\kappa$ regardless lets the pair run away: the
-process noise moves $\kappa$, the next reading moves $\mu$ to cancel it, and both drift
-with nothing to stop them. So $\kappa$ is held fixed --- no process noise, and a zero in
-its row of the Kalman gain --- unless this cycle's dilution rate differs from the recent
-one by more than \SI{30}{\percent}; the residual then goes to $l$ and $\mu$, which the
-reading does constrain. \S\ref{sec:growth} measures what that leaves, and
-\S\ref{sec:kappalimit} what it is worth where a safety bound depends on it.
+A filter that keeps a random walk on $\beta$ regardless lets the pair run away: the
+process noise moves $\beta$, the next reading moves $\mu$ to cancel it, and both drift
+with nothing to stop them. So $\beta$ is learnt only while the set-point moves, and held
+fixed --- no process noise, and a zero in its row of the Kalman gain --- otherwise; the
+residual then goes to $l$ and $\mu$, which the reading does constrain. The test is the
+operating mode, not a statistic: a zigzag's dilution leg walks its set-point down every
+cycle and is informative, and plain turbidostat operation never moves the set-point at
+all, so it never moves $\beta$. \S\ref{sec:growth} measures what that leaves, and
+\S\ref{sec:kappalimit} what the estimate is and is not relied on for.
 
 Forcing a zero into the gain means the gain is no longer the one the filter would have
 chosen, and the usual short covariance update $P \gets P - KHP$ is valid only for that
 optimal gain. With $K_2 = 0$ it leaves $P$ asymmetric, and it leaves $P_{20}$ --- the
-covariance between $\kappa$ and the OD --- untouched, while \texttt{predict} adds
-$-(v/V)P_{22}$ to it every cycle; the first reading that \emph{can} see $\kappa$ then
-moves it on a gain built from a cross term that has grown for as long as $\kappa$ was
+covariance between $\beta$ and the OD --- untouched, while \texttt{predict} adds
+$-v\,P_{22}$ to it every cycle; the first reading that \emph{can} see $\beta$ then
+moves it on a gain built from a cross term that has grown for as long as $\beta$ was
 held. The filter therefore uses the Joseph form,
 \[
   P \;\gets\; (I - KH)\,P\,(I - KH)^{\!\top} + K R K^{\!\top} ,
 \]
 which is valid for any gain: with the optimal gain it equals the short form to the last
-bit, and with $\kappa$ held it keeps $P$ symmetric and shrinks that cross term by $R/S$
+bit, and with $\beta$ held it keeps $P$ symmetric and shrinks that cross term by $R/S$
 at every reading.
 
-The practical consequence is that $\kappa$, and with it the pump's real flow, is learnt
-where the dilution rate changes. A zigzag's dilution legs are the large, deliberate
-version of that, which is why the planning zigzag adopts the flow estimate at the end of a
-leg and nowhere else.
-
-With the culture known, the rate that holds the OD is $r^\ast = \mu V/(60\kappa)$
-nominal ml/min; the controller asks for $r^\ast$ plus what brings the OD back to the
-target over \texttt{horizon} cycles, and publishes the rates it expects to ask for in
+With the culture known, the run that holds the OD is $r^\ast = \mu\,\texttt{cycle}/(60\beta)$
+seconds; the controller asks for $r^\ast$ plus what brings the OD back to the
+target over \texttt{horizon} cycles, and publishes the runs it expects to ask for in
 the next \texttt{plan\_cycles} cycles.
 
 
@@ -761,7 +765,7 @@ cold start, lag \SI{15}{s}: settle / peak & 10.5 min / +0.11 & 10.5 min / +0.11 
 cold start, lag \SI{40}{s} & 14.7 min / +0.11 & 14.7 min / +0.11 & 8.5 min / +0.21\\
 cold start, lag \SI{85}{s} & 20.7 min / +0.49 & 20.7 min / +0.49 & 10.0 min / +0.14\\
 step 30$\to$\SI{37}{\celsius}: settle / overshoot & 14.7 min / +0.15 & 14.7 min / +0.15 & 5.8 min / +0.07\\
-trains, 6 nominal ml/min: rms [min, max] & 0.72 [$-1.35$, $+1.24$] & 0.30 [$-0.90$, $+0.72$] & 0.22 [$-0.72$, $+0.81$]\\
+trains, 1.5 pump seconds a cycle: rms [min, max] & 0.72 [$-1.35$, $+1.24$] & 0.30 [$-0.90$, $+0.72$] & 0.22 [$-0.72$, $+0.81$]\\
 turbidostat-like: rms [min, max] & 0.83 [$-2.40$, $+2.00$] & 0.35 [$-1.68$, $+1.15$] & 0.29 [$-1.62$, $+1.15$]\\
 cold medium (\SI{18}{\celsius}) & 1.19 [$-2.26$, $+1.93$] & 0.58 [$-1.53$, $+1.55$] & 0.41 [$-1.31$, $+1.42$]\\
 lag 30$\to$\SI{75}{s} during dosing & 0.85 [$-1.92$, $+1.97$] & 0.45 [$-1.36$, $+1.17$] & 0.37 [$-1.24$, $+1.24$]\\
@@ -789,7 +793,7 @@ pace (and overshoots for the long lag).}
 \begin{figure}[p]
 \centering
 \tracefig{steps}{100}{340}{29}{38}{Set-point 37 $\to$ 30 $\to$ \SI{37}{\celsius}}\\[0.5em]
-\tracefig{trains}{50}{300}{35.5}{38.5}{Medium trains (12 min at 6 nominal ml/min, 12 min off)}
+\tracefig{trains}{50}{300}{35.5}{38.5}{Medium trains (12 min at \SI{1.5}{s} of pumping a cycle, 12 min off)}
 \caption{Top: set-point changes. Cooling is limited by physics (heater off) for all
 controllers, so only the step up differs. Bottom: medium trains. The first train
 teaches the gain.}
@@ -797,8 +801,8 @@ teaches the gain.}
 
 \begin{figure}[p]
 \centering
-\tracefig{turbidostat}{50}{600}{34.5}{39}{Turbidostat-like dosing (random trains, 2--11 nominal ml/min)}\\[0.5em]
-\tracefig{cold_medium}{50}{300}{34.5}{39}{Medium at \SI{18}{\celsius} (4 nominal ml/min)}
+\tracefig{turbidostat}{50}{600}{34.5}{39}{Turbidostat-like dosing (random trains, 0.5--2.75 pump seconds a cycle)}\\[0.5em]
+\tracefig{cold_medium}{50}{300}{34.5}{39}{Medium at \SI{18}{\celsius} (\SI{1}{s} a cycle)}
 \caption{Turbidostat-like dosing and cold medium.}
 \end{figure}
 
@@ -831,7 +835,7 @@ twice --- the reason it is off by default and off in every planning run here.
 \toprule
 & no ramp & ramp, $N = 4$\\
 \midrule
-trains, 6 nominal ml/min: rms [min, max] & 0.22 [$-0.72$, $+0.81$] & 0.12 [$-0.57$, $+0.44$]\\
+trains, 1.5 pump seconds a cycle: rms [min, max] & 0.22 [$-0.72$, $+0.81$] & 0.12 [$-0.57$, $+0.44$]\\
 turbidostat-like & 0.29 [$-1.61$, $+0.97$] & 0.14 [$-0.71$, $+0.46$]\\
 lag 30$\to$\SI{75}{s}, set-point step & 0.29 [$-1.26$, $+1.27$] & 0.16 [$-0.62$, $+0.61$]\\
 empty bottle (from the second train until it runs dry) & 0.20 [$-0.59$, $+0.68$] & 0.12 [$-0.56$, $+0.24$]\\
@@ -1239,20 +1243,18 @@ waste pump slower than half the medium pump.
 The rule alone is not enough, because the cycle is finite. A run is capped at
 $60c - \SI{15}{s}$, and if the waste run the medium would need does not fit, the
 \emph{medium} is cut to $t_{\mathrm{waste}}^{-1}$ of the waste run that does --- the ratio
-is never broken to make a dose fit. Both runs are computed from the same assumed flow, so
-a mis-set \texttt{chemostat.flow} cancels and cannot break the ratio; the medium is sized
-from what the ramp actually releases, not from the request; and the waste pump is started
-first. A test (\texttt{nextgen\_chemostat\_runs\_the\_pumps\_at\_most\_all\_the\_time})
-asserts the ratio cycle by cycle.
+is never broken to make a dose fit. Both runs are times, and the whole chemostat deals in
+times, so there is no flow in the arithmetic to be wrong; the medium is sized from what
+the ramp actually releases, not from the request; and the waste pump is started first. A
+test (\texttt{nextgen\_chemostat\_runs\_the\_pumps\_at\_most\_all\_the\_time}) asserts the
+ratio cycle by cycle.
 
 One gap worth naming: a dose that is cut is not subtracted from
 \texttt{pump1\_pending}, so the turbidostat still believes it owes that medium.
 
-Whether the rule holds is now also checked from the other end. Every loop run in this
-report reads the simulator's \texttt{overflow\_ml} at the end and fails if the vial spilt
-at all; the only exception is \S\ref{sec:kappalimit}, whose business is to report a spill
-rather than fail on it. Nothing has spilt in any run, including the ones there that deliver
-\num{2.6} times the stated dose limit.
+Whether the rule holds is also checked from the other end: every loop run in this report
+reads the simulator's \texttt{overflow\_ml} at the end and fails if the vial spilt at all.
+Nothing has spilt in any run.
 
 \section{Can $\kappa$ be trusted to translate the dose limit?}
 \label{sec:kappalimit}
@@ -1398,13 +1400,12 @@ design decision this report does not take.
   \SI{40}{s}$ equal the simulator's values in every headline run, and only
   \S\ref{sec:robust} varies the lag and the IR noise --- never $K$ or $\tau$, which
   differ by \SI{13}{\percent} between the device's own two reactors.
-\item \textbf{The flow and the dose limit have to be set together.} \texttt{dose\_limit}
-  is nominal millilitres for the production turbidostat, so what it really allows depends
-  on what \texttt{chemostat.flow} is set to. At the device's setting of \num{4} against a
-  real \SI{1.05}{ml/s}, the declared \SI{5}{ml} is \SI{1.3}{ml}; correct the flow and
-  keep the number, and the same setting lets a fifth of the vial in within one cycle,
-  which droops the culture by \SI{2.2}{\celsius}. Whoever measures the flow must set the
-  limit to the volume that was meant.
+\item \textbf{The dose limit is a time, and what it is worth is the user's to know.}
+  \texttt{dose\_limit} bounds the vial exactly, whatever any script believes
+  (\S\ref{sec:kappalimit}), but only in pump seconds: turning that into millilitres is
+  the user's measurement, and a pump that silts up or is re-tubed delivers something else
+  for the same setting. Nothing warns about that --- the estimate $\beta V$ is published
+  for exactly this comparison, and nothing checks it against the setting.
 \item \textbf{The heater lag is not measured.} The archived cold start cannot separate
   \SIrange{0}{85}{s} (\S\ref{sec:lag}), and the \SI{40}{s} the simulations use comes
   from an unarchived dosing observation. The lag is what the ramp and the plan work

@@ -1363,8 +1363,8 @@ fn handle_tick(info) {
 fn handle_settled(info) { emit("settled"); }
 
 fn handle_measured(info) {                               // (simplified)
-    pump_run("pump2", run_time(chemostat.pump2_rate), #{ done: "pumped_out" });
-    pump_run("pump1", run_time(chemostat.pump1_rate));
+    pump_run("pump2", chemostat.pump2_rate, #{ done: "pumped_out" });
+    pump_run("pump1", medium_run(chemostat.pump1_rate));
 }
 fn handle_pumped_out(info) { hw.stir.level = chemostat.stir_level; }
 ```
@@ -1627,8 +1627,8 @@ steadily, the script emits the condition `chemostat.stirring`; scripts that
 measure the stirred culture hold it, and the stirrer does not stop while it is
 held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
 the condition `chemostat.settled`. When no script holds it any more, both
-pumps start: pump 1 (medium) runs for `pump1_dosed` / `flow` seconds per minute of the cycle (the mean of the last `pump1_smoothing` requested `pump1_rate`s), pump 2 (waste)
-for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. As they start, the script emits the event `chemostat.pumping` (every cycle, also when neither pump runs), for scripts that run pumps 3 and 4 at the same time (section 10.7b). When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
+pumps start: pump 1 (medium) runs for `pump1_dosed` seconds (the mean of the last `pump1_smoothing` requested `pump1_rate`s, capped by `dose_limit`), pump 2 (waste)
+for `pump2_rate` seconds, each at most all the time, and at most 300 s. The rates are pump seconds, not volumes: the chemostat never converts one to the other, so nothing it does depends on what a pump really delivers. As they start, the script emits the event `chemostat.pumping` (every cycle, also when neither pump runs), for scripts that run pumps 3 and 4 at the same time (section 10.7b). When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
 dropped (`clear_events`, section 3.7). While a script still holds the
 condition when the next cycle should begin, that begins a minute later.
 
@@ -1636,17 +1636,17 @@ condition when the next cycle should begin, that begins a minute later.
 |---|---|---|---|
 | `stir_level` | input | 0.9 | the stirrer's level (legacy's default is 0.5) |
 | `stir_idle` | input | 0 | the level the stirrer slows to while the culture settles, is measured and is pumped, instead of stopping; it stays too slow for a vortex (0.17 for the stir bars of the 2026-12 tests, whose lowest turning level is 0.14), so the bar never starts from rest. 0: it stops, as in legacy. Going back up from it has no HAL spin-up (that starts only from 0) |
-| `pump1_rate` | bidirectional, recorded | 0 ml/min | how much pump 1 pumps |
-| `pump2_rate` | bidirectional, recorded | 0 ml/min | how much pump 2 pumps; it removes less, since it draws air once the liquid is down to its tube |
+| `pump1_rate` | bidirectional, recorded | 0 s | how long pump 1 runs each cycle, capped by `dose_limit` |
+| `pump2_rate` | bidirectional, recorded | 0 s | how long pump 2 runs each cycle; it removes less than its time suggests, since it draws air once the liquid is down to its tube |
 | `pump1_smoothing` | input | 1 cycle | the medium ramp: pump 1 doses the mean of the requested `pump1_rate` of this many cycles, so a change ramps in (and out) over them. The thermostat heats ahead of the ramp and the turbidostat counts what it still owes (docs/thermostat-v2/report.tex, section 5). 1: as requested, as in legacy |
-| `pump1_dosed` | output, recorded | 0 ml/min | what pump 1 doses this cycle |
-| `pump1_plan` | bidirectional (string) | empty | the rates whoever sets `pump1_rate` expects to request in the cycles after this one: ml/min, comma-separated, one per cycle; after them, or when empty, the rate stays. Written by that script (the turbidostat owns it, so switching it off clears it), not by the chemostat, which does not use it. A forecast: it may be revised every cycle, but revisions should be rare and small. The thermostat runs `pump1_rate` and the plan through the ramp to heat ahead of the coming doses |
-| `pump1_pending` | output | 0 ml | what the ramp still owes of the rates requested so far (nominal, at `flow`) |
+| `pump1_dosed` | output, recorded | 0 s | how long pump 1 really runs this cycle: the request after the ramp, after `dose_limit`, and after any cut the waste run forced |
+| `pump1_plan` | bidirectional (string) | empty | the runs whoever sets `pump1_rate` expects to request in the cycles after this one: seconds, comma-separated, one per cycle; after them, or when empty, the rate stays. Written by that script (the turbidostat owns it, so switching it off clears it), not by the chemostat, which does not use it. A forecast: it may be revised every cycle, but revisions should be rare and small. The thermostat runs `pump1_rate` and the plan through the ramp to heat ahead of the coming doses |
+| `pump1_pending` | output | 0 s | what the ramp still owes of the runs requested so far |
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
 | `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run **and somebody holds `stirring`**, it runs at this level instead of `stir_level`, at once; without a holder it is ignored, and the release of `stirring` returns to `stir_level`, so a value left behind cannot outlast the hold. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
-| `flow` | bidirectional | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it. A script that estimates the flow may write it |
-| `flow_min`, `flow_max` | input | 0.4, 4 ml/s | the range the flow is believed to lie in. The chemostat never reads them; whoever estimates the flow is held to them. They also set how good a bound `dose_limit` is for a controller that reads it in real ml: one cycle may then deliver between `dose_limit · flow_real/flow_max` and `dose_limit · flow_real/flow_min`, so measure the pump and set them within about ±25 % of it. The defaults span a factor of ten and are too wide to bound anything |
-| `dose_limit` | input, 0 to 5 ml | 5 ml | the most medium a cycle may bring in. The chemostat never reads this either; whatever regulates the OD is held to it. It sits here because a volume in ml costs pump seconds through `flow` |
+| `dose_limit` | input, 0 to 30 s | 1.25 s | the longest pump 1 may run in one cycle, which the chemostat enforces. This is the vial's guard: the most a cycle can bring in is this time times the fastest the pump can run, whatever any script asks for and whatever anything believes about the pump. Measure the pump at full tilt, divide the vial's spare headroom by that, and set this; the default is 5 ml of headroom at the 4 ml/s the pumps are rated for |
+| `flow` | bidirectional | 4 ml/s | what a running pump is believed to deliver. The chemostat never reads it: only the legacy turbidostat does, whose control law is written in millilitres. 4 as legacy assumes it |
+| `flow_min`, `flow_max` | input | 0.4, 4 ml/s | the range the flow is believed to lie in. The chemostat never reads them either; a script that estimates the flow from the culture (the Kalman turbidostat) is held to them and starts in the middle of them, so measure the pump and set them within about ±25 % of it. They bound an estimate, not the vial: that is `dose_limit`'s job |
 
 If `pump2_rate` falls short only of the ramp's tail (the medium request has already
 dropped), it is raised without a warning.
@@ -1728,9 +1728,10 @@ calibration are in the history.
 
 Keeps the OD at `target` by setting the chemostat's pump rates after each OD
 measurement: legacy's PI controller (`RegulateOD`, app.py:1949-2062), with at
-most `chemostat.dose_limit` ml of medium per cycle (at most 5 ml; legacy: 4.8 ml, i.e. 1.2 s at 4 ml/s), and for
+most `chemostat.dose_limit` seconds of medium per cycle (default 1.25 s; legacy: 1.2 s at 4 ml/s), and for
 pump 2 enough to carry that away (the rule in section 5.3), while pump 1 runs. The maximum protects against overflows when the
-OD is wrong, e.g. because of a biofilm. It uses the chemostat's `flow`.
+OD is wrong, e.g. because of a biofilm. Its own control law is written in millilitres, so this script -- alone among the
+standard ones -- reads the chemostat's `flow` to turn a volume into a pump time.
 Each new OD is first emitted as the condition `od_updated` (with the OD as
 its argument); the turbidostat regulates once that is released, so that a
 script that sets the target for this reading (the zigzag) has done so. A
@@ -1750,7 +1751,7 @@ is switched off, they go back to what they were before.
 | No pumping only after the first reading (legacy: the first two cycles); the flush cycles and the `pastpumping` rule are in `chemostat` | simpler |
 | The proportional term uses the time since the previous reading (legacy: the time between the previous two cycle starts) | a missed reading is taken into account |
 | The integrals start at 0 at every activation (legacy keeps them when OD regulation is switched off and on) | `state` |
-| The maximum is `chemostat.dose_limit` ml per cycle (at most 5) whatever the `flow` (legacy: fixed, 1.2 s) | clearer; the user can limit the dilution rate |
+| The maximum is `chemostat.dose_limit` seconds per cycle, which the chemostat enforces (legacy: fixed, 1.2 s) | the user can limit the dilution rate, and the limit holds however wrong the controller or the `flow` setting is |
 | A rise of the OD counts as a noisy jump (no medium) above 0.04 as in legacy, times the cycle in minutes, and above OD 0.5 times OD / 0.5 | growth is exponential: the fixed limit of legacy takes fast growth at a high OD for noise, and never dilutes |
 | No zigzag | a script of its own (10.6) |
 
@@ -1953,7 +1954,7 @@ All of it rests on three things:
 | **The turbidostat adds no medium without a new OD** | It sets both rates to 0 at every `settled`, and to something else only when `od.value` is updated. Without an OD they are still 0 when the chemostat pumps. The first OD after the turbidostat is switched on doesn't lead to pumping either, nor does one that is much higher than the last (noise; section 10.5) | `turbidostat`: `handle_settled`, `handle_regulate`, `regulate` |
 | **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
 | **Only the turbidostat sets the pump rates while it is on** | It owns them (section 4.3). When it is switched off, they go back to what they were before | `turbidostat`: `own` |
-| **A wrong OD cannot flood the vial** | The turbidostat pumps at most `chemostat.dose_limit` ml of medium per cycle, which cannot be set above 5 ml. Those are *nominal* ml, so what the vial really gets is that times the pump's real flow over `chemostat.flow`: the bound holds in real ml only if `flow` is set no lower than the pump delivers. A controller that reads the limit in real ml through a learnt pump factor is held to it only to within `flow_min`/`flow_max` (see the note under those settings) | `turbidostat`: `dose_limit` |
+| **A wrong OD cannot flood the vial** | The chemostat runs the medium pump for at most `chemostat.dose_limit` seconds in a cycle, whatever is asked of it. The limit is a pump time and the request is a pump time, so no estimate, setting or control law stands between the two: the most the vial can get in a cycle is that time times the fastest the pump can run. What it is worth in millilitres is the user's to decide, by measuring the pump | `chemostat`: `medium_run` |
 | **There is no OD without a calibration** | `od` writes `od.value` only once it is calibrated, and not during a calibration (it measures every cycle all the same, for `raw`) | `od`: `handle_readings` |
 | **The calibration starts only once the temperature has reached the target** | While it calibrates, `od` measures only if `thermostat.thermalized` | `od`: `handle_settled` |
 | **A failed measurement changes nothing** | `od.value` is not updated, hence no pumping in this cycle. `od.status` says why | `od`: `failed` |
@@ -1973,11 +1974,11 @@ When something goes wrong:
 Limits of this:
 
 * **A `pump2_rate` that needs more than about 45 s per cycle breaks the sequence**
-  (180 ml/min at a `flow` of 4 ml/s and a cycle of a minute). Pump 2 is then
+  (a cycle of a minute leaves 45 s for the pumps). Pump 2 is then
   still running at the next tick. The tick drops its `pumped_out`, so that
   the culture is not stirred, and with a cycle of a minute the next measurement is made while it
-  pumps. A `pump1_rate` above about 40 ml/min raises it that far, as does the
-  turbidostat's 5 ml if `flow` is set below 0.5 ml/s.
+  pumps. A `pump1_rate` above about 10 s raises it that far, so a `dose_limit`
+  set that high does too.
 * If pump 2 alone stops early or doesn't start, pump 1 still finishes its run, while the stirrer starts.
 * `fluorescence`, unlike `od`, uses a result that comes too late. The log then has a warning about
   the expired hold.

@@ -45,19 +45,20 @@ fn handle_od(info, value) {
 fn handle_regulate(info) {
     release("chemostat.settled");
     let value = state.od;
-    let full = 60.0 * chemostat.flow;    // ml/min when a pump runs all the time
+    let full = 60.0 * chemostat.cycle;   // s of pumping in a whole cycle
     let rate = 0.0;
     let dt = now() - state.last_time;
     if state.last_time >= 0.0 && dt > 0.0 {
-        // The OD once the medium the chemostat's ramp still owes is in (nominal volumes,
-        // as everywhere here).
-        let ahead = value * (-chemostat.pump1_pending / turbidostat.volume).exp();
-        rate = clamp(regulate(value, ahead, value - state.last_od, dt) * full, 0.0, chemostat.dose_limit / chemostat.cycle);
+        // The OD once the medium the chemostat's ramp still owes is in. This script works
+        // in millilitres, so it converts the pump seconds the chemostat deals in with
+        // `chemostat.flow`, which is a setting and may be wrong.
+        let ahead = value * (-chemostat.pump1_pending * chemostat.flow / turbidostat.volume).exp();
+        rate = clamp(regulate(value, ahead, value - state.last_od, dt) * full, 0.0, chemostat.dose_limit);
     }
     state.last_od = value;
     state.last_time = now();
     chemostat.pump1_rate = rate;
-    chemostat.pump2_rate = if rate > 0.0 { 4.0 * rate + 4.2 * chemostat.flow / chemostat.cycle } else { 0.0 };   // 4 x + 4.2 s: as in legacy
+    chemostat.pump2_rate = if rate > 0.0 { 4.0 * rate + 4.2 } else { 0.0 };   // 4 x + 4.2 s: as in legacy
 }
 
 // The share of the time that pump 1 should run for this OD, which has changed

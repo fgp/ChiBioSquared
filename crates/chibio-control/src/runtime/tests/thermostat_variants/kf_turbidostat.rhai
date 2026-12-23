@@ -4,29 +4,32 @@
 //
 // The state, per cycle of the chemostat:
 //
-//     l = ln OD,  mu = growth rate (1/h),  kappa = ml really delivered per nominal ml
+//     l = ln OD,  mu = growth rate (1/h),  beta = dilution per second of the pump
 //
-//     l  -> l + mu dt / 3600 - kappa v / V      v: the nominal volume dosed (ml)
-//     mu -> mu,  kappa -> kappa                 both random walks
+//     l  -> l + mu dt / 3600 - beta v           v: how long the medium pump ran (s)
+//     mu -> mu,  beta -> beta                   both random walks
 //
-// Nominal means "against `chemostat.flow`", which is a setting and may be wrong. Nothing
-// here assumes it is right: kappa is the factor between it and the pump's real flow, and
-// the implied real flow (`turbidostat.flow` = kappa * chemostat.flow) is published for
-// whoever is willing to act on it, held inside the plausible range `chemostat.flow_min`
-// to `flow_max` however far the filter wanders; `chemostat.dose_limit` is read as real ml through
-// the same bounded kappa. Note what this cannot do: at steady state a dilution and a
-// growth rate that cancel are indistinguishable, so kappa and mu are degenerate there
-// and only the prior holds kappa in place. A dilution phase (the zigzag's) is what
-// separates them, which is why it is the zigzag that acts on the estimate.
+// Nothing here is in millilitres, and nothing reads `chemostat.flow`. The pump is known
+// only by what a second of it does to the culture, which is what `beta` is and what the
+// readings can actually see. For the user, `turbidostat.flow` reports beta times the
+// culture volume in ml/s, which is a flow and comparable with a measurement; nothing in
+// the loop acts on that number. Nor does the dose limit need it: the limit is pump
+// seconds, so it binds whatever beta is doing.
 //
-// A reading of the OD updates all three (an extended Kalman filter): the growth between
-// two doses identifies mu, the drop at a dose identifies kappa. Legacy's PI controller
+// Note what this cannot do: at steady state a dilution and a growth rate that cancel are
+// indistinguishable, so beta and mu are degenerate there. Rather than let them drift
+// apart on noise, beta is learnt only where the set-point moves -- a zigzag's dilution
+// leg -- and held fixed otherwise, where the residual goes to mu and the OD, which the
+// readings do see.
+//
+// A reading of the OD updates the state (an extended Kalman filter): the growth between
+// two doses identifies mu, the drop at a dose identifies beta. Legacy's PI controller
 // never learns either; it only reacts, so every dose is a step the thermostat cannot
 // see coming.
 //
-// The plan. With the culture known, the rate that holds the OD is r* = mu V / (60 kappa)
-// nominal ml/min. The controller asks for r* plus what it takes to bring the OD back to
-// the target over `horizon` cycles, and publishes the rates it expects to ask for in the
+// The plan. With the culture known, the run that holds the OD is r* = mu cycle / (60
+// beta) seconds. The controller asks for r* plus what it takes to bring the OD back to
+// the target over `horizon` cycles, and publishes the runs it expects to ask for in the
 // next `plan_cycles` cycles (`chemostat.pump1_plan`). Those are forecasts: a new reading
 // revises them, but only by as much as the reading moved the estimate.
 //
@@ -58,38 +61,32 @@ declare_variable("forecast_cycles", #{ direction: "input", defaultvalue: 12, min
 declare_variable("od_plan", #{ direction: "bidirectional", defaultvalue: "", label: "OD target plan", group: "Regulation",
                         description: "the OD targets expected in the cycles after this one (comma-separated; empty: the target stays)" });
 declare_variable("growth_rate", #{ defaultvalue: 0.0, unit: "1/h", record: true, label: "Growth rate (estimated)", group: "Regulation", plot: "Growth", precision: 3 });
-declare_variable("flow_factor", #{ defaultvalue: 1.0, record: true, label: "Pump factor (estimated)", group: "Regulation", precision: 3,
-                        description: "the medium really delivered per nominal ml" });
+declare_variable("dilution_rate", #{ defaultvalue: 0.0, unit: "1/s", record: true, label: "Dilution per pump second", group: "Regulation", precision: 4,
+                        description: "beta: the log OD removed by one second of the medium pump. This is what the filter learns" });
 declare_variable("flow", #{ defaultvalue: 0.0, unit: "ml/s", record: true, label: "Pump flow (estimated)", group: "Pumps", precision: 3,
-                        description: "the medium pump's real flow implied by the estimate: kappa times chemostat.flow" });
+                        description: "what beta says the medium pump delivers, for comparison with a measurement: beta times the culture volume. Nothing acts on it" });
 declare_variable("flow_learning", #{ defaultvalue: false, record: true, label: "Flow identifiable", group: "Regulation",
-                        description: "whether this cycle's dilution says anything about the pump's real flow: it does only where the dilution rate changes" });
+                        description: "whether this cycle says anything about the pump: it does only where the set-point moves and the pump ran" });
 declare_variable("flow_var", #{ defaultvalue: 0.0, record: true, label: "Pump flow, variance", group: "Pumps", precision: 4,
-                        description: "the filter's variance of kappa, as a fraction of the estimate squared: how far it is to be trusted" });
+                        description: "the filter's variance of beta, as a fraction of the estimate squared: how far it is to be trusted" });
 declare_variable("od_estimate", #{ defaultvalue: 0.0, unit: "OD", record: true, label: "OD (estimated)", group: "Regulation", plot: "OD", precision: 3 });
 
-// The filter. x = [l, mu, kappa]; P is kept as a 3x3 array of rows.
+// The filter. x = [l, mu, beta]; P is kept as a 3x3 array of rows.
 const SIG_OD = 0.023;         // OD reading noise (OD units at the target; relative below).
                               // The device's one-step sd, docs/measurements/flowrate.tex.
 const Q_MU = 0.0004;          // random walk of mu per cycle ((1/h)^2)
-// How far this cycle's dilution rate must differ from the recent one before the reading
-// says anything about kappa, as a fraction of the recent rate.
-const VV_FRAC = 0.3;
-const Q_KAPPA_REL = 0.02;     // random walk of kappa per cycle, as a fraction of it: a
-                              // walk of fixed size would be a different thing at
-                              // kappa = 0.26 than at kappa = 1
-const KAPPA_MIN = 0.02;       // the filter's own guard; the plausible range is the zigzag's
-const KAPPA_MAX = 20.0;
+const Q_KAPPA_REL = 0.02;     // random walk of beta per cycle, as a fraction of it: a
+                              // walk of fixed size would be a different thing at a slow
+                              // pump than at a fast one
 const Q_L = 1.0e-6;           // slack on l (model error)
 const MU_MAX = 6.0;
 
 
-persist.x = [];               // [l, mu, kappa], empty until the first reading
-persist.flow_used = 0.0;      // the chemostat.flow kappa is measured against
+persist.x = [];               // [l, mu, beta], empty until the first reading
 persist.p = [];
 state.last_time = -1.0;
-state.dosed_v = 0.0;          // the nominal volume dosed since the last reading
-state.plan = [];              // the rates planned for the coming cycles (ml/min)
+state.dosed_v = 0.0;          // how long the medium pump ran since the last reading (s)
+state.plan = [];              // the runs planned for the coming cycles (s)
 
 on(event("chemostat.settled"), "handle_settled");
 on(updated("od.value"), "handle_od");
@@ -106,9 +103,10 @@ fn handle_settled(info) {
     if od.calibrated { hold("chemostat.settled", 10.0); }
 }
 
-// What the chemostat really doses this cycle (its ramp spreads the requests).
+// How long the medium pump really runs this cycle (the chemostat's ramp spreads the
+// requests, and its dose limit may cut them).
 fn handle_pumping(info) {
-    state.dosed_v += chemostat.pump1_dosed * chemostat.cycle;
+    state.dosed_v += chemostat.pump1_dosed;
 }
 
 fn handle_od(info, value) {
@@ -121,7 +119,7 @@ fn handle_od(info, value) {
 }
 
 state.od = 0.0;
-state.vv_rate = 0.0;          // the recent dilution rate (of the vial, per minute)
+state.last_target = -1.0;     // the target at the last reading (< 0: none yet)
 
 fn handle_regulate(info) {
     release("chemostat.settled");
@@ -129,7 +127,6 @@ fn handle_regulate(info) {
     if value <= 0.0 { return; }
     let t = now();
     let dt = if state.last_time < 0.0 { chemostat.cycle * 60.0 } else { t - state.last_time };
-    rebase_kappa();
     let v = state.dosed_v;
     state.dosed_v = 0.0;
     state.last_time = t;
@@ -137,36 +134,34 @@ fn handle_regulate(info) {
     if persist.x.len() == 0 {
         start_filter(value);
     } else {
-        // Is kappa identifiable from this reading? What a cycle observes of (mu, kappa)
-        // is the one direction (dt, -v/V): a second, independent direction only comes
-        // from a cycle whose dilution rate differs from the last ones. Hold the dilution
-        // rate steady -- which is what a reactor at its target does -- and a growth rate
-        // and a dilution that cancel look identical for ever. So kappa is learnt where
-        // the dilution rate changes, which in practice is a zigzag's dilution leg, and
-        // held fixed everywhere else.
-        let vv = v / turbidostat.volume;
-        let rate = if dt > 0.0 { vv * 60.0 / dt } else { 0.0 };
-        let learning = (rate - state.vv_rate).abs() > VV_FRAC * max(state.vv_rate, 1.0e-4);
-        state.vv_rate = 0.7 * state.vv_rate + 0.3 * rate;
+        // Is beta identifiable from this reading? What a cycle observes of (mu, beta) is
+        // the one direction (dt, -v): a second, independent direction only comes from a
+        // cycle whose dilution differs from the last ones. A reactor held at a set-point
+        // never provides one -- a growth rate and a dilution that cancel look identical
+        // for ever -- so beta is learnt only while the set-point moves, which is a
+        // zigzag's dilution leg, and held fixed everywhere else. Plain turbidostat
+        // operation therefore never moves it: the residual goes to mu and the OD.
+        let learning = v > 0.0 && (turbidostat.target - state.last_target).abs() > 1.0e-9;
         turbidostat.flow_learning = learning;
         predict(dt, v, learning);
         update(value, learning);
     }
+    state.last_target = turbidostat.target;
     publish();
 
-    // The rate that holds the OD, and the correction that brings it to the target.
+    // The run that holds the OD, and the correction that brings it to the target.
     let x = persist.x;
-    let hold_rate = x[1] * turbidostat.volume / (60.0 * x[2]);
+    let hold_rate = x[1] * chemostat.cycle / (60.0 * x[2]);
     let err = x[0] - turbidostat.target.ln();        // > 0: above the target
-    let corr = err * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle);
+    let corr = err / (x[2] * turbidostat.horizon);
     // What a cycle normally doses is settled elsewhere: by the set-point it is asked to
     // track, which the planning zigzag walks down at the rate it wants the dilution to
-    // take. `chemostat.dose_limit` is the vial's spare headroom, and it binds only when something
-    // asks for more than that at once. It is real ml, so the nominal request it allows is
-    // that over kappa, with kappa held inside the pump's plausible flow range however far
-    // the filter has wandered: a small kappa would otherwise raise the cap without bound.
-    let k = clamp(x[2], chemostat.flow_min / persist.flow_used, chemostat.flow_max / persist.flow_used);
-    let cap = chemostat.dose_limit / (k * chemostat.cycle);
+    // take. `chemostat.dose_limit` binds only when something asks for more than that at
+    // once. It is pump seconds and so is the request, so no estimate stands between the
+    // two: the cap is the same whatever the filter believes about the pump. The
+    // chemostat enforces it as well; it is applied here so that the published plan says
+    // what will really be pumped.
+    let cap = chemostat.dose_limit;
     let rate = clamp(hold_rate + corr, 0.0, cap);
 
     // The plan: the same law applied to the estimate rolled forward, with the rate just
@@ -194,12 +189,11 @@ fn handle_regulate(info) {
     let far = max(n, turbidostat.forecast_cycles);
     let r = rate;
     for i in 0..far {
-        l += x[1] * chemostat.cycle / 60.0 - x[2] * r * chemostat.cycle / turbidostat.volume;
+        l += x[1] * chemostat.cycle / 60.0 - x[2] * r;
         ods.push(l.exp());
         let tgt = if i < targets.len() { targets[i] } else if targets.len() > 0 { targets[targets.len() - 1] } else { turbidostat.target };
         let e = l - tgt.ln();
-        r = clamp(x[1] * turbidostat.volume / (60.0 * x[2]) + e * turbidostat.volume / (x[2] * turbidostat.horizon * chemostat.cycle),
-                  0.0, cap);
+        r = clamp(x[1] * chemostat.cycle / (60.0 * x[2]) + e / (x[2] * turbidostat.horizon), 0.0, cap);
         if i < n { plan.push(r); }
     }
     state.plan = plan;
@@ -207,8 +201,7 @@ fn handle_regulate(info) {
     chemostat.pump1_rate = rate;
     // The waste rule, in the chemostat's own terms: four times a short medium run,
     // twice a long one, plus the clearing run.
-    let tm = rate * chemostat.cycle / chemostat.flow;
-    chemostat.pump2_rate = if rate > 0.0 { (2.0 * tm + 2.0 * min(tm, 2.0) + 4.2) * chemostat.flow / chemostat.cycle } else { 0.0 };
+    chemostat.pump2_rate = if rate > 0.0 { 2.0 * rate + 2.0 * min(rate, 2.0) + 4.2 } else { 0.0 };
     let text = "";
     for i in 0..plan.len() {
         if i > 0 { text += ","; }
@@ -223,19 +216,24 @@ fn handle_regulate(info) {
     turbidostat.od_forecast = fc;
 }
 
+// beta starts in the middle of the range the user says the pump lies in, on a log scale
+// because it is a scale: with the defaults (0.4 to 4 ml/s) that is 1.26 ml/s. Its prior
+// sd is a factor of about 2.5, which spans the range. There is no flow setting to start
+// from, and there should not be: a single number the user believes is what this filter
+// exists to replace.
 fn start_filter(value) {
-    if persist.flow_used <= 0.0 { persist.flow_used = chemostat.flow; }
-    persist.x = [value.ln(), 1.0, 1.0];
-    persist.p = [[0.04, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]];
+    let b = (chemostat.flow_min * chemostat.flow_max).sqrt() / turbidostat.volume;
+    persist.x = [value.ln(), 1.0, b];
+    persist.p = [[0.04, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, b * b]];
 }
 
-// l -> l + mu dt/3600 - kappa v / V; mu and kappa unchanged.
+// l -> l + mu dt/3600 - beta v; mu and beta unchanged.
 fn predict(dt, v, learning) {
     let x = persist.x;
-    let vv = v / turbidostat.volume;
+    let vv = v;
     x[0] += x[1] * dt / 3600.0 - x[2] * vv;
     persist.x = x;
-    // F = [[1, dt/3600, -v/V], [0,1,0], [0,0,1]]
+    // F = [[1, dt/3600, -v], [0,1,0], [0,0,1]]
     let a = dt / 3600.0;
     let p = persist.p;
     let f = [[1.0, a, -vv], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -252,21 +250,21 @@ fn update(value, learning) {
     let r = sig * sig;
     // H = [od_hat, 0, 0]
     let s = p[0][0] * od_hat * od_hat + r;
-    // Kappa is only moved by a reading that can see it. Held fixed otherwise, the
+    // beta is only moved by a reading that can see it. Held fixed otherwise, the
     // residual goes to the OD and the growth rate, which the reading does see.
     let k = [p[0][0] * od_hat / s, p[1][0] * od_hat / s, if learning { p[2][0] * od_hat / s } else { 0.0 }];
     let nu = value - od_hat;
     x[0] += k[0] * nu;
     x[1] = clamp(x[1] + k[1] * nu, 0.0, MU_MAX);
-    x[2] = clamp(x[2] + k[2] * nu, KAPPA_MIN, KAPPA_MAX);
+    x[2] = clamp(x[2] + k[2] * nu, chemostat.flow_min / turbidostat.volume, chemostat.flow_max / turbidostat.volume);
     persist.x = x;
     // P = (I - K H) P (I - K H)' + K R K'. The short form P -= K H P is only right for the
-    // gain the filter would have chosen itself; here the kappa row of the gain is forced to
-    // zero while kappa is held, and then the short form leaves P asymmetric, and leaves the
-    // covariance between kappa and the OD untouched -- which predict keeps adding to, so it
-    // grows without bound and the first reading that can see kappa moves it on a gain built
+    // gain the filter would have chosen itself; here the beta row of the gain is forced to
+    // zero while beta is held, and then the short form leaves P asymmetric, and leaves the
+    // covariance between beta and the OD untouched -- which predict keeps adding to, so it
+    // grows without bound and the first reading that can see beta moves it on a gain built
     // from an inflated cross term. This form is valid for any gain: with the optimal gain it
-    // is the short form to the last bit, and with the kappa row held it keeps P symmetric
+    // is the short form to the last bit, and with the beta row held it keeps P symmetric
     // and shrinks that cross term by R/S each reading.
     let a = [];
     for i in 0..3 {
@@ -295,40 +293,17 @@ fn update(value, learning) {
 fn publish() {
     turbidostat.od_estimate = persist.x[0].exp();
     turbidostat.growth_rate = persist.x[1];
-    turbidostat.flow_factor = persist.x[2];
-    // Published already inside the plausible range: whoever acts on it should not have
-    // to know how a pump can behave, and the filter is the only thing here that
-    // estimates the flow at all.
-    turbidostat.flow = clamp(persist.x[2] * persist.flow_used, chemostat.flow_min, chemostat.flow_max);
+    turbidostat.dilution_rate = persist.x[2];
+    // What beta says the pump delivers, for the user to hold against a measurement.
+    // Nothing in the loop reads it.
+    turbidostat.flow = persist.x[2] * turbidostat.volume;
     turbidostat.flow_var = persist.p[2][2] / (persist.x[2] * persist.x[2]);
-}
-
-// kappa is a factor on whatever chemostat.flow was in force. If that setting changes
-// (the zigzag acts on the estimate), rescale kappa so the real flow it implies stays
-// where the filter had it, and rescale its variance with it.
-fn rebase_kappa() {
-    let f = chemostat.flow;
-    if persist.flow_used <= 0.0 { persist.flow_used = f; return; }
-    if f == persist.flow_used { return; }
-    let r = persist.flow_used / f;
-    // A dose already commanded was timed against the old setting: in nominal ml of the
-    // new one it is that much larger.
-    state.dosed_v /= r;
-    if persist.x.len() > 0 {
-        persist.x[2] *= r;
-        persist.p[2][2] *= r * r;
-        persist.p[0][2] *= r;
-        persist.p[2][0] *= r;
-        persist.p[1][2] *= r;
-        persist.p[2][1] *= r;
-    }
-    persist.flow_used = f;
 }
 
 fn add_q(p, cycles, learning) {
     p[0][0] += Q_L * cycles;
     p[1][1] += Q_MU * cycles;
-    // Only while kappa is being learnt. A random walk on a state the readings cannot see
+    // Only while beta is being learnt. A random walk on a state the readings cannot see
     // is a licence to wander: the growth rate would drift to cancel it and both would run
     // away, each explaining the other.
     if learning {

@@ -11,7 +11,6 @@ use chibio_api::ids::{Led, Output, PumpId, Slot};
 use chibio_hal_core::{HalCore, HalCoreOptions};
 use chibio_sim::{PhysicsParams, ReactorConfig, SimBackend, SimBuilder};
 use serde_json::{Value as J, json};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -1015,6 +1014,7 @@ fn thermo_run(
     s.host.start(StartOptions::default()).unwrap();
     let w = |k: &str, x: f64| crate::adapters::testutil::api_write(&s.store, k, Value::Float(x)).unwrap();
     w("thermostat.target", target(0.0));
+    w("chemostat.dose_limit", 10.0);     // not the subject here: it must not clip the trains
     w("chemostat.pump1_rate", rate(0.0));
     crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_smoothing", Value::Int(smoothing)).unwrap();
     s.host.activate("thermostat").unwrap();
@@ -1089,8 +1089,8 @@ fn dosing_droop_against_the_device() {
     for (what, told, smoothing, limit) in [
         ("as the device ran it", 4.0f64, 1i64, 0.0f64),
         ("with this branch's ramp", 4.0, 4, 0.0),
-        ("told the truth, the same real dose", 1.05, 1, 1.3),
-        ("told the truth, the declared 5 ml", 1.05, 1, 5.0),
+        ("told the truth, the same real dose", 1.05, 1, 0.0),
+        ("told the truth, a four-second limit", 1.05, 1, 4.0),
     ] {
         let (mut down, mut up, mut dosed) = (Vec::new(), Vec::new(), Vec::new());
         for seed in [21u64, 22, 23] {
@@ -1099,7 +1099,7 @@ fn dosing_droop_against_the_device() {
             let m: Vec<f64> = late.chunks(6).map(|c| c.iter().map(|x| x.temp - 37.0).sum::<f64>() / c.len() as f64).collect();
             down.push(m.iter().cloned().fold(0.0f64, f64::min));
             up.push(m.iter().cloned().fold(0.0f64, f64::max));
-            let runs: Vec<f64> = late.iter().filter(|r| r.dosed > 0.0).map(|r| r.dosed * phys.pump_flow_ml_s[0] / r.flow).collect();
+            let runs: Vec<f64> = late.iter().filter(|r| r.dosed > 0.0).map(|r| r.dosed * phys.pump_flow_ml_s[0]).collect();
             if !runs.is_empty() {
                 dosed.push(runs.iter().sum::<f64>() / runs.len() as f64);
             }
@@ -1189,8 +1189,8 @@ fn trains(on: f64, off: f64, q: f64, start: f64) -> impl Fn(f64) -> f64 {
     }
 }
 
-/// Like a turbidostat: trains of random length and rate (nominal 2-11 ml/min, i.e.
-/// 0.5-3 ml/min delivered).
+/// Like a turbidostat: trains of random length and run (0.5-2.75 s a cycle, i.e.
+/// 0.5-2.9 ml of the device's pump).
 fn turbidostat_like(seed: u64, start: f64) -> impl Fn(f64) -> f64 {
     let mut rng = chibio_sim::rng::Rng::new(seed);
     let mut segs = Vec::new();
@@ -1198,7 +1198,7 @@ fn turbidostat_like(seed: u64, start: f64) -> impl Fn(f64) -> f64 {
     while t < 40.0 * 3600.0 {
         let on = (5.0 + 25.0 * rng.uniform()) * 60.0;
         let off = (5.0 + 20.0 * rng.uniform()) * 60.0;
-        segs.push((t, t + on, 2.0 + 9.0 * rng.uniform()));
+        segs.push((t, t + on, 0.5 + 2.25 * rng.uniform()));
         t += on + off;
     }
     move |t| segs.iter().find(|s| s.0 <= t && t < s.1).map_or(0.0, |s| s.2)
@@ -1225,7 +1225,6 @@ const KF_ZIGZAG: &str = include_str!("thermostat_variants/kf_zigzag.rhai");
 
 /// One row of a full-loop run (OD, chemostat, turbidostat, thermostat).
 /// Set only by the study whose business is to report a spill rather than fail on it.
-static ALLOW_SPILL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 struct LoopRow {
@@ -1250,7 +1249,7 @@ struct LoopRow {
     /// the turbidostat's own estimate of the pump's real flow (NaN: it publishes none)
     est_flow: f64,
     /// kappa itself: real ml delivered per nominal ml, as the filter has it
-    kappa: f64,
+    beta: f64,
     /// the filter's relative variance on kappa
     kappa_var: f64,
     /// was this cycle's reading one that could see kappa?
@@ -1274,20 +1273,18 @@ fn loop_run_zig(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoo
 #[allow(clippy::too_many_arguments)]
 fn loop_run_at(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64, at: &dyn Fn(&Sim, f64)) -> Vec<LoopRow> {
     let told = physics.pump_flow_ml_s[0];
-    loop_run_told(zigzag, thermo, turbi, plan, smoothing, physics, seed, od0, target, secs, at, told, 1.3, 0.0)
+    loop_run_told(zigzag, thermo, turbi, plan, smoothing, physics, seed, od0, target, secs, at, told, 0.0, 0.0)
 }
 
-/// As `loop_run_at`, which tells the scripts the pump's real flow and sets the dose
-/// limit to the volume the device's own runs delivered: a mis-set flow is a case of its
-/// own, not the default. `told` is the flow the scripts are given and `limit` the dose
-/// limit, either 0 to leave the default. Both are written before anything is activated,
-/// since the planning zigzag owns the flow from then on.
+/// As `loop_run_at`, which tells the scripts the pump's real flow and leaves the dose
+/// limit at its default: a mis-set flow is a case of its own, not the default. `told` is
+/// the flow the scripts are given and `limit` the dose limit, either 0 to leave the
+/// default.
 ///
-/// The two belong together. `dose_limit` is nominal ml for the production turbidostat,
-/// so what it really allows depends on what the scripts believe the flow to be: its
-/// declared default of 5 ml is 1.3 real ml at the device's mis-set flow of 4 against a
-/// real 1.05, and a quarter of the vial once the flow is told the truth. Telling the
-/// truth and keeping the number is a different experiment, not a corrected one.
+/// The two no longer interact. `dose_limit` is a pump time, so what it lets into the
+/// vial is that time times the pump's real flow whatever any script believes; and only
+/// the production turbidostat reads `chemostat.flow` at all, since its control law is
+/// written in millilitres. The Kalman turbidostat reads neither.
 #[allow(clippy::too_many_arguments)]
 fn loop_run_told(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smoothing: i64, physics: PhysicsParams, seed: u64, od0: f64, target: &dyn Fn(f64) -> f64, secs: f64, at: &dyn Fn(&Sim, f64), told: f64, limit: f64, share: f64) -> Vec<LoopRow> {
     // Calibrate on the medium (as in the lab), then inoculate: a growing culture drifts
@@ -1378,7 +1375,7 @@ fn loop_run_told(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smo
             od_target: s.store.get_f64("turbidostat.target").unwrap_or(f64::NAN),
             flow: s.f("chemostat.flow"),
             est_flow: s.store.get_f64("turbidostat.flow").unwrap_or(f64::NAN),
-            kappa: s.store.get_f64("turbidostat.flow_factor").unwrap_or(f64::NAN),
+            beta: s.store.get_f64("turbidostat.dilution_rate").unwrap_or(f64::NAN),
             kappa_var: s.store.get_f64("turbidostat.flow_var").unwrap_or(f64::NAN),
             learning: matches!(s.store.get("turbidostat.flow_learning"), Ok(Value::Bool(true))),
             overflow: snap.overflow_ml,
@@ -1389,7 +1386,7 @@ fn loop_run_told(zigzag: Option<&str>, thermo: &str, turbi: &str, plan: i64, smo
     // No study in this report used to look at this, so none would have noticed the vial
     // spilling. Every loop run now does, except the one study whose subject is the spill.
     let spilt = rows.last().map(|r| r.overflow).unwrap_or(0.0);
-    assert!(spilt <= 0.0 || ALLOW_SPILL.load(Ordering::Relaxed), "the vial spilt {spilt:.2} ml");
+    assert!(spilt <= 0.0, "the vial spilt {spilt:.2} ml");
     // The plan must reach the thermostat, or the comparison measures nothing.
     assert_eq!(plan > 0, plans > 0, "pump1_plan published in {plans} of {} samples, plan_cycles {plan}", rows.len());
     rows
@@ -1497,7 +1494,7 @@ fn dilution_against_calibration() {
             let plan = if std::ptr::eq(turbi, TURBIDOSTAT) { 0 } else { 3 };
             // What the dose limit really admits: 1.3 real ml either way, so the two
             // calibrations differ in what the scripts believe and in nothing else.
-            let limit = if told < 2.0 { 1.3 } else { 5.0 };
+            let limit = 0.0;      // the default, a pump time: the same whatever the scripts are told
             let (mut dil, mut grow, mut rates) = (Vec::new(), Vec::new(), Vec::new());
             for seed in [21u64, 22, 23] {
                 let rows = loop_run_told(Some(zig), THERMOSTAT, turbi, plan, smoothing, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, limit, 0.0);
@@ -1524,7 +1521,7 @@ fn dilution_against_calibration() {
                             // is only the request. Real ml is comparable across
                             // calibrations; a share of the limit is not, because the two
                             // turbidostats read the limit in different units.
-                            let want: f64 = late[k..j].iter().map(|r| r.dosed * flow / r.flow).sum::<f64>() / (j - k) as f64;
+                            let want: f64 = late[k..j].iter().map(|r| r.dosed * flow).sum::<f64>() / (j - k) as f64;
                             rates.push(want);
                         }
                     }
@@ -1559,7 +1556,7 @@ fn the_four_loops() {
     // What the scripts are told about the pump, and the dose limit that goes with it:
     // 5 nominal ml at a mis-set flow of 4 is the 1.3 real ml the device delivered, so
     // telling the truth means asking for that volume, not keeping the number.
-    for (cal, flow, told, limit) in [("told", 1.05f64, 1.05f64, 1.3f64), ("mis-told", 1.05, 4.0, 0.0)] {
+    for (cal, flow, told, limit) in [("told", 1.05f64, 1.05f64, 0.0f64), ("mis-told", 1.05, 4.0, 0.0)] {
         let phys = PhysicsParams {
             mu_max_per_h: 60.0 * std::f64::consts::LN_2 / 20.0,
             pump_flow_ml_s: [flow, flow, 4.0, 4.0],
@@ -1669,11 +1666,18 @@ fn the_four_loops() {
 /// takes more real ml than its headroom, too large a kappa lowers it below what a growing
 /// culture needs and the reactor starves. This run follows kappa for eight hours -- past
 /// the four every table stops at -- and reports both failures where they happen.
-/// `cargo test --release -p chibio-control --lib -- kappa_against_the_dose_limit --ignored --nocapture`
+/// The dose limit is a pump time, so what it lets into the vial is that time times
+/// whatever the pump really delivers -- and nothing in the loop has to believe a flow
+/// for that to hold. This measures it: the worst real volume a cycle brought in,
+/// against the limit times the pump's true flow, for a short and a long limit, with and
+/// without a zigzag. It also reports where beta -- the dilution one pump second makes,
+/// the only thing about the pump the filter estimates -- can be trusted, which is only
+/// where a set-point moves.
+///
+/// `cargo test --release -p chibio-control --lib -- the_dose_limit_holds --ignored --nocapture`
 #[test]
 #[ignore]
-fn kappa_against_the_dose_limit() {
-    ALLOW_SPILL.store(true, Ordering::Relaxed);
+fn the_dose_limit_holds_whatever_the_filter_believes() {
     let h = 3600.0;
     let steady = |_: f64| 0.5;
     let flow = 1.05f64;
@@ -1684,56 +1688,38 @@ fn kappa_against_the_dose_limit() {
     };
     // What a 20-minute doubling in 20 ml needs just to stand still, in real ml a minute.
     let need = 20.0 * 60.0 * std::f64::consts::LN_2 / 20.0 / 60.0;
-    for (what, told, limit) in [
-        ("told the truth", 1.05f64, 1.3f64),
-        ("told the truth, a 5 ml headroom", 1.05, 5.0),
-        ("mis-told 4.0", 4.0, 1.3),
-        ("mis-told 4.0, a 5 ml headroom", 4.0, 5.0),
-    ] {
+    let beta_true = flow / 20.0;
+    for (what, limit) in [("the default limit", 1.25f64), ("a four-second limit", 4.0)] {
         for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
             for seed in [21u64, 22, 23] {
-                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 8.0 * h, &|_, _| {}, told, limit, 0.0);
-                // kappa at the end, the cap it implies, and what the loop actually did.
-                let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 7.0 * h && r.kappa.is_finite() && r.kappa > 0.0).collect();
+                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 8.0 * h, &|_, _| {}, flow, limit, 0.0);
+                let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 7.0 * h && r.beta.is_finite() && r.beta > 0.0).collect();
                 if late.is_empty() {
                     continue;
                 }
-                let k_hat = late.iter().map(|r| r.kappa).sum::<f64>() / late.len() as f64;
-                // The relative variance the filter has on kappa: what the zigzag's gate
-                // reads before it adopts an estimate into chemostat.flow.
-                let k_var = late.iter().map(|r| r.kappa_var).sum::<f64>() / late.len() as f64;
-                // Kappa is defined against whatever chemostat.flow is at the time, and the
-                // planning zigzag moves that: the truth to compare against is the pump's
-                // real flow over the flow in force, not over the flow it was first told.
-                let k_true_of = |r: &LoopRow| if r.flow > 0.0 { flow / r.flow } else { f64::NAN };
-                let k_true = late.iter().map(|r| k_true_of(r)).sum::<f64>() / late.len() as f64;
-                // The nominal cap the filter's kappa implies, and the real ml it lets in.
-                let cap_nominal = limit / k_hat;
-                let cap_real = cap_nominal * k_true;
-                // What the vial actually got, in real ml a cycle: the request after the
-                // chemostat's own cap and after any cut the waste run forced, which is
-                // `dosed`, not `rate`. Both are followed, because the gap between them is
-                // itself the question: a cap the turbidostat breaches but the chemostat
-                // catches is not a cap on the vial.
+                let b_hat = late.iter().map(|r| r.beta).sum::<f64>() / late.len() as f64;
+                let b_var = late.iter().map(|r| r.kappa_var).sum::<f64>() / late.len() as f64;
+                // What the vial really got, in ml a cycle: the request after the ramp,
+                // after the chemostat's dose limit and after any cut the waste run
+                // forced, which is `dosed`, not `rate`.
                 let after = rows.iter().filter(|r| r.t > 600.0);
                 let (mut worst_real, mut worst_asked) = (0.0f64, 0.0f64);
                 for r in after {
-                    worst_real = worst_real.max(r.dosed * k_true_of(r));
-                    worst_asked = worst_asked.max(r.rate * k_true_of(r));
+                    worst_real = worst_real.max(r.dosed * flow);
+                    worst_asked = worst_asked.max(r.rate * flow);
                 }
+                let allowed = limit * flow;
                 let od_late = late.iter().map(|r| r.od).sum::<f64>() / late.len() as f64;
                 let od_max = rows.iter().map(|r| r.od).fold(0.0f64, f64::max);
                 let spilt = rows.last().map(|r| r.overflow).unwrap_or(0.0);
                 let learnt = rows.iter().filter(|r| r.learning).count();
                 eprintln!(
-                    "{what} / {mode} seed {seed}: kappa {k_hat:.3} of a true {k_true:.3}; \
-                     the cap it implies is {cap_nominal:.2} nominal = {cap_real:.2} real ml \
-                     against a {limit:.1} ml headroom and a {need:.2} ml/min need; \
-                     worst delivered {worst_real:.2} real ml, {:.1} times the headroom \
-                     (asked {worst_asked:.2}); \
-                     OD {od_late:.2} (max {od_max:.2}); \
-                     spilt {spilt:.1} ml; relative variance {k_var:.4}; learnt in {learnt} of {} samples",
-                    worst_real / limit, rows.len()
+                    "{what} / {mode} seed {seed}: beta {b_hat:.4} of a true {beta_true:.4} \
+                     (flow {:.2} of {flow:.2} ml/s); worst delivered {worst_real:.2} ml against \
+                     the {allowed:.2} ml the limit allows, {:.2} times it (asked {worst_asked:.2}); \
+                     need {need:.2} ml/min; OD {od_late:.2} (max {od_max:.2}); spilt {spilt:.1} ml; \
+                     relative variance {b_var:.4}; learnt in {learnt} of {} samples",
+                    b_hat * 20.0, worst_real / allowed, rows.len()
                 );
             }
         }
@@ -1767,7 +1753,7 @@ fn kappa_is_held_where_it_is_not_identifiable() {
         for (mode, zig) in [("steady", None), ("zigzag", Some(KF_ZIGZAG))] {
             let (mut early, mut late, mut mu) = (Vec::new(), Vec::new(), Vec::new());
             for seed in [21u64, 22, 23] {
-                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, 1.3, 0.0);
+                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, told, 0.0, 0.0);
                 let est = |t0: f64, t1: f64| -> Vec<f64> {
                     rows.iter().filter(|r| r.t > t0 && r.t <= t1 && r.est_flow.is_finite() && r.est_flow > 0.0).map(|r| r.est_flow).collect()
                 };
@@ -1802,11 +1788,11 @@ fn kappa_is_held_where_it_is_not_identifiable() {
     }
 }
 
-/// What the dose limit costs. The limit sets how much medium a cycle may bring in, so it
-/// sets the thermal step directly, and it is the one setting that trades the OD loop's
-/// authority against the temperature. Below about 0.2 ml a dose is a run of
-/// 0.2 s, which the pump cannot place accurately (the duration error alone is
-/// 0.1 s here), so the useful range is 0.2 to 4 ml.
+/// What the dose limit costs. The limit sets how long the medium pump may run in a
+/// cycle, so it sets the thermal step directly, and it is the one setting that trades
+/// the OD loop's authority against the temperature. A run much under 0.2 s cannot be
+/// placed accurately (the duration error alone is 0.1 s here), and at the device's
+/// 1.05 ml/s the useful range of 0.2 to 4 ml is 0.2 to 4 s.
 /// `cargo test --release -p chibio-control --lib -- dose_limit_sweep --ignored --nocapture`
 #[test]
 #[ignore]
@@ -1827,8 +1813,8 @@ fn dose_limit_sweep() {
         ("as it stands (PI), dose limit", LEGACY_PI, TURBIDOSTAT, ZIGZAG, 0i64, 1i64, false),
         ("planned loop, dilution share", THERMOSTAT, KF_TURBIDOSTAT, KF_ZIGZAG, 3, 1, true),
     ] {
-        for setting in if shares { [0.15f64, 0.25, 0.35, 0.5, 0.7] } else { [0.2f64, 0.5, 1.3, 2.0, 4.0] } {
-            let limit = if shares { 5.0 } else { setting };
+        for setting in if shares { [0.15f64, 0.25, 0.35, 0.5, 0.7] } else { [0.2f64, 0.5, 1.25, 2.0, 4.0] } {
+            let limit = if shares { 4.0 } else { setting };
             let (mut means, mut doses, mut dil) = (Vec::new(), Vec::new(), Vec::new());
             // What the dilution leg itself asks for, which is what the share is meant to
             // set: the mean and the largest dose of the cycles whose set-point is below
@@ -1838,7 +1824,7 @@ fn dose_limit_sweep() {
                 let rows = loop_run_told(Some(zig), thermo, turbi, plan, smoothing, phys.clone(), seed, 0.3, &steady, 4.0 * h, &|_, _| {}, flow, limit, if shares { setting } else { 0.0 });
                 let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > 2.0 * h).collect();
                 let m: Vec<f64> = late.chunks(6).map(|c| c.iter().map(|x| x.temp - 37.0).sum::<f64>() / c.len() as f64).collect();
-                doses.extend(late.iter().filter(|r| r.dosed > 0.0).map(|r| r.dosed * flow / r.flow));
+                doses.extend(late.iter().filter(|r| r.dosed > 0.0).map(|r| r.dosed * flow));
                 for w in late.windows(2) {
                     if w[0].od_target <= 0.54 {
                         let ml = w[0].dosed * flow / w[0].flow;
@@ -1909,7 +1895,7 @@ fn lookahead_sweep() {
                     if r.dosed > 0.0 {
                         // Nominal ml are against the flow in force, which the planning
                         // zigzag moves as it learns.
-                        let delivered = r.dosed * phys.pump_flow_ml_s[0] / r.flow;
+                        let delivered = r.dosed * phys.pump_flow_ml_s[0];
                         steps.push(delivered / phys.volume_ml * (37.0 - phys.medium_c.unwrap_or(37.0)));
                     }
                 }
@@ -2161,8 +2147,7 @@ fn against_the_ideal_controller() {
         let rows = loop_run(KF_TURBIDOSTAT, 3, 1, phys.clone(), 21, 0.3, &steady, 2.0 * h);
         let late: Vec<&LoopRow> = rows.iter().filter(|r| r.t > h).collect();
         let dosed: f64 = late.iter().map(|r| r.dosed).sum::<f64>() / late.len() as f64;
-        let flow = late.iter().map(|r| r.flow).sum::<f64>() / late.len() as f64;
-        let delivered = dosed * phys.pump_flow_ml_s[0] / flow;
+        let delivered = dosed * phys.pump_flow_ml_s[0];
         let step = delivered / phys.volume_ml * (37.0 - phys.medium_c.unwrap_or(37.0));
         eprintln!("{name}: 1-min mean rms {r1:.3} worst {w1:.2}; 10-s rms {r10:.3} worst {w10:.2}; dose step {step:.2} (ideal worst {:.2})", step / 2.0);
     }
@@ -2176,7 +2161,7 @@ fn thermostat_compensates_the_medium() {
     // The same seeds at every lag: a lag trend measured one seed per lag is a seed
     // trend as much as a lag one.
     for lag in [15.0f64, 60.0, 85.0] {
-        let rate = trains(12.0, 12.0, 6.0, 3600.0);
+        let rate = trains(12.0, 12.0, 1.5, 3600.0);
         let run = |code| {
             let mut v = Vec::new();
             for seed in [3u64, 4, 5] {
@@ -2207,7 +2192,7 @@ fn thermostat_compensates_the_medium() {
 #[test]
 fn chemostat_ramps_the_medium_in_and_out() {
     let s = sim(PhysicsParams::default(), 0.3, 1);
-    s.start(&["chemostat"], &[("chemostat.pump1_rate", Value::Float(8.0)), ("chemostat.pump1_smoothing", Value::Int(4))]);
+    s.start(&["chemostat"], &[("chemostat.pump1_rate", Value::Float(8.0)), ("chemostat.pump1_smoothing", Value::Int(4)), ("chemostat.dose_limit", Value::Float(10.0))]);
     let mut seen = Vec::new();
     for k in 0..12 {
         if k == 6 {
@@ -2231,7 +2216,7 @@ fn chemostat_ramps_the_medium_in_and_out() {
 /// longer than a cycle the trains leave smaller worst deviations than with the ramp alone.
 #[test]
 fn thermostat_heats_ahead_of_a_planned_train() {
-    let rate = trains(12.0, 12.0, 6.0, 3600.0);
+    let rate = trains(12.0, 12.0, 1.5, 3600.0);
     let from = 3600.0 + 24.0 * 60.0;
     // Three seeds pooled, as above.
     let (mut dr, mut dp) = (Vec::new(), Vec::new());
@@ -2257,15 +2242,15 @@ fn thermostat_heats_ahead_of_a_planned_train() {
 #[test]
 fn chemostat_waste_keeps_up_with_the_ramp_in_every_cycle() {
     let s = sim(PhysicsParams::default(), 0.3, 1);
-    s.start(&["chemostat"], &[("chemostat.pump1_smoothing", Value::Int(4))]);
+    s.start(&["chemostat"], &[("chemostat.pump1_smoothing", Value::Int(4)), ("chemostat.dose_limit", Value::Float(10.0))]);
     let set = |p1: f64| {
         // As the turbidostat sets them: the waste for the request, 0 without one.
-        let p2 = if p1 > 0.0 { 4.0 * p1 + 4.2 * 4.0 } else { 0.0 };
+        let p2 = if p1 > 0.0 { 4.0 * p1 + 4.2 } else { 0.0 };
         crate::adapters::testutil::api_write(&s.store, "chemostat.pump1_rate", Value::Float(p1)).unwrap();
         crate::adapters::testutil::api_write(&s.store, "chemostat.pump2_rate", Value::Float(p2)).unwrap();
     };
-    // Requests per minute: a train, a stop, a short one, a step down, a stop.
-    let plan = [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 3.0, 3.0, 0.0, 12.0, 12.0, 12.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // Requests (pump seconds) per minute: a train, a stop, a short one, a step down, a stop.
+    let plan = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.75, 0.75, 0.0, 3.0, 3.0, 3.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let dt = 0.25;
     let mut runs: [Vec<(f64, f64)>; 2] = [Vec::new(), Vec::new()];
     let mut since: [Option<f64>; 2] = [None, None];
@@ -2308,7 +2293,7 @@ fn chemostat_waste_keeps_up_with_the_ramp_in_every_cycle() {
 #[test]
 fn thermostat_heats_ahead_of_a_medium_ramp() {
     for lag in [15.0, 85.0] {
-        let rate = trains(12.0, 12.0, 6.0, 3600.0);
+        let rate = trains(12.0, 12.0, 1.5, 3600.0);
         let from = 3600.0 + 24.0 * 60.0;
         // Three seeds pooled: a worst case taken from one run is seed luck, not a
         // property of the controller.
@@ -2356,7 +2341,7 @@ fn thermostat_cold_start_for_any_heater_lag() {
 /// feed-forward is unlearnt; the overshoot stays harmless.
 #[test]
 fn thermostat_survives_an_empty_medium_bottle() {
-    let rate = trains(12.0, 12.0, 6.0, 3600.0);
+    let rate = trains(12.0, 12.0, 1.5, 3600.0);
     let empty = |s: &Sim, t: f64| {
         if t == 3.0 * 3600.0 {
             s.sim.set_physics(Slot::M0, |p| p.pump_flow_ml_s[0] = 0.0);
@@ -2399,11 +2384,11 @@ fn thermostat_traces() {
         ("cold_lag40", dosing_physics(40.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
         ("cold_lag85", dosing_physics(85.0), 25.0, 1.5 * h, Box::new(|_| 37.0), Box::new(|_| 0.0), NO_EVENTS),
         ("steps", dosing_physics(40.0), 37.0, 6.0 * h, Box::new(move |t| if (2.0 * h..4.0 * h).contains(&t) { 30.0 } else { 37.0 }), Box::new(|_| 0.0), NO_EVENTS),
-        ("trains", dosing_physics(40.0), 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 6.0, h)), NO_EVENTS),
+        ("trains", dosing_physics(40.0), 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 1.5, h)), NO_EVENTS),
         ("turbidostat", dosing_physics(40.0), 37.0, 10.0 * h, Box::new(|_| 37.0), Box::new(turbidostat_like(11, h)), NO_EVENTS),
-        ("cold_medium", PhysicsParams { medium_c: Some(18.0), ..dosing_physics(40.0) }, 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 4.0, h)), NO_EVENTS),
+        ("cold_medium", PhysicsParams { medium_c: Some(18.0), ..dosing_physics(40.0) }, 37.0, 7.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 1.0, h)), NO_EVENTS),
         ("lag_step", dosing_physics(30.0), 37.0, 10.0 * h, Box::new(move |t| if (7.0 * h..8.5 * h).contains(&t) { 33.0 } else { 37.0 }), Box::new(turbidostat_like(12, h)), &lag_step),
-        ("empty_bottle", dosing_physics(40.0), 37.0, 8.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 6.0, h)), &empty),
+        ("empty_bottle", dosing_physics(40.0), 37.0, 8.0 * h, Box::new(|_| 37.0), Box::new(trains(12.0, 12.0, 1.5, h)), &empty),
     ];
     let only = std::env::var("THERMO_TRACE_ONLY").ok();
     for (name, phys, t0, secs, target, rate, at) in &scen {

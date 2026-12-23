@@ -19,13 +19,19 @@
 // The pump rates may be set by the user or by another script. If the waste pump
 // would not keep up with the medium pump, its rate is raised.
 //
+// The rates are pump seconds per cycle, not volumes: the chemostat runs a pump for as
+// long as it is asked to and never converts that to millilitres, so no part of it
+// depends on how much a pump really delivers. `dose_limit` caps the medium run, so the
+// most that can enter the vial in a cycle is that many seconds times the fastest the
+// pump can run, whatever the controller asks for and however wrong the controller is.
+//
 // With `pump1_smoothing` above 1 the medium pump doses the mean of the last that many
 // requested rates (`pump1_rate`), so a change of the rate ramps in over that many
 // cycles. What it doses this cycle is `pump1_dosed`. What the ramp will still pump of the requests
 // so far is `pump1_pending`: the turbidostat counts it as pumped.
 //
 // `pump1_plan` is for whoever sets `pump1_rate` (the turbidostat) to say which rates it
-// expects to request in the cycles after this one (ml/min, comma-separated; empty: the
+// expects to request in the cycles after this one (s, comma-separated; empty: the
 // request stays as it is). The writer may revise it every cycle, but should keep
 // revisions rare and small: others act on it. It is purely informational: the chemostat
 // neither reads nor writes it. The thermostat runs `pump1_rate` and the plan through the ramp to heat
@@ -37,38 +43,41 @@ own(["stir", "pump1", "pump2"]);
 declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.9, min: 0.0, max: 1.0, label: "Stirring level", group: "Stirring", step: 0.1, precision: 2 });
 declare_variable("stir_idle", #{ direction: "input", defaultvalue: 0.0, min: 0.0, max: 1.0, label: "Idle stirring level", group: "Stirring", step: 0.01, precision: 2,
                        description: "the level the stirrer runs at while the culture settles and is pumped, instead of stopping (0: it stops, as in legacy)" });
-declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
-                        label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
-                        label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
+declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "s", direction: "bidirectional", record: true,
+                        label: "Medium pump run", group: "Pumps", plot: "Pumps", precision: 2,
+                        description: "how long the medium pump runs each cycle (capped by `dose_limit`)" });
+declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "s", direction: "bidirectional", record: true,
+                        label: "Waste pump run", group: "Pumps", plot: "Pumps", precision: 2,
+                        description: "how long the waste pump runs each cycle (raised if the medium needs it)" });
 // 1, as in legacy. A longer ramp lets the thermostat heat ahead of a change of rate
 // (docs/thermostat-v2/report.tex, section 5.3), but it also delays what the OD loop asks
-// for, and the production turbidostat counts the medium it still owes in nominal ml: with
-// `flow` set too high and a ramp, it believes it has dosed more than it has and a
-// dilution can fail to finish at all. So the ramp is opt-in, and the scripts that plan
-// their dosing set it themselves.
+// for. So the ramp is opt-in, and the scripts that plan their dosing set it themselves.
 declare_variable("pump1_smoothing", #{ direction: "input", defaultvalue: 1, min: 1, max: 10, label: "Medium ramp", group: "Pumps", unit: "cycles",
                              description: "the medium pump doses the mean of the requested rates of this many cycles (1: as requested)" });
-declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "ml/min", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2 });
+declare_variable("pump1_dosed", #{ defaultvalue: 0.0, unit: "s", record: true, label: "Medium dosed", group: "Pumps", plot: "Pumps", precision: 2,
+                        description: "how long the medium pump really runs this cycle: the request after the ramp, the dose limit and the waste pump" });
 declare_variable("pump1_plan", #{ defaultvalue: "", direction: "bidirectional", label: "Medium plan", group: "Pumps",
-                        description: "the medium pump rates expected to be requested in the cycles after this one (ml/min, comma-separated; empty: the rate stays). A forecast, revised as rarely as possible. Informational: the chemostat does not use it" });
-declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "ml", label: "Medium still to pump", group: "Pumps", precision: 2,
-                           description: "what the ramp will still pump of the rates requested so far (nominal)" });
-declare_variable("flow", #{ direction: "bidirectional", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
-// The range the flow is believed to lie in. The chemostat itself never reads these: they
-// live here so that whoever measures the flow sets all three in one place. A script that
-// estimates the flow (the Kalman turbidostat) is held to them.
+                        description: "the medium pump runs expected to be requested in the cycles after this one (s, comma-separated; empty: the rate stays). A forecast, revised as rarely as possible. Informational: the chemostat does not use it" });
+declare_variable("pump1_pending", #{ defaultvalue: 0.0, unit: "s", label: "Medium still to pump", group: "Pumps", precision: 2,
+                           description: "what the ramp will still pump of the runs requested so far" });
+// How long the medium pump may run in one cycle. This is the vial's guard: the most that
+// can enter in a cycle is this many seconds of the fastest the pump can run, so measure
+// the pump at full tilt, divide the vial's spare headroom by that, and set this. It
+// holds whatever the controller asks for and whatever anything believes about the pump,
+// because nothing here converts seconds to millilitres. The default is a cautious one:
+// 5 ml of headroom at the 4 ml/s the pumps are rated for.
+declare_variable("dose_limit", #{ direction: "input", defaultvalue: 1.25, min: 0.0, max: 30.0, unit: "s", label: "Dose limit", group: "Pumps", step: 0.05, precision: 2,
+                       description: "the longest the medium pump may run in one cycle: the vial's spare headroom divided by the pump's fastest flow" });
+// What the pump is believed to deliver while it runs. The chemostat never reads these --
+// it deals in seconds -- but they belong beside the dose limit, which is measured in the
+// same breath. A script that estimates the flow from the culture (the Kalman turbidostat)
+// is held to this range, and starts in the middle of it; `flow` itself is read only by
+// the legacy turbidostat, whose control law is written in millilitres.
+declare_variable("flow", #{ direction: "bidirectional", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump; read by the legacy turbidostat only" });   // 4: as in legacy
 declare_variable("flow_min", #{ direction: "input", defaultvalue: 0.4, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow, lowest", group: "Pumps", step: 0.05, precision: 2,
                        description: "a pump of this device is not believed to deliver less than this; whoever estimates the flow is held to it" });
 declare_variable("flow_max", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow, highest", group: "Pumps", step: 0.05, precision: 2,
                        description: "nor more than this" });
-// The vial's spare headroom: the most medium a cycle may bring in. The chemostat does not
-// read this either -- what it enforces is that the waste run can carry the medium away,
-// which is a different thing -- but it belongs beside the flow, because what a volume in
-// millilitres costs in pump seconds is the flow, and whoever sets one sets the other.
-// Whatever regulates the OD is held to it (the turbidostat).
-declare_variable("dose_limit", #{ direction: "input", defaultvalue: 5.0, min: 0.0, max: 5.0, unit: "ml", label: "Dose limit", group: "Pumps", step: 0.1, precision: 2,
-                       description: "the most medium a cycle may bring in; at most 5 ml (legacy: 4.8), against overflows when the OD is wrong" });
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
@@ -169,15 +178,14 @@ fn handle_measured(info) {
         pending += state.requests[i] * (n - 1 - age);   // the shares still to come
     }
     medium /= n;
-    let dosed = medium;
-    let still = pending / n * chemostat.cycle;
-    let least = rate_for(waste_time(run_time(medium)));
-    let slack = 0.06 * chemostat.flow / chemostat.cycle;
+    let still = pending / n;
+    let least = waste_time(medium_run(medium));
+    let slack = 0.06;
     if medium > 0.0 && chemostat.pump2_rate < least - slack {
         // A rate set too low for the requested medium is worth a warning; one that only
         // falls short of the ramp's tail (the request has already dropped) is not.
         let requested = chemostat.pump1_rate;
-        if requested > 0.0 && chemostat.pump2_rate < rate_for(waste_time(run_time(requested))) - slack {
+        if requested > 0.0 && chemostat.pump2_rate < waste_time(medium_run(requested)) - slack {
             log_warn(`the waste pump rate ${chemostat.pump2_rate} is too low for the medium pump rate ${requested}: raised to ${least}`);
         }
         chemostat.pump2_rate = least;
@@ -185,22 +193,22 @@ fn handle_measured(info) {
 
     state.cycles += 1;
     state.idle = if medium > 0.0 { 0 } else { state.idle + 1 };
-    let waste = run_time(chemostat.pump2_rate);
+    let waste = min(chemostat.pump2_rate, cap());
     if state.idle <= 10 {
-        waste = max(waste, if state.cycles % 5 == 1 { FLUSH } else { run_time(least) });
+        waste = max(waste, if state.cycles % 5 == 1 { FLUSH } else { min(least, cap()) });
     }
 
     // The medium may never run longer than the waste run allows: the waste pump
     // carries away what the medium pump brings in, and the vial overflows if it
     // falls behind. `waste` is already capped, so the cap is enforced here, on
     // the medium, rather than on each run on its own.
-    let medium_t = run_time(medium);
+    let medium_t = medium_run(medium);
     if medium_t > 0.0 && waste_time(medium_t) > waste + 0.06 {
         let allowed = medium_allowed(waste);
         log_warn(`the medium run of ${medium_t} s needs a waste run of ${waste_time(medium_t)} s, which does not fit in a cycle: the medium is cut to ${allowed} s`);
         medium_t = allowed;
-        dosed = rate_for(medium_t);
     }
+    let dosed = medium_t;
     // Only now, so that what is published is what the pump will really run.
     chemostat.pump1_dosed = dosed;
     chemostat.pump1_pending = still;
@@ -211,11 +219,10 @@ fn handle_measured(info) {
     if medium_t > 0.0 { pump_run("pump1", medium_t); }
 }
 
-// How long (s) a pump runs per cycle to pump `rate` ml/min: at most all the time.
-fn run_time(rate) { min(rate * chemostat.cycle / chemostat.flow, cap()); }
-
-// The rate (ml/min) a run of `t` s stands for: the inverse of `run_time`.
-fn rate_for(t) { t * chemostat.flow / chemostat.cycle }
+// How long (s) the medium pump runs for a request of `t` s: as asked, but never past
+// the dose limit, and never longer than a cycle has room for. This is the whole of the
+// vial's protection, and it holds whatever the request was and whoever made it.
+fn medium_run(t) { min(t, min(chemostat.dose_limit, cap())) }
 
 // The longest any single pump run may be (s). The pumps start a few seconds into the
 // cycle (the culture is settled and measured first), and the waste run has to be over

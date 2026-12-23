@@ -1,6 +1,6 @@
 // Baseline for the thermostat comparison (docs/thermostat-v2/report.tex): the legacy PI
 // controller plus a learned feed-forward on the medium rate: duty = P + I + G q, q the
-// nominal medium rate of the chemostat (ml/min). While medium is dosed, the integral's
+// chemostat's medium rate in pump seconds per minute. While medium is dosed, the integral's
 // increment goes to G (G += increment / q) instead of I. Otherwise the legacy PI (port of legacy `Thermostat()`,
 // app.py:839-915 on `legacy`; cited in the block comments as "app.py:NNN").
 //
@@ -51,12 +51,12 @@ const THERMALIZED_GAP_S = 300.0;  // reset after this long without a usable read
 const THERMALIZED_TAU_S = 120.0;  // time constant of the IR filter, s (0: no filter)
 on(every(PERIOD), "handle_tick");
 on(event("chemostat.pumping"), "handle_pumping");
-const Q_MIN = 0.05;          // ml/min: below, the increment goes to I
+const Q_MIN = 0.05;          // s/min: below, the increment goes to I
 
 
 persist.integral = 0.0;
 persist.last_target = -1.0;
-persist.gain = 0.0;          // G, duty per nominal ml/min
+persist.gain = 0.0;          // G, duty per pump second per minute
 state.p = 0.0;               // the last P term
 state.dose_t = -1.0e9;
 state.dose_q = 0.0;
@@ -64,10 +64,9 @@ state.dose_cycle = 1.0;
 
 fn handle_pumping(info) {
     let cycle = chemostat.cycle;
-    let run = min(chemostat.pump1_dosed * cycle / chemostat.flow, min(60.0 * cycle, 300.0));
     state.dose_t = now();
     state.dose_cycle = cycle;
-    state.dose_q = run * chemostat.flow / cycle;
+    state.dose_q = chemostat.pump1_dosed / cycle;   // pump seconds per minute
     if state.faults == 0 && state.last_good_t >= 0.0 {
         hw.heater.duty = clamp(state.p + persist.integral + persist.gain * state.dose_q, 0.0, 1.0);
     }

@@ -9,10 +9,10 @@
 // Model (time in s, duty u in [0, 1]):
 //     dT/dt = A (eta h - d) - LAM (T - T_REF)        vial temperature
 //     dh/dt = (u - h) / tau_h,  tau_h = exp(s)        heater lag
-//     at a dose of v ml (nominal):  T -> T - g v      cooling by the medium
+//     at a dose of v pump seconds: T -> T - g v      cooling by the medium
 // The state x = [T, h, d, g, eta, s]: d is the heat loss at T_REF in duty units, g
-// the cooling per nominal ml of medium (the medium temperature and the pump's real
-// flow are unknown: g absorbs both), eta the heater's efficiency relative to the
+// the cooling per second the medium pump runs (the medium temperature and what the
+// pump delivers are unknown: g absorbs both), eta the heater's efficiency relative to the
 // nominal A = K / tau (device fit: K 62-75 K per unit duty, tau 2100-2340 s), s the
 // log of the heater's lag (the vial rests on the heater by its weight: the lag
 // differs between reactors and changes when the vial is re-inserted; prior 40 s,
@@ -20,7 +20,7 @@
 // extended Kalman filter (eta h and the lag are nonlinear).
 //
 // Control law: the duty that holds the target, u_ss = (d + LAM (target - T_REF) / A
-// + g q / (60 A)) / eta (q: nominal medium rate, ml/min), plus a correction that
+// + g q / (60 A)) / eta (q: the medium pump seconds per minute), plus a correction that
 // brings the predicted temperature T_pred = T + A eta tau_h (h - u_ss) (where T
 // settles if the duty became u_ss now) to the target with the time constant
 // 1 / (A K_FB) (about 60 s). While dosing, the aim includes where the last dose
@@ -72,8 +72,12 @@ const T_REF = 37.0;          // where d is the loss, deg C
 const K_FB = 0.5;            // feedback gain on the predicted temperature, 1/K
 // The filter: IR noise variance, process noise per s, initial variances.
 const R_IR = 0.0144;                          // (0.12 K)^2
-const Q = [1.0e-5, 1.0e-6, 1.0e-7, 1.0e-5, 1.0e-8, 1.0e-6];   // T, h, d, g, eta, s
-const P_INIT = [0.0144, 0.01, 0.04, 1.0, 0.04, 0.36];
+// g is the cooling per second the medium pump runs, so its prior and its walk are in
+// those units: a pump second of a 4 ml/s pump is 4 ml, which is why g's two entries are
+// 16 times what they would be per millilitre. The prior sd of 4 K per pump second is
+// wide (the device's is about 0.4), and the walk lets it follow a pump that drifts.
+const Q = [1.0e-5, 1.0e-6, 1.0e-7, 1.6e-4, 1.0e-8, 1.0e-6];   // T, h, d, g, eta, s
+const P_INIT = [0.0144, 0.01, 0.04, 16.0, 0.04, 0.36];
 const CLIP = 3.0;            // a single innovation is limited to 3 sigma (IR spikes)
 const STALE_S = 300.0;       // after a gap this long (or a new activation), T and h start afresh
 const DOSE_TIMEOUT = 1.5;    // the medium rate counts for 1.5 chemostat cycles
@@ -93,7 +97,7 @@ state.stale = true;          // T and h are to start afresh at the next reading
 state.prev_out = false;      // the last innovation was beyond CLIP sigma
 state.prev_nu = 0.0;         // and its value
 state.dose_t = -1.0e9;       // the last `chemostat.pumping`: when,
-state.dose_v = 0.0;          //   the nominal volume of medium (ml),
+state.dose_v = 0.0;          //   how long the medium pump ran (s),
 state.plan_v = [];           //   those of the next cycles' doses, as far as known,
 state.reqs = [];             //   the requested rates (chemostat.pump1_rate), newest last,
 state.dose_cycle = 1.0;      //   the chemostat cycle (min)
@@ -124,14 +128,14 @@ fn handle_temperatures(info, result) {
     }
 }
 
-// The chemostat starts its pumps: the medium dose of this cycle. Its nominal volume is
-// what the medium pump would deliver at `chemostat.flow` (the run time is capped as in
-// the chemostat).
+// The chemostat starts its pumps: the medium dose of this cycle, in pump seconds. How
+// much a pump second cools the culture is `g`, which the filter learns: nothing here
+// needs to know what the pump delivers.
 fn handle_pumping(info) {
     let cycle = chemostat.cycle;
-    let most = min(60.0 * cycle, 300.0);
+    let most = min(min(60.0 * cycle, 300.0), chemostat.dose_limit);
     state.dose_t = now();
-    state.dose_v = min(chemostat.pump1_dosed * cycle / chemostat.flow, most) * chemostat.flow;
+    state.dose_v = chemostat.pump1_dosed;   // already capped by the chemostat
     // The next cycles' doses: the requests so far and those planned (chemostat.pump1_plan;
     // after it, or without one, the request stays), through the chemostat's ramp.
     state.reqs.push(chemostat.pump1_rate);
@@ -159,7 +163,7 @@ fn handle_pumping(info) {
                 state.reqs[max(len - 1 + i, 0)]   // before the first one seen: as that one
             };
         }
-        state.plan_v.push(min(v / n * cycle / chemostat.flow, most) * chemostat.flow);
+        state.plan_v.push(min(v / n, most));
     }
     state.dose_cycle = cycle;
     if persist.x.len() == 0 || state.stale || state.blind >= 0.0 { return; }
@@ -342,7 +346,7 @@ fn update(ir) {
 // The control law
 // ---------------------------------------------------------------------------
 
-// The medium rate (nominal ml/min) one heater lag ahead: the heat sent now arrives then.
+// The medium rate (pump seconds per minute) one heater lag ahead: the heat sent now arrives then.
 // The doses of the next cycles are known from the requests so far, the plan of whoever
 // sets them, and the chemostat's ramp (`handle_pumping`); between the doses the rate is
 // interpolated, after them it stays at the last one.
