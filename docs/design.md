@@ -1112,13 +1112,21 @@ call (after the lease, if a just-activated script's lease is still being
 taken) and hands the HAL's answer back. The start has an absolute
 deadline, `ACTION_START_DEADLINE` (10 s) from the script's request (one
 for all the actions of a run): a request still waiting at it is not sent
-(`Timeout`), and the HAL call carries the same deadline (the HAL drops a
-late one; without a reply by then the call ends with `Timeout`), so
-everything for the start, a lease's acquire included, fits in it. The
+(`Timeout`; checked against the time when the adapters thread serves the
+request, not the start of its step), and the HAL call carries the same
+deadline, as the time left until it when the call is sent (the HAL drops
+a late one; without a reply by then the call ends with `Timeout`), so
+everything for the start, a lease's acquire included, fits in it. With
+an in-process HAL (tests, the simulation) the call carries no deadline:
+one whose deadline has passed is not made, any other blocks until the
+HAL answers. The
 script waits for the answer without a timeout of its own: the HAL's
 reply, the `Timeout` at the deadline, a dropped connection or the
 adapters' shutdown ends every wait (the HAL answers in milliseconds; an
-OD measurement of many samples can hold the bus for seconds). A
+OD measurement of many samples can hold the bus for seconds). An
+adapters thread that panicked answers nothing: the script waits until
+the stall rule (6.6, `Limits::stall`) finds it wedged, and the process
+restarts. A
 measurement first asks the adapters thread to bring the outputs in line
 and waits until no output-changing call (acquire, release, levels, pump
 runs, actions) is out any more, at most 35 s (the HAL deadline of 30 s

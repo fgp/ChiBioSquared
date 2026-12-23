@@ -324,6 +324,39 @@ fn a_pump_runs_until_it_is_stopped() {
     );
 }
 
+/// A timed action's deadline is checked against the time when it is
+/// served, not the step's start: here the first of two actions served in
+/// one step takes 2 s (a slow bus), and the second, due within 1 s of the
+/// step's start, is late by then: not sent, `Timeout` (review 3, B4).
+#[test]
+fn a_timed_action_late_after_the_steps_earlier_calls_is_not_sent() {
+    use chibio_api::hal::TimedAction;
+    let h = harness();
+    let o = h.script("a", &["pump1", "pump2"]);
+    h.step();
+    h.reactor.take_calls();
+    h.reactor.set_clock(h.clock.clone());
+    h.reactor.set_pump_delay(2 * SEC);
+    let now = h.clock.now();
+    let req = |pump, deadline| ActionReq {
+        owner: o.clone(),
+        action: TimedAction::Pump { pump, direction: Direction::Forward },
+        duration: 5 * SEC,
+        tag: None,
+        reply: Reply::new(),
+        wait_for: None,
+        deadline,
+    };
+    let (first, second) = (req(PumpId::P1, now + 10 * SEC), req(PumpId::P2, now + SEC));
+    let (r1, r2) = (first.reply.clone(), second.reply.clone());
+    lock(&h.ad.requests).extend([first, second]);
+    let calls = h.step();
+    assert!(matches!(r1.take(), Some(Ok(()))));
+    let r2 = r2.take();
+    assert!(matches!(r2, Some(Err(HalError::Timeout { .. }))), "{r2:?}");
+    assert_eq!(pumps(&calls).iter().filter(|p| p.2 == 5.0).map(|p| p.0).collect::<Vec<_>>(), vec![PumpId::P1], "{calls:?}");
+}
+
 #[test]
 fn pump_stops_on_unhealthy_owner_only_by_not_repeating() {
     let h = harness();

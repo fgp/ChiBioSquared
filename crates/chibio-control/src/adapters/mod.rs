@@ -936,7 +936,9 @@ impl RawAdapters {
                 TimedAction::Pulse { output, .. } => Resource::Output(output),
             };
             // Late (waiting for its lease, or for this step): not sent.
-            if now >= a.deadline {
+            // The time now, not the step's start: the step's calls before
+            // this one took time.
+            if self.clock.now() >= a.deadline {
                 a.reply.set(Err(HalError::Timeout {
                     message: format!("{resource}: not started within its deadline ({ACTION_START_DEADLINE:?} by default)"),
                 }));
@@ -980,8 +982,9 @@ impl RawAdapters {
 
     fn start_timed(&self, st: &mut State, id: LeaseId, resource: Resource, a: ActionReq, now: MonoTime) {
         use chibio_api::hal::TimedAction;
-        // The request's own deadline (the call goes out now).
-        let deadline = Some(a.deadline.saturating_duration_since(now));
+        // The request's own deadline, from the time now (the call goes out
+        // now; the step's calls before it took time).
+        let deadline = Some(a.deadline.saturating_duration_since(self.clock.now()));
         let op = match a.action {
             TimedAction::Pump { pump, direction } => {
                 st.pumps.insert(pump, PumpState::default());
