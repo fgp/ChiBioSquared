@@ -1710,11 +1710,16 @@ impl Stress {
     }
 
     /// The HAL stopped for 1-12 s (its calls out), and meanwhile the
-    /// adapters thread of `d` hung (it handles the late replies slowly).
+    /// adapters thread of `d` hung (it handles the late replies slowly);
+    /// one time in three for 30-60 s, up to 2 s per syscall (its leases
+    /// and the heater's TTL run out).
     fn adapters_in_hal_stop(&mut self, d: &DeviceId) -> String {
         let hlen = self.rng.secs(1.0, 12.0);
-        let alen = self.rng.secs(3.0, 15.0);
-        let delay = self.rng.secs(0.05, 0.5);
+        let (alen, delay) = if self.rng.below(3) == 0 {
+            (self.rng.secs(30.0, 60.0), self.rng.secs(0.5, 2.0))
+        } else {
+            (self.rng.secs(3.0, 15.0), self.rng.secs(0.05, 0.5))
+        };
         let hp = self.st.hal_pid();
         let from = wall_ms();
         let h = std::thread::spawn(move || {
