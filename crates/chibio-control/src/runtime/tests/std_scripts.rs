@@ -983,14 +983,14 @@ struct Row {
     duty: f64,
     target: f64,
     rate: f64,
-    /// what the chemostat doses (nominal ml/min)
+    /// what the chemostat commands the medium pump to run for, in seconds a cycle
     dosed: f64,
     /// the IR reading, as the thermostat sees it (the device's records are of this)
     ir: f64,
 }
 
 /// A thermostat run of `secs` with the thermostat `code` and the chemostat, whose
-/// medium rate (nominal ml/min) follows `rate`; `at` is called every 10 s before the
+/// medium rate (pump seconds a cycle) follows `rate`; `at` is called every 10 s before the
 /// step (e.g. to change the physics). The chemostat ramps the medium rate in over
 /// `smoothing` cycles; `plan` cycles of the coming rates are announced in `pump1_plan`, as
 /// a turbidostat that plans ahead would.
@@ -1179,7 +1179,7 @@ fn od_reading_noise_matches_the_device() {
     assert!((0.010..0.040).contains(&sd), "one-step OD sd {sd:.4}, device 0.022");
 }
 
-/// Trains of medium: `on` min at `q` nominal ml/min, `off` min without, from `start` s.
+/// Trains of medium: `on` min at `q` pump seconds a cycle, `off` min without, from `start` s.
 fn trains(on: f64, off: f64, q: f64, start: f64) -> impl Fn(f64) -> f64 {
     move |t| {
         if t < start {
@@ -1757,11 +1757,19 @@ fn kappa_is_held_where_it_is_not_identifiable() {
         // filter low -- bounds of 0.1 and 1.6 ml/s put the geometric mean at 0.4 -- to see
         // whether it can climb: dosing is capped, so a filter that thinks the pump weak
         // asks for more than the cap allows, and may never dose hard enough to find out.
+        // The fifth and sixth cases seed the filter AT the truth -- bounds of 0.55 and 2.0
+        // put the geometric mean at 1.05 -- which is the case that decides whether the gate
+        // can open at all. With a correct beta the run that would hold the OD is
+        // mu*dt/(3600*beta) = 0.66 s, so the gate asks for 1.32 s of pumping while the
+        // default limit admits 1.25: the sixth case raises the limit to 4 s to show that
+        // the gate opens once there is room for it.
         for (mode, zig, width) in [
             ("steady", None, 0.0),
             ("zigzag", Some(KF_ZIGZAG), 0.0),
             ("narrow zigzag", Some(KF_ZIGZAG), 0.005),
             ("zigzag, seeded low", Some(KF_ZIGZAG), -1.0),
+            ("zigzag, seeded true", Some(KF_ZIGZAG), -2.0),
+            ("zigzag, seeded true, 4 s limit", Some(KF_ZIGZAG), -3.0),
         ] {
             let narrow: &dyn Fn(&Sim, f64) = &|s, t| {
                 if t == 0.0 {
@@ -1774,10 +1782,25 @@ fn kappa_is_held_where_it_is_not_identifiable() {
                     crate::adapters::testutil::api_write(&s.store, "chemostat.flow_max", Value::Float(1.6)).unwrap();
                 }
             };
-            let at: &dyn Fn(&Sim, f64) = if width > 0.0 { narrow } else if width < 0.0 { low } else { &|_, _| {} };
+            let true_seed: &dyn Fn(&Sim, f64) = &|s, t| {
+                if t == 0.0 {
+                    crate::adapters::testutil::api_write(&s.store, "chemostat.flow_min", Value::Float(0.55)).unwrap();
+                    crate::adapters::testutil::api_write(&s.store, "chemostat.flow_max", Value::Float(2.0)).unwrap();
+                }
+            };
+            let at: &dyn Fn(&Sim, f64) = if width > 0.0 {
+                narrow
+            } else if width == -1.0 {
+                low
+            } else if width < 0.0 {
+                true_seed
+            } else {
+                &|_, _| {}
+            };
+            let limit = if width == -3.0 { 4.0 } else { 0.0 };
             let (mut early, mut late, mut mu, mut learnt) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for seed in [21u64, 22, 23] {
-                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, at, told, 0.0, 0.0);
+                let rows = loop_run_told(zig, THERMOSTAT, KF_TURBIDOSTAT, 3, 1, phys.clone(), seed, 0.3, &steady, 4.0 * h, at, told, limit, 0.0);
                 let est = |t0: f64, t1: f64| -> Vec<f64> {
                     rows.iter().filter(|r| r.t > t0 && r.t <= t1 && r.est_flow.is_finite() && r.est_flow > 0.0).map(|r| r.est_flow).collect()
                 };
@@ -1807,8 +1830,13 @@ fn kappa_is_held_where_it_is_not_identifiable() {
             // reactor held at its set-point. The low seed is the gate's one weakness --
             // c is formed from beta, so a beta believed too low never admits it dosed
             // hard -- and the test holds it to being stuck rather than wandering.
-            if mode == "zigzag" {
+            if mode == "zigzag" || mode == "zigzag, seeded true, 4 s limit" {
                 assert!((mean(&late) / flow - 1.0).abs() < 0.5, "{msg}");
+            } else if mode == "zigzag, seeded true" {
+                // Seeded correctly at the default limit the gate cannot open at all: the
+                // run it asks for is longer than the limit allows. The estimate must then
+                // stay where it was put rather than drift.
+                assert!((mean(&late) / flow - 1.0).abs() < 0.25, "{msg}");
             } else {
                 let (a, b) = (mean(&early), mean(&late));
                 assert!((b / a - 1.0).abs() < 0.25, "the estimate wandered with nothing to learn from: {msg}");

@@ -18,9 +18,13 @@
 //
 // Note what this cannot do: at steady state a dilution and a growth rate that cancel are
 // indistinguishable, so beta and mu are degenerate there. Rather than let them drift
-// apart on noise, beta is learnt only where the set-point moves -- a zigzag's dilution
-// leg -- and held fixed otherwise, where the residual goes to mu and the OD, which the
-// readings do see.
+// apart on noise, beta is learnt only where the commanded run exceeds C_MIN times the run
+// that would hold the OD -- which only a zigzag's dilution leg does -- and held fixed
+// otherwise, where the residual goes to mu and the OD, which the readings do see. Note the
+// gate's limits, measured in docs/thermostat-v2: it still selects cycles after a high
+// reading, so beta comes out biased high in proportion to how often it opens; and the
+// default dose limit allows c at most about 1.9, so with a correct beta the gate is
+// marginal. What this filter identifies is mu; beta it only bounds.
 //
 // A reading of the OD updates the state (an extended Kalman filter): the growth between
 // two doses identifies mu, the drop at a dose identifies beta. Legacy's PI controller
@@ -66,7 +70,7 @@ declare_variable("dilution_rate", #{ defaultvalue: 0.0, unit: "1/s", record: tru
 declare_variable("flow", #{ defaultvalue: 0.0, unit: "ml/s", record: true, label: "Pump flow (estimated)", group: "Pumps", precision: 3,
                         description: "what beta says the medium pump delivers, for comparison with a measurement: beta times the culture volume. Nothing acts on it" });
 declare_variable("flow_learning", #{ defaultvalue: false, record: true, label: "Flow identifiable", group: "Regulation",
-                        description: "whether this cycle says anything about the pump: it does only where the set-point moves and the pump ran" });
+                        description: "whether this cycle says anything about the pump: it does only where the run exceeds twice the run that would hold the OD" });
 declare_variable("flow_var", #{ defaultvalue: 0.0, record: true, label: "Pump flow, variance", group: "Pumps", precision: 4,
                         description: "the filter's variance of beta, as a fraction of the estimate squared: how far it is to be trusted" });
 declare_variable("od_estimate", #{ defaultvalue: 0.0, unit: "OD", record: true, label: "OD (estimated)", group: "Regulation", plot: "OD", precision: 3 });
