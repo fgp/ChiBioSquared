@@ -1339,17 +1339,17 @@ impl Stress {
         for m in e.members.clone() {
             self.set_x(e, &m);
         }
-        // On the device a hung thread (17) is drawn more often (5 in 35),
+        // On the device a hung thread (17) is drawn more often (5 in 37),
         // a HAL kill too (at most one in 90 s),
         // and there are the long HAL stops, the bursts, the adapters thread
         // hung while its HAL calls are out and the measure lane hung in
         // manual measurements.
-        let action = self.rng.below(if self.real { 35 } else { 22 });
+        let action = self.rng.below(if self.real { 37 } else { 22 });
         if self.real && action >= 26 {
             let what = match action {
                 26 | 27 | 34 => return self.long_hal_stop(e, k),
                 28 | 29 => self.burst_step(e),
-                30 => self.adapters_in_hal_stop(&d),
+                30 | 35 | 36 => self.adapters_in_hal_stop(&d),
                 31 => self.measure_lane_hang(&d),
                 _ if self.hal_kill_ok() => {
                     if let Some(p) = self.st.hal_pid() {
