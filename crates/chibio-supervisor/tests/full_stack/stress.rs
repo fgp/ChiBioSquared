@@ -49,7 +49,9 @@
 //!
 //! `#[ignore]`d: real time, minutes per experiment. `STRESS_SECS` (default
 //! 600: experiments are started until then), `STRESS_STEPS` (faults per
-//! experiment, default 6), `STRESS_SEED` (default: the time).
+//! experiment, default 6), `STRESS_SEED` (default: the time),
+//! `STRESS_ACTIONS` (a focused run: the steps' faults drawn only from
+//! these numbers of [`Stress::step`]).
 //!
 //! **On the device** (`CHIBIO_STACK_BACKEND=real`, `CHIBIO_STACK_REACTORS`
 //! = the number of connected reactors, `CHIBIO_BIN_DIR`, `CHIBIO_SCRIPT_DIR`;
@@ -1345,6 +1347,14 @@ impl Stress {
         // hung while its HAL calls are out and the measure lane hung in
         // manual measurements.
         let action = self.rng.below(if self.real { 37 } else { 22 });
+        // `STRESS_ACTIONS`: only these (a focused run).
+        let action = match std::env::var("STRESS_ACTIONS") {
+            Ok(list) => {
+                let list: Vec<u64> = list.split(',').filter_map(|a| a.trim().parse().ok()).collect();
+                *self.rng.pick(&list)
+            }
+            Err(_) => action,
+        };
         if self.real && action >= 26 {
             let what = match action {
                 26 | 27 | 34 => return self.long_hal_stop(e, k),
