@@ -599,7 +599,11 @@ that is merely slow.
   6.5) sends its calls as split calls with the same deadlines. A safety
   operation it cannot send (no connection within the connect timeout of
   1 s, rather than the blocking client's whole deadline) counts as an
-  unknown outcome and is sent again after the retry interval.
+  unknown outcome and is sent again at the thread's next step (its next
+  wake); for 1 s after a failed send every call fails at once with the
+  same error instead of connecting again (so a step stays short while the
+  HAL is replaced). A release is tried at most 5 times; a lease not
+  released expires by itself.
 * No thread waits for a reactor: the server starts the operation in its
   completion form and the executor (or `hal-maint`, or the event hub)
   answers when it is done. A slow or stuck reactor holds up only its own

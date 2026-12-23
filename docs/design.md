@@ -895,10 +895,11 @@ refused, staying `loaded`, unless every resume chunk from 0 to
   repeat what it did after it (for example a dilution step).
 
 Either way, first the reactor enters the experiment: from now on every
-value and event it writes is tagged with `experiment_id`, and so is every
-variable it brings into the run (6.10). Then every loaded script's thread
-starts and first sends the script's whole state (restored, at a resume);
-the adapters thread sends its keys again, now tagged. Handlers start once
+value and event it writes is tagged with `experiment_id`; at a first start
+so is every variable it brings into the run, at a resume only what the
+resume restores (6.10). Then every loaded script's thread starts and first
+sends the script's whole state (restored, at a resume); at a first start the
+adapters thread sends its keys again, now tagged. Handlers start once
 the run is set up (and the device is Ready), each active script with its
 `lifecycle("started")`.
 
@@ -1002,9 +1003,10 @@ script threads, API lanes and the adapters. Every write stores its
 **stamp** with the value: boot time (`CLOCK_BOOTTIME`) in µs, the time of
 the write (a handler run's writes all carry the time the run committed);
 and the **experiment** the reactor runs at the time of the write (its id,
-or none; under the same lock as the write). Entering an experiment
-(`run`) tags every variable with its id. The variable's owner sends both
-with the value (6.10).
+or none; under the same lock as the write). Entering an experiment at a
+first start (`run` without a resume) tags every variable with its id; a
+resume tags nothing (6.10). The variable's owner sends both with the value
+(6.10).
 
 **Variables.** A variable is named `<namespace>.<name>` (the device's: `hw.<group>.<name>`) and has metadata
 (`VarMeta`) and a value (float, int, bool or string):
@@ -1091,11 +1093,14 @@ deadline of the blocking call ([hal.md](hal.md) 2.9; no reply by then is a
 `Timeout`, an unknown outcome). What follows a reply (the outputs after an
 acquire, the TTL refresh after a renewal, the retry after an unknown
 outcome, the re-apply after a new boot epoch) happens when it is handled,
-in the order the blocking calls had. While a call for an output, a pump or
-a lease is out, nothing else is sent for it; a value written meanwhile goes
-out after the reply (only the newest: the store holds no other). A reply
-about a lease the adapters no longer hold changes nothing; one that a newer
-belief overtook (a TTL refresh, a re-apply, a timed action) does not
+in the order the blocking calls had. At most one call of a kind is out for
+the same thing (one `set_outputs` per output, one run per pump, one acquire
+per resource, one renewal per lease); a value written meanwhile goes out
+after the reply (only the newest: the store holds no other). Calls of
+different kinds do overlap: a release or a `set_outputs` can go out while a
+renewal of the same lease is out, and an acquire while the release of the
+same resources' old lease is out. A reply about a lease the adapters no
+longer hold changes nothing; one that a newer belief overtook (a TTL refresh, a re-apply, a timed action) does not
 overwrite it. So a hung HAL delays neither the poll nor anything else on the
 thread: the run pauses after three failed polls (6.2), however many calls
 are out. With an in-process HAL (tests, the simulation) the calls block and
@@ -1416,11 +1421,21 @@ during the run and sent later (the outputs `stop` releases, sent by the
 adapters thread after the reactor went idle) still carries the run's id,
 and one written after the reactor left the experiment (an idle reactor, a
 manual session on it, a restarted process before its resume) carries
-none. Entering an experiment tags every variable the reactor holds with
-its id, so the keys that never change (`hw.id`, `hw.led_v.scale`, ...) and
-the values brought in (a resume's) are the experiment's. Keys that are
-not variables (`status/`, `run/`, script fields) take the id at the time
-they are sent; events the id at the time they are made. The datalogger
+none. Entering an experiment at a **first start** (`run` without a
+resume) tags every variable the reactor holds with its id, so the keys that
+never change (`hw.id`, `hw.slot`, `hw.led_v.scale`, ...) are the
+experiment's from its first join on. A **resume** (`run` with the stored
+state) tags nothing of what the new process holds: what it restores (the
+persisted values: raw outputs and raw config such as `hw.led_v.scale`) is
+written with the id; an output nobody owns is at its default, as stored; a
+sensor is written again at its next measurement; the device's info
+(`hw.id`, `hw.slot`) keeps the value stored at the first join (a `hw.slot`
+changed by a re-plug between the first join and the resume stays stale in
+the stored state until it changes again). So a resume whose `run` fails
+(and leaves the experiment again) leaves no idle value tagged that could
+overwrite the stored state, and a first start that fails stores what a
+successful one would. Keys that are not variables (`status/`, `run/`,
+script fields) take the id at the time they are sent; events the id at the time they are made. The datalogger
 stores what carries the open experiment's id and only relays the rest
 (7.3); the id passes through to the manager's clients with every value,
 record and history row.
@@ -1546,9 +1561,10 @@ sends all its keys whatever the reactor does: a reactor that runs no
 experiment (`idle`, `loaded`, a member restarted and not yet resumed)
 sends its outputs and `hw.led_v.scale` too, so the live view always shows
 what it drives; they carry no experiment id, so they cannot overwrite a
-member's stored state before the resume reads it. At `run` the re-tagged
-variables go out again (the sink sends a value whose id changed), now
-the experiment's.
+member's stored state before the resume reads it. At a first start's
+`run` the re-tagged variables go out again (the sink sends a value whose id
+changed), now the experiment's; at a resume only what it restores and what
+changes from then on.
 
 **Clears.** A `clear(pattern, stamp)` removes from the datalogger's live
 view, never from the stored state, the device's keys that match the
@@ -1742,7 +1758,7 @@ only, without experiment time, with the id it came with. The system
 device (the supervisor's and the datalogger's own keys and events) is
 stored while an experiment is open. There is no list of recorded devices
 and no call to start or stop recording: what the experiment stores of a
-reactor is what it sends from its `run` on, which starts with every
+reactor is what it sends from its first `run` on, which starts with every
 owner's full state, tagged (6.10), so the keys that never change are in
 it and the previous experiment's keys still in the live view are not.
 At the end, a member that could not be stopped stores nothing once the
@@ -1750,25 +1766,34 @@ experiment is closed (nothing is open, or another experiment with another
 id). A datalogger restarted during a run opens the experiment again at
 its own start, before the reactors reconnect, and goes on storing what
 they resend (each value with its original id) without the manager. If
-that open fails (e.g. the database is busy), the manager opens it a moment
-later, and what the reactors resent meanwhile is kept in the live view:
-the open marks every value that carries the experiment's id for the next
-commit, so the stored state catches up without the owners sending again.
+that open fails (e.g. the database is busy), the datalogger tries again
+every 5 s (`OPEN_RETRY`) as long as the supervisor's pointer names an
+experiment that has not ended and none is open; meanwhile
+`datalogger/alert/open` says why (`experiment <folder> not open: <error>`;
+null once it is open). What the reactors resent meanwhile is kept in the
+live view: the open marks every value that carries the experiment's id
+for the next commit, so the stored state catches up without the owners
+sending again. The events and history rows that arrived meanwhile and
+would have been stored are lost: the datalogger counts them, and the
+open's next commit writes a `records_lost` event per device with their
+count and time range (they were never numbered: no `seq` range).
 An item that carries an id which is not the open experiment's (or arrives
 while none is open) is a warning in the datalogger's log, once per
 connection and id: normally a member that was absent at an end, or the
 shadow an owner resends after a restart of the datalogger.
 
 The datalogger writes nothing of a boot before that boot's `time_base`
-row: when it opens an experiment (at its own start, or `open_experiment`)
-in a boot that has no row, it writes the row first (8.1), so every
-stored item has an experiment time.
+row: when it opens an experiment (at its own start or its retry, or
+`open_experiment`) in a boot that has no row, it writes the row first
+(8.1), so every stored item has an experiment time.
 
 **Transactions.** One commit is one `BEGIN IMMEDIATE` transaction for all
-devices: per device the keys changed (each owner's part as of
-its last checkpoint; a null as NULL), the events and history rows
-numbered so far, and its `state_commits` row. Rows are only ever
-overwritten: a restarted reactor or a new run overwrites a key when its
+devices: per device the keys changed with the open experiment's id (each
+owner's part as of its last checkpoint; a null as NULL; each with the value
+and metadata that carried the id, even if a value without it, e.g. a
+restarted process's idle one, replaced it in the live view since), the
+events and history rows numbered so far, and its `state_commits` row. Rows
+are only ever overwritten: a restarted reactor or a new run overwrites a key when its
 owner sends it again, and nothing is replaced or started over. A process
 killed inside a transaction leaves nothing of it.
 
@@ -1822,7 +1847,7 @@ of a connection replace its older held values, and
 |---|---|---|
 | Clean shutdown or restart of the stack | nothing | the end of every connection is written (the datalogger waits up to 30 s for the reactors' connections to end) |
 | Crash or kill of a reactor process | the updates each of its owners sent after its last checkpoint (normally at most about a second); the end of its connections commits the rest | the manager resumes it from the stored state |
-| Crash of the datalogger | what was not committed: at most one commit interval; a `records_lost` event per device marks it | the datalogger restarts and records the same devices; every owner reconnects within about a second and sends its full state; the stored state is the last commit |
+| Crash of the datalogger | what was not committed: at most one commit interval; a `records_lost` event per device marks it | the datalogger restarts and opens the current experiment again; every owner reconnects within about a second and sends its full state; the stored state is the last commit. If the open fails, it is retried every 5 s (`datalogger/alert/open` meanwhile); the events and history rows of that time are lost, marked by a `records_lost` event with their count once it is open |
 | A reactor's sink drops updates (a full buffer for long, the datalogger down) | the dropped events and overwritten values (lost history steps) | counted in `datalogger/dropped_updates` (7.6); the keys' newest values are sent |
 | A commit fails (disk full, I/O error, a lock held for longer than the busy timeout) | that commit's events and history rows; a `records_lost` event with their `seq` range marks them | the next commit writes the state as it stands then |
 | Crash of the supervisor, the manager or the HAL | nothing in the database | commits are in the WAL and in the page cache |
@@ -1990,11 +2015,15 @@ variables and the `hw.*` values it wrote land in different rows (up to a
 second apart). A variable that changed several times within one
 checkpoint keeps only its last value; `hw.*` history therefore has at most
 one row a second. A checkpoint that changed no `record` variable makes no
-row. An owner's first checkpoint on a new connection, its first after
-first tagged with the open experiment's id (its `run`), the first of each segment and the first after history
-rows were lost (a failed commit, a full queue) write every `record`
-variable that owner sent on that connection, so that readers always have a
-starting value without another owner's stale one. A `record` variable set
+row. An owner's first checkpoint on a new connection, the first of each
+segment and the first after history rows were lost (a failed commit, a
+full queue) write every `record` variable that owner sent on that
+connection, so that readers always have a starting value without another
+owner's stale one. A first start's `run` gives a full stored row too, by
+the senders: each owner sends every variable re-tagged with the
+experiment's id again (6.10), so its next checkpoint's row holds them all.
+A resume re-tags nothing: the rows from before the restart give the
+starting values. A `record` variable set
 to null gets a NULL value: a gap, not a fill forward. Readers fill
 forward: a variable keeps its value until its next row. A variable whose
 value is not a scalar of the history's types, or is a non-finite float
@@ -2130,7 +2159,8 @@ join is not confirmed yet, 7.10). They follow the rule of every key: one that is
 unset becomes a null and stays.
 
 **Alerts.** A system key `<owner>/alert/<…>` (`datalogger/alert/commit`,
-`datalogger/alert/queue_full`, `manager/alert/join/<device>`) is a
+`datalogger/alert/queue_full`, `datalogger/alert/open`,
+`manager/alert/join/<device>`) is a
 warning while it is not null: its value (a short text, or data) says
 what is wrong. Clients show every such key the same way (the web UI turns
 its system banner from OK to a warning), without knowing the keys.
@@ -2305,9 +2335,13 @@ the run it confirmed, and the error of a refused `join`, `resume` or
 5. `run` takes the time base of the `join` (8.1), restores the variables,
    script fields, the timers of the scripts that were active, last runs
    and active set, starts every script's thread (the active ones with
-   only `lifecycle("started")`), and sends a `resume` event; every owner
-   sends its full state. If the device is not Ready the run is paused at
-   once and continues when it is (6.2); nothing waits for the clock.
+   only `lifecycle("started")`), and sends a `resume` event; every
+   script's thread sends its full state. It re-tags nothing the new
+   process held before (6.10): what is restored is written with the
+   experiment's id, the rest keeps its stored value, so a `run` that fails
+   (it leaves the experiment again; the manager retries) changes nothing
+   stored. If the device is not Ready the run is paused at once and
+   continues when it is (6.2); nothing waits for the clock.
 
 **The end** (`end_experiment`): the manager writes the "ending" mark,
 then for every member (and every present reactor running the experiment)
@@ -2419,7 +2453,8 @@ on until the user ends it. A create whose `open_experiment` fails at the
 datalogger fails, and the manager clears the pointer again: the folder is
 left half-created, for the user to delete. The manager at its start re-opens the
 current experiment at the datalogger (`open_experiment`, idempotent), and
-the datalogger itself reads the pointer at its start.
+the datalogger itself reads the pointer at its start (and every 5 s while
+it names an experiment the datalogger could not open, 7.3).
 
 ### 7.13 System defaults of script settings
 

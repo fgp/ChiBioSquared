@@ -6,6 +6,17 @@ finding of the regression review (section 7; finding ids B, G, M refer to that r
 with file:line evidence is summarised there). Where the implementation differs from it, design.md
 and the code are authoritative. Changes Phase 1 contracts (`chibio-api`, design.md).
 
+**Superseded in part (2026-12-23): experiment ids replace the recorded set.** The manager's
+"record device X" / "stop recording device X", the recorded set the datalogger keeps across its
+restarts, and the idle filter (idle reactors sending no persisted `hw.*`) of 5.2 were never kept:
+every value and event carries the id of the experiment its writer ran when it was written (none
+outside any), a reactor tags every variable with the id at a first start's `run` (a resume tags
+only what it restores), and the datalogger stores what carries the open experiment's id and
+relays everything else (design.md 6.10, 7.3). Idle reactors send all their keys, untagged. The
+datalogger opens the pointer's experiment itself at its start and retries every 5 s while it
+cannot (`datalogger/alert/open`). The passages marked *Superseded* below are the history of the
+discussion, not the current behaviour.
+
 ## 1. Principles
 
 * **Every key has exactly one owner thread, and only the owner sends it.** The owner sends its
@@ -70,7 +81,7 @@ and the code are authoritative. Changes Phase 1 contracts (`chibio-api`, design.
 
   | Key | Used today by | From now on |
   |---|---|---|
-  | `run/experiment` | datalogger: whether to store a device's rows; the records' context; `chibioctl` shows it | the manager's "record device X" (5.2); `chibioctl` asks the manager |
+  | `run/experiment` | datalogger: whether to store a device's rows; the records' context; `chibioctl` shows it | *superseded:* the experiment id on every value and event (design.md 6.10; proposed here: the manager's "record device X", 5.2); `chibioctl` asks the manager |
   | `run/generation` | datalogger: replace a device's rows at a re-join; a full history row at a new run | nowhere in the datalogger (5.1); the generation stays only between manager and reactor, to refuse stale messages |
   | `run/config/<s>` | manager: a resume joins with exactly these scripts (`lifecycle.rs`, `storage/state.rs`, `chibio-store-read` `load_run_config`; also `chibio-testkit` `inproc.rs` 784, its resume emulation); set at the first start and by `add_script` | the manager's own table (`members`, or one for scripts added later); the manager makes `add_script` itself. No longer committed atomically with the script's state: a crash between the two at worst resumes with the added script present and switched off |
   | `run/joined` | manager: the join is confirmed | the manager's own record after the confirmation (5.3) |
@@ -211,6 +222,10 @@ Single-threaded and non-reentrant: everything runs on the owner's thread.
 
 ### 5.2 Which devices are recorded: the manager says so
 
+*Superseded (2026-12-23), see the note at the top:* there is no recorded set, no "record device
+X" or "stop recording", and no idle filter; what is stored is what carries the open experiment's
+id (design.md 6.10, 7.3). The section is kept as the record of the proposal.
+
 * The datalogger no longer decides from run keys whether a device's rows belong to the open
   experiment (today: only while its `run/experiment` names it, design.md 7.3, 7.6).
 * **Idle reactors send no persisted state, except during a manual session** (agreed, review B1).
@@ -335,7 +350,10 @@ Each item: the problem in short, and how it was resolved.
   X" lasts until the experiment closes, and there is no start-over: a restarted process would send
   its `hw.*` defaults (raw outputs and `hw.led_v.scale` are `persist: true`) over the stored
   state. *Agreed:* idle reactors send no persisted state except during a manual session (5.2). A manual
-  session on an idle member in that window may overwrite it: accepted (5.2).
+  session on an idle member in that window may overwrite it: accepted (5.2). *Superseded
+  (2026-12-23):* idle reactors send everything, without an experiment id, so nothing they send
+  (a manual session's values included) is stored; a resume tags only what it restores
+  (design.md 6.10).
 * **B2. Script threads would exist from `load`, before `run` restores their state.** Sending then
   writes declared defaults over the stored state and adds default history rows. *Agreed:* script
   threads start at `run`, after the restore (section 2).
@@ -360,7 +378,9 @@ Each item: the problem in short, and how it was resolved.
   `hw.slot`, `hw.led_version`, `hw.led_v.scale`, `status/*`) would never reach the experiment's
   state table, and history would have no starting row. *Proposed:* the whole live state and a full
   history row at "record" (5.2). *Settled otherwise:* every owner sends its full state at `run`,
-  after "record X"; nothing sent before is stored (5.2).
+  after "record X"; nothing sent before is stored (5.2). *Superseded (2026-12-23):* every
+  variable is tagged with the experiment's id at a first start's `run`, so its owners send them
+  all again, now stored (design.md 6.10).
 * **G2. Stale keys across runs and experiments, and keys of owners that no longer exist.** Today
   keys go with the run (removals at `stop`) or with the process (start-over). New: an idle reactor
   keeps showing the last experiment's `var/<s>.*`, `script/<s>/*`, `status/script/<s>`; with G1's
@@ -394,9 +414,14 @@ Each item: the problem in short, and how it was resolved.
   `experiment_state.runs()`, storage/state.rs 121-142), which conflicts with 5.2's "after `run`".
   *Agreed (design rule, section 1):* the datalogger keeps the recorded set in the experiment
   database and recovers it at its own start; the manager says "record X" before `run` (5.2).
+  *Superseded (2026-12-23):* no recorded set; the datalogger opens the current experiment at its
+  start (retrying every 5 s while it cannot, `datalogger/alert/open`) and stores what carries its
+  id, also the resent values (design.md 7.3).
 * **G4. Recorded items before the boot's `time_base` row get `t_exp = NULL` (read as 0),** i.e.
   the very start of the experiment. *Agreed:* "record X" comes after the boot's row is
-  written, and nothing sent before "record X" is stored (5.2).
+  written, and nothing sent before "record X" is stored (5.2). *Superseded (2026-12-23):* the
+  datalogger writes the boot's row when it opens the experiment, before it stores anything
+  (design.md 7.3, 8.1).
 * **G5. Events made on threads that do not own them.** `ownership_changed` comes from a store
   hook on whichever thread claims or releases (lifecycle lane, script thread, API lane, any thread
   at stop); `manual_released` from the API lane (manual.rs 55); `state_field_dropped` and
@@ -420,7 +445,8 @@ Each item: the problem in short, and how it was resolved.
 * **G6. "A full history row starts each segment" is undefined without start-over.** A device-level
   full row would write other owners' stale values (an OD from before an outage) at the new
   segment's start. *Proposed:* define it per owner: the recorded keys received on that owner's
-  current connection; triggers: a new connection, "record X", a segment change, lost rows.
+  current connection; triggers: a new connection, "record X" (*superseded:* no such call; a
+  first start's re-tagged variables, design.md 7.6), a segment change, lost rows.
   *In 5.2:* each owner's first checkpoint after it (re)connects writes its full row.
 * **G7. Experiment time no longer grows with `seq`.** Source stamps, deferred sends and the
   adapters' 1 s window make `t_exp` non-monotonic in `seq`. Affected: the CSV export (rows in
@@ -441,7 +467,8 @@ Each item: the problem in short, and how it was resolved.
   stored and the next sequence joins it afresh (what today's restart leads to as well). So a join
   waits as long as the datalogger is down; accepted. End: `stop` + `flush`(sync) per member under
   the caller's deadline, as today's end flush; a member that is absent gets "stop recording"
-  and is not waited for (if its reactor comes back still running the ended experiment, the
+  (*superseded:* nothing; once the experiment is closed nothing it sends is stored) and is not
+  waited for (if its reactor comes back still running the ended experiment, the
   manager stops it); past the deadline the experiment stays half-ended and ending again repeats
   the steps. A script thread's last send dropped on EAGAIN at `stop` counts as a lost update,
   as elsewhere.
@@ -552,12 +579,12 @@ Each item: the problem in short, and how it was resolved.
 | `chibio-api` `limits.rs` | `MAX_UNSENT_EVENT_BYTES` 256 KiB → 32 KiB |
 | `chibio-cq` `client.rs` | split call (send now, reply later by id), replies to outstanding split calls kept; the calling thread's connection fd exposed (M1) |
 | `chibio-cq` `server.rs` | `Lane::run` with a timed wait on a per-thread timer list; `Poster::watch_hangup` goes (no users left) |
-| `chibio-api` (Phase 1 contract) | `Entry` without `version`, with a stamp; a `clear(pattern)` message with a stamp (live view only, G2); `EventRecord` with a stamp; `CheckpointArgs` without `sync` and `commit`, with a stamp and the dropped count; keys: the run keys except `run/slot`, `status/join_error` go (`<var>/meta.record` stays), `status/stalled/<s>` and `datalogger/dropped_updates` come; datalogger calls: `flush` with `sync`, "record device X"; `MemberSpec::activate` and `JoinRequest::activate` go |
-| `chibio-manager` | "record device X" around a join and again after a datalogger restart; `run` / `stop` followed by `flush` with sync; no `activate` in member specs and joins; records the join, the run configuration and the join error itself |
-| `chibio-datalogger` | records the devices the manager names; applies `clear` to the live view only, to keys stamped at or before it; `flush` with sync; no versions, generations, start-over, tombstones or coordinator special case; history rows per owner checkpoint at the sender's stamp; record times from the sender's stamps; `datalogger/dropped_updates` |
+| `chibio-api` (Phase 1 contract) | `Entry` without `version`, with a stamp; a `clear(pattern)` message with a stamp (live view only, G2); `EventRecord` with a stamp; `CheckpointArgs` without `sync` and `commit`, with a stamp and the dropped count; keys: the run keys except `run/slot`, `status/join_error` go (`<var>/meta.record` stays), `status/stalled/<s>` and `datalogger/dropped_updates` come; datalogger calls: `flush` with `sync`, "record device X" (*superseded:* `ExperimentId` on `Entry`, `EventRecord` and `RunRequest` instead); `MemberSpec::activate` and `JoinRequest::activate` go |
+| `chibio-manager` | "record device X" around a join and again after a datalogger restart (*superseded:* the experiment's id with every `run`); `run` / `stop` followed by `flush` with sync; no `activate` in member specs and joins; records the join, the run configuration and the join error itself |
+| `chibio-datalogger` | records the devices the manager names (*superseded:* stores what carries the open experiment's id); applies `clear` to the live view only, to keys stamped at or before it; `flush` with sync; no versions, generations, start-over, tombstones or coordinator special case; history rows per owner checkpoint at the sender's stamp; record times from the sender's stamps; `datalogger/dropped_updates` |
 | `chibio-store-read` | the run configuration from the manager's table; history as above |
 | `chibio-manager` `live.rs` (G11) | the replace-on-reconnect rule (a `Connection{connected}` or reset makes the next checkpoint replace the device's state, live.rs 9-14) would keep only one owner's keys: it must change |
-| `chibio-testkit` `InProcRig` (G11) | resume emulation from `run/config/*` (inproc.rs 772-806); no manager, so something must say "record device X" in the simulated experiments and std-script tests |
+| `chibio-testkit` `InProcRig` (G11) | resume emulation from `run/config/*` (inproc.rs 772-806); no manager, so something must say "record device X" in the simulated experiments and std-script tests (*superseded:* the `run` carries the experiment's id) |
 | `chibio-supervisor` `publish.rs` | uses `DataStream` for the system state: follows the new API; its publishing thread waits for the hang-up of its own sink's connection (connection callback, section 4) |
 | `chibioctl` | the experiment of a reactor from the manager |
 | `chibio-web` | the join error from the manager; alerts without script errors (shown from the script status); the stall key; `run/active = false` instead of removals; no `run/*` context keys — tell the web session |
