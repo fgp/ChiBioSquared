@@ -1590,7 +1590,7 @@ impl RawAdapters {
             waiting.extend(lock(&self.requests).drain(..).map(|a| a.reply));
             // The actions whose call is out: nobody collects their replies
             // any more (their callers wait without a timeout).
-            for (_, p) in st.out.iter() {
+            for p in st.out.values() {
                 if let Pending::Action { reply, .. } = p {
                     waiting.push(reply.clone());
                 }
