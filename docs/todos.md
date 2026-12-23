@@ -339,6 +339,18 @@ The reactor's join loads the scripts twice: `load` validates them
 compiled scripts from `load` and start from them. (RT rework,
 2026-12-16.)
 
+### A thread per measurement
+A script's `measure(...)` starts a new `measure:<script>` thread for every
+measurement (`crates/chibio-control/src/runtime/measure.rs`), which makes
+blocking HAL calls (OD, temperatures, FP, spectra). Cancelling drops only
+the result: the thread runs on until the HAL answers or the call's
+deadline passes, so with a hung HAL each new request adds a hung thread
+(bounded by the number of handlers). The API's measurements block the
+measure lane the same way, and `script-completions` long-polls
+`wait_events` with blocking calls. Options: one measurement thread per
+reactor working through a queue, or split calls driven by one thread, as
+in the adapters (design.md 6.5). (User, 2026-12-23.)
+
 ### Reboot the device when nothing else helps
 The supervisor could reboot the device (a) when the bus has been unusable for
 longer than X s (`BusHealth::unusable_for`), or (b) when the HAL still does
