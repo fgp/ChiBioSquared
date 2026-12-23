@@ -1062,7 +1062,7 @@ fn dosing_physics(lag: f64) -> PhysicsParams {
         pump_flow_jitter_rel: 0.02,
         pump_flow_drift_rel: 0.10,
         // The device's OD reading has a one-step standard deviation of 0.022 OD
-        // (docs/measurements/flowrate.tex); the simulator's default is a tenth of that.
+        // (docs/measurements/flowrate.tex); the simulator's default is a twentieth of that.
         count_noise_rel: 0.07,
         ir_noise_c: 0.12,
         ..PhysicsParams::default()
@@ -2443,7 +2443,28 @@ fn thermostat_traces() {
                 out += &format!("{:.0},{:.4},{:.4},{:.2},{:.3},{:.3}\n", r.t, r.temp, r.duty, r.target, r.rate, r.dosed);
             }
             std::fs::write(format!("{dir}/{name}_{cname}.csv"), out).unwrap();
-            eprintln!("{name} {cname}: rms {:.3}", rms(&minute_devs(&rows, if *t0 < 30.0 { 0.0 } else { h })));
+            // The report's scenario table: for a cold start or a step, when the 1-minute
+            // mean first stays within 0.1 K of the target and the largest overshoot
+            // after that; for the dosing scenarios, the rms and the range of the
+            // 1-minute mean deviation once the first train is over.
+            let from = if *t0 < 30.0 { 0.0 } else { h };
+            let devs = minute_devs(&rows, from);
+            let settle = devs.iter().position(|d| d.abs() <= 0.1).map(|i| {
+                // The first minute from which every later minute stays inside the band
+                // would be the strict reading; the loose one, the first that does, is
+                // what legacy's own figures were quoted as, so both are printed.
+                let strict = (i..devs.len()).find(|&j| devs[j..].iter().all(|d| d.abs() <= 0.1)).unwrap_or(i);
+                (i, strict)
+            });
+            let peak = settle.map_or(f64::NAN, |(_, j)| devs[j..].iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+            let lo = devs.iter().cloned().fold(f64::INFINITY, f64::min);
+            let hi = devs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            eprintln!(
+                "{name} {cname}: rms {:.3} [{lo:+.2}, {hi:+.2}]; settles at {} min (strictly {}), then peaks {peak:+.2}",
+                rms(&devs),
+                settle.map_or(-1, |(i, _)| i as i64 + 1),
+                settle.map_or(-1, |(_, j)| j as i64 + 1)
+            );
         }
     }
 }

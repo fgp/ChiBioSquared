@@ -387,7 +387,13 @@ impl ReactorState {
                 if v > 0.0 { add = v } else { rem = -v }
             }
             PumpRole::Outflow => {
-                if v > 0.0 { rem = v } else { add = -v }
+                // A waste pump never puts anything back into the vial: its line is a
+                // standpipe into the culture and its other end sits above the liquid in
+                // the waste container, so driving it backwards moves air. Nothing
+                // reaches the vial, whatever the direction or the duration.
+                if v > 0.0 {
+                    rem = v
+                }
             }
         }
         if add > 0.0 {
@@ -441,7 +447,8 @@ impl ReactorState {
                     if flow > 0.0 { add += flow } else { rem -= flow }
                 }
                 PumpRole::Outflow => {
-                    if flow > 0.0 { rem += flow } else { add -= flow }
+                    // Backwards it moves air, never waste: see the other outflow branch.
+                    if flow > 0.0 { rem += flow }
                 }
             }
         }
@@ -713,6 +720,27 @@ mod tests {
         assert!(s.od < 1.0 && s.od > 0.5, "{}", s.od);
         assert!((s.volume_ml - 20.0).abs() < 1e-9, "{}", s.volume_ml);
         assert_eq!(s.overflow_ml, 0.0);
+    }
+
+    // The waste line is a standpipe into the culture whose far end is above the liquid
+    // in the waste container, so the hardware cannot put waste back however the pump is
+    // driven. Reversing it moves air: the vial keeps its volume, its culture and its
+    // temperature. Nothing in the tree drives a pump backwards, which is why this went
+    // unnoticed once; the test is here so it cannot return.
+    #[test]
+    fn a_reversed_waste_pump_puts_nothing_back() {
+        // Against an idle reactor, so that growth and the vial's own cooling -- which
+        // happen either way -- are not mistaken for the pump doing something.
+        let p = PhysicsParams { medium_c: Some(10.0), ..PhysicsParams::default() };
+        let mut back = ReactorState::new(&p, 1.0, None, t(0));
+        let mut idle = ReactorState::new(&p, 1.0, None, t(0));
+        back.pumps = [PumpDrive::Off, PumpDrive::Reverse, PumpDrive::Off, PumpDrive::Off];
+        back.advance(&p, t(5));
+        idle.advance(&p, t(5));
+        assert!((back.volume_ml - idle.volume_ml).abs() < 1e-9, "volume {}", back.volume_ml);
+        assert!((back.od - idle.od).abs() < 1e-12, "od {} vs {}", back.od, idle.od);
+        assert!((back.temp_c - idle.temp_c).abs() < 1e-12, "temp {} vs {}", back.temp_c, idle.temp_c);
+        assert_eq!(back.overflow_ml, 0.0);
     }
 
     #[test]
