@@ -47,6 +47,17 @@
 //! * the end leaves nothing running: no current experiment, every reactor
 //!   idle without script threads, no script key in either live view;
 //! * memory: the processes' resident memory, reported (and bounded).
+//! * timed actions: the pulser asks for an LED pulse every 5 s and a short
+//!   pump run every 2 min; every start the HAL reports (its completions,
+//!   read beside the reactor's) came at most 10 s (the start's deadline)
+//!   after its request; a reactor process restarts only in a fault on it
+//!   (no script wedges while the HAL is stopped or killed), and one whose
+//!   adapters thread truly hangs is restarted by the stall rule;
+//! * the datalogger restarted while its open fails (the database locked,
+//!   or the new process stopped): `datalogger/alert/open` while it cannot
+//!   open, cleared at the open by its retry, the gap marked;
+//! * the end: the outputs the scripts owned are stored released (0, owner
+//!   none), unless the manager says a member's stop report was not seen.
 //!
 //! `#[ignore]`d: real time, minutes per experiment. `STRESS_SECS` (default
 //! 600: experiments are started until then), `STRESS_STEPS` (faults per
@@ -151,6 +162,42 @@ state.n = 0;
 fn tick(info) { state.n += 1; probe2.n = state.n; }
 "#;
 
+/// Timed actions all the time (docs/controlscripts.md 5.3): a pulse of LED D
+/// every 5 s (2 s, level 0.10-0.19: the request's number mod 10 in its
+/// level), a pump 3 run every 120 s (0.5-1.4 s, the number mod 10 in its
+/// duration: on the device the tubing is not connected, so at most 2 s).
+/// `pulser.n` / `pulser.p` are recorded at each request: the test matches
+/// the HAL's completions to them (a start never later than its deadline).
+const PULSER: &str = r#"
+own(["led_d", "pump3"]);
+declare_variable("n", #{ defaultvalue: 0, record: true });
+declare_variable("p", #{ defaultvalue: 0, record: true });
+declare_variable("done", #{ defaultvalue: 0, record: true });
+declare_event("lit");
+declare_event("pumped");
+on(every(5.0), "tick");
+on(event("pulser.lit"), "on_done");
+on(event("pulser.pumped"), "on_done");
+state.n = 0;
+state.p = 0;
+state.d = 0;
+fn tick(info) {
+    state.n += 1;
+    pulser.n = state.n;
+    pulse("led_d", 0.10 + 0.01 * (state.n % 10), 2.0, #{ done: "lit" });
+    if state.n % 24 == 0 {
+        state.p += 1;
+        pulser.p = state.p;
+        pump_run("pump3", 0.5 + 0.1 * (state.p % 10), #{ done: "pumped" });
+    }
+}
+fn on_done(info) { state.d += 1; pulser.done = state.d; }
+"#;
+
+/// The longest a timed action may start after its request: the start's
+/// deadline (`ACTION_START_DEADLINE`, 10 s) and a margin for the stamps.
+const ACTION_START_LIMIT_MS: i64 = 11_000;
+
 fn scripts() -> Vec<ScriptSpec> {
     let spec = |n: &str, path: &str| ScriptSpec { name: n.into(), path: path.into() };
     if real_backend() {
@@ -165,6 +212,7 @@ fn scripts() -> Vec<ScriptSpec> {
             spec("writer", "test/writer.rhai"),
             spec("spin", "test/spin.rhai"),
             spec("fast", "test/fast.rhai"),
+            spec("pulser", "test/pulser.rhai"),
         ];
     }
     vec![
@@ -176,12 +224,13 @@ fn scripts() -> Vec<ScriptSpec> {
         spec("noisy", "test/noisy.rhai"),
         spec("writer", "test/writer.rhai"),
         spec("spin", "test/spin.rhai"),
+        spec("pulser", "test/pulser.rhai"),
     ]
 }
 
 /// The scripts the test switches on, in the order their `needs` allow.
-const ACTIVE_SIM: [&str; 7] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin"];
-const ACTIVE_REAL: [&str; 8] = ["thermostat", "chemostat", "od", "stirring_monitor", "fluorescence", "probe", "noisy", "spin"];
+const ACTIVE_SIM: [&str; 8] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin", "pulser"];
+const ACTIVE_REAL: [&str; 9] = ["thermostat", "chemostat", "od", "stirring_monitor", "fluorescence", "probe", "noisy", "spin", "pulser"];
 
 fn active() -> &'static [&'static str] {
     if real_backend() { &ACTIVE_REAL } else { &ACTIVE_SIM }
@@ -339,6 +388,21 @@ struct Log {
     /// Foreign-id warnings of the datalogger at the ends (a member stopped
     /// late, absent, or one whose report the end did not wait for).
     foreign_at_ends: usize,
+    /// The pulser's timed actions: started and checked against their
+    /// request, not judged (its request's record lost, or ambiguous), the
+    /// latest start after its request (ms).
+    starts_checked: u64,
+    starts_unjudged: u64,
+    start_late_max_ms: i64,
+    /// Starts more than 1 s, more than 5 s after their request.
+    starts_late_1s: u64,
+    starts_late_5s: u64,
+    /// Per step kind: the reactor processes restarted (by the test's fault,
+    /// or by the stall rule for a wedged script).
+    restarts: BTreeMap<String, u32>,
+    /// The datalogger's open blocked: steps with the alert seen, without.
+    open_alert_seen: u32,
+    open_alert_missed: u32,
     /// The datalogger had a fault (kill, term, stop, a hung thread, the
     /// database lock) since the last end: a script thread's last values or
     /// a lane's stop items may then miss the end (its sink reconnects only
@@ -511,6 +575,8 @@ struct Stress {
     web: Option<Web>,
     /// The HAL's last kill by the test (on the device at most one in 90 s).
     last_hal_kill: Option<Instant>,
+    /// The HAL's completions of timed actions.
+    actions: ActionWatch,
 }
 
 /// On the device: a thread that switches `fast` on and off, sets manual
@@ -617,6 +683,84 @@ impl Drop for Web {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// A timed action the HAL ran, from its completion events: when it
+/// started (wall ms: the event's arrival less its age and its on-time),
+/// what and how long.
+#[derive(Clone, Debug)]
+struct Ran {
+    start_ms: i64,
+    action: chibio_api::hal::TimedAction,
+    requested: Duration,
+    ran: Duration,
+    reason: chibio_api::hal::CompletionReason,
+}
+
+/// A thread per device reading the HAL's completions of timed actions
+/// (`wait_events`, beside the reactor's own reader: the buffer is read by
+/// seq, nobody consumes it).
+struct ActionWatch {
+    ran: Arc<Mutex<BTreeMap<DeviceId, Vec<Ran>>>>,
+}
+
+impl ActionWatch {
+    fn start(st: &Stack, devices: &[DeviceId]) -> ActionWatch {
+        use chibio_api::hal::Controller as _;
+        let ran: Arc<Mutex<BTreeMap<DeviceId, Vec<Ran>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        for d in devices {
+            let (hal, d, ran) = (st.hal(), d.clone(), ran.clone());
+            std::thread::spawn(move || {
+                let r = hal.reactor(&d);
+                let (mut after, mut instance) = (0u64, None);
+                loop {
+                    let ev = match r.wait_events(after, Duration::from_secs(2)) {
+                        Ok(ev) => ev,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    };
+                    let now = wall_ms();
+                    if instance != Some(ev.instance_id) {
+                        // A new HAL: its buffer starts over (this reply was
+                        // filtered by the old one's seq: read it again).
+                        let restarted = instance.is_some();
+                        instance = Some(ev.instance_id);
+                        if restarted {
+                            after = 0;
+                            continue;
+                        }
+                    }
+                    let mut g = ran.lock().unwrap();
+                    let v = g.entry(d.clone()).or_default();
+                    for e in ev.events {
+                        after = after.max(e.seq);
+                        v.push(Ran {
+                            start_ms: now - (e.age + e.ran).as_millis() as i64,
+                            action: e.action,
+                            requested: e.requested,
+                            ran: e.ran,
+                            reason: e.reason,
+                        });
+                    }
+                }
+            });
+        }
+        ActionWatch { ran }
+    }
+}
+
+/// The request number a completion of the pulser's carries: an LED D
+/// pulse's level (0.10 + 0.01 k), a pump 3 run's duration (0.5 + 0.1 k).
+fn pulser_code(r: &Ran) -> Option<(&'static str, i64)> {
+    use chibio_api::hal::TimedAction;
+    use chibio_api::ids::{Led, Output};
+    match &r.action {
+        TimedAction::Pulse { output: Output::Led(Led::D), level } => Some(("pulser.n", ((level - 0.10) / 0.01).round() as i64)),
+        TimedAction::Pump { .. } => Some(("pulser.p", ((r.requested.as_secs_f64() - 0.5) / 0.1).round() as i64)),
+        _ => None,
     }
 }
 
@@ -1339,8 +1483,55 @@ impl Stress {
         self.churn_on(&e.members);
     }
 
-    /// One fault mid-run, then healed and checked.
+    /// One fault mid-run ([`step_fault`](Self::step_fault)), then healed and
+    /// checked; a reactor process that restarted in it must have been hit
+    /// by the fault (a kill, a stop, a hung thread or handler): none
+    /// restarts for a HAL's stop or kill alone (no script wedges while it
+    /// waits for the start of a timed action: its deadline bounds that).
     fn step(&mut self, e: &mut Exp, k: u32) {
+        let pids: BTreeMap<DeviceId, Option<u32>> = e.members.iter().map(|d| (d.clone(), reactor_pid(&self.st, d))).collect();
+        let w0 = self.log.windows.len();
+        let marks = self.log_marks();
+        let wedged0 = self.log_count(": restarting the process");
+        let deadline0 = self.log_count("not started within its deadline");
+        self.step_fault(e, k);
+        let wedged = self.log_count(": restarting the process") - wedged0;
+        let late = self.log_count("not started within its deadline") - deadline0;
+        if wedged > 0 {
+            *self.log.restarts.entry("script wedged (log lines)".into()).or_default() += wedged as u32;
+        }
+        if late > 0 {
+            *self.log.restarts.entry("action starts past their deadline (log lines)".into()).or_default() += late as u32;
+        }
+        for (d, p) in pids {
+            if reactor_pid(&self.st, &d) == p {
+                continue;
+            }
+            let hit: Vec<&Window> = self.log.windows[w0.min(self.log.windows.len())..]
+                .iter()
+                .filter(|w| w.restart && w.device.as_ref().is_none_or(|x| *x == d))
+                .collect();
+            let kind = hit.first().map_or("none".to_string(), |w| w.what.split(' ').take(2).collect::<Vec<_>>().join(" "));
+            *self.log.restarts.entry(format!("restart in {kind}")).or_default() += 1;
+            if hit.is_empty() {
+                self.print_warnings_since(&marks);
+                panic!("step {k}: {d}'s reactor process restarted without a fault on it ({wedged} wedge lines); windows: {}", self.log.list());
+            }
+        }
+    }
+
+    /// Occurrences of `pat` in the stack's logs.
+    fn log_count(&self, pat: &str) -> usize {
+        std::fs::read_dir(&self.st.log_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().matches(pat).count())
+            .sum()
+    }
+
+    /// One fault mid-run, then healed and checked.
+    fn step_fault(&mut self, e: &mut Exp, k: u32) {
         let d = self.rng.pick(&e.members).clone();
         for m in e.members.clone() {
             self.set_x(e, &m);
@@ -1350,7 +1541,7 @@ impl Stress {
         // and there are the long HAL stops, the bursts, the adapters thread
         // hung while its HAL calls are out and the measure lane hung in
         // manual measurements.
-        let action = self.rng.below(if self.real { 37 } else { 22 });
+        let action = self.rng.below(if self.real { 43 } else { 22 });
         // `STRESS_ACTIONS`: only these (a focused run).
         let action = match std::env::var("STRESS_ACTIONS") {
             Ok(list) => {
@@ -1359,6 +1550,20 @@ impl Stress {
             }
             Err(_) => action,
         };
+        // The datalogger's open blocked after its restart (37, 38), the HAL
+        // stopped for 3-20 s (39, 40), a script's wait for its timed
+        // action's start truly hung (41, 42: the adapters thread hung).
+        if action >= 37 {
+            let what = match action {
+                37 | 38 => self.datalogger_open_blocked(e),
+                39 | 40 => {
+                    let len = self.rng.secs(3.0, 20.0);
+                    self.signal(Proc::Hal, Sig::Stop(len))
+                }
+                _ => self.adapters_wedged(&d),
+            };
+            return self.converge(e, &format!("step {k}: {what}"));
+        }
         if self.real && action >= 26 {
             let what = match action {
                 26 | 27 | 34 => return self.long_hal_stop(e, k),
@@ -1754,6 +1959,99 @@ impl Stress {
         format!("{what} in a HAL stop of {:.1}s", hlen.as_secs_f64())
     }
 
+    /// The datalogger restarted while its open of the current experiment
+    /// fails: the database locked by another writer (its `BEGIN IMMEDIATE`
+    /// waits 5 s, then the open fails) from before a `SIGKILL` (two in
+    /// three; 8-25 s) or `SIGTERM` (35-50 s) of the datalogger; or, one time in
+    /// four, killed and its successor stopped (`SIGSTOP`) at once for
+    /// 3-12 s. While it cannot open, `datalogger/alert/open` must be up
+    /// (seen once the new datalogger had 8 s), and it must clear with the
+    /// experiment open again after the lock (its retry, every 5 s).
+    fn datalogger_open_blocked(&mut self, e: &Exp) -> String {
+        let Some(p) = self.st.datalogger_pid() else { return "no datalogger".into() };
+        let alert = format!("{}alert/open", keys::DATALOGGER);
+        let open_key = format!("{}experiment", keys::DATALOGGER);
+        let from = wall_ms();
+        if self.rng.below(4) == 0 {
+            let len = self.rng.secs(3.0, 12.0);
+            sigkill(p);
+            let q = wait_for("a new datalogger", Duration::from_secs(60), || self.st.datalogger_pid().filter(|&q| q != p));
+            sigstop(q);
+            std::thread::sleep(len);
+            sigcont(q);
+            self.log.window("datalogger kill before a stop", None, from - 2000, 0, true);
+            self.log.window(&format!("datalogger stop at its start {:.1}s", len.as_secs_f64()), None, from - 2000, wall_ms() + 2000, true);
+            return format!("datalogger kill, its successor stopped {:.1}s", len.as_secs_f64());
+        }
+        // (A terminated one runs its stop sequence first: it waits up to
+        // 30 s for the reactors' connections to end.)
+        let term = self.rng.below(3) == 0;
+        let len = if term { self.rng.secs(35.0, 50.0) } else { self.rng.secs(8.0, 25.0) };
+        let c = rusqlite::Connection::open(&e.db).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        wait_for("the database's write lock", Duration::from_secs(60), || c.execute_batch("BEGIN IMMEDIATE").ok());
+        let t0 = Instant::now();
+        if term { sigterm_pid(p) } else { sigkill(p) }
+        let (mut new_at, mut seen) = (None, None);
+        while t0.elapsed() < len {
+            if new_at.is_none() && self.st.datalogger_pid().is_some_and(|q| q != p) {
+                new_at = Some(Instant::now());
+            }
+            if seen.is_none() && new_at.is_some() {
+                seen = dl_view(&self.st).and_then(|v| v.get(&None)?.get(&alert).cloned());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        c.execute_batch("ROLLBACK").unwrap();
+        drop(c);
+        let released = Instant::now();
+        let had = new_at.map(|t| released - t);
+        let what = format!(
+            "datalogger {} with its database locked {:.1}s (successor up for {:.1?} s of it; alert {:?})",
+            if term { "term" } else { "kill" },
+            len.as_secs_f64(),
+            had.map(|h| h.as_secs_f64()),
+            seen
+        );
+        self.log.window(&format!("datalogger open blocked {:.1}s", len.as_secs_f64()), None, from - 2000, 0, true);
+        if seen.is_some() {
+            self.log.open_alert_seen += 1;
+        } else {
+            self.log.open_alert_missed += 1;
+            assert!(had.is_none_or(|h| h < Duration::from_secs(8)), "{what}: datalogger/alert/open never seen");
+        }
+        // Open again after the lock, in the new process: the alert gone.
+        wait_for("a new datalogger", Duration::from_secs(90), || self.st.datalogger_pid().filter(|&q| q != p));
+        wait_for(&format!("{what}: open again, the alert cleared"), Duration::from_secs(60), || {
+            let v = dl_view(&self.st)?;
+            let sys = v.get(&None)?;
+            (sys.get(&alert).is_none() && sys.get(&open_key) == Some(&PlainValue::String(e.folder.clone()))).then_some(())
+        });
+        eprintln!("[stress] {what}: open {:.1} s after the lock", released.elapsed().as_secs_f64());
+        what
+    }
+
+    /// The adapters thread of `d` hung for 40-60 s (10 s per syscall), the
+    /// HAL healthy: the pulser's wait for its next action's start truly
+    /// hangs (the start's deadline is the adapters thread's to answer), so
+    /// the stall rule must find it wedged and restart the process.
+    fn adapters_wedged(&mut self, d: &DeviceId) -> String {
+        let Some(p) = reactor_pid(&self.st, d) else { return "no reactor".into() };
+        let len = self.rng.secs(40.0, 60.0);
+        let wedged0 = self.log_count(": restarting the process");
+        let from = wall_ms();
+        let t0 = Instant::now();
+        let what = self.hang_thread(p, "adapters", Duration::from_secs(10), len);
+        self.log.window(&format!("reactor thread {what} (wedged)"), Some(d), from - 2000, 0, true);
+        let new = wait_for(&format!("{d}: restarted after its adapters thread hung {len:?}"), Duration::from_secs(90), || {
+            reactor_pid(&self.st, d).filter(|&q| q != p)
+        });
+        let wedged = self.log_count(": restarting the process") - wedged0;
+        assert!(wedged > 0, "{d}: restarted after its adapters thread hung {len:?}, but not for a wedged script");
+        self.log.count("adapters wedged: restarted");
+        format!("{what}: restarted after {:.1} s (pid {new}; {wedged} wedge lines)", t0.elapsed().as_secs_f64())
+    }
+
     /// Manual measurements (temperatures, OD) on `d` one after the other,
     /// while its measure lane is hung for 5-20 s.
     fn measure_lane_hang(&mut self, d: &DeviceId) -> String {
@@ -1876,6 +2174,7 @@ impl Stress {
         let ended = r.unwrap();
         assert!(ended.file.ended.is_some(), "ended: {ended:?}");
         self.check_end(e);
+        self.check_released(e, &marks);
         // Late items of the ended experiment (a member stopped late, killed
         // or stopped during the end) are only relayed, with a warning.
         let n = self.foreign_warnings();
@@ -1901,6 +2200,103 @@ impl Stress {
         self.foreign = n;
         self.dl_pid = self.st.datalogger_pid();
         self.marks = self.log_marks();
+    }
+
+    /// The pulser's timed actions the HAL ran in this experiment started at
+    /// most [`ACTION_START_LIMIT_MS`] after their request (a start past its
+    /// deadline is never made, design.md 6.5). A completion is matched to
+    /// the newest request record with its number (mod 10) before its start;
+    /// it is judged only if the records from that request to the first
+    /// after the start count up by one (none lost, no restart between).
+    fn check_starts(&mut self, e: &Exp, d: &DeviceId, recs: &[Record]) {
+        let samples = |name: &str| -> Vec<(i64, i64)> {
+            recs.iter()
+                .filter_map(|r| match &r.body {
+                    RecordBody::Sample { values } => match values.get(name) {
+                        Some(Value::Int(n)) => Some((*n, r.t_real.map_or(0, |t| t.0))),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let (pn, pp) = (samples("pulser.n"), samples("pulser.p"));
+        let Some(&(_, first)) = pn.first() else { return };
+        let ran: Vec<Ran> = self.actions.ran.lock().unwrap().get(d).cloned().unwrap_or_default();
+        for r in ran.iter().filter(|r| r.start_ms >= first && r.start_ms <= wall_ms()) {
+            let Some((name, k)) = pulser_code(r) else { continue };
+            let s = if name == "pulser.n" { &pn } else { &pp };
+            let Some(c) = s.iter().rposition(|(n, t)| n.rem_euclid(10) == k && *t <= r.start_ms + 500) else {
+                self.log.starts_unjudged += 1;
+                continue;
+            };
+            let late = r.start_ms - s[c].1;
+            if late <= ACTION_START_LIMIT_MS {
+                self.log.starts_checked += 1;
+                self.log.start_late_max_ms = self.log.start_late_max_ms.max(late);
+                self.log.starts_late_1s += u64::from(late > 1000);
+                self.log.starts_late_5s += u64::from(late > 5000);
+                continue;
+            }
+            let after = s.iter().position(|(_, t)| *t > r.start_ms + 500);
+            let unbroken = after.is_some_and(|j| (c..j).all(|i| s[i + 1].0 == s[i].0 + 1));
+            if !unbroken {
+                self.log.starts_unjudged += 1;
+                continue;
+            }
+            panic!(
+                "{d}: {name} {} ({:?} for {:?}, ran {:?}, {:?}) started at {} ms, {late} ms after its request at {} ms (exp {}): past its deadline; windows: {}",
+                s[c].0, r.action, r.requested, r.ran, r.reason, r.start_ms, s[c].1, e.folder, self.log.list()
+            );
+        }
+    }
+
+    /// The ended experiment's stored state: the outputs the scripts owned
+    /// were released, at their default (0) with owner none (the end waits
+    /// for the stop report's exact entries, design.md 7.10). A member whose
+    /// report the manager says it did not see (or whose stop failed) is
+    /// only counted.
+    fn check_released(&mut self, e: &Exp, marks: &BTreeMap<PathBuf, usize>) {
+        use chibio_api::vars::Owner;
+        let mut excused = BTreeSet::new();
+        for (p, _) in self.log_marks() {
+            let text = std::fs::read(&p).unwrap_or_default();
+            let from = marks.get(&p).copied().unwrap_or(0).min(text.len());
+            for l in String::from_utf8_lossy(&text[from..]).lines() {
+                if l.contains("they may not be stored") || l.contains("stop at the end failed") {
+                    for d in &e.members {
+                        if l.contains(&d.to_string()) {
+                            excused.insert(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let reader = chibio_store_read::DbReader::open(&e.db).unwrap();
+        for d in &e.members {
+            let st = reader.state(d).unwrap();
+            let mut bad = Vec::new();
+            for k in ["var/hw.heater.duty", "var/hw.stir.level", "var/hw.led_d.level", "var/hw.pump3.dir"] {
+                let Some(x) = st.iter().find(|x| x.key == k) else {
+                    bad.push(format!("{k} not stored"));
+                    continue;
+                };
+                let zero = x.value.as_ref().and_then(|v| v.to_json().as_f64()) == Some(0.0);
+                let owner = x.meta.as_ref().and_then(|m| m.owner.clone());
+                if !zero || owner != Some(Owner::None) {
+                    bad.push(format!("{k}: {:?}, owner {owner:?}", x.value));
+                }
+            }
+            if bad.is_empty() {
+                self.log.count("end: outputs released");
+            } else if excused.contains(d) {
+                eprintln!("[stress] end of {}: {d}: outputs not released in the stored state (its stop report not seen): {bad:?}", e.folder);
+                self.log.count("end: outputs not released, report not seen");
+            } else {
+                self.print_warnings_since(marks);
+                panic!("end of {}: {d}: the stored state after the end: {bad:?}", e.folder);
+            }
+        }
     }
 
     fn check_end(&mut self, e: &Exp) {
@@ -2027,6 +2423,7 @@ impl Stress {
                     *self.log.gaps.entry(format!("{name} {kind}")).or_default() += n2 - n1 - 1;
                 }
             }
+            self.check_starts(e, d, &recs);
         }
         drop(reader);
         // The CSV export in t_exp order (G7), as a download streams it
@@ -2115,6 +2512,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
     std::fs::write(st.library.join("test/writer.rhai"), WRITER).unwrap();
     std::fs::write(st.library.join("test/probe2.rhai"), PROBE2).unwrap();
     std::fs::write(st.library.join("test/fast.rhai"), FAST).unwrap();
+    std::fs::write(st.library.join("test/pulser.rhai"), PULSER).unwrap();
     let real = real_backend();
     if real {
         let std = std::fs::read_to_string(st.library.join("std/chemostat.rhai")).unwrap();
@@ -2142,6 +2540,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         safety_thread(&st, targets.clone());
     }
     let churn = real.then(|| Churn::start(st.sock.path().to_path_buf(), seed.rotate_left(17)));
+    let actions = ActionWatch::start(&st, &devices);
     let web = std::env::var("CHIBIO_STACK_WEB").ok().and_then(|p| p.parse().ok()).map(|port| Web::start(&st, port));
     let mut s = Stress {
         st,
@@ -2156,6 +2555,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         churn,
         web,
         last_hal_kill: None,
+        actions,
     };
     s.dl_pid = s.st.datalogger_pid();
     let t0 = Instant::now();
@@ -2175,11 +2575,16 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         s.st.control().delete_experiment(e.folder.clone()).unwrap();
         s.log.windows.clear();
         eprintln!(
-            "[stress] experiment {i} ok in {:.0} s; counts {:?}; gaps {:?}; dropped in stalls {}",
+            "[stress] experiment {i} ok in {:.0} s; counts {:?}; gaps {:?}; dropped in stalls {}; starts checked {} (max {} ms, {} > 1 s), not judged {}; restarts {:?}",
             tx.elapsed().as_secs_f64(),
             s.log.counts,
             s.log.gaps,
-            s.log.dropped_in_stalls
+            s.log.dropped_in_stalls,
+            s.log.starts_checked,
+            s.log.start_late_max_ms,
+            s.log.starts_late_1s,
+            s.log.starts_unjudged,
+            s.log.restarts
         );
     }
     let log = &s.log;
@@ -2194,7 +2599,9 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
          dropped_updates in stalls {}; reactor RPCs in stalls: {} calls, median {} ms, p99 {} ms, max {} ms; \
          HAL lease time left in stalls: min {:?} ms of max {} ms; stalls (s, probe steps, s until live): {:?}; RSS max kB {:?}; \
          foreign-id warnings at the ends {}; reactor RPCs in long HAL stops: {} calls, p99 {} ms, max {} ms; \
-         runs paused after (s): {:?}; churn operations {}; web stream items {}, reconnects {}",
+         runs paused after (s): {:?}; churn operations {}; web stream items {}, reconnects {}; \
+         timed-action starts checked {} (latest {} ms after the request; {} > 1 s, {} > 5 s), not judged {}; reactor restarts {:?}; \
+         the open's alert seen {} times, missed {} (successor up < 8 s)",
         log.experiments,
         t0.elapsed().as_secs_f64(),
         log.counts,
@@ -2216,7 +2623,16 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         s.churn.as_ref().map_or(0, |c| c.ops.load(Ordering::Relaxed)),
         s.web.as_ref().map_or(0, |w| w.items.load(Ordering::Relaxed)),
         s.web.as_ref().map_or(0, |w| w.reconnects.load(Ordering::Relaxed)),
+        log.starts_checked,
+        log.start_late_max_ms,
+        log.starts_late_1s,
+        log.starts_late_5s,
+        log.starts_unjudged,
+        log.restarts,
+        log.open_alert_seen,
+        log.open_alert_missed,
     );
+    assert!(log.starts_checked > 0, "no timed action of the pulser checked");
     let stall_gaps: i64 = log.gaps.iter().filter(|(k, _)| k.ends_with("stall")).map(|(_, v)| v).sum();
     assert!(stall_gaps as u64 <= log.dropped_in_stalls, "{stall_gaps} probe steps lost in stalls, {} counted", log.dropped_in_stalls);
     assert!(pct(0.99) < 1000, "reactor RPCs blocked in a datalogger stall");
