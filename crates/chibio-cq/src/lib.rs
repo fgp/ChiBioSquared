@@ -98,7 +98,7 @@ pub mod sock;
 pub mod timers;
 pub mod wire;
 
-pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered, process_instance};
+pub use client::{ClientOptions, CqClient, CqError, CqListen, NotDelivered, SplitCall, process_instance};
 pub use codec::{CodecError, decode, encode};
 pub use mono::MonoNs;
 #[cfg(feature = "tokio")]

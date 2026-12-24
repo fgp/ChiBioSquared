@@ -217,7 +217,9 @@ struct ThreadConn {
     broken: bool,
 }
 
-/// A split call ([`CqClient::start`]) not collected yet.
+/// A split call ([`CqClient::start`]) not collected yet. Its entry lives
+/// as long as its [`SplitCall`] handle and until its outcome was given:
+/// collecting the outcome or dropping the handle removes it.
 enum Split {
     /// No reply yet; given up at `until` (the deadline plus [`GRACE`]),
     /// or never (`None`, [`CqClient::start_awaiting`]).
@@ -233,13 +235,68 @@ struct ThreadClient {
     /// The last request id. Per thread and client, across reconnects, so a
     /// reply on a later connection is never taken for an earlier call's.
     last_id: u64,
-    /// Split calls by request id (docs/datasink.md, review M1).
+    /// Split calls by request id (docs/datasink.md, review M1): one entry
+    /// per live, uncollected [`SplitCall`].
     split: HashMap<u64, Split>,
+}
+
+/// The handle of a split call ([`CqClient::start`]): collect its outcome
+/// with [`CqClient::try_reply`] on the thread that started it. Dropping
+/// it abandons the call: the client forgets it (a reply that comes later
+/// is discarded), so a call given up, or one whose outcome is never
+/// collected, leaves nothing behind. Dropped on another thread it
+/// changes nothing there (a split call belongs to its thread's
+/// connection); the entry then goes with the thread or the client.
+#[derive(Debug)]
+#[must_use = "dropping the handle abandons the call"]
+pub struct SplitCall {
+    client: u64,
+    id: u64,
+    thread: u64,
+}
+
+static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THREAD: u64 = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The calling thread's number (`None` while it exits).
+fn this_thread() -> Option<u64> {
+    THREAD.try_with(|t| *t).ok()
+}
+
+impl SplitCall {
+    /// The call's request id (for logs).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn mine(&self, client: u64) -> bool {
+        self.client == client && this_thread() == Some(self.thread)
+    }
+}
+
+impl Drop for SplitCall {
+    fn drop(&mut self) {
+        if this_thread() != Some(self.thread) {
+            return;
+        }
+        let _ = CONNS.try_with(|c| {
+            // Never dropped while the map is borrowed (only the client's
+            // own methods borrow it, and they drop no handle).
+            if let Ok(mut c) = c.try_borrow_mut() {
+                if let Some(tc) = c.get_mut(&self.client) {
+                    tc.split.remove(&self.id);
+                }
+            }
+        });
+    }
 }
 
 impl ThreadClient {
     /// Drops the connection: every split call still waiting on it fails
-    /// (outcome unknown).
+    /// (outcome unknown; kept until collected or its handle is dropped).
     fn drop_conn(&mut self, why: &str) {
         self.conn = None;
         for s in self.split.values_mut() {
@@ -251,8 +308,9 @@ impl ThreadClient {
 }
 
 /// A reply that is not the one a blocking call waits for: kept for a split
-/// call that waits for it, else a late reply (of a call that timed out),
-/// discarded. Returns whether it was kept.
+/// call that waits for it, else a late reply (of a call that timed out,
+/// or a split call abandoned or already collected), discarded. Returns
+/// whether it was kept.
 fn keep_split(split: &mut HashMap<u64, Split>, h: &ReplyHeader, body: &[u8]) -> bool {
     match split.get_mut(&h.request_id) {
         Some(s @ Split::Waiting { .. }) => {
@@ -339,12 +397,13 @@ impl CqClient {
     }
 
     /// The first half of a split call (docs/datasink.md, review M1): sends
-    /// the request on this thread's connection and returns its id without
-    /// waiting for the reply. Collect the reply with
+    /// the request on this thread's connection and returns its handle
+    /// without waiting for the reply. Collect the reply with
     /// [`try_reply`](Self::try_reply), on this thread. Other calls may go
     /// out on the connection meanwhile (blocking ones included); the reply
-    /// is kept for this call until it is collected.
-    pub fn start(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<u64, CqError> {
+    /// is kept for this call until it is collected or the handle is
+    /// dropped (the call abandoned).
+    pub fn start(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<SplitCall, CqError> {
         self.start_inner(command, body, deadline, Some(deadline.saturating_add(GRACE)))
     }
 
@@ -355,33 +414,38 @@ impl CqClient {
     /// end (a reconnect included; `Unavailable`). For a request whose late
     /// answer must not be taken for "not done" (a timed action's start:
     /// the deadline is the server's alone).
-    pub fn start_awaiting(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<u64, CqError> {
+    pub fn start_awaiting(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<SplitCall, CqError> {
         self.start_inner(command, body, deadline, None)
     }
 
-    fn start_inner(&self, command: u16, body: &[u8], deadline: MonoNs, until: Option<MonoNs>) -> Result<u64, CqError> {
+    fn start_inner(&self, command: u16, body: &[u8], deadline: MonoNs, until: Option<MonoNs>) -> Result<SplitCall, CqError> {
         if body.len() > MAX_REQUEST_BODY {
             return Err(CqError::NotDelivered(NotDelivered::TooLarge));
         }
+        let thread = this_thread().ok_or_else(|| CqError::unavailable("thread is exiting"))?;
         self.with_conns(|tc| {
             let id = self.send_on(tc, self.opts.connect_timeout, |id| {
                 wire::encode_request(&request_header(MsgKind::Request, command, id, deadline.as_nanos()), body)
             })?;
             tc.split.insert(id, Split::Waiting { until });
-            Ok(id)
+            Ok(SplitCall { client: self.id, id, thread })
         })
     }
 
     /// The second half of a split call: reads, without waiting, what the
     /// server has queued for this thread's connection, then gives the
-    /// outcome of call `id`: `None` while its reply is still out; else the
+    /// outcome of `call`: `None` while its reply is still out; else the
     /// result, as [`call`](Self::call) would have returned it (`Timeout`
     /// once its deadline plus [`GRACE`] passed without a reply, unless
     /// started with [`start_awaiting`](Self::start_awaiting); a reply
-    /// after that is discarded). Each call's outcome is given once; an id
-    /// this thread did not start (or already collected) gives
-    /// `Unavailable`.
-    pub fn try_reply(&self, id: u64) -> Option<Result<Vec<u8>, CqError>> {
+    /// after that is discarded). Each call's outcome is given once (the
+    /// client then forgets the call); a call already collected, or one
+    /// of another client or thread, gives `Unavailable`.
+    pub fn try_reply(&self, call: &SplitCall) -> Option<Result<Vec<u8>, CqError>> {
+        let id = call.id;
+        if !call.mine(self.id) {
+            return Some(Err(CqError::unavailable(format_args!("call {id} is not this client's on this thread"))));
+        }
         let r = self.with_conns(|tc| {
             self.read_queued(tc);
             Ok(match tc.split.get(&id) {
@@ -403,7 +467,9 @@ impl CqClient {
     /// Drops the calling thread's connection, as a lost one: what the
     /// server has already queued for it is read first (a reply that is
     /// there is kept), then every split call still waiting on it ends with
-    /// `Unavailable` (outcome unknown), and nothing more is read from it,
+    /// `Unavailable` (outcome unknown; given at its next
+    /// [`try_reply`](Self::try_reply), forgotten with its handle), and
+    /// nothing more is read from it,
     /// so no late reply of the old connection is ever taken; the next call
     /// connects anew. For a caller that found the server hung (the
     /// reactor's adapters, docs/design.md 6.5).
@@ -415,6 +481,13 @@ impl CqClient {
             }
             Ok(())
         });
+    }
+
+    /// How many split calls the calling thread has for this client that
+    /// were neither collected nor abandoned (their handles live): for
+    /// tests and diagnostics.
+    pub fn split_calls_out(&self) -> usize {
+        CONNS.try_with(|c| c.borrow().get(&self.id).map_or(0, |tc| tc.split.len())).unwrap_or(0)
     }
 
     /// Sends a one-way message. `NotDelivered(Busy)` if the send buffer is

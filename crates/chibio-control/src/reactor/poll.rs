@@ -12,7 +12,7 @@ use chibio_api::hal::{Controller, HalError, HalInfo, HalResult, Reactor, Reactor
 use chibio_api::ids::DeviceId;
 use chibio_cq::service::{CqCallError, decode_reply};
 use chibio_cq::services::hal::{self as wire, HalClient};
-use chibio_cq::{MonoNs, codec};
+use chibio_cq::{MonoNs, SplitCall, codec};
 
 /// How long a poll's replies may take; past it the poll counts as failed.
 pub const HAL_POLL_DEADLINE: Duration = Duration::from_secs(3);
@@ -73,7 +73,9 @@ impl HalPoll for SyncHalPoll {
 }
 
 /// The poll over the command queue (the reactor process): two split calls
-/// on the adapters thread's HAL connection.
+/// on the adapters thread's HAL connection. Dropping it abandons the calls
+/// still out (a poll given up: the client forgets them, their late
+/// replies are discarded).
 pub struct CqHalPoll {
     client: HalClient,
     device: DeviceId,
@@ -82,7 +84,7 @@ pub struct CqHalPoll {
 }
 
 enum Out<T> {
-    Waiting(u64),
+    Waiting(SplitCall),
     Done(HalResult<T>),
 }
 
@@ -105,7 +107,7 @@ impl CqHalPoll {
 
     fn collect<T: serde::de::DeserializeOwned>(&self, out: &mut Option<Out<T>>, method: &'static str) {
         if let Some(Out::Waiting(id)) = out {
-            if let Some(r) = self.client.client().cq().try_reply(*id) {
+            if let Some(r) = self.client.client().cq().try_reply(id) {
                 *out = Some(Out::Done(decode_reply::<T, HalError>(method, r).map_err(CqCallError::into_domain)));
             }
         }

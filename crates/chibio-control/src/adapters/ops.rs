@@ -18,7 +18,7 @@ use chibio_api::hal::{ActionTag, DEFAULT_START_DEADLINE, HalError, HalResult, Le
 use chibio_api::ids::{DeviceId, Direction, LeaseId, Output, PumpId, Resource};
 use chibio_cq::service::{CqCallError, decode_reply};
 use chibio_cq::services::hal::{self as wire, HalClient};
-use chibio_cq::{MonoNs, codec};
+use chibio_cq::{MonoNs, SplitCall, codec};
 
 /// A HAL call of the adapters.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +151,8 @@ pub struct CqHalOps {
 }
 
 struct Out {
-    call: u64,
+    /// Dropped with the ops: the client forgets the call.
+    call: SplitCall,
     method: &'static str,
     grant: bool,
     /// A `release`: a confirmed one ends the lease's numbering.
@@ -185,7 +186,7 @@ impl CqHalOps {
         req: &Req,
         deadline: Duration,
         awaiting: bool,
-    ) -> Result<u64, HalError> {
+    ) -> Result<SplitCall, HalError> {
         if let Some((until, e)) = &self.refuse {
             if Instant::now() < *until {
                 return Err(e.clone());
@@ -270,7 +271,7 @@ impl HalOps for CqHalOps {
         let cq = self.client.client().cq();
         let mut finished = Vec::new();
         for (ticket, o) in &self.out {
-            if let Some(r) = cq.try_reply(o.call) {
+            if let Some(r) = cq.try_reply(&o.call) {
                 let r = if o.grant {
                     decode_reply::<LeaseGrant, HalError>(o.method, r).map(Done::Grant)
                 } else {

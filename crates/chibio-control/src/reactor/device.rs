@@ -88,7 +88,8 @@ pub(super) fn adapters_thread(inner: Weak<Inner>, ad: &Arc<RawAdapters>, new_pol
                 i.apply_poll(r);
             } else if now >= at + HAL_POLL_DEADLINE + POLL_RECHECK {
                 // Never answered (not even with a timeout): a failed poll.
-                // The next one is a new poll (a late reply is dropped).
+                // The next one is a new poll: the old one is dropped with its
+                // calls (the client forgets them; a late reply is discarded).
                 poll_out = None;
                 poll = new_poll();
                 let lost = || chibio_api::hal::HalError::Timeout { message: "the HAL poll got no reply".into() };
