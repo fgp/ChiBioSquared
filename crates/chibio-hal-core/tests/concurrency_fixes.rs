@@ -62,6 +62,32 @@ fn c4_set_outputs_whose_request_deadline_passed_in_the_queue_never_runs() {
     rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None).unwrap();
 }
 
+/// The in-process form of a timed action's start with its own deadline
+/// (`Reactor::run_pump_by`, the reactor's adapters with an in-process HAL):
+/// checked when its turn on the executor comes, as over the command queue.
+#[test]
+fn a_pump_start_whose_deadline_passed_in_the_queue_never_runs() {
+    use chibio_api::Direction;
+    let r = one();
+    let rx = r.hal.reactor(&id(ID0));
+    let g = rx.acquire("dev/a", &[Resource::Pump(PumpId::P1)], Duration::from_secs(30)).unwrap();
+    r.w().r(Slot::M0).slow = Some(ms(150));
+    std::thread::scope(|s| {
+        let a = s.spawn(|| rx.read_temperatures());
+        assert!(eventually(Duration::from_secs(3), || n_calls(&r, 0, |c| matches!(c, Call::ReadTemp(_))) > 0));
+        let res = rx.run_pump_by(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, Instant::now() + ms(100));
+        assert!(matches!(res, Err(HalError::Timeout { .. })), "{res:?}");
+        let _ = a.join().unwrap();
+    });
+    std::thread::sleep(ms(400));
+    let pump = n_calls(&r, 0, |c| matches!(c, Call::SetPump(PumpId::P1, _)));
+    assert_eq!(pump, 0, "a start past its deadline ran the pump: {:?}", r.w().calls(Slot::M0));
+    // In time, the same start runs.
+    r.w().r(Slot::M0).slow = None;
+    rx.run_pump_by(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, Instant::now() + ms(5000)).unwrap();
+    assert!(n_calls(&r, 0, |c| matches!(c, Call::SetPump(PumpId::P1, _))) > 0);
+}
+
 // ---------------------------------------------------------------------------
 // No further select of a jammed slot
 // ---------------------------------------------------------------------------

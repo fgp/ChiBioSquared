@@ -135,7 +135,8 @@ pub type SeqDone<T> = Box<dyn FnOnce(Result<HalResult<T>, Stale>) + Send + 'stat
 
 /// A request's deadline: a job that would start after it doesn't run
 /// (`Timeout`; nothing was done). `None` for `safety` and `always`
-/// requests and for in-process callers. An `Instant` (computed from the
+/// requests and for in-process callers (but for a timed action's start
+/// with its own deadline, `Reactor::run_pump_by` / `pulse_by`). An `Instant` (computed from the
 /// command queue's absolute deadline), not the core's clock: it is the
 /// caller's real time.
 pub type Deadline = Option<Instant>;

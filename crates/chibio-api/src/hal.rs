@@ -27,7 +27,7 @@
 //!   [`HalError::InvalidArgument`]; nothing is clamped.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
@@ -887,6 +887,44 @@ pub trait Reactor: Send + Sync {
         duration: Duration,
         tag: Option<ActionTag>,
     ) -> HalResult<()>;
+
+    /// [`run_pump`](Self::run_pump) with a start deadline, as a request over
+    /// the command queue carries it (docs/hal.md 2.7): not started once
+    /// `deadline` has passed (`Timeout`; nothing was done). For the
+    /// in-process callers of a script's timed action. The default checks
+    /// the deadline when called; the HAL core's handle checks it when the
+    /// start's turn on the executor comes.
+    fn run_pump_by(
+        &self,
+        lease: LeaseId,
+        pump: PumpId,
+        direction: Direction,
+        duration: Duration,
+        tag: Option<ActionTag>,
+        deadline: Instant,
+    ) -> HalResult<()> {
+        if Instant::now() >= deadline {
+            return Err(HalError::Timeout { message: "run_pump: the request's deadline passed before the operation started".into() });
+        }
+        self.run_pump(lease, pump, direction, duration, tag)
+    }
+
+    /// [`pulse`](Self::pulse) with a start deadline, as
+    /// [`run_pump_by`](Self::run_pump_by).
+    fn pulse_by(
+        &self,
+        lease: LeaseId,
+        output: Output,
+        level: f64,
+        duration: Duration,
+        tag: Option<ActionTag>,
+        deadline: Instant,
+    ) -> HalResult<()> {
+        if Instant::now() >= deadline {
+            return Err(HalError::Timeout { message: "pulse: the request's deadline passed before the operation started".into() });
+        }
+        self.pulse(lease, output, level, duration, tag)
+    }
 
     /// Long poll for the completions of tagged timed actions: returns as soon
     /// as this device has completions with `seq > after_seq`, or after
