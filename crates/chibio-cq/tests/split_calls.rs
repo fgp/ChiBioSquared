@@ -89,6 +89,24 @@ fn a_split_call_times_out_and_its_late_reply_is_dropped() {
     assert_eq!(wait_split(&c, other, Duration::from_secs(5)).unwrap(), b"other");
 }
 
+/// `start_awaiting`: the server has the deadline, the caller no timeout of
+/// its own: a reply long after the deadline is the call's outcome; a
+/// lost connection still ends it.
+#[test]
+fn an_awaiting_split_call_takes_its_late_reply() {
+    let mut h = Harness::new();
+    let c = h.client();
+    let id = c.start_awaiting(cmd::LANE_SLOW, &ms(700), MonoNs::after(Duration::from_millis(50))).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(c.try_reply(id).is_none(), "no timeout of its own");
+    assert_eq!(wait_split(&c, id, Duration::from_secs(5)).unwrap(), b"slept");
+    let id = c.start_awaiting(cmd::LANE_SLOW, &ms(2000), MonoNs::after(Duration::from_millis(50))).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    h.restart();
+    let r = wait_split(&c, id, Duration::from_secs(5));
+    assert!(matches!(r, Err(CqError::Unavailable(_))), "{r:?}");
+}
+
 #[test]
 fn a_lost_connection_fails_the_split_calls_on_it() {
     let mut h = Harness::new();

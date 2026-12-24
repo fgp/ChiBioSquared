@@ -219,8 +219,9 @@ struct ThreadConn {
 
 /// A split call ([`CqClient::start`]) not collected yet.
 enum Split {
-    /// No reply yet; given up at `until` (the deadline plus [`GRACE`]).
-    Waiting { until: MonoNs },
+    /// No reply yet; given up at `until` (the deadline plus [`GRACE`]),
+    /// or never (`None`, [`CqClient::start_awaiting`]).
+    Waiting { until: Option<MonoNs> },
     /// The reply (or the connection's end) arrived.
     Done(Result<Vec<u8>, CqError>),
 }
@@ -344,6 +345,21 @@ impl CqClient {
     /// out on the connection meanwhile (blocking ones included); the reply
     /// is kept for this call until it is collected.
     pub fn start(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<u64, CqError> {
+        self.start_inner(command, body, deadline, Some(deadline.saturating_add(GRACE)))
+    }
+
+    /// Like [`start`](Self::start), but the caller does not give up at the
+    /// deadline: the server still drops the request if `deadline` passes
+    /// before it runs (and answers so), and the call ends only with the
+    /// server's answer, however late it comes, or with the connection's
+    /// end (a reconnect included; `Unavailable`). For a request whose late
+    /// answer must not be taken for "not done" (a timed action's start:
+    /// the deadline is the server's alone).
+    pub fn start_awaiting(&self, command: u16, body: &[u8], deadline: MonoNs) -> Result<u64, CqError> {
+        self.start_inner(command, body, deadline, None)
+    }
+
+    fn start_inner(&self, command: u16, body: &[u8], deadline: MonoNs, until: Option<MonoNs>) -> Result<u64, CqError> {
         if body.len() > MAX_REQUEST_BODY {
             return Err(CqError::NotDelivered(NotDelivered::TooLarge));
         }
@@ -351,7 +367,7 @@ impl CqClient {
             let id = self.send_on(tc, self.opts.connect_timeout, |id| {
                 wire::encode_request(&request_header(MsgKind::Request, command, id, deadline.as_nanos()), body)
             })?;
-            tc.split.insert(id, Split::Waiting { until: deadline.saturating_add(GRACE) });
+            tc.split.insert(id, Split::Waiting { until });
             Ok(id)
         })
     }
@@ -360,7 +376,8 @@ impl CqClient {
     /// server has queued for this thread's connection, then gives the
     /// outcome of call `id`: `None` while its reply is still out; else the
     /// result, as [`call`](Self::call) would have returned it (`Timeout`
-    /// once its deadline plus [`GRACE`] passed without a reply; a reply
+    /// once its deadline plus [`GRACE`] passed without a reply, unless
+    /// started with [`start_awaiting`](Self::start_awaiting); a reply
     /// after that is discarded). Each call's outcome is given once; an id
     /// this thread did not start (or already collected) gives
     /// `Unavailable`.
@@ -369,7 +386,7 @@ impl CqClient {
             self.read_queued(tc);
             Ok(match tc.split.get(&id) {
                 None => Some(Err(CqError::unavailable(format_args!("no outstanding call {id}")))),
-                Some(Split::Waiting { until }) if until.remaining().is_zero() => {
+                Some(Split::Waiting { until: Some(until) }) if until.remaining().is_zero() => {
                     tc.split.remove(&id);
                     Some(Err(CqError::Timeout))
                 }
