@@ -103,6 +103,8 @@ struct State {
     calls: Vec<Call>,
     next_lease: u64,
     leases: HashMap<LeaseId, Vec<Resource>>,
+    /// The holder of each lease (listed by `info`).
+    holders: HashMap<LeaseId, String>,
     boot_epoch: u64,
     errors: HashMap<&'static str, VecDeque<HalError>>,
     temps: Temperatures,
@@ -136,6 +138,7 @@ impl MockReactor {
                 calls: Vec::new(),
                 next_lease: 100,
                 leases: HashMap::new(),
+                holders: HashMap::new(),
                 boot_epoch: 1,
                 errors: HashMap::new(),
                 temps: Temperatures {
@@ -193,7 +196,19 @@ impl MockReactor {
     }
     /// Forgets every lease (as after expiry).
     pub fn expire_leases(&self) {
-        self.st.lock().unwrap().leases.clear();
+        let mut g = self.st.lock().unwrap();
+        g.leases.clear();
+        g.holders.clear();
+    }
+    /// Grants a lease to `holder` without a call (an acquire whose answer
+    /// was lost, or another client's).
+    pub fn grant(&self, holder: &str, resources: &[Resource]) -> LeaseId {
+        let mut g = self.st.lock().unwrap();
+        g.next_lease += 1;
+        let id = LeaseId(g.next_lease);
+        g.leases.insert(id, resources.to_vec());
+        g.holders.insert(id, holder.into());
+        id
     }
     pub fn live_leases(&self) -> usize {
         self.st.lock().unwrap().leases.len()
@@ -256,7 +271,16 @@ impl Reactor for MockReactor {
             state: ReactorState::Ready,
             led_version: Some(LedVersion::V1),
             boot_epoch: g.boot_epoch,
-            leases: vec![],
+            leases: g
+                .leases
+                .iter()
+                .map(|(id, rs)| LeaseInfo {
+                    id: *id,
+                    holder: g.holders.get(id).cloned().unwrap_or_default(),
+                    resources: rs.clone(),
+                    expires_in: Duration::from_secs(30),
+                })
+                .collect(),
             outputs: vec![],
             pumps: vec![],
             pulses: vec![],
@@ -292,6 +316,7 @@ impl Reactor for MockReactor {
         g.next_lease += 1;
         let id = LeaseId(g.next_lease);
         g.leases.insert(id, resources.to_vec());
+        g.holders.insert(id, holder.into());
         Ok(LeaseGrant {
             lease: id,
             duration,
@@ -311,6 +336,7 @@ impl Reactor for MockReactor {
 
     fn release(&self, lease: LeaseId) -> HalResult<()> {
         let mut g = self.enter("release", Call::Release { lease })?;
+        g.holders.remove(&lease);
         g.leases
             .remove(&lease)
             .map(|_| ())

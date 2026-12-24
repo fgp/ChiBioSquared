@@ -285,19 +285,30 @@ fn the_heater_lock_alert_goes_with_the_lock() {
 /// connection stays open); once the HAL answers again, the held calls are
 /// answered (late), unless the connection was dropped meanwhile: then
 /// they end with `Unavailable`, as on a lost connection, and are never
-/// answered.
+/// answered (with `runs_dropped`, the HAL still makes them once it
+/// answers again, as it reads the old connection's requests: their
+/// answers go nowhere). With `hold_acquires`, only the acquires hang.
 struct HangOps {
     reactor: Arc<dyn HalReactor>,
     clock: Arc<dyn Clock>,
     hang: Arc<Hang>,
     next: u64,
     held: Vec<(u64, Op, chibio_clock::MonoTime)>,
+    /// Calls of a dropped connection the HAL still makes.
+    dropped: Vec<Op>,
     done: Vec<(u64, HalResult<Done>)>,
 }
 
 #[derive(Default)]
 struct Hang {
     hung: AtomicBool,
+    /// Only the acquires hang.
+    hold_acquires: AtomicBool,
+    /// The HAL makes the calls of a dropped connection once it answers
+    /// again.
+    runs_dropped: AtomicBool,
+    /// Acquires that were out when the connection was dropped.
+    dropped_acquires: Mutex<u32>,
     /// The connection drops.
     drops: Mutex<u32>,
     /// Timed-action starts that ended with `Unavailable` at a drop, with
@@ -308,6 +319,10 @@ struct Hang {
 }
 
 impl HangOps {
+    fn holds(&self, op: &Op) -> bool {
+        self.hang.hung.load(Ordering::SeqCst) || (self.hang.hold_acquires.load(Ordering::SeqCst) && matches!(op, Op::Acquire { .. }))
+    }
+
     fn answer(&mut self, t: u64, op: Op) {
         let start = matches!(op, Op::RunPump { deadline: Some(_), .. } | Op::Pulse { deadline: Some(_), .. });
         let r = call_blocking(&*self.reactor, op);
@@ -322,7 +337,7 @@ impl HalOps for HangOps {
     fn start(&mut self, op: Op) -> u64 {
         self.next += 1;
         let t = self.next;
-        if self.hang.hung.load(Ordering::SeqCst) {
+        if self.holds(&op) {
             self.held.push((t, op, self.clock.now()));
         } else {
             self.answer(t, op);
@@ -330,8 +345,18 @@ impl HalOps for HangOps {
         t
     }
     fn collect(&mut self) -> Vec<(u64, HalResult<Done>)> {
-        if !self.hang.hung.load(Ordering::SeqCst) {
-            for (t, op, _) in std::mem::take(&mut self.held) {
+        // The old connection's requests first: they were sent first.
+        for op in std::mem::take(&mut self.dropped) {
+            if self.holds(&op) {
+                self.dropped.push(op);
+            } else {
+                let _ = call_blocking(&*self.reactor, op);
+            }
+        }
+        for (t, op, at) in std::mem::take(&mut self.held) {
+            if self.holds(&op) {
+                self.held.push((t, op, at));
+            } else {
                 self.answer(t, op);
             }
         }
@@ -349,6 +374,12 @@ impl HalOps for HangOps {
         for (t, op, at) in std::mem::take(&mut self.held) {
             if matches!(op, Op::RunPump { deadline: Some(_), .. } | Op::Pulse { deadline: Some(_), .. }) {
                 self.hang.dropped_starts.lock().unwrap().push(now.saturating_duration_since(at));
+            }
+            if matches!(op, Op::Acquire { .. }) {
+                *self.hang.dropped_acquires.lock().unwrap() += 1;
+            }
+            if self.hang.runs_dropped.load(Ordering::SeqCst) {
+                self.dropped.push(op);
             }
             self.done.push((t, Err(HalError::Unavailable { message: why.into() })));
         }
@@ -378,8 +409,15 @@ fn a_hung_hal_ends_a_waiting_start_by_dropping_the_connection() {
     cfg.hal_poll = Some(crate::reactor::SyncHalPoll::factory(flaky(true), rig.id.clone()));
     let (h, r, clock) = (hang.clone(), rig.hal.reactor(&rig.id), rig.clock.clone() as Arc<dyn Clock>);
     cfg.hal_ops = Some(Arc::new(move || {
-        Box::new(HangOps { reactor: r.clone(), clock: clock.clone(), hang: h.clone(), next: 0, held: Vec::new(), done: Vec::new() })
-            as Box<dyn HalOps>
+        Box::new(HangOps {
+            reactor: r.clone(),
+            clock: clock.clone(),
+            hang: h.clone(),
+            next: 0,
+            held: Vec::new(),
+            dropped: Vec::new(),
+            done: Vec::new(),
+        }) as Box<dyn HalOps>
     }));
     let wedged: Arc<Mutex<Vec<String>>> = Arc::default();
     let w = wedged.clone();
@@ -413,5 +451,74 @@ fn a_hung_hal_ends_a_waiting_start_by_dropping_the_connection() {
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "device_unavailable").len(), 1);
     assert_eq!(events(&recs, "device_ready").len(), 1);
+    rig.crash(c);
+}
+
+const STIRRER: &str = r#"
+own(["stir"]);
+on(every(60.0), "c");
+fn c(info) { hw.stir.level = 0.5; }
+"#;
+
+/// The stirrer's level at the HAL, and the leases there of the
+/// `stirrer` script.
+fn stir_at_hal(rig: &Rig) -> (f64, usize) {
+    let info = rig.hal.reactor(&rig.id).info().unwrap();
+    let level = info.outputs.iter().find(|o| o.output == chibio_api::Output::Stir).map_or(0.0, |o| o.level);
+    (level, info.leases.iter().filter(|l| l.holder.ends_with("/stirrer")).count())
+}
+
+/// An acquire out when the hung HAL's connection is dropped, which the HAL
+/// still grants once it answers again: the adapters never learn of that
+/// lease, and their re-acquire conflicts with it. They find it, theirs by
+/// its holder, in the HAL poll's `info` and release it, so the stirrer is
+/// back within a few seconds of the HAL answering (on the old code: once
+/// the orphan expired, 30 s after its grant).
+#[test]
+fn an_acquire_granted_after_its_connection_was_dropped_does_not_block_the_reacquire() {
+    let rig = Rig::new();
+    let script = Arc::new(Script::default());
+    let hang = Arc::new(Hang::default());
+    let flaky = |polls| Arc::new(FlakyHal { inner: rig.hal.clone(), script: script.clone(), polls });
+    let mut cfg = rig.config();
+    cfg.hal_poll = Some(crate::reactor::SyncHalPoll::factory(flaky(true), rig.id.clone()));
+    let (h, r, clock) = (hang.clone(), rig.hal.reactor(&rig.id), rig.clock.clone() as Arc<dyn Clock>);
+    cfg.hal_ops = Some(Arc::new(move || {
+        Box::new(HangOps {
+            reactor: r.clone(),
+            clock: clock.clone(),
+            hang: h.clone(),
+            next: 0,
+            held: Vec::new(),
+            dropped: Vec::new(),
+            done: Vec::new(),
+        }) as Box<dyn HalOps>
+    }));
+    let c = Reactor::new(cfg, rig.clock.clone(), flaky(false), rig.link()).unwrap();
+    rig.settle();
+    rig.start(&c, &[("stirrer", STIRRER)]);
+    rig.run_for(5.0);
+    assert_eq!(stir_at_hal(&rig), (0.5, 1));
+    // The HAL hangs long enough for the lease to expire there.
+    hang.hung.store(true, Ordering::SeqCst);
+    script.hung.store(true, Ordering::SeqCst);
+    rig.run_for(40.0);
+    assert_eq!(stir_at_hal(&rig), (0.0, 0), "expired");
+    // It answers the adapters' calls again but holds their acquires (the
+    // polls still fail): the renewal finds the lease gone, the acquire
+    // that follows is out when the connection is dropped; the HAL makes
+    // it later.
+    hang.runs_dropped.store(true, Ordering::SeqCst);
+    hang.hold_acquires.store(true, Ordering::SeqCst);
+    hang.hung.store(false, Ordering::SeqCst);
+    rig.run_for(10.0);
+    assert!(*hang.dropped_acquires.lock().unwrap() >= 1, "an acquire was out at a drop");
+    // The HAL answers everything again: it grants the old connection's
+    // acquire (the orphan); the adapters' own acquire conflicts with it.
+    hang.hold_acquires.store(false, Ordering::SeqCst);
+    script.hung.store(false, Ordering::SeqCst);
+    rig.run_for(8.0);
+    assert_eq!(stir_at_hal(&rig), (0.5, 1), "the stirrer is back, under one lease");
+    assert!(matches!(c.status().unwrap().run_state, RunState::Running));
     rig.crash(c);
 }

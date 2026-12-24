@@ -126,7 +126,7 @@ fn heater_lease_ttl_and_renewal() {
     assert_eq!(
         c,
         vec![Call::Acquire {
-            holder: "dev1/thermostat".into(),
+            holder: format!("{}thermostat", h.ad.holder_prefix()),
             resources: vec![Resource::Output(Output::Heat)],
             duration: 30 * SEC
         }]
@@ -553,6 +553,39 @@ fn lease_conflict_and_device_gone() {
     assert_eq!(outs(&c), vec![(vec![(Output::Stir, 0.5)], None)]);
 }
 
+/// A lease of ours that we never heard of (the HAL granted an acquire
+/// whose answer was lost: a timeout, a dropped connection) blocks our own
+/// re-acquire with `LeaseConflict`. Once an `info` lists it, the next
+/// step releases it and the acquire goes through: the outputs are back at
+/// once, not when the orphan expires. A lease of another adapters
+/// instance (another process: another tag) with the same owner name is
+/// left alone.
+#[test]
+fn an_orphan_lease_of_ours_is_released() {
+    let h = harness();
+    let o = h.script("a", &["stir"]);
+    let orphan = h.reactor.grant(&format!("{}a", h.ad.holder_prefix()), &[Resource::Output(Output::Stir)]);
+    let foreign = h.reactor.grant("dev1@zzzzzzzz/a", &[Resource::Output(Output::Uv)]);
+    h.set("hw.stir.level", 0.5, &o);
+    let c = h.step();
+    assert_eq!(count(&c, |c| matches!(c, Call::Acquire { .. })), 1, "{c:?}");
+    assert!(outs(&c).is_empty(), "{c:?}");
+    assert!(h.ad.status().errors.contains_key("acquire"));
+    // The HAL poll's `info`.
+    h.ad.apply_info(&h.reactor.info().unwrap());
+    h.advance(2.0);
+    let c = h.step();
+    assert!(c.contains(&Call::Release { lease: orphan }), "{c:?}");
+    assert!(!c.contains(&Call::Release { lease: foreign }), "{c:?}");
+    assert_eq!(outs(&c), vec![(vec![(Output::Stir, 0.5)], None)]);
+    // Our own leases are never taken for orphans.
+    h.ad.apply_info(&h.reactor.info().unwrap());
+    h.advance(2.0);
+    let c = h.step();
+    assert_eq!(count(&c, |c| matches!(c, Call::Release { .. })), 0, "{c:?}");
+    assert_eq!(h.ad.status().leases, 1);
+}
+
 #[test]
 fn ambiguous_error_resends() {
     let h = harness();
@@ -577,7 +610,7 @@ fn manual_owner_is_always_healthy_and_leased() {
         .write("hw.heater.duty", Value::Float(0.2), Writer::Manual(&sess()))
         .unwrap();
     let c = h.step();
-    assert!(matches!(&c[0], Call::Acquire { holder, .. } if holder == "dev1/manual-t1"));
+    assert!(matches!(&c[0], Call::Acquire { holder, .. } if *holder == format!("{}manual-t1", h.ad.holder_prefix())));
     assert_eq!(outs(&c), vec![(vec![(Output::Heat, 0.2)], Some(30 * SEC))]);
     // Giving the namespace back releases the lease and the output is safe.
     h.store.release("heater", &Owner::Manual(sess()));

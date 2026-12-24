@@ -1113,12 +1113,18 @@ script), and nothing is read from the old connection any more, so its
 late replies are never taken. The next calls connect anew. If the HAL
 still does not answer, the polls on the new connection fail too, and
 every third failed poll drops it again; no other timeout or escalation.
+The calls the adapters (and the poll) give up are forgotten by the
+client: a split call lives as long as its handle, so a poll replaced
+after it got no answer, or a call whose connection was dropped, leaves
+nothing behind, and its late reply is discarded.
 The HAL ties nothing to a connection: leases and TTLs run on, and the
 requests already sent on the dropped connection are still read and run
 by the HAL when it answers again, by their deadlines (a start past its
 deadline is refused, a switch-off runs, a switch-on older than one
 applied since is refused by its `seq`, [hal.md](hal.md) 2.9, 2.10); their
-answers go nowhere. The measurement threads and `script-completions` use
+answers go nowhere. An acquire among them is granted, and the adapters
+never learn that lease (as after an acquire that timed out); see "Leases
+follow ownership" below for how they get it back. The measurement threads and `script-completions` use
 connections of their own: their calls are not dropped, they end by their
 own deadlines. With an in-process HAL (tests, the simulation) the calls block and
 their replies are there at once.
@@ -1160,10 +1166,21 @@ The measurements themselves (6.5, below) and `read_temperatures` stay
 blocking calls on the measuring thread.
 
 **Leases follow ownership.** For every owner that holds raw resources the
-adapters hold a lease at the HAL (holder `<device-id>/<owner>`, 30 s,
-renewed every 10 s). When ownership changes, the lease is released (the
+adapters hold a lease at the HAL (holder `<device-id>@<tag>/<owner>`, 30 s,
+renewed every 10 s; the tag is random per adapters instance, so per
+reactor process). When ownership changes, the lease is released (the
 HAL switches those outputs off) and the new owner's resources are leased
-afresh.
+afresh. **A lease of ours we do not know is released.** An acquire whose
+answer is lost (a `Timeout`, a dropped or lost connection: an unknown
+outcome) may still be granted by the HAL; the adapters' next acquire for
+those resources then conflicts with their own orphan. The HAL poll's
+`info` lists every lease with its holder: one with our tag that the
+adapters neither hold nor are releasing, while no acquire of that holder
+is out (its grant may be on the way), is released at the next step, and
+the re-acquire after it goes through: the outputs are back within a poll
+or two of the HAL answering again, not when the orphan expires (up to
+30 s later). Leases stay independent of connections ([hal.md](hal.md)
+3.1); other processes' leases never carry our tag and are never touched.
 
 **Outputs follow the desired values:**
 

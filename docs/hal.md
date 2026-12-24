@@ -633,7 +633,9 @@ that is merely slow.
   and dispatched when it runs again, by the rules above (one past its
   deadline does not run, a safety operation does; a delayed switch-on is
   refused by its `seq` if a later request was applied, 2.10); the
-  answers are discarded with the connection.
+  answers are discarded with the connection. An `acquire` among them is
+  granted as any other: the caller never learns the lease (as after an
+  acquire that timed out) and must find it by its holder (3.3).
 * No thread waits for a reactor: the server starts the operation in its
   completion form and the executor (or `hal-maint`, or the event hub)
   answers when it is done. A slow or stuck reactor holds up only its own
@@ -702,7 +704,7 @@ for a limited time.
 | Rule | Value |
 |---|---|
 | Scope | a set of `Resource`s of one device, non-empty, no duplicates |
-| Holder | free text, 1–64 bytes of printable characters, e.g. `"<device-id>/thermostat"`; used in errors and for `force_release` by prefix |
+| Holder | free text, 1–64 bytes of printable characters, e.g. `"<device-id>/thermostat"`; used in errors, in `info`'s lease list and for `force_release` by prefix. The HAL does not compare holders: two leases of the same holder conflict like any two |
 | Duration | `[min_lease, max_lease]` = 1–120 s; 30 s recommended (`default_lease`); clients renew at a third of it |
 | Conflict | `acquire` fails with `LeaseConflict` if any resource is held by another live lease; nothing is granted |
 | Expiry, `release`, `force_release` | the lease's resources go to their safe value at once: outputs to 0 (a stirrer spin-up is cancelled), running pumps and pulses stop |
@@ -741,7 +743,16 @@ The HAL does not prescribe how clients use leases. The reactor process
 does it as follows (details in [design.md](design.md), "Reactor process"):
 
 * one lease per owner (a script or a manual session) and device, 30 s,
-  renewed every 10 s;
+  renewed every 10 s; holder `"<device-id>@<tag>/<owner>"`, the tag
+  random per reactor process, so no other process (another reactor
+  process for the device, a manual `chibioctl` session) ever has the
+  same holder;
+* a lease the reactor process does not hold but whose holder carries its
+  tag (listed in `info`, its HAL poll every 2 s) is its own, from an
+  `acquire` whose answer it never got (a timeout, a dropped or lost
+  connection): it releases it, unless an acquire of that holder is still
+  out. Without that its re-acquire would get `LeaseConflict` from its
+  own orphan until the orphan expires (up to 30 s, the outputs off);
 * heater and UV TTL = `min(cap, 30 s)`, refreshed with every lease renewal;
 * renewal continues only while the owner is healthy. A failed or hung
   script loses its ownership, the renewals stop, and the HAL switches its

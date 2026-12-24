@@ -49,13 +49,17 @@
 //!
 //! # Leases
 //! Resources owned by a script or by a manual session are leased from the HAL: one
-//! lease per owner and *batch* of resources (holder `"<device-id>/<owner>"`,
+//! lease per owner and *batch* of resources (holder
+//! `"<device-id>@<tag>/<owner>"`, the tag random per adapters instance,
 //! lease duration `default_lease`, 30 s), taken when the resource is claimed in
 //! the store. When a lease's resources are no longer all owned by its owner,
 //! the lease is released (the HAL safes the outputs) and the remaining
 //! resources get a fresh lease. Leases are renewed every duration/3. `led_v`
 //! has no lease of its own: it mixes into `led_b`/`led_i`, which the same
-//! owner holds (the store enforces that).
+//! owner holds (the store enforces that). A lease the HAL lists (`info`,
+//! the HAL poll) with our tag that we do not hold is ours from an acquire
+//! whose answer was lost (a timeout, a dropped connection): it is released,
+//! so our own re-acquire does not conflict with it until it expires.
 //!
 //! # Liveness
 //! The adapters ask a [`Liveness`] whether an owner is healthy. A manual
@@ -479,6 +483,8 @@ const PUMP_RUN: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct View {
     leases: usize,
+    /// The ids of the leases held (for [`RawAdapters::apply_info`]).
+    lease_ids: Vec<LeaseId>,
     errors: BTreeMap<String, String>,
 }
 
@@ -531,12 +537,24 @@ fn output_var(o: Output) -> String {
     }
 }
 
-fn holder_name(dev: &str, owner: &Owner) -> String {
+/// The holder name of `owner`'s leases: `"<device-id>@<tag>/<owner>"`,
+/// `prefix` being `"<device-id>@<tag>/"` ([`RawAdapters::holder_prefix`]).
+fn holder_name(prefix: &str, owner: &Owner) -> String {
     match owner {
-        Owner::Script(s) => format!("{dev}/{s}"),
-        Owner::Manual(m) => format!("{dev}/manual-{m}"),
-        _ => format!("{dev}/runtime"),
+        Owner::Script(s) => format!("{prefix}{s}"),
+        Owner::Manual(m) => format!("{prefix}manual-{m}"),
+        _ => format!("{prefix}runtime"),
     }
+}
+
+/// A tag for one adapters instance (8 hex digits): random per process
+/// (the command queue's process instance id), different for each
+/// instance in a process.
+fn new_holder_tag() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let x = chibio_cq::process_instance() ^ n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{:08x}", (x ^ (x >> 32)) as u32)
 }
 
 /// The raw-variable adapters of one reactor. See the module docs.
@@ -553,6 +571,17 @@ pub struct RawAdapters {
     /// ([`drop_hal_connection`](Self::drop_hal_connection)).
     drop_conn: AtomicBool,
     known_epoch: Mutex<Option<u64>>,
+    /// `"<device-id>@<tag>/"`: the start of the holder name of every
+    /// lease these adapters take ([`holder_name`]). The tag is this
+    /// instance's own, so a lease of this name the adapters do not know
+    /// is theirs, from an acquire whose answer they never got
+    /// ([`apply_info`](Self::apply_info)); other processes' leases never
+    /// carry it.
+    holder_prefix: String,
+    /// Leases the HAL listed with our holder prefix that we do not hold
+    /// (from the last `info`), with their holders: released by the next
+    /// step unless an acquire of that holder is out.
+    orphans: Mutex<Vec<(LeaseId, String)>>,
     /// The step lock: `step` and `shutdown` take it (and
     /// `start_action` / `apply_now` without the adapters thread). With
     /// split calls it is never held across a wait for the HAL; with
@@ -607,6 +636,8 @@ impl RawAdapters {
             reapply: AtomicBool::new(false),
             drop_conn: AtomicBool::new(false),
             known_epoch: Mutex::new(None),
+            holder_prefix: format!("{}@{}/", reactor.device_id(), new_holder_tag()),
+            orphans: Mutex::new(Vec::new()),
             st: StepLock::new(State::new(Box::new(SyncHalOps::new(reactor.clone())))),
             view: Mutex::new(View::default()),
             requests: Mutex::new(Vec::new()),
@@ -644,7 +675,17 @@ impl RawAdapters {
     }
 
     fn publish(&self, st: &State) {
-        self.lock_view().leases = st.leases.len();
+        let mut v = self.lock_view();
+        v.leases = st.leases.len();
+        if v.lease_ids.len() != st.leases.len() || v.lease_ids.iter().zip(&st.leases).any(|(a, b)| *a != b.id) {
+            v.lease_ids = st.leases.iter().map(|l| l.id).collect();
+        }
+    }
+
+    /// The start of the holder name of this instance's leases,
+    /// `"<device-id>@<tag>/"` (the owner follows).
+    pub fn holder_prefix(&self) -> &str {
+        &self.holder_prefix
     }
 
     fn lock_st(&self) -> StepGuard<'_, State> {
@@ -773,6 +814,22 @@ impl RawAdapters {
         let _ = self.store.write("hw.slot", Value::String(slot), Writer::Runtime);
         let _ = self.store.write("hw.led_version", Value::Int(ver), Writer::Runtime);
         self.observe_boot_epoch(info.boot_epoch);
+        // Leases of ours we do not know: granted to an acquire whose
+        // answer was lost (a timeout, a dropped or lost connection). They
+        // would block our own re-acquire (`LeaseConflict`) until they
+        // expire: the next step releases them.
+        let known = self.lock_view().lease_ids.clone();
+        let orphans: Vec<(LeaseId, String)> = info
+            .leases
+            .iter()
+            .filter(|l| l.holder.starts_with(&self.holder_prefix) && !known.contains(&l.id))
+            .map(|l| (l.id, l.holder.clone()))
+            .collect();
+        let any = !orphans.is_empty();
+        *self.orphans.lock().unwrap_or_else(|e| e.into_inner()) = orphans;
+        if any {
+            self.wake.raise();
+        }
     }
 
     // ---- desired state -----------------------------------------------------
@@ -1390,11 +1447,35 @@ impl RawAdapters {
         }
     }
 
+    /// Releases the orphans [`apply_info`](Self::apply_info) found: leases
+    /// of ours that we neither hold nor release already. Not while an
+    /// acquire of the same holder is out (the lease may be its grant, its
+    /// answer still on the way); a later `info` lists it again if it is an
+    /// orphan. A lease released twice (an `info` older than our release)
+    /// is answered `LeaseExpired`: harmless.
+    fn release_orphans(&self, st: &mut State) {
+        let orphans = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
+        for (id, holder) in orphans {
+            let ours = st.leases.iter().any(|l| l.id == id)
+                || st.pending_release.iter().any(|(l, _)| *l == id)
+                || st.out.values().any(|p| match p {
+                    Pending::Release { lease, .. } => *lease == id,
+                    Pending::Acquire { owner, .. } => holder_name(&self.holder_prefix, owner) == holder,
+                    _ => false,
+                });
+            if !ours {
+                tracing::warn!(lease = ?id, holder, "releasing a lease of ours whose grant never reached us");
+                self.start(st, Op::Release { lease: id }, Pending::Release { lease: id, attempts: 0 });
+            }
+        }
+    }
+
     /// Takes leases for newly owned resources and releases leases whose
     /// resources changed owner. Resources whose acquire is out count as
     /// leased.
     fn reconcile(&self, st: &mut State, now: MonoTime) {
         self.retry_releases(st);
+        self.release_orphans(st);
         let owned = self.owned_resources();
         // Release leases that no longer match ownership.
         let mut i = 0;
@@ -1430,14 +1511,13 @@ impl RawAdapters {
                 groups.entry(o.clone()).or_default().push(*r);
             }
         }
-        let dev = self.reactor.device_id().to_string();
         let gone = st.gone;
         for (owner, resources) in groups {
             if !self.healthy(&owner) {
                 continue;
             }
             let op = Op::Acquire {
-                holder: holder_name(&dev, &owner),
+                holder: holder_name(&self.holder_prefix, &owner),
                 resources: resources.clone(),
                 duration: self.cfg.lease_duration,
             };
