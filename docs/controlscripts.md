@@ -890,9 +890,14 @@ whole reactor process dies in the meantime. This is what replaces
   `Unavailable` and may have been made. A HAL that does not answer at all
   is found hung by the reactor's HAL poll (about 10–15 s); the
   connection to it is then dropped, and the start fails the same way
-  (`Unavailable`, it may have been made). The script is not wedged. If an action fails to start (the HAL rejects it, or
-  its deadline passed), the later actions of the same run are not started either:
+  (`Unavailable`, it may have been made). The script is not wedged. If an action fails to start (the HAL rejects it,
+  its deadline passed, or `Unavailable`), the later actions of the same run are not started either:
   each is an error in the script's log, and its `done` event occurs at once.
+  **After `Unavailable` the action may still run:** the HAL may have
+  started it before the connection was lost, or start it when it answers
+  again, as long as its deadline has not passed. The script is not told:
+  its `done` event has already occurred, and the end of such a run brings
+  no further `done`.
   So a script that starts the waste pump before the medium pump pumps no
   medium when the waste pump could not be started.
 * A new action on the same resource replaces the running one.

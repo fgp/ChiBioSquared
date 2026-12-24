@@ -1155,7 +1155,14 @@ measurement of many samples can hold the bus for seconds). A HAL that
 answers nothing at all (stopped, hung) is noticed by the HAL poll (the
 run pauses, 6.2), and its connection is dropped (above): the waiting
 start fails with `Unavailable` within about the detection time (10–15 s),
-well inside the stall limit. A script whose adapters thread panicked is
+well inside the stall limit. **A start that ends with `Unavailable`
+counts as failed for the script, but the action may still run:** the
+HAL may have started it before the connection was lost, or start it
+when it answers again (it reads the dropped connection's requests), as
+long as its deadline has not passed. The script is not told: its `done`
+fires at once, the run's later actions are skipped (as after any failed
+start, [controlscripts.md](controlscripts.md) 5.3), and the action's end
+brings no further `done`. A script whose adapters thread panicked is
 left to the stall rule (6.6, `Limits::stall`): it is found wedged, and
 the process restarts. A
 measurement first asks the adapters thread to bring the outputs in line
