@@ -164,7 +164,7 @@ fn tick(info) { state.n += 1; probe2.n = state.n; }
 
 /// Timed actions all the time (docs/controlscripts.md 5.3): a pulse of LED D
 /// every 5 s (2 s, level 0.10-0.19: the request's number mod 10 in its
-/// level), a pump 3 run every 120 s (0.5-1.4 s, the number mod 10 in its
+/// level), a pump 3 run every 30 s (0.5-1.4 s, the number mod 10 in its
 /// duration: on the device the tubing is not connected, so at most 2 s).
 /// `pulser.req` / `pulser.preq` are recorded at each request: its number
 /// and its experiment time (`n * 1e5 + now()`: a history row lost and its
@@ -190,7 +190,7 @@ fn tick(info) {
     pulser.n = state.n;
     pulser.req = state.n * 100000.0 + now();
     pulse("led_d", 0.10 + 0.01 * (state.n % 10), 2.0, #{ done: "lit" });
-    if state.n % 24 == 0 {
+    if state.n % 6 == 0 {
         state.p += 1;
         pulser.p = state.p;
         pulser.preq = state.p * 100000.0 + now();
@@ -1499,7 +1499,7 @@ impl Stress {
         let w0 = self.log.windows.len();
         let marks = self.log_marks();
         let wedged0 = self.log_count(": restarting the process");
-        let late_starts = |s: &Stress| s.log_count("not started within its deadline") + s.log_count(": timeout: pulse: no reply by the deadline") + s.log_count(": timeout: run_pump: no reply by the deadline");
+        let late_starts = |s: &Stress| s.log_count("not started within its deadline") + s.log_count(": timeout: pulse: no reply by the deadline") + s.log_count(": timeout: run_pump: no reply by the deadline") + s.log_count("deadline passed before the operation started");
         let deadline0 = late_starts(self);
         self.step_fault(e, k);
         let wedged = self.log_count(": restarting the process") - wedged0;
