@@ -949,7 +949,7 @@ impl Stress {
             if e.probe2.contains(&d) && script_status(&r, "probe2").is_some_and(|s| matches!(s.state, ScriptState::Inactive)) {
                 let _ = r.activate_script("probe2");
             }
-            probe_advances(&r, 2, &format!("{what}: {d}'s probe"));
+            self.probe_moves(&r, &d, &format!("{what}: {d}'s probe"));
             let want = e.x.get(&d).copied().unwrap_or(0);
             let got = wait_for(&format!("{what}: {d}'s writer.x"), Duration::from_secs(30), || {
                 let v = int_of(var(&r, "writer.x").as_ref())?;
@@ -1571,6 +1571,21 @@ impl Stress {
                 panic!("step {k}: {d}'s reactor process restarted without a fault on it ({wedged} wedge lines); windows: {}", self.log.list());
             }
         }
+    }
+
+    /// `d`'s probe counts on (by 2), from a first good read: a read of the
+    /// reactor's live view may fail (the reactor busy, the call timed out),
+    /// and that is noted, not waited on for ever.
+    fn probe_moves(&mut self, r: &Rx, d: &DeviceId, what: &str) {
+        let n0 = probe_n(r);
+        let n0 = if n0 >= 0 {
+            n0
+        } else {
+            eprintln!("[stress] {what}: {d}'s live view not read ({:?}): read again", live(r).map(|_| ()));
+            self.log.count("probe read failed");
+            wait_for(&format!("{what} (a first read)"), Duration::from_secs(30), || Some(probe_n(r)).filter(|n| *n >= 0))
+        };
+        wait_for(what, Duration::from_secs(30), || (probe_n(r) >= n0 + 2).then_some(()));
     }
 
     /// Lines of the stack's logs with both `pat` and `also`.
