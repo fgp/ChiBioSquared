@@ -67,6 +67,12 @@ pub trait HalOps: Send {
     /// Whether replies come later, on the thread that started the call
     /// (split calls): then only the adapters thread may use these ops.
     fn is_split(&self) -> bool;
+    /// Drops the HAL connection, as a lost one (the HAL was found hung,
+    /// docs/design.md 6.5): every call still out ends with `Unavailable`
+    /// (outcome unknown) at the next [`collect`](Self::collect), a late
+    /// reply on the old connection is never seen, and the next call
+    /// connects anew. Nothing to do without a connection (blocking calls).
+    fn drop_connection(&mut self, _why: &str) {}
 }
 
 /// [`HalOps`] over a blocking [`Reactor`]: each call is made in
@@ -293,5 +299,12 @@ impl HalOps for CqHalOps {
 
     fn is_split(&self) -> bool {
         true
+    }
+
+    fn drop_connection(&mut self, why: &str) {
+        // The thread's connection, shared with its HAL poll (whose calls
+        // are not out when the adapters drop it: right after a failed
+        // poll).
+        self.client.client().cq().drop_connection(why);
     }
 }

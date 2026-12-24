@@ -535,7 +535,11 @@ a second RPC.
   rather than time the call out themselves. So a `Timeout` always means
   the action was not started, and an action started in time is reported
   as started; only a connection lost while the request is out
-  (`Unavailable`) leaves the outcome unknown.
+  (`Unavailable`) leaves the outcome unknown. The adapters also drop
+  the connection themselves when their HAL poll finds the HAL hung
+  (three failed polls, design.md 6.5): a start out on it then fails
+  with `Unavailable` (the HAL may still start it when it answers again,
+  if its deadline has not passed by then).
 * **The start's deadline** is an argument of `run_pump` and `pulse`: the
   time from the call (the caller computes it on its own clock). Over the
   command queue it is the request's deadline; the HAL core checks it when
@@ -622,6 +626,14 @@ that is merely slow.
   same error instead of connecting again (so a step stays short while the
   HAL is replaced). A release is tried at most 5 times; a lease not
   released expires by itself.
+* A HAL found hung (three failed polls of the reactor process) gets its
+  connection dropped by the caller (design.md 6.5), like a lost one:
+  what was out on it is an unknown outcome. Nothing at the HAL is tied
+  to a connection. The requests the HAL had not read yet are still read
+  and dispatched when it runs again, by the rules above (one past its
+  deadline does not run, a safety operation does; a delayed switch-on is
+  refused by its `seq` if a later request was applied, 2.10); the
+  answers are discarded with the connection.
 * No thread waits for a reactor: the server starts the operation in its
   completion form and the executor (or `hal-maint`, or the event hub)
   answers when it is done. A slow or stuck reactor holds up only its own

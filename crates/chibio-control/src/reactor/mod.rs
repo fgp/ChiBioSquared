@@ -215,7 +215,10 @@ struct Life {
 }
 
 /// Consecutive failed HAL polls (every `poll_interval`, 2 s) before the run
-/// is paused, unless the HAL refuses the connection.
+/// is paused, unless the HAL refuses the connection. The HAL is then hung:
+/// the adapters drop their HAL connection (and again after every further
+/// `HAL_POLL_FAILURES` failed polls), which ends every call still out on
+/// it (docs/design.md 6.5).
 const HAL_POLL_FAILURES: u32 = 3;
 
 /// The alert about a locked heater starts with this; it goes when the lock does.
@@ -739,6 +742,15 @@ impl Inner {
                             );
                         }
                         st.hal_ok = false;
+                        // Hung (not gone: a refused connection is gone
+                        // already): drop the connection, so nothing waits
+                        // on it (a script's timed-action start gets
+                        // `Unavailable`); the next calls connect anew. If
+                        // the HAL still does not answer, the polls fail
+                        // again and the next drop follows after as many.
+                        if !gone && st.hal_poll_failures % HAL_POLL_FAILURES == 0 {
+                            self.adapters.drop_hal_connection();
+                        }
                     } else {
                         tracing::warn!(
                             "HAL poll failed ({}/{HAL_POLL_FAILURES}): {e}",

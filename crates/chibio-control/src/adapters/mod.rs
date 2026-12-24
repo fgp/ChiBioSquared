@@ -36,7 +36,9 @@
 //! [`apply_now`](RawAdapters::apply_now) ask the adapters thread and wait
 //! for its answer: a timed action's start until it is answered (the HAL
 //! refuses it after its deadline, [`ACTION_START_DEADLINE`]; a hung HAL
-//! is the stall rule's), `apply_now` at most [`REPLY_WAIT`].
+//! is found by the reactor's HAL poll, and the dropped connection,
+//! [`RawAdapters::drop_hal_connection`], ends the wait with
+//! `Unavailable`), `apply_now` at most [`REPLY_WAIT`].
 //!
 //! # Locks
 //! `st` (the believed state) is the *step lock*: `step`, `shutdown` and
@@ -547,6 +549,9 @@ pub struct RawAdapters {
     wake: Signal,
     stopped: AtomicBool,
     reapply: AtomicBool,
+    /// The HAL was found hung: the next step drops the HAL connection
+    /// ([`drop_hal_connection`](Self::drop_hal_connection)).
+    drop_conn: AtomicBool,
     known_epoch: Mutex<Option<u64>>,
     /// The step lock: `step` and `shutdown` take it (and
     /// `start_action` / `apply_now` without the adapters thread). With
@@ -600,6 +605,7 @@ impl RawAdapters {
             wake,
             stopped: AtomicBool::new(false),
             reapply: AtomicBool::new(false),
+            drop_conn: AtomicBool::new(false),
             known_epoch: Mutex::new(None),
             st: StepLock::new(State::new(Box::new(SyncHalOps::new(reactor.clone())))),
             view: Mutex::new(View::default()),
@@ -657,6 +663,20 @@ impl RawAdapters {
     pub fn force_reapply(&self) {
         *self.known_epoch.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reapply.store(true, Ordering::SeqCst);
+        self.wake.raise();
+    }
+
+    /// The HAL was found hung (the reactor's HAL poll failed three times
+    /// in a row, docs/design.md 6.2, 6.5): the next step drops the HAL
+    /// connection. Every call still out on it ends as with a lost connection
+    /// (`Unavailable`, outcome unknown): a script waiting for a timed
+    /// action's start gets its answer, the other calls are retried as any
+    /// unknown outcome (on a new connection, by the usual rules). Nothing
+    /// waits for the old connection's late replies: they are never read.
+    /// With blocking calls (an in-process HAL) nothing happens. From any
+    /// thread; it wakes the adapters thread.
+    pub fn drop_hal_connection(&self) {
+        self.drop_conn.store(true, Ordering::SeqCst);
         self.wake.raise();
     }
 
@@ -837,8 +857,9 @@ impl RawAdapters {
     /// (`Timeout`: not started); the adapters do not check it themselves
     /// and wait for the HAL's answer, however late it comes. A dropped
     /// connection to the HAL fails the call (`Unavailable`; the outcome is
-    /// unknown), the adapters' shutdown fails what waits; a hung HAL is
-    /// left to the stall rule. If `owner` has no lease of the resource yet
+    /// unknown), the adapters' shutdown fails what waits; so does a hung
+    /// HAL, whose connection is dropped once the HAL poll finds it hung
+    /// ([`drop_hal_connection`](Self::drop_hal_connection)). If `owner` has no lease of the resource yet
     /// (a script only just switched on: its first handler can run before
     /// the lease is taken), the action waits for the lease being acquired
     /// and is sent once it is there (the HAL refuses it if that was too
@@ -1280,6 +1301,11 @@ impl RawAdapters {
         let now = self.clock.now();
         let mut st = self.lock_st();
         st.failed = false;
+        if self.drop_conn.swap(false, Ordering::SeqCst) {
+            let out = st.out.len();
+            tracing::warn!(calls_out = out, "the HAL does not answer: dropping the HAL connection");
+            st.ops.drop_connection("dropped: the HAL does not answer");
+        }
         self.drain(&mut st, now);
         self.apply(&mut st, now);
 

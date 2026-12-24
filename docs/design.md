@@ -1104,7 +1104,23 @@ same resources' old lease is out. A reply about a lease the adapters no
 longer hold changes nothing; one that a newer belief overtook (a TTL refresh, a re-apply, a timed action) does not
 overwrite it. So a hung HAL delays neither the poll nor anything else on the
 thread: the run pauses after three failed polls (6.2), however many calls
-are out. With an in-process HAL (tests, the simulation) the calls block and
+are out. **A hung HAL's connection is dropped.** At the third failed poll
+in a row (not a refused connection: that one is gone already) the
+adapters drop the thread's HAL connection: every call still out on it ends as on a
+lost connection (`Unavailable`, outcome unknown) and is handled as such
+(retried by the usual rules, a timed action's start answered to its
+script), and nothing is read from the old connection any more, so its
+late replies are never taken. The next calls connect anew. If the HAL
+still does not answer, the polls on the new connection fail too, and
+every third failed poll drops it again; no other timeout or escalation.
+The HAL ties nothing to a connection: leases and TTLs run on, and the
+requests already sent on the dropped connection are still read and run
+by the HAL when it answers again, by their deadlines (a start past its
+deadline is refused, a switch-off runs, a switch-on older than one
+applied since is refused by its `seq`, [hal.md](hal.md) 2.9, 2.10); their
+answers go nowhere. The measurement threads and `script-completions` use
+connections of their own: their calls are not dropped, they end by their
+own deadlines. With an in-process HAL (tests, the simulation) the calls block and
 their replies are there at once.
 
 Script threads do not call the HAL through the adapters. A timed action
@@ -1131,9 +1147,11 @@ is unknown: the HAL may have started the action) or the adapters'
 shutdown ends every wait (the HAL answers in milliseconds; an OD
 measurement of many samples can hold the bus for seconds). A HAL that
 answers nothing at all (stopped, hung) is noticed by the HAL poll (the
-run pauses, 6.2), and the waiting script is left to the stall rule (6.6,
-`Limits::stall`), as is one whose adapters thread panicked: it is found
-wedged, and the process restarts. A
+run pauses, 6.2), and its connection is dropped (above): the waiting
+start fails with `Unavailable` within about the detection time (10–15 s),
+well inside the stall limit. A script whose adapters thread panicked is
+left to the stall rule (6.6, `Limits::stall`): it is found wedged, and
+the process restarts. A
 measurement first asks the adapters thread to bring the outputs in line
 and waits until no output-changing call (acquire, release, levels, pump
 runs, actions) is out any more, at most 35 s (the HAL deadline of 30 s
@@ -1298,7 +1316,7 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | operations of one handler run | 1 000 000 | the run fails |
 | call depth, string, array and map sizes, size of the private memory | 32; 64 KiB; 10 000; 256 KiB | the run fails |
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
-| a script thread without progress (also while it waits for the start of a run's timed actions: the HAL answers or refuses them by their 10 s deadline, so past 30 s the HAL does not answer, the adapters thread is stuck or a reply was lost) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
+| a script thread without progress (also while it waits for the start of a run's timed actions: the HAL answers or refuses them by their 10 s deadline, and a hung HAL's connection is dropped after three failed polls, which fails the start with `Unavailable` (6.5); so past 30 s the adapters thread is stuck or a reply was lost) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
 
 A failed run is only a diagnostic: it is logged (target `script_failure`,
 no record), the status shows "last run failed"
@@ -3307,7 +3325,9 @@ How they fit together:
   manual session 10 s / 3 s), so two renewals may fail before anything
   expires.
 * A reactor process notices a dead HAL at its next poll (≤ 2 s) and a hung
-  one after three polls (about 15 s). The supervisor decides that a
+  one after three polls (about 15 s), and then drops its HAL connection,
+  so nothing on its adapters thread waits for the hung HAL (6.5): the
+  stall limit of the scripts (30 s) is not reached by a hung HAL. The supervisor decides that a
   real-time child hangs after six failed polls, which takes 30 s or more,
   and then allows 30 s for a clean exit. The non-real-time children (the
   datalogger, the manager) are judged by their exit or a much longer
@@ -3331,7 +3351,7 @@ How they fit together:
 | A reactor process crashes | its outputs go off: at the latest by lease (30 s) and heater TTL, in practice at the respawn about 1 s later (`force_release`); HAL-timed pump runs end on time | only each owner's updates after its last checkpoint are lost (about 1 s; the datalogger commits each owner's last checkpointed state when the connections end); other reactors are not affected; manual sessions end | the supervisor respawns it and sends a presence notice; the manager flushes, joins and resumes it from the stored state with a new time segment, and the reactor re-applies the outputs |
 | A reactor process hangs | outputs stay as long as its adapter thread still renews them; otherwise off by lease and TTL | — | the supervisor's ping fails 6 times: SIGTERM, then SIGKILL, then as above |
 | `chibio-hal` crashes or is killed | the watchdog stops: every reactor loses power | every reactor process pauses at its next poll; scripts keep their state | the supervisor respawns the HAL (back-off 1 s to 60 s); it power-cycles the reactors (watchdog low for 3 s), boots, scans and initialises the chips; the reactor processes see a new HAL instance, take new leases, re-apply all outputs and continue |
-| `chibio-hal` hangs | the HAL stops its own watchdog when an executor is stuck for 5 s, and cuts the power for 3 s at a time while the bus is unusable for more than 10 s; a stalled `hal-safety` aborts the HAL (then as above); if the whole process is stuck the watchdog thread stops with it | reactor processes pause after three failed polls | the supervisor's `health` poll fails 6 times: SIGTERM, then SIGKILL, then as above |
+| `chibio-hal` hangs | the HAL stops its own watchdog when an executor is stuck for 5 s, and cuts the power for 3 s at a time while the bus is unusable for more than 10 s; a stalled `hal-safety` aborts the HAL (then as above); if the whole process is stuck the watchdog thread stops with it | reactor processes pause after three failed polls and drop their HAL connection (6.5): a script waiting for a timed action's start gets `Unavailable` and is not wedged; they reconnect, and drop again after every three more failed polls | the supervisor's `health` poll fails 6 times: SIGTERM, then SIGKILL, then as above |
 | One reactor faults on the bus, or is unplugged | the HAL switches it off (`Faulted` / `Absent`); the others continue | that reactor's run pauses | resumes by itself when the device is Ready again, in any slot |
 | `chibio-web` dies | none, except that manual outputs go off after 10 s | none | systemd restarts it; browsers reconnect by themselves and get a new manual session |
 | A browser closes or loses the network | its manual outputs go off after 10 s | none | — |

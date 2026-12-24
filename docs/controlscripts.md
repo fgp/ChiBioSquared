@@ -888,8 +888,9 @@ whole reactor process dies in the meantime. This is what replaces
   comes after the deadline. The script waits for the HAL's answer; if the
   connection to the HAL is lost meanwhile, the start fails as
   `Unavailable` and may have been made. A HAL that does not answer at all
-  leaves the run waiting until it is found wedged (section 7) and the
-  process restarts. If an action fails to start (the HAL rejects it, or
+  is found hung by the reactor's HAL poll (about 10–15 s); the
+  connection to it is then dropped, and the start fails the same way
+  (`Unavailable`, it may have been made). The script is not wedged. If an action fails to start (the HAL rejects it, or
   its deadline passed), the later actions of the same run are not started either:
   each is an error in the script's log, and its `done` event occurs at once.
   So a script that starts the waste pump before the medium pump pumps no
@@ -1107,7 +1108,8 @@ more power over their own activation.
 **A wedged script.** A script thread that makes no progress for 30 s (in a
 run that hangs in a native call, or late for a timer) is *wedged*. Starting
 a run's timed actions (`pump_run`, `pulse`, after the run) counts like
-the run: a start has a deadline of 10 s, after which it fails (see 5.3),
+the run: a start has a deadline of 10 s, after which it fails (see 5.3), and a
+hung HAL's connection is dropped after about 15 s, which fails it too,
 so only a stuck reactor makes that wait longer. Its
 outputs are no longer renewed by the adapters (as if its owner were
 unhealthy: the HAL's lease and TTL make them safe). A wedged script cannot

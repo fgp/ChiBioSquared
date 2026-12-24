@@ -400,6 +400,23 @@ impl CqClient {
         r.unwrap_or_else(|e| Some(Err(e)))
     }
 
+    /// Drops the calling thread's connection, as a lost one: what the
+    /// server has already queued for it is read first (a reply that is
+    /// there is kept), then every split call still waiting on it ends with
+    /// `Unavailable` (outcome unknown), and nothing more is read from it,
+    /// so no late reply of the old connection is ever taken; the next call
+    /// connects anew. For a caller that found the server hung (the
+    /// reactor's adapters, docs/design.md 6.5).
+    pub fn drop_connection(&self, why: &str) {
+        let _ = self.with_conns(|tc| {
+            self.read_queued(tc);
+            if tc.conn.is_some() {
+                tc.drop_conn(why);
+            }
+            Ok(())
+        });
+    }
+
     /// Sends a one-way message. `NotDelivered(Busy)` if the send buffer is
     /// full.
     pub fn send_oneway(&self, command: u16, body: &[u8]) -> Result<(), CqError> {

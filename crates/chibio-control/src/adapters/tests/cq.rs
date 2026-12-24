@@ -128,3 +128,45 @@ fn a_late_answer_to_a_start_made_in_time_is_success() {
     assert!(t0.elapsed() >= Duration::from_millis(4000), "{:?}", t0.elapsed());
     assert!(r.mock.calls().iter().any(|c| matches!(c, Call::RunPump { pump: PumpId::P1, .. })), "{:?}", r.mock.calls());
 }
+
+/// A HAL that does not answer a start (here: it takes 3 s), the
+/// connection open: once the HAL is found hung, the dropped connection
+/// ends the waiting start at once with `Unavailable` (outcome unknown),
+/// and the old connection's late answer is never taken. The next calls go
+/// out on a new connection and work.
+#[test]
+fn dropping_the_hal_connection_ends_a_waiting_start() {
+    let r = rig();
+    r.mock.set_pump_delay(Duration::from_millis(3000));
+    let o = Owner::Script("a".into());
+    r.store.claim(&["pump1"], &o).unwrap();
+    let deadline = SystemClock.now() + Duration::from_secs(10);
+    let ad = r.ad.clone();
+    let o2 = o.clone();
+    let start = std::thread::spawn(move || {
+        let res = ad.start_action(&o2, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Forward }, 5 * SEC, None, deadline);
+        (res, Instant::now())
+    });
+    // The lease is taken and the start sent; the HAL holds it.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!start.is_finished(), "the start waits for the HAL");
+    let dropped = Instant::now();
+    r.ad.drop_hal_connection();
+    let (res, at) = start.join().unwrap();
+    assert!(matches!(res, Err(HalError::Unavailable { .. })), "{res:?}");
+    assert!(at.duration_since(dropped) < Duration::from_millis(1000), "{:?}", at.duration_since(dropped));
+    // The HAL answers again: it makes the start it held (the outcome was
+    // unknown, as `Unavailable` says), its answer goes to the old
+    // connection, unread. A new start goes out on a new connection.
+    r.mock.set_pump_delay(Duration::ZERO);
+    let p1 = |dir| r.mock.calls().into_iter().filter(|c| matches!(c, Call::RunPump { pump: PumpId::P1, direction, .. } if *direction == dir)).count();
+    let t0 = Instant::now();
+    while p1(Direction::Forward) == 0 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(p1(Direction::Forward), 1, "{:?}", r.mock.calls());
+    let deadline = SystemClock.now() + Duration::from_secs(10);
+    let res = r.ad.start_action(&o, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Reverse }, 5 * SEC, None, deadline);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!((p1(Direction::Forward), p1(Direction::Reverse)), (1, 1), "{:?}", r.mock.calls());
+}

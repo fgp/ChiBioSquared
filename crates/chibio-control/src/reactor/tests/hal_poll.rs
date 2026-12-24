@@ -3,10 +3,15 @@
 //! restart seen through `hal_info().started_at` still re-applies the outputs
 //! once.
 //!
+//! A hung HAL (it answers nothing, the connection stays open) has the
+//! adapters drop their HAL connection, which ends a script's outstanding
+//! timed-action start with `Unavailable` (the script is not wedged).
+//!
 //! Virtual clock and a scripted failure queue: no wall-clock windows.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chibio_api::hal::{
     HalError, DeviceSummary, HalHealth, HalInfo, HalResult, LeaseGrant, Reactor as HalReactor, ReactorInfo, Spectrum,
@@ -16,6 +21,7 @@ use chibio_api::ids::{Direction, LeaseId, PumpId, Resource};
 use chibio_api::safety::{HeaterLock, HeaterLockReason};
 
 use super::*;
+use crate::adapters::ops::{Done, HalOps, Op, call_blocking};
 
 /// What the HAL poll's next `info()` calls return.
 #[derive(Default)]
@@ -25,6 +31,8 @@ struct Script {
     restart_offset_ms: Mutex<i64>,
     /// The heater lock `info()` reports.
     heater_lock: Mutex<Option<HeaterLock>>,
+    /// The HAL is hung: every poll fails (as by its deadline).
+    hung: AtomicBool,
 }
 
 fn timeout() -> HalError {
@@ -84,6 +92,9 @@ impl HalReactor for FlakyReactor {
         // Only the HAL poll fails on the script's schedule (the adapters
         // call `info()` too).
         if self.polls {
+            if self.script.hung.load(Ordering::SeqCst) {
+                return Err(timeout());
+            }
             if let Some(e) = self.script.info_errors.lock().unwrap().pop_front() {
                 return Err(e);
             }
@@ -266,5 +277,141 @@ fn the_heater_lock_alert_goes_with_the_lock() {
     let recs = all_records(&rig, &c);
     assert_eq!(events(&recs, "heater_locked").len(), 2);
     assert_eq!(events(&recs, "heater_unlocked").len(), 2);
+    rig.crash(c);
+}
+
+/// The adapters' HAL calls as split calls on a connection to a HAL that
+/// can hang: while `hung`, a call gets no answer (it is held, the
+/// connection stays open); once the HAL answers again, the held calls are
+/// answered (late), unless the connection was dropped meanwhile: then
+/// they end with `Unavailable`, as on a lost connection, and are never
+/// answered.
+struct HangOps {
+    reactor: Arc<dyn HalReactor>,
+    clock: Arc<dyn Clock>,
+    hang: Arc<Hang>,
+    next: u64,
+    held: Vec<(u64, Op, chibio_clock::MonoTime)>,
+    done: Vec<(u64, HalResult<Done>)>,
+}
+
+#[derive(Default)]
+struct Hang {
+    hung: AtomicBool,
+    /// The connection drops.
+    drops: Mutex<u32>,
+    /// Timed-action starts that ended with `Unavailable` at a drop, with
+    /// how long they had waited.
+    dropped_starts: Mutex<Vec<Duration>>,
+    /// Timed-action starts the HAL answered with success.
+    started: Mutex<u32>,
+}
+
+impl HangOps {
+    fn answer(&mut self, t: u64, op: Op) {
+        let start = matches!(op, Op::RunPump { deadline: Some(_), .. } | Op::Pulse { deadline: Some(_), .. });
+        let r = call_blocking(&*self.reactor, op);
+        if start && r.is_ok() {
+            *self.hang.started.lock().unwrap() += 1;
+        }
+        self.done.push((t, r));
+    }
+}
+
+impl HalOps for HangOps {
+    fn start(&mut self, op: Op) -> u64 {
+        self.next += 1;
+        let t = self.next;
+        if self.hang.hung.load(Ordering::SeqCst) {
+            self.held.push((t, op, self.clock.now()));
+        } else {
+            self.answer(t, op);
+        }
+        t
+    }
+    fn collect(&mut self) -> Vec<(u64, HalResult<Done>)> {
+        if !self.hang.hung.load(Ordering::SeqCst) {
+            for (t, op, _) in std::mem::take(&mut self.held) {
+                self.answer(t, op);
+            }
+        }
+        std::mem::take(&mut self.done)
+    }
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+    fn is_split(&self) -> bool {
+        true
+    }
+    fn drop_connection(&mut self, why: &str) {
+        *self.hang.drops.lock().unwrap() += 1;
+        let now = self.clock.now();
+        for (t, op, at) in std::mem::take(&mut self.held) {
+            if matches!(op, Op::RunPump { deadline: Some(_), .. } | Op::Pulse { deadline: Some(_), .. }) {
+                self.hang.dropped_starts.lock().unwrap().push(now.saturating_duration_since(at));
+            }
+            self.done.push((t, Err(HalError::Unavailable { message: why.into() })));
+        }
+    }
+}
+
+
+const PUMPER: &str = r#"
+own(["pump1"]);
+on(every(20.0), "dose");
+fn dose(info) { pump_run("pump1", 1.0); }
+"#;
+
+/// A HAL that hangs for 60 s while a script's pump start is out: the
+/// three failed polls find it hung, the adapters drop the HAL connection
+/// and the start ends with `Unavailable` within about the detection time,
+/// so the script is not wedged (the old code waited for the HAL's answer
+/// past the 30 s stall limit, and the reactor process restarted). Once
+/// the HAL answers again, the run resumes and the starts succeed.
+#[test]
+fn a_hung_hal_ends_a_waiting_start_by_dropping_the_connection() {
+    let rig = Rig::new();
+    let script = Arc::new(Script::default());
+    let hang = Arc::new(Hang::default());
+    let flaky = |polls| Arc::new(FlakyHal { inner: rig.hal.clone(), script: script.clone(), polls });
+    let mut cfg = rig.config();
+    cfg.hal_poll = Some(crate::reactor::SyncHalPoll::factory(flaky(true), rig.id.clone()));
+    let (h, r, clock) = (hang.clone(), rig.hal.reactor(&rig.id), rig.clock.clone() as Arc<dyn Clock>);
+    cfg.hal_ops = Some(Arc::new(move || {
+        Box::new(HangOps { reactor: r.clone(), clock: clock.clone(), hang: h.clone(), next: 0, held: Vec::new(), done: Vec::new() })
+            as Box<dyn HalOps>
+    }));
+    let wedged: Arc<Mutex<Vec<String>>> = Arc::default();
+    let w = wedged.clone();
+    cfg.on_wedged = Some(Arc::new(move |what| w.lock().unwrap().push(what.to_string())));
+    let c = Reactor::new(cfg, rig.clock.clone(), flaky(false), rig.link()).unwrap();
+    rig.settle();
+    rig.start(&c, &[("pumper", PUMPER)]);
+    // `dose` ran at the activation; the next run is 20 s later. The HAL
+    // hangs just before it.
+    rig.run_for(19.5);
+    assert_eq!(*hang.started.lock().unwrap(), 1, "the first start");
+    hang.hung.store(true, Ordering::SeqCst);
+    script.hung.store(true, Ordering::SeqCst);
+    rig.run_for(60.0);
+    assert!(wedged.lock().unwrap().is_empty(), "{:?}", wedged.lock().unwrap());
+    let dropped = hang.dropped_starts.lock().unwrap().clone();
+    assert!(!dropped.is_empty(), "the start was out when the connection was dropped");
+    // Three failed polls (2 s apart) and the step that drops: well under
+    // the 30 s stall limit.
+    assert!(dropped[0] < Duration::from_secs(10), "{dropped:?}");
+    assert!(*hang.drops.lock().unwrap() >= 2, "dropped again while the HAL stays hung");
+    assert!(matches!(c.status().unwrap().run_state, RunState::Paused { .. }));
+    // The HAL answers again: the run resumes, the lease (expired at the
+    // HAL meanwhile) is taken again, and the next starts succeed.
+    hang.hung.store(false, Ordering::SeqCst);
+    script.hung.store(false, Ordering::SeqCst);
+    rig.run_for(45.0);
+    assert!(matches!(c.status().unwrap().run_state, RunState::Running));
+    assert!(*hang.started.lock().unwrap() >= 2, "{}", *hang.started.lock().unwrap());
+    assert!(wedged.lock().unwrap().is_empty(), "{:?}", wedged.lock().unwrap());
+    let recs = all_records(&rig, &c);
+    assert_eq!(events(&recs, "device_unavailable").len(), 1);
+    assert_eq!(events(&recs, "device_ready").len(), 1);
     rig.crash(c);
 }
