@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chibio_api::backend::PumpDrive;
-use chibio_api::hal::{Controller, HalConfig, OutputLevel, Reactor, SpectrumRequest};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, HalConfig, OutputLevel, Reactor, SpectrumRequest};
 use chibio_api::{Band, Direction, LeaseId, Output, PumpId, Resource, Slot};
 use chibio_clock::{Clock, EpochMs, MonoTime, VirtualClock};
 use chibio_hal_core::{HalCore, HalCoreOptions};
@@ -111,7 +111,7 @@ fn stop_latency(dur: Duration, offset: Duration) -> Duration {
     // Start at an arbitrary phase of the 250 ms tick.
     v.run(offset);
     v.slow(Some(ms(3)));
-    v.timed(|| rx.run_pump(g, PumpId::P1, Direction::Forward, dur, None)).unwrap();
+    v.timed(|| rx.run_pump(g, PumpId::P1, Direction::Forward, dur, None, DEFAULT_START_DEADLINE)).unwrap();
     v.run(dur + Duration::from_secs(1));
     let on = v.pump_calls(PumpId::P1, PumpDrive::Forward);
     let off = v.pump_calls(PumpId::P1, PumpDrive::Off);
@@ -164,7 +164,7 @@ fn pump_stop_during_a_multi_shot_measurement_waits_at_most_one_shot() {
     // at 0.5 s: it must stop at the shot boundary (0.8 s), not after the
     // whole job (1.1 s).
     let t_pump = v.clock.now();
-    rx.run_pump(g, PumpId::P2, Direction::Forward, ms(700), None).unwrap();
+    rx.run_pump(g, PumpId::P2, Direction::Forward, ms(700), None, DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(500));
     v.be.w().r(Slot::M0).slow_spectrum = Some(ms(300));
     let req = SpectrumRequest {
@@ -237,12 +237,12 @@ fn a_new_pump_run_replaces_the_old_one_and_wakes_the_timer() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P3)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(30), None).unwrap();
+    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(30), None, DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(1010));
     // The timer sleeps towards 30 s (or the next tick); a shorter run must
     // wake it.
     let t1 = v.clock.now();
-    rx.run_pump(g, PumpId::P3, Direction::Reverse, ms(120), None).unwrap();
+    rx.run_pump(g, PumpId::P3, Direction::Reverse, ms(120), None, DEFAULT_START_DEADLINE).unwrap();
     v.run(Duration::from_secs(1));
     let off = v.pump_calls(PumpId::P3, PumpDrive::Off);
     assert_eq!(off.len(), 1, "{off:?}");
@@ -259,9 +259,9 @@ fn zero_duration_stops_the_pump_at_once() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P4)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P4, Direction::Forward, Duration::from_secs(10), None).unwrap();
+    rx.run_pump(g, PumpId::P4, Direction::Forward, Duration::from_secs(10), None, DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(300));
-    rx.run_pump(g, PumpId::P4, Direction::Forward, Duration::ZERO, None).unwrap();
+    rx.run_pump(g, PumpId::P4, Direction::Forward, Duration::ZERO, None, DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(v.be.w().r(Slot::M0).pump(PumpId::P4), PumpDrive::Off);
     assert!(rx.info().unwrap().pumps.is_empty());
     v.run(Duration::from_secs(12));
@@ -275,7 +275,7 @@ fn lease_expiry_still_stops_a_running_pump() {
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P1)], Duration::from_secs(1));
     let t0 = v.clock.now();
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(100), None).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(100), None, DEFAULT_START_DEADLINE).unwrap();
     v.run(Duration::from_secs(3));
     let off = v.pump_calls(PumpId::P1, PumpDrive::Off);
     assert_eq!(off.len(), 1, "{off:?}");

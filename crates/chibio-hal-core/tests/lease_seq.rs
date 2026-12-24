@@ -10,7 +10,7 @@ mod common;
 use std::time::Duration;
 
 use chibio_api::backend::PumpDrive;
-use chibio_api::hal::{ActionEvents, Controller, HalAdmin, HalResult, OutputLevel};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, ActionEvents, Controller, HalAdmin, HalResult, OutputLevel};
 use chibio_api::{Direction, LeaseId, Led, Output, PumpId, Resource, Slot};
 use chibio_hal_core::{ReactorHandle, Stale};
 use common::*;
@@ -125,7 +125,7 @@ fn wait_events_answers_what_fits_and_the_rest_at_once() {
     let n = 60;
     for tag in 0..n as u64 {
         // Each run replaces the previous one: a completion each.
-        rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(10), Some(tag)).unwrap();
+        rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(10), Some(tag), DEFAULT_START_DEADLINE).unwrap();
     }
     rx.stop_pumps(g.lease).unwrap();
     // As many as fit one message per answer; the next call continues
@@ -170,7 +170,7 @@ fn a_long_poll_is_answered_by_a_completion_or_its_deadline() {
         }),
     );
     let t = std::time::Instant::now();
-    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(100), Some(7)).unwrap();
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(100), Some(7), DEFAULT_START_DEADLINE).unwrap();
     let ev = rxc.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert_eq!(ev.events.len(), 1);
     assert_eq!(ev.events[0].tag, 7);

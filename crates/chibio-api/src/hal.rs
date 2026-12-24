@@ -27,7 +27,7 @@
 //!   [`HalError::InvalidArgument`]; nothing is clamped.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chibio_clock::EpochMs;
 use serde::{Deserialize, Serialize};
@@ -388,6 +388,11 @@ impl ActionEvents {
 
 /// Longest `max_wait` of [`Reactor::wait_events`].
 pub const MAX_EVENT_WAIT: Duration = Duration::from_secs(30);
+
+/// The start deadline of a [`Reactor::run_pump`] or [`Reactor::pulse`]
+/// whose caller has none of its own: the default deadline of these
+/// requests over the command queue (its `DEFAULT` group, 30 s).
+pub const DEFAULT_START_DEADLINE: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Sensors
@@ -857,6 +862,15 @@ pub trait Reactor: Send + Sync {
     /// With a `tag`, the end of the run is recorded as an
     /// [`ActionCompletion`] (see [`wait_events`](Self::wait_events)). A
     /// `tag` with `duration == 0` is accepted and ignored.
+    ///
+    /// `deadline`: the start's deadline, as the time from this call (the
+    /// caller computes it on its own clock; the implementation anchors it
+    /// on its own when called). A start whose turn comes after it is not
+    /// made (`Timeout`; nothing was done). Over the command queue it is
+    /// the request's deadline (docs/hal.md 2.7); the HAL core checks it
+    /// when the start's turn on the device's executor comes. A caller
+    /// without a deadline of its own passes [`DEFAULT_START_DEADLINE`].
+    /// A stop (`duration == 0`) has none: the deadline is ignored.
     fn run_pump(
         &self,
         lease: LeaseId,
@@ -864,6 +878,7 @@ pub trait Reactor: Send + Sync {
         direction: Direction,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()>;
 
     /// Sets `output` to `level` now and back to 0 after `duration`, on the
@@ -879,6 +894,8 @@ pub trait Reactor: Send + Sync {
     /// * A later `set_outputs` or `pulse` of the same output replaces it (the
     ///   old one completes with `Replaced`; level 0 via `set_outputs` →
     ///   `Stopped`).
+    /// * `deadline`: the start's deadline, as for
+    ///   [`run_pump`](Self::run_pump).
     fn pulse(
         &self,
         lease: LeaseId,
@@ -886,45 +903,8 @@ pub trait Reactor: Send + Sync {
         level: f64,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()>;
-
-    /// [`run_pump`](Self::run_pump) with a start deadline, as a request over
-    /// the command queue carries it (docs/hal.md 2.7): not started once
-    /// `deadline` has passed (`Timeout`; nothing was done). For the
-    /// in-process callers of a script's timed action. The default checks
-    /// the deadline when called; the HAL core's handle checks it when the
-    /// start's turn on the executor comes.
-    fn run_pump_by(
-        &self,
-        lease: LeaseId,
-        pump: PumpId,
-        direction: Direction,
-        duration: Duration,
-        tag: Option<ActionTag>,
-        deadline: Instant,
-    ) -> HalResult<()> {
-        if Instant::now() >= deadline {
-            return Err(HalError::Timeout { message: "run_pump: the request's deadline passed before the operation started".into() });
-        }
-        self.run_pump(lease, pump, direction, duration, tag)
-    }
-
-    /// [`pulse`](Self::pulse) with a start deadline, as
-    /// [`run_pump_by`](Self::run_pump_by).
-    fn pulse_by(
-        &self,
-        lease: LeaseId,
-        output: Output,
-        level: f64,
-        duration: Duration,
-        tag: Option<ActionTag>,
-        deadline: Instant,
-    ) -> HalResult<()> {
-        if Instant::now() >= deadline {
-            return Err(HalError::Timeout { message: "pulse: the request's deadline passed before the operation started".into() });
-        }
-        self.pulse(lease, output, level, duration, tag)
-    }
 
     /// Long poll for the completions of tagged timed actions: returns as soon
     /// as this device has completions with `seq > after_seq`, or after

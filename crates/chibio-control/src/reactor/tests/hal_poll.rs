@@ -116,8 +116,9 @@ impl HalReactor for FlakyReactor {
         d: Direction,
         t: Duration,
         tag: Option<chibio_api::hal::ActionTag>,
+        by: Duration,
     ) -> HalResult<()> {
-        self.inner.run_pump(l, p, d, t, tag)
+        self.inner.run_pump(l, p, d, t, tag, by)
     }
     fn pulse(
         &self,
@@ -126,8 +127,9 @@ impl HalReactor for FlakyReactor {
         level: f64,
         t: Duration,
         tag: Option<chibio_api::hal::ActionTag>,
+        by: Duration,
     ) -> HalResult<()> {
-        self.inner.pulse(l, o, level, t, tag)
+        self.inner.pulse(l, o, level, t, tag, by)
     }
     fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<chibio_api::hal::ActionEvents> {
         self.inner.wait_events(after_seq, max_wait)

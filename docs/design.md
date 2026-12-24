@@ -1123,8 +1123,8 @@ HAL's answer, however late that comes, so an action the HAL started in
 time is a success even if the answer comes after the deadline, and a
 `Timeout` always means that the action did not run. With an in-process
 HAL (tests, the simulation) the call carries the deadline in the same
-way (`Reactor::run_pump_by`, `pulse_by`), and the HAL core checks it
-when the start's turn on the executor comes. The script waits for the
+way (the `deadline` argument of `Reactor::run_pump` / `pulse`), and the
+HAL core checks it when the start's turn on the executor comes. The script waits for the
 answer without a timeout of its own: the HAL's answer, a dropped
 connection to the HAL (the call fails with `Unavailable`, whose outcome
 is unknown: the HAL may have started the action) or the adapters'
@@ -3230,10 +3230,14 @@ an `await`; the semaphores of the two lanes are never nested.
     clean.
 14. **Virtual clock**: a participant never blocks on something that only
     the passing of virtual time can release, except through the clock.
-    Request deadlines (`Deadline`) are real `Instant`s, not virtual time,
-    and work handed over by a thread that is not a participant (a cq
-    thread queueing a job) is not synchronised with virtual time unless
-    the caller holds a `Hold`; tests must allow for both.
+    The HAL core's request deadlines (`Deadline`) are on the core's
+    clock: an in-process caller's (a timed action's start) is virtual
+    time like the caller's own; a command-queue request's is converted
+    when it arrives, as the time left from then (the HAL process runs on
+    the system clock). Work handed over by a thread that is not a
+    participant (a cq thread queueing a job) is not synchronised with
+    virtual time unless the caller holds a `Hold`; tests must allow for
+    that.
 
 ### 11.4 Timing constants
 

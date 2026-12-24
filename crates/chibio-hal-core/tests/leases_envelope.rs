@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
-use chibio_api::hal::{Controller, HalAdmin, HalError, OutputLevel};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, HalAdmin, HalError, OutputLevel};
 use chibio_api::{Direction, Led, Output, PumpId, Resource, Slot};
 use common::*;
 
@@ -80,7 +80,9 @@ fn lease_expiry_safes_outputs_and_pumps() {
         g.lease,
         PumpId::P2,
         Direction::Reverse,
-        Duration::from_secs(10), None,
+        Duration::from_secs(10),
+        None,
+        DEFAULT_START_DEADLINE,
     )
     .unwrap();
     assert_eq!(r.w().r(Slot::M0).out(LEDA), 0.5);
@@ -284,12 +286,14 @@ fn envelope_rejects_out_of_range_and_unleased() {
             g.lease,
             PumpId::P1,
             Direction::Forward,
-            Duration::from_secs(301), None
+            Duration::from_secs(301),
+            None,
+            DEFAULT_START_DEADLINE
         ),
         Err(HalError::InvalidArgument { .. })
     ));
     assert!(matches!(
-        rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(100), None),
+        rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(100), None, DEFAULT_START_DEADLINE),
         Err(HalError::NotLeased { .. })
     ));
 }
@@ -306,7 +310,7 @@ fn pump_runs_for_duration_and_stops() {
         )
         .unwrap();
     let t0 = Instant::now();
-    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(200), None)
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(200), None, DEFAULT_START_DEADLINE)
         .unwrap();
     assert_eq!(r.w().r(Slot::M0).pump(PumpId::P1), PumpDrive::Forward);
     assert_eq!(rx.info().unwrap().pumps.len(), 1);
@@ -318,18 +322,22 @@ fn pump_runs_for_duration_and_stops() {
         g.lease,
         PumpId::P1,
         Direction::Forward,
-        Duration::from_secs(5), None,
+        Duration::from_secs(5),
+        None,
+        DEFAULT_START_DEADLINE,
     )
     .unwrap();
     rx.run_pump(
         g.lease,
         PumpId::P1,
         Direction::Reverse,
-        Duration::from_secs(5), None,
+        Duration::from_secs(5),
+        None,
+        DEFAULT_START_DEADLINE,
     )
     .unwrap();
     assert_eq!(r.w().r(Slot::M0).pump(PumpId::P1), PumpDrive::Reverse);
-    rx.run_pump(g.lease, PumpId::P1, Direction::Reverse, Duration::ZERO, None)
+    rx.run_pump(g.lease, PumpId::P1, Direction::Reverse, Duration::ZERO, None, DEFAULT_START_DEADLINE)
         .unwrap();
     assert_eq!(r.w().r(Slot::M0).pump(PumpId::P1), PumpDrive::Off);
     // stop_pumps stops every pump of the lease.
@@ -337,14 +345,18 @@ fn pump_runs_for_duration_and_stops() {
         g.lease,
         PumpId::P1,
         Direction::Forward,
-        Duration::from_secs(5), None,
+        Duration::from_secs(5),
+        None,
+        DEFAULT_START_DEADLINE,
     )
     .unwrap();
     rx.run_pump(
         g.lease,
         PumpId::P3,
         Direction::Forward,
-        Duration::from_secs(5), None,
+        Duration::from_secs(5),
+        None,
+        DEFAULT_START_DEADLINE,
     )
     .unwrap();
     rx.stop_pumps(g.lease).unwrap();

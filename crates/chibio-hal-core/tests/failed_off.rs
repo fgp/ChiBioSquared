@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use chibio_api::backend::{BackendError, PumpDrive};
-use chibio_api::hal::{Controller, OutputLevel};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, OutputLevel};
 use chibio_api::{Direction, Led, Output, PumpId, Resource, Slot};
 use common::*;
 
@@ -91,12 +91,12 @@ fn failed_pump_stop_is_retried_and_never_restarted() {
     let g = rx
         .acquire("dev/a", &[Resource::Pump(PumpId::P1)], Duration::from_secs(30))
         .unwrap();
-    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(30), None)
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(30), None, DEFAULT_START_DEADLINE)
         .unwrap();
     assert_ne!(r.w().r(Slot::M0).pump(PumpId::P1), PumpDrive::Off);
     let from = log_len(&r);
     fail_once(&r);
-    let res = rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None);
+    let res = rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None, DEFAULT_START_DEADLINE);
     assert!(res.is_err(), "the failed write is still reported: {res:?}");
     assert!(eventually(ms(1000), || r.w().r(Slot::M0).pump(PumpId::P1) == PumpDrive::Off));
     std::thread::sleep(ms(600));

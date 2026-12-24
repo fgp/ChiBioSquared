@@ -89,7 +89,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long before the deadline of a slot without a confirmed off the last
 /// all-off is made (docs/hal.md, "Dropped output bookkeeping needs a confirmed off").
@@ -135,11 +135,15 @@ pub type SeqDone<T> = Box<dyn FnOnce(Result<HalResult<T>, Stale>) + Send + 'stat
 
 /// A request's deadline: a job that would start after it doesn't run
 /// (`Timeout`; nothing was done). `None` for `safety` and `always`
-/// requests and for in-process callers (but for a timed action's start
-/// with its own deadline, `Reactor::run_pump_by` / `pulse_by`). An `Instant` (computed from the
-/// command queue's absolute deadline), not the core's clock: it is the
-/// caller's real time.
-pub type Deadline = Option<Instant>;
+/// requests and for in-process callers (but for the start of a timed
+/// action, `Reactor::run_pump` / `pulse`, whose deadline the caller
+/// gives). On the core's clock ([`HalCore::deadline_in`]): an in-process
+/// caller on the same (virtual) clock computed it on that clock; a
+/// command-queue request's absolute deadline (`CLOCK_BOOTTIME`) is
+/// converted when it arrives, as the time left from then (the HAL
+/// process runs on the system clock, whose monotonic time is
+/// `CLOCK_BOOTTIME` too).
+pub type Deadline = Option<MonoTime>;
 
 /// The most jobs queued on one slot's executor that a request with a
 /// deadline (a `read` or `mutate`) may join; past it the request is
@@ -261,8 +265,8 @@ pub(crate) struct MaintQueue<B: Backend> {
     closed: bool,
 }
 
-fn expired(deadline: Deadline, name: &str) -> Option<HalError> {
-    deadline.is_some_and(|d| Instant::now() >= d).then(|| HalError::Timeout {
+fn expired(deadline: Deadline, now: MonoTime, name: &str) -> Option<HalError> {
+    deadline.is_some_and(|d| now >= d).then(|| HalError::Timeout {
         message: format!("{name}: the request's deadline passed before the operation started"),
     })
 }
@@ -545,7 +549,7 @@ impl<B: Backend> Inner<B> {
             name,
             false,
             move |_, sb| {
-                if let Some(e) = expired(deadline, name) {
+                if let Some(e) = expired(deadline, me.now(), name) {
                     done(Ok(Err(e)));
                     return Ok(());
                 }
@@ -602,7 +606,7 @@ impl<B: Backend> Inner<B> {
                 drop(q);
                 return done(Err(queue_full("the maintenance queue", MAX_MAINT_QUEUE)));
             }
-            q.items.push_back(MaintItem::Job(Box::new(move |inner| match expired(deadline, name) {
+            q.items.push_back(MaintItem::Job(Box::new(move |inner| match expired(deadline, inner.now(), name) {
                 Some(e) => done(Err(e)),
                 None => done(f(inner)),
             })));
@@ -649,10 +653,11 @@ impl<B: Backend> Inner<B> {
                 None => return,
                 Some(MaintItem::Job(job)) => job(self),
                 Some(MaintItem::Scan(waiters)) => {
+                    let now = self.now();
                     let (live, late): (Vec<_>, Vec<_>) =
-                        waiters.into_iter().partition(|(d, _)| expired(*d, "scan").is_none());
+                        waiters.into_iter().partition(|(d, _)| expired(*d, now, "scan").is_none());
                     for (d, done) in late {
-                        done(Err(expired(d, "scan").unwrap_or_else(|| HalError::Timeout { message: "scan".into() })));
+                        done(Err(expired(d, now, "scan").unwrap_or_else(|| HalError::Timeout { message: "scan".into() })));
                     }
                     if live.is_empty() {
                         continue;
@@ -1212,6 +1217,12 @@ impl<B: Backend> HalCore<B> {
     /// device operations.
     pub fn handle(&self, id: &DeviceId) -> ReactorHandle<B> {
         ReactorHandle::new(self.inner.clone(), id.clone())
+    }
+
+    /// The [`Deadline`] `d` from now, on the core's clock (e.g. the time
+    /// left of a command-queue request when it arrives).
+    pub fn deadline_in(&self, d: Duration) -> MonoTime {
+        self.inner.now() + d
     }
 
     /// `Controller::scan` on `hal-maint` (joined with a queued one).

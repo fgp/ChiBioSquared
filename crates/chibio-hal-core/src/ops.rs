@@ -10,7 +10,7 @@
 //! command-queue server answers from `done` without a thread waiting.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chibio_api::backend::{
     Backend, BackendError, PumpDrive, SlotBackend, SpectrumShot, TempSensor,
@@ -878,6 +878,9 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
     fn set_outputs(&self, lease: LeaseId, levels: &[OutputLevel], ttl: Option<Duration>) -> HalResult<()> {
         self.inner.wait_seq(|d| self.set_outputs_then(lease, levels.to_vec(), ttl, 0, None, d))
     }
+    /// The deadline, anchored on the core's clock now, goes to the
+    /// executor: a start whose turn comes after it does not run (as over
+    /// the command queue). A stop (`duration == 0`) has none.
     fn run_pump(
         &self,
         lease: LeaseId,
@@ -885,35 +888,22 @@ impl<B: Backend> Reactor for ReactorHandle<B> {
         direction: Direction,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()> {
-        self.inner.wait_seq(|d| self.run_pump_then(lease, pump, direction, duration, tag, 0, None, d))
+        let by = (!duration.is_zero()).then(|| self.inner.now() + deadline);
+        self.inner.wait_seq(|d| self.run_pump_then(lease, pump, direction, duration, tag, 0, by, d))
     }
-    fn pulse(&self, lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>) -> HalResult<()> {
-        self.inner.wait_seq(|d| self.pulse_then(lease, output, level, duration, tag, 0, None, d))
-    }
-    /// The deadline goes to the executor: a start whose turn comes after it
-    /// does not run (as over the command queue).
-    fn run_pump_by(
-        &self,
-        lease: LeaseId,
-        pump: PumpId,
-        direction: Direction,
-        duration: Duration,
-        tag: Option<ActionTag>,
-        deadline: Instant,
-    ) -> HalResult<()> {
-        self.inner.wait_seq(|d| self.run_pump_then(lease, pump, direction, duration, tag, 0, Some(deadline), d))
-    }
-    fn pulse_by(
+    fn pulse(
         &self,
         lease: LeaseId,
         output: Output,
         level: f64,
         duration: Duration,
         tag: Option<ActionTag>,
-        deadline: Instant,
+        deadline: Duration,
     ) -> HalResult<()> {
-        self.inner.wait_seq(|d| self.pulse_then(lease, output, level, duration, tag, 0, Some(deadline), d))
+        let by = Some(self.inner.now() + deadline);
+        self.inner.wait_seq(|d| self.pulse_then(lease, output, level, duration, tag, 0, by, d))
     }
     fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<ActionEvents> {
         self.inner.wait_done(|d| self.wait_events_then(after_seq, max_wait, d))

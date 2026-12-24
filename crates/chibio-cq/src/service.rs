@@ -562,7 +562,7 @@ impl<T> fmt::Debug for Sink<T> {
 /// refuses with `expired`); `always` and `safety` requests always run. A
 /// deadline that passes while `f` runs is not seen by `f`: an
 /// implementation that must not act late takes the deadline explicitly
-/// (the HAL's completion forms, `Call::deadline_instant`).
+/// (the HAL's completion forms, its timed actions' starts).
 pub fn run_sync<R, T>(call: &Call<R>, f: impl FnOnce() -> T) -> Option<T> {
     match call.kind {
         MethodKind::Always | MethodKind::Safety => Some(f()),

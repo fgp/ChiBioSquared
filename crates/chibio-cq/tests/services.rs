@@ -253,10 +253,10 @@ fn hal_every_method() {
     let levels = [OutputLevel::new(Output::Stir, 0.5), OutputLevel::new(Output::Heat, 0.1 + 0.2)];
     r.set_outputs(LeaseId(6), &levels, Some(Duration::from_millis(1500))).unwrap();
     r.set_outputs(LeaseId(6), &[], None).unwrap();
-    r.run_pump(LeaseId(7), PumpId::P2, Direction::Reverse, Duration::from_millis(2500), None).unwrap();
-    r.run_pump(LeaseId(7), PumpId::P2, Direction::Forward, Duration::from_secs(1), Some(u64::MAX)).unwrap();
-    r.pulse(LeaseId(7), Output::Led(Led::D), 0.1, Duration::from_secs(12), Some(9)).unwrap();
-    r.pulse(LeaseId(7), Output::Uv, 1.0, Duration::from_millis(500), None).unwrap();
+    r.run_pump(LeaseId(7), PumpId::P2, Direction::Reverse, Duration::from_millis(2500), None, DEFAULT_START_DEADLINE).unwrap();
+    r.run_pump(LeaseId(7), PumpId::P2, Direction::Forward, Duration::from_secs(1), Some(u64::MAX), DEFAULT_START_DEADLINE).unwrap();
+    r.pulse(LeaseId(7), Output::Led(Led::D), 0.1, Duration::from_secs(12), Some(9), DEFAULT_START_DEADLINE).unwrap();
+    r.pulse(LeaseId(7), Output::Uv, 1.0, Duration::from_millis(500), None, DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(r.wait_events(0, Duration::from_secs(5)).unwrap(), action_events());
     r.stop_pumps(LeaseId(7)).unwrap();
     assert_eq!(r.read_temperatures().unwrap(), temperatures());
@@ -535,11 +535,12 @@ fn a_switch_off_is_applied_after_its_deadline_a_switch_on_is_not() {
     r.set_outputs(LeaseId(1), &[OutputLevel::new(Output::Heat, 0.0)], None).unwrap();
     let e = r.set_outputs(LeaseId(1), &[OutputLevel::new(Output::Heat, 0.2)], None).unwrap_err();
     assert!(matches!(e, HalError::Timeout { .. }), "{e:?}");
-    r.run_pump(LeaseId(1), PumpId::P1, Direction::Forward, Duration::ZERO, None).unwrap();
-    let e = r.run_pump(LeaseId(1), PumpId::P1, Direction::Forward, Duration::from_secs(1), None).unwrap_err();
+    // A timed action's deadline is its own argument (the request's).
+    r.run_pump(LeaseId(1), PumpId::P1, Direction::Forward, Duration::ZERO, None, Duration::ZERO).unwrap();
+    let e = r.run_pump(LeaseId(1), PumpId::P1, Direction::Forward, Duration::from_secs(1), None, Duration::ZERO).unwrap_err();
     assert!(matches!(e, HalError::Timeout { .. }), "{e:?}");
     r.stop_pumps(LeaseId(1)).unwrap();
-    let e = r.pulse(LeaseId(1), Output::Uv, 1.0, Duration::from_secs(1), None).unwrap_err();
+    let e = r.pulse(LeaseId(1), Output::Uv, 1.0, Duration::from_secs(1), None, Duration::ZERO).unwrap_err();
     assert!(matches!(e, HalError::Timeout { .. }), "{e:?}");
 
     // Only the switch-offs ran.
@@ -572,8 +573,8 @@ fn the_sequence_number_increases_per_lease_across_threads_and_clones() {
                 for i in 0..CALLS {
                     match i % 4 {
                         0 => r.set_outputs(lease, &[OutputLevel::new(Output::Stir, 0.5)], None).unwrap(),
-                        1 => r.run_pump(lease, PumpId::P1, Direction::Forward, Duration::from_millis(10), None).unwrap(),
-                        2 => r.pulse(lease, Output::Uv, 0.5, Duration::from_millis(10), None).unwrap(),
+                        1 => r.run_pump(lease, PumpId::P1, Direction::Forward, Duration::from_millis(10), None, DEFAULT_START_DEADLINE).unwrap(),
+                        2 => r.pulse(lease, Output::Uv, 0.5, Duration::from_millis(10), None, DEFAULT_START_DEADLINE).unwrap(),
                         _ => r.stop_pumps(lease).unwrap(),
                     }
                 }

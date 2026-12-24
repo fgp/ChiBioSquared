@@ -14,7 +14,7 @@ use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chibio_api::hal::{ActionTag, HalError, HalResult, LeaseGrant, OutputLevel, Reactor};
+use chibio_api::hal::{ActionTag, DEFAULT_START_DEADLINE, HalError, HalResult, LeaseGrant, OutputLevel, Reactor};
 use chibio_api::ids::{DeviceId, Direction, LeaseId, Output, PumpId, Resource};
 use chibio_cq::service::{CqCallError, decode_reply};
 use chibio_cq::services::hal::{self as wire, HalClient};
@@ -83,23 +83,23 @@ impl SyncHalOps {
     }
 }
 
-/// Makes `op` on `r` (blocking). A timed action's start with its own
-/// deadline goes to the HAL with it ([`Reactor::run_pump_by`],
-/// [`Reactor::pulse_by`]): the HAL refuses it if late.
+/// Makes `op` on `r` (blocking). A timed action's start goes to the HAL
+/// with its deadline (its own, else [`DEFAULT_START_DEADLINE`], the
+/// request's default): the HAL refuses it if late.
 pub fn call_blocking(r: &dyn Reactor, op: Op) -> HalResult<Done> {
     let unit = |x: HalResult<()>| x.map(|()| Done::Unit);
-    let by = |d: Duration| Instant::now() + d;
+    let by = |d: Option<Duration>| d.unwrap_or(DEFAULT_START_DEADLINE);
     match op {
         Op::Acquire { holder, resources, duration } => r.acquire(&holder, &resources, duration).map(Done::Grant),
         Op::Renew { lease, duration } => r.renew(lease, duration).map(Done::Grant),
         Op::Release { lease } => unit(r.release(lease)),
         Op::SetOutputs { lease, levels, ttl } => unit(r.set_outputs(lease, &levels, ttl)),
-        Op::RunPump { lease, pump, direction, duration, tag, deadline: Some(d) } => {
-            unit(r.run_pump_by(lease, pump, direction, duration, tag, by(d)))
+        Op::RunPump { lease, pump, direction, duration, tag, deadline } => {
+            unit(r.run_pump(lease, pump, direction, duration, tag, by(deadline)))
         }
-        Op::RunPump { lease, pump, direction, duration, tag, deadline: None } => unit(r.run_pump(lease, pump, direction, duration, tag)),
-        Op::Pulse { lease, output, level, duration, tag, deadline: Some(d) } => unit(r.pulse_by(lease, output, level, duration, tag, by(d))),
-        Op::Pulse { lease, output, level, duration, tag, deadline: None } => unit(r.pulse(lease, output, level, duration, tag)),
+        Op::Pulse { lease, output, level, duration, tag, deadline } => {
+            unit(r.pulse(lease, output, level, duration, tag, by(deadline)))
+        }
     }
 }
 

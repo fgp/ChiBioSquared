@@ -24,6 +24,12 @@ pub fn ext_socket_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("hal.ext.sock")
 }
 
+// A `run_pump` / `pulse` caller without a deadline of its own passes
+// `DEFAULT_START_DEADLINE`: the deadline these requests have by default.
+const _: () = assert!(
+    crate::service::deadlines::DEFAULT.as_nanos() == chibio_api::hal::DEFAULT_START_DEADLINE.as_nanos()
+);
+
 fn domain<T>(r: Result<T, CqCallError<HalError>>) -> HalResult<T> {
     r.map_err(CqCallError::into_domain)
 }
@@ -183,11 +189,20 @@ impl Reactor for HalClientReactor {
         direction: Direction,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()> {
-        domain(self.c().run_pump(self.device.clone(), lease, pump, direction, duration, tag, None))
+        domain(self.c().run_pump(self.device.clone(), lease, pump, direction, duration, tag, Some(deadline)))
     }
-    fn pulse(&self, lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>) -> HalResult<()> {
-        domain(self.c().pulse(self.device.clone(), lease, output, level, duration, tag, None))
+    fn pulse(
+        &self,
+        lease: LeaseId,
+        output: Output,
+        level: f64,
+        duration: Duration,
+        tag: Option<ActionTag>,
+        deadline: Duration,
+    ) -> HalResult<()> {
+        domain(self.c().pulse(self.device.clone(), lease, output, level, duration, tag, Some(deadline)))
     }
     fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<ActionEvents> {
         domain(self.c().wait_events(self.device.clone(), after_seq, max_wait, None))
@@ -226,6 +241,12 @@ impl SyncHal {
 
 type R<T> = Reply<T, HalError>;
 
+/// The start deadline a timed action's request passes on: the time left
+/// of its own (none: `Duration::MAX`).
+fn start_deadline<A>(call: &Call<A>) -> Duration {
+    call.deadline.map_or(Duration::MAX, crate::MonoNs::remaining)
+}
+
 impl Ops for SyncHal {
     fn devices(&self, call: Call<devices::Request>, reply: R<Vec<DeviceSummary>>) {
         answer_sync(call, reply, |_| self.controller.devices())
@@ -255,10 +276,12 @@ impl Ops for SyncHal {
         answer_sync(call, reply, |a| self.dev(&a.device).set_outputs(a.lease, &a.levels, a.ttl))
     }
     fn run_pump(&self, call: Call<run_pump::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.dev(&a.device).run_pump(a.lease, a.pump, a.direction, a.duration, a.tag))
+        let by = start_deadline(&call);
+        answer_sync(call, reply, |a| self.dev(&a.device).run_pump(a.lease, a.pump, a.direction, a.duration, a.tag, by))
     }
     fn pulse(&self, call: Call<pulse::Request>, reply: R<()>) {
-        answer_sync(call, reply, |a| self.dev(&a.device).pulse(a.lease, a.output, a.level, a.duration, a.tag))
+        let by = start_deadline(&call);
+        answer_sync(call, reply, |a| self.dev(&a.device).pulse(a.lease, a.output, a.level, a.duration, a.tag, by))
     }
     fn wait_events(&self, call: Call<wait_events::Request>, reply: R<ActionEvents>) {
         answer_sync(call, reply, |a| self.dev(&a.device).wait_events(a.after_seq, a.max_wait))

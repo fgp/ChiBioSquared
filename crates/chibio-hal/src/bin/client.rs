@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chibio_api::hal::{Controller, HalAdmin, OutputLevel, Reactor, SpectrumRequest};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, HalAdmin, OutputLevel, Reactor, SpectrumRequest};
 use chibio_api::ids::{Band, DeviceId, Direction, Led, Output, Resource, Slot};
 use chibio_cq::services::hal::{HalClient, ext_socket_path};
 use clap::{Parser, Subcommand};
@@ -179,7 +179,7 @@ fn main() -> Result<()> {
             };
             let r = client.device(&resolve(&client, &device)?);
             let lease = r.acquire("hal-client/pump", &[Resource::Pump(pump)], Duration::from_secs(10)).map_err(e)?.lease;
-            let res = r.run_pump(lease, pump, direction, Duration::from_secs_f64(secs), None);
+            let res = r.run_pump(lease, pump, direction, Duration::from_secs_f64(secs), None, DEFAULT_START_DEADLINE);
             println!("pump started: {res:?}");
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_secs_f64(secs + 0.7) {

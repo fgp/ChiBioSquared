@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chibio_api::hal::*;
 use chibio_api::ids::*;
@@ -176,13 +176,13 @@ impl MockReactor {
     pub fn set_pump_delay(&self, d: Duration) {
         self.st.lock().unwrap().pump_delay = d;
     }
-    /// The timed-action starts (`run_pump_by`, `pulse_by`) refused because
+    /// The timed-action starts (`run_pump`, `pulse`) refused because
     /// their deadline had passed when they arrived, as the HAL refuses them.
     pub fn late_starts(&self) -> Vec<Resource> {
         self.st.lock().unwrap().late.clone()
     }
-    fn refuse_late(&self, r: Resource, deadline: Instant) -> HalResult<()> {
-        if Instant::now() < deadline {
+    fn refuse_late(&self, r: Resource, deadline: Duration) -> HalResult<()> {
+        if !deadline.is_zero() {
             return Ok(());
         }
         self.st.lock().unwrap().late.push(r);
@@ -349,7 +349,11 @@ impl Reactor for MockReactor {
         direction: Direction,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()> {
+        if !duration.is_zero() {
+            self.refuse_late(Resource::Pump(pump), deadline)?;
+        }
         let delay = self.st.lock().unwrap().pump_delay;
         if let (false, Some(c)) = (delay.is_zero(), self.clock.get()) {
             c.sleep(delay);
@@ -374,7 +378,9 @@ impl Reactor for MockReactor {
         level: f64,
         duration: Duration,
         tag: Option<ActionTag>,
+        deadline: Duration,
     ) -> HalResult<()> {
+        self.refuse_late(Resource::Output(output), deadline)?;
         let g = self.enter(
             "pulse",
             Call::Pulse {
@@ -393,32 +399,6 @@ impl Reactor for MockReactor {
             return Err(HalError::invalid("pulse"));
         }
         Ok(())
-    }
-
-    fn run_pump_by(
-        &self,
-        lease: LeaseId,
-        pump: PumpId,
-        direction: Direction,
-        duration: Duration,
-        tag: Option<ActionTag>,
-        deadline: Instant,
-    ) -> HalResult<()> {
-        self.refuse_late(Resource::Pump(pump), deadline)?;
-        self.run_pump(lease, pump, direction, duration, tag)
-    }
-
-    fn pulse_by(
-        &self,
-        lease: LeaseId,
-        output: Output,
-        level: f64,
-        duration: Duration,
-        tag: Option<ActionTag>,
-        deadline: Instant,
-    ) -> HalResult<()> {
-        self.refuse_late(Resource::Output(output), deadline)?;
-        self.pulse(lease, output, level, duration, tag)
     }
 
     /// Hands out the queued completions after `after_seq` at once; with none,

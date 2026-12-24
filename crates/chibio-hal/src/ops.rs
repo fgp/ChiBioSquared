@@ -55,10 +55,11 @@ fn seq_done(reply: R<()>) -> SeqDone<()> {
     })
 }
 
-/// The deadline the core checks: a `read` or `mutate` request's; `None`
-/// (`Ok`) for `safety` and `always`. `Err` (the reply back) if it has
-/// already passed: refused `expired`.
-fn deadline<A, T: Serialize>(call: &Call<A>, reply: R<T>) -> Result<(Deadline, R<T>), ()> {
+/// The deadline the core checks: a `read` or `mutate` request's, on the
+/// core's clock (the time left now, from the core's now); `None` (`Ok`)
+/// for `safety` and `always`. `Err` (the reply back) if it has already
+/// passed: refused `expired`.
+fn deadline<B: Backend, A, T: Serialize>(core: &HalCore<B>, call: &Call<A>, reply: R<T>) -> Result<(Deadline, R<T>), ()> {
     match call.kind {
         MethodKind::Always | MethodKind::Safety => Ok((None, reply)),
         MethodKind::Read | MethodKind::Mutate => {
@@ -66,7 +67,7 @@ fn deadline<A, T: Serialize>(call: &Call<A>, reply: R<T>) -> Result<(Deadline, R
                 reply.refuse(RefuseReason::Expired);
                 Err(())
             } else {
-                Ok((call.deadline_instant(), reply))
+                Ok((call.deadline.map(|d| core.deadline_in(d.remaining())), reply))
             }
         }
     }
@@ -77,7 +78,7 @@ impl<B: Backend> Ops for HalServer<B> {
         send(reply, self.core.devices());
     }
     fn scan(&self, call: Call<scan::Request>, reply: R<Vec<DeviceSummary>>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.scan_then(d, done(reply));
     }
     fn health(&self, _call: Call<health::Request>, reply: R<HalHealth>) {
@@ -94,7 +95,7 @@ impl<B: Backend> Ops for HalServer<B> {
         send(reply, self.core.handle(&a.device).acquire_now(&a.holder, &a.resources, a.duration));
     }
     fn renew(&self, call: Call<renew::Request>, reply: R<LeaseGrant>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         let a = call.args;
         self.core.handle(&a.device).renew_then(a.lease, a.duration, d, done(reply));
     }
@@ -103,12 +104,12 @@ impl<B: Backend> Ops for HalServer<B> {
         self.core.handle(&a.device).release_then(a.lease, done(reply));
     }
     fn set_outputs(&self, call: Call<set_outputs::Request>, reply: R<()>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         let a = call.args;
         self.core.handle(&a.device).set_outputs_then(a.lease, a.levels, a.ttl, a.seq, d, seq_done(reply));
     }
     fn run_pump(&self, call: Call<run_pump::Request>, reply: R<()>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         let a = call.args;
         self.core.handle(&a.device).run_pump_then(
             a.lease,
@@ -122,7 +123,7 @@ impl<B: Backend> Ops for HalServer<B> {
         );
     }
     fn pulse(&self, call: Call<pulse::Request>, reply: R<()>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         let a = call.args;
         self.core.handle(&a.device).pulse_then(a.lease, a.output, a.level, a.duration, a.tag, a.seq, d, seq_done(reply));
     }
@@ -137,11 +138,11 @@ impl<B: Backend> Ops for HalServer<B> {
         self.core.handle(&a.device).stop_pumps_then(a.lease, a.seq, seq_done(reply));
     }
     fn read_temperatures(&self, call: Call<read_temperatures::Request>, reply: R<Temperatures>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.handle(&call.args.device).read_temperatures_then(d, done(reply));
     }
     fn measure_spectrum(&self, call: Call<measure_spectrum::Request>, reply: R<Spectrum>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         let a = call.args;
         self.core.handle(&a.device).measure_spectrum_then(a.request, d, done(reply));
     }
@@ -156,26 +157,26 @@ impl<B: Backend> Ops for HalServer<B> {
         self.core.all_off_everywhere_then(done(reply));
     }
     fn reset_fault(&self, call: Call<reset_fault::Request>, reply: R<ReactorInfo>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.reset_fault_then(&call.args.device, d, done(reply));
     }
     fn reset_heater_lock(&self, call: Call<reset_heater_lock::Request>, reply: R<()>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.reset_heater_lock_then(&call.args.device, d, done(reply));
     }
     fn reprobe_slot(&self, call: Call<reprobe_slot::Request>, reply: R<SlotStatus>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.reprobe_slot_then(call.args.slot, d, done(reply));
     }
     fn sim_set_od(&self, call: Call<sim_set_od::Request>, reply: R<()>) {
         send(reply, self.core.sim_set_od(&call.args.device, call.args.od));
     }
     fn fault_inject(&self, call: Call<fault_inject::Request>, reply: R<FaultId>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.fault_inject_then(call.args.spec, d, done(reply));
     }
     fn fault_clear(&self, call: Call<fault_clear::Request>, reply: R<u32>) {
-        let Ok((d, reply)) = deadline(&call, reply) else { return };
+        let Ok((d, reply)) = deadline(&self.core, &call, reply) else { return };
         self.core.fault_clear_then(call.args.id, d, done(reply));
     }
     fn fault_list(&self, _call: Call<fault_list::Request>, reply: R<Vec<ActiveFault>>) {

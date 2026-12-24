@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chibio_api::backend::PumpDrive;
-use chibio_api::hal::{Controller, FaultReason, OutputLevel, ReactorState};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, FaultReason, OutputLevel, ReactorState};
 use chibio_api::{Direction, Led, Output, PumpId, Resource, Slot};
 use chibio_api::backend::TempSensor;
 use common::*;
@@ -81,11 +81,11 @@ fn a_refused_pump_stop_faults_the_reactor_although_other_writes_succeed() {
             Duration::from_secs(30),
         )
         .unwrap();
-    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(30), None).unwrap();
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(30), None, DEFAULT_START_DEADLINE).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let leds = keep_writing_leds(r.hal.reactor(&id(ID0)), g.lease, stop.clone());
     r.w().r(Slot::M0).refuse_off.insert(Resource::Pump(PumpId::P1));
-    assert!(rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None).is_err());
+    assert!(rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None, DEFAULT_START_DEADLINE).is_err());
     let faulted = eventually(ms(2000), || faulted_by_failures(&rx.info().unwrap().state));
     stop.store(true, Ordering::Relaxed);
     leds.join().unwrap();

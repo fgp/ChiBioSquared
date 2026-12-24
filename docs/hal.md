@@ -418,8 +418,8 @@ must be re-applied (section 7.4).
 | `renew(lease, duration)` | Extends the lease to `duration` from now, then checks the reactor for power loss and re-initialises it if needed (section 7.4). Returns `LeaseGrant` with the current `boot_epoch` | `LeaseExpired`, `InvalidArgument`, `Bus` |
 | `release(lease)` | Ends the lease; its resources go to their safe values. Waits until that is written | `LeaseExpired` (harmless: an expired lease is still cleaned up) |
 | `set_outputs(lease, levels, ttl)` | Sets output levels. Validated as a whole before anything is written, then applied in order. `ttl` applies to every output of the call (sections 3, 4) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `HeaterLocked`, `Bus` |
-| `run_pump(lease, pump, direction, duration, tag)` | Timed action: starts the pump and stops it after `duration` (section 2.7). `duration = 0` stops it | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
-| `pulse(lease, output, level, duration, tag)` | Timed action: sets an LED, UV or laser output to `level` and back to 0 after `duration` (section 2.7) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
+| `run_pump(lease, pump, direction, duration, tag, deadline)` | Timed action: starts the pump and stops it after `duration` (section 2.7); not started once `deadline` has passed (`Timeout`). `duration = 0` stops it (no deadline) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
+| `pulse(lease, output, level, duration, tag, deadline)` | Timed action: sets an LED, UV or laser output to `level` and back to 0 after `duration` (section 2.7); not started once `deadline` has passed (`Timeout`) | `LeaseExpired`, `NotLeased`, `InvalidArgument`, `Bus` |
 | `stop_pumps(lease)` | Stops every pump covered by the lease at once | `LeaseExpired`, `Bus` |
 | `wait_events(after_seq, max_wait)` | Long poll for completions of tagged timed actions (section 2.8), as many per answer as fit one message (the rest with the next call, at once). Works for any known device | `InvalidArgument` (`max_wait` > 30 s) |
 | `read_temperatures()` | Reads the three thermometers (about 10 ms); `external` is the control board's, the same for every reactor (section 1.2). A thermometer that fails reads as absent; the call fails with `Bus` only if all three fail. If the internal one fails while the IR one answers, the device is faulted (`internal_thermometer`, 7.2). A good IR read also feeds the interlock | `Bus`, `Faulted` |
@@ -535,10 +535,17 @@ a second RPC.
   rather than time the call out themselves. So a `Timeout` always means
   the action was not started, and an action started in time is reported
   as started; only a connection lost while the request is out
-  (`Unavailable`) leaves the outcome unknown. In-process callers pass the
-  deadline with `run_pump_by` / `pulse_by` (the core checks it when the
-  start's turn on the executor comes, as for a request over the command
-  queue).
+  (`Unavailable`) leaves the outcome unknown.
+* **The start's deadline** is an argument of `run_pump` and `pulse`: the
+  time from the call (the caller computes it on its own clock). Over the
+  command queue it is the request's deadline; the HAL core checks it when
+  the start's turn on the device's executor comes, for an in-process
+  caller too (anchored on the core's clock when the call is made: a core
+  on a virtual clock, in tests and the simulation, judges it in virtual
+  time, as its in-process callers computed it). A caller without a
+  deadline of its own passes the request's default (30 s,
+  `DEFAULT_START_DEADLINE`). A stop (`run_pump` with duration 0) has
+  none.
 
 ### 2.8 Events and `wait_events`
 

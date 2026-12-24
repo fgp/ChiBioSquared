@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use chibio_api::backend::{BackendError, PumpDrive};
-use chibio_api::hal::{Controller, HalAdmin, OutputLevel, ReactorState};
+use chibio_api::hal::{DEFAULT_START_DEADLINE, Controller, HalAdmin, OutputLevel, ReactorState};
 use chibio_api::{Direction, Output, PumpId, Resource, Slot};
 use common::*;
 
@@ -114,7 +114,7 @@ fn jam_with_pump_running_is_power_cycled_although_emergency_off_succeeds() {
     let g = rx
         .acquire("dev/a", &[Resource::Pump(PumpId::P1)], Duration::from_secs(30))
         .unwrap();
-    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(300), None)
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, ms(300), None, DEFAULT_START_DEADLINE)
         .unwrap();
     assert_ne!(r.w().r(Slot::M0).pump(PumpId::P1), PumpDrive::Off);
     {
@@ -260,7 +260,7 @@ fn long_uv_pulse_on_an_unreachable_slot_is_power_cycled_after_the_uv_ttl_cap() {
     let g = rx
         .acquire("dev/a", &[Resource::Output(Output::Uv)], Duration::from_secs(30))
         .unwrap();
-    rx.pulse(g.lease, Output::Uv, 0.3, Duration::from_secs(50), None).unwrap();
+    rx.pulse(g.lease, Output::Uv, 0.3, Duration::from_secs(50), None, DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(r.w().r(Slot::M0).out(Output::Uv), 0.3);
     r.w().r(Slot::M0).present = false; // NACKs: probe → Empty, all_off fails
     r.hal.scan().unwrap();

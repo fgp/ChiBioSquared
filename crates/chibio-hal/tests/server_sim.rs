@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chibio_api::hal::{
-    Controller, DeviceState, DeviceSummary, FaultReason, HalAdmin, HalError, OutputLevel, Reactor, ReactorState,
+    DEFAULT_START_DEADLINE, Controller, DeviceState, DeviceSummary, FaultReason, HalAdmin, HalError, OutputLevel, Reactor, ReactorState,
     SpectrumRequest,
 };
 use chibio_api::ids::{Band, Direction, Led, Output, PumpId, Resource, Slot};
@@ -174,7 +174,7 @@ fn leases_ttl_and_pumps() {
 
     // A pump stops by itself.
     let p = r.acquire("pump", &[Resource::Pump(PumpId::P1)], Duration::from_secs(10)).unwrap();
-    r.run_pump(p.lease, PumpId::P1, Direction::Forward, Duration::from_secs(1), None).unwrap();
+    r.run_pump(p.lease, PumpId::P1, Direction::Forward, Duration::from_secs(1), None, DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(r.info().unwrap().pumps.len(), 1);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(r.info().unwrap().pumps.is_empty());
@@ -396,7 +396,7 @@ fn a_stopped_hal_drops_an_expired_switch_on_and_applies_a_switch_off() {
         .acquire("t", &[Resource::Output(led), Resource::Output(stir), Resource::Pump(PumpId::P1)], Duration::from_secs(60))
         .unwrap();
     r.set_outputs(l.lease, &[OutputLevel::new(stir, 0.5)], None).unwrap();
-    r.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    r.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None, DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(levels(&r, &[led, stir]), [0.0, 0.5]);
 
     // The HAL stops; on this thread's connection an "on" (mutate) and an
@@ -444,7 +444,7 @@ fn switch_offs_are_never_refused_as_stale() {
     for _ in 0..5 {
         ra.set_outputs(l.lease, &[OutputLevel::new(led, 0.2)], None).unwrap();
     }
-    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None, DEFAULT_START_DEADLINE).unwrap();
     let b = HalClient::new(hal.socket(), "b");
     let rb = b.device(&id);
     // A switch-on with an older number: refused (stale, a timeout to the
@@ -455,9 +455,9 @@ fn switch_offs_are_never_refused_as_stale() {
     // Switch-offs with older numbers: applied.
     rb.set_outputs(l.lease, &[OutputLevel::new(led, 0.0)], None).unwrap();
     assert_eq!(levels(&ra, &[led]), [0.0]);
-    rb.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None).unwrap();
+    rb.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::ZERO, None, DEFAULT_START_DEADLINE).unwrap();
     assert!(ra.info().unwrap().pumps.is_empty());
-    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None).unwrap();
+    ra.run_pump(l.lease, PumpId::P1, Direction::Forward, Duration::from_secs(8), None, DEFAULT_START_DEADLINE).unwrap();
     rb.stop_pumps(l.lease).unwrap();
     assert!(ra.info().unwrap().pumps.is_empty());
     rb.release(l.lease).unwrap();

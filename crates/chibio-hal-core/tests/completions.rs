@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chibio_api::backend::{BackendError, PumpDrive};
 use chibio_api::hal::{
-    ActionCompletion, ActionEvents, CompletionReason, Controller, HalAdmin, HalConfig, HalError,
+    DEFAULT_START_DEADLINE, ActionCompletion, ActionEvents, CompletionReason, Controller, HalAdmin, HalConfig, HalError,
     OutputLevel, Reactor, SpectrumRequest, TimedAction,
 };
 use chibio_api::{Band, Direction, LeaseId, Led, Output, PumpId, Resource, Slot};
@@ -114,7 +114,7 @@ fn tagged_pump_completes_with_actual_times() {
     // so drive the clock while the call runs.)
     let t0 = v.clock.now();
     std::thread::scope(|sc| {
-        let h = sc.spawn(|| rx.run_pump(g, PumpId::P1, Direction::Reverse, ms(1000), Some(42)));
+        let h = sc.spawn(|| rx.run_pump(g, PumpId::P1, Direction::Reverse, ms(1000), Some(42), DEFAULT_START_DEADLINE));
         while !h.is_finished() {
             v.run(ms(1));
             std::thread::yield_now();
@@ -151,10 +151,10 @@ fn untagged_actions_produce_no_completion() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P1), Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P1, Direction::Forward, ms(300), None).unwrap();
-    rx.pulse(g, LEDD, 0.5, ms(300), None).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, ms(300), None, DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, LEDD, 0.5, ms(300), None, DEFAULT_START_DEADLINE).unwrap();
     // A tag on a stop is ignored.
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::ZERO, Some(5)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::ZERO, Some(5), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(800));
     assert_eq!(v.be.w().r(Slot::M0).out(LEDD), 0.0);
     assert!(v.events(0).events.is_empty());
@@ -165,9 +165,9 @@ fn replacing_and_stopping_a_pump_complete_with_their_reasons() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P1), Resource::Pump(PumpId::P2)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(5), Some(1)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(5), Some(1), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(400));
-    rx.run_pump(g, PumpId::P1, Direction::Reverse, Duration::from_secs(5), Some(2)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Reverse, Duration::from_secs(5), Some(2), DEFAULT_START_DEADLINE).unwrap();
     let ev = v.events(0);
     let c = only(&ev);
     assert_eq!((c.tag, c.reason), (1, CompletionReason::Replaced));
@@ -175,15 +175,15 @@ fn replacing_and_stopping_a_pump_complete_with_their_reasons() {
     assert_eq!(c.action, pump_action(PumpId::P1, Direction::Forward));
 
     v.run(ms(250));
-    rx.run_pump(g, PumpId::P1, Direction::Reverse, Duration::ZERO, None).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Reverse, Duration::ZERO, None, DEFAULT_START_DEADLINE).unwrap();
     let ev = v.events(1);
     let c = only(&ev);
     assert_eq!((c.seq, c.tag, c.reason), (2, 2, CompletionReason::Stopped));
     assert!(abs_diff(c.ran, ms(250)) <= TOL);
 
     // stop_pumps stops every tagged pump of the lease.
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(5), Some(3)).unwrap();
-    rx.run_pump(g, PumpId::P2, Direction::Forward, Duration::from_secs(5), Some(4)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(5), Some(3), DEFAULT_START_DEADLINE).unwrap();
+    rx.run_pump(g, PumpId::P2, Direction::Forward, Duration::from_secs(5), Some(4), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(100));
     rx.stop_pumps(g).unwrap();
     let ev = v.events(2);
@@ -199,8 +199,8 @@ fn releasing_or_losing_the_lease_completes_with_lease_lost() {
     let rx = v.rx();
     let res = [Resource::Pump(PumpId::P1), Resource::Output(LEDD)];
     let g = v.lease(&*rx, &res, Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(50), Some(1)).unwrap();
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(2)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(50), Some(1), DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(2), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(500));
     rx.release(g).unwrap();
     let ev = v.events(0);
@@ -214,8 +214,8 @@ fn releasing_or_losing_the_lease_completes_with_lease_lost() {
 
     // Expiry (not renewed): the safety tick drops the lease.
     let g = v.lease(&*rx, &res, Duration::from_secs(2));
-    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(50), Some(3)).unwrap();
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(4)).unwrap();
+    rx.run_pump(g, PumpId::P1, Direction::Forward, Duration::from_secs(50), Some(3), DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(4), DEFAULT_START_DEADLINE).unwrap();
     v.run(Duration::from_secs(3));
     let ev = v.events(2);
     assert_eq!(ev.events.len(), 2, "{ev:?}");
@@ -227,7 +227,7 @@ fn releasing_or_losing_the_lease_completes_with_lease_lost() {
     assert_eq!(v.be.w().r(Slot::M0).out(LEDD), 0.0);
     // `force_release` too.
     let g = v.lease(&*rx, &res, Duration::from_secs(60));
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(5)).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(5), DEFAULT_START_DEADLINE).unwrap();
     assert_eq!(v.hal.force_release(&id(ID0), None).unwrap(), 1);
     assert_eq!(only(&v.events(4)).reason, CompletionReason::LeaseLost);
 }
@@ -237,8 +237,8 @@ fn device_fault_and_all_off_complete_with_fault() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P3), Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(50), Some(1)).unwrap();
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(2)).unwrap();
+    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(50), Some(1), DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(2), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(300));
     // all_off (HAL admin)
     v.hal.all_off(&id(ID0)).unwrap();
@@ -251,8 +251,8 @@ fn device_fault_and_all_off_complete_with_fault() {
 
     // A device fault (internal thermometer dies while the IR answers).
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P3), Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(50), Some(3)).unwrap();
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(4)).unwrap();
+    rx.run_pump(g, PumpId::P3, Direction::Forward, Duration::from_secs(50), Some(3), DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(50), Some(4), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(700));
     v.be.w().r(Slot::M0).internal = Err(BackendError::Timeout { detail: "x".into() });
     assert!(matches!(rx.read_temperatures(), Err(HalError::Faulted { .. })));
@@ -270,7 +270,7 @@ fn a_pump_stop_during_a_measurement_is_recorded_at_the_shot_boundary() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Pump(PumpId::P2)], Duration::from_secs(60));
-    rx.run_pump(g, PumpId::P2, Direction::Forward, ms(700), Some(8)).unwrap();
+    rx.run_pump(g, PumpId::P2, Direction::Forward, ms(700), Some(8), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(500));
     v.be.w().r(Slot::M0).slow_spectrum = Some(ms(300));
     let req = SpectrumRequest {
@@ -306,7 +306,7 @@ fn pulse_switches_on_and_off_on_the_precise_timer() {
     let g = v.lease(&*rx, &[Resource::Output(LEDD)], Duration::from_secs(60));
     // Odd phase of the 250 ms tick.
     v.run(ms(137));
-    rx.pulse(g, LEDD, 0.4, ms(1500), Some(7)).unwrap();
+    rx.pulse(g, LEDD, 0.4, ms(1500), Some(7), DEFAULT_START_DEADLINE).unwrap();
     let info = rx.info().unwrap();
     assert_eq!(info.pulses.len(), 1);
     assert_eq!((info.pulses[0].output, info.pulses[0].level), (LEDD, 0.4));
@@ -333,7 +333,7 @@ fn pulse_is_not_subject_to_the_uv_ttl_but_to_max_pulse() {
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Output(Output::Uv), Resource::Output(LEDA)], Duration::from_secs(120));
     // UV needs a TTL <= 120 s in set_outputs; a pulse may run longer.
-    rx.pulse(g, Output::Uv, 1.0, Duration::from_secs(600), None).unwrap();
+    rx.pulse(g, Output::Uv, 1.0, Duration::from_secs(600), None, DEFAULT_START_DEADLINE).unwrap();
     for _ in 0..12 {
         rx.renew(g, Duration::from_secs(120)).unwrap();
         v.run(Duration::from_secs(55));
@@ -358,21 +358,21 @@ fn pulse_arguments_are_validated() {
         assert!(matches!(r, Err(HalError::InvalidArgument { .. })), "{what}: {r:?}");
     };
     let s = Duration::from_secs(1);
-    bad(rx.pulse(g, Output::Stir, 0.5, s, None), "stir");
-    bad(rx.pulse(g, Output::Heat, 0.5, s, None), "heat");
-    bad(rx.pulse(g, LEDD, 0.5, Duration::ZERO, None), "zero duration");
-    bad(rx.pulse(g, LEDD, 0.5, Duration::from_secs(3601), None), "> max_pulse");
-    bad(rx.pulse(g, LEDD, 0.0, s, None), "level 0");
-    bad(rx.pulse(g, LEDD, 1.5, s, None), "level > 1");
-    bad(rx.pulse(g, LEDD, -0.1, s, None), "level < 0");
-    bad(rx.pulse(g, LEDD, f64::NAN, s, None), "NaN");
+    bad(rx.pulse(g, Output::Stir, 0.5, s, None, DEFAULT_START_DEADLINE), "stir");
+    bad(rx.pulse(g, Output::Heat, 0.5, s, None, DEFAULT_START_DEADLINE), "heat");
+    bad(rx.pulse(g, LEDD, 0.5, Duration::ZERO, None, DEFAULT_START_DEADLINE), "zero duration");
+    bad(rx.pulse(g, LEDD, 0.5, Duration::from_secs(3601), None, DEFAULT_START_DEADLINE), "> max_pulse");
+    bad(rx.pulse(g, LEDD, 0.0, s, None, DEFAULT_START_DEADLINE), "level 0");
+    bad(rx.pulse(g, LEDD, 1.5, s, None, DEFAULT_START_DEADLINE), "level > 1");
+    bad(rx.pulse(g, LEDD, -0.1, s, None, DEFAULT_START_DEADLINE), "level < 0");
+    bad(rx.pulse(g, LEDD, f64::NAN, s, None, DEFAULT_START_DEADLINE), "NaN");
     // Not covered by the lease.
-    assert!(matches!(rx.pulse(g, LEDA, 0.5, s, None), Err(HalError::NotLeased { .. })));
+    assert!(matches!(rx.pulse(g, LEDA, 0.5, s, None, DEFAULT_START_DEADLINE), Err(HalError::NotLeased { .. })));
     // Unknown lease.
-    assert!(matches!(rx.pulse(LeaseId(1), LEDD, 0.5, s, None), Err(HalError::LeaseExpired { .. })));
+    assert!(matches!(rx.pulse(LeaseId(1), LEDD, 0.5, s, None, DEFAULT_START_DEADLINE), Err(HalError::LeaseExpired { .. })));
     // Valid boundaries.
-    rx.pulse(g, LEDD, 1.0, Duration::from_secs(3600), None).unwrap();
-    rx.pulse(g, Output::Laser650, 0.1, Duration::from_millis(1), None).unwrap();
+    rx.pulse(g, LEDD, 1.0, Duration::from_secs(3600), None, DEFAULT_START_DEADLINE).unwrap();
+    rx.pulse(g, Output::Laser650, 0.1, Duration::from_millis(1), None, DEFAULT_START_DEADLINE).unwrap();
     // Nothing was switched on by a rejected call.
     assert_eq!(v.be.w().r(Slot::M0).out(Output::Stir), 0.0);
     // The limit is the configured one.
@@ -381,8 +381,8 @@ fn pulse_arguments_are_validated() {
     let v2 = V::with_config(cfg);
     let rx2 = v2.rx();
     let g2 = v2.lease(&*rx2, &[Resource::Output(LEDD)], Duration::from_secs(60));
-    bad(rx2.pulse(g2, LEDD, 0.5, Duration::from_secs(6), None), "> configured max_pulse");
-    rx2.pulse(g2, LEDD, 0.5, Duration::from_secs(5), None).unwrap();
+    bad(rx2.pulse(g2, LEDD, 0.5, Duration::from_secs(6), None, DEFAULT_START_DEADLINE), "> configured max_pulse");
+    rx2.pulse(g2, LEDD, 0.5, Duration::from_secs(5), None, DEFAULT_START_DEADLINE).unwrap();
 }
 
 #[test]
@@ -390,10 +390,10 @@ fn a_later_set_outputs_or_pulse_replaces_a_pulse() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Output(LEDD), Resource::Output(LEDA)], Duration::from_secs(60));
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(30), Some(1)).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(30), Some(1), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(200));
     // Another pulse of the same output.
-    rx.pulse(g, LEDD, 0.6, Duration::from_secs(30), Some(2)).unwrap();
+    rx.pulse(g, LEDD, 0.6, Duration::from_secs(30), Some(2), DEFAULT_START_DEADLINE).unwrap();
     let ev = v.events(0);
     let c = only(&ev);
     assert_eq!((c.tag, c.reason), (1, CompletionReason::Replaced));
@@ -406,14 +406,14 @@ fn a_later_set_outputs_or_pulse_replaces_a_pulse() {
     v.run(Duration::from_secs(40));
     assert_eq!(v.be.w().r(Slot::M0).out(LEDD), 0.2, "no deadline survived");
     // A pulse over a plain set_outputs level, then level 0 stops it.
-    rx.pulse(g, LEDD, 0.9, Duration::from_secs(30), Some(3)).unwrap();
+    rx.pulse(g, LEDD, 0.9, Duration::from_secs(30), Some(3), DEFAULT_START_DEADLINE).unwrap();
     rx.set_outputs(g, &[lv(LEDD, 0.0)], None).unwrap();
     let ev = v.events(2);
     let c = only(&ev);
     assert_eq!((c.seq, c.tag, c.reason), (3, 3, CompletionReason::Stopped));
     assert_eq!(v.be.w().r(Slot::M0).out(LEDD), 0.0);
     // Other outputs are not affected.
-    rx.pulse(g, LEDD, 0.9, Duration::from_secs(30), Some(4)).unwrap();
+    rx.pulse(g, LEDD, 0.9, Duration::from_secs(30), Some(4), DEFAULT_START_DEADLINE).unwrap();
     rx.set_outputs(g, &[lv(LEDA, 0.5)], None).unwrap();
     assert!(v.events(3).events.is_empty());
     assert_eq!(rx.info().unwrap().pulses.len(), 1);
@@ -428,7 +428,7 @@ fn wait_events_returns_at_once_when_events_are_pending() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.pulse(g, LEDD, 0.3, ms(100), Some(1)).unwrap();
+    rx.pulse(g, LEDD, 0.3, ms(100), Some(1), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(300));
     // Frozen virtual time: if this blocked, the test would hang.
     let ev = rx.wait_events(0, Duration::from_secs(30)).unwrap();
@@ -442,7 +442,7 @@ fn wait_events_blocks_until_a_completion_arrives() {
     let v = V::new();
     let rx = v.rx();
     let g = v.lease(&*rx, &[Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.pulse(g, LEDD, 0.3, Duration::from_secs(5), Some(9)).unwrap();
+    rx.pulse(g, LEDD, 0.3, Duration::from_secs(5), Some(9), DEFAULT_START_DEADLINE).unwrap();
     let rx2 = rx.clone();
     let h = std::thread::spawn(move || rx2.wait_events(0, Duration::from_secs(30)));
     v.run(Duration::from_secs(4));
@@ -489,7 +489,7 @@ fn seq_is_continuous_and_the_buffer_truncates_at_1024() {
     for i in 0..n {
         // Each pulse replaces the previous one: one completion per call after
         // the first.
-        rx.pulse(g, LEDD, 0.1, Duration::from_secs(50), Some(i)).unwrap();
+        rx.pulse(g, LEDD, 0.1, Duration::from_secs(50), Some(i), DEFAULT_START_DEADLINE).unwrap();
     }
     // The buffer keeps 1024; an answer carries as many as fit one
     // message, the oldest first.
@@ -537,7 +537,7 @@ fn instance_id_is_stable_in_a_process_and_differs_between_hals() {
     let rx = v.rx();
     let a = rx.wait_events(0, Duration::ZERO).unwrap().instance_id;
     let g = v.lease(&*rx, &[Resource::Output(LEDD)], Duration::from_secs(60));
-    rx.pulse(g, LEDD, 0.3, ms(50), Some(1)).unwrap();
+    rx.pulse(g, LEDD, 0.3, ms(50), Some(1), DEFAULT_START_DEADLINE).unwrap();
     v.run(ms(200));
     let b = rx.wait_events(0, Duration::ZERO).unwrap().instance_id;
     assert_eq!(a, b);

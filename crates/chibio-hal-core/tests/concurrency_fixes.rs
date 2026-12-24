@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chibio_api::hal::{
     Controller, HalAdmin, HalError, OutputLevel, SlotContent, SpectrumRequest,
@@ -48,7 +48,7 @@ fn c4_set_outputs_whose_request_deadline_passed_in_the_queue_never_runs() {
         assert!(eventually(Duration::from_secs(3), || n_calls(&r, 0, |c| matches!(c, Call::ReadTemp(_))) > 0));
         let h = r.hal.handle(&id(ID0));
         let res = answer(|d| {
-            h.set_outputs_then(g.lease, vec![OutputLevel::new(Output::Stir, 0.5)], None, 0, Some(Instant::now() + ms(100)), d)
+            h.set_outputs_then(g.lease, vec![OutputLevel::new(Output::Stir, 0.5)], None, 0, Some(r.hal.deadline_in(ms(100))), d)
         });
         assert!(matches!(res, Ok(Err(HalError::Timeout { .. }))), "{res:?}");
         let _ = a.join().unwrap();
@@ -62,8 +62,8 @@ fn c4_set_outputs_whose_request_deadline_passed_in_the_queue_never_runs() {
     rx.set_outputs(g.lease, &[OutputLevel::new(Output::Stir, 0.5)], None).unwrap();
 }
 
-/// The in-process form of a timed action's start with its own deadline
-/// (`Reactor::run_pump_by`, the reactor's adapters with an in-process HAL):
+/// The in-process form of a timed action's start with its deadline
+/// (`Reactor::run_pump`, the reactor's adapters with an in-process HAL):
 /// checked when its turn on the executor comes, as over the command queue.
 #[test]
 fn a_pump_start_whose_deadline_passed_in_the_queue_never_runs() {
@@ -75,7 +75,7 @@ fn a_pump_start_whose_deadline_passed_in_the_queue_never_runs() {
     std::thread::scope(|s| {
         let a = s.spawn(|| rx.read_temperatures());
         assert!(eventually(Duration::from_secs(3), || n_calls(&r, 0, |c| matches!(c, Call::ReadTemp(_))) > 0));
-        let res = rx.run_pump_by(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, Instant::now() + ms(100));
+        let res = rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, ms(100));
         assert!(matches!(res, Err(HalError::Timeout { .. })), "{res:?}");
         let _ = a.join().unwrap();
     });
@@ -84,7 +84,7 @@ fn a_pump_start_whose_deadline_passed_in_the_queue_never_runs() {
     assert_eq!(pump, 0, "a start past its deadline ran the pump: {:?}", r.w().calls(Slot::M0));
     // In time, the same start runs.
     r.w().r(Slot::M0).slow = None;
-    rx.run_pump_by(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, Instant::now() + ms(5000)).unwrap();
+    rx.run_pump(g.lease, PumpId::P1, Direction::Forward, Duration::from_secs(5), None, ms(5000)).unwrap();
     assert!(n_calls(&r, 0, |c| matches!(c, Call::SetPump(PumpId::P1, _))) > 0);
 }
 
@@ -279,12 +279,12 @@ fn a_full_executor_queue_refuses_requests_with_a_deadline_but_not_switch_offs() 
     let (tx, rxq) = std::sync::mpsc::channel();
     for _ in 0..MAX_EXEC_QUEUE {
         let tx = tx.clone();
-        h.read_temperatures_then(Some(Instant::now() + ms(100)), Box::new(move |x| drop(tx.send(x))));
+        h.read_temperatures_then(Some(r.hal.deadline_in(ms(100))), Box::new(move |x| drop(tx.send(x))));
     }
     assert!(rxq.try_recv().is_err(), "all queued");
     // One more with a deadline: refused at once.
     let (tx1, rx1) = std::sync::mpsc::channel();
-    h.read_temperatures_then(Some(Instant::now() + ms(5000)), Box::new(move |x| drop(tx1.send(x))));
+    h.read_temperatures_then(Some(r.hal.deadline_in(ms(5000))), Box::new(move |x| drop(tx1.send(x))));
     let refused = rx1.try_recv().expect("answered at once");
     assert!(matches!(refused, Err(HalError::Unavailable { .. })), "{refused:?}");
     // A switch-off with a deadline and a request without one are queued.
@@ -294,7 +294,7 @@ fn a_full_executor_queue_refuses_requests_with_a_deadline_but_not_switch_offs() 
         vec![OutputLevel::new(Output::Stir, 0.0)],
         None,
         0,
-        Some(Instant::now() + ms(5000)),
+        Some(r.hal.deadline_in(ms(5000))),
         Box::new(move |x| drop(toff.send(x))),
     );
     let (tnd, rnd) = std::sync::mpsc::channel();
@@ -349,7 +349,7 @@ fn a_full_maintenance_queue_refuses_admin_requests() {
         let (t1, r1) = std::sync::mpsc::channel();
         r.hal.fault_clear_then(
             None,
-            Some(Instant::now() + ms(100)),
+            Some(r.hal.deadline_in(ms(100))),
             Box::new(move |x| {
                 let _ = t1.send(());
                 drop(tx.send(x));

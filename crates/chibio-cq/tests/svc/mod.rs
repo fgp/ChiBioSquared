@@ -660,10 +660,26 @@ impl Reactor for FakeReactor {
     fn set_outputs(&self, lease: LeaseId, levels: &[OutputLevel], ttl: Option<Duration>) -> HalResult<()> {
         self.beh.enter(format!("set_outputs {} {lease:?} {levels:?} {ttl:?}", self.id))
     }
-    fn run_pump(&self, lease: LeaseId, pump: PumpId, direction: Direction, duration: Duration, tag: Option<ActionTag>) -> HalResult<()> {
+    fn run_pump(
+        &self,
+        lease: LeaseId,
+        pump: PumpId,
+        direction: Direction,
+        duration: Duration,
+        tag: Option<ActionTag>,
+        _deadline: Duration,
+    ) -> HalResult<()> {
         self.beh.enter(format!("run_pump {} {lease:?} {pump:?} {direction:?} {duration:?} {tag:?}", self.id))
     }
-    fn pulse(&self, lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>) -> HalResult<()> {
+    fn pulse(
+        &self,
+        lease: LeaseId,
+        output: Output,
+        level: f64,
+        duration: Duration,
+        tag: Option<ActionTag>,
+        _deadline: Duration,
+    ) -> HalResult<()> {
         self.beh.enter(format!("pulse {} {lease:?} {output:?} {level:?} {duration:?} {tag:?}", self.id))
     }
     fn wait_events(&self, after_seq: u64, max_wait: Duration) -> HalResult<ActionEvents> {
