@@ -18,8 +18,9 @@
 //!   those faults on a helper thread.
 //!
 //! Every member runs several scripts at once, so every kind of reactor
-//! thread is busy: the std chemostat, `od` (uncalibrated: it measures) and
-//! the stirring monitor, a thermostat stand-in, a probe, a noisy writer of
+//! thread is busy: the std chemostat, `od` (uncalibrated: it measures), the
+//! turbidostat (it sets the chemostat's rates from the OD) and the stirring
+//! monitor, a thermostat stand-in, a probe, a noisy writer of
 //! history, the user's inputs and the spinner. After each step, once
 //! healed, and after each end, the data are checked against the design:
 //!
@@ -73,8 +74,9 @@
 //! it is switched on: `STRESS_TARGET`, at most 30 °C, and 10 °C, below the
 //! ambient temperature, on the slots in `STRESS_COLD_SLOTS`, default `M7`:
 //! no heating there), a copy of the std chemostat without its pumps (it
-//! stirs at 0.5 and emits the conditions `od`, the stirring monitor and the
-//! fluorescence measure on), the std `od` (uncalibrated: it measures), the
+//! stirs at 0.5, waits a pump's run time instead of running it, and emits
+//! the conditions `od`, the stirring monitor and the fluorescence measure
+//! on; the turbidostat only sets its rates), the std `od` (uncalibrated: it measures), the
 //! stirring monitor and the fluorescence, and the test's own. The HAL has
 //! no fault injection there: a hung thread is emulated with `strace`
 //! (`delay_enter` on every syscall of one thread of a reactor or of the
@@ -211,6 +213,7 @@ fn scripts() -> Vec<ScriptSpec> {
             spec("thermostat", "std/thermostat.rhai"),
             spec("chemostat", "test/chemostat.rhai"),
             spec("od", "std/od.rhai"),
+            spec("turbidostat", "std/turbidostat.rhai"),
             spec("stirring_monitor", "std/stirring_monitor.rhai"),
             spec("fluorescence", "std/fluorescence.rhai"),
             spec("probe", "test/probe.rhai"),
@@ -225,6 +228,7 @@ fn scripts() -> Vec<ScriptSpec> {
         spec("thermostat", "test/thermostat.rhai"),
         spec("chemostat", "std/chemostat.rhai"),
         spec("od", "std/od.rhai"),
+        spec("turbidostat", "std/turbidostat.rhai"),
         spec("stirring_monitor", "std/stirring_monitor.rhai"),
         spec("probe", "test/probe.rhai"),
         spec("noisy", "test/noisy.rhai"),
@@ -235,8 +239,8 @@ fn scripts() -> Vec<ScriptSpec> {
 }
 
 /// The scripts the test switches on, in the order their `needs` allow.
-const ACTIVE_SIM: [&str; 8] = ["thermostat", "chemostat", "od", "stirring_monitor", "probe", "noisy", "spin", "pulser"];
-const ACTIVE_REAL: [&str; 9] = ["thermostat", "chemostat", "od", "stirring_monitor", "fluorescence", "probe", "noisy", "spin", "pulser"];
+const ACTIVE_SIM: [&str; 9] = ["thermostat", "chemostat", "od", "turbidostat", "stirring_monitor", "probe", "noisy", "spin", "pulser"];
+const ACTIVE_REAL: [&str; 10] = ["thermostat", "chemostat", "od", "turbidostat", "stirring_monitor", "fluorescence", "probe", "noisy", "spin", "pulser"];
 
 fn active() -> &'static [&'static str] {
     if real_backend() { &ACTIVE_REAL } else { &ACTIVE_SIM }
@@ -258,11 +262,19 @@ fn chemostat_without_pumps(std: &str) -> String {
         r#"declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.9, min: 0.0, max: 1.0,"#,
         r#"declare_variable("stir_level", #{ direction: "input", defaultvalue: 0.5, min: 0.0, max: 0.5,"#,
     );
+    // The device test: no pumps; each pump's run is a timer of its length
+    // (the cycle and its phases stay the std ones).
     rep(
-        r#"    if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
-    if medium > 0.0 { pump_run("pump1", run_time(medium)); }"#,
-        "    stir();   // the device test: no pumps",
+        r#"pump_run("pump1", state.medium, #{ done: "medium_in" });"#,
+        r#"on(after(state.medium), "handle_medium_in");"#,
     );
+    rep(
+        r#"if state.waste > 0.0 { pump_run("pump2", state.waste, #{ done: "pumped_out" }); }"#,
+        r#"if state.waste > 0.0 { on(after(state.waste), "handle_pumped_out"); }"#,
+    );
+    let medium = r#"&& state.medium > 0.0 { pump_run("pump1", state.medium); }"#;
+    assert_eq!(s.matches(medium).count(), 2, "std/chemostat.rhai changed: {medium:?}");
+    s = s.replace(medium, "&& state.medium > 0.0 { }");
     assert!(!s.contains("pump_run"), "a pump left in the test chemostat");
     s
 }
