@@ -4,10 +4,19 @@
 // condition `chemostat.stirring`: other scripts may measure the stirred culture (they
 // hold it). Every cycle (`cycle` minutes) the stirrer stops, once nobody holds
 // `stirring` any more. Once the culture has settled, other scripts may measure (they
-// hold `chemostat.settled`). Then waste is pumped out, the
-// stirrer starts again, and medium is pumped in. When the pumps start, the script
-// emits the event `chemostat.pumping` (every cycle, also when it pumps nothing),
-// for scripts that run further pumps at the same time (`pump3_manual`, `pump4_manual`).
+// hold `chemostat.settled`). Then the culture is pumped, in three phases:
+//   1. before the waste pump: the script emits the condition
+//      `chemostat.settled_before_wastepump`; the waste pump waits until nobody
+//      holds it any more and pump 1 is done,
+//   2. with the waste pump: the event `chemostat.settled_while_wastepump` as
+//      pump 2 starts; when it is done the stirrer starts again,
+//   3. after the stirring restarted: the event `chemostat.stirring_after_wastepump`
+//      once the stirrer stirs steadily (with `chemostat.stirring`), at once
+//      without stirring.
+// All three come every cycle, also when nothing is pumped. `medium_timing` says in
+// which phase pump 1 (medium) runs: by default with the waste pump, as in legacy.
+// Scripts that run further pumps (`pump3_manual`, `pump4_manual`) start them at the
+// event of their phase; in phase 1 they hold the condition while their pump runs.
 // With `stir_idle` above 0 the stirrer does not stop but slows to that level
 // (too slow for a vortex), so the bar never has to start from rest.
 //
@@ -29,14 +38,20 @@ declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
+declare_variable("medium_timing", #{ direction: "input", defaultvalue: "settled_while_wastepump", choices: ["settled_before_wastepump", "settled_while_wastepump", "stirring_after_wastepump"],
+                           label: "Medium pump runs", group: "Pumps",
+                           description: "settled_before_wastepump: before the waste pump; settled_while_wastepump: together with it (as in legacy); stirring_after_wastepump: once the culture is stirred again after the waste pump" });
 declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
 declare_variable("cycle", #{ direction: "input", defaultvalue: 1, min: 1, max: 60, unit: "min", label: "Cycle time", group: "Cycle", description: "how often to measure and pump" });
 declare_condition("stirring");           // stirred steadily: measure now (the stirrer does not stop while held)
 declare_condition("settled");            // still: measure now
+declare_condition("settled_before_wastepump"); // phase 1: pump now; the waste pump waits for the release
+declare_event("settled_while_wastepump");   // phase 2: the waste pump starts (every cycle)
+declare_event("stirring_after_wastepump"); // phase 3: stirred steadily again after the waste pump (every cycle)
 declare_event("pumped_out");             // the waste pump is done (its `done` event)
-declare_event("pumping");                // the pumps start (every cycle)
+declare_event("medium_in");              // pump 1 is done, in phase 1 (its `done` event)
 
 const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cycle)
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
@@ -50,6 +65,13 @@ state.stop = false;                      // the cycle wants to stop the stirrer,
 state.steady = false;                    // `stirring` is still to be emitted (STEADY after the start)
 state.idle = 1000;                       // cycles since medium was last pumped
 state.drained = 0.0;                     // when the waste pump is done
+state.phase = "";                        // "before": phase 1 runs, the waste pump is still to come
+state.waste = 0.0;                       // s: the waste pump's run in this cycle
+state.medium = 0.0;                      // s: pump 1's run in this cycle
+state.timing = "settled_while_wastepump";             // `medium_timing` for this cycle
+state.medium_in = false;                 // pump 1's run in phase 1 is over
+state.medium_end = 0.0;                  // when pump 1's run in phase 1 ends
+state.after = false;                     // phase 3 is still to come in this cycle
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
@@ -57,6 +79,8 @@ on(released("stirring"), "handle_stirred");
 on(updated("chemostat.stir_override"), "handle_override");
 on(released("settled"), "handle_measured");
 on(event("chemostat.pumped_out"), "handle_pumped_out");
+on(released("settled_before_wastepump"), "handle_settled_before_wastepump");
+on(event("chemostat.medium_in"), "handle_medium_in");
 
 fn handle_tick(info) {
     state.minutes += 1;
@@ -73,6 +97,16 @@ fn handle_tick(info) {
         state.stop = false;
         stop();
         return;
+    }
+    if state.phase == "before" {
+        // Phase 1 is not over (or its release or pump 1's end was dropped): the cycle
+        // waits for the waste pump, so that the medium is always followed by it.
+        try_waste();
+        if state.phase == "before" {
+            // This tick dropped pump 1's `done` if it is still running: wait for its end.
+            if !state.medium_in && now() < state.medium_end { on(after(state.medium_end - now()), "handle_medium_in"); }
+            return;
+        }
     }
     if state.stop || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
@@ -102,6 +136,7 @@ fn stir_level_actual() {
 }
 
 fn stop() {
+    if state.after { phase_3(); }   // the stirrer did not get going: phase 3 now
     state.stirring = false;
     state.steady = false;
     hw.stir.level = chemostat.stir_idle;   // 0 unless an idle level is set
@@ -109,9 +144,9 @@ fn stop() {
 }
 fn handle_settled(info) { emit("settled"); }
 
-// Both pumps start together, and the stirrer once the waste pump is done. As in legacy,
-// the waste pump also runs in the 10 cycles after the last medium, and every fifth
-// cycle for longer, to keep its tubes clear.
+// The pumps of this cycle: phase 1 starts. As in legacy, the waste pump also runs in
+// the 10 cycles after the last medium, and every fifth cycle for longer, to keep its
+// tubes clear.
 fn handle_measured(info) {
     let medium = chemostat.pump1_rate;
     let least = 4.0 * medium + CLEAR * chemostat.flow / chemostat.cycle;   // as in legacy
@@ -127,10 +162,42 @@ fn handle_measured(info) {
         waste = max(waste, if state.cycles % 5 == 1 { FLUSH } else { run_time(least) });
     }
 
-    state.drained = now() + waste;
-    emit("pumping");
-    if waste > 0.0 { pump_run("pump2", waste, #{ done: "pumped_out" }); } else { stir(); }
-    if medium > 0.0 { pump_run("pump1", run_time(medium)); }
+    state.waste = waste;
+    state.medium = if medium > 0.0 { run_time(medium) } else { 0.0 };
+    state.timing = chemostat.medium_timing;
+    state.phase = "before";
+    state.drained = now() + 1.0e9;       // not before the waste pump has started
+    state.medium_in = false;
+    state.medium_end = now();
+    if state.timing == "settled_before_wastepump" && state.medium > 0.0 {
+        state.medium_end = now() + state.medium;
+        pump_run("pump1", state.medium, #{ done: "medium_in" });
+    }
+    emit("settled_before_wastepump");
+}
+
+fn handle_settled_before_wastepump(info) { try_waste(); }
+fn handle_medium_in(info) { state.medium_in = true; try_waste(); }
+
+// Phase 2 once nobody holds `settled_before_wastepump` and pump 1 is done. With the medium at the
+// same time the waste pump starts first: if it cannot be started, neither is pump 1.
+fn try_waste() {
+    if state.phase != "before" || is_held("settled_before_wastepump") { return; }
+    if !state.medium_in && now() < state.medium_end { return; }
+    state.phase = "";
+    state.drained = now() + state.waste;
+    state.after = true;
+    emit("settled_while_wastepump");
+    if state.waste > 0.0 { pump_run("pump2", state.waste, #{ done: "pumped_out" }); }
+    if state.timing == "settled_while_wastepump" && state.medium > 0.0 { pump_run("pump1", state.medium); }
+    if state.waste <= 0.0 { stir(); }
+}
+
+// Phase 3: the culture is stirred again (or will not be).
+fn phase_3() {
+    state.after = false;
+    emit("stirring_after_wastepump");
+    if state.timing == "stirring_after_wastepump" && state.medium > 0.0 { pump_run("pump1", state.medium); }
 }
 
 // How long (s) a pump runs per cycle to pump `rate` ml/min: at most all the time.
@@ -143,6 +210,7 @@ fn stir() {
     state.stirring = chemostat.stir_level > 0.0;
     hw.stir.level = stir_level_actual();
     if start { steady_later(); }         // `stirring` once it stirs steadily
+    if state.after && !state.steady { phase_3(); }   // no spin-up to wait for
 }
 
 fn steady_later() {
@@ -154,5 +222,6 @@ fn handle_steady(info) {
     if !state.steady { return; }         // a duplicate, or the stirrer stopped
     state.steady = false;
     if state.stirring { emit("stirring"); }
+    if state.after { phase_3(); }
 }
 

@@ -771,12 +771,13 @@ over at most 25 minutes rather than staying on.
 
 Once per cycle (by default every minute): the stirrer stops, 5 seconds later other controllers measure,
 then pump 1 (medium) and pump 2 (waste) start together. Stirring resumes when pump 2
-has finished. Pump 2 keeps running for a few seconds every cycle until 10 cycles after the last medium,
+has finished. *Medium pump runs* can change when pump 1 runs (see the table). Pump 2 keeps running for a few seconds every cycle until 10 cycles after the last medium,
 and every fifth cycle for 15 seconds, to keep its tubes clear.
 
 So nothing is measured while the culture is stirred (except by the stirring
 monitor, which measures the stirred culture on purpose), and no medium is pumped in while it is
-being measured or stirred. How this is ensured is in
+being measured or stirred (unless *Medium pump runs*, or *Runs* of pumps 3 and 4, is
+*stirring_after_wastepump*). How this is ensured is in
 [controlscripts.md](controlscripts.md), section 10.9.
 
 | Setting | Meaning |
@@ -784,15 +785,18 @@ being measured or stirred. How this is ensured is in
 | Stirring level | Default 0.9 (legacy: 0.5). |
 | Idle stirring level | Default 0: the stirrer stops while the culture settles and is pumped, as in legacy. Above 0 it slows to this level instead (too slow for a vortex), so the stir bar never has to start from rest, which is when bars tend to get stuck. |
 | Medium pump rate, waste pump rate | How much pumps 1 and 2 pump, in ml/min. Set them yourself for a chemostat; while the turbidostat is on, it sets them. If the waste pump rate is too low for the medium pump rate, the chemostat raises it (to 4 × the medium pump rate + 4.2 s of pumping per cycle), so that the waste pump keeps up. The rates are not limited, but keep the waste pump below about 45 s per cycle (180 ml/min with the default settings; the medium pump below 40 ml/min): above that it does not finish in time, the culture is not stirred, and with a cycle of a minute the OD is measured while it pumps. |
+| Medium pump runs | When pump 1 runs in each cycle. *settled_while_wastepump* (default, as in legacy): together with pump 2. *settled_before_wastepump*: first; pump 2 starts once it is done, so it may remove less of the fresh medium, but the vial holds one dose more for a while, and if pump 2 then fails, the medium stays in. *stirring_after_wastepump*: once the culture is stirred again after pump 2 (5 s after the stirrer starts), so the medium mixes in at once; the stirring monitor then measures while it runs. |
 | Cycle time | How often to measure and pump, in whole minutes (default 1). With a longer cycle the pumps run less often, and for longer. |
 | Flow rate when pumping | What a pump delivers while it runs (default 4 ml/s). To measure it, run a pump from the Manual tab for a known time into a measuring cylinder. |
 | Stirring override (Advanced) | Used by the stirring monitor to pulse the stirrer; −1 (off) otherwise. It has an effect only while the monitor measures. |
 
 **Pumps 3 and 4.** The controllers *Pump 3 (manual)* and *Pump 4 (manual)*
 (under *More controllers*; they need the chemostat) run their pump for a fixed
-time in every cycle, starting together with pumps 1 and 2. Their one setting,
-*On time per cycle*, is in seconds (0, the default: the pump stays off; at
-most 300). At the default flow of 4 ml/s, 1 s per one-minute cycle is about
+time in every cycle. *On time per cycle* is in seconds (0, the default: the pump stays off; at
+most 300). *Runs* has the same choices as the chemostat's *Medium pump runs*:
+together with pump 2 (default), before it (pump 2 then waits until all pumps
+that run before it are done), or once the culture is stirred again. Pumps that
+run in the same phase run at the same time. At the default flow of 4 ml/s, 1 s per one-minute cycle is about
 4 ml/min.
 
 ### 4.4 OD

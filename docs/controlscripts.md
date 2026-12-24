@@ -1571,7 +1571,7 @@ flowchart LR
 | `zigzag` | | `od`, `turbidostat` | `turbidostat.od_updated` |
 | `fluorescence` | | `chemostat` | `chemostat.settled` |
 | `stirring_monitor` (not standard) | | `chemostat`, `od` | `chemostat.stirring`, `chemostat.settled`, updates of `od.spread` |
-| `pump3_manual`, `pump4_manual` (not standard) | `pump3`, `pump4` | `chemostat` | `chemostat.pumping` |
+| `pump3_manual`, `pump4_manual` (not standard) | `pump3`, `pump4` | `chemostat` | `chemostat.settled_before_wastepump`, `chemostat.settled_while_wastepump`, `chemostat.stirring_after_wastepump` |
 
 A normal experiment: the user sets `thermostat.target`, fills the vial with
 medium, activates `thermostat`, `chemostat` and `od`, and presses `od`'s
@@ -1626,9 +1626,27 @@ Moves the liquid. 5 s after the stirrer started (again), when it stirs
 steadily, the script emits the condition `chemostat.stirring`; scripts that
 measure the stirred culture hold it, and the stirrer does not stop while it is
 held; a hold delays the stop by at most its length. Every `cycle` minutes the stirrer stops (once nobody holds `stirring`); 5 s later the script emits
-the condition `chemostat.settled`. When no script holds it any more, both
-pumps start: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
-for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. As they start, the script emits the event `chemostat.pumping` (every cycle, also when neither pump runs), for scripts that run pumps 3 and 4 at the same time (section 10.7b). When pump 2 is done, the stirrer starts. What is left of the previous minute, after a pause, is
+the condition `chemostat.settled`. When no script holds it any more, the
+culture is pumped: pump 1 (medium) runs for `pump1_rate` / `flow` seconds per minute of the cycle, pump 2 (waste)
+for `pump2_rate` / `flow`, each at most all the time, and at most 300 s. The pumping has three phases,
+each signalled in every cycle, also when no pump runs:
+
+1. **Before the waste pump**: the script emits the condition
+   `chemostat.settled_before_wastepump`. Pump 2 waits until nobody holds it any more and
+   pump 1, if it runs in this phase, is done.
+2. **With the waste pump**: as pump 2 starts, the event `chemostat.settled_while_wastepump`.
+   When pump 2 is done, the stirrer starts.
+3. **After the stirring restarted**: once the stirrer stirs steadily again (5 s
+   after its start, in the run that emits `chemostat.stirring`), the event
+   `chemostat.stirring_after_wastepump`. With a `stir_level` of 0, or if the stirrer
+   stops before it gets going, it comes at once.
+
+`medium_timing` says in which phase pump 1 runs (by default with pump 2, as in
+legacy); `pump3_manual` and `pump4_manual` have the same choice for pumps 3 and 4
+(section 10.7b). Pumps in the same phase run at the same time. With pump 1 in
+phase 2, pump 2 is started first in the same run, so pump 1 does not start if
+pump 2 cannot be started (section 5.3). While phase 1 is not over, the next cycle
+waits, so the medium is always followed by the waste pump. What is left of the previous minute, after a pause, is
 dropped (`clear_events`, section 3.7). While a script still holds the
 condition when the next cycle should begin, that begins a minute later.
 
@@ -1641,6 +1659,7 @@ condition when the next cycle should begin, that begins a minute later.
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
 | `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run **and somebody holds `stirring`**, it runs at this level instead of `stir_level`, at once; without a holder it is ignored, and the release of `stirring` returns to `stir_level`, so a value left behind cannot outlast the hold. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
 | `flow` | input | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it |
+| `medium_timing` | input, choices | `"settled_while_wastepump"` | when pump 1 runs: `"settled_before_wastepump"` (phase 1: pump 2 starts once it is done), `"settled_while_wastepump"` (phase 2, at the same time as pump 2, as in legacy), `"stirring_after_wastepump"` (phase 3: once the culture is stirred again after pump 2). Read when the cycle's pumping begins |
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after
 pump 1 last ran: every cycle it runs for at least 4 times as long as pump 1
@@ -1662,6 +1681,7 @@ script is off.
 | After the last medium pump 2 runs in all of the next 10 cycles (legacy: may skip the first one) | simpler |
 | The rates are in ml/min (legacy: the share of the time) | clearer |
 | A pump runs for its share of 60 s per minute (legacy: of 63 s, `cycleTime` × 1.05) | the period is the minute |
+| Pump 1 can also run before pump 2 or once the stirring restarted (`medium_timing`; legacy: always together, its "pump 1 after pump 2" is commented out, app.py:789-792) | the experimenter's choice, e.g. so that less fresh medium leaves through the waste tube; the default is legacy's |
 
 ### 10.4 `od`
 
@@ -1842,13 +1862,16 @@ another script the scatter is wrong.
 
 ### 10.7b `pump3_manual` and `pump4_manual`
 
-Run pump 3 (or 4) for a fixed time in every chemostat cycle, starting
-together with the chemostat's pumps (its event `chemostat.pumping`). Not in
-the standard set; each needs `chemostat` and owns its pump.
+Run pump 3 (or 4) for a fixed time in every chemostat cycle, in one of the
+phases of its pumping (section 10.3), like pump 1 with `medium_timing`. Not in
+the standard set; each needs `chemostat` and owns its pump. Before the waste
+pump, it holds `chemostat.settled_before_wastepump` while its pump runs (for at most
+`on_time` + 1 s), so pump 2 starts once it is done.
 
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `on_time` | input, recorded | 0 s | how long the pump runs per cycle, forward; 0: it stays off. At most 300 s (the HAL's limit for one run); longer than the cycle keeps it running |
+| `timing` | input, choices | `"settled_while_wastepump"` | the phase it runs in: `"settled_before_wastepump"` (`chemostat.settled_before_wastepump`), `"settled_while_wastepump"` (`chemostat.settled_while_wastepump`, as pump 2 starts), `"stirring_after_wastepump"` (`chemostat.stirring_after_wastepump`) |
 
 | Deviation from legacy | Reason |
 |---|---|
@@ -1936,7 +1959,9 @@ All of it rests on three things:
 | **The stirrer stops in every cycle** | A holder of `stirring` (the stirring monitor, up to 38 s) only delays the stop until its release or the end of its hold; the tick remembers the stop (`state.stop`) | `chemostat`: `handle_tick`, `handle_stirred` |
 | **An OD that was measured too slowly is not used** | When `od`'s hold runs out, the chemostat may already be stirring. `od` then ignores the result | `od`: `on(expired(..))`, `state.measuring` |
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
-| **The pumps don't run while the culture is stirred** | They start only in `handle_measured`, when the stirrer is off. It is switched on when pump 2 is done (`pumped_out`), and pump 1 is done by then, because it runs for less than a quarter of the time (at most for as long, if both run all the time) | `chemostat`: `handle_measured`, `handle_pumped_out` |
+| **The pumps don't run while the culture is stirred** (unless asked to) | Pump 2 starts only in phase 2, when the stirrer is off, and the stirrer is switched on when it is done (`pumped_out`). Pump 1 in phases 1 and 2 is done by then: in phase 1 before pump 2 starts, in phase 2 because it runs for less than a quarter of the time (at most for as long, if both run all the time). Pumps 1, 3 and 4 run in the stirred culture only with `"stirring_after_wastepump"` | `chemostat`: `handle_measured`, `try_waste`, `handle_pumped_out` |
+| **Medium before the waste pump is always followed by it** | Pump 2 starts when `settled_before_wastepump` is released and pump 1 is done. The tick checks that too, in case the release or pump 1's `done` was dropped, and the next cycle waits while phase 1 is not over. Holders of `settled_before_wastepump` hold it for at most their run + 1 s | `chemostat`: `try_waste`, `handle_tick`; `pump3_manual`, `pump4_manual`: `handle_settled_before_wastepump` |
+| **No pumping phase is lost** | Phase 3 comes once the stirrer stirs steadily; without stirring, or if the stirrer stops before that, at once | `chemostat`: `stir`, `handle_steady`, `stop` |
 | **More waste is removed than medium is added** | `pump2_rate` is raised to 4 × `pump1_rate` + 4.2 s of pumping per cycle if it is lower | `chemostat`: `handle_measured` |
 | **The turbidostat adds no medium without a new OD** | It sets both rates to 0 at every `settled`, and to something else only when `od.value` is updated. Without an OD they are still 0 when the chemostat pumps. The first OD after the turbidostat is switched on doesn't lead to pumping either, nor does one that is much higher than the last (noise; section 10.5) | `turbidostat`: `handle_settled`, `handle_regulate`, `regulate` |
 | **The pumps use the rates for the new OD** | `od.value` is written in the same run in which `od` releases `settled`, so the turbidostat hears of it only afterwards. It therefore holds `settled` itself until it has set the rates, after the zigzag has set the target for the OD | `turbidostat`: `hold` in `handle_settled`, `release` in `handle_regulate` |
@@ -1967,6 +1992,11 @@ Limits of this:
   pumps. A `pump1_rate` above about 40 ml/min raises it that far, as does the
   turbidostat's 5 ml if `flow` is set below 0.5 ml/s.
 * If pump 2 alone stops early or doesn't start, pump 1 still finishes its run, while the stirrer starts.
+  Before the waste pump (`"settled_before_wastepump"`) the medium is already in when pump 2
+  fails to start: the vial keeps it (the failure is an error in the log).
+* With a phase 1 longer than the cycle (long runs before the waste pump) the
+  cycles are longer; with `"stirring_after_wastepump"` a long run of pump 1 may still go
+  on at the next cycle's measurement, as pump 2 may with high rates.
 * `fluorescence`, unlike `od`, uses a result that comes too late. The log then has a warning about
   the expired hold.
 * After a crash of the reactor process the scripts continue from a checkpoint

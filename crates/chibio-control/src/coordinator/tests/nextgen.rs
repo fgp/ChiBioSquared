@@ -455,7 +455,7 @@ fn manual_pumps_run_their_time_per_cycle_with_the_chemostat() {
     for (name, v) in [("chemostat.pump1_rate", 4.8), ("chemostat.pump2_rate", 36.0), ("pump3_manual.on_time", 5.0), ("pump4_manual.on_time", 2.0)] {
         r.c.store().write(name, Value::Float(v), crate::store::Writer::Api).unwrap();
     }
-    // The first pumping after the change: pump 3 starts with pump 2.
+    // The first pumping after the change: pump 3 starts with pump 2 (by default).
     let (p2, p3) = (on(PumpId::P2), on(PumpId::P3));
     while on(PumpId::P2) == p2 {
         r.rig.run_for(1.0);
@@ -473,6 +473,193 @@ fn manual_pumps_run_their_time_per_cycle_with_the_chemostat() {
     r.rig.run_for(5.0 * 60.0);
     assert_eq!(on(PumpId::P3), p3, "pump 3 ran at 0 s");
     r.finish();
+}
+
+/// When the pumps of one cycle switched, from the stirrer's stop at its start.
+#[derive(Debug, Default, Clone)]
+struct Pumping {
+    /// Pumps 1 to 4: (on, off), in s from the stop.
+    pumps: [Option<(f64, f64)>; 4],
+    /// The stirrer's start.
+    stir: Option<f64>,
+}
+
+/// The chemostat with pumps 3 and 4: medium at 4.8 ml/min (1.2 s per cycle), waste at
+/// 36 ml/min (9 s; 15 s in a flush cycle), pump 3 for 5 s and pump 4 for 2 s, each
+/// in the phase given. The complete cycles of 6 minutes.
+fn pumpings(medium: &str, pump3: &str, pump4: &str) -> Vec<Pumping> {
+    let cycles = pumpings_with(medium, pump3, pump4, &[], 360.0);
+    assert!(cycles.len() >= 4, "{cycles:?}");
+    cycles
+}
+
+/// `pumpings`, with other settings on top, for `secs` seconds.
+fn pumpings_with(medium: &str, pump3: &str, pump4: &str, settings: &[(&str, Value)], secs: f64) -> Vec<Pumping> {
+    let r = Run::new(MANUAL_PUMPS, 0.5, 0.0);
+    let sim = &r.rig.sim;
+    for (name, v) in [
+        ("chemostat.pump1_rate", Value::Float(4.8)),
+        ("chemostat.pump2_rate", Value::Float(36.0)),
+        ("pump3_manual.on_time", Value::Float(5.0)),
+        ("pump4_manual.on_time", Value::Float(2.0)),
+        ("chemostat.medium_timing", Value::String(medium.into())),
+        ("pump3_manual.timing", Value::String(pump3.into())),
+        ("pump4_manual.timing", Value::String(pump4.into())),
+    ]
+    .into_iter()
+    .chain(settings.iter().cloned())
+    {
+        r.c.store().write(name, v, crate::store::Writer::Api).unwrap();
+    }
+    const DT: f64 = 0.05;
+    let mut cycles: Vec<(f64, Pumping)> = Vec::new();
+    let mut was = [false; 5];
+    let pumps = [PumpId::P1, PumpId::P2, PumpId::P3, PumpId::P4];
+    for i in 1..=(secs / DT) as usize {
+        r.rig.run_for(DT);
+        let t = i as f64 * DT;
+        let mut is = [false; 5];
+        for (k, p) in pumps.iter().enumerate() {
+            is[k] = sim.pump_drive(Slot::M0, *p).unwrap() == PumpDrive::Forward;
+        }
+        is[4] = sim.output_level(Slot::M0, Output::Stir).unwrap() > 0.0;
+        if was[4] && !is[4] {
+            cycles.push((t, Pumping::default()));
+        }
+        if let Some((t0, c)) = cycles.last_mut() {
+            for k in 0..4 {
+                if is[k] && !was[k] {
+                    assert!(c.pumps[k].is_none(), "pump {} started twice in a cycle: {cycles:?}", k + 1);
+                    c.pumps[k] = Some((t - *t0, f64::NAN));
+                }
+                if !is[k] && was[k] {
+                    if let Some(p) = c.pumps[k].as_mut() { p.1 = t - *t0; }
+                }
+            }
+            if is[4] && !was[4] {
+                c.stir = Some(t - *t0);
+            }
+        }
+        was = is;
+    }
+    r.finish();
+    // The last cycle may be incomplete.
+    cycles.pop();
+    let cycles: Vec<Pumping> = cycles.into_iter().map(|(_, c)| c).collect();
+    eprintln!("medium {medium}, pump 3 {pump3}, pump 4 {pump4}: {cycles:.2?}");
+    cycles
+}
+
+fn on_off(c: &Pumping, pump: usize) -> (f64, f64) {
+    let p = c.pumps[pump - 1].unwrap_or_else(|| panic!("pump {pump} did not run: {c:?}"));
+    assert!(!p.1.is_nan(), "pump {pump} did not stop: {c:?}");
+    p
+}
+
+/// Checks one cycle: the waste pump starts after the settling and the measurement,
+/// and the stirrer when it is done; pumps 1, 3 and 4 run for their times in their
+/// phases (`t`: ±0.3 s).
+fn check_pumping(c: &Pumping, phases: [&str; 3]) {
+    check_pumping_with(c, phases, [1.2, 5.0, 2.0]);
+}
+
+/// `check_pumping`, pumps 1, 3 and 4 running for `lengths` s.
+fn check_pumping_with(c: &Pumping, phases: [&str; 3], lengths: [f64; 3]) {
+    let t = |a: f64, b: f64| (a - b).abs() < 0.3;
+    let (w_on, w_off) = on_off(c, 2);
+    let stir = c.stir.expect("the stirrer did not start");
+    assert!(t(stir, w_off), "the stirrer did not start with the end of the waste pump: {c:?}");
+    let mut before_end: f64 = 0.0;
+    let mut start: f64 = f64::INFINITY;
+    for (k, pump) in [1, 3, 4].into_iter().enumerate() {
+        let (on, off) = on_off(c, pump);
+        assert!(t(off - on, lengths[k]), "pump {pump} ran for {} s: {c:?}", off - on);
+        match phases[k] {
+            "settled_before_wastepump" => {
+                before_end = before_end.max(off);
+                start = start.min(on);
+                assert!(on < w_on - lengths[k] + 0.3, "pump {pump} was not done before the waste pump: {c:?}");
+            }
+            "settled_while_wastepump" => assert!(t(on, w_on), "pump {pump} did not start with the waste pump: {c:?}"),
+            "stirring_after_wastepump" => assert!(t(on, stir + 5.0), "pump {pump} did not start 5 s into the stirring: {c:?}"),
+            p => panic!("{p}"),
+        }
+    }
+    if before_end > 0.0 {
+        assert!(t(w_on, before_end), "the waste pump did not start when phase 1 was over: {c:?}");
+        // The pumps of phase 1 start together, where the waste pump would start.
+        for (k, pump) in [1, 3, 4].into_iter().enumerate() {
+            if phases[k] == "settled_before_wastepump" { assert!(t(on_off(c, pump).0, start), "{c:?}"); }
+        }
+    } else {
+        start = w_on;
+    }
+    // Settling (5 s) and nothing measuring: phase 1 begins about 5 s after the stop.
+    assert!((5.0..6.0).contains(&start), "the pumping began {start} s after the stop: {c:?}");
+}
+
+/// The default: pumps 1, 3 and 4 run together with the waste pump, as in legacy, and
+/// the stirrer starts when the waste pump is done.
+#[test]
+fn chemostat_pumps_medium_with_the_waste_pump() {
+    for c in pumpings("settled_while_wastepump", "settled_while_wastepump", "settled_while_wastepump") {
+        check_pumping(&c, ["settled_while_wastepump"; 3]);
+    }
+}
+
+/// Pumps 1, 3 and 4 run first; the waste pump starts when the longest (pump 3) is done.
+#[test]
+fn chemostat_pumps_medium_before_the_waste_pump() {
+    for c in pumpings("settled_before_wastepump", "settled_before_wastepump", "settled_before_wastepump") {
+        check_pumping(&c, ["settled_before_wastepump"; 3]);
+    }
+}
+
+/// The waste pump runs, the stirrer starts, and 5 s later (stirring steadily) pumps 1,
+/// 3 and 4.
+#[test]
+fn chemostat_pumps_medium_after_the_stirring_restarted() {
+    for c in pumpings("stirring_after_wastepump", "stirring_after_wastepump", "stirring_after_wastepump") {
+        check_pumping(&c, ["stirring_after_wastepump"; 3]);
+    }
+}
+
+/// Each pump in its own phase; also with only pump 1 before the waste pump.
+#[test]
+fn chemostat_pumps_each_in_its_phase() {
+    for phases in [["settled_before_wastepump", "settled_while_wastepump", "stirring_after_wastepump"], ["stirring_after_wastepump", "settled_before_wastepump", "settled_while_wastepump"], ["settled_before_wastepump", "stirring_after_wastepump", "stirring_after_wastepump"]] {
+        for c in pumpings(phases[0], phases[1], phases[2]) {
+            check_pumping(&c, phases);
+        }
+    }
+}
+
+/// Runs before the waste pump that go on past the minute's tick (cycle 6 min): the tick
+/// drops pump 1's `done`, but the waste pump still starts when the medium is in, not
+/// at the next tick, and the cycle waits for it. Medium 57 s, pumps 3 and 4 5 and 2 s;
+/// the waste pump 232 s.
+///
+/// (The waste pump's `done` is dropped by a tick as well, so the stirrer starts only at
+/// the next tick, 300 s after the stop: as before, see docs/controlscripts.md 10.9.)
+#[test]
+fn chemostat_pumps_long_runs_before_the_waste_pump() {
+    let settings = [
+        ("chemostat.cycle", Value::Int(6)),
+        ("chemostat.pump1_rate", Value::Float(57.0 * 4.0 / 6.0)),
+        ("chemostat.pump2_rate", Value::Float((4.0 * 57.0 + 4.2) * 4.0 / 6.0)),
+    ];
+    let b = "settled_before_wastepump";
+    let cycles = pumpings_with(b, b, b, &settings, 3.0 * 360.0 + 30.0);
+    assert!(cycles.len() >= 2, "{cycles:?}");
+    let t = |a: f64, b: f64| (a - b).abs() < 0.3;
+    for c in cycles {
+        let [p1, p2, p3, p4] = [1, 2, 3, 4].map(|p| on_off(&c, p));
+        assert!(t(p1.0, 5.0) && t(p1.1, 62.0), "{c:?}");
+        assert!(t(p3.0, 5.0) && t(p3.1, 10.0), "{c:?}");
+        assert!(t(p4.0, 5.0) && t(p4.1, 7.0), "{c:?}");
+        assert!(t(p2.0, 62.0) && t(p2.1 - p2.0, 232.2), "the waste pump: {c:?}");
+        assert!(t(c.stir.unwrap(), 300.0), "{c:?}");
+    }
 }
 
 /// A waste pump rate too low for the medium pump rate is raised, with one warning.
