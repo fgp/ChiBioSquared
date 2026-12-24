@@ -105,18 +105,19 @@ fn rig() -> Rig {
 }
 
 /// A start the HAL makes in time, but whose answer arrives well after
-/// the start's deadline (here the HAL takes 1.5 s to start the pump, the
-/// deadline is 0.5 s away): the script is told that it started, not
+/// the start's deadline (here the HAL takes 4 s to start the pump, the
+/// deadline is 2 s away, room for the connection and the lease's
+/// acquire on a slow machine): the script is told that it started, not
 /// `Timeout`. The deadline is the HAL's alone; a sent start is waited for
 /// (review 3, B3).
 #[test]
 fn a_late_answer_to_a_start_made_in_time_is_success() {
     let r = rig();
-    r.mock.set_pump_delay(Duration::from_millis(1500));
+    r.mock.set_pump_delay(Duration::from_millis(4000));
     let o = Owner::Script("a".into());
     r.store.claim(&["pump1"], &o).unwrap();
     let t0 = Instant::now();
-    let deadline = SystemClock.now() + Duration::from_millis(500);
+    let deadline = SystemClock.now() + Duration::from_millis(2000);
     let ad = r.ad.clone();
     let res = std::thread::spawn(move || {
         ad.start_action(&o, &TimedAction::Pump { pump: PumpId::P1, direction: Direction::Forward }, 5 * SEC, None, deadline)
@@ -124,6 +125,6 @@ fn a_late_answer_to_a_start_made_in_time_is_success() {
     .join()
     .unwrap();
     assert!(res.is_ok(), "{res:?}");
-    assert!(t0.elapsed() >= Duration::from_millis(1500), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() >= Duration::from_millis(4000), "{:?}", t0.elapsed());
     assert!(r.mock.calls().iter().any(|c| matches!(c, Call::RunPump { pump: PumpId::P1, .. })), "{:?}", r.mock.calls());
 }
