@@ -1,6 +1,7 @@
 //! The adapters' HAL calls as split calls (docs/datasink.md 3): the
 //! adapters thread starts a call and goes on; the reply comes back later,
-//! when the HAL connection is readable or the call's deadline passed.
+//! when the HAL connection is readable or the call's deadline passed (a
+//! timed action's start: when the HAL answers, however late).
 //!
 //! [`HalOps`] is the interface the step uses; [`SyncHalOps`] makes each
 //! call at once over a blocking [`Reactor`] (tests, an in-process HAL), so
@@ -27,9 +28,13 @@ pub enum Op {
     Release { lease: LeaseId },
     SetOutputs { lease: LeaseId, levels: Vec<OutputLevel>, ttl: Option<Duration> },
     /// `deadline`: the time left until the start's absolute deadline (a
-    /// script's timed action, `ACTION_START_DEADLINE`), as the call's
-    /// deadline instead of the method's default (the call goes out at
-    /// once: the same instant). `None`: the default.
+    /// script's timed action, `ACTION_START_DEADLINE`; the call goes out
+    /// at once: the same instant), as the HAL request's deadline instead
+    /// of the method's default. The HAL refuses the start once it has
+    /// passed (`Timeout`: not started); the call itself waits for the
+    /// HAL's answer, however late, or the connection's end: the deadline
+    /// is the HAL's alone, so a late answer is never taken for "not
+    /// started". `None`: the method's default deadline, as any call.
     RunPump { lease: LeaseId, pump: PumpId, direction: Direction, duration: Duration, tag: Option<ActionTag>, deadline: Option<Duration> },
     Pulse { lease: LeaseId, output: Output, level: f64, duration: Duration, tag: Option<ActionTag>, deadline: Option<Duration> },
 }
@@ -53,7 +58,8 @@ pub trait HalOps: Send {
     /// that could not be sent completes at once, with its error.
     fn start(&mut self, op: Op) -> u64;
     /// The calls that completed since the last call, each once: with the
-    /// HAL's answer, or `Timeout` once the deadline passed without one.
+    /// HAL's answer, or `Timeout` once the deadline passed without one (not
+    /// for a timed action's start with its own deadline: see [`Op::RunPump`]).
     fn collect(&mut self) -> Vec<(u64, HalResult<Done>)>;
     /// The connection whose readability means a reply may be there
     /// (`None`: nothing to wait for).
@@ -77,22 +83,23 @@ impl SyncHalOps {
     }
 }
 
-/// Makes `op` on `r` (blocking). A timed action whose deadline has passed
-/// is not made (`Timeout`).
+/// Makes `op` on `r` (blocking). A timed action's start with its own
+/// deadline goes to the HAL with it ([`Reactor::run_pump_by`],
+/// [`Reactor::pulse_by`]): the HAL refuses it if late.
 pub fn call_blocking(r: &dyn Reactor, op: Op) -> HalResult<Done> {
     let unit = |x: HalResult<()>| x.map(|()| Done::Unit);
-    if let Op::RunPump { deadline: Some(d), .. } | Op::Pulse { deadline: Some(d), .. } = &op {
-        if d.is_zero() {
-            return Err(HalError::Timeout { message: "the action's start deadline passed".into() });
-        }
-    }
+    let by = |d: Duration| Instant::now() + d;
     match op {
         Op::Acquire { holder, resources, duration } => r.acquire(&holder, &resources, duration).map(Done::Grant),
         Op::Renew { lease, duration } => r.renew(lease, duration).map(Done::Grant),
         Op::Release { lease } => unit(r.release(lease)),
         Op::SetOutputs { lease, levels, ttl } => unit(r.set_outputs(lease, &levels, ttl)),
-        Op::RunPump { lease, pump, direction, duration, tag, .. } => unit(r.run_pump(lease, pump, direction, duration, tag)),
-        Op::Pulse { lease, output, level, duration, tag, .. } => unit(r.pulse(lease, output, level, duration, tag)),
+        Op::RunPump { lease, pump, direction, duration, tag, deadline: Some(d) } => {
+            unit(r.run_pump_by(lease, pump, direction, duration, tag, by(d)))
+        }
+        Op::RunPump { lease, pump, direction, duration, tag, deadline: None } => unit(r.run_pump(lease, pump, direction, duration, tag)),
+        Op::Pulse { lease, output, level, duration, tag, deadline: Some(d) } => unit(r.pulse_by(lease, output, level, duration, tag, by(d))),
+        Op::Pulse { lease, output, level, duration, tag, deadline: None } => unit(r.pulse(lease, output, level, duration, tag)),
     }
 }
 
@@ -162,8 +169,17 @@ impl CqHalOps {
 
     /// Sends `req` of method `id`/`method` with the deadline the blocking
     /// call would have (`deadline`, from the method's group and the
-    /// client's overrides).
-    fn send<Req: serde::Serialize>(&mut self, id: u16, method: &'static str, req: &Req, deadline: Duration) -> Result<u64, HalError> {
+    /// client's overrides) or a timed action's own. `awaiting`: no
+    /// timeout of our own, the call ends with the HAL's answer or the
+    /// connection's end ([`Op::RunPump`]).
+    fn send<Req: serde::Serialize>(
+        &mut self,
+        id: u16,
+        method: &'static str,
+        req: &Req,
+        deadline: Duration,
+        awaiting: bool,
+    ) -> Result<u64, HalError> {
         if let Some((until, e)) = &self.refuse {
             if Instant::now() < *until {
                 return Err(e.clone());
@@ -171,7 +187,13 @@ impl CqHalOps {
             self.refuse = None;
         }
         let body = codec::encode(req).map_err(|e| HalError::Internal { message: format!("{method}: codec: {e}") })?;
-        match self.client.client().cq().start(id, &body, MonoNs::after(deadline)) {
+        let cq = self.client.client().cq();
+        let sent = if awaiting {
+            cq.start_awaiting(id, &body, MonoNs::after(deadline))
+        } else {
+            cq.start(id, &body, MonoNs::after(deadline))
+        };
+        match sent {
             Ok(n) => Ok(n),
             Err(e) => {
                 let e = decode_reply::<(), HalError>(method, Err(e)).map_err(CqCallError::into_domain).unwrap_err();
@@ -199,32 +221,34 @@ impl HalOps for CqHalOps {
             Op::Acquire { holder, resources, duration } => {
                 let r = wire::acquire::Request { device: dev, holder, resources, duration };
                 let d = deadline!(self.client, acquire, &r);
-                (self.send(wire::acquire::ID, wire::acquire::NAME, &r, d), wire::acquire::NAME, true, None)
+                (self.send(wire::acquire::ID, wire::acquire::NAME, &r, d, false), wire::acquire::NAME, true, None)
             }
             Op::Renew { lease, duration } => {
                 let r = wire::renew::Request { device: dev, lease, duration };
                 let d = deadline!(self.client, renew, &r);
-                (self.send(wire::renew::ID, wire::renew::NAME, &r, d), wire::renew::NAME, true, None)
+                (self.send(wire::renew::ID, wire::renew::NAME, &r, d, false), wire::renew::NAME, true, None)
             }
             Op::Release { lease } => {
                 let r = wire::release::Request { device: dev, lease };
                 let d = deadline!(self.client, release, &r);
-                (self.send(wire::release::ID, wire::release::NAME, &r, d), wire::release::NAME, false, Some(lease))
+                (self.send(wire::release::ID, wire::release::NAME, &r, d, false), wire::release::NAME, false, Some(lease))
             }
             Op::SetOutputs { lease, levels, ttl } => {
                 let r = wire::set_outputs::Request { device: dev, lease, levels, ttl, seq: seq(&self.client, lease) };
                 let d = deadline!(self.client, set_outputs, &r);
-                (self.send(wire::set_outputs::ID, wire::set_outputs::NAME, &r, d), wire::set_outputs::NAME, false, None)
+                (self.send(wire::set_outputs::ID, wire::set_outputs::NAME, &r, d, false), wire::set_outputs::NAME, false, None)
             }
             Op::RunPump { lease, pump, direction, duration, tag, deadline } => {
                 let r = wire::run_pump::Request { device: dev, lease, pump, direction, duration, tag, seq: seq(&self.client, lease) };
                 let d = deadline.unwrap_or_else(|| deadline!(self.client, run_pump, &r));
-                (self.send(wire::run_pump::ID, wire::run_pump::NAME, &r, d), wire::run_pump::NAME, false, None)
+                let sent = self.send(wire::run_pump::ID, wire::run_pump::NAME, &r, d, deadline.is_some());
+                (sent, wire::run_pump::NAME, false, None)
             }
             Op::Pulse { lease, output, level, duration, tag, deadline } => {
                 let r = wire::pulse::Request { device: dev, lease, output, level, duration, tag, seq: seq(&self.client, lease) };
                 let d = deadline.unwrap_or_else(|| deadline!(self.client, pulse, &r));
-                (self.send(wire::pulse::ID, wire::pulse::NAME, &r, d), wire::pulse::NAME, false, None)
+                let sent = self.send(wire::pulse::ID, wire::pulse::NAME, &r, d, deadline.is_some());
+                (sent, wire::pulse::NAME, false, None)
             }
         };
         match sent {

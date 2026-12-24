@@ -526,12 +526,19 @@ a second RPC.
   `ActionCompletion` (section 2.8). A tag with `duration = 0` is accepted
   and ignored.
 * **Never repeated.** The HAL never re-issues an action, and a request
-  whose deadline passed before it started is not executed, so a dose cannot
-  be applied twice by the HAL. The reactor's adapters send a script's
-  action with the start's own deadline (10 s from the script's request,
-  design.md 6.5) instead of the default, and do not send it at all once
-  that has passed: a script told that the start failed never gets it
-  started later.
+  whose deadline passed before it started is not executed (`Timeout`), so
+  a dose cannot be applied twice by the HAL. The reactor's adapters send
+  a script's action with the start's own deadline (10 s from the script's
+  request, design.md 6.5) instead of the default, and the HAL is the only
+  one to enforce it: the adapters send the request even if it is late
+  (the HAL refuses it) and wait for the HAL's answer, however late,
+  rather than time the call out themselves. So a `Timeout` always means
+  the action was not started, and an action started in time is reported
+  as started; only a connection lost while the request is out
+  (`Unavailable`) leaves the outcome unknown. In-process callers pass the
+  deadline with `run_pump_by` / `pulse_by` (the core checks it when the
+  start's turn on the executor comes, as for a request over the command
+  queue).
 
 ### 2.8 Events and `wait_events`
 

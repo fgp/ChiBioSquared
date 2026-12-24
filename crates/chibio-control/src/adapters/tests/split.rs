@@ -394,27 +394,28 @@ fn pump_run(t: &T, deadline: MonoTime) -> std::thread::JoinHandle<HalResult<()>>
 }
 
 /// A request whose deadline passes while it waits (here for the acquire of
-/// its lease) is not sent: the script gets `Timeout` at about the
-/// deadline, and a late grant starts nothing (review 2, finding 5).
+/// its lease) is still sent once the lease is there, with no time left:
+/// the HAL refuses it (`Timeout`), and that is the script's answer. The
+/// adapters do not check the deadline themselves (review 3, B3).
 #[test]
-fn a_timed_action_late_for_its_deadline_is_not_sent() {
+fn a_timed_action_late_for_its_deadline_is_sent_and_the_hal_refuses_it() {
     let t = threaded();
-    let t0 = std::time::Instant::now();
     let h = pump_run(&t, in_secs(0.3));
     let acq = started(&t.ops, |op| matches!(op, Op::Acquire { .. }));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!h.is_finished(), "waits for the lease, then for the HAL");
+    t.ops.grant(acq, 1);
+    let run = started(&t.ops, |op| matches!(op, Op::RunPump { deadline: Some(d), .. } if d.is_zero()));
+    assert!(!h.is_finished(), "waits for the HAL's answer");
+    t.ops.reply(run, Err(timeout()));
     let r = h.join().unwrap();
     assert!(matches!(r, Err(HalError::Timeout { .. })), "{r:?}");
-    let took = t0.elapsed();
-    assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(1500), "{took:?}");
-    t.ops.grant(acq, 1);
-    std::thread::sleep(Duration::from_millis(300));
-    let calls = t.ops.take();
-    assert!(!calls.iter().any(|(_, op)| matches!(op, Op::RunPump { .. })), "{calls:?}");
 }
 
 /// The HAL call carries the request's own deadline (the time left until
 /// it), and the script waits for the call's end without a timeout of its
-/// own: here the `Timeout` that a HAL or cq answers at that deadline.
+/// own, past the deadline too: here the `Timeout` that the HAL answers
+/// for a start it refused.
 #[test]
 fn a_timed_action_goes_to_the_hal_with_its_deadline() {
     let t = threaded();
@@ -443,8 +444,8 @@ fn a_timed_action_goes_to_the_hal_with_its_deadline() {
     let d = d.expect("the request's deadline");
     let left = Duration::from_secs(2).saturating_sub(t0.elapsed());
     assert!(d <= Duration::from_secs(2) && d + Duration::from_millis(100) >= left, "{d:?}, {left:?} left");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!h.is_finished(), "waits for the call's end");
+    std::thread::sleep(Duration::from_millis(2500).saturating_sub(t0.elapsed()));
+    assert!(!h.is_finished(), "waits for the call's end, past the deadline");
     t.ops.reply(run, Err(HalError::Timeout { message: "past its deadline".into() }));
     let r = h.join().unwrap();
     assert!(matches!(r, Err(HalError::Timeout { .. })), "{r:?}");

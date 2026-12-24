@@ -1718,8 +1718,8 @@ fn start_actions(env: &Env, slot: &Slot, all: &[Arc<Slot>], actions: Vec<chibio_
     super::progress_now();
     let script = &slot.info.name;
     let mut failed: Option<String> = None;
-    // One deadline for the run's requests: every start fits in it (each
-    // waits for its answer without a timeout of its own).
+    // One deadline for the run's requests: the HAL starts none after it
+    // (each waits for the HAL's answer without a timeout of its own).
     let deadline = env.clock.now() + crate::adapters::ACTION_START_DEADLINE;
     for a in actions {
         let what = if matches!(a.action, chibio_api::hal::TimedAction::Pump { .. }) { "pump_run" } else { "pulse" };
@@ -1975,8 +1975,10 @@ fn run_handler(
     });
     let ok = res.is_ok();
     if ok && !effects.actions.is_empty() {
-        // Starting them counts like the run (`Limits::stall`): their
-        // deadline (`ACTION_START_DEADLINE`) bounds the wait.
+        // Starting them counts like the run (`Limits::stall`): the HAL
+        // answers in time or refuses a start past its deadline
+        // (`ACTION_START_DEADLINE`); a HAL that answers nothing is the
+        // stall rule's.
         slot.set_phase(Phase::Busy(env.clock.now()), monitor);
         start_actions(env, slot, all, effects.actions);
         slot.set_phase(Phase::Busy(env.clock.now()), monitor);

@@ -880,10 +880,16 @@ whole reactor process dies in the meantime. This is what replaces
   fight the action. It stays 0 while the action runs.
 * The action starts **when the run returns** (section 3.4), in call order.
   A failed run starts nothing. The run's actions must start within 10 s
-  of the run's end (`ACTION_START_DEADLINE`, for all of them together): a
-  start that cannot be made by then (a bus held by a long measurement, a
-  HAL that does not answer) is not made, and fails with `Timeout`; it is
-  never made later. If an action fails to start (the HAL rejects it, or
+  of the run's end (`ACTION_START_DEADLINE`, for all of them together):
+  the HAL does not start one whose deadline passed before its turn came
+  (a bus held by a long measurement) and answers `Timeout`; it is never
+  made later. A `Timeout` therefore always means the action did not run;
+  an action the HAL started in time counts as started, even if its answer
+  comes after the deadline. The script waits for the HAL's answer; if the
+  connection to the HAL is lost meanwhile, the start fails as
+  `Unavailable` and may have been made. A HAL that does not answer at all
+  leaves the run waiting until it is found wedged (section 7) and the
+  process restarts. If an action fails to start (the HAL rejects it, or
   its deadline passed), the later actions of the same run are not started either:
   each is an error in the script's log, and its `done` event occurs at once.
   So a script that starts the waste pump before the medium pump pumps no

@@ -324,12 +324,14 @@ fn a_pump_runs_until_it_is_stopped() {
     );
 }
 
-/// A timed action's deadline is checked against the time when it is
-/// served, not the step's start: here the first of two actions served in
-/// one step takes 2 s (a slow bus), and the second, due within 1 s of the
-/// step's start, is late by then: not sent, `Timeout` (review 3, B4).
+/// A timed action's deadline goes to the HAL as the time left when the
+/// call is sent, not at the step's start: here the first of two actions
+/// served in one step takes 2 s (a slow bus), and the second, due within
+/// 1 s of the step's start, is late by then: sent all the same, the HAL
+/// refuses it, `Timeout` (review 3, B3, B4: the deadline is the HAL's
+/// alone).
 #[test]
-fn a_timed_action_late_after_the_steps_earlier_calls_is_not_sent() {
+fn a_timed_action_late_after_the_steps_earlier_calls_is_refused_by_the_hal() {
     use chibio_api::hal::TimedAction;
     let h = harness();
     let o = h.script("a", &["pump1", "pump2"]);
@@ -355,6 +357,7 @@ fn a_timed_action_late_after_the_steps_earlier_calls_is_not_sent() {
     let r2 = r2.take();
     assert!(matches!(r2, Some(Err(HalError::Timeout { .. }))), "{r2:?}");
     assert_eq!(pumps(&calls).iter().filter(|p| p.2 == 5.0).map(|p| p.0).collect::<Vec<_>>(), vec![PumpId::P1], "{calls:?}");
+    assert_eq!(h.reactor.late_starts(), vec![Resource::Pump(PumpId::P2)], "sent, refused by the HAL");
 }
 
 #[test]
@@ -881,6 +884,7 @@ fn an_expired_manual_session_is_not_kept_alive_without_a_reaper() {
 }
 
 mod conc;
+mod cq;
 mod split;
 
 #[test]

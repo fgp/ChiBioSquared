@@ -251,11 +251,12 @@ fn a_timed_action_that_fails_to_start_stops_the_later_ones_of_its_run() {
     assert!(logs.iter().any(|m| m.contains("pump_run on pump1: not started, because pump2 failed to start")), "{logs:?}");
 }
 
-/// The wait for the start of a run's timed actions has a deadline
-/// (`ACTION_START_DEADLINE`, 10 s, review 2 finding 5) and no exemption
-/// from the stall rule any more: a start that takes a few seconds (a slow
-/// bus) is fine, a HAL call that hangs past the stall limit (it would have
-/// to ignore its deadline) wedges the script like any other wait.
+/// The wait for the start of a run's timed actions has no exemption from
+/// the stall rule (review 2 finding 5): a start that takes a few seconds
+/// (a slow bus) is fine, a HAL call that hangs past the stall limit (the
+/// HAL refuses a start past its deadline, `ACTION_START_DEADLINE`, but
+/// this one does not answer at all) wedges the script like any other
+/// wait.
 #[test]
 fn a_run_waiting_for_the_hal_is_judged_by_the_stall_rule() {
     const SCRIPT: &str = r#"own(["pump2"]); declare_event("waste"); on(lifecycle("started"), "kickoff"); fn kickoff(info) { on(after(1.0), "start"); } on(event("c.waste"), "waste");

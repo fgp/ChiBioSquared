@@ -28,14 +28,15 @@
 //! reply. A reply about a lease no longer held changes nothing; one to a
 //! call that a newer belief overtook (`State::out_gen`) does not overwrite
 //! it. A call without a reply times out at its deadline (the blocking
-//! call's, docs/hal.md 2.9) and counts as an unknown outcome.
+//! call's, docs/hal.md 2.9) and counts as an unknown outcome; not a timed
+//! action's start, which waits for the HAL's answer (below).
 //!
 //! Script threads do not call the HAL through the adapters:
 //! [`start_action`](RawAdapters::start_action) and
 //! [`apply_now`](RawAdapters::apply_now) ask the adapters thread and wait
-//! for its answer: a timed action's start until it is answered (its
-//! deadline, [`ACTION_START_DEADLINE`], bounds every path to the answer),
-//! `apply_now` at most [`REPLY_WAIT`].
+//! for its answer: a timed action's start until it is answered (the HAL
+//! refuses it after its deadline, [`ACTION_START_DEADLINE`]; a hung HAL
+//! is the stall rule's), `apply_now` at most [`REPLY_WAIT`].
 //!
 //! # Locks
 //! `st` (the believed state) is the *step lock*: `step`, `shutdown` and
@@ -385,8 +386,8 @@ struct ActionReq {
     reply: Arc<Reply<HalResult<()>>>,
     /// The acquire it waits for (its lease was not there yet).
     wait_for: Option<u64>,
-    /// The start's absolute deadline: not sent after it (answered with
-    /// `Timeout`), and the HAL call's deadline.
+    /// The start's absolute deadline: the HAL call's (the HAL refuses the
+    /// start after it).
     deadline: MonoTime,
 }
 
@@ -452,12 +453,11 @@ fn bump<K: std::hash::Hash + Eq>(m: &mut HashMap<K, u64>, k: K) {
 pub const REPLY_WAIT: Duration = Duration::from_secs(35);
 
 /// The default deadline of a timed action's start
-/// ([`RawAdapters::start_action`]), from the script's request: everything
-/// for the start (the acquire of a missing lease, the HAL call) fits in
-/// it; a request still waiting at its deadline is not sent, and the HAL
-/// call carries the same deadline (the HAL drops it if late). The HAL
-/// answers in milliseconds; an OD measurement of many samples can hold
-/// the bus for seconds.
+/// ([`RawAdapters::start_action`]), from the script's request: the HAL
+/// call carries it, and the HAL does not start the action after it
+/// (`Timeout`); the adapters do not check it themselves. The HAL answers
+/// in milliseconds; an OD measurement of many samples can hold the bus
+/// for seconds.
 pub const ACTION_START_DEADLINE: Duration = Duration::from_secs(10);
 
 /// While calls are out, the step looks for their replies at least this
@@ -831,16 +831,18 @@ impl RawAdapters {
     ///
     /// The adapters thread makes the call (its next step, at once: the
     /// request wakes it) and this waits for the answer, without a timeout
-    /// of its own: `deadline` (absolute, normally the script's request
-    /// plus [`ACTION_START_DEADLINE`]) bounds every path to it. A request
-    /// still waiting at `deadline` is not sent (`Timeout`); the HAL call
-    /// carries the same deadline, so the HAL drops it if it is late, and
-    /// without a reply by then the call ends with `Timeout`; a dropped
-    /// connection fails it; the adapters' shutdown fails what waits. If
-    /// `owner` has no lease of the resource yet (a script only just
-    /// switched on: its first handler can run before the lease is taken),
-    /// the action waits for the lease being acquired, within the same
-    /// deadline.
+    /// of its own. The HAL call carries `deadline` (absolute, normally the
+    /// script's request plus [`ACTION_START_DEADLINE`]; the time left when
+    /// it is sent), and the HAL does not start the action after it
+    /// (`Timeout`: not started); the adapters do not check it themselves
+    /// and wait for the HAL's answer, however late it comes. A dropped
+    /// connection to the HAL fails the call (`Unavailable`; the outcome is
+    /// unknown), the adapters' shutdown fails what waits; a hung HAL is
+    /// left to the stall rule. If `owner` has no lease of the resource yet
+    /// (a script only just switched on: its first handler can run before
+    /// the lease is taken), the action waits for the lease being acquired
+    /// and is sent once it is there (the HAL refuses it if that was too
+    /// late).
     ///
     /// The caller has checked that the pump's `dir` / the output's level is
     /// 0, so the reconciliation leaves it alone; the
@@ -935,15 +937,7 @@ impl RawAdapters {
                 TimedAction::Pump { pump, .. } => Resource::Pump(pump),
                 TimedAction::Pulse { output, .. } => Resource::Output(output),
             };
-            // Late (waiting for its lease, or for this step): not sent.
-            // The time now, not the step's start: the step's calls before
-            // this one took time.
-            if self.clock.now() >= a.deadline {
-                a.reply.set(Err(HalError::Timeout {
-                    message: format!("{resource}: not started within its deadline ({ACTION_START_DEADLINE:?} by default)"),
-                }));
-                continue;
-            }
+            // Its deadline is the HAL's to check: sent even if late.
             let find = |st: &State| {
                 st.leases
                     .iter()
@@ -982,8 +976,9 @@ impl RawAdapters {
 
     fn start_timed(&self, st: &mut State, id: LeaseId, resource: Resource, a: ActionReq, now: MonoTime) {
         use chibio_api::hal::TimedAction;
-        // The request's own deadline, from the time now (the call goes out
-        // now; the step's calls before it took time).
+        // The request's own deadline, as the time left now (the call goes
+        // out now; the step's calls before it took time). Zero if it has
+        // passed: the HAL refuses it.
         let deadline = Some(a.deadline.saturating_duration_since(self.clock.now()));
         let op = match a.action {
             TimedAction::Pump { pump, direction } => {

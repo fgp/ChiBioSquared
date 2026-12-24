@@ -1090,7 +1090,8 @@ adapters (acquire, renew, release, `set_outputs` with the TTL refreshes,
 the pump runs, the timed actions) is a split call on the thread's HAL
 connection (6.1): sent, and its reply handled when it comes, with the
 deadline of the blocking call ([hal.md](hal.md) 2.9; no reply by then is a
-`Timeout`, an unknown outcome). What follows a reply (the outputs after an
+`Timeout`, an unknown outcome; a timed action's start is the exception,
+below). What follows a reply (the outputs after an
 acquire, the TTL refresh after a renewal, the retry after an unknown
 outcome, the re-apply after a new boot epoch) happens when it is handled,
 in the order the blocking calls had. At most one call of a kind is out for
@@ -1111,22 +1112,28 @@ Script threads do not call the HAL through the adapters. A timed action
 call (after the lease, if a just-activated script's lease is still being
 taken) and hands the HAL's answer back. The start has an absolute
 deadline, `ACTION_START_DEADLINE` (10 s) from the script's request (one
-for all the actions of a run): a request still waiting at it is not sent
-(`Timeout`; checked against the time when the adapters thread serves the
-request, not the start of its step), and the HAL call carries the same
-deadline, as the time left until it when the call is sent (the HAL drops
-a late one; without a reply by then the call ends with `Timeout`), so
-everything for the start, a lease's acquire included, fits in it. With
-an in-process HAL (tests, the simulation) the call carries no deadline:
-one whose deadline has passed is not made, any other blocks until the
-HAL answers. The
-script waits for the answer without a timeout of its own: the HAL's
-reply, the `Timeout` at the deadline, a dropped connection or the
-adapters' shutdown ends every wait (the HAL answers in milliseconds; an
-OD measurement of many samples can hold the bus for seconds). An
-adapters thread that panicked answers nothing: the script waits until
-the stall rule (6.6, `Limits::stall`) finds it wedged, and the process
-restarts. A
+for all the actions of a run), and **only the HAL enforces it**: the
+HAL call carries it, as the time left until it when the call is sent
+(zero if it has passed), and the HAL does not start an action whose
+deadline passed before its turn came; it answers `Timeout`
+([hal.md](hal.md) 2.7). The adapters do not check the deadline
+themselves: a request that waited for its lease is sent once the lease
+is there, however late. Nor do they time the call out: it ends with the
+HAL's answer, however late that comes, so an action the HAL started in
+time is a success even if the answer comes after the deadline, and a
+`Timeout` always means that the action did not run. With an in-process
+HAL (tests, the simulation) the call carries the deadline in the same
+way (`Reactor::run_pump_by`, `pulse_by`), and the HAL core checks it
+when the start's turn on the executor comes. The script waits for the
+answer without a timeout of its own: the HAL's answer, a dropped
+connection to the HAL (the call fails with `Unavailable`, whose outcome
+is unknown: the HAL may have started the action) or the adapters'
+shutdown ends every wait (the HAL answers in milliseconds; an OD
+measurement of many samples can hold the bus for seconds). A HAL that
+answers nothing at all (stopped, hung) is noticed by the HAL poll (the
+run pauses, 6.2), and the waiting script is left to the stall rule (6.6,
+`Limits::stall`), as is one whose adapters thread panicked: it is found
+wedged, and the process restarts. A
 measurement first asks the adapters thread to bring the outputs in line
 and waits until no output-changing call (acquire, release, levels, pump
 runs, actions) is out any more, at most 35 s (the HAL deadline of 30 s
@@ -1291,7 +1298,7 @@ list is in [controlscripts.md](controlscripts.md), "Limits and failures"):
 | operations of one handler run | 1 000 000 | the run fails |
 | call depth, string, array and map sizes, size of the private memory | 32; 64 KiB; 10 000; 256 KiB | the run fails |
 | duration of a handler run | 10 s (`Limits::max_run`) | the run is terminated and fails |
-| a script thread without progress (also while it waits for the start of a run's timed actions: their 10 s deadline bounds that wait, so past 30 s the adapters thread is stuck or a reply was lost) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
+| a script thread without progress (also while it waits for the start of a run's timed actions: the HAL answers or refuses them by their 10 s deadline, so past 30 s the HAL does not answer, the adapters thread is stuck or a reply was lost) | 30 s (`Limits::stall`) | the script is wedged: the process restarts |
 
 A failed run is only a diagnostic: it is logged (target `script_failure`,
 no record), the status shows "last run failed"
