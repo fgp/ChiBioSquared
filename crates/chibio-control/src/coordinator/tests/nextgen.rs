@@ -649,7 +649,9 @@ fn chemostat_pumps_long_runs_before_the_waste_pump() {
             ("chemostat.pump2_rate", Value::Float((4.0 * 57.0 + 4.2) * k)),
         ];
         let b = "settled_before_wastepump";
-        let cycles = pumpings_with(b, b, b, &settings, 3.0 * 60.0 * cycle as f64 + 30.0);
+        // Ends 2 s after the third cycle's stop, before its pumps start: stopping the
+        // rig during a run would end it with `lease_lost`.
+        let cycles = pumpings_with(b, b, b, &settings, 3.0 * 60.0 * cycle as f64 + 2.0);
         assert!(cycles.len() >= 2, "cycle {cycle}: {cycles:?}");
         let t = |a: f64, b: f64| (a - b).abs() < 0.3;
         for c in cycles {
