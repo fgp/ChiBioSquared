@@ -637,28 +637,31 @@ fn chemostat_pumps_each_in_its_phase() {
 /// Runs before the waste pump that go on past the minute's tick (cycle 6 min): the tick
 /// drops pump 1's `done`, but the waste pump still starts when the medium is in, not
 /// at the next tick, and the cycle waits for it. Medium 57 s, pumps 3 and 4 5 and 2 s;
-/// the waste pump 232 s.
-///
-/// (The waste pump's `done` is dropped by a tick as well, so the stirrer starts only at
-/// the next tick, 300 s after the stop: as before, see docs/controlscripts.md 10.9.)
+/// the waste pump 232 s, whose `done` the ticks drop as well.
 #[test]
 fn chemostat_pumps_long_runs_before_the_waste_pump() {
-    let settings = [
-        ("chemostat.cycle", Value::Int(6)),
-        ("chemostat.pump1_rate", Value::Float(57.0 * 4.0 / 6.0)),
-        ("chemostat.pump2_rate", Value::Float((4.0 * 57.0 + 4.2) * 4.0 / 6.0)),
-    ];
-    let b = "settled_before_wastepump";
-    let cycles = pumpings_with(b, b, b, &settings, 3.0 * 360.0 + 30.0);
-    assert!(cycles.len() >= 2, "{cycles:?}");
-    let t = |a: f64, b: f64| (a - b).abs() < 0.3;
-    for c in cycles {
-        let [p1, p2, p3, p4] = [1, 2, 3, 4].map(|p| on_off(&c, p));
-        assert!(t(p1.0, 5.0) && t(p1.1, 62.0), "{c:?}");
-        assert!(t(p3.0, 5.0) && t(p3.1, 10.0), "{c:?}");
-        assert!(t(p4.0, 5.0) && t(p4.1, 7.0), "{c:?}");
-        assert!(t(p2.0, 62.0) && t(p2.1 - p2.0, 232.2), "the waste pump: {c:?}");
-        assert!(t(c.stir.unwrap(), 300.0), "{c:?}");
+    // With a 5-minute cycle the waste pump ends 6 s before the cycle's last tick.
+    for cycle in [6, 5] {
+        let k = 4.0 / cycle as f64;
+        let settings = [
+            ("chemostat.cycle", Value::Int(cycle)),
+            ("chemostat.pump1_rate", Value::Float(57.0 * k)),
+            ("chemostat.pump2_rate", Value::Float((4.0 * 57.0 + 4.2) * k)),
+        ];
+        let b = "settled_before_wastepump";
+        let cycles = pumpings_with(b, b, b, &settings, 3.0 * 60.0 * cycle as f64 + 30.0);
+        assert!(cycles.len() >= 2, "cycle {cycle}: {cycles:?}");
+        let t = |a: f64, b: f64| (a - b).abs() < 0.3;
+        for c in cycles {
+            let [p1, p2, p3, p4] = [1, 2, 3, 4].map(|p| on_off(&c, p));
+            assert!(t(p1.0, 5.0) && t(p1.1, 62.0), "{c:?}");
+            assert!(t(p3.0, 5.0) && t(p3.1, 10.0), "{c:?}");
+            assert!(t(p4.0, 5.0) && t(p4.1, 7.0), "{c:?}");
+            assert!(t(p2.0, 62.0) && t(p2.1 - p2.0, 232.2), "the waste pump: {c:?}");
+            // The ticks at 120, 180 and 240 s dropped `pumped_out`: the stirrer still
+            // starts when the waste pump ends.
+            assert!(t(c.stir.unwrap(), 294.2), "the stirrer: {c:?}");
+        }
     }
 }
 

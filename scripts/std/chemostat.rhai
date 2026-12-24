@@ -110,7 +110,9 @@ fn handle_tick(info) {
     }
     if state.stop || is_held("settled") { return; }   // somebody is still measuring: skip this minute
     if state.minutes < chemostat.cycle {
-        if now() >= state.drained { stir(); }   // in case `pumped_out` was dropped
+        // This tick dropped `pumped_out`: stir now if the waste pump is done, else at its end.
+        if now() >= state.drained { stir(); }
+        else if !state.stirring { on(after(state.drained - now()), "handle_pumped_out"); }
         return;
     }
     state.minutes = 0;
