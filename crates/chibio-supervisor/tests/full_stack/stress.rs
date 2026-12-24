@@ -409,6 +409,9 @@ struct Log {
     /// The datalogger's open blocked: steps with the alert seen, without.
     open_alert_seen: u32,
     open_alert_missed: u32,
+    /// Reactors restarted as wedged in a HAL pause (a script's wait for a
+    /// timed action's start past the stall limit), with no fault on them.
+    wedged_in_hal_pause: u32,
     /// The datalogger had a fault (kill, term, stop, a hung thread, the
     /// database lock) since the last end: a script thread's last values or
     /// a lane's stop items may then miss the end (its sink reconnects only
@@ -1499,7 +1502,17 @@ impl Stress {
         let w0 = self.log.windows.len();
         let marks = self.log_marks();
         let wedged0 = self.log_count(": restarting the process");
-        let late_starts = |s: &Stress| s.log_count("not started within its deadline") + s.log_count(": timeout: pulse: no reply by the deadline") + s.log_count(": timeout: run_pump: no reply by the deadline") + s.log_count("deadline passed before the operation started");
+        let late_starts = |s: &Stress| {
+            s.log_count("not started within its deadline")
+                + s.log_count(": timeout: pulse: no reply by the deadline")
+                + s.log_count(": timeout: run_pump: no reply by the deadline")
+                + s.log_count("deadline passed before the operation started")
+                + s.log_count("pulse: refused (Expired)")
+                + s.log_count("run_pump: refused (Expired)")
+        };
+        let from = wall_ms();
+        let wedged_dev0: BTreeMap<DeviceId, usize> =
+            e.members.iter().map(|d| (d.clone(), self.log_count_with(": restarting the process", &d.to_string()))).collect();
         let deadline0 = late_starts(self);
         self.step_fault(e, k);
         let wedged = self.log_count(": restarting the process") - wedged0;
@@ -1509,6 +1522,27 @@ impl Stress {
         }
         if late > 0 {
             *self.log.restarts.entry("action starts failed at their deadline (log lines)".into()).or_default() += late as u32;
+        }
+        // A script waiting for a timed action's start in a long HAL pause:
+        // no client-side timeout (only the HAL checks the deadline), so the
+        // wait may pass the 30 s stall limit and the reactor is restarted as
+        // wedged. Recorded (not a fault the harness made on the reactor):
+        // a restart window, so the checks expect what a restart does.
+        let hal_paused = self.log.windows[w0.min(self.log.windows.len())..].iter().any(|w| w.what.starts_with("hal") || w.what.contains("HAL"));
+        for (d, n0) in wedged_dev0 {
+            let n = self.log_count_with(": restarting the process", &d.to_string()) - n0;
+            if n == 0 || reactor_pid(&self.st, &d) == pids[&d] {
+                continue;
+            }
+            let hit = self.log.windows[w0.min(self.log.windows.len())..].iter().any(|w| w.restart && w.device.as_ref().is_none_or(|x| *x == d));
+            if !hit && hal_paused {
+                eprintln!(
+                    "[stress] step {k}: {d}'s reactor restarted as wedged ({n} lines) in a HAL pause: {}",
+                    self.log.windows[w0..].iter().map(|w| w.what.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                self.log.window("reactor wedged in a HAL pause", Some(&d), from - 2000, wall_ms(), true);
+                self.log.wedged_in_hal_pause += 1;
+            }
         }
         for (d, p) in pids {
             if reactor_pid(&self.st, &d) == p {
@@ -1525,6 +1559,16 @@ impl Stress {
                 panic!("step {k}: {d}'s reactor process restarted without a fault on it ({wedged} wedge lines); windows: {}", self.log.list());
             }
         }
+    }
+
+    /// Lines of the stack's logs with both `pat` and `also`.
+    fn log_count_with(&self, pat: &str, also: &str) -> usize {
+        std::fs::read_dir(&self.st.log_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().lines().filter(|l| l.contains(pat) && l.contains(also)).count())
+            .sum()
     }
 
     /// Occurrences of `pat` in the stack's logs.
@@ -2634,7 +2678,8 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
          foreign-id warnings at the ends {}; reactor RPCs in long HAL stops: {} calls, p99 {} ms, max {} ms; \
          runs paused after (s): {:?}; churn operations {}; web stream items {}, reconnects {}; \
          timed-action starts checked {} (latest {} ms after the request; {} > 1 s, {} > 5 s), not judged {}; reactor restarts {:?}; \
-         the open's alert seen {} times, missed {} (successor up < 8 s)",
+         the open's alert seen {} times, missed {} (successor up < 8 s); \
+         reactors restarted as wedged in a HAL pause {}",
         log.experiments,
         t0.elapsed().as_secs_f64(),
         log.counts,
@@ -2664,6 +2709,7 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         log.restarts,
         log.open_alert_seen,
         log.open_alert_missed,
+        log.wedged_in_hal_pause,
     );
     assert!(log.starts_checked > 0, "no timed action of the pulser checked");
     let stall_gaps: i64 = log.gaps.iter().filter(|(k, _)| k.ends_with("stall")).map(|(_, v)| v).sum();
