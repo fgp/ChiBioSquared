@@ -26,8 +26,8 @@
 #   scripts (table)                  path, sha256 and the declarations
 #                                    (info / error) of every file of the
 #                                    copy: rewritten for every file, the
-#                                    declarations loaded from the new copy by
-#                                    the NEW chibio-manager (see describe_copy)
+#                                    rows made from the new copy by the NEW
+#                                    chibio-manager (see describe_copy)
 #   members.scripts                  {name, path, sha256} of each member's
 #                                    first start: the new hashes
 #   state run/config/<script>        {path, sha256} of each reactor's
@@ -116,7 +116,7 @@ TS=$(date +%Y-%m-%dT%H-%M-%S)
 BACKUP=$BACKUP_ROOT/$TS
 LOG=/dev/null
 STAGE=start                 # how far we got; the rollback undoes only that
-EXPDIR= BACKUP_EXP= STAGED= DESCRIBE_TMP= DESCRIBE_PIDS=
+EXPDIR= BACKUP_EXP= STAGED=
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 die() { echo "[$(date +%H:%M:%S)] FAILED: $*" | tee -a "$LOG" >&2; exit 1; }
@@ -157,60 +157,15 @@ hash_tree() {
     done < <(list_rhai "$1") | LC_ALL=C sort
 }
 
-http_get() {
-    if command -v curl >/dev/null; then curl -sf "http://$1$2"
-    elif command -v wget >/dev/null; then wget -qO- "http://$1$2"
-    else
-        local host=${1%:*} port=${1##*:} resp
-        exec 3<>"/dev/tcp/$host/$port" || return 1
-        printf 'GET %s HTTP/1.0\r\nHost: %s\r\n\r\n' "$2" "$1" >&3
-        resp=$(cat <&3); exec 3<&-
-        case "$resp" in "HTTP/1."?" 200"*) ;; *) return 1 ;; esac
-        printf '%s' "${resp#*$'\r\n\r\n'}"
-    fi
-}
-
-describe_cleanup() {
-    local p
-    for p in $DESCRIBE_PIDS; do kill -TERM "$p" 2>/dev/null; done
-    for p in $DESCRIBE_PIDS; do wait "$p" 2>/dev/null; done
-    DESCRIBE_PIDS=
-    [ -n "$DESCRIBE_TMP" ] && rm -rf "$DESCRIBE_TMP"
-    DESCRIBE_TMP=
-}
-# The declarations of every script of the library copy $1, as master's
-# creation of an experiment records them (ManagerDb::create, from
-# ScriptLibrary::describe): loaded by the NEW chibio-manager with $1 as its
-# only library root, so the namespaces a script may refer to are the copy's,
-# as at a creation. master has no command that prints them, so this runs
-# that manager on a socket directory of its own (no supervisor, an empty data
-# root) and asks it through a chibio-web of its own on 127.0.0.1
-# (`GET /api/v2/reactors/<any>/library`: the manager's `scripts`, every file
-# with `path`, `name` and the ScriptInfo fields), written to $2.
+# The rows of the table `scripts` for the library copy $1 (path, sha256,
+# info, error), as master's creation of an experiment writes them for its
+# copy: `chibio-manager --offline describe_scripts` of the NEW version (the
+# same code as the creation; it takes no lock and reads no data root, so it
+# runs beside the stack). Written to $2: a JSON array, by path, of
+# {"path", "sha256", "info", "error"}, `info` the column's JSON text.
 describe_copy() {
-    local root=$1 port out _
-    DESCRIBE_TMP=$(mktemp -d /tmp/chibio-upg.XXXXXX) || return 1
-    mkdir -p "$DESCRIBE_TMP/s" "$DESCRIBE_TMP/data" "$DESCRIBE_TMP/empty"
-    port=$((20000 + RANDOM % 20000))
-    nice -n 10 "$NEWBIN/chibio-manager" --socket-dir "$DESCRIBE_TMP/s" --data-root "$DESCRIBE_TMP/data" \
-        --script-dir "$DESCRIBE_TMP/empty" --system-script-dir "$root" --log-level warn \
-        </dev/null >"$DESCRIBE_TMP/manager.log" 2>&1 &
-    DESCRIBE_PIDS="$!"
-    nice -n 10 "$NEWBIN/chibio-web" --listen "127.0.0.1:$port" --socket-dir "$DESCRIBE_TMP/s" \
-        </dev/null >"$DESCRIBE_TMP/web.log" 2>&1 &
-    DESCRIBE_PIDS="$DESCRIBE_PIDS $!"
-    for _ in $(seq 1 120); do
-        out=$(http_get "127.0.0.1:$port" /api/v2/reactors/upgrade/library 2>/dev/null) && [ -n "$out" ] && break
-        out=
-        sleep 1
-    done
-    if [ -z "$out" ]; then
-        { echo "--- manager:"; tail -20 "$DESCRIBE_TMP/manager.log"; echo "--- web:"; tail -20 "$DESCRIBE_TMP/web.log"; } >>"$LOG"
-        describe_cleanup
-        return 1
-    fi
-    describe_cleanup
-    printf '%s\n' "$out" > "$2"
+    nice -n 10 "$NEWBIN/chibio-manager" --offline describe_scripts "{\"root\": $(json_str "$1")}" \
+        </dev/null >"$2" 2>>"$LOG"
 }
 
 wait_stack_down() {
@@ -309,7 +264,7 @@ rollback() {
     say "backup kept in $BACKUP"
 }
 
-trap 'rc=$?; describe_cleanup; [ $rc -eq 0 ] || { rollback "exit code $rc"; exit $rc; }' EXIT
+trap 'rc=$?; [ $rc -eq 0 ] || { rollback "exit code $rc"; exit $rc; }' EXIT
 
 # ---------------------------------------------------------------- preflight
 STAGE=preflight
@@ -429,17 +384,17 @@ say "loading the declarations of the new copy with the new chibio-manager"
 describe_copy "$STAGED" "$BACKUP/new-scripts.json" || die "could not load the declarations of the new copy (see $LOG)"
 LISTING=$(cat "$BACKUP/new-scripts.json")
 case "$LISTING" in '['*']') ;; *) die "the declarations are not a JSON array (see $BACKUP/new-scripts.json)" ;; esac
-# chibioctl passes a parameter as one argument (to chibio-manager --offline
-# too), and Linux limits one argument to 128 KiB.
+# They travel to the database as one chibioctl parameter, which is one
+# argument (to chibio-manager --offline too); Linux limits one argument to
+# 128 KiB.
 [ "${#LISTING}" -lt 120000 ] || die "the declarations (${#LISTING} bytes) are too long for one chibioctl parameter"
-for p in "${COPY[@]}" "${NEWSYS[@]}"; do
-    case "$LISTING" in *"\"path\":\"$p\""*) ;; *) die "the declarations lack $p" ;; esac
-done
+while IFS=$'\t' read -r p kind old new; do
+    case "$LISTING" in *"\"path\":\"$p\",\"sha256\":\"$new\""*) ;; *) die "the declarations lack $p with SHA-256 $new" ;; esac
+done < "$BACKUP/scripts.tsv"
 n_listed=$(grep -o '"path":"' <<<"$LISTING" | wc -l)
 n_staged=$(wc -l < "$BACKUP/scripts.tsv")
 [ "$n_listed" = "$n_staged" ] || die "the declarations list $n_listed files, the new copy has $n_staged"
 LISTING_PARAM=$(json_str "$LISTING")
-HASHES_PARAM="{$(cut -f1,4 "$BACKUP/scripts.tsv" | awk -F'\t' '{ printf "%s\"%s\":\"%s\"", (NR > 1 ? "," : ""), $1, $2 }')}"
 # A script a reactor runs (or a member starts with) that does not load in
 # the new version would stop the resume: refuse now.
 broken=$(sql_live "SELECT json_extract(j.value, '\$.path') || ': ' || json_extract(j.value, '\$.error')
@@ -537,17 +492,14 @@ say "== 5. patching the database"
 if [ "$DRY" = 1 ]; then
     echo "  would write: scripts ($n_staged rows: sha256, info/error), members.scripts and state run/config/* (sha256)"
 else
-    # Every file of the new copy, as ManagerDb::create writes it: the info
-    # the ScriptInfo without `path` and `name` (`error` null), or the error.
+    # Every file of the new copy, its row as describe_scripts made it.
     sql_off "INSERT INTO scripts (path, sha256, info, error)
-             SELECT json_extract(j.value, '\$.path'), h.value,
-                    CASE WHEN json_extract(j.value, '\$.error') IS NULL
-                         THEN json_remove(j.value, '\$.name', '\$.path') END,
-                    json_extract(j.value, '\$.error')
-             FROM json_each(?1) j JOIN json_each(?2) h ON h.key = json_extract(j.value, '\$.path')
+             SELECT json_extract(value, '\$.path'), json_extract(value, '\$.sha256'),
+                    json_extract(value, '\$.info'), json_extract(value, '\$.error')
+             FROM json_each(?1)
              WHERE true
              ON CONFLICT (path) DO UPDATE SET sha256 = excluded.sha256, info = excluded.info, error = excluded.error" \
-            --param "$LISTING_PARAM" --param "$HASHES_PARAM" >>"$LOG" 2>&1 \
+            --param "$LISTING_PARAM" >>"$LOG" 2>&1 \
         || die "could not update the scripts table"
     # These two take their new value from the scripts table, so they must run
     # after it; one statement covers every device.
@@ -567,9 +519,9 @@ else
     now=$(sql_off "SELECT path, sha256 FROM scripts ORDER BY path" | rows | LC_ALL=C sort)
     [ "$now" = "$staged_hashes" ] || die "the scripts table does not list the new copy's files and hashes"
     undescribed=$(sql_off "SELECT count(*) FROM json_each(?1) j JOIN scripts s ON s.path = json_extract(j.value, '\$.path')
-                           WHERE s.error IS NOT json_extract(j.value, '\$.error')
-                              OR s.info IS NOT (CASE WHEN json_extract(j.value, '\$.error') IS NULL
-                                                     THEN json_remove(j.value, '\$.name', '\$.path') END)" \
+                           WHERE s.sha256 IS NOT json_extract(j.value, '\$.sha256')
+                              OR s.info IS NOT json_extract(j.value, '\$.info')
+                              OR s.error IS NOT json_extract(j.value, '\$.error')" \
                           --param "$LISTING_PARAM" | scalar)
     stale_state=$(sql_off "SELECT count(*) FROM state WHERE key LIKE 'run/config/%'
                            AND json_extract(value,'\$.sha256') NOT IN (SELECT sha256 FROM scripts)" | scalar)
