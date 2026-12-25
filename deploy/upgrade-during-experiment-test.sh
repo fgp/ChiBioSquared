@@ -79,6 +79,8 @@ trap teardown EXIT
 
 C() { "$R/bin/chibioctl" --socket-dir "$SOCK" "$@"; }
 slot_up() { C status 2>/dev/null | awk -v s="$1" '$2 == s { f = 1 } END { exit !f }'; }
+# The manager confirmed the reactor's run (`reactor status`'s first line).
+joined() { C reactor "$1" status 2>/dev/null | head -1 | grep -q ': running in '; }
 
 # A fake installation plus a running experiment on the old build.
 setup() {
@@ -136,7 +138,7 @@ EOF
     done
     for r in M0 M3; do
         for _ in $(seq 1 120); do
-            C reactor $r status 2>/dev/null | grep -q '^run/joined = true' && break
+            joined $r && break
             sleep 0.5
         done
         C reactor $r set thermostat.target 25 >/dev/null 2>&1
@@ -152,9 +154,14 @@ EOF
     return 0
 }
 
-t_exp()   { C reactor "$1" status 2>/dev/null | sed -n 's|^run/last_run/[^ ]* = ||p' | sort -g | tail -1; }
-actives() { C reactor "$1" status 2>/dev/null | sed -n 's|^run/active/\(.*\) = true$|\1|p' | sort | paste -sd, -; }
-has_config() { C reactor "$1" status 2>/dev/null | grep -q "^run/config/$2 = "; }
+t_exp()   { C state "$1" --prefix run/last_run/ 2>/dev/null | sed -n 's|^run/last_run/[^ ]* = ||p' | sort -g | tail -1; }
+actives() { C state "$1" --prefix run/active/ 2>/dev/null | sed -n 's|^run/active/\(.*\) = true$|\1|p' | sort | paste -sd, -; }
+# The script $2 is in a member's scripts (what a resume joins with) and in
+# the running reactor's (its run/active key).
+has_config() { C db query --experiment "$EXP" "SELECT count(*) FROM members m, json_each(m.scripts) e
+                                              WHERE json_extract(e.value, '\$.name') = ?1" --param "\"$2\"" 2>/dev/null |
+                   tail -n +2 | grep -qx 1 &&
+               C state "$1" --prefix "run/active/$2" 2>/dev/null | grep -q "^run/active/$2 = "; }
 version() { "$R/bin/chibioctl" --version 2>&1 | head -1 | awk '{print $NF}'; }
 # Every binary of the installation is the one in directory $1.
 bins_are() { local b; for b in $NEEDED; do cmp -s "$R/bin/$b" "$1/$b" || return 1; done; }
@@ -211,9 +218,6 @@ if [ -n "$UPG_ROWS" ] && [ "$UPG_ROWS" = "$FRESH_ROWS" ]
 then ok "the scripts table (hashes, declarations) is that of a new experiment ($(wc -l <<<"$UPG_ROWS") rows)"
 else bad "the scripts table differs from a new experiment's:"; diff <(echo "$UPG_ROWS") <(echo "$FRESH_ROWS") | head -20
 fi
-check "no state row has a stale hash" \
-      "$(offsql "SELECT count(*) FROM state WHERE key LIKE 'run/config/%'
-                 AND json_extract(value,'\$.sha256') NOT IN (SELECT sha256 FROM scripts)")" "0"
 check "no member entry has a stale hash" \
       "$(offsql "SELECT count(*) FROM members m, json_each(m.scripts)
                  WHERE json_extract(value,'\$.sha256') NOT IN (SELECT sha256 FROM scripts)")" "0"

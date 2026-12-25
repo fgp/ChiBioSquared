@@ -29,13 +29,12 @@
 #                                    rows made from the new copy by the NEW
 #                                    chibio-manager (see describe_copy)
 #   members.scripts                  {name, path, sha256} of each member's
-#                                    first start: the new hashes
-#   state run/config/<script>        {path, sha256} of each reactor's
-#                                    scripts (what the resume runs): the new
-#                                    hashes
-# Not patched: state.meta (the variables' metadata), which the resumed
-# reactor rewrites with all of its state (a resume is a new run/generation);
-# the events in `records` (history: they name the hashes of their time).
+#                                    scripts (its first start's and those
+#                                    add_script added: what a resume joins
+#                                    with): the new hashes
+# Not patched: `state` (values and the variables' metadata as the reactor
+# sent them; the resumed reactor overwrites the rows of what it sends); the
+# events in `records` (history: they name the hashes of their time).
 #
 # What it does, in order:
 #   1. preflight: binaries, scripts (user and system), stored hashes, the
@@ -45,7 +44,7 @@
 #   4. stop the stack (cleanly, so `clean_stop` is written)
 #   5. copy the experiment folder (database and its copy of the scripts)
 #   6. put the staged copy of the scripts in place of the experiment's
-#   7. patch the database (scripts, members, state run/config)
+#   7. patch the database (scripts, members)
 #   8. move the new binaries and the new system script library in
 #   9. start the stack and check that the experiment resumed
 #
@@ -135,11 +134,14 @@ scalar()   { rows | head -1; }
 json_str() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
 
 slots()         { ctl status 2>/dev/null | awk '$2 ~ /^M[0-9]+$/ { print $2 }'; }
-is_joined()     { ctl reactor "$1" status 2>/dev/null | grep -q '^run/joined = true'; }
-active_scripts(){ ctl reactor "$1" status 2>/dev/null |
+# A run in the experiment that the manager confirmed (`reactor status`'s
+# first line, from the manager's join status: the reactor sends no run keys).
+is_joined()     { case "$(ctl reactor "$1" status 2>/dev/null | head -1)" in
+                      *": running in $EXP"|*": paused in $EXP ("*) return 0 ;; *) return 1 ;; esac; }
+active_scripts(){ ctl state "$1" --prefix run/active/ 2>/dev/null |
                       sed -n 's|^run/active/\(.*\) = true$|\1|p' | sort | paste -sd, -; }
 # The newest experiment time the reactor has recorded for any handler.
-reactor_t_exp() { ctl reactor "$1" status 2>/dev/null |
+reactor_t_exp() { ctl state "$1" --prefix run/last_run/ 2>/dev/null |
                       sed -n 's|^run/last_run/[^ ]* = ||p' | sort -g | tail -1; }
 
 # The script files of a library root as master finds them
@@ -401,8 +403,7 @@ broken=$(sql_live "SELECT json_extract(j.value, '\$.path') || ': ' || json_extra
                    FROM json_each(?1) j
                    WHERE json_extract(j.value, '\$.error') IS NOT NULL
                      AND json_extract(j.value, '\$.path') IN (
-                         SELECT json_extract(value, '\$.path') FROM state WHERE key LIKE 'run/config/%'
-                         UNION SELECT json_extract(e.value, '\$.path') FROM members m, json_each(m.scripts) e)" \
+                         SELECT json_extract(e.value, '\$.path') FROM members m, json_each(m.scripts) e)" \
              --param "$LISTING_PARAM" | rows) || die "could not check the declarations against the experiment's scripts"
 if [ -n "$broken" ]; then
     sed 's/^/  /' <<<"$broken" | tee -a "$LOG"
@@ -490,7 +491,7 @@ fi
 
 say "== 5. patching the database"
 if [ "$DRY" = 1 ]; then
-    echo "  would write: scripts ($n_staged rows: sha256, info/error), members.scripts and state run/config/* (sha256)"
+    echo "  would write: scripts ($n_staged rows: sha256, info/error), members.scripts (sha256)"
 else
     # Every file of the new copy, its row as describe_scripts made it.
     sql_off "INSERT INTO scripts (path, sha256, info, error)
@@ -501,14 +502,7 @@ else
              ON CONFLICT (path) DO UPDATE SET sha256 = excluded.sha256, info = excluded.info, error = excluded.error" \
             --param "$LISTING_PARAM" >>"$LOG" 2>&1 \
         || die "could not update the scripts table"
-    # These two take their new value from the scripts table, so they must run
-    # after it; one statement covers every device.
-    sql_off "UPDATE state SET value = json_set(value, '\$.sha256',
-                 (SELECT sha256 FROM scripts WHERE scripts.path = json_extract(state.value, '\$.path')))
-             WHERE key LIKE 'run/config/%'
-               AND (SELECT count(*) FROM scripts
-                    WHERE scripts.path = json_extract(state.value, '\$.path')) = 1" >>"$LOG" 2>&1 \
-        || die "could not update the state rows"
+    # From the scripts table, so after it; one statement covers every member.
     sql_off "UPDATE members SET scripts = (
                  SELECT json_group_array(json(json_set(value, '\$.sha256',
                      (SELECT sha256 FROM scripts WHERE scripts.path = json_extract(value, '\$.path')))))
@@ -523,12 +517,10 @@ else
                               OR s.info IS NOT json_extract(j.value, '\$.info')
                               OR s.error IS NOT json_extract(j.value, '\$.error')" \
                           --param "$LISTING_PARAM" | scalar)
-    stale_state=$(sql_off "SELECT count(*) FROM state WHERE key LIKE 'run/config/%'
-                           AND json_extract(value,'\$.sha256') NOT IN (SELECT sha256 FROM scripts)" | scalar)
     stale_mem=$(sql_off "SELECT count(*) FROM members m, json_each(m.scripts)
                          WHERE json_extract(value,'\$.sha256') NOT IN (SELECT sha256 FROM scripts)" | scalar)
-    say "after the patch: $undescribed rows with old declarations, $stale_state stale state rows, $stale_mem stale member entries"
-    [ "$undescribed" = 0 ] && [ "$stale_state" = 0 ] && [ "$stale_mem" = 0 ] || die "the patch left old script records behind"
+    say "after the patch: $undescribed rows with old declarations, $stale_mem stale member entries"
+    [ "$undescribed" = 0 ] && [ "$stale_mem" = 0 ] || die "the patch left old script records behind"
     say "every script record is that of the file on disk"
     STAGE=db-patched
 fi
