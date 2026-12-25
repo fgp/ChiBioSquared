@@ -57,7 +57,9 @@ scripts/std/            the standard Rhai scripts (thermostat, chemostat, od,
 web/                    browser app (index.html, app/, vendor/), embedded
                         into chibio-web at build time
 deploy/                 build.sh, deploy.sh, device-test.sh, fault-campaign.sh, env.sh;
-                        systemd units chibiosq.service, chibiosq-web.service;
+                        systemd units chibiosq.service, chibiosq-web.service
+                        (the package's) and chibiosq-dev.service,
+                        chibiosq-web-dev.service (test deployments);
                         build-deb.sh and debian/ (the Debian package)
 scripts/ci/             smoke test on the simulator, run by CI (.github/workflows/ci.yml)
 .github/workflows/      ci.yml (clippy, armv7 check, tests, smoke test), release.yml (the
@@ -121,7 +123,7 @@ functions' panics must be catchable).
 ```sh
 deploy/deploy.sh                       # build, then copy to chibio:/root/chibio/dev/<branch>/bin/
 deploy/deploy.sh --no-build
-deploy/deploy.sh --dest /root/chibio/bin   # the location the systemd units use
+deploy/deploy.sh --dest /root/chibio/bin   # the location the -dev units use
 ```
 Environment overrides: `CHIBIO_HOST` (default `chibio`), `CHIBIO_DEVICE_DIR`
 (default `/root/chibio/dev/<current branch>`). The script refuses
@@ -158,8 +160,8 @@ header; in short:
   from its own directory) and `chibio-web`; `/usr/lib/chibiosq/scripts/std/`
   the system script library; `/usr/bin/chibioctl` (it finds `chibio-manager`
   for `--offline` next to itself or in `../lib/chibiosq/`);
-  `/lib/systemd/system/` the two units (deploy/'s, with `/root/chibio/bin/`
-  rewritten to `/usr/lib/chibiosq/`); `/etc/default/chibiosq` (conffile);
+  `/lib/systemd/system/` the two units (deploy/'s as they are; not the -dev
+  units); `/etc/default/chibiosq` (conffile);
   `/usr/share/doc/chibiosq/`. The user manual, section 8.2, has the table.
 * Not packaged: `chibio-hal-client` (a development tool; `deploy.sh` still
   deploys it), `chibio-script-test`, the fault-campaign tools.
@@ -687,10 +689,17 @@ reactor's CSV) while it runs.
 | `/root/chibio/dev/<branch>/…` | experiments/state of your test runs (pass explicit paths) |
 | `/tmp/chibio/` | development socket directory (`CHIBIO_SOCKET_DIR`) |
 | `/tmp/chibio-hw.lock` | the hardware lock |
-| `/root/chibio/bin/` | the binaries of the systemd units |
-| `/root/chibio/data/` | the units' data directory on this device (`CHIBIO_DATA_DIR`; unit default `/var/lib/chibiosq`) |
-| `/root/chibio/scripts/` (with `std/`) | the units' system script library on this device (`CHIBIO_SYSTEM_SCRIPT_DIR`; unit default `/usr/lib/chibiosq/scripts`) |
-| `/etc/default/chibiosq` | the units' configuration on this device (user manual, section 8.4) |
+| `/root/chibio/bin/` | the binaries of the -dev units (`chibiosq-dev.service`, `chibiosq-web-dev.service`) |
+| `/root/chibio/data/` | the -dev units' data directory: test data only |
+| `/root/chibio/scripts/` (with `std/`) | the -dev units' system script library |
+| `/etc/default/chibiosq-dev` | the -dev units' configuration |
+| `/var/lib/chibiosq/` | the real experiments, of the package's units: never touched by tests |
+| `/usr/lib/chibiosq/`, `/etc/default/chibiosq` | the package's binaries, scripts and configuration |
+
+Test deployments go to `/root/chibio` (`deploy/deploy.sh --dest
+/root/chibio/bin`) and run under the -dev units, installed by hand in
+`/etc/systemd/system/` from `deploy/`. They conflict with the package's units
+and the legacy service: starting one stops the other.
 
 ## Branching
 

@@ -26,9 +26,14 @@ and follow it. The non-negotiable core, in case you read nothing else:
 - **All actuators:** only the legacy values and sequences (`app.py` on
   `legacy`); stirring 0.5 in tests with the legacy spin-up; never change PWM
   frequencies; pumps only a few seconds (tubing unconnected).
-- **Permissions:** nothing outside `/root/chibio`, `/tmp` and
-  `/etc/systemd/system/chibiosq*.service` without the user's explicit,
-  per-change permission. Never touch `/root/chibio.old*`.
+- **Permissions:** nothing outside `/root/chibio`, `/tmp`, the -dev units
+  (`/etc/systemd/system/chibiosq-dev.service`, `chibiosq-web-dev.service`)
+  and `/etc/default/chibiosq-dev` without the user's explicit, per-change
+  permission. Never touch `/root/chibio.old*`.
+- **Test deployments go to `/root/chibio` and run under the -dev units**
+  (test data in `/root/chibio/data`). The real experiments are in
+  `/var/lib/chibiosq`, run by the package's `chibiosq` units: never touch
+  that data, and don't stop or start those units without asking.
 - **Hardware lock:** anything touching I2C/GPIO holds `/tmp/chibio-hw.lock`;
   only one stack drives the bus at a time.
 

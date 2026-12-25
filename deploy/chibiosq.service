@@ -1,12 +1,11 @@
 # Chi.Bio OS: the control stack (supervisor -> chibio-hal, chibio-datalogger,
 # one chibio-reactor per device, chibio-manager; all from the supervisor's
 # directory). The Debian package installs it as
-# /lib/systemd/system/chibiosq.service with the binaries in /usr/lib/chibiosq/
-# and WorkingDirectory=/var/lib/chibiosq (deploy/build-deb.sh rewrites the two
-# /root/chibio lines below; docs/usermanual.md, 8.2). Development set-ups on the
-# device install this file as it is in /etc/systemd/system/ (which overrides the
-# package's unit) with the binaries in /root/chibio/bin/ (deploy/deploy.sh).
-# The web (chibiosq-web.service) is a unit of its own.
+# /lib/systemd/system/chibiosq.service, with the binaries in /usr/lib/chibiosq/
+# and the data in /var/lib/chibiosq (docs/usermanual.md, 8.2). The web
+# (chibiosq-web.service) is a unit of its own. Development and test
+# deployments use chibiosq-dev.service instead (binaries and data under
+# /root/chibio; docs/DEVELOPMENT.md).
 #
 # * KillMode=mixed: SIGTERM goes to the supervisor only; it starts its
 #   children in the order HAL, datalogger, reactors, manager and stops them
@@ -48,7 +47,7 @@ After=network.target chibio-legacy.service
 
 [Service]
 Type=simple
-WorkingDirectory=/root/chibio
+WorkingDirectory=/var/lib/chibiosq
 Environment=RUST_LOG=info
 Environment=CHIBIO_SOCKET_DIR=/run/chibio
 # The data directory (state/, experiments/, and the user's script library
@@ -58,7 +57,7 @@ Environment=CHIBIO_SOCKET_DIR=/run/chibio
 Environment=CHIBIO_DATA_DIR=/var/lib/chibiosq
 Environment=CHIBIO_SYSTEM_SCRIPT_DIR=/usr/lib/chibiosq/scripts
 EnvironmentFile=-/etc/default/chibiosq
-ExecStart=/root/chibio/bin/chibio-supervisor --backend real --socket-dir /run/chibio --watchdog-device /dev/watchdog0
+ExecStart=/usr/lib/chibiosq/chibio-supervisor --backend real --socket-dir /run/chibio --watchdog-device /dev/watchdog0
 RuntimeDirectory=chibio
 KillMode=mixed
 KillSignal=SIGTERM

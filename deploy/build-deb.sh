@@ -17,9 +17,8 @@
 #     /usr/lib/chibiosq/scripts/  the system script library (scripts/std)
 #     /usr/bin/                   chibioctl (CHIBIO_DEB_USER_BINS)
 #     /lib/systemd/system/        chibiosq.service, chibiosq-web.service:
-#                                 deploy/'s units with the binary paths
-#                                 rewritten from /root/chibio/bin/ to
-#                                 /usr/lib/chibiosq/
+#                                 deploy/'s units as they are (not
+#                                 the -dev units)
 #     /etc/default/chibiosq       conffile (deploy/chibiosq.default)
 #     /usr/share/doc/chibiosq/    copyright, changelog, journald example
 #   Maintainer scripts and control file: deploy/debian/. /var/lib/chibiosq is
@@ -94,25 +93,23 @@ done
     install -D -m 0644 "scripts/$f" "$root/usr/lib/chibiosq/scripts/$f"
 done
 
-# The units: deploy/'s, which development set-ups install in
-# /etc/systemd/system with the binaries in /root/chibio/bin.
+# The units: deploy/'s, as they are (package paths). Not the -dev units,
+# which development and test set-ups install by hand.
 for u in chibiosq.service chibiosq-web.service; do
     dst="$root/lib/systemd/system/$u"
     install -d -m 0755 "$(dirname "$dst")"
     {
-        echo "# Installed by the chibiosq package: deploy/$u of the source, with the"
-        echo "# binaries in /usr/lib/chibiosq/ (deploy/build-deb.sh). Local changes:"
+        echo "# Installed by the chibiosq package: deploy/$u of the source"
+        echo "# (deploy/build-deb.sh). Local changes:"
         echo "# systemctl edit $(basename "$u" .service) (a drop-in), not this file."
-        sed -e 's|^ExecStart=/root/chibio/bin/|ExecStart=/usr/lib/chibiosq/|' \
-            -e 's|^WorkingDirectory=/root/chibio$|WorkingDirectory=/var/lib/chibiosq|' \
-            "deploy/$u"
+        cat "deploy/$u"
     } >"$dst"
     chmod 0644 "$dst"
-    if grep -n '^[^#]*/root/chibio' "$dst" >&2; then
-        echo "deploy/$u: a /root/chibio path left after the rewrite (above)" >&2
+    if grep -n '^[^#]*/root/' "$dst" >&2; then
+        echo "deploy/$u: a /root path (above); the package's units use the package's paths" >&2
         exit 1
     fi
-    grep -q '^ExecStart=/usr/lib/chibiosq/' "$dst" || { echo "deploy/$u: no ExecStart rewritten" >&2; exit 1; }
+    grep -q '^ExecStart=/usr/lib/chibiosq/' "$dst" || { echo "deploy/$u: ExecStart is not in /usr/lib/chibiosq" >&2; exit 1; }
 done
 
 install -D -m 0644 deploy/chibiosq.default "$root/etc/default/chibiosq"

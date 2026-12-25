@@ -75,8 +75,8 @@ envelope"); `chibio-hal-client` additionally enforces the test limits below.
   git checkout before, now there is no `.git` and no source tree):
   `bin/` (the stripped release binaries, from `deploy/deploy.sh --dest
   /root/chibio/bin`), `scripts/std/` (the system script library of the
-  units), `data/` (the units' data directory: `state/`, `experiments/`,
-  `scripts/` for user scripts; since 2026-12-14), the legacy Python
+  -dev units), `data/` (the -dev units' data directory: `state/`,
+  `experiments/`, `scripts/` for user scripts: **test data only**), the legacy Python
   software (`app.py`, `templates/`, `static/`, `setup.sh`, `cb.sh`,
   `Adafruit_BBIO-1.2.0.tar.gz`, `README.md`; kept for now), and `dev/<branch>/`
   for tests. Keep it that way: deploy with the scripts in `deploy/`, never by
@@ -85,6 +85,16 @@ envelope"); `chibio-hal-client` additionally enforces the test limits below.
   legacy software runs from it through `chibio-legacy.service`
   (`/etc/systemd/system/chibio-legacy.service`; called `chibio.service` until
   2026-12-10), which is **disabled**: it doesn't start at boot.
+- **The real experiments** (the user's) are in `/var/lib/chibiosq` (since
+  2026-12-25), the data directory of the package's `chibiosq.service`. **Never
+  modify, move or delete anything there**, and never point a test stack, a
+  -dev unit or `chibioctl --offline` that writes at it.
+- **Test deployments go to `/root/chibio` and run under the -dev units**
+  (`chibiosq-dev.service`, `chibiosq-web-dev.service`, §7): binaries in
+  `/root/chibio/bin`, system scripts in `/root/chibio/scripts`, test data in
+  `/root/chibio/data`. Never install test binaries or scripts into the
+  package's paths (`/usr/lib/chibiosq`, `/lib/systemd/system`), and never
+  run the package's units for tests.
 - Old data lives in `/root/chibio.old*` (not repositories). **Never modify or
   delete it.**
 - **Reactors:** three (2026-12-10), device IDs `63513592342893957734` (slot
@@ -111,7 +121,7 @@ Several agents may use the device at the same time.
   it is held. Pure test binaries (FakeBus, serde, logic) need no lock.
 - **Only one stack drives the bus.** Never run the legacy `chibio-legacy` service, a
   `chibio-hal`, or a hardware test concurrently. Check before you start:
-  `systemctl is-active chibio-legacy chibiosq; pgrep -a 'chibio-|app.py|gunicorn'`.
+  `systemctl is-active chibio-legacy chibiosq chibiosq-dev; pgrep -a 'chibio-|app.py|gunicorn'`.
 - **Your directory:** `/root/chibio/dev/<your-branch>/`. Its reports and data go
   to the dev machine (§6a). Use `/tmp` for small throwaway files (it is on the
   flash). Don't change the deployed files in `/root/chibio` unless your task
@@ -124,10 +134,12 @@ Several agents may use the device at the same time.
 - `systemctl stop|start|status chibio-legacy` (the legacy service). It is
   disabled, so it normally isn't running; **if it is, stop it at the start of
   your work and leave it stopped.** Don't enable it without asking.
-- Unit files named `chibiosq*.service` (`chibiosq.service`, `chibiosq-web.service`;
-  until 2026-12-14 `chibio-control.service`, `chibio-web.service`; not the
-  legacy `chibio-legacy.service`, which keeps its name) in `/etc/systemd/system/`,
-  `systemctl daemon-reload`, and starting/stopping/restarting those units.
+- The -dev unit files (`chibiosq-dev.service`, `chibiosq-web-dev.service`) in
+  `/etc/systemd/system/`, `systemctl daemon-reload`, and starting/stopping/
+  restarting them, and `/etc/default/chibiosq-dev`. The package's units
+  (`chibiosq`, `chibiosq-web`) run the user's experiments: stopping,
+  starting, changing, enabling or disabling them, or the package itself,
+  needs the user's permission.
 - Rebooting — allowed, but **avoid it** (see §8).
 - The system clock (`date -s`, `clock_settime`, stopping/starting
   `systemd-timesyncd`) for clock-trust tests. Restore an NTP-synchronised
@@ -139,8 +151,9 @@ Several agents may use the device at the same time.
 - On the local machine: Rust tooling and crates as needed.
 
 ### Needs the user's explicit permission, every time
-Any change outside `/root/chibio`, `/tmp` and the `chibiosq*` unit files:
-packages, other systemd units, the rest of `/etc`, users, network settings,
+Any change outside `/root/chibio`, `/tmp`, the -dev unit files and
+`/etc/default/chibiosq-dev`: `/var/lib/chibiosq` (the real data), packages
+(the chibiosq package included), other systemd units, the rest of `/etc`, users, network settings,
 system-wide pip, and disabling/enabling the legacy `chibio-legacy.service`. Ask;
 don't invent workarounds. Each approval covers only that one change.
 
@@ -213,7 +226,7 @@ ssh chibio 'systemctl stop chibio-legacy; D=/root/chibio/dev/<branch>; \
 ```
 **⚠️ The starvation watchdog** (design.md 11.7) runs in every supervisor:
 if the stack's real-time threads get no CPU for 25–35 s, it reboots the
-BeagleBone. `chibiosq.service` also arms the board's hardware watchdog
+BeagleBone. The units (`chibiosq.service`, `chibiosq-dev.service`) also arm the board's hardware watchdog
 (`--watchdog-device /dev/watchdog0`): stopping that service with
 `systemctl stop` disarms it; a `kill -9` of its supervisor leaves it armed
 until systemd's restart. Never pass `--watchdog-device` to a supervisor
@@ -222,29 +235,30 @@ you start by hand: after a `kill -9` the board would reset 60 s later.
 Or the HAL alone: `chibio-hal --backend real --socket-dir /tmp/chibio`, with
 `chibio-hal-client` / `chibioctl hal …` against it. Keep socket paths short.
 
-**As services:** `deploy/chibiosq.service` (supervisor, sockets in
-`/run/chibio`, binaries from `/root/chibio/bin`,
-`Conflicts=chibio-legacy.service`) and `deploy/chibiosq-web.service`. They
-are installed and **enabled** (since 2026-12-14): the device boots into the
-new stack, so it is normally running. Stop it (`systemctl stop chibiosq-web
-chibiosq`) before running your own stack or hardware tests, and start it
-again when you are done. Don't disable them, or enable the legacy service,
-without asking. Both read `/etc/default/chibiosq` (example:
-`deploy/chibiosq.default`; usermanual §8.4), which on this device sets
-the values that differ from the units' defaults:
-```
-CHIBIO_LISTEN=0.0.0.0:80                       # unit default 0.0.0.0:5000
-CHIBIO_DATA_DIR=/root/chibio/data              # unit default /var/lib/chibiosq
-CHIBIO_SYSTEM_SCRIPT_DIR=/root/chibio/scripts  # unit default /usr/lib/chibiosq/scripts
-```
-Keep it that way (set up with these values on the user's instruction, 2026-12-14; it is
-outside `/root/chibio`, so other changes to it need permission). Change the
-data directory only when no experiment is current. `chibioctl` doesn't read
-the file: its offline commands need `--data-dir /root/chibio/data`.
+**As services.** Two sets of units, which conflict (starting one stops the
+other, and either stops the legacy service), so only one drives the bus:
+- **The package's** `chibiosq.service` and `chibiosq-web.service`
+  (`/lib/systemd/system/`, from the `chibiosq` package): binaries in
+  `/usr/lib/chibiosq`, system scripts in `/usr/lib/chibiosq/scripts`, the
+  real data in `/var/lib/chibiosq`, configuration `/etc/default/chibiosq`
+  (on this device: `CHIBIO_LISTEN=0.0.0.0:80`). They run the user's
+  experiments. Not for tests.
+- **The -dev units** `chibiosq-dev.service` and `chibiosq-web-dev.service`
+  (`deploy/`, installed by hand in `/etc/systemd/system/`): binaries in
+  `/root/chibio/bin`, system scripts in `/root/chibio/scripts`, test data in
+  `/root/chibio/data`, configuration `/etc/default/chibiosq-dev` (on this
+  device: `CHIBIO_LISTEN=0.0.0.0:80`). Test deployments use these.
+
+Before a test stack or hardware test of your own, stop the -dev units if
+they run (`systemctl stop chibiosq-web-dev chibiosq-dev`), and start them
+again when you are done. If the package's units run, ask the user first:
+they run the user's experiments. `chibioctl` doesn't read either
+configuration: its offline commands on test data need `--data-dir /root/chibio/data`.
 ```bash
-scp deploy/chibiosq*.service chibio:/etc/systemd/system/ && ssh chibio systemctl daemon-reload
-ssh chibio 'systemctl start chibiosq chibiosq-web'
-ssh chibio 'journalctl -u chibiosq -u chibiosq-web -f'
+deploy/deploy.sh --dest /root/chibio/bin
+scp deploy/chibiosq-dev.service deploy/chibiosq-web-dev.service chibio:/etc/systemd/system/ && ssh chibio systemctl daemon-reload
+ssh chibio 'systemctl start chibiosq-dev chibiosq-web-dev'
+ssh chibio 'journalctl -u chibiosq-dev -u chibiosq-web-dev -f'
 ```
 
 **Typical exercise** (thermostat only, no pumping; see `chibioctl --help`):
@@ -270,14 +284,16 @@ Only when nothing else helps (e.g. a wedged I2C bus or kernel driver).
 - **After:** ssh usually returns within ~1 minute, but can take much longer.
   Retry for **at least 30 minutes** (every 30 s at first, then every few
   minutes) before reporting the device as unreachable.
-- **Once back:** check that `chibiosq` and `chibiosq-web` started (they are
-  enabled) and the legacy service did not (it is disabled). The
+- **Once back:** check that the enabled units started (`systemctl
+  is-enabled chibiosq chibiosq-dev`) and the legacy service did not (it is
+  disabled). The
   clock may be wrong until NTP syncs.
 
 ## 9. When you finish
 - Stop everything you started (stack, monitors, `journalctl -f`, test loops)
   unless the user asked for it to keep running. Leave the heater, stirrer and
   pumps off.
-- Leave the legacy service stopped, `chibiosq` and `chibiosq-web` running
-  (start them again if you stopped them), and the clock NTP-synchronised.
+- Leave the legacy service stopped, the units you stopped running again (the
+  package's or the -dev ones, whichever ran before), and the clock
+  NTP-synchronised.
 - Report what ran where (host or device), and anything that looked wrong.

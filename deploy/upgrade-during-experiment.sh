@@ -9,7 +9,7 @@
 # this path. It exists for the one case where a running experiment is worth
 # more than the rule.
 #
-# For the development set-up of the device only (the units of deploy/,
+# For the development set-up of the device only (the -dev units of deploy/,
 # binaries in /root/chibio/bin); never for a package install, whose
 # binaries and system scripts in /usr/lib/chibiosq belong to dpkg. Copy it
 # to the device together with deploy/env.sh (the list of the binaries), or
@@ -69,21 +69,21 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 ROOT=${ROOT:-/root/chibio}
 BIN=${BIN:-$ROOT/bin}
-# The units' configuration (deploy/chibiosq.default): the data directory and
-# the system script library the running stack uses, else the units' defaults.
-CONF=${CONF:-/etc/default/chibiosq}
+# The -dev units' configuration: the data directory and the system script
+# library the running stack uses, else the -dev units' defaults.
+CONF=${CONF:-/etc/default/chibiosq-dev}
 conf_value() { [ -r "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | tail -1 | sed 's/^"\(.*\)"$/\1/'; }
 DATA=${DATA:-$(conf_value CHIBIO_DATA_DIR)}
-DATA=${DATA:-/var/lib/chibiosq}
+DATA=${DATA:-$ROOT/data}
 SYSLIB=${SYSLIB:-$(conf_value CHIBIO_SYSTEM_SCRIPT_DIR)}
-SYSLIB=${SYSLIB:-/usr/lib/chibiosq/scripts}
+SYSLIB=${SYSLIB:-$ROOT/scripts}
 # The user's library: the supervisor's default (the unit passes no --script-dir).
 USERLIB=${USERLIB:-$DATA/scripts}
 BACKUP_ROOT=${BACKUP_ROOT:-$ROOT/upgrade}
 SOCKET_DIR=${SOCKET_DIR:-/run/chibio}
-STOP_STACK=${STOP_STACK:-"systemctl stop chibiosq-web chibiosq"}
-START_STACK=${START_STACK:-"systemctl start chibiosq chibiosq-web"}
-STACK_RUNNING=${STACK_RUNNING:-"systemctl is-active --quiet chibiosq"}
+STOP_STACK=${STOP_STACK:-"systemctl stop chibiosq-web-dev chibiosq-dev"}
+START_STACK=${START_STACK:-"systemctl start chibiosq-dev chibiosq-web-dev"}
+STACK_RUNNING=${STACK_RUNNING:-"systemctl is-active --quiet chibiosq-dev"}
 # Processes that must be gone before the stack counts as stopped: those run
 # from $BIN (the supervisor starts its children from its own directory), not
 # the stacks other people run from elsewhere.

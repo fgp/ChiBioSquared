@@ -1209,8 +1209,11 @@ hand if you no longer need it.
 *Unit files in `/etc/systemd/system/`.* A `chibiosq.service` or
 `chibiosq-web.service` there (from an installation by hand) takes
 precedence over the package's; the package warns about it on installation.
-Remove it (`rm /etc/systemd/system/chibiosq*.service && systemctl
-daemon-reload`) unless you want it. For a local change to a unit, use
+Remove it (`rm /etc/systemd/system/chibiosq.service
+/etc/systemd/system/chibiosq-web.service && systemctl daemon-reload`)
+unless you want it. (`chibiosq-dev.service` and `chibiosq-web-dev.service`
+there are the units of a development set-up, from `deploy/`: they run the
+stack from `/root/chibio` with test data and conflict with the package's.) For a local change to a unit, use
 `systemctl edit chibiosq` (a drop-in file), not the file in
 `/lib/systemd/system/`, which an upgrade replaces.
 

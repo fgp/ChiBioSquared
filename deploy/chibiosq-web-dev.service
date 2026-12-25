@@ -1,0 +1,30 @@
+# Chi.Bio OS, DEVELOPMENT AND TEST deployments: the web service from
+# /root/chibio/bin/, for chibiosq-dev.service (see there). Install in
+# /etc/systemd/system/ (not part of the package). It conflicts with the
+# package's units and the legacy stack. Configuration:
+# /etc/default/chibiosq-dev (optional). Otherwise as
+# deploy/chibiosq-web.service.
+[Unit]
+Description=Chi.Bio web service, development/test deployment in /root/chibio
+Conflicts=chibiosq.service chibiosq-web.service chibio-legacy.service
+After=network.target chibiosq-dev.service chibiosq.service chibiosq-web.service chibio-legacy.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/chibio
+Environment=RUST_LOG=info
+# Address and port of the web UI.
+Environment=CHIBIO_LISTEN=0.0.0.0:5000
+EnvironmentFile=-/etc/default/chibiosq-dev
+ExecStart=/root/chibio/bin/chibio-web --socket-dir /run/chibio
+# Log rate limit (journald drops the excess and logs how many it dropped):
+# a bug that logs in a loop cannot push the older logs out of the journal's
+# size cap (deploy/journald-chibio.conf). Fault storms peak at about 500
+# lines a minute with eight reactors.
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=1000
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
