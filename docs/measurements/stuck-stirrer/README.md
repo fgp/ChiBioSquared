@@ -635,3 +635,93 @@ train needs at least 0.3 s. Random lengths are now 0.3–4 s, and a bar
 believed stuck gets 4 s every cycle, giving up after 10 in a row. The same
 in std, except that std's pauses and off halves are always 0 (the test
 copy: the wiggle's off level, 0 or `stir_idle`).
+
+## Run 25: the merged monitor, idle 0 / 0.2 / 0.25 (from 2026-12-17)
+
+Experiment `2026-12-17T12-58-11_stirring-monitor-0.9-run-25-merged-idle-0-0.2-0.25`,
+from 21:58 JST, on master 426d094 as deployed in production (the std
+scripts from the library: thermostat, chemostat, od, stirring_monitor;
+not the test copies). M0, M3, M7 (water; M4 not joined; M7 is now device
+51211625181728357670). Stirring 0.9, cycle 1 min, no pumping (rates 0),
+thermostat 26.5 °C (M7 27.5 °C). The idle level rotates every 2 h from
+21:58 (user), so that each reactor runs each level in turn; the run goes
+on until the user stops it (a real experiment is planned for 12-18):
+
+| Period (2 h) | M0 | M3 | M7 |
+|---|---|---|---|
+| 0, 3, 6, … | 0 | 0.2 | 0.25 |
+| 1, 4, 7, … | 0.2 | 0.25 | 0 |
+| 2, 5, 8, … | 0.25 | 0 | 0.2 |
+
+Questions: do the reduced wiggles (1 s trains, 0.5 s pauses, at most 4 s,
+give-up after 10) free bars as well as before; any side effects (false
+wiggles, give-ups, script errors); which idle level avoids still-looking
+starts. The RPC session runs a simulated 8-reactor experiment on the device
+in parallel (about half the CPU for 70 min, no hardware access).
+
+**23:31 JST: M3 and M7 to 37 °C** (user: does the temperature change
+anything?); M0 stays at 26.5 °C. Heat-up at duty 1.0 for about 5 min
+(26.8 → 34.3 °C), then the thermostat backed off (duty 0.2–0.3) and crept
+up to 36.9–37.0 °C by 23:50 without overshoot. The monitor stayed at rest
+throughout (belief 9·10⁻⁸, no wiggles). The watcher's cut-off is now 38.5 °C.
+
+**Status 12-18 09:07 JST (11 h, 5½ rotations):** 2 wiggles in all, both on
+M3 during period 2 (idle 0, 37 °C): 02:05 and 03:36. Each time one cycle
+looked still (belief 0.0011), the next too, then one wiggle of 1.24 s
+(a single train of 0.088 / 0.096 s pulses); the following cycle turned
+(belief back to 0). No give-ups, no script errors, no false alarms
+elsewhere: M0 (26.5 °C) and M7 (37 °C) never wiggled, M7 also not at
+idle 0 (periods 1 and 4).
+
+**Ended 12-18 10:35 JST** (user): all scripts off, experiment ended (data
+kept). Total 12.6 h: 2 wiggles (M3, idle 0, 37 °C), each freed the bar at
+the first try with one 1.24 s train; no give-ups, no false alarms, no
+script errors.
+
+## The user's first experiment: idle stirring and the OD (2026-12-18)
+
+Experiment `2026-12-18T05-55-18_First-proper-run-this-time-with-pumps-3-4-and-stirring-monitor`
+(user's, from 14:55 JST; std scripts, stirring 1.0, 37 °C; M0, M4 idle 0.25,
+M3, M7 idle 0). Watched read-only; the only intervention (user's permission):
+M3 and M7 alternated between idle 0 and 0.25 hourly, 18:06–21:06.
+
+- **OD:** idling at 0.25 changed neither the mean nor the noise of `od.raw`.
+  Against the trend of the 10 min before, the readings in the 5 min after
+  each switch moved by under 0.5 % (18:06, 20:06, 21:06; M3 from clear to
+  OD 0.26). Noise per hour: M3 0.27–0.35 %, M7 0.31–0.40 %, either level.
+  A 6.5 % step on M3 (1.2 % on M7) at 18:12, back to the level before the
+  inoculation (17:24), did not reverse at idle 0 again: probably something in
+  the light path (bubble, clump) freed by the turning bar, not the idling.
+- **Wiggles:** M3 wiggled 11 times in its first hour at 0.25 (1–3 per hour at 0),
+  each a single 1.24 s wiggle, turning again in the next cycle; M7 not at all.
+  The monitor's learned gap stirred : settled is huge (OD ×0.14, LED C ×26 on
+  M3), so a few-% shift of the settled readings cannot fake a stuck bar: the
+  vortex was missing in two phases in a row. A likely cause is the bar slipping
+  out of step when the field jumps from 0.25 to 1.0. Wiggles grew with the
+  culture on M3 and M0 (M0 4 → 17 from 18:00 to 21:08, always idle 0.25);
+  whether a turbid culture shrinks the stirred : settled gap is open.
+- From 21:13 the user set idle 0.25 on all reactors.
+
+**Watching ended 12-19 19:53 JST** (user; the experiment itself keeps
+running, untouched). From 21:13 on all four reactors idled at 0.25. Totals
+and ODs (watcher log, every 5 min):
+
+| Time  | M0 OD | M0 wiggles | M3 OD | M3 wiggles | M4 OD | M4 wiggles | M7 OD | M7 wiggles |
+|-------|-------|-----------|-------|-----------|-------|-----------|-------|-----------|
+| 01:50 | 0.46  | 50        | 0.46  | 114       | ≈0    | 1         | ≈0    | 0         |
+| 05:50 | 0.59  | 68        | 0.46  | 175       | ≈0    | 1         | ≈0    | 0         |
+| 09:56 | 2.81  | 77        | 2.43  | 232       | 0.05  | 1         | 0.05  | 0         |
+| 13:57 | 3.98  | 80        | 3.79  | 279       | 0.07  | 1         | 0.07  | 0         |
+| 19:53 | 4.71  | 83        | 4.75  | 316       | 0.05  | 1         | 0.06  | 0         |
+
+No give-ups, no failed OD readings, no script errors. Wiggles per hour on
+M3 stayed at 13–16 from 01:50 to 11:56 while its OD rose from 0.5 to 3, then
+fell to about 5–8; on M0 they fell from about 4–5 to 0–1. In the
+stuck-looking phases (from the 8-s poll of M3 and M0) OD and LED both read
+within about 0.06 log units of the settled culture, with a spread within the
+phase of at most 0.03; of 134 phases, 99 showed the full vortex, 32 none, 3
+in between. Whether those phases mean a missing vortex or a vortex that
+wanders off the light path for the whole phase (the user has seen it move
+chaotically, on a time scale like that of the readings) is open. The logs
+and analysis scripts are in the session notes folder
+(`stirring-monitor-experiment-2026-12-18/`).
