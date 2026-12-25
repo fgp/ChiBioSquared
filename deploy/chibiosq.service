@@ -37,9 +37,14 @@
 # * Configuration: /etc/default/chibiosq (optional; example in
 #   deploy/chibiosq.default) overrides the defaults set with Environment=
 #   below. Both units read it.
+# * Conflicts=chibio-legacy.service: where a unit of that name runs the
+#   legacy software (as on the lab's device), it and this stack never drive
+#   the I2C bus at the same time: starting one stops the other. Where no
+#   such unit exists, systemd ignores it.
 [Unit]
 Description=Chi.Bio control stack (supervisor, HAL, datalogger, reactors, manager)
-After=network.target
+Conflicts=chibio-legacy.service
+After=network.target chibio-legacy.service
 
 [Service]
 Type=simple

@@ -10,7 +10,8 @@
 # set with Environment= below.
 [Unit]
 Description=Chi.Bio web service
-After=network.target chibiosq.service
+Conflicts=chibio-legacy.service
+After=network.target chibiosq.service chibio-legacy.service
 
 [Service]
 Type=simple
