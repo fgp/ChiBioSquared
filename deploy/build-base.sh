@@ -410,9 +410,13 @@ install -d -m 0755 "$R/etc/systemd/journald.conf.d"
 cat >"$R/etc/systemd/journald.conf.d/chibio.conf" <<'EOF'
 # Chi.Bio OS image: the journal is the only log store (no rsyslog), kept on
 # flash so it survives reboots, with a hard size cap (journald deletes its
-# oldest files to stay within it). docs/usermanual.md, 8.3.
+# oldest files to stay within it; small daily files, so it deletes 1 MB at a
+# time). docs/usermanual.md, 8.3.
 [Journal]
 Storage=persistent
+Compress=yes
+MaxFileSec=1day
+SystemMaxFileSize=1M
 SystemMaxUse=32M
 SystemKeepFree=200M
 ForwardToSyslog=no

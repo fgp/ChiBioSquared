@@ -1241,7 +1241,9 @@ recommend replacing rsyslog with a capped journal.
 
 *Recommendation:* keep the journal on the flash with a fixed size cap of
 32 MB, and remove rsyslog. journald deletes the oldest logs to stay within
-the cap, so the logs cannot fill the flash; the cap holds weeks of normal
+the cap, so the logs cannot fill the flash. It keeps them in files of at
+most 1 MB, a new one at least daily, so it deletes them in small steps;
+the cap holds weeks of normal
 operation, and the logs survive a reboot or power cut. Programs that log
 through syslog (`/dev/log`) still do: their lines go into the journal
 (`journalctl -t sshd`, `journalctl -k` for the kernel). Setup (once, as
@@ -1323,7 +1325,7 @@ kernel 4.19.94-ti-r61) with these changes:
   except the kernel (below);
 * no rsyslog: the logs are in the journal (`journalctl`), kept on the flash
   with a size cap as in section 8.3 (`/etc/systemd/journald.conf.d/chibio.conf`:
-  at most 32 MB, at least 200 MB left free);
+  at most 32 MB in files of 1 MB, at least 200 MB left free);
 * host name `chibio` (section 8.6).
 
 *The image erases the controller.* It is an eMMC flasher: booted from an

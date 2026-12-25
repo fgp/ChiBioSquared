@@ -177,7 +177,7 @@ check "no IDE/web server leftovers" eval "[ ! -e $R/opt/cloud9 ] && [ ! -e $R/op
 check "no boot-scripts git history, no cape test video" eval "[ ! -e $R/opt/scripts/.git ] && [ ! -e $R/opt/scripts/device/bone/capes/DLPDLCR2000/nhd_test.mp4 ]"
 check "no pip packages in /usr/local" eval "[ ! -e $R/usr/local/lib/python3.7 ] && [ ! -e $R/usr/local/lib/python2.7 ]"
 check "no policy-rc.d / qemu left from the build" eval "[ ! -e $R/usr/sbin/policy-rc.d ] && [ ! -e $R/usr/bin/qemu-arm-static ]"
-check "journal on flash, capped (journald.conf.d/chibio.conf, /var/log/journal)" eval "grep -qx 'Storage=persistent' $R/etc/systemd/journald.conf.d/chibio.conf && grep -qx 'SystemMaxUse=32M' $R/etc/systemd/journald.conf.d/chibio.conf && [ -d $R/var/log/journal ]"
+check "journal on flash, capped (journald.conf.d/chibio.conf, /var/log/journal)" eval "grep -qx 'Storage=persistent' $R/etc/systemd/journald.conf.d/chibio.conf && grep -qx 'SystemMaxUse=32M' $R/etc/systemd/journald.conf.d/chibio.conf && grep -qx 'SystemMaxFileSize=1M' $R/etc/systemd/journald.conf.d/chibio.conf && [ -d $R/var/log/journal ]"
 
 echo "== secrets and leftovers"
 check "no SSH host keys" eval "! ls $R/etc/ssh/ssh_host_* 2>/dev/null | grep -q ."
