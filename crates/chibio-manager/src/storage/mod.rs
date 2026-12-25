@@ -27,7 +27,7 @@ mod tests;
 use std::path::PathBuf;
 
 pub use db::DbError;
-pub use experiment::{CurrentExperiment, ExperimentStore, Listed, NewExperiment};
+pub use experiment::{CurrentExperiment, ExperimentStore, Listed, NewExperiment, describe_library};
 pub use io::Io;
 pub use layout::Layout;
 

@@ -21,6 +21,14 @@
 //! ones are `null`). Refused while a manager holds the lock (the stack
 //! runs); it holds the lock itself meanwhile. `chibioctl --offline` runs
 //! it. Exit code 1 with the error on stderr.
+//!
+//! Besides those, `describe_scripts {"root": DIR}` loads the library root
+//! `DIR` alone (no data root, no lock: also while the stack runs) and
+//! prints what an experiment's creation records of a copy of it in the
+//! table `scripts`: an array, by path, of `{"path", "sha256", "info",
+//! "error"}`, `info` the column's JSON text or `null`, `error` the reason
+//! the file does not load or `null`
+//! (deploy/upgrade-during-experiment.sh).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -163,6 +171,17 @@ fn run(args: &Args) -> Result<(), String> {
 fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
     use chibio_cq::MonoNs;
     use serde_json::Value as J;
+    let a: serde_json::Map<String, J> = match cmd.get(1) {
+        Some(s) => serde_json::from_str(s).map_err(|e| format!("the arguments: {e}"))?,
+        None => serde_json::Map::new(),
+    };
+    fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Map<String, J>, k: &str) -> Result<T, String> {
+        serde_json::from_value(a.get(k).cloned().unwrap_or(J::Null)).map_err(|e| format!("argument {k}: {e}"))
+    }
+    // Reads no data of the stack: no lock.
+    if cmd[0] == "describe_scripts" {
+        return describe_scripts(&arg::<PathBuf>(&a, "root")?);
+    }
     let dir = chibio_cq::sock::socket_dir(args.socket_dir.as_deref());
     let lock_path = chibio_manager::lock_path(&dir);
     if let Some(parent) = lock_path.parent() {
@@ -172,13 +191,6 @@ fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
         let holder = pidlock::holder(&lock_path).map_or("pid unknown".to_string(), |p| format!("pid {p}"));
         format!("the stack runs (chibio-manager, {holder}): use the online commands")
     })?;
-    let a: serde_json::Map<String, J> = match cmd.get(1) {
-        Some(s) => serde_json::from_str(s).map_err(|e| format!("the arguments: {e}"))?,
-        None => serde_json::Map::new(),
-    };
-    fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Map<String, J>, k: &str) -> Result<T, String> {
-        serde_json::from_value(a.get(k).cloned().unwrap_or(J::Null)).map_err(|e| format!("argument {k}: {e}"))
-    }
     let script_dir = args.script_dir.clone().unwrap_or_else(|| args.data_root.join("scripts"));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let local = chibio_manager::local::Local::new(
@@ -221,13 +233,32 @@ fn offline(args: &Args, cmd: &[String]) -> Result<String, String> {
             }
             other => {
                 return Err(bad(format!(
-                    "unknown command {other:?} (experiments, experiment_state, experiment_scripts, export_page, history, records, query)"
+                    "unknown command {other:?} (experiments, experiment_state, experiment_scripts, export_page, history, records, query, describe_scripts)"
                 )));
             }
         })
     });
     let out = out.map_err(|e| e.to_string())?;
     serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+/// `describe_scripts` (see the module docs).
+fn describe_scripts(root: &std::path::Path) -> Result<String, String> {
+    if !root.is_dir() {
+        return Err(format!("no such directory: {}", root.display()));
+    }
+    let lib = chibio_script::library::ScriptLibrary::new(root);
+    let mut files =
+        chibio_manager::storage::describe_library(root, &|r, p| lib.describe(r, p)).map_err(|e| e.to_string())?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let rows = files
+        .iter()
+        .map(|f| {
+            let (info, error) = chibio_manager::storage::db::script_columns(f).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"path": f.path, "sha256": f.sha256, "info": info, "error": error}))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    serde_json::to_string(&rows).map_err(|e| e.to_string())
 }
 
 fn bad(message: String) -> chibio_api::control::ControlError {

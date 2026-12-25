@@ -157,6 +157,44 @@ pub fn resolve_member(spec: &MemberSpec, hashes: &BTreeMap<String, String>, adde
     Ok(Member { device: spec.device.clone(), scripts, added_at, joined_at: None })
 }
 
+/// What the database records of the script file `rel` with content
+/// `bytes`, without the declarations (see [`describe_files`]).
+fn script_file(rel: &Path, bytes: &[u8]) -> ScriptFile {
+    ScriptFile {
+        path: rel.to_string_lossy().replace('\\', "/"),
+        sha256: sha256_hex(bytes),
+        info: Err(String::new()),
+    }
+}
+
+/// Loads the declarations of `scripts`, files under the library root
+/// `root`, with `describe(root, path)`: a file that does not load gets the
+/// reason as its `Err`.
+fn describe_files(root: &Path, scripts: &mut [ScriptFile], describe: &dyn Fn(&Path, &str) -> ScriptInfo) {
+    for s in scripts {
+        let mut info = describe(root, &s.path);
+        s.info = match info.error.take() {
+            Some(e) => Err(e),
+            None => Ok(info),
+        };
+    }
+}
+
+/// The script files under the library root `root` (every file
+/// [`walk`](chibio_script::library::walk) finds), recorded as an
+/// experiment's creation records its copy of the library (table `scripts`:
+/// path, SHA-256, declarations loaded with `describe(root, path)`).
+/// `chibio-manager --offline describe_scripts`.
+pub fn describe_library(root: &Path, describe: &dyn Fn(&Path, &str) -> ScriptInfo) -> Result<Vec<ScriptFile>> {
+    let mut out = Vec::new();
+    for (full, rel) in chibio_script::library::walk(root) {
+        let bytes = std::fs::read(&full).map_err(io_err(&full))?;
+        out.push(script_file(&rel, &bytes));
+    }
+    describe_files(root, &mut out, describe);
+    Ok(out)
+}
+
 impl ExperimentStore {
     pub fn new(layout: Layout, io: Io, clock: Arc<dyn Clock>) -> Self {
         ExperimentStore { layout, io, clock, conn: Arc::new(Mutex::new(None)) }
@@ -255,14 +293,7 @@ impl ExperimentStore {
         let mut scripts = self.copy_library(library, &tmp_dir)?;
         // Loaded from the copy, once all of it is there: a script may refer
         // to the others.
-        let copy = chibio_store_read::scripts_dir(&tmp_dir);
-        for s in &mut scripts {
-            let mut info = describe(&copy, &s.path);
-            s.info = match info.error.take() {
-                Some(e) => Err(e),
-                None => Ok(info),
-            };
-        }
+        describe_files(&chibio_store_read::scripts_dir(&tmp_dir), &mut scripts, describe);
         let hashes: BTreeMap<String, String> = scripts.iter().map(|s| (s.path.clone(), s.sha256.clone())).collect();
         let members =
             match new.members.iter().map(|m| resolve_member(m, &hashes, new.created)).collect::<Result<Vec<_>>>() {
@@ -321,11 +352,7 @@ impl ExperimentStore {
                 dirs.extend(parent.ancestors().take_while(|d| *d != dest).map(Path::to_path_buf));
             }
             self.io.write_synced(&to, &bytes)?;
-            out.push(ScriptFile {
-                path: rel.to_string_lossy().replace('\\', "/"),
-                sha256: sha256_hex(&bytes),
-                info: Err(String::new()),
-            });
+            out.push(script_file(&rel, &bytes));
         }
         // Children before their parents: longer paths first.
         let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();

@@ -528,7 +528,14 @@ limit: a reactor's status and variables are read from the manager's
   printed as JSON, an error goes to stderr with exit code 1. Without the
   live window, `history` and `records` read the database only. Refused
   while the manager's lock file is held (the stack runs). `chibioctl
-  --offline` runs it (found next to `chibioctl`).
+  --offline` runs it (found next to `chibioctl`). One command more,
+  without a method: `describe_scripts {"root": DIR}` loads `DIR` as the
+  only library root and prints what an experiment's creation records of a
+  copy of it in the table `scripts` (the same code): an array, by path,
+  of `{path, sha256, info, error}`, `info` the column's JSON text (a
+  `ScriptInfo`) or `null`, `error` the reason the file does not load or
+  `null`. It reads no data root and takes no lock, so it also runs beside
+  the stack (deploy/upgrade-during-experiment.sh uses it).
 
 ### Experiment database
 

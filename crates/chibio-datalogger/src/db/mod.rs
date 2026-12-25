@@ -46,7 +46,7 @@ pub use chibio_store_read::{
     TimeBaseRow, VType, json_err,
 };
 pub use writer::{DeviceWrite, ExperimentDb, Row, RowBody, RowTimes, StateCommit};
-pub use manager::{ManagerDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport};
+pub use manager::{ManagerDb, TRUNCATE_ATTEMPTS, TRUNCATE_PAUSE, TickReport, script_columns};
 use chibio_store_read::{check_header, wal_bytes};
 
 /// File name of the experiment database inside the experiment folder.

@@ -67,6 +67,16 @@ fn fsync_dir(dir: &Path) -> Result<()> {
         .map_err(|source| DbError::Io { path: dir.to_path_buf(), source })
 }
 
+/// The `info` and `error` columns of a file's row in the table `scripts`, as
+/// [`ManagerDb::create`] writes them: the declarations as JSON text (a
+/// `ScriptInfo`), or the reason the file does not load.
+pub fn script_columns(s: &ScriptFile) -> Result<(Option<String>, Option<&str>)> {
+    Ok(match &s.info {
+        Ok(i) => (Some(serde_json::to_string(i).map_err(json_err("scripts.info"))?), None),
+        Err(e) => (None, Some(e.as_str())),
+    })
+}
+
 /// The manager's read-write connection (short single-row transactions).
 pub struct ManagerDb {
     conn: Connection,
@@ -114,10 +124,7 @@ impl ManagerDb {
             {
                 let mut st = tx.prepare("INSERT INTO scripts (path, sha256, info, error) VALUES (?1, ?2, ?3, ?4)")?;
                 for s in scripts {
-                    let (info, error) = match &s.info {
-                        Ok(i) => (Some(serde_json::to_string(i).map_err(json_err("scripts.info"))?), None),
-                        Err(e) => (None, Some(e.as_str())),
-                    };
+                    let (info, error) = script_columns(s)?;
                     st.execute(params![s.path, s.sha256, info, error])?;
                 }
             }
