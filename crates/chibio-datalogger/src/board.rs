@@ -347,6 +347,11 @@ pub struct Board {
     tick: u64,
     /// The warnings about items of a foreign experiment (tests).
     foreign_warnings: u64,
+    /// The warnings about items while the current experiment could not be
+    /// opened (tests).
+    unopened_warnings: u64,
+    /// The experiment this process closed last (its late items warn).
+    closed_last: Option<ExperimentId>,
     /// The senders' dropped updates since the start (docs/datasink.md
     /// 5.4).
     dropped_updates: u64,
@@ -393,6 +398,8 @@ impl Board {
             flushes: Vec::new(),
             tick: 0,
             foreign_warnings: 0,
+            unopened_warnings: 0,
+            closed_last: None,
             dropped_updates: 0,
             last_commit: None,
             commit_error: None,
@@ -475,20 +482,40 @@ impl Board {
     }
 
     /// Logs a value or event of connection `conn` tagged with an experiment
-    /// that is not the open one (once per connection and id).
-    fn check_tag(&mut self, conn: ConnId, experiment: Option<ExperimentId>) {
+    /// that is not the open one, stamped `stamp_us` (once per connection
+    /// and id). While an experiment is open, only an item written since it
+    /// began is a foreign one: an idle reactor's values keep the id of the
+    /// experiment they were last written in, and its sink sends them again
+    /// on a new connection. While the current experiment could not be
+    /// opened, its items are logged and counted apart
+    /// ([`unopened_warnings`](Self::unopened_warnings)). With none current,
+    /// only the items of the experiment this process closed last are: a
+    /// member's items that came after the end.
+    fn check_tag(&mut self, conn: ConnId, experiment: Option<ExperimentId>, stamp_us: u64, arrival: Stamp) {
         let Some(id) = experiment else { return };
         let open = self.open_id();
         if open == Some(id) {
             return;
         }
+        let since_start = self.t_exp(stamp_us, arrival).is_some_and(|t| t >= 0.0);
+        let unopened = open.is_none() && self.not_open.is_some();
+        let warn = match open {
+            Some(_) => since_start,
+            None => unopened || self.closed_last == Some(id),
+        };
         let Some(c) = self.conns.get_mut(&conn) else { return };
-        if c.warned.insert(id) {
+        if !warn || !c.warned.insert(id) {
+            return;
+        }
+        match open {
+            Some(o) => tracing::warn!(conn = %c.name, experiment = %id, open = %o, "items of another experiment than the open one: relayed, not stored"),
+            None if unopened => tracing::warn!(conn = %c.name, experiment = %id, "items of an experiment while none is open: relayed, not stored"),
+            None => tracing::warn!(conn = %c.name, experiment = %id, "items of the experiment ended last, after its end: relayed, not stored"),
+        }
+        if unopened {
+            self.unopened_warnings += 1;
+        } else {
             self.foreign_warnings += 1;
-            match open {
-                Some(o) => tracing::warn!(conn = %c.name, experiment = %id, open = %o, "items of another experiment than the open one: relayed, not stored"),
-                None => tracing::warn!(conn = %c.name, experiment = %id, "items of an experiment while none is open: relayed, not stored"),
-            }
         }
     }
 
@@ -590,7 +617,7 @@ impl Board {
                     return;
                 }
                 for e in &entries {
-                    self.check_tag(conn, e.experiment);
+                    self.check_tag(conn, e.experiment, e.stamp, arrival);
                 }
                 let Some(c) = self.conns.get_mut(&conn) else { return };
                 for mut e in entries {
@@ -616,7 +643,7 @@ impl Board {
             Input::Events(events) => {
                 if key.is_some() {
                     for e in &events {
-                        self.check_tag(conn, e.experiment);
+                        self.check_tag(conn, e.experiment, e.stamp, arrival);
                     }
                 }
                 // The system has no checkpoints: its events are immediate.
@@ -1128,6 +1155,7 @@ impl Board {
     }
 
     pub fn close_experiment(&mut self) {
+        self.closed_last = self.open_id().or(self.closed_last);
         self.open = None;
         self.time = None;
         self.anchor = None;
@@ -1437,6 +1465,12 @@ impl Board {
     /// How many times items of a foreign experiment were logged.
     pub fn foreign_warnings(&self) -> u64 {
         self.foreign_warnings
+    }
+
+    /// How many times items were logged while the current experiment could
+    /// not be opened.
+    pub fn unopened_warnings(&self) -> u64 {
+        self.unopened_warnings
     }
 
     pub fn device_time(&self, device: &DevKey) -> Option<f64> {

@@ -1847,10 +1847,16 @@ sending again. The events and history rows that arrived meanwhile and
 would have been stored are lost: the datalogger counts them, and the
 open's next commit writes a `records_lost` event per device with their
 count and time range (they were never numbered: no `seq` range).
-An item that carries an id which is not the open experiment's (or arrives
-while none is open) is a warning in the datalogger's log, once per
-connection and id: normally a member that was absent at an end, or the
-shadow an owner resends after a restart of the datalogger.
+An item that carries an id which is not the open experiment's is relayed
+only. It is a warning in the datalogger's log (once per connection and
+id) only if it was written since the open experiment began (by its
+stamp): that never happens. An older one is not: an idle reactor's
+values keep the id of the experiment they were last written in until its
+next first join, and its sinks resend them on a new connection, after a
+restart of the datalogger. With none open, the items of the experiment
+the datalogger closed last are a warning (a member's items that came
+after the end), and while the current experiment could not be opened its
+items are a warning of their own; any other id is not.
 
 The datalogger writes nothing of a boot before that boot's `time_base`
 row: when it opens an experiment (at its own start or its retry, or

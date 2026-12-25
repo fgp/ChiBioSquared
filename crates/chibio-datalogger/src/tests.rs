@@ -466,8 +466,11 @@ fn a_reconnecting_owner_sends_its_full_state_others_are_untouched() {
 /// Only what is tagged with the open experiment's id is stored
 /// (docs/design.md 6.10): an idle reactor's items (no id) and those of
 /// another experiment are relayed only, without experiment time; the same
-/// connection's items with the id are stored. Items of a foreign id are
-/// logged once per connection and id.
+/// connection's items with the id are stored. Items of a foreign id
+/// written since the experiment began are logged once per connection and
+/// id; one written before it (an idle reactor's value of an earlier
+/// experiment, resent) is not; with none open, only the late items of the
+/// experiment closed last are.
 #[test]
 fn only_items_of_the_open_experiment_are_stored() {
     let rig = Rig::new();
@@ -491,7 +494,15 @@ fn only_items_of_the_open_experiment_are_stored() {
     let items = sub.take();
     assert!(items.iter().any(|i| matches!(i, StreamItem::Values { entries, .. } if entries.iter().any(|e| e.key == "var/hw.u" && e.experiment == Some(rig.id)))));
     assert!(items.iter().any(|i| matches!(i, StreamItem::Events { records, .. } if records[0].experiment == Some(rig.id) && records[0].t_exp.is_some())));
-    // Another experiment's: relayed only, and warned about once.
+    // An earlier experiment's value, written before this one began (an
+    // idle reactor's shadow, resent): relayed only, no warning.
+    let earlier = Some(ExperimentId::from_bits(0xbeef));
+    o.tagged(earlier).set_at(rig.now() - 50_000_000, "var/hw.v", 5.0).checkpoint();
+    assert_eq!(rig.live(DEV2)["var/hw.v"], Some(PlainValue::Float(5.0)), "relayed");
+    assert_eq!(warnings(), 0, "written before the experiment began: no warning");
+    // Another experiment's, written since this one began: relayed only,
+    // and warned about once.
+    rig.clock.advance(Duration::from_secs(1));
     let other = Some(ExperimentId::from_bits(0xdead));
     o.tagged(other).set("var/hw.u", 3.0).event("foreign").checkpoint();
     o.set("var/hw.u", 4.0).checkpoint();
@@ -507,11 +518,15 @@ fn only_items_of_the_open_experiment_are_stored() {
     let o2 = connect(&rig, 21, DEV2, "script:s");
     o2.tagged(other).set("var/s.x", 1.0).checkpoint();
     assert_eq!(warnings(), 2);
-    // With no experiment open: relayed only, warned about.
+    // With no experiment open: the experiment closed last's late items are
+    // warned about, any other id's are not.
     rig.ds.close_experiment(&rig.folder).unwrap();
     let o3 = connect(&rig, 22, DEV, "script:s");
     o3.set("var/s.x", 2.0).checkpoint();
     assert_eq!(warnings(), 3);
+    o3.tagged(other).set("var/s.y", 2.0).checkpoint();
+    assert_eq!(warnings(), 3, "not the experiment closed last");
+    assert_eq!(rig.ds.inspect(|b| b.unopened_warnings()), 0);
 }
 
 /// A datalogger restart (nothing uncommitted survives it) with the owners
@@ -697,6 +712,8 @@ fn a_current_experiment_that_cannot_be_opened_is_retried_alerted_and_its_gap_mar
         rig.clock.advance(Duration::from_secs(1));
         a.event("e2").checkpoint();
         assert!(rig.ds.inspect(|b| b.open().is_none()));
+        // The current experiment's items: logged apart, not as foreign.
+        assert_eq!(rig.ds.inspect(|b| (b.unopened_warnings(), b.foreign_warnings())), (1, 0));
     }
     // The committer's retry, every OPEN_RETRY while nothing is open.
     rig.ds.spawn_committer().unwrap();

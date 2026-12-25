@@ -286,8 +286,15 @@ const COLD_TARGET: f64 = 10.0;
 const MAX_IR: f64 = 33.5;
 
 /// The datalogger's warning for an item of another experiment than the
-/// open one (or of one while none is open).
-const FOREIGN: &str = "relayed, not stored";
+/// open one, written since the open one began (design.md 7.3): never
+/// expected.
+const FOREIGN: &str = "items of another experiment than the open one";
+/// Its warning for a late item of the experiment it closed last (a member
+/// stopped late at the end).
+const LATE: &str = "items of the experiment ended last";
+/// Its warning for an item of the current experiment while it could not
+/// be opened (the open's retry; its gap is marked as lost).
+const UNOPENED: &str = "items of an experiment while none is open";
 
 /// A process of the stack.
 enum Proc {
@@ -583,6 +590,10 @@ struct Stress {
     devices: Vec<DeviceId>,
     /// Foreign-id warnings seen in the logs so far.
     foreign: usize,
+    /// The same, of items written during a run (never expected).
+    foreign_run: usize,
+    /// The warnings about items while the experiment was not open.
+    unopened: usize,
     /// The datalogger's process at the last check.
     dl_pid: Option<u32>,
     /// The logs' lengths at the last check.
@@ -990,18 +1001,31 @@ impl Stress {
             (t2 - t1).as_secs_f64(),
             t2.elapsed().as_secs_f64()
         );
-        // Items of another experiment during a run: only the shadows an
-        // idle reactor resends to a restarted datalogger (its values of the
-        // last experiment: what it released at that stop).
-        let n = self.foreign_warnings();
-        let pid = self.st.datalogger_pid();
-        if n > self.foreign {
-            assert!(pid != self.dl_pid, "{what}: {} foreign-id warnings during the run without a datalogger restart", n - self.foreign);
-            eprintln!("[stress] {what}: {} foreign-id warnings after a datalogger restart", n - self.foreign);
+        // Items of another experiment written during the run: never (an
+        // idle reactor's shadow of the last experiment, resent to a
+        // restarted datalogger, was written before this one began). Late
+        // items of the last experiment (after its end's checks) and the
+        // current experiment's items while it could not be opened are only
+        // counted.
+        let run = self.count_in_logs(FOREIGN);
+        if run > self.foreign_run {
             self.print_warnings_since(&self.marks.clone());
-            *self.log.counts.entry("foreign-id warnings after a datalogger restart".into()).or_default() += (n - self.foreign) as u32;
+            panic!("{what}: {} foreign-id warnings during the run", run - self.foreign_run);
+        }
+        self.foreign_run = run;
+        let n = self.foreign_warnings();
+        if n > self.foreign {
+            eprintln!("[stress] {what}: {} warnings about late items of the last experiment", n - self.foreign);
+            self.print_warnings_since(&self.marks.clone());
+            *self.log.counts.entry("late items of the last experiment".into()).or_default() += (n - self.foreign) as u32;
         }
         self.foreign = n;
+        let unopened = self.count_in_logs(UNOPENED);
+        if unopened > self.unopened {
+            *self.log.counts.entry("items while the experiment was not open".into()).or_default() += (unopened - self.unopened) as u32;
+        }
+        self.unopened = unopened;
+        let pid = self.st.datalogger_pid();
         self.dl_pid = pid;
         self.marks = self.log_marks();
         self.sample_rss();
@@ -1031,11 +1055,16 @@ impl Stress {
 
     /// The datalogger's foreign-id warnings in the stack's logs.
     fn foreign_warnings(&self) -> usize {
+        self.count_in_logs(FOREIGN) + self.count_in_logs(LATE)
+    }
+
+    /// How often `pattern` occurs in the stack's logs.
+    fn count_in_logs(&self, pattern: &str) -> usize {
         std::fs::read_dir(&self.st.log_dir)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().matches(FOREIGN).count())
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().matches(pattern).count())
             .sum()
     }
 
@@ -2276,6 +2305,7 @@ impl Stress {
         self.log.foreign_at_ends += n - foreign;
         self.log.datalogger_faulted = false;
         self.foreign = n;
+        self.foreign_run = self.count_in_logs(FOREIGN);
         self.dl_pid = self.st.datalogger_pid();
         self.marks = self.log_marks();
     }
@@ -2652,6 +2682,8 @@ fn stress_whole_experiments_with_faults_in_every_phase() {
         log: Log::default(),
         devices,
         foreign: 0,
+        foreign_run: 0,
+        unopened: 0,
         dl_pid: None,
         marks: BTreeMap::new(),
         real,
