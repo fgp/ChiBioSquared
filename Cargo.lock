@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-api"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-clock",
  "serde",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-clock"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "libc",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-control"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-cq"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "libc",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-datalogger"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-hal"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-hal-core"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-manager"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-script"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-sim"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-store-read"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "chibio-api",
  "chibio-clock",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-supervisor"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-testkit"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "chibio-api",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "chibio-web"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "chibioctl"
-version = "0.9.0-alpha.3"
+version = "0.9.0-alpha.4"
 dependencies = [
  "anyhow",
  "chibio-api",
