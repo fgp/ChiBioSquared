@@ -1663,11 +1663,34 @@ each signalled in every cycle, also when no pump runs:
 3. **After the stirring restarted**: once the stirrer stirs steadily again (5 s
    after its start, in the run that emits `chemostat.stirring`), the event
    `chemostat.stirring_after_wastepump`. With a `stir_level` of 0, or if the stirrer
-   stops before it gets going, it comes at once.
+   stops before it gets going, it comes at once. Its argument is the time
+   (`now()`) at which the stirring phase ends: the tick that begins the next
+   cycle, `cycle` minutes after the one that began this cycle (already past if
+   the stirrer stopped before it got going).
 
 `medium_timing` says in which phase pump 1 runs (by default with pump 2, as in
 legacy); `pump3_manual` and `pump4_manual` have the same choice for pumps 3 and 4
-(section 10.7b). Pumps in the same phase run at the same time. With pump 1 in
+(section 10.7b). Pumps in the same phase run at the same time.
+
+**Split doses.** With `"stirring_after_wastepump_splitdose"` a pump's dose of
+`D` s for the cycle starts in phase 3 as well, but is split into `n` sub-doses
+spread over the stirring phase. It is planned at phase 3 (`t3`), with the time
+`W` = the end of the stirring phase − 5 s − `t3` (5 s of safety before the next
+stop): `n` = min(⌊(`W` − `D`) / 3 s⌋ + 1, ⌊`D` / `dose_min`⌋), as many as fit
+with at least 3 s from the end of one to the start of the next, none shorter
+than `dose_min`. Each is `D` / `n` s, rounded to 1 ms, the last the rest, so
+that they add up to `D`. The first starts at `t3`, the last ends 5 s before the
+next stop, and the gaps between them are equal. With `n` ≤ 1 (a dose shorter
+than 2 × `dose_min`, or a stirring phase too short) the dose runs in one piece
+at `t3`, as with `"stirring_after_wastepump"`. A sub-dose that is due late (after a
+pause) still runs if it ends before the next stop, in the 5 s of safety if need
+be, and the next starts 3 s after its end at the earliest; one that would end
+after the stop is skipped, with the rest of the dose, and a warning says how
+much. The chemostat's ticks drop the pending one-shot of pump 1's next sub-dose
+(`clear_events`) and arm it again. The split does not depend on the stirring:
+with a `stir_level` of 0 it is spread over the time from the end of pump 2 to
+5 s before the next stop. The gap (3 s) and the safety (5 s) are constants of
+the scripts (`SPLIT_GAP`, `SPLIT_SAFETY`). With pump 1 in
 phase 2, pump 2 is started first in the same run, so pump 1 does not start if
 pump 2 cannot be started (section 5.3). While phase 1 is not over, the next cycle
 waits, so the medium is always followed by the waste pump. What is left of the previous minute, after a pause, is
@@ -1683,7 +1706,8 @@ condition when the next cycle should begin, that begins a minute later.
 | `cycle` | input | 1 min | how often to measure and pump, in whole minutes; legacy's is 1 |
 | `stir_override` | bidirectional, advanced | −1 | 0 or more: while the stirrer is meant to run **and somebody holds `stirring`**, it runs at this level instead of `stir_level`, at once; without a holder it is ignored, and the release of `stirring` returns to `stir_level`, so a value left behind cannot outlast the hold. For another script that frees a stuck stir bar with pulse trains (the stirring monitor) while it holds `stirring`; it owns this variable (`own`), so the runtime sets it back to −1 when that script is deactivated |
 | `flow` | input | 4 ml/s | the flow of a running pump, taken to be the same for both; 4 as legacy assumes it |
-| `medium_timing` | input, choices | `"settled_while_wastepump"` | when pump 1 runs: `"settled_before_wastepump"` (phase 1: pump 2 starts once it is done), `"settled_while_wastepump"` (phase 2, at the same time as pump 2, as in legacy), `"stirring_after_wastepump"` (phase 3: once the culture is stirred again after pump 2). Read when the cycle's pumping begins |
+| `medium_timing` | input, choices | `"settled_while_wastepump"` | when pump 1 runs: `"settled_before_wastepump"` (phase 1: pump 2 starts once it is done), `"settled_while_wastepump"` (phase 2, at the same time as pump 2, as in legacy), `"stirring_after_wastepump"` (phase 3: once the culture is stirred again after pump 2), `"stirring_after_wastepump_splitdose"` (from phase 3, split over the stirring phase; see above). Read when the cycle's pumping begins |
+| `dose_min` | input | 0.33 s | with `"stirring_after_wastepump_splitdose"`: the shortest sub-dose of pump 1. Read at phase 3 |
 
 As in legacy, pump 2 does more than `pump2_rate` says until 10 cycles after
 pump 1 last ran: every cycle it runs for at least 4 times as long as pump 1
@@ -1706,6 +1730,7 @@ script is off.
 | The rates are in ml/min (legacy: the share of the time) | clearer |
 | A pump runs for its share of 60 s per minute (legacy: of 63 s, `cycleTime` × 1.05) | the period is the minute |
 | Pump 1 can also run before pump 2 or once the stirring restarted (`medium_timing`; legacy: always together, its "pump 1 after pump 2" is commented out, app.py:789-792) | the experimenter's choice, e.g. so that less fresh medium leaves through the waste tube; the default is legacy's |
+| Pump 1's dose can be split over the stirring phase (`"stirring_after_wastepump_splitdose"`; legacy: always one run per cycle) | the experimenter's choice, so that the medium mixes in gradually; the default is legacy's |
 
 ### 10.4 `od`
 
@@ -1895,11 +1920,13 @@ pump, it holds `chemostat.settled_before_wastepump` while its pump runs (for at 
 | Variable | Kind | Default | Meaning |
 |---|---|---|---|
 | `on_time` | input, recorded | 0 s | how long the pump runs per cycle, forward; 0: it stays off. At most 300 s (the HAL's limit for one run); longer than the cycle keeps it running |
-| `timing` | input, choices | `"settled_while_wastepump"` | the phase it runs in: `"settled_before_wastepump"` (`chemostat.settled_before_wastepump`), `"settled_while_wastepump"` (`chemostat.settled_while_wastepump`, as pump 2 starts), `"stirring_after_wastepump"` (`chemostat.stirring_after_wastepump`) |
+| `timing` | input, choices | `"settled_while_wastepump"` | the phase it runs in: `"settled_before_wastepump"` (`chemostat.settled_before_wastepump`), `"settled_while_wastepump"` (`chemostat.settled_while_wastepump`, as pump 2 starts), `"stirring_after_wastepump"` (`chemostat.stirring_after_wastepump`), `"stirring_after_wastepump_splitdose"` (from `chemostat.stirring_after_wastepump`, split over the stirring phase as pump 1's, section 10.3, up to the end that the event gives) |
+| `dose_min` | input | 0.33 s | with `"stirring_after_wastepump_splitdose"`: the shortest sub-dose |
 
 | Deviation from legacy | Reason |
 |---|---|
 | A time per cycle (legacy: Pump3/Pump4 `target`, the share of the cycle, −1 to 1) | simpler; forward only |
+| The time can be split over the stirring phase (`"stirring_after_wastepump_splitdose"`; legacy: one run per cycle) | as for pump 1 |
 
 ### 10.8 `legacy_control`
 
@@ -1983,7 +2010,7 @@ All of it rests on three things:
 | **The stirrer stops in every cycle** | A holder of `stirring` (the stirring monitor, up to 38 s) only delays the stop until its release or the end of its hold; the tick remembers the stop (`state.stop`) | `chemostat`: `handle_tick`, `handle_stirred` |
 | **An OD that was measured too slowly is not used** | When `od`'s hold runs out, the chemostat may already be stirring. `od` then ignores the result | `od`: `on(expired(..))`, `state.measuring` |
 | **A minute is skipped rather than cut short** | If somebody still holds `settled` at the next tick (after a pause), the tick does nothing. The old chain continues at the release | `chemostat`: `is_held("settled")` |
-| **The pumps don't run while the culture is stirred** (unless asked to) | Pump 2 starts only in phase 2, when the stirrer is off, and the stirrer is switched on when it is done (`pumped_out`; if a tick dropped that, the tick arms a one-shot for pump 2's end). Pump 1 in phases 1 and 2 is done by then: in phase 1 before pump 2 starts, in phase 2 because it runs for less than a quarter of the time (at most for as long, if both run all the time). Pumps 1, 3 and 4 run in the stirred culture only with `"stirring_after_wastepump"` | `chemostat`: `handle_measured`, `try_waste`, `handle_pumped_out`, `handle_tick` |
+| **The pumps don't run while the culture is stirred** (unless asked to) | Pump 2 starts only in phase 2, when the stirrer is off, and the stirrer is switched on when it is done (`pumped_out`; if a tick dropped that, the tick arms a one-shot for pump 2's end). Pump 1 in phases 1 and 2 is done by then: in phase 1 before pump 2 starts, in phase 2 because it runs for less than a quarter of the time (at most for as long, if both run all the time). Pumps 1, 3 and 4 run in the stirred culture only with `"stirring_after_wastepump"` or `"stirring_after_wastepump_splitdose"`. Split doses are planned to end 5 s before the next stop, and a sub-dose that would end after it is skipped | `chemostat`: `handle_measured`, `try_waste`, `handle_pumped_out`, `handle_tick`, `phase_3`, `split_step`; `pump3_manual`, `pump4_manual`: `split_step` |
 | **Medium before the waste pump is always followed by it** | Pump 2 starts when `settled_before_wastepump` is released and pump 1 is done. The tick checks that too, in case the release or pump 1's `done` was dropped, and the next cycle waits while phase 1 is not over. Holders of `settled_before_wastepump` hold it for at most their run + 1 s | `chemostat`: `try_waste`, `handle_tick`; `pump3_manual`, `pump4_manual`: `handle_settled_before_wastepump` |
 | **No pumping phase is lost** | Phase 3 comes once the stirrer stirs steadily; without stirring, or if the stirrer stops before that, at once | `chemostat`: `stir`, `handle_steady`, `stop` |
 | **More waste is removed than medium is added** | `pump2_rate` is raised to 4 × `pump1_rate` + 4.2 s of pumping per cycle if it is lower | `chemostat`: `handle_measured` |
@@ -2021,6 +2048,10 @@ Limits of this:
 * With a phase 1 longer than the cycle (long runs before the waste pump) the
   cycles are longer; with `"stirring_after_wastepump"` a long run of pump 1 may still go
   on at the next cycle's measurement, as pump 2 may with high rates.
+* Split doses are planned with the `cycle` that applies when the cycle's pumping
+  begins. If `cycle` is lowered during the stirring phase, the stirrer stops
+  before the planned end, and the remaining sub-doses may run while the culture
+  settles and is measured.
 * `fluorescence`, unlike `od`, uses a result that comes too late. The log then has a warning about
   the expired hold.
 * After a crash of the datalogger the scripts continue from a checkpoint

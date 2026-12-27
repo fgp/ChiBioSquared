@@ -12,9 +12,13 @@
 //      pump 2 starts; when it is done the stirrer starts again,
 //   3. after the stirring restarted: the event `chemostat.stirring_after_wastepump`
 //      once the stirrer stirs steadily (with `chemostat.stirring`), at once
-//      without stirring.
+//      without stirring. Its argument is the time of the tick that ends the
+//      stirring phase (the next cycle's stop).
 // All three come every cycle, also when nothing is pumped. `medium_timing` says in
 // which phase pump 1 (medium) runs: by default with the waste pump, as in legacy.
+// With `stirring_after_wastepump_splitdose` the dose of phase 3 is split into
+// sub-doses of at least `dose_min` s, spread over the stirring phase, at least
+// SPLIT_GAP apart, the last done SPLIT_SAFETY before the next stop (not in legacy).
 // Scripts that run further pumps (`pump3_manual`, `pump4_manual`) start them at the
 // event of their phase; in phase 1 they hold the condition while their pump runs.
 // With `stir_idle` above 0 the stirrer does not stop but slows to that level
@@ -38,9 +42,11 @@ declare_variable("pump1_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", d
                         label: "Medium pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
 declare_variable("pump2_rate", #{ defaultvalue: 0.0, min: 0.0, unit: "ml/min", direction: "bidirectional", record: true,
                         label: "Waste pump rate", group: "Pumps", plot: "Pumps", precision: 2 });
-declare_variable("medium_timing", #{ direction: "input", defaultvalue: "settled_while_wastepump", choices: ["settled_before_wastepump", "settled_while_wastepump", "stirring_after_wastepump"],
+declare_variable("medium_timing", #{ direction: "input", defaultvalue: "settled_while_wastepump", choices: ["settled_before_wastepump", "settled_while_wastepump", "stirring_after_wastepump", "stirring_after_wastepump_splitdose"],
                            label: "Medium pump runs", group: "Pumps",
-                           description: "settled_before_wastepump: before the waste pump; settled_while_wastepump: together with it (as in legacy); stirring_after_wastepump: once the culture is stirred again after the waste pump" });
+                           description: "settled_before_wastepump: before the waste pump; settled_while_wastepump: together with it (as in legacy); stirring_after_wastepump: once the culture is stirred again after the waste pump; stirring_after_wastepump_splitdose: from then on, split into sub-doses over the stirring phase" });
+declare_variable("dose_min", #{ direction: "input", defaultvalue: 0.33, min: 0.01, max: 300.0, unit: "s", label: "Shortest sub-dose", group: "Pumps", precision: 2,
+                      description: "with stirring_after_wastepump_splitdose: the shortest run of pump 1 that a dose is split into" });
 declare_variable("flow", #{ direction: "input", defaultvalue: 4.0, min: 0.01, max: 10.0, unit: "ml/s", label: "Flow rate when pumping", group: "Pumps", description: "of each pump" });   // 4: as in legacy
 declare_variable("stir_override", #{ direction: "bidirectional", defaultvalue: -1.0, min: -1.0, max: 1.0, label: "Stirring override", group: "Stirring", advanced: true,
                            description: "0 or more: the stirrer runs at this level now instead of the stirring level (for freeing a stuck bar); -1: off" });
@@ -57,6 +63,8 @@ const CLEAR = 4.2;                       // s; as in legacy (0.07 of its 60 s cy
 const FLUSH = 15.0;                      // s; as in legacy (0.25)
 const MAX_RUN = 300.0;                   // s; the HAL refuses longer runs of a pump
 const STEADY = 5.0;                      // s after a start: the spin-up (at most 3 s) is over
+const SPLIT_GAP = 3.0;                   // s: the least time from the end of a sub-dose to the next
+const SPLIT_SAFETY = 5.0;                // s: the last sub-dose is planned to end this long before the next stop
 
 state.minutes = 1000;                    // since the last cycle started
 state.cycles = 0;
@@ -72,6 +80,9 @@ state.timing = "settled_while_wastepump";             // `medium_timing` for thi
 state.medium_in = false;                 // pump 1's run in phase 1 is over
 state.medium_end = 0.0;                  // when pump 1's run in phase 1 ends
 state.after = false;                     // phase 3 is still to come in this cycle
+state.cycle_start = 0.0;                 // the tick that began this cycle (stopped the stirrer)
+state.stirring_end = 0.0;                // when this cycle's stirring phase ends: the next cycle's tick
+state.split = #{ id: 0, k: 0, n: 0 };    // pump 1's split dose in phase 3 (see split_plan)
 
 // What is left of the previous minute (after a pause) is dropped.
 on(every(60.0), "handle_tick", #{ clear_events: true });
@@ -84,12 +95,14 @@ on(event("chemostat.medium_in"), "handle_medium_in");
 
 fn handle_tick(info) {
     state.minutes += 1;
+    // This tick dropped the one-shot of pump 1's next sub-dose: arm it again.
+    if state.split.k < state.split.n { split_later(); }
     if state.steady {
         // The stirrer has just started: the tick dropped the pending one-shot.
         // `stirring` comes STEADY from now, and if the cycle ends now, the
         // stirrer stops once that measurement is done.
         steady_later();
-        if state.minutes >= chemostat.cycle { state.minutes = 0; state.stop = true; }
+        if state.minutes >= chemostat.cycle { state.minutes = 0; state.cycle_start = info.time; state.stop = true; }
         return;
     }
     if state.stop && !is_held("stirring") {
@@ -116,6 +129,7 @@ fn handle_tick(info) {
         return;
     }
     state.minutes = 0;
+    state.cycle_start = info.time;
     if is_held("stirring") { state.stop = true; } else { stop(); }
 }
 
@@ -167,6 +181,7 @@ fn handle_measured(info) {
     state.waste = waste;
     state.medium = if medium > 0.0 { run_time(medium) } else { 0.0 };
     state.timing = chemostat.medium_timing;
+    state.stirring_end = state.cycle_start + 60.0 * chemostat.cycle;
     state.phase = "before";
     state.drained = now() + 1.0e9;       // not before the waste pump has started
     state.medium_in = false;
@@ -195,11 +210,66 @@ fn try_waste() {
     if state.waste <= 0.0 { stir(); }
 }
 
-// Phase 3: the culture is stirred again (or will not be).
+// Phase 3: the culture is stirred again (or will not be). The argument: when the
+// stirring phase ends, at the tick that begins the next cycle (already past if the
+// stirrer stopped before it got going).
 fn phase_3() {
     state.after = false;
-    emit("stirring_after_wastepump");
-    if state.timing == "stirring_after_wastepump" && state.medium > 0.0 { pump_run("pump1", state.medium); }
+    let end = state.stirring_end;
+    emit("stirring_after_wastepump", end);
+    if state.medium <= 0.0 { return; }
+    if state.timing == "stirring_after_wastepump" { pump_run("pump1", state.medium); }
+    if state.timing == "stirring_after_wastepump_splitdose" {
+        let p = split_plan(state.medium, chemostat.dose_min, now(), end);
+        if p.n <= 1 { pump_run("pump1", state.medium); return; }
+        p.id = state.split.id + 1;
+        p.k = 0;
+        state.split = p;
+        split_step(p.id, 0);
+    }
+}
+
+// The split of a dose of `dose` s that starts at `start`, before the stirring phase
+// ends at `end`: `n` sub-doses of `d` s (the last: the rest, so that they add up to
+// the dose), each starting `every` s after the one before, ending by `end` -
+// SPLIT_SAFETY, with at least SPLIT_GAP between them, none shorter than `least`.
+// `n` <= 1: the dose is not split (it does not fit, or is too small).
+fn split_plan(dose, least, start, end) {
+    let w = end - SPLIT_SAFETY - start;
+    let fit = if w >= dose { ((w - dose) / SPLIT_GAP).floor().to_int() + 1 } else { 0 };
+    let n = min(fit, (dose / least).floor().to_int());
+    if n <= 1 { return #{ n: n }; }
+    let d = (dose / n * 1000.0).round() / 1000.0;
+    #{ n: n, d: d, last: dose - (n - 1) * d, start: start, every: d + (w - dose) / (n - 1), end: end }
+}
+
+fn handle_split(info, id, k) { split_step(id, k); }
+
+// Sub-dose `k` of split `id`, when it is due. One that would end after the stirring
+// phase is skipped, with the rest of the dose.
+fn split_step(id, k) {
+    let p = state.split;
+    if id != p.id || k != p.k || k >= p.n { return; }   // a duplicate, or a split that is over
+    let d = if k == p.n - 1 { p.last } else { p.d };
+    if now() + d > p.end + 0.001 {
+        let rest = p.d * (p.n - 1 - k) + p.last;
+        log_warn(`pump1: ${p.n - k} of ${p.n} sub-doses (${(rest * 1000.0).round() / 1000.0} s) skipped: they would end after the stirring phase`);
+        p.k = p.n;
+        state.split = p;
+        return;
+    }
+    pump_run("pump1", d);
+    p.k = k + 1;
+    // As planned, but SPLIT_GAP after this one's end at the earliest (late after a pause).
+    p.next = max(p.start + p.k * p.every, now() + d + SPLIT_GAP);
+    state.split = p;
+    if p.k < p.n { split_later(); }
+}
+
+// The one-shot of the next sub-dose.
+fn split_later() {
+    let p = state.split;
+    on(after(max(p.next - now(), 0.0)), "handle_split", p.id, p.k);
 }
 
 // How long (s) a pump runs per cycle to pump `rate` ml/min: at most all the time.
