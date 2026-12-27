@@ -667,6 +667,235 @@ fn chemostat_pumps_long_runs_before_the_waste_pump() {
     }
 }
 
+/// Every run of pumps 1 to 4 and every start and stop of the stirrer, in s of the
+/// recording (sampled every 0.05 s).
+#[derive(Debug, Default)]
+struct Runs {
+    t: f64,
+    was: [bool; 5],
+    pumps: [Vec<(f64, f64)>; 4],
+    stir_on: Vec<f64>,
+    stir_off: Vec<f64>,
+}
+
+impl Runs {
+    /// Runs the rig for `secs`, recording.
+    fn run_for(&mut self, r: &Run, secs: f64) {
+        self.run_until(r, self.t + secs, |_| false);
+    }
+
+    /// Runs the rig until `t`, or until `stop` says so; true if `stop` did.
+    fn run_until(&mut self, r: &Run, t: f64, stop: impl Fn(&Runs) -> bool) -> bool {
+        const DT: f64 = 0.05;
+        let sim = &r.rig.sim;
+        let pumps = [PumpId::P1, PumpId::P2, PumpId::P3, PumpId::P4];
+        while self.t < t - 1e-9 {
+            r.rig.run_for(DT);
+            self.t += DT;
+            let mut is = [false; 5];
+            for (k, p) in pumps.iter().enumerate() {
+                is[k] = sim.pump_drive(Slot::M0, *p).map(|d| d == PumpDrive::Forward).unwrap_or(false);
+            }
+            is[4] = sim.output_level(Slot::M0, Output::Stir).map(|l| l > 0.0).unwrap_or(false);
+            for k in 0..4 {
+                if is[k] && !self.was[k] { self.pumps[k].push((self.t, f64::NAN)); }
+                if !is[k] && self.was[k] { self.pumps[k].last_mut().unwrap().1 = self.t; }
+            }
+            if is[4] && !self.was[4] { self.stir_on.push(self.t); }
+            if !is[4] && self.was[4] { self.stir_off.push(self.t); }
+            self.was = is;
+            if stop(self) { return true; }
+        }
+        false
+    }
+
+    /// The runs of `pump` that started in (`from`, `to`).
+    fn of(&self, pump: usize, from: f64, to: f64) -> Vec<(f64, f64)> {
+        self.pumps[pump - 1].iter().copied().filter(|r| r.0 > from && r.0 < to).collect()
+    }
+}
+
+/// The chemostat with pumps 3 and 4 (`MANUAL_PUMPS`, rig poll `poll` s): medium at
+/// 4.8 ml/min (1.2 s per cycle), waste at 36 ml/min (9 s; 15 s in a flush cycle),
+/// pump 3 for 5 s and pump 4 for 2 s, each in the phase given, other settings on top.
+fn manual_pumps(poll: u64, medium: &str, pump3: &str, pump4: &str, settings: &[(&str, Value)]) -> Run {
+    let rig = Rig::with_poll(Duration::from_secs(poll));
+    rig.sim.set_temp(Slot::M0, 34.0);
+    rig.sim.set_od(Slot::M0, 0.5);
+    let c = rig.reactor();
+    rig.join_and_run(&c, rig.scripts(MANUAL_PUMPS), &[]);
+    rig.start(&c, MANUAL_PUMPS);
+    for (name, v) in [
+        ("chemostat.pump1_rate", Value::Float(4.8)),
+        ("chemostat.pump2_rate", Value::Float(36.0)),
+        ("pump3_manual.on_time", Value::Float(5.0)),
+        ("pump4_manual.on_time", Value::Float(2.0)),
+        ("chemostat.medium_timing", Value::String(medium.into())),
+        ("pump3_manual.timing", Value::String(pump3.into())),
+        ("pump4_manual.timing", Value::String(pump4.into())),
+    ]
+    .into_iter()
+    .chain(settings.iter().cloned())
+    {
+        c.store().write(name, v, crate::store::Writer::Api).unwrap();
+    }
+    Run { rig, c }
+}
+
+const SPLIT: &str = "stirring_after_wastepump_splitdose";
+
+/// Checks the split of `dose` s of `pump` (shortest sub-dose 0.33 s) in a stirring
+/// phase from `t3` to the next stop at `end`: as many sub-doses as fit with 3 s
+/// between them and end 5 s before the stop, none shorter than 0.33 s; the first at
+/// `t3`, spread to the end; they add up to the dose. Returns their number.
+fn check_split(runs: &Runs, pump: usize, dose: f64, t3: f64, end: f64) -> usize {
+    let w = end - 5.0 - t3;
+    let n = (((w - dose) / 3.0).floor() as usize + 1).min((dose / 0.33).floor() as usize);
+    let got = runs.of(pump, t3 - 0.5, end);
+    let ctx = format!("pump {pump}, {dose} s from {t3:.2} to {end:.2}: {got:.2?}");
+    assert!(n >= 2, "not a split: {ctx}");
+    assert_eq!(got.len(), n, "{ctx}");
+    assert!((got[0].0 - t3).abs() < 0.3, "the first sub-dose: {ctx}");
+    let mut total = 0.0;
+    for (k, (on, off)) in got.iter().enumerate() {
+        assert!(((off - on) - dose / n as f64).abs() < 0.11, "sub-dose {k}: {ctx}");
+        total += off - on;
+        if k > 0 { assert!(on - got[k - 1].1 > 3.0 - 0.15, "the gap before sub-dose {k}: {ctx}"); }
+    }
+    assert!((total - dose).abs() < 0.06 * n as f64 + 0.05, "{total} s in all: {ctx}");
+    assert!((got[n - 1].1 - (end - 5.0)).abs() < 0.3, "the last sub-dose did not end 5 s before the stop: {ctx}");
+    n
+}
+
+/// Split doses (1-minute cycle): pumps 1, 3 and 4 each spread their dose over the
+/// stirring phase, from 5 s after the stirrer started to 5 s before the next stop.
+/// Pump 1 (1.2 s) and pump 4 (2 s) are limited by the shortest sub-dose (3 and 6
+/// sub-doses), pump 3 (5 s) by the 3 s gaps.
+#[test]
+fn chemostat_splits_doses_over_the_stirring_phase() {
+    let r = manual_pumps(10, SPLIT, SPLIT, SPLIT, &[]);
+    let mut runs = Runs::default();
+    runs.run_for(&r, 360.0);
+    r.finish();
+    eprintln!("{runs:.2?}");
+    let stops = &runs.stir_off;
+    assert!(stops.len() >= 5, "{runs:?}");
+    for w in stops.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        let waste = runs.of(2, t0, t1);
+        assert_eq!(waste.len(), 1, "the waste pump: {runs:?}");
+        let stir = runs.stir_on.iter().copied().find(|&s| s > t0 && s < t1).expect("the stirrer did not start");
+        assert!((stir - waste[0].1).abs() < 0.3, "the stirrer did not start with the end of the waste pump: {runs:?}");
+        let t3 = stir + 5.0;
+        assert_eq!(check_split(&runs, 1, 1.2, t3, t1), 3);
+        assert_eq!(check_split(&runs, 4, 2.0, t3, t1), 6);
+        assert!((8..=11).contains(&check_split(&runs, 3, 5.0, t3, t1)));
+        // Nothing runs before phase 3.
+        for p in [1, 3, 4] { assert_eq!(runs.of(p, t0, t3 - 0.5).len(), 0, "pump {p}: {runs:?}"); }
+    }
+}
+
+/// With a 3-minute cycle the split of pump 1 (3.6 s, 10 sub-doses) crosses the minute
+/// ticks, which drop the pending one-shot: the ticks arm it again, and the sub-doses
+/// come as planned.
+#[test]
+fn chemostat_split_doses_across_the_ticks() {
+    let w = "settled_while_wastepump";
+    let r = manual_pumps(10, SPLIT, w, w, &[("chemostat.cycle", Value::Int(3))]);
+    let mut runs = Runs::default();
+    runs.run_for(&r, 600.0);
+    r.finish();
+    eprintln!("{runs:.2?}");
+    let stops = &runs.stir_off;
+    assert!(stops.len() >= 3, "{runs:?}");
+    for w in stops.windows(2) {
+        let stir = runs.stir_on.iter().copied().find(|&s| s > w[0] && s < w[1]).expect("the stirrer did not start");
+        assert_eq!(check_split(&runs, 1, 3.6, stir + 5.0, w[1]), 10);
+    }
+}
+
+/// A dose is not split if no two sub-doses with a 3 s gap fit into the stirring
+/// phase (a waste run of 42.5 s: phase 3 7.5 s before the next stop; pumps 1 and 4),
+/// or if it is shorter than two sub-doses of 0.33 s (pump 3, 0.5 s): it runs in one
+/// piece at phase 3.
+#[test]
+fn chemostat_split_doses_that_do_not_fit_run_unsplit() {
+    let settings = [("chemostat.pump2_rate", Value::Float(170.0)), ("pump3_manual.on_time", Value::Float(0.5))];
+    let r = manual_pumps(10, SPLIT, SPLIT, SPLIT, &settings);
+    let mut runs = Runs::default();
+    runs.run_for(&r, 360.0);
+    r.finish();
+    eprintln!("{runs:.2?}");
+    let stops = &runs.stir_off;
+    assert!(stops.len() >= 5, "{runs:?}");
+    for w in stops.windows(2) {
+        let stir = runs.stir_on.iter().copied().find(|&s| s > w[0] && s < w[1]).expect("the stirrer did not start");
+        for (p, dose) in [(1, 1.2), (3, 0.5), (4, 2.0)] {
+            let got = runs.of(p, w[0], w[1]);
+            assert_eq!(got.len(), 1, "pump {p}: {got:?}");
+            assert!((got[0].0 - (stir + 5.0)).abs() < 0.3 && ((got[0].1 - got[0].0) - dose).abs() < 0.11, "pump {p}: {got:?}");
+        }
+    }
+}
+
+/// Without stirring (`stir_level` 0) phase 3 comes when the waste pump is done, and
+/// the dose is split all the same, up to 5 s before the next stop (5 s before the
+/// next waste run, no one measuring).
+#[test]
+fn chemostat_splits_doses_without_stirring() {
+    let w = "settled_while_wastepump";
+    let r = manual_pumps(10, SPLIT, w, w, &[("chemostat.stir_level", Value::Float(0.0))]);
+    let mut runs = Runs::default();
+    runs.run_for(&r, 360.0);
+    r.finish();
+    eprintln!("{runs:.2?}");
+    let waste = &runs.pumps[1];
+    assert!(waste.len() >= 5 && runs.stir_on.is_empty(), "{runs:?}");
+    for w in waste.windows(2) {
+        // The stop: the tick, about 5 s before the waste pump starts.
+        let end = w[1].0 - 5.0;
+        let got = runs.of(1, w[0].0, w[1].0);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!((got[0].0 - w[0].1).abs() < 0.3, "the first sub-dose: {got:?} after {w:?}");
+        assert!((got[2].1 - (end - 5.0)).abs() < 0.7, "the last sub-dose: {got:?} before {end}");
+    }
+}
+
+/// A pause during a split: when it ends, an overdue sub-dose still runs if it ends
+/// before the next stop (here in the last 5 s), and the next one 3 s after its end
+/// at the earliest. One that would end after the stop is skipped, with the rest of
+/// the dose and a warning (pump 1, whose ticks drop the one-shot, and pump 3).
+#[test]
+fn chemostat_split_doses_after_a_pause() {
+    let w = "settled_while_wastepump";
+    let r = manual_pumps(1, SPLIT, SPLIT, w, &[("pump3_manual.on_time", Value::Float(1.2))]);
+    let mut runs = Runs::default();
+    // A stop, and the first sub-dose of its cycle.
+    assert!(runs.run_until(&r, 200.0, |s| s.t > 100.0 && s.stir_off.last().is_some_and(|&t| t > 100.0)));
+    let t0 = *runs.stir_off.last().unwrap();
+    assert!(runs.run_until(&r, t0 + 60.0, |s| !s.of(1, t0, t0 + 60.0).is_empty()));
+    let t3 = runs.t;
+    runs.run_for(&r, 1.0);
+    let key = r.rig.sim.unplug(Slot::M0).unwrap();
+    r.rig.hal.scan().unwrap();
+    runs.run_until(&r, t0 + 57.5, |_| false);
+    r.rig.sim.plug_existing(key, Slot::M0);
+    r.rig.hal.scan().unwrap();
+    runs.run_for(&r, 15.0);
+    eprintln!("{runs:.2?}");
+    let warnings = script_warnings(&r.rig);
+    r.finish_expecting(&["sub-doses"]);
+    for p in [1, 3] {
+        let got = runs.of(p, t0, t0 + 60.0);
+        assert_eq!(got.len(), 2, "pump {p}: {got:.2?}");
+        assert!((got[0].0 - t3).abs() < 0.3, "pump {p}: {got:.2?}");
+        assert!(got[1].0 > t0 + 57.4 && got[1].1 < t0 + 60.0, "pump {p}: the late sub-dose: {got:.2?}");
+        assert!(runs.of(p, t0 + 59.0, t0 + 65.0).is_empty(), "pump {p}: {runs:.2?}");
+        let skipped = warnings.iter().filter(|(_, m)| m.contains(&format!("pump{p}: 1 of 3 sub-doses"))).count();
+        assert_eq!(skipped, 1, "pump {p}: {warnings:?}");
+    }
+}
+
 /// A waste pump rate too low for the medium pump rate is raised, with one warning.
 #[test]
 fn nextgen_chemostat_raises_a_low_waste_rate() {
